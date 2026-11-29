@@ -117,12 +117,29 @@ pub fn rain_lock(
     let login_h = cells(login.1);
     let away_h = away.map(cells);
     let below = login_h + away_h.map_or(0.0, |height| cell + height);
-    // Three equal spaces: above the clock, between it and the card, and below.
-    let first = clock_height(Rect::new(area.x, area.y, area.w, (area.h - below).max(0.0)));
-    let space = ((area.h - below - first) / 3.0).max(0.0);
-    let clock = Rect::new(area.x, area.y, area.w, (area.h - below - space).max(0.0));
+    // Three equal spaces: above the clock, between it and the card, and
+    // below. The clock's area keeps the room the clock needs to stay as
+    // large as it is with everything above the card: in an area only a
+    // little taller than the clock, it would be drawn smaller.
+    let room = (area.h - below).max(0.0);
+    let height = |tall: f64| clock_height(Rect::new(area.x, area.y, area.w, tall));
+    let first = height(room);
+    let mut need = first;
+    while need < room && height(need) < first {
+        need += cell;
+    }
+    let space = ((room - first) / 3.0).min(room - need.min(room)).max(0.0);
+    let clock = Rect::new(area.x, area.y, area.w, room - space);
     let left = on_grid(area.x + (area.w - width) / 2.0, origin.0);
-    let top = on_grid((area.bottom() - space - below).max(area.y), origin.1);
+    // On the grid, but never up under the bar, nor rounded down past the
+    // bottom when there is room above.
+    let mut top = on_grid(area.bottom() - space - below, origin.1);
+    while top + below > area.bottom() && top - cell >= area.y {
+        top -= cell;
+    }
+    while top < area.y {
+        top += cell;
+    }
     let login = Rect::new(left, top, width, login_h);
     let away = away_h.map(|height| Rect::new(left, login.bottom() + cell, width, height));
     RainLock { clock, login, away }
@@ -180,6 +197,21 @@ mod tests {
         // Nothing away: the card alone, still on the grid.
         let alone = rain_lock(area, (0.0, 0.0), 22.0, (520.0, 230.0), None, clock);
         assert!(alone.away.is_none() && alone.login.y > placed.login.y);
+        // A clock as large as the room above the card allows stays that
+        // large, also where the equal spaces would leave it too little room.
+        let stepped = |area: Rect| ((area.h / 22.0).floor() * 0.75 / 7.0).floor() * 7.0 * 22.0;
+        let short = Rect::new(0.0, 34.0, 1280.0, 702.0);
+        let placed = rain_lock(short, (0.0, 0.0), 22.0, (520.0, 230.0), Some(184.0), stepped);
+        let above_card = Rect::new(0.0, 34.0, 1280.0, 702.0 - 242.0 - 22.0 - 198.0);
+        assert!(stepped(above_card) > 0.0);
+        assert_eq!(stepped(placed.clock), stepped(above_card));
+        assert!(placed.clock.bottom() <= placed.login.y + 11.0);
+        // Not up under the bar, even with no room to spare.
+        let tight = rain_lock(Rect::new(0.0, 34.0, 800.0, 300.0), (0.0, 0.0), 15.0, (480.0, 300.0), None, stepped);
+        assert!(tight.login.y >= 34.0, "{tight:?}");
+        // Rounded to the grid, it still ends on the screen.
+        let snug = rain_lock(Rect::new(0.0, 34.0, 1920.0, 1166.0), (0.0, 0.0), 22.0, (520.0, 900.0), None, stepped);
+        assert!(snug.login.bottom() <= 1200.0 && snug.login.y >= 34.0, "{snug:?}");
         // A narrow screen keeps a cell either side.
         let narrow = rain_lock(Rect::new(0.0, 0.0, 400.0, 800.0), (0.0, 0.0), 12.0, (520.0, 230.0), None, clock);
         assert!(narrow.login.x >= 0.0 && narrow.login.right() <= 400.0);

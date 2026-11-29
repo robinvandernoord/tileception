@@ -1128,7 +1128,14 @@ impl Tileception {
             (0, 0)
         };
         let media = lock.show_media && self.media.snapshot.media.active().is_some();
-        let rows = if count > 0 { listed.min(STRIP_ROWS) } else { 0 };
+        // As many as fit under the card on this screen, with a cell to
+        // spare above and below; the count says how many more there are.
+        let screen = self.output_rect();
+        let cell = rain::Grid::new(screen).cell.max(1.0);
+        let card = (self.card_size().1 / cell).ceil() * cell;
+        let room = screen.h - BAR_H - card - 3.0 * cell - 2.0 * STRIP_PAD - ROW_H;
+        let fit = (room / (AWAY_ROW_H + 6.0)).floor().max(0.0) as usize;
+        let rows = if count > 0 { listed.min(STRIP_ROWS).min(fit) } else { 0 };
         (count, rows, media)
     }
 
