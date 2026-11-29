@@ -9,7 +9,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     hash::{Hash, Hasher},
     io::Read,
     path::Path,
@@ -36,9 +36,12 @@ use crate::{
 /// dashboard. Each can hold tens of megabytes: a picture decodes up to
 /// [`PICTURE_SIDE`] square and is read again on every update, and a surface
 /// keeps several such buffers in shared memory, whose per-plugin limits in
-/// `dashboard_shm` are sized from this number. Cards are only text and
-/// buttons, so they have no limit; what does not fit is left out.
+/// `dashboard_shm` are sized from this number.
 pub const PLUGIN_FRAMES: usize = 6;
+/// The most cards one plugin puts on the dashboard. Cards are only text and
+/// buttons, but each is laid out on every frame the dashboard shows, so a
+/// plugin listing thousands could stall the desktop; far more than fit.
+pub const PLUGIN_CARDS: usize = 64;
 /// Space around and between the columns.
 const MARGIN: f64 = 24.0;
 /// The widest a column gets, and the narrowest worth showing.
@@ -106,14 +109,43 @@ impl Picture {
     }
 }
 
+/// The item keys given out so far. Items with the same id get the first
+/// key free with `+` added; a plugin may offer many, so a key is found
+/// without searching every one before it.
+#[derive(Default)]
+struct KeyRing {
+    taken: HashSet<String>,
+    /// How many `+` each id's next free key has at least.
+    pluses: HashMap<String, usize>,
+}
+
+impl KeyRing {
+    /// The first key from `item`'s that is not taken, which it does not take.
+    fn free(&mut self, item: String) -> String {
+        let pluses = self.pluses.entry(item.clone()).or_default();
+        let mut key = item;
+        key.extend(std::iter::repeat_n('+', *pluses));
+        while self.taken.contains(&key) {
+            key.push('+');
+            *pluses += 1;
+        }
+        key
+    }
+
+    fn take(&mut self, key: &str) {
+        self.taken.insert(key.to_owned());
+    }
+}
+
 impl Items {
-    /// Keeps every card and the first [`PLUGIN_FRAMES`] pictures and
-    /// surfaces.
+    /// Keeps the first [`PLUGIN_CARDS`] cards and the first
+    /// [`PLUGIN_FRAMES`] pictures and surfaces.
     pub fn limit(&mut self) {
-        let mut frames = 0;
+        let (mut cards, mut frames) = (0, 0);
         self.items.retain(|item| {
             if matches!(item, Item::Card(_)) {
-                return true;
+                cards += 1;
+                return cards <= PLUGIN_CARDS;
             }
             frames += 1;
             frames <= PLUGIN_FRAMES
@@ -593,11 +625,13 @@ impl Tileception {
     /// Every item's key and what it shows, in the plugins' order.
     fn dashboard_items(&self, width: f64) -> (Vec<String>, Vec<Shown>) {
         let mut keys = Vec::new();
+        let mut ring = KeyRing::default();
         let mut shown = Vec::new();
         // There until removed, also with none: an item that comes and goes
         // with the count could not be put back on purpose.
         let count = self.notification_count();
         if self.shell().notifications().is_builtin() && !self.dashboard.hidden.contains("notifications") {
+            ring.take("notifications");
             keys.push("notifications".to_string());
             shown.push(Shown::Notifications { count, latest: self.latest_notification().unwrap_or_default() });
         }
@@ -615,12 +649,10 @@ impl Tileception {
                     (&surface.key, Shown::Surface { plugin: plugin.to_string(), surface: surface.clone() })
                 }
             };
-            let mut key = format!("{plugin}/{item_id}");
             // Keys must tell items apart, even ones with the same id.
-            while keys.contains(&key) {
-                key.push('+');
-            }
+            let key = ring.free(format!("{plugin}/{item_id}"));
             if !self.dashboard.hidden.contains(&key) {
+                ring.take(&key);
                 keys.push(key);
                 shown.push(what);
             }
@@ -631,7 +663,9 @@ impl Tileception {
     /// Every item's key that is offered now, removed or not.
     fn dashboard_offered(&self) -> Vec<String> {
         let mut keys = Vec::new();
+        let mut ring = KeyRing::default();
         if self.shell().notifications().is_builtin() {
+            ring.take("notifications");
             keys.push("notifications".to_string());
         }
         let offered = self.plugins.as_ref().map(crate::plugins::Host::dashboard_items).unwrap_or_default();
@@ -641,10 +675,8 @@ impl Tileception {
                 Item::Image(picture) => &picture.key,
                 Item::Surface(surface) => &surface.key,
             };
-            let mut key = format!("{plugin}/{item_id}");
-            while keys.contains(&key) {
-                key.push('+');
-            }
+            let key = ring.free(format!("{plugin}/{item_id}"));
+            ring.take(&key);
             keys.push(key);
         }
         keys
@@ -654,7 +686,7 @@ impl Tileception {
     /// plugins with dashboard items that are switched off.
     fn dashboard_offers(&self) -> Vec<Offer> {
         let titles: HashMap<String, String> = {
-            let mut keys = Vec::new();
+            let mut ring = KeyRing::default();
             let mut titles = HashMap::new();
             let offered = self.plugins.as_ref().map(crate::plugins::Host::dashboard_items).unwrap_or_default();
             for (plugin, item) in offered {
@@ -663,13 +695,10 @@ impl Tileception {
                     Item::Image(picture) => (&picture.key, &picture.title),
                     Item::Surface(surface) => (&surface.key, &surface.title),
                 };
-                let mut key = format!("{plugin}/{item_id}");
-                while keys.contains(&key) {
-                    key.push('+');
-                }
+                let key = ring.free(format!("{plugin}/{item_id}"));
+                ring.take(&key);
                 let title = if title.is_empty() { item_id.clone() } else { title.clone() };
-                titles.insert(key.clone(), format!("{title} ({plugin})"));
-                keys.push(key);
+                titles.insert(key, format!("{title} ({plugin})"));
             }
             titles
         };
@@ -1284,18 +1313,36 @@ mod tests {
     }
 
     #[test]
-    fn cards_have_no_limit_but_pictures_and_surfaces_do() {
+    fn items_with_the_same_id_get_keys_with_pluses() {
+        let mut ring = KeyRing::default();
+        let mut give = |item: &str| {
+            let key = ring.free(item.to_owned());
+            ring.take(&key);
+            key
+        };
+        assert_eq!(give("p/a"), "p/a");
+        assert_eq!(give("p/a+"), "p/a+");
+        assert_eq!(give("p/a"), "p/a++");
+        assert_eq!(give("p/a"), "p/a+++");
+        assert_eq!(give("p/b"), "p/b");
+        // A key looked at but not taken, as for a hidden item, stays free.
+        assert_eq!(ring.free("p/b".to_owned()), "p/b+");
+        assert_eq!(ring.free("p/b".to_owned()), "p/b+");
+    }
+
+    #[test]
+    fn cards_pictures_and_surfaces_have_their_own_limits() {
         let mut items = Items { items: Vec::new() };
         for _ in 0..PLUGIN_FRAMES {
             items.items.push(Item::Image(Picture::default()));
         }
         items.items.push(Item::Surface(Surface::default()));
-        for _ in 0..20 {
+        for _ in 0..PLUGIN_CARDS + 20 {
             items.items.push(Item::Card(Box::default()));
         }
         items.limit();
         let count = |pick: fn(&Item) -> bool| items.items.iter().filter(|item| pick(item)).count();
-        assert_eq!(count(|item| matches!(item, Item::Card(_))), 20);
+        assert_eq!(count(|item| matches!(item, Item::Card(_))), PLUGIN_CARDS);
         assert_eq!(count(|item| matches!(item, Item::Image(_))), PLUGIN_FRAMES);
         assert_eq!(count(|item| matches!(item, Item::Surface(_))), 0);
     }

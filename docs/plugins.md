@@ -590,11 +590,11 @@ Plugins with a `[dashboard]` block put items on it from the
 - `surface` is drawn by the plugin itself; see [Dashboard
   surfaces](#dashboard-surfaces).
 
-A plugin can list as many cards as it likes. Images and surfaces are limited
-to six per plugin, together, and later ones are left out: each holds a
-picture of up to 4096 pixels a side in memory, so the limit keeps one plugin
-from taking a large share of it. A seventh surface's `get_item` is a
-`too_many` protocol error.
+A plugin shows up to 64 cards, and up to six images and surfaces together.
+Items past either limit are left out. Images and surfaces have the lower
+limit because each holds a picture of up to 4096 pixels a side in memory, so
+the limit keeps one plugin from taking a large share of it. A seventh
+surface's `get_item` is a `too_many` protocol error.
 
 `size` sets the height of an image or surface: `small`, `medium` or `large`.
 Every item is as wide as a dashboard column. Tileception frames images and
