@@ -44,6 +44,15 @@ pub struct App {
     pub source: PathBuf,
 }
 
+impl App {
+    /// The program the entry runs: its Exec line's first word, or, when that
+    /// is `env` or a shell starting it (`sh -c 'VAR=1 steam'`), the program
+    /// behind it.
+    pub fn program(&self) -> Option<String> {
+        desktop::launched_program(&self.args)
+    }
+}
+
 /// A terminal emulator's options from the proposed freedesktop Default
 /// Terminal Execution Specification (`X-TerminalArg*` keys), when its entry
 /// declares them.
@@ -143,10 +152,12 @@ impl AppIndex {
     }
 
     /// The application whose entry runs `program`, compared by file name so
-    /// `/usr/bin/keepassxc` finds `Exec=keepassxc`. Shown entries come first.
+    /// `/usr/bin/keepassxc` finds `Exec=keepassxc`, and looking through a
+    /// wrapper (see [`App::program`]) so a shell is never mistaken for the
+    /// entry that uses it. Shown entries come first.
     pub fn by_program(&self, program: &Path) -> Option<&App> {
         let name = program.file_name()?;
-        let runs = |app: &&App| app.args.first().and_then(|first| Path::new(first).file_name()) == Some(name);
+        let runs = |app: &&App| app.program().is_some_and(|runs| Path::new(&runs).file_name() == Some(name));
         let mut found = self.apps.values().filter(runs);
         let first = found.next()?;
         if !first.hidden {

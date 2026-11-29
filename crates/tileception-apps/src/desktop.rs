@@ -264,6 +264,9 @@ pub(crate) fn exec_line_with_context(
     }
 }
 
+/// An Exec line's arguments. The specification quotes with double quotes
+/// only, but single quotes are taken as a shell takes them, as GLib does:
+/// entries such as Valve's Steam (`sh -c 'VAR=1 steam %U'`) rely on it.
 fn arguments(value: &str) -> Option<Vec<String>> {
     let mut result = Vec::new();
     let mut current = String::new();
@@ -272,6 +275,15 @@ fn arguments(value: &str) -> Option<Vec<String>> {
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
         match c {
+            '\'' if !quoted => {
+                started = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => current.push(c),
+                    }
+                }
+            }
             '"' => {
                 quoted = !quoted;
                 started = true;
@@ -331,4 +343,112 @@ pub(crate) fn program(exec: &str) -> String {
         }
     }
     Path::new(&output).file_name().map(|value| value.to_string_lossy().into_owned()).unwrap_or(output)
+}
+
+/// Shells an entry may start its program through.
+const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh", "fish"];
+/// Wrappers looked through at most, well past any real entry's nesting.
+const MAX_WRAPPERS: usize = 4;
+
+/// The program an Exec line's arguments run, looking through what starts
+/// it: `env` with its options and `VAR=value` settings, `exec`, and a shell
+/// given a command (`sh -c '...'`) or a script. Valve's Steam entry, for one,
+/// is `sh -c 'STEAM_FRAME_FORCE_CLOSE=1 steam %U'`, which runs `steam`, not
+/// `sh`. `None` when no program is left, as for a bare shell.
+pub(crate) fn launched_program(args: &[String]) -> Option<String> {
+    let mut args = args.to_vec();
+    for _ in 0..MAX_WRAPPERS {
+        let mut rest = args.iter().skip_while(|arg| arg.as_str() == "exec" || is_assignment(arg));
+        let first = rest.next()?;
+        let name = Path::new(first).file_name()?.to_str()?;
+        if name == "env" {
+            let mut remaining = Vec::new();
+            let mut takes_value = false;
+            for arg in rest {
+                if remaining.is_empty() && (std::mem::take(&mut takes_value) || is_assignment(arg)) {
+                    continue;
+                }
+                if !remaining.is_empty() {
+                    remaining.push(arg.clone());
+                } else if arg.starts_with('-') {
+                    takes_value = matches!(arg.as_str(), "-u" | "-C" | "--unset" | "--chdir");
+                } else {
+                    remaining.push(arg.clone());
+                }
+            }
+            args = remaining;
+        } else if SHELLS.contains(&name) {
+            let mut command = false;
+            let mut operand = None;
+            for arg in rest {
+                if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                    command |= arg.contains('c');
+                } else if !arg.starts_with("--") {
+                    operand = Some(arg.clone());
+                    break;
+                }
+            }
+            let operand = operand?;
+            // The command is a line for the shell; a script runs as it is.
+            args = if command { shell_words(&operand) } else { vec![operand] };
+        } else {
+            return Some(first.clone());
+        }
+    }
+    None
+}
+
+/// `NAME=value`, a variable set for the command that follows.
+fn is_assignment(arg: &str) -> bool {
+    arg.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// A shell command line's words, with single and double quotes and
+/// backslashes undone. Enough to find the program; nothing is expanded.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                started = true;
+                current.extend(chars.by_ref().take_while(|&c| c != '\''));
+            }
+            '"' => {
+                started = true;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => current.extend(chars.next()),
+                        c => current.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                current.extend(chars.next());
+            }
+            // A command list: the program is in the first command.
+            ';' | '&' | '|' | '\n' => break,
+            c if c.is_whitespace() => {
+                if std::mem::take(&mut started) {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            c => {
+                started = true;
+                current.push(c);
+            }
+        }
+    }
+    if started {
+        words.push(current);
+    }
+    words
 }

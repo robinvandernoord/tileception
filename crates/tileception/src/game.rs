@@ -717,6 +717,25 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_is_not_the_launcher_that_uses_one() {
+        let fixture = Fixture::new("shell");
+        // Valve's Steam entry starts through `sh -c`, as Tileception's
+        // launcher starts every program.
+        fixture.entry("steam", "sh -c 'STEAM_FRAME_FORCE_CLOSE=1 steam %U'", "Network;FileTransfer;Game;");
+        fixture.process(50, 1, "/usr/bin/tileception", &["tileception"]);
+        fixture.process(60, 50, "/usr/bin/dash", &["sh", "-c", "/opt/T3 Code/t3code"]);
+        fixture.process(70, 60, "/opt/T3 Code/t3code", &["/opt/T3 Code/t3code"]);
+        fixture.process(100, 1, "/usr/lib/steam/steam", &["/usr/lib/steam/steam"]);
+        fixture.process(110, 100, "/games/hl_linux", &["/games/hl_linux"]);
+        let apps = fixture.apps();
+        assert_eq!(identify(&fixture.proc(), Some(70), 50, "com.t3tools.T3Code", &apps), None);
+        assert_eq!(
+            identify(&fixture.proc(), Some(110), 50, "hl_linux", &apps).as_deref(),
+            Some("started by steam (a game launcher)")
+        );
+    }
+
+    #[test]
     fn the_search_stops_at_tileception() {
         let fixture = Fixture::new("stop");
         // Tileception itself started from something filed as a game.

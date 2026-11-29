@@ -86,6 +86,38 @@ fn finds_apps_by_program() {
 }
 
 #[test]
+fn looks_through_wrappers_for_the_program() {
+    let fixture = Fixture::new();
+    // Valve's own Steam entry.
+    fixture.write(
+        "apps/steam.desktop",
+        "[Desktop Entry]\nType=Application\nName=Steam\nExec=sh -c 'STEAM_FRAME_FORCE_CLOSE=1 steam %U'\n\
+         Categories=Network;FileTransfer;Game;\n",
+    );
+    fixture.write("apps/env.desktop", "[Desktop Entry]\nType=Application\nName=Env\nExec=env -u X A=1 /opt/env-app\n");
+    fixture.write(
+        "apps/login.desktop",
+        "[Desktop Entry]\nType=Application\nName=Login\nExec=bash -lc \"exec \\\\\"/opt/My App/run\\\\\" --x; true\"\n",
+    );
+    fixture
+        .write("apps/script.desktop", "[Desktop Entry]\nType=Application\nName=Script\nExec=/bin/sh /opt/start.sh\n");
+    fixture.write("apps/shell.desktop", "[Desktop Entry]\nType=Application\nName=Shell\nExec=bash\n");
+    let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
+    let program = |id: &str| index.get(id).unwrap().program();
+    assert_eq!(program("steam.desktop").as_deref(), Some("steam"));
+    assert_eq!(index.get("steam.desktop").unwrap().exec, "sh -c 'STEAM_FRAME_FORCE_CLOSE=1 steam '");
+    assert_eq!(program("env.desktop").as_deref(), Some("/opt/env-app"));
+    assert_eq!(program("login.desktop").as_deref(), Some("/opt/My App/run"));
+    assert_eq!(program("script.desktop").as_deref(), Some("/opt/start.sh"));
+    assert_eq!(program("shell.desktop"), None);
+    // A shell is none of the entries that start through one.
+    for shell in ["/usr/bin/dash", "sh", "/bin/bash"] {
+        assert!(index.by_program(Path::new(shell)).is_none(), "{shell}");
+    }
+    assert_eq!(index.by_program(Path::new("/usr/games/steam")).unwrap().name, "Steam");
+}
+
+#[test]
 fn terminals_declare_how_to_start_them() {
     let fixture = Fixture::new();
     fixture.write(
