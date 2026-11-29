@@ -285,7 +285,18 @@ impl Tileception {
             elements.extend(panels);
             let scene = elements.len();
             elements.extend(backdrop);
-            elements.push(solid(&self.output_rect(), [0.0, 0.0, 0.0, 1.0], self.scale));
+            // The same id every frame, or the whole screen counts as changed
+            // and a still lock screen is drawn again at every refresh.
+            let black = [0.0, 0.0, 0.0, 1.0];
+            let area = physical(&self.output_rect(), self.scale);
+            let kept = self.shapes(renderer).map_or_else(Id::new, |shapes| shapes.solid_id(area, black));
+            elements.push(OutputElement::Solid(SolidColorRenderElement::new(
+                kept,
+                area,
+                0usize,
+                black,
+                Kind::Unspecified,
+            )));
             return (elements, scene);
         }
         let shapes = self.shapes(renderer);
