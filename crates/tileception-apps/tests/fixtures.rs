@@ -203,6 +203,7 @@ fn extra_arguments_go_where_files_would() {
         ("chosen", "spotify --ozone-platform=x11 %U"),
         ("bare", "spotify --ozone-platform x11"),
         ("inline", "viewer --file=%f --quiet"),
+        ("shell", "sh -c 'STEAM_FRAME_FORCE_CLOSE=1 steam %U'"),
     ];
     for (id, exec) in entries {
         fixture.write(
@@ -226,6 +227,8 @@ fn extra_arguments_go_where_files_would() {
     assert_eq!(line("chosen"), "spotify --ozone-platform=x11 'two words'");
     assert_eq!(line("bare"), "spotify --ozone-platform x11 'two words'");
     assert_eq!(line("inline"), "viewer --ozone-platform=wayland 'two words' --file= --quiet");
+    // Never in front of the shell's command, where the shell would run them.
+    assert_eq!(line("shell"), "sh -c 'STEAM_FRAME_FORCE_CLOSE=1 steam ' --ozone-platform=wayland 'two words'");
     let app = index.get("native.desktop").unwrap();
     assert_eq!(command_line_with(app, "", &[]), command_line(app, ""));
     assert_eq!(command_line_with(app, "", &["$(boom)".to_owned()]), "spotify '$(boom)'");

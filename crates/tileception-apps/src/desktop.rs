@@ -250,7 +250,17 @@ pub(crate) fn exec_line_with_context(
         if files && extra_at.is_none() {
             let at = cleaned.len();
             let marker = at > 0 && matches!(cleaned[at - 1].as_str(), "@@" | "@@u");
-            extra_at = Some(if marker { at - 1 } else { at });
+            // A code inside a shell's command, as in `sh -c 'steam %U'`:
+            // the files go after the command, never in front of it, where
+            // the shell would run one as its command.
+            let command = !output.is_empty() && shell_command_follows(&cleaned);
+            extra_at = Some(if command {
+                at + 1
+            } else if marker {
+                at - 1
+            } else {
+                at
+            });
         }
         if !output.is_empty() || !removed {
             cleaned.push(output);
@@ -262,6 +272,17 @@ pub(crate) fn exec_line_with_context(
         let at = extra_at.unwrap_or(cleaned.len());
         Some((cleaned, at))
     }
+}
+
+/// Whether the next argument after `args` is a shell's command: they end
+/// with an option such as `-c` or `-lc`, after a shell.
+fn shell_command_follows(args: &[String]) -> bool {
+    let Some((option, before)) = args.split_last() else { return false };
+    let command = option.starts_with('-') && !option.starts_with("--") && option.contains('c');
+    command
+        && before.iter().any(|arg| {
+            Path::new(arg).file_name().and_then(|name| name.to_str()).is_some_and(|name| SHELLS.contains(&name))
+        })
 }
 
 /// An Exec line's arguments. The specification quotes with double quotes
