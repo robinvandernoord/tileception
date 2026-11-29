@@ -295,7 +295,7 @@ impl Tileception {
         if self.dashboard_surfaces.items.is_empty() || !self.dashboard_shown() {
             return Vec::new();
         }
-        self.dashboard_slots(self.home_panel())
+        self.dashboard_slots()
     }
 
     /// Every surface of the items on screen, subsurfaces too.
@@ -375,7 +375,7 @@ impl Tileception {
         if !(self.dashboard_shown() && self.launcher.home && self.launcher_takes(point)) || self.dashboard_holding() {
             return None;
         }
-        self.dashboard_surface_under(&self.dashboard_slots(self.home_panel()), point)
+        self.dashboard_surface_under(&self.dashboard_slots(), point)
     }
 
     /// The pointer over the dashboard: an item's surface gets motion on the
@@ -455,11 +455,6 @@ impl Tileception {
         }
         let time = self.start.elapsed().as_millis() as u32;
         self.dashboard_pointer_motion(point, time);
-    }
-
-    /// Where the welcome screen's panel is, for the dashboard beside it.
-    pub(crate) fn home_panel(&self) -> Rect {
-        if self.launcher.open && self.launcher.home { self.launcher_panel() } else { self.home_centre() }
     }
 }
 

@@ -993,8 +993,11 @@ impl Host {
     }
 
     fn read_dashboard(&mut self, plugin: String, value: Value, changed: &mut Changed) {
-        match serde_json::from_value::<crate::dashboard::Items>(value) {
-            Ok(mut items) => {
+        match crate::dashboard::Items::read(value) {
+            Ok((mut items, skipped)) => {
+                for reason in skipped {
+                    tracing::warn!("Plugin {plugin}: invalid dashboard {reason}");
+                }
                 items.limit();
                 items.seal();
                 self.dashboards.insert(plugin.clone(), items.items);

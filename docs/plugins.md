@@ -596,15 +596,21 @@ limit because each holds a picture of up to 4096 pixels a side in memory, so
 the limit keeps one plugin from taking a large share of it. A seventh
 surface's `get_item` is a `too_many` protocol error.
 
-`size` sets the height of an image or surface: `small`, `medium` or `large`.
-Every item is as wide as a dashboard column. Tileception frames images and
-surfaces with their `title` and the plugin's name.
+`size` sets the initial height of an image or surface: `small`, `medium` or
+`large` (3, 6 or 9 cells on the dashboard's 44-pixel grid). Every item starts
+one dashboard column wide, up to eight cells. Users can resize items a cell at
+a time, overriding `size`; surfaces receive the new size in a `configure`
+event. Tileception frames images and surfaces with their `title` and the
+plugin's name.
+
+An invalid item, such as one with an unknown `size`, is skipped with a warning
+in the log; the plugin's other items still show.
 
 Give each item a stable, unique `id`. Tileception remembers where the user
 put an item, and whether they removed it, by `<plugin id>/<item id>`, which is
 also the name `tileception msg dashboard` uses. New items fill the first free
-places, down the left of the welcome screen and then the right, in plugin
-order; items that do not fit are left out.
+spaces in plugin order: down the left of the welcome screen, then the right,
+and finally above the clock. Items that do not fit are left out.
 
 An installed plugin whose `[dashboard]` block is switched off, or which is
 itself switched off, is offered under the **+** in the welcome screen's
