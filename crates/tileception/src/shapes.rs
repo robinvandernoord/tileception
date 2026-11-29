@@ -7,11 +7,11 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use smithay::{
     backend::renderer::{
-        element::Kind,
+        element::{Id, Kind},
         gles::{GlesPixelProgram, GlesRenderer, Uniform, UniformName, UniformType, element::PixelShaderElement},
     },
     output::{Output, WeakOutput},
-    utils::{Logical, Rectangle},
+    utils::{Logical, Physical, Rectangle},
 };
 use tileception_core::Rect;
 
@@ -161,7 +161,13 @@ type Key = ([i32; 4], [u32; 33]);
 struct Reused {
     previous: HashMap<Key, Vec<PixelShaderElement>>,
     current: HashMap<Key, Vec<PixelShaderElement>>,
+    /// The same for plain rectangles' ids, by their pixels and colour.
+    previous_solids: HashMap<SolidKey, Vec<Id>>,
+    current_solids: HashMap<SolidKey, Vec<Id>>,
 }
+
+/// A plain rectangle's pixels and colour, as exact bits.
+type SolidKey = ([i32; 4], [u32; 4]);
 
 /// The shapes of one picture's frames, which keep their elements from one
 /// frame to the next: an output's, or a built-in window's that the window
@@ -175,6 +181,8 @@ impl Frames {
         let reused = &mut *self.0.borrow_mut();
         std::mem::swap(&mut reused.previous, &mut reused.current);
         reused.current.clear();
+        std::mem::swap(&mut reused.previous_solids, &mut reused.current_solids);
+        reused.current_solids.clear();
     }
 }
 
@@ -247,6 +255,17 @@ impl Shapes {
     /// element reaches beyond the rectangle by the glow radius.
     pub fn element(&self, rect: &Rect, shape: Shape) -> Option<PixelShaderElement> {
         self.element_faded(rect, shape, 1.0)
+    }
+
+    /// The id for a plain rectangle of `area` pixels in `colour`: last
+    /// frame's for the same one, so one that stays the same is not redrawn.
+    pub fn solid_id(&self, area: Rectangle<i32, Physical>, colour: [f32; 4]) -> Id {
+        let key = ([area.loc.x, area.loc.y, area.size.w, area.size.h], colour.map(f32::to_bits));
+        let mut reused = self.reused.0.borrow_mut();
+        let kept = reused.previous_solids.get_mut(&key).filter(|ids| !ids.is_empty()).map(|ids| ids.remove(0));
+        let solid = kept.unwrap_or_else(Id::new);
+        reused.current_solids.entry(key).or_default().push(solid.clone());
+        solid
     }
 
     /// The same, at a fraction of its opacity, for fading in and out.

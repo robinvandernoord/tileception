@@ -128,6 +128,10 @@ install -D -m 755 "$built_updates_helper" "$root/usr/libexec/tileception-updates
 "${binutils_prefix}strip" --strip-unneeded "$root/usr/libexec/tileception-updates-helper"
 install -D -m 644 resources/org.tileception.updates.policy \
     "$root/usr/share/polkit-1/actions/org.tileception.updates.policy"
+# `tileception greeter set` writes the login screen's settings through
+# pkexec; this policy gives its password prompt a message of its own.
+install -D -m 644 resources/org.tileception.greeter.policy \
+    "$root/usr/share/polkit-1/actions/org.tileception.greeter.policy"
 install -D -m 644 resources/org.tileception.Greeter.xml "$root/usr/share/dbus-1/interfaces/org.tileception.Greeter.xml"
 install -D -m 644 resources/protocols/tileception-dashboard-v1.xml \
     "$root/usr/share/tileception/protocols/tileception-dashboard-v1.xml"

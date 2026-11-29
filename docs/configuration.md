@@ -758,8 +758,10 @@ backdrop = "rain"   # "wallpaper" | "rain"
 ```
 
 Tile glyphs then fall in your accent colours, the clock is drawn in the rain as
-large tiles, and the password and notification tiles move to a band along the
-bottom. A wrong password turns the rain the danger colour for a moment. With
+large tiles, and the password goes in a card under it. What came in while you
+were away is a strip under the card, there only when there is something to
+show: the number of notifications, those `[lock] notifications` lets it list,
+and the player. A wrong password turns the rain the danger colour for a moment. With
 `animation_ms = 0`, or `reduce_motion` in the login screen's `greeter.toml`,
 the rain holds still.
 

@@ -129,9 +129,10 @@ const SAFE_VERBS: [&str; 8] = ["tree", "reload", "volume", "mic", "brightness", 
 
 /// `tileception msg <safe verb> ...` and nothing chained onto it, the
 /// update manager's read-only `updates`, `updates history` and the like, the
-/// read-only `tileception home status` and `tileception config set
+/// read-only `tileception home status`, `tileception config set
 /// home.enabled ...`, which only read state or touch Tileception's own
-/// settings.
+/// settings, and `tileception greeter show|get|set ...`, whose changes ask
+/// for an administrator's password themselves.
 fn tileception_command(command: &str) -> bool {
     let command = command.trim();
     if command.contains(['|', ';', '&', '`', '$', '>', '<', '\n', '\r']) {
@@ -146,6 +147,12 @@ fn tileception_command(command: &str) -> bool {
     }
     if command == "tileception home status" {
         return true;
+    }
+    // The login screen's settings: reading them, or a change that only
+    // goes through once an administrator types their password.
+    if let Some(tail) = command.strip_prefix("tileception greeter ") {
+        let words: Vec<&str> = tail.split_whitespace().collect();
+        return matches!(words.as_slice(), ["show" | "path"] | ["get", _] | ["set", _, _, ..]);
     }
     if let Some(tail) = command.strip_prefix("tileception config set ") {
         let mut parts = tail.split_whitespace();
@@ -390,6 +397,10 @@ mod tests {
             "tileception home status",
             "tileception config set home.enabled true",
             "tileception config set home.enabled false",
+            "tileception greeter show",
+            "tileception greeter get users_as",
+            "tileception greeter set per_user.wallpaper_fallback rain",
+            "tileception greeter set motd.text 'Welcome back'",
         ] {
             assert!(auto_choice(Mode::Config, &action("execute", &[], Some(fine)), &choices(), &places).is_some());
         }
@@ -398,6 +409,9 @@ mod tests {
             "tileception home status; rm -rf ~",
             "tileception config set shell.bar waybar",
             "tileception config set home.enabled yes",
+            "tileception greeter write",
+            "tileception greeter set users_as tiles; rm -rf ~",
+            "tileception greeter set users_as $(id)",
         ] {
             assert_eq!(auto_choice(Mode::Config, &action("execute", &[], Some(risky)), &choices(), &places), None);
         }

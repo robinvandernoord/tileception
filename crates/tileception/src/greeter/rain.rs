@@ -133,6 +133,39 @@ pub fn quadrants(mask: u8, cell: Rect) -> Vec<Rect> {
     out
 }
 
+/// Where the clock goes in an area: the area in whole cells of the grid,
+/// the clock's width in its own cells, and how many of the grid's cells
+/// across each of those is.
+struct Fit {
+    left: usize,
+    top: usize,
+    across: usize,
+    down: usize,
+    width: usize,
+    size: usize,
+}
+
+fn fit(characters: &[(u8, [u8; 7])], grid: &Grid, area: Rect) -> Option<Fit> {
+    if characters.is_empty() {
+        return None;
+    }
+    let width: usize = characters.iter().map(|(width, _)| usize::from(*width) + 1).sum::<usize>() - 1;
+    let left = ((area.x - grid.left) / grid.cell).ceil().max(0.0) as usize;
+    let top = ((area.y - grid.top) / grid.cell).ceil().max(0.0) as usize;
+    let right = (((area.right() - grid.left) / grid.cell).floor().max(0.0) as usize).min(grid.cols);
+    let bottom = (((area.bottom() - grid.top) / grid.cell).floor().max(0.0) as usize).min(grid.rows);
+    let (across, down) = (right.saturating_sub(left), bottom.saturating_sub(top));
+    // Each of the clock's cells is a square of the grid's, as big as fits.
+    let size = ((across as f64 * 0.8 / width as f64).min(down as f64 * 0.75 / 7.0)).floor() as usize;
+    (size > 0).then_some(Fit { left, top, across, down, width, size })
+}
+
+/// How tall [`carve`] draws `text` in `area`, in pixels; 0 when it does not fit.
+pub fn clock_height(text: &str, grid: &Grid, area: Rect) -> f64 {
+    let Some(characters) = text.chars().map(character).collect::<Option<Vec<_>>>() else { return 0.0 };
+    fit(&characters, grid, area).map_or(0.0, |fit| (7 * fit.size) as f64 * grid.cell)
+}
+
 /// A character of the clock in cells, seven rows high: its width and, per
 /// row, which cells are on, the leftmost in the highest bit.
 fn character(character: char) -> Option<(u8, [u8; 7])> {
@@ -162,21 +195,7 @@ fn character(character: char) -> Option<(u8, [u8; 7])> {
 /// draw, or it does not fit.
 pub fn carve(text: &str, grid: &Grid, area: Rect) -> Option<Vec<bool>> {
     let characters: Vec<(u8, [u8; 7])> = text.chars().map(character).collect::<Option<_>>()?;
-    if characters.is_empty() {
-        return None;
-    }
-    let width: usize = characters.iter().map(|(width, _)| usize::from(*width) + 1).sum::<usize>() - 1;
-    // The area in whole cells of the grid.
-    let left = ((area.x - grid.left) / grid.cell).ceil().max(0.0) as usize;
-    let top = ((area.y - grid.top) / grid.cell).ceil().max(0.0) as usize;
-    let right = (((area.right() - grid.left) / grid.cell).floor().max(0.0) as usize).min(grid.cols);
-    let bottom = (((area.bottom() - grid.top) / grid.cell).floor().max(0.0) as usize).min(grid.rows);
-    let (across, down) = (right.saturating_sub(left), bottom.saturating_sub(top));
-    // Each of the clock's cells is a square of the grid's, as big as fits.
-    let size = ((across as f64 * 0.8 / width as f64).min(down as f64 * 0.75 / 7.0)).floor() as usize;
-    if size == 0 {
-        return None;
-    }
+    let Fit { left, top, across, down, width, size } = fit(&characters, grid, area)?;
     let first_col = left + (across - width * size) / 2;
     let first_row = top + (down - 7 * size) / 2;
     let mut cells = vec![false; grid.cols * grid.rows];

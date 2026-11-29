@@ -129,6 +129,7 @@ Usage:
   tileception msg <command> [args...]
   tileception msg --help
   tileception config get|set|add <section.key> [value]
+  tileception greeter show|get|set|path [key] [value]
   tileception setup [options]
   tileception pair [<passphrase words...> | --new | --off | --show]
   tileception plugin <id>
@@ -136,7 +137,9 @@ Usage:
 
 Starts the Tileception compositor, or with `msg` controls a running one.
 `config` reads or changes one setting in config.toml, keeping its comments
-(`tileception config --help`). `setup` re-runs desktop and login screen
+(`tileception config --help`); `greeter` does the same for the login
+screen's settings, asking for an administrator's password to change them
+(`tileception greeter --help`). `setup` re-runs desktop and login screen
 setup (`tileception setup --help`). `pair` shows or sets the passphrase
 that lets other computers share this mouse and keyboard
 (`tileception pair --help`). `plugin` serves a bundled plugin over MCP;
@@ -250,6 +253,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if argv.first().map(String::as_str) == Some("home") {
         if let Err(err) = home::run(&argv[1..]) {
             eprintln!("tileception home: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if argv.first().map(String::as_str) == Some("greeter") {
+        if let Err(err) = greeter::edit::run(&argv[1..]) {
+            eprintln!("tileception greeter: {err}");
             std::process::exit(1);
         }
         return Ok(());

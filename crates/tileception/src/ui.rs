@@ -11,7 +11,10 @@ use smithay::input::keyboard::xkb;
 use smithay::{
     backend::{
         allocator::Fourcc,
-        renderer::{element::memory::MemoryRenderBuffer, gles::GlesRenderer},
+        renderer::{
+            element::{Kind, memory::MemoryRenderBuffer, solid::SolidColorRenderElement},
+            gles::GlesRenderer,
+        },
     },
     utils::Transform,
 };
@@ -939,7 +942,22 @@ impl<'a> Painter<'a> {
             return;
         }
         let rect = self.shifted(rect);
-        self.layers.push(crate::render::solid(&rect, colour.alpha(self.alpha).0, self.state.scale));
+        let colour = colour.alpha(self.alpha).0;
+        let Some(shapes) = &self.shapes else {
+            self.layers.push(crate::render::solid(&rect, colour, self.state.scale));
+            return;
+        };
+        let area = crate::render::physical(&rect, self.state.scale);
+        // The same rectangle keeps its id, so it is not drawn again: the
+        // greeter's rain is thousands of them.
+        let id = shapes.solid_id(area, colour);
+        self.layers.push(OutputElement::Solid(SolidColorRenderElement::new(
+            id,
+            area,
+            0usize,
+            colour,
+            Kind::Unspecified,
+        )));
     }
 
     /// A panel background: with frost on, translucent over a blur of what

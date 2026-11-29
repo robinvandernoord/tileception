@@ -5591,6 +5591,12 @@ fn doctor_context(mode: &str) -> String {
          `tileception msg updates history since YYYY-MM-DD` lists what apt updated, installed and removed from \
          that day on, with versions, newest first; use it for questions such as \"what changed since Tuesday?\", \
          working out the date with `date` first. `updates history` alone shows the latest ten transactions.\n\
+         - The login screen (greeter) has its own settings in /etc/tileception/greeter.toml, which belongs to \
+         root: never edit it with the file tools. `tileception greeter show` prints it with comments that \
+         explain every key, `tileception greeter get <key>` reads one, and `tileception greeter set <key> \
+         <value>` changes one (keys such as `users_as` or `per_user.wallpaper_fallback`). A change asks the \
+         user for an administrator's password and is refused if the greeter could not read it; it shows at the \
+         next login screen. greeter.md explains the settings.\n\
          - Every option with its default and an explanation is in {defaults}.\n\
          - Tileception's documentation index is {docs}. Read it to find relevant guides when needed. \
          These guides match this binary and are available without a source checkout.\n\

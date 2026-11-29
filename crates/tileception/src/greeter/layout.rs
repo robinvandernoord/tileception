@@ -84,13 +84,48 @@ pub fn neighbour(placed: &[(Panel, Rect)], from: Panel, dir: Dir) -> Option<Pane
         .map(|(panel, _)| *panel)
 }
 
-/// A lock screen with rain: the area for the clock drawn in the rain, and
-/// the band along the bottom where the tiles go, no wider than they need.
-pub fn rain_lock(area: Rect) -> (Rect, Rect) {
-    let height = (area.h * 0.5).max(area.h.min(400.0));
-    let width = area.w.min(1120.0);
-    let band = Rect::new(area.x + (area.w - width) / 2.0, area.bottom() - height, width, height);
-    (Rect::new(area.x, area.y, area.w, area.h - height), band)
+/// Where things go on a lock screen with rain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RainLock {
+    /// The area the clock is drawn in the rain in, centred in it.
+    pub clock: Rect,
+    /// The login card under the clock.
+    pub login: Rect,
+    /// What happened while away, in a strip under the card, when there is
+    /// anything to show.
+    pub away: Option<Rect>,
+}
+
+/// A lock screen with rain in `area`: the clock, the login card of `login`
+/// size and the away strip `away` high, one above the other, centred
+/// together with as much room above the clock as between it and the card
+/// and below everything. The card and the strip lie on the rain's grid of
+/// `cell` from `origin`, so their edges follow its cells; `clock_height`
+/// says how tall the clock is in an area.
+pub fn rain_lock(
+    area: Rect,
+    origin: (f64, f64),
+    cell: f64,
+    login: (f64, f64),
+    away: Option<f64>,
+    clock_height: impl Fn(Rect) -> f64,
+) -> RainLock {
+    let cell = cell.max(1.0);
+    let cells = |length: f64| (length / cell).ceil() * cell;
+    let on_grid = |position: f64, start: f64| start + ((position - start) / cell).round() * cell;
+    let width = cells(login.0).min(((area.w - 2.0 * cell) / cell).floor().max(1.0) * cell);
+    let login_h = cells(login.1);
+    let away_h = away.map(cells);
+    let below = login_h + away_h.map_or(0.0, |height| cell + height);
+    // Three equal spaces: above the clock, between it and the card, and below.
+    let first = clock_height(Rect::new(area.x, area.y, area.w, (area.h - below).max(0.0)));
+    let space = ((area.h - below - first) / 3.0).max(0.0);
+    let clock = Rect::new(area.x, area.y, area.w, (area.h - below - space).max(0.0));
+    let left = on_grid(area.x + (area.w - width) / 2.0, origin.0);
+    let top = on_grid((area.bottom() - space - below).max(area.y), origin.1);
+    let login = Rect::new(left, top, width, login_h);
+    let away = away_h.map(|height| Rect::new(left, login.bottom() + cell, width, height));
+    RainLock { clock, login, away }
 }
 
 #[cfg(test)]
@@ -124,15 +159,30 @@ mod tests {
     }
 
     #[test]
-    fn rain_leaves_the_top_to_the_clock() {
+    fn rain_centres_the_clock_and_card_together() {
         let area = Rect::new(0.0, 34.0, 1920.0, 1046.0);
-        let (clock, band) = rain_lock(area);
-        assert_eq!((clock.y, clock.bottom()), (34.0, band.y));
-        assert_eq!((band.w, band.bottom()), (1120.0, 1080.0));
-        assert_eq!(band.x, 400.0);
-        // A short screen still gets tiles tall enough to type in.
-        let (clock, band) = rain_lock(Rect::new(0.0, 0.0, 800.0, 600.0));
-        assert_eq!((band.h, band.w, clock.h), (400.0, 800.0, 200.0));
+        let clock = |area: Rect| (area.h * 0.6).min(308.0);
+        let placed = rain_lock(area, (0.0, 0.0), 22.0, (520.0, 230.0), Some(44.0), clock);
+        // On the grid, and as wide and tall as asked in whole cells.
+        for edge in [placed.login.x, placed.login.y, placed.login.w, placed.login.h] {
+            assert_eq!(edge % 22.0, 0.0, "{placed:?}");
+        }
+        assert_eq!((placed.login.w, placed.login.h), (528.0, 242.0));
+        let away = placed.away.expect("a strip");
+        assert_eq!((away.x, away.y, away.w, away.h), (placed.login.x, placed.login.bottom() + 22.0, 528.0, 44.0));
+        // Centred across, and the room above the clock, between and below
+        // is about the same, give or take a cell.
+        assert!((placed.login.x + placed.login.w / 2.0 - 960.0).abs() <= 11.0);
+        let above = (placed.clock.h - 308.0) / 2.0;
+        let between = placed.login.y - (placed.clock.y + above + 308.0);
+        let below = area.bottom() - away.bottom();
+        assert!((above - below).abs() <= 22.0 && (between - below).abs() <= 22.0, "{above} {between} {below}");
+        // Nothing away: the card alone, still on the grid.
+        let alone = rain_lock(area, (0.0, 0.0), 22.0, (520.0, 230.0), None, clock);
+        assert!(alone.away.is_none() && alone.login.y > placed.login.y);
+        // A narrow screen keeps a cell either side.
+        let narrow = rain_lock(Rect::new(0.0, 0.0, 400.0, 800.0), (0.0, 0.0), 12.0, (520.0, 230.0), None, clock);
+        assert!(narrow.login.x >= 0.0 && narrow.login.right() <= 400.0);
     }
 
     #[test]

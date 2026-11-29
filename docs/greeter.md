@@ -69,10 +69,25 @@ login screen or end your graphical session.
 
 ## Settings
 
-Edit `/etc/tileception/greeter.toml` with sudo. The
+The login screen's settings are in `/etc/tileception/greeter.toml`. The
 [commented defaults](../resources/greeter.toml) cover the default session, hidden
 users and sessions, panel layout, clock, theme and keyboard layout. Settings are
 read when the greeter starts.
+
+The file belongs to root. Change a setting with `tileception greeter set`, which
+keeps the file's comments, refuses a value the greeter could not read and asks
+for an administrator's password:
+
+```sh
+tileception greeter set users_as tiles
+tileception greeter set per_user.wallpaper_fallback rain
+tileception greeter get users_as
+```
+
+Keys at the top of the file are given by name, the others as `section.name`.
+`tileception greeter show` prints the file, and `tileception greeter --help`
+lists the commands. The [Wizard](wizard.md) changes these settings the same
+way. Editing the file with sudo works too.
 
 - **People as tiles:** with `users_as = "tiles"`, everyone gets a tile of
   their own instead of a tab, laid out the way Tileception lays out windows.

@@ -15,6 +15,7 @@ mod access;
 mod accounts;
 mod card;
 mod draw;
+pub(crate) mod edit;
 mod greetd;
 pub(crate) mod keymap;
 mod layout;
@@ -1305,10 +1306,12 @@ impl Tileception {
         let area = Rect::new(screen.x, screen.y + draw::BAR_H, screen.w, (screen.h - draw::BAR_H).max(0.0));
         let gap = self.config.file.general.gap.clamp(4.0, 32.0);
         if greeter.rain_clock() {
-            // The clock is in the rain above, so only these two need tiles.
-            let panels =
-                settings::Panels { columns: vec![vec![Panel::Login], vec![Panel::Session]], ratios: vec![1.3, 1.0] };
-            return layout::place(&panels, layout::rain_lock(area).1, gap);
+            // The clock is in the rain above, so only the login card needs a
+            // tile, and what happened while away a strip under it.
+            let placed = self.greeter_rain_lock(greeter);
+            let mut panels = vec![(Panel::Login, placed.login)];
+            panels.extend(placed.away.map(|strip| (Panel::Session, strip)));
+            return panels;
         }
         layout::place(&greeter.file.panels, area, gap)
     }

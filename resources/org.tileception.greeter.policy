@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  Lets `tileception greeter set` write the login screen's settings through
+  pkexec, after an administrator authenticated. The privileged part takes
+  the new file on standard input, checks it as the greeter reads it and
+  writes only /etc/tileception/greeter.toml. Without this policy, pkexec
+  still asks for an administrator, with its generic message.
+-->
+<policyconfig>
+  <vendor>Tileception</vendor>
+  <vendor_url>https://tileception.space</vendor_url>
+
+  <action id="org.tileception.greeter.change">
+    <description>Change the login screen's settings</description>
+    <message>Authentication is required to change the login screen's settings</message>
+    <icon_name>preferences-system</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/tileception</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">greeter</annotate>
+  </action>
+</policyconfig>
