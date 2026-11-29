@@ -5587,6 +5587,12 @@ fn doctor_context(mode: &str) -> String {
          rfkill, switched off). `bluetooth on|off`, `connect|disconnect|forget <name>`, `search` and \
          `pair <name>` act on it. Failed connections show a notification with the reason; sound output follows \
          the sound server (PipeWire/WirePlumber).\n\
+         - When an app's dialog never opens (Save as, Open file, a permission prompt), one possible cause is \
+         the desktop portal's GTK backend not running, if the app asks the portal for it. Check `systemctl --user \
+         status xdg-desktop-portal-gtk`, `journalctl --user -b -u xdg-desktop-portal-gtk` and the log for a \
+         warning about it before changing anything. If it failed, `systemctl --user reset-failed \
+         xdg-desktop-portal-gtk` and `systemctl --user start xdg-desktop-portal-gtk` start it again; once it \
+         runs, have the user try the dialog again. troubleshooting.md explains the causes.\n\
          - Updates: `tileception msg updates` lists what waits (APT, Flatpak, Snap, firmware, uvenv). \
          `tileception msg updates history since YYYY-MM-DD` lists what apt updated, installed and removed from \
          that day on, with versions, newest first; use it for questions such as \"what changed since Tuesday?\", \
