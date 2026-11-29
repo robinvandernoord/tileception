@@ -204,6 +204,23 @@ fn extra_arguments_go_where_files_would() {
         ("bare", "spotify --ozone-platform x11"),
         ("inline", "viewer --file=%f --quiet"),
         ("shell", "sh -c 'STEAM_FRAME_FORCE_CLOSE=1 steam %U'"),
+        ("fish", "fish -c 'steam %U'"),
+        ("apostrophe", "viewer --title=Bob's %f"),
+        ("apostrophes", "viewer --title=Bob's \"Alice's\" %f"),
+        ("zero", "sh -c 'viewer %U' viewer"),
+        ("login", "bash -l -c 'viewer \"%f\"'"),
+        ("single", "sh -c \"viewer '%f'\""),
+        ("script", "sh /opt/run.sh -c %F"),
+        ("positional", "sh -c 'viewer \"$1\" %U' launcher cover.png"),
+        ("pipefail", "bash -o pipefail -c 'app %U'"),
+        ("label", "sh -c \"viewer 'label %U suffix'\""),
+        ("titled", "viewer --title='Two Words' %f"),
+        ("dashdash", "bash -c -- 'viewer %U'"),
+        ("whole", "sh -c '%U'"),
+        ("first", "sh -c 'cd /tmp; %U'"),
+        ("passed", "sh -c 'app \"$@\"' app %F"),
+        ("data", "viewer /tmp/sh %F --quiet"),
+        ("wrapped", "/usr/bin/env A=1 bash -c 'app %U'"),
     ];
     for (id, exec) in entries {
         fixture.write(
@@ -227,8 +244,31 @@ fn extra_arguments_go_where_files_would() {
     assert_eq!(line("chosen"), "spotify --ozone-platform=x11 'two words'");
     assert_eq!(line("bare"), "spotify --ozone-platform x11 'two words'");
     assert_eq!(line("inline"), "viewer --ozone-platform=wayland 'two words' --file= --quiet");
-    // Never in front of the shell's command, where the shell would run them.
+    // With a shell on the line, the files go after every argument: never
+    // in front of or in place of its command line, where the shell would
+    // run one as a command, whatever the options between. An entry that
+    // passes them on itself (`"$@"`) still gets them there.
     assert_eq!(line("shell"), "sh -c 'STEAM_FRAME_FORCE_CLOSE=1 steam ' --ozone-platform=wayland 'two words'");
+    assert_eq!(line("fish"), "fish -c 'steam ' --ozone-platform=wayland 'two words'");
+    assert_eq!(line("zero"), "sh -c 'viewer ' viewer --ozone-platform=wayland 'two words'");
+    assert_eq!(line("positional"), "sh -c 'viewer \"$1\" ' launcher cover.png --ozone-platform=wayland 'two words'");
+    assert_eq!(line("pipefail"), "bash -o pipefail -c 'app ' --ozone-platform=wayland 'two words'");
+    assert_eq!(line("dashdash"), "bash -c -- 'viewer ' --ozone-platform=wayland 'two words'");
+    assert_eq!(line("whole"), "sh -c '' --ozone-platform=wayland 'two words'");
+    assert_eq!(line("first"), "sh -c 'cd /tmp; ' --ozone-platform=wayland 'two words'");
+    // Only the program counts as a shell, also behind `env`: a path that
+    // happens to end in `sh` is an argument like any other.
+    assert_eq!(line("data"), "viewer /tmp/sh --ozone-platform=wayland 'two words' --quiet");
+    assert_eq!(line("wrapped"), "/usr/bin/env A=1 bash -c 'app ' --ozone-platform=wayland 'two words'");
+    assert_eq!(line("passed"), "sh -c 'app \"$@\"' app --ozone-platform=wayland 'two words'");
+    assert_eq!(line("label"), "sh -c 'viewer '\\''label  suffix'\\''' --ozone-platform=wayland 'two words'");
+    assert_eq!(line("titled"), "viewer '--title=Two Words' --ozone-platform=wayland 'two words'");
+    assert_eq!(line("login"), "bash -l -c 'viewer \"\"' --ozone-platform=wayland 'two words'");
+    assert_eq!(line("single"), "sh -c 'viewer '\\'''\\''' --ozone-platform=wayland 'two words'");
+    assert_eq!(line("script"), "sh /opt/run.sh -c '' --ozone-platform=wayland 'two words'");
+    // An apostrophe inside a word, or without a partner, is part of it.
+    assert_eq!(line("apostrophes"), "viewer '--title=Bob'\\''s' 'Alice'\\''s' --ozone-platform=wayland 'two words'");
+    assert_eq!(line("apostrophe"), "viewer '--title=Bob'\\''s' --ozone-platform=wayland 'two words'");
     let app = index.get("native.desktop").unwrap();
     assert_eq!(command_line_with(app, "", &[]), command_line(app, ""));
     assert_eq!(command_line_with(app, "", &["$(boom)".to_owned()]), "spotify '$(boom)'");

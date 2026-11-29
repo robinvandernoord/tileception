@@ -222,6 +222,11 @@ pub(crate) fn exec_line_with_context(
     let args = arguments(value)?;
     let mut cleaned: Vec<String> = Vec::new();
     let mut extra_at = None;
+    // With a shell on the line, as in `sh -c 'steam %U'`, the files go
+    // after every argument. Anywhere else, in front of or in place of the
+    // shell's command line, the shell could run the first one as its
+    // command (`sh -c '%U'`, `bash -c -- 'app %U'`).
+    let mut at_end = false;
     for arg in args {
         if arg == "%i" {
             if let Some((_, _, Some(icon))) = context {
@@ -247,42 +252,56 @@ pub(crate) fn exec_line_with_context(
                 _ => return None,
             }
         }
-        if files && extra_at.is_none() {
+        let shell = runs_shell(&cleaned);
+        if files && extra_at.is_none() && !at_end {
             let at = cleaned.len();
             let marker = at > 0 && matches!(cleaned[at - 1].as_str(), "@@" | "@@u");
-            // A code inside a shell's command, as in `sh -c 'steam %U'`:
-            // the files go after the command, never in front of it, where
-            // the shell would run one as its command.
-            let command = !output.is_empty() && shell_command_follows(&cleaned);
-            extra_at = Some(if command {
-                at + 1
-            } else if marker {
-                at - 1
+            if shell {
+                at_end = true;
             } else {
-                at
-            });
+                extra_at = Some(if marker { at - 1 } else { at });
+            }
         }
-        if !output.is_empty() || !removed {
+        // After a shell's option, an argument emptied of its codes stays,
+        // empty: left out, the next one would move into its place, as
+        // `sh -c '%U'` would take a file for its command.
+        let command = shell && cleaned.last().is_some_and(|before| before.starts_with('-'));
+        if !output.is_empty() || !removed || command {
             cleaned.push(output);
         }
     }
     if cleaned.is_empty() {
         None
     } else {
-        let at = extra_at.unwrap_or(cleaned.len());
+        let at = if at_end { cleaned.len() } else { extra_at.unwrap_or(cleaned.len()) };
         Some((cleaned, at))
     }
 }
 
-/// Whether the next argument after `args` is a shell's command: they end
-/// with an option such as `-c` or `-lc`, after a shell.
-fn shell_command_follows(args: &[String]) -> bool {
-    let Some((option, before)) = args.split_last() else { return false };
-    let command = option.starts_with('-') && !option.starts_with("--") && option.contains('c');
-    command
-        && before.iter().any(|arg| {
-            Path::new(arg).file_name().and_then(|name| name.to_str()).is_some_and(|name| SHELLS.contains(&name))
-        })
+/// Whether the program the arguments start is a shell, which may take a
+/// command line (`sh -c`, `bash -o pipefail -c`, `bash -c --`): the first
+/// one, or the one `env` or `exec` starts. A shell's name elsewhere, as in
+/// `viewer /tmp/sh %F`, is only an argument.
+fn runs_shell(args: &[String]) -> bool {
+    let mut rest = args.iter().skip_while(|arg| arg.as_str() == "exec" || is_assignment(arg));
+    let Some(first) = rest.next() else { return false };
+    if Path::new(first).file_name().is_some_and(|name| name == "env") {
+        return rest.find(|arg| !arg.starts_with('-') && !is_assignment(arg)).is_some_and(|arg| is_shell(arg));
+    }
+    is_shell(first)
+}
+
+fn is_shell(arg: &str) -> bool {
+    Path::new(arg).file_name().and_then(|name| name.to_str()).is_some_and(|name| SHELLS.contains(&name))
+}
+
+/// Whether an apostrophe before `rest` opens quoted text: a partner
+/// follows, and the quote starts the word or ends it.
+fn quotes_from_here(rest: &str, started: bool) -> bool {
+    rest.find('\'').is_some_and(|end| {
+        let after = &rest[end + 1..];
+        !started || after.is_empty() || after.starts_with(char::is_whitespace)
+    })
 }
 
 /// An Exec line's arguments. The specification quotes with double quotes
@@ -296,14 +315,13 @@ fn arguments(value: &str) -> Option<Vec<String>> {
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
         match c {
-            '\'' if !quoted => {
+            // Quoted text starts a word (`sh -c 'steam %U'`) or ends one
+            // (`--title='Two Words'`). An apostrophe inside a word, as in
+            // `--title=Bob's`, or with no partner, is itself: entries relying
+            // on GLib's leniency still start.
+            '\'' if !quoted && quotes_from_here(chars.as_str(), started) => {
                 started = true;
-                loop {
-                    match chars.next()? {
-                        '\'' => break,
-                        c => current.push(c),
-                    }
-                }
+                current.extend(chars.by_ref().take_while(|&c| c != '\''));
             }
             '"' => {
                 quoted = !quoted;
