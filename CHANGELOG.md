@@ -4,6 +4,26 @@ The release notes with screenshots are on [tileception.space/changelog](https://
 
 <!-- next-version-placeholder -->
 
+## v0.27.0 (2026-11-29)
+
+### Features
+* **outputs:** mirror one screen on another, for a projector or presentation
+* **lock:** add a digital rain backdrop to the lock and login screens
+* **greeter:** change login screen settings with `tileception greeter`
+* **input:** let wheel bindings send a key or a longer scroll
+* **split:** let floating windows reach over neighbouring areas
+* **tray:** scroll over a tray icon to control its app
+* **pointer:** grow the cursor when you shake it
+* **dashboard:** show up to 64 cards per plugin
+
+### Fixes
+* **outputs:** recover screens after sleep and hotplug, and keep their layout
+* **apps:** handle apps whose desktop entry starts them through a shell, such as Steam
+
+### Performance
+* **wallpaper:** load wallpapers in the background, per screen
+* **lock:** stop redrawing a still lock screen at every refresh
+
 ## v0.26.0 (2026-11-22)
 
 ### Features
