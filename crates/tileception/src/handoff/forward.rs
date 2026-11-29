@@ -27,6 +27,17 @@ const XKB_OFFSET: u32 = 8;
 /// How far the pointer pushes past a shared edge before it crosses, so a
 /// small nudge right after arriving does not send input straight back.
 const RESIST: f64 = 8.0;
+/// The most one scroll from another machine moves, in pixels and in
+/// 120ths of a notch: far past a real flick, small enough that nothing
+/// handling one (a binding, a tray item, a program) is flooded by it.
+const MAX_SCROLL: f64 = 5000.0;
+const MAX_SCROLL_V120: f64 = 120.0 * 50.0;
+
+/// A scroll amount from another machine, kept within `max`; one that is no
+/// number is left out.
+fn bounded(amount: Option<f64>, max: f64) -> Option<f64> {
+    amount.filter(|amount| amount.is_finite()).map(|amount| amount.clamp(-max, max))
+}
 
 /// How this machine's input comes back.
 pub(crate) enum Back {
@@ -412,10 +423,10 @@ impl Tileception {
         let input = AxisInput {
             source: if scroll.finger { AxisSource::Finger } else { AxisSource::Wheel },
             time: self.input_time(),
-            horizontal: scroll.horizontal,
-            vertical: scroll.vertical,
-            horizontal_v120: scroll.horizontal_v120,
-            vertical_v120: scroll.vertical_v120,
+            horizontal: bounded(scroll.horizontal, MAX_SCROLL),
+            vertical: bounded(scroll.vertical, MAX_SCROLL),
+            horizontal_v120: bounded(scroll.horizontal_v120, MAX_SCROLL_V120),
+            vertical_v120: bounded(scroll.vertical_v120, MAX_SCROLL_V120),
         };
         self.on_axis(&input);
         self.schedule_render();

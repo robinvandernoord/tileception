@@ -69,10 +69,25 @@ login screen or end your graphical session.
 
 ## Settings
 
-Edit `/etc/tileception/greeter.toml` with sudo. The
+The login screen's settings are in `/etc/tileception/greeter.toml`. The
 [commented defaults](../resources/greeter.toml) cover the default session, hidden
 users and sessions, panel layout, clock, theme and keyboard layout. Settings are
 read when the greeter starts.
+
+The file belongs to root. Change a setting with `tileception greeter set`, which
+keeps the file's comments, refuses a value the greeter could not read and asks
+for an administrator's password:
+
+```sh
+tileception greeter set users_as tiles
+tileception greeter set per_user.wallpaper_fallback rain
+tileception greeter get users_as
+```
+
+Keys at the top of the file are given by name, the others as `section.name`.
+`tileception greeter show` prints the file, and `tileception greeter --help`
+lists the commands. The [Wizard](wizard.md) changes these settings the same
+way. Editing the file with sudo works too.
 
 - **People as tiles:** with `users_as = "tiles"`, everyone gets a tile of
   their own instead of a tab, laid out the way Tileception lays out windows.
@@ -82,6 +97,14 @@ read when the greeter starts.
   person's login name and shows the wallpaper their Tileception session
   shares, or else their accent colour (`wallpaper_fallback`). When the stack
   is full, it shows the people nearest the selected one.
+- **Rain:** `wallpaper_fallback = "rain"` in `[per_user]` puts falling tile
+  glyphs behind the tiles, coloured from the selected person's accent: the
+  accent at the head of each stream, its end colour in the tail. They turn the
+  danger colour for a moment after a wrong password. A shared wallpaper still
+  covers the rain, so set `wallpaper = false` to show it for everyone. With
+  reduced motion it holds still, and high contrast leaves it out. A locked
+  session can have rain too, with `backdrop = "rain"` in its
+  [`[lock]`](configuration.md#lock-screen-backdrop).
 - **Message panel:** add `motd` to `[panels] columns` to show a message to
   everyone who logs in. Set its `title` and `text` in `[motd]`, or point `file` at
   a file such as `/etc/motd`.

@@ -11,7 +11,10 @@ use smithay::input::keyboard::xkb;
 use smithay::{
     backend::{
         allocator::Fourcc,
-        renderer::{element::memory::MemoryRenderBuffer, gles::GlesRenderer},
+        renderer::{
+            element::{Kind, memory::MemoryRenderBuffer, solid::SolidColorRenderElement},
+            gles::GlesRenderer,
+        },
     },
     utils::Transform,
 };
@@ -932,6 +935,31 @@ impl<'a> Painter<'a> {
         self.shape(rect, Shape::filled(colour, radius));
     }
 
+    /// A plain rectangle, without rounding or a border: cheaper than
+    /// [`Painter::fill`] where thousands are drawn, as in the greeter's rain.
+    pub fn solid(&mut self, rect: Rect, colour: Colour) {
+        if self.alpha <= 0.0 {
+            return;
+        }
+        let rect = self.shifted(rect);
+        let colour = colour.alpha(self.alpha).0;
+        let Some(shapes) = &self.shapes else {
+            self.layers.push(crate::render::solid(&rect, colour, self.state.scale));
+            return;
+        };
+        let area = crate::render::physical(&rect, self.state.scale);
+        // The same rectangle keeps its id, so it is not drawn again: the
+        // greeter's rain is thousands of them.
+        let id = shapes.solid_id(area, colour);
+        self.layers.push(OutputElement::Solid(SolidColorRenderElement::new(
+            id,
+            area,
+            0usize,
+            colour,
+            Kind::Unspecified,
+        )));
+    }
+
     /// A panel background: with frost on, translucent over a blur of what
     /// is behind it.
     pub fn frosted(&mut self, rect: Rect, shape: Shape) {
@@ -1087,8 +1115,7 @@ impl<'a> Painter<'a> {
         self.state
             .text
             .borrow_mut()
-            .styled(label, font, style.size, style.colour, max_width.max(1.0) as f32, style.weight, style.lines)
-            .map(|rendered| (rendered.width, rendered.height))
+            .styled_size(label, font, style.size, style.colour, max_width.max(1.0) as f32, style.weight, style.lines)
             .unwrap_or((0.0, 0.0))
     }
 

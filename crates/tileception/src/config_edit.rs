@@ -534,7 +534,7 @@ fn defaults() -> DocumentMut {
 }
 
 /// Strings print bare, so scripts can compare them; anything else prints as TOML.
-fn show(value: &Value) -> String {
+pub(crate) fn show(value: &Value) -> String {
     match value.as_str() {
         Some(text) => text.to_string(),
         None => value.clone().decorated("", "").to_string(),
@@ -568,7 +568,7 @@ fn get(doc: &DocumentMut, key: &str) -> Result<String, String> {
 /// decides which the setting supports. When neither says (a default that is
 /// only a comment), true, false, numbers and lists are taken as such and
 /// anything else as a string; validation catches a wrong guess.
-fn typed(like: Option<&Value>, text: &str, key: &str) -> Result<Value, String> {
+pub(crate) fn typed(like: Option<&Value>, text: &str, key: &str) -> Result<Value, String> {
     let parse = |what: &str| -> Result<Value, String> {
         let value: Value = text.parse().map_err(|_| format!("{key} takes {what}, not {text:?}"))?;
         Ok(value)
@@ -595,7 +595,7 @@ fn typed(like: Option<&Value>, text: &str, key: &str) -> Result<Value, String> {
 }
 
 /// The section's table, made when the file has none.
-fn table<'a>(doc: &'a mut DocumentMut, section: &str) -> Result<&'a mut toml_edit::Table, String> {
+pub(crate) fn table<'a>(doc: &'a mut DocumentMut, section: &str) -> Result<&'a mut toml_edit::Table, String> {
     let item = doc.entry(section).or_insert_with(|| Item::Table(toml_edit::Table::new()));
     // `theme = { radius = 12 }` takes a setting as `[theme]` does.
     if let Some(inline) = item.as_inline_table() {
