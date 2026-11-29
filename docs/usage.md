@@ -40,10 +40,13 @@ category sidebar scrolls independently; move the pointer over it to scroll.
 ### Display Settings
 
 Open **Displays** to arrange screens, choose resolution and refresh rate,
-rotate or mirror a screen, change its scale, or split it into workspace areas.
-Disabled connected screens stay in the list so you can enable them again.
-At least one connected screen must remain enabled. Rotation labels follow
-Wayland's counterclockwise convention; mirroring happens before rotation.
+rotate or flip a screen (**Rotation and flip**), change its scale, or split it
+into workspace areas. Use **Mirror** to make a screen show another one instead
+of a desktop of its own, for example on a projector (see
+[Mirroring a screen](configuration.md#mirroring-a-screen)). Disabled connected
+screens stay in the list so you can enable them again. At least one connected
+screen must remain enabled. Rotation labels follow Wayland's counterclockwise
+convention; flipping happens before rotation.
 
 **Apply changes** previews display changes for 15 seconds without saving the
 configuration. Choose **Keep changes** to save, or **Revert** to restore the
@@ -487,11 +490,13 @@ desktop by default.
 The built-in bar shows application tray icons. Left-click an icon to activate
 the application, or right-click for its menu. Some applications use left-click
 to open their menu too. Middle-click invokes the application's secondary action,
-if it provides one.
+if it provides one. Scrolling vertically over an icon sends scroll steps to the
+application; smooth scrolling adds up until it reaches a whole step.
 
 When there are more icons than fit, click **…** to see the remaining applications.
-Left-click and right-click work in this list too. Scroll longer lists and menus;
-click outside to close them.
+Left-click and right-click work in this list too, and vertical scrolling over an
+entry reaches its application when the list fits without scrolling. Longer lists
+and menus scroll instead; click outside to close them.
 
 By default, the bar has three tray slots, including the overflow button. Change
 the limit in the [tray settings](configuration.md#system-tray).
