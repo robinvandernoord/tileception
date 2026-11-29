@@ -618,6 +618,7 @@ impl Tileception {
     fn remove_gpu(&mut self, device_id: libc::dev_t) {
         self.cancel_output_preview();
         let Some(mut udev) = self.udev.take() else { return };
+        let mut ending = false;
         if let Some(index) = udev.gpus.iter().position(|gpu| gpu.node.dev_id() == device_id) {
             let gpu = udev.gpus.remove(index);
             for mut lit in gpu.surfaces {
@@ -630,9 +631,15 @@ impl Tileception {
             if index == 0 {
                 tracing::error!("primary rendering GPU removed; ending the session");
                 self.loop_signal.stop();
+                ending = true;
             }
         }
         self.udev = Some(udev);
+        // Settled as for an unplugged screen: one that mirrored a screen on
+        // the removed GPU gets a desktop of its own again.
+        if !ending && let Err(error) = self.configure_outputs() {
+            tracing::error!("output configuration rejected; retaining connected displays: {error}");
+        }
         self.schedule_render();
     }
 

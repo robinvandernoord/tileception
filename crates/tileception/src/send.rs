@@ -12,7 +12,7 @@ use smithay::{
     utils::SERIAL_COUNTER,
 };
 
-use crate::{Tileception, inject::Keys, input::AxisInput};
+use crate::{Tileception, input::AxisInput};
 
 /// A wheel notch, in the pixels a wheel reports for one.
 const NOTCH: f64 = 15.0;
@@ -70,7 +70,7 @@ impl Tileception {
             return Err("no window has the keyboard".into());
         }
         let layout = keyboard.modifier_state().serialized.layout_effective;
-        let keys = Keys::new(&self.config.file.keyboard).ok_or("no keymap")?;
+        let keys = self.config_keys().ok_or("no keymap")?;
         // Only keys typed without Shift or AltGr: those would need modifiers.
         let (code, _) = keys.locate(keysym(key), layout, 1).ok_or_else(|| format!("no key gives {key:?}"))?;
         if keyboard.pressed_keys().contains(&code) {

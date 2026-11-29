@@ -599,6 +599,16 @@ impl Tileception {
         }
     }
 
+    /// The keymap of `[keyboard]`, compiled once and again only when the
+    /// keyboard settings change: compiling one takes milliseconds.
+    pub(crate) fn config_keys(&mut self) -> Option<&Keys> {
+        let names = self.config.file.keyboard.names();
+        if self.typing.keys.as_ref().is_none_or(|(compiled, _)| *compiled != names) {
+            self.typing.keys = Keys::new(&self.config.file.keyboard).map(|keys| (names, keys));
+        }
+        self.typing.keys.as_ref().map(|(_, keys)| keys)
+    }
+
     /// The keys that type `sym` in the active layout.
     fn chord_for(&mut self, sym: xkb::Keysym) -> Option<Vec<Keycode>> {
         // Its keys are this machine's own, typed with its own layout.
@@ -606,11 +616,7 @@ impl Tileception {
         let keyboard = self.seat.get_keyboard()?;
         let layout =
             keyboard.with_xkb_state(self, |context| context.xkb().lock().map(|xkb| xkb.active_layout().0).unwrap_or(0));
-        let names = self.config.file.keyboard.names();
-        if self.typing.keys.as_ref().is_none_or(|(compiled, _)| *compiled != names) {
-            self.typing.keys = Keys::new(&self.config.file.keyboard).map(|keys| (names, keys));
-        }
-        let (_, keys) = self.typing.keys.as_ref()?;
+        let keys = self.config_keys()?;
         let (code, level) = keys.locate(sym, layout, 4)?;
         chord(keys, code, level, layout)
     }

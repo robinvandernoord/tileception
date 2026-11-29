@@ -12,7 +12,10 @@
 //! programs are paced by one screen. (`mirror` is not this: it hands frames
 //! to a screen on another GPU.)
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use smithay::{
     backend::renderer::{
@@ -32,6 +35,10 @@ pub struct Mirroring {
     pub(crate) sources: BTreeMap<String, Output>,
     /// Each source's last frame, by the source's name.
     frames: BTreeMap<String, Frame>,
+    /// The sources whose last frame was drawn while the session was locked.
+    /// While locked, a mirror shows only those, so a frame from before the
+    /// lock never reaches it, nor a screenshot of it.
+    locked: BTreeSet<String>,
     /// Screenshots of mirrors, taken when the mirror is next drawn.
     captures: Vec<Capture>,
 }
@@ -47,6 +54,8 @@ impl Mirroring {
     pub(crate) fn tidy(&mut self) {
         let sources = &self.sources;
         self.frames.retain(|name, _| sources.values().any(|source| source.name() == *name));
+        let frames = &self.frames;
+        self.locked.retain(|name| frames.contains_key(name));
     }
 
     /// Gives up a screenshot whose command timed out. Returns how many.
@@ -109,6 +118,9 @@ impl Tileception {
         let (width, height) = self.output_pixels();
         let size: Size<i32, Physical> = (width, height).into();
         let clear = self.clear_colour();
+        let locked = self.is_locked();
+        // Until it is drawn again below, the frame is not one to show locked.
+        self.outputs.mirroring.locked.remove(&name);
         let frames = &mut self.outputs.mirroring.frames;
         if frames.get(&name).is_none_or(|frame| frame.size != size) {
             match Frame::new(renderer, size) {
@@ -128,20 +140,27 @@ impl Tileception {
             tracing::warn!("cannot mirror {name}: {error}");
             // Its texture may hold half a frame: start afresh next time.
             frames.remove(&name);
+            return;
+        }
+        if locked {
+            self.outputs.mirroring.locked.insert(name);
         }
     }
 
-    /// What a mirroring screen shows, topmost first: its source's last
-    /// frame, scaled to fit, on black. Only black before the source drew.
+    /// What a mirroring screen shows: its source's last frame, scaled to
+    /// fit, drawn on black (the clear colour of every caller). Nothing
+    /// before the source drew, and nothing while locked until the source
+    /// drew a locked frame. No black element is made here: a new one each
+    /// frame would count as a change and keep an idle mirror redrawing.
     pub(crate) fn mirror_elements(&self, mirror: &Output) -> Vec<OutputElement> {
         let target = pixels_of(mirror);
-        let black = crate::render::solid(
-            &Rect::new(0.0, 0.0, f64::from(target.0), f64::from(target.1)),
-            [0.0, 0.0, 0.0, 1.0],
-            1.0,
-        );
-        let frame = self.mirror_source(mirror).and_then(|source| self.outputs.mirroring.frames.get(&source.name()));
-        let Some(frame) = frame else { return vec![black] };
+        let mirroring = &self.outputs.mirroring;
+        let frame = self
+            .mirror_source(mirror)
+            .map(Output::name)
+            .filter(|source| !self.is_locked() || mirroring.locked.contains(source))
+            .and_then(|source| mirroring.frames.get(&source));
+        let Some(frame) = frame else { return Vec::new() };
         let placed = letterbox((frame.size.w, frame.size.h), target);
         let shown = TextureRenderElement::from_texture_render_buffer(
             (f64::from(placed.loc.x), f64::from(placed.loc.y)),
@@ -153,7 +172,7 @@ impl Tileception {
             Some(Size::from((placed.size.w, placed.size.h))),
             Kind::Unspecified,
         );
-        vec![OutputElement::Texture(shown), black]
+        vec![OutputElement::Texture(shown)]
     }
 
     /// Where a touch at `position` (0 to 1 across the panel) on a mirroring
