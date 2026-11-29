@@ -10,6 +10,9 @@
 #   shot_held <instance> <keys> <ms> <after-ms> [name]
 #                                 hold keys for <ms> and take the shot
 #                                 <after-ms> into the hold
+#   clip <instance> <seconds> [name]
+#                                 screenshots for <seconds>, published as
+#                                 a looping GIF named like a shot
 #
 # Every instance gets a fresh config and state, so nothing of yours is read
 # or changed, and every msg names its own socket. Its launcher sees only a few
@@ -94,4 +97,23 @@ shot_held() {
     sleep "$(awk -v ms="$delay" 'BEGIN { print ms / 1000 }')"
     shot "$name" "$label"
     wait "$held"
+}
+
+clip() {
+    local name=$1 seconds=$2 label=${3:+-$3}
+    local dir=$SHOTS/$SCENE$label-$ROLE.frames count=0 end file
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    end=$(($(date +%s%N) + seconds * 1000000000))
+    # One frame after the other, as fast as the instance draws them (about
+    # 13 a second), each noted with the time its reply came: the GIF shows
+    # every frame for as long as it took to get the next.
+    while [ "$(date +%s%N)" -lt $end ]; do
+        printf -v file '%s/%04d.png' "$dir" "$count"
+        TILECEPTION_SOCKET=${SOCKET[$name]} "$BIN" msg screenshot "$file" >/dev/null
+        echo "$file $(date +%s.%N)" >>"$dir/times"
+        count=$((count + 1))
+    done
+    # The replies come before the files are written.
+    sleep 2
 }

@@ -1,0 +1,89 @@
+version = "0.27.0"
+date = 2026-11-29
+lede = "The lock screen and login screen can show digital rain, and one screen can mirror another for presentations. Shaking the mouse can make the pointer grow, and the mouse wheel can be bound to keys such as Page Down."
+
+[[features]]
+area = "lock"
+title = "The lock screen and login screen can show digital rain"
+text = "Set `backdrop = \"rain\"` under `[lock]` in `config.toml` to replace the dimmed wallpaper with tile glyphs falling in your accent colours. The clock is drawn in the rain, with the password card below it. Under the card, a strip shows notifications and the media player when there are any. A wrong password turns the rain the danger colour for a moment. With `animation_ms = 0`, the rain holds still. The login screen can have rain too, coloured from the selected person's accent: set `per_user.wallpaper_fallback` to `rain` in `greeter.toml`, and `per_user.wallpaper` to `false` so a shared wallpaper doesn't cover it."
+
+[features.media]
+kind = "image"
+src = "lock-rain-after.gif"
+alt = "A locked screen with green tile glyphs falling in columns, the time drawn in large tiles, and a password card below it"
+caption = "The lock screen with `backdrop = \"rain\"`. The clock is drawn in the rain, and the password card sits under it."
+
+[[features]]
+area = "outputs"
+issue = 111
+title = "A screen can mirror another one"
+text = "For a presentation on a projector or TV, open Displays in Settings and choose **Mirror** for the screen that should show another one, or set `mirror = \"eDP-1\"` under `[outputs.\"HDMI-A-1\"]`. The mirror shows everything, pointer and lock screen included, scaled to fit with black bars where the shapes differ. Windows on the mirror move to your other screens, and the pointer never goes onto it. While the mirrored screen is off or unplugged, the mirror becomes a desktop of its own again. The option that flips a screen is now called **Rotation and flip**."
+
+[features.media]
+kind = "image"
+src = "mirror-after.jpg"
+alt = "The Displays page in Settings with the screen headless-2 selected and its Mirror menu set to Mirror of headless"
+caption = "Displays in Settings. The second screen, headless-2, is set to mirror the first, so the map shows only one desktop."
+
+[[features]]
+area = "pointer"
+title = "Shake the mouse to find the pointer"
+text = "With `shake_to_find = true` under `[pointer]` in `config.toml`, shaking the mouse makes the pointer grow so you can see where it is. It is off by default."
+
+[features.media]
+kind = "image"
+src = "shake-after.jpg"
+alt = "A desktop with three windows and a mouse pointer drawn many times its usual size"
+caption = "The pointer while the mouse is being shaken, with `shake_to_find = true`."
+
+[[features]]
+area = "input"
+issue = 110
+title = "The mouse wheel can press keys or scroll further"
+text = "Two new commands for `[binds]` in `config.toml` let a wheel binding press a key or scroll further: `\"Alt+WheelDown\" = \"send-key Page_Down\"` presses Page Down in the focused window, and `\"Ctrl+Shift+WheelDown\" = \"send-scroll 5\"` scrolls five notches at once. The window does not see the held modifiers, so Shift does not extend a selection. Binding one direction leaves the other scrolling normally. Many programs scroll sideways with Shift and the wheel, so binding `Shift+WheelDown` takes that away from them."
+
+[[features]]
+area = "tray"
+issue = 112
+title = "Scrolling over a tray icon reaches the app"
+text = "Scrolling up or down over a tray icon now sends the scroll to its app, so tray icons that react to the wheel work, such as Variety's for switching wallpapers. This also works in the list behind **...** when that list is short enough not to scroll itself."
+
+[[features]]
+area = "split"
+title = "Floating windows can reach over the area beside them"
+text = "On a split screen, a floating window can now hang over the neighbouring area instead of being squeezed inside its own. It belongs to the area the pointer was in when you let go, and clicking it makes that area active. It stays where you put it when an area's width changes."
+
+[[features]]
+area = "greeter"
+title = "Change login screen settings with `tileception greeter set`"
+text = "`tileception greeter set users_as tiles` changes a setting in `/etc/tileception/greeter.toml` after asking for an administrator's password. It keeps the file's comments and refuses values the login screen can't read. `tileception greeter show` prints the file, and `tileception greeter set per_user.wallpaper_fallback rain` puts the rain on the login screen."
+
+[[features]]
+area = "dashboard"
+title = "Plugins can put more cards on the dashboard"
+text = "Each plugin can now show up to 64 cards on the dashboard, where it was limited to six items before. Pictures and plugin-drawn surfaces stay limited to six per plugin, because each one takes up memory."
+
+[[features]]
+area = "ui"
+title = "Clearer messages"
+text = "Many notifications, errors and labels are reworded to say plainly what happened and what to do, for example in Bluetooth, Updates, screen recording and Settings. A Bluetooth device that does not answer now reports \"Device didn't respond. Make sure it's turned on and nearby.\""
+
+[[fixes]]
+area = "outputs"
+text = "When saved screen positions overlap or leave a gap, for example after changing a screen's scale or resolution, the screens are now placed edge to edge in their saved order: stacked if they were stacked, otherwise in a row."
+
+[[fixes]]
+area = "apps"
+text = "With Steam installed, fullscreen programs started from the launcher no longer turn on game mode, because Tileception no longer takes the shell that starts them for Steam."
+
+[[fixes]]
+area = "apps"
+text = "Options from `[launch_args]` and files opened from the launcher now reach apps whose desktop entry starts through a shell, such as Steam, instead of ending up inside the shell's command."
+
+[[fixes]]
+area = "wallpaper"
+text = "The desktop keeps responding while a wallpaper loads, and reloading `config.toml` no longer loads the same wallpaper again."
+
+[[fixes]]
+area = "render"
+text = "A lock screen where nothing changes is no longer drawn again at every screen refresh."

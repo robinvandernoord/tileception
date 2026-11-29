@@ -2,7 +2,7 @@
 # Takes a release's changelog screenshots by running its scenes in headless
 # Tileceptions: once with this release and, for before/after pairs, once with
 # the release before it. The pictures go to
-# website/public/changelog/v<version>/ as JPEGs.
+# website/public/changelog/v<version>/ as JPEGs, and clips as GIFs.
 #
 #   scripts/changelog/shoot.sh 0.19.0            every scene of 0.19.0
 #   scripts/changelog/shoot.sh 0.19.0 desk       only scenes/v0.19.0/desk.sh
@@ -62,7 +62,7 @@ run() {
     local scene=$1 role=$2 bin=$3 name
     name=$(basename "$scene" .sh)
     echo "== $name ($role, $("$bin" --version))" >&2
-    rm -f "$WORK/$name"-*"-$role.png" "$WORK/$name-$role.png"
+    rm -rf "$WORK/$name"-*"-$role".{png,frames} "$WORK/$name-$role".{png,frames}
     if ! (
         export ROOT VERSION PREVIOUS ROLE=$role SCENE=$name SHOTS=$WORK
         export TILECEPTION_BIN=$bin PROMO_OUT=$ROOT/target/changelog/run
@@ -88,14 +88,29 @@ for scene in "${scenes[@]}"; do
     fi
 done
 
-# Publish what these scenes took, 1600 pixels wide; pictures of scenes
-# from earlier runs stay unpublished.
+# Publish what these scenes took: pictures 1600 pixels wide, clips as GIFs
+# 960 wide that show each frame until the next one came, with one palette of
+# 48 colours for the whole clip and no dithering, which keeps a few seconds
+# of a full screen near 2 MB. Pictures of scenes from earlier runs stay
+# unpublished.
 for scene in "${scenes[@]}"; do
     name=$(basename "$scene" .sh)
     for png in "$WORK/$name"-*.png; do
         [ -e "$png" ] || continue
         ffmpeg -v error -y -i "$png" -vf scale=1600:-2 -q:v 3 "$PUBLISH/$(basename "$png" .png).jpg"
         echo "${PUBLISH#"$ROOT"/}/$(basename "$png" .png).jpg"
+    done
+    for frames in "$WORK/$name"-*.frames; do
+        [ -d "$frames" ] || continue
+        gif=$PUBLISH/$(basename "$frames" .frames).gif
+        awk 'NR > 1 { printf "file \x27%s\x27\nduration %.3f\n", file, $2 - at }
+             { file = $1; at = $2 }
+             END { printf "file \x27%s\x27\nduration 0.075\nfile \x27%s\x27\n", file, file }' \
+            "$frames/times" >"$frames/list"
+        ffmpeg -v error -y -f concat -safe 0 -i "$frames/list" -fps_mode vfr -filter_complex \
+            'scale=960:-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff:max_colors=48[p];[b][p]paletteuse=dither=none:diff_mode=rectangle' \
+            -loop 0 "$gif"
+        echo "${gif#"$ROOT"/}"
     done
 done
 

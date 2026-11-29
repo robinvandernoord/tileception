@@ -85,6 +85,49 @@
   height: auto;
   display: block;
 }
+.media > img,
+.media > video {
+  cursor: zoom-in;
+}
+.media > img:focus-visible,
+.media > video:focus-visible {
+  outline: 3px solid var(--blue);
+  outline-offset: -3px;
+}
+/* The enlarged picture, from changelog.js. */
+.cl-zoom {
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: var(--rule);
+  border: 0;
+  background: transparent;
+  cursor: zoom-out;
+  place-items: center;
+}
+.cl-zoom[open] {
+  display: grid;
+}
+.cl-zoom::backdrop {
+  background: rgba(18, 18, 18, 0.88);
+}
+/* As large as fits, also past the picture's own size: --aspect, from the
+   script, is its width over its height. */
+.cl-zoom img,
+.cl-zoom video {
+  display: block;
+  box-sizing: border-box;
+  width: min(100%, (100vh - 2 * var(--rule)) * var(--aspect, 1.6));
+  max-height: 100%;
+  height: auto;
+  border: 3px solid var(--canvas);
+  background: #111;
+}
+html:has(.cl-zoom[open]) {
+  overflow: hidden;
+}
 .cl-page code {
   overflow-wrap: anywhere;
 }

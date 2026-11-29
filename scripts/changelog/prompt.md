@@ -150,6 +150,10 @@ pass it to `start`.
   side shows.
 - Something new in {version} has no "before": give the scene a line
   `# shots: after` and use `kind = "image"` with `<name>-after.jpg`.
+- Something that moves by itself, such as an animation, can be a clip
+  instead: `clip <instance> <seconds>` takes it in place of `shot`, and the
+  TOML refers to `<name>-after.gif` with `kind = "image"`. Keep it to a few
+  seconds; a GIF of the full screen costs about half a megabyte a second.
 
 A picture must make sense to a reader who skips the caption. A change that
 happens over time, such as a file being reloaded, rarely shows in a still:

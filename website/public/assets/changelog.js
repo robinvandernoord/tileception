@@ -37,3 +37,47 @@ for (const $compare of document.querySelectorAll(".compare")) {
     set_split(now + steps[event.key]);
   });
 }
+
+// A click on a picture or clip shows it as large as the window allows, over
+// a dimmed page. A click anywhere or Escape closes it. Before/after pictures
+// keep their clicks for the divider.
+const $zoom = document.createElement("dialog");
+$zoom.className = "cl-zoom";
+$zoom.setAttribute("aria-label", "Enlarged picture");
+document.body.append($zoom);
+$zoom.addEventListener("click", () => $zoom.close());
+$zoom.addEventListener("close", () => $zoom.replaceChildren());
+
+function enlarge($media) {
+  const $large = $media.cloneNode(false);
+  $large.removeAttribute("loading");
+  $large.removeAttribute("tabindex");
+  $large.removeAttribute("role");
+  let width = $media.naturalWidth;
+  let height = $media.naturalHeight;
+  if ($large instanceof HTMLVideoElement) {
+    $large.autoplay = true;
+    $large.muted = true;
+    width = $media.videoWidth;
+    height = $media.videoHeight;
+  }
+  if (width && height) {
+    $large.style.setProperty("--aspect", String(width / height));
+  }
+  $zoom.replaceChildren($large);
+  $zoom.showModal();
+}
+
+for (const $media of document.querySelectorAll(".media > img, .media > video")) {
+  $media.tabIndex = 0;
+  $media.setAttribute("role", "button");
+  $media.setAttribute("aria-haspopup", "dialog");
+  $media.addEventListener("click", () => enlarge($media));
+  $media.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") {
+      return;
+    }
+    event.preventDefault();
+    enlarge($media);
+  });
+}
