@@ -78,6 +78,39 @@ See the [configuration guide](configuration.md) for examples.
 Autostart changes take effect on the next startup. External tools such as
 Waybar have their own config files.
 
+## A dialog never opens
+
+When an app asks for a file chooser (Save as, Open file) or a permission
+prompt and no dialog appears, the app may be waiting for it, its window
+blocked. Many apps, browsers among them, ask the desktop portal for these
+dialogs, and the portal hands them to its GTK backend,
+`xdg-desktop-portal-gtk`. When that backend does not run, nothing tells the
+app, and later dialogs do not open either. It is one possible cause, so check
+it first:
+
+```sh
+systemctl --user status xdg-desktop-portal-gtk
+journalctl --user -b -u xdg-desktop-portal-gtk
+```
+
+Tileception starts the backend at every login and writes a warning to its
+[log](#find-the-logs) when it does not start. If it failed, start it again:
+
+```sh
+systemctl --user reset-failed xdg-desktop-portal-gtk
+systemctl --user start xdg-desktop-portal-gtk
+```
+
+Once it runs, try the dialog again. If the app still does not respond, close
+or end it and open it again.
+
+`cannot open display` in the journal means the backend could not reach the
+session's display. It happens when it was started before the session told
+systemd its display, for example while your systemd user manager keeps running
+without a login (`loginctl show-user "$USER" -p Linger`). If it still says so
+after a start in a running session, compare `systemctl --user
+show-environment` with the `WAYLAND_DISPLAY` in a terminal of the session.
+
 ## Recover from a stuck session
 
 ### Switch to a text console
