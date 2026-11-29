@@ -655,6 +655,9 @@ impl Tileception {
     pub fn add_output(&mut self, output: Output) {
         self.outputs.connected.insert(output.name(), output.clone());
         if self.output.is_none() {
+            // A picture still loading for the screen that went is dropped
+            // when it arrives: this one loads its own.
+            self.wallpaper.forget_loading();
             self.output = Some(output.clone());
             self.outputs.active = Some(output);
             self.apply_split();
@@ -1024,15 +1027,58 @@ impl Tileception {
     pub(crate) fn float_area_at(&self, point: tileception_core::Point) -> Option<usize> {
         let areas = self.split()?;
         let covers = |world: &World| {
-            world
-                .tree()
-                .floats()
-                .iter()
-                .any(|window| world.float_rect(*window).is_some_and(|rect| rect.contains(point)))
+            world.tree().floats().iter().any(|window| {
+                world.float_rect(*window).is_some_and(|rect| {
+                    rect.contains(point) || (!world.in_overview() && self.float_reaches(*window, rect, point))
+                })
+            })
         };
         let mut worlds = self.area_worlds();
         worlds.sort_by_key(|(index, _)| *index != areas.context);
         worlds.into_iter().find(|(_, world)| covers(world)).map(|(index, _)| index)
+    }
+
+    /// Whether a floating window at `rect`, or one of its menus, is over
+    /// `point`. Menus may reach past the window into the area beside its
+    /// own, and clicks on them belong to the window's area. The window is
+    /// drawn as `drawn_windows` draws a floating one: fitted into `rect`
+    /// without enlarging, in its middle. Menus count only where the window
+    /// takes input, as there: not in the overview (see `float_area_at`) nor
+    /// shrunk below `min_live_scale`.
+    fn float_reaches(&self, window: WindowId, rect: Rect, point: tileception_core::Point) -> bool {
+        if rect.contains(point) {
+            return true;
+        }
+        let Some(toplevel) = self.windows.get(&window).and_then(smithay::desktop::Window::toplevel) else {
+            return false;
+        };
+        let Some(geometry) = self.window_geometry(window).filter(|geo| geo.size.w > 0 && geo.size.h > 0) else {
+            return false;
+        };
+        let (width, height) = (f64::from(geometry.size.w), f64::from(geometry.size.h));
+        let scale = (rect.w / width).min(rect.h / height).min(1.0);
+        if scale < self.config.file.general.min_live_scale {
+            return false;
+        }
+        let left = rect.x + (rect.w - width * scale) / 2.0;
+        let top = rect.y + (rect.h - height * scale) / 2.0;
+        smithay::desktop::PopupManager::popups_for_surface(toplevel.wl_surface()).any(|(popup, offset)| {
+            // A menu that sets no window geometry is as large as what it
+            // draws, which may reach left of or above its own origin.
+            let geometry = popup.geometry();
+            let area = if geometry.size.w > 0 && geometry.size.h > 0 {
+                Rectangle::new((0, 0).into(), geometry.size)
+            } else {
+                smithay::desktop::utils::bbox_from_surface_tree(popup.wl_surface(), (0, 0))
+            };
+            Rect::new(
+                left + f64::from(offset.x + area.loc.x) * scale,
+                top + f64::from(offset.y + area.loc.y) * scale,
+                f64::from(area.size.w) * scale,
+                f64::from(area.size.h) * scale,
+            )
+            .contains(point)
+        })
     }
 
     /// The area of the context screen that a point belongs to: the one whose

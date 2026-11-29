@@ -91,6 +91,13 @@ pub struct Shown {
     loading: bool,
 }
 
+impl Shown {
+    /// No picture is on its way any more: its screen is gone.
+    pub(crate) fn forget_loading(&mut self) {
+        self.loading = false;
+    }
+}
+
 /// Loads pictures away from the event loop.
 #[derive(Debug, Default)]
 pub struct Loader {
