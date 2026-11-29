@@ -5,8 +5,10 @@
   Lets `tileception greeter set` write the login screen's settings through
   pkexec, after an administrator authenticated. The privileged part takes
   the new file on standard input, checks it as the greeter reads it and
-  writes only /etc/tileception/greeter.toml. Without this policy, pkexec
-  still asks for an administrator, with its generic message.
+  writes only /etc/tileception/greeter.toml. Every change asks again: some
+  settings run commands at other people's logins (xsession_wrapper), so an
+  earlier password must not let a later change through unseen. Without this
+  policy, pkexec still asks for an administrator, with its generic message.
 -->
 <policyconfig>
   <vendor>Tileception</vendor>
@@ -19,7 +21,7 @@
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_active>auth_admin</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/tileception</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">greeter</annotate>

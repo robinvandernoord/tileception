@@ -125,9 +125,9 @@ folders, edit files in its config folder, and approve `tileception msg tree`,
 `reload`, `plugins reload`, `volume`, `mic`, `brightness`, `media` and `home`
 commands (which switch smart home devices), `tileception home status`,
 `tileception config set home.enabled true|false`, and `tileception greeter
-show`, `get` and `set` for the login screen's settings. A greeter change
-still asks for an administrator's password itself. Other permission requests
-are shown for approval.
+show` and `get`, which read the login screen's settings. Other permission
+requests are shown for approval, a greeter change (`tileception greeter set`)
+among them, which also asks for an administrator's password.
 
 Wizard also sets the agent's own permission mode, using the modes it actually
 advertises. Codex uses `read-only` for Ask and Tweak, and `agent-full-access`

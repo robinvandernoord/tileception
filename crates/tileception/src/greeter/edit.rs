@@ -90,12 +90,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
             // As root, or a file of one's own (as in tests), it is written
             // here. pkexec starts the privileged part with a clean
             // environment, so it only ever writes the system's file.
-            match write(&path, &after) {
-                Err(_) if !is_root() && path == Path::new(SYSTEM_FILE) => write_as_admin(&after),
-                result => result,
+            let read = fingerprint(exists.then_some(before.as_str()));
+            if is_root() || path != Path::new(SYSTEM_FILE) {
+                commit(&path, &read, &after)
+            } else {
+                write_as_admin(&read, &after)
             }
         }
-        [cmd] if cmd == "write" => {
+        [cmd, read] if cmd == "write" => {
             if !is_root() {
                 return Err("write takes the file from `greeter set` as root; use `greeter set`".into());
             }
@@ -109,10 +111,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 return Err("not changed: the file is too large".into());
             }
             check(&after)?;
-            write(Path::new(SYSTEM_FILE), &after)
+            commit(Path::new(SYSTEM_FILE), read, &after)
         }
         _ => Err(format!("unknown arguments {args:?}; see tileception greeter --help")),
     }
+}
+
+/// Tells one version of the file from another (FNV-1a), or that there was
+/// none, for `write` to check that nothing changed it meanwhile.
+fn fingerprint(text: Option<&str>) -> String {
+    let Some(text) = text else { return "none".into() };
+    let hash = text
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    format!("{hash:016x}")
 }
 
 /// The file's text, else the commented defaults; and whether the file exists.
@@ -187,39 +199,74 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// Writes `after` if the file is still the `read` one. Two changes at once
+/// would each replace the whole file, the second undoing the first, so the
+/// check and the write hold a lock on the file's folder between them.
+fn commit(path: &Path, read: &str, after: &str) -> Result<(), String> {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let folder = std::fs::File::open(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    lock(&folder).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let (now, exists) = text(path)?;
+    if fingerprint(exists.then_some(now.as_str())) != read {
+        return Err("not changed: the file changed meanwhile; run the command again".into());
+    }
+    // The lock goes with `folder` when it closes.
+    write(path, after)
+}
+
+#[allow(unsafe_code, reason = "flock has no safe wrapper in std")]
+fn lock(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor belongs to `file`, which outlives the call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Writes through a temporary file beside it, so the greeter never reads
 /// half a file, readable by everyone as the greeter's user must.
 fn write(path: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     }
-    let tmp = path.with_extension("toml.new");
+    // A name of its own, so two writes at once never share one file.
+    let tmp = path.with_extension(format!("toml.{}.new", std::process::id()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o644)
         .open(&tmp)
         .map_err(|error| format!("{}: {error}", tmp.display()))?;
     file.set_permissions(std::fs::Permissions::from_mode(0o644))
         .and_then(|()| file.write_all(text.as_bytes()))
         .and_then(|()| file.sync_all())
-        .map_err(|error| format!("{}: {error}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|error| format!("{}: {error}", path.display()))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("{}: {error}", tmp.display())
+        })?;
+    std::fs::rename(&tmp, path).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {error}", path.display())
+    })
 }
 
 /// Has `pkexec` run this program's `greeter write` with `text`, after an
-/// administrator authenticated.
-fn write_as_admin(text: &str) -> Result<(), String> {
+/// administrator authenticated, if the file is still the `read` one.
+fn write_as_admin(read: &str, text: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|error| format!("cannot find this program: {error}"))?;
     let mut child =
-        Command::new("pkexec").arg(&exe).args(["greeter", "write"]).stdin(Stdio::piped()).spawn().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                "not changed: pkexec is not installed; run this with sudo instead".to_string()
-            } else {
-                format!("not changed: cannot run pkexec: {error}")
-            }
-        })?;
+        Command::new("pkexec").arg(&exe).args(["greeter", "write", read]).stdin(Stdio::piped()).spawn().map_err(
+            |error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    "not changed: pkexec is not installed; run this with sudo instead".to_string()
+                } else {
+                    format!("not changed: cannot run pkexec: {error}")
+                }
+            },
+        )?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(text.as_bytes()).map_err(|error| format!("not changed: pkexec: {error}"))?;
     }
@@ -268,6 +315,14 @@ mod tests {
         assert!(edited(DEFAULTS, "panels", "1").is_err());
         assert!(split("a.b.c").is_err());
         assert!(split("").is_err());
+    }
+
+    #[test]
+    fn fingerprints_tell_versions_apart() {
+        assert_eq!(fingerprint(None), "none");
+        assert_eq!(fingerprint(Some(DEFAULTS)), fingerprint(Some(DEFAULTS)));
+        assert_ne!(fingerprint(Some("a = 1\n")), fingerprint(Some("a = 2\n")));
+        assert_ne!(fingerprint(Some("")), fingerprint(None));
     }
 
     #[test]
