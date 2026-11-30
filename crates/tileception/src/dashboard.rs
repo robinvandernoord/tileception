@@ -457,6 +457,13 @@ impl Shown {
     fn tall(&self) -> bool {
         matches!(self, Shown::Picture { .. } | Shown::Surface { .. })
     }
+
+    /// Whether it goes under the panel, as wide as it, until the user puts
+    /// it elsewhere: what is playing and the plugins' cards for the
+    /// launcher, which sat there before the welcome screen had a dashboard.
+    fn under_panel(&self) -> bool {
+        matches!(self, Shown::Media { .. } | Shown::Card { launcher: true, .. })
+    }
 }
 
 pub(crate) enum Shown {
@@ -473,6 +480,8 @@ pub(crate) enum Shown {
         plugin: String,
         card: Box<Card>,
         laid: CardLayout,
+        /// One of the plugin's cards for the launcher, not a dashboard item.
+        launcher: bool,
     },
     Picture {
         plugin: String,
@@ -563,6 +572,23 @@ pub(crate) struct Room {
     width: f64,
 }
 
+/// An item to place: where the user put it, if anywhere, its size, and
+/// whether its first place is under the panel instead of beside it.
+#[derive(Debug, Clone, Copy)]
+struct Want {
+    spot: Option<Spot>,
+    width: f64,
+    height: f64,
+    under: bool,
+}
+
+#[cfg(test)]
+impl Want {
+    fn new(spot: Option<Spot>, width: f64, height: f64) -> Want {
+        Want { spot, width, height, under: false }
+    }
+}
+
 impl Room {
     /// Around the welcome screen's `panel`, whose clock begins at
     /// `clock_top` above it. None when there is no room for an item beside
@@ -641,12 +667,20 @@ impl Room {
         (steps(self.origin.x, zone.x, zone.right(), width), steps(self.origin.y, zone.y, zone.bottom(), height))
     }
 
+    /// The width of the panel, which what goes under it takes.
+    fn panel_width(&self) -> f64 {
+        self.blocked.w - 2.0 * GAP
+    }
+
     /// The first free place on the grid for an item this large, as a fresh
     /// dashboard fills: down beside the panel on the left, then on the
     /// right, each column nearer the panel first, then above the clock,
-    /// then below the panel.
-    fn first_free(&self, width: f64, height: f64, others: &[Rect]) -> Option<Rect> {
-        for (index, zone) in self.zones.iter().enumerate() {
+    /// then below the panel. With `under`, below the panel comes first:
+    /// for what sat under the panel before there was a dashboard.
+    fn first_free(&self, width: f64, height: f64, under: bool, others: &[Rect]) -> Option<Rect> {
+        let order: [usize; 4] = if under { [3, 0, 1, 2] } else { [0, 1, 2, 3] };
+        for index in order {
+            let zone = &self.zones[index];
             let (mut across, down) = self.grid(*zone, width, height);
             let near = match index {
                 0 => zone.right() - width,
@@ -696,21 +730,22 @@ impl Room {
     /// Where each item, by its spot and size, goes: where the user put it
     /// if that is still free, else in the first free place; `None` for
     /// one that does not fit.
-    fn arrange(&self, items: &[(Option<Spot>, f64, f64)]) -> Vec<Option<Rect>> {
+    fn arrange(&self, items: &[Want]) -> Vec<Option<Rect>> {
         let mut placed: Vec<Rect> = Vec::new();
         let mut rects = vec![None; items.len()];
-        for (index, (spot, width, height)) in items.iter().enumerate() {
-            let Some(spot) = spot else { continue };
-            if let Some(rect) = self.clamp(spot.rect(self.bounds, *width, *height)).and_then(|rect| self.snap(rect))
+        for (index, want) in items.iter().enumerate() {
+            let Some(spot) = want.spot else { continue };
+            if let Some(rect) =
+                self.clamp(spot.rect(self.bounds, want.width, want.height)).and_then(|rect| self.snap(rect))
                 && self.free(&rect, &placed)
             {
                 placed.push(rect);
                 rects[index] = Some(rect);
             }
         }
-        for (index, (_, width, height)) in items.iter().enumerate() {
+        for (index, want) in items.iter().enumerate() {
             if rects[index].is_none()
-                && let Some(rect) = self.first_free(*width, *height, &placed)
+                && let Some(rect) = self.first_free(want.width, want.height, want.under, &placed)
             {
                 placed.push(rect);
                 rects[index] = Some(rect);
@@ -799,12 +834,12 @@ impl Tileception {
     /// Where the items go, by index: see [`Room::arrange`]. The one being
     /// dragged goes to the free place on the grid nearest the pointer.
     fn dashboard_rects(&self, room: &Room, keys: &[String], shown: &[Shown]) -> Vec<Option<Rect>> {
-        let items: Vec<(Option<Spot>, f64, f64)> = keys
+        let items: Vec<Want> = keys
             .iter()
             .zip(shown)
             .map(|(key, what)| {
                 let (width, height) = self.dashboard_size(room, key, what);
-                (self.dashboard.spots.get(key).copied(), width, height)
+                Want { spot: self.dashboard.spots.get(key).copied(), width, height, under: what.under_panel() }
             })
             .collect();
         let Some((drag, index)) = self
@@ -817,7 +852,7 @@ impl Tileception {
             return room.arrange(&items);
         };
         let mut rest = items.clone();
-        let (spot, width, height) = rest.remove(index);
+        let Want { spot, width, height, .. } = rest.remove(index);
         let mut rects = room.arrange(&rest);
         let others: Vec<Rect> = rects.iter().flatten().copied().collect();
         let wanted = Rect::new(self.pointer.x - drag.grab.x, self.pointer.y - drag.grab.y, width, height);
@@ -828,10 +863,12 @@ impl Tileception {
     }
 
     /// An item's width and height: the size the user gave it, in cells,
-    /// or its own, never wider or taller than the room.
+    /// or its own, never wider or taller than the room. What goes under
+    /// the panel is as wide as the panel unless resized.
     fn dashboard_size(&self, room: &Room, key: &str, what: &Shown) -> (f64, f64) {
         let given = self.dashboard.sizes.get(key);
-        let width = given.map_or(room.width, |cells| span(cells.columns.max(MIN_COLUMNS))).min(room.bounds.w);
+        let own = if what.under_panel() { room.panel_width() } else { room.width };
+        let width = given.map_or(own, |cells| span(cells.columns.max(MIN_COLUMNS))).min(room.bounds.w);
         let rows = given.and_then(|cells| cells.rows).filter(|_| what.tall());
         (width, what.height(width, rows).min(room.bounds.h))
     }
@@ -902,7 +939,12 @@ impl Tileception {
             match item {
                 Item::Card(card) => {
                     let laid = crate::panel::card_layout(card, 0.0, 0.0, width);
-                    add(plugin, &card.key, &card.title, Shown::Card { plugin: plugin_name, card: card.clone(), laid });
+                    add(
+                        plugin,
+                        &card.key,
+                        &card.title,
+                        Shown::Card { plugin: plugin_name, card: card.clone(), laid, launcher: false },
+                    );
                 }
                 Item::Image(picture) => {
                     let what = Shown::Picture { plugin: plugin_name, picture: picture.light() };
@@ -916,7 +958,7 @@ impl Tileception {
         }
         for (plugin, card) in cards {
             let laid = crate::panel::card_layout(card, 0.0, 0.0, width);
-            let what = Shown::Card { plugin: plugin.to_string(), card: Box::new(card.clone()), laid };
+            let what = Shown::Card { plugin: plugin.to_string(), card: Box::new(card.clone()), laid, launcher: true };
             add(plugin, &card.key, &card.title, what);
         }
         offered
@@ -1151,7 +1193,9 @@ impl Tileception {
     /// Whether a press here would take the button that resizes an item of
     /// the welcome screen's dashboard.
     pub(crate) fn dashboard_resizable(&self, point: Point) -> bool {
-        self.launcher.open && self.launcher.home && Self::dashboard_resize_at(&self.dashboard_slots(), point).is_some()
+        self.launcher.open
+            && self.launcher.home
+            && Self::dashboard_resize_at(&self.home_dashboard_slots(), point).is_some()
     }
 
     /// Whether a press here would hold an item of the welcome screen's
@@ -1161,7 +1205,7 @@ impl Tileception {
         if !(self.launcher.open && self.launcher.home) {
             return false;
         }
-        let slots = self.dashboard_slots();
+        let slots = self.home_dashboard_slots();
         if Self::dashboard_remove_at(&slots, point).is_some() || Self::dashboard_resize_at(&slots, point).is_some() {
             return false;
         }
@@ -1239,7 +1283,7 @@ impl Tileception {
             return Some(remove);
         }
         let slot = slots.iter().find(|slot| slot.rect.contains(point))?;
-        let Shown::Card { plugin, card, laid } = &slot.what else { return None };
+        let Shown::Card { plugin, card, laid, .. } = &slot.what else { return None };
         let (rect, action) = crate::panel::card_action_at(card, laid, point)?;
         Some((rect, Click::Plugin(plugin.clone(), action)))
     }
@@ -1249,7 +1293,7 @@ impl Tileception {
         let slot = slots.iter().find(|slot| slot.rect.contains(point))?;
         match &slot.what {
             Shown::Notifications { .. } => Some((slot.rect, Click::Notifications)),
-            Shown::Card { plugin, card, laid } => {
+            Shown::Card { plugin, card, laid, .. } => {
                 let (rect, action) = crate::panel::card_action_at(card, laid, point)?;
                 Some((rect, Click::Plugin(plugin.clone(), action)))
             }
@@ -1702,7 +1746,7 @@ mod tests {
     #[test]
     fn the_remove_button_stays_out_of_the_neighbours() {
         let room = room();
-        let items = vec![(None, room.width, 120.0), (None, room.width, 120.0)];
+        let items = vec![Want::new(None, room.width, 120.0), Want::new(None, room.width, 120.0)];
         let rects: Vec<Rect> = room.arrange(&items).into_iter().map(Option::unwrap).collect();
         let button = remove_button(rects[1]);
         assert!(!button.intersects(&rects[0]), "{button:?} over {:?}", rects[0]);
@@ -1717,7 +1761,11 @@ mod tests {
         let room = room();
         let small = Size::Small.height();
         let width = room.width;
-        let rects = room.arrange(&[(None, width, small), (None, width, small), (None, width, 900.0)]);
+        let rects = room.arrange(&[
+            Want::new(None, width, small),
+            Want::new(None, width, small),
+            Want::new(None, width, 900.0),
+        ]);
         let first = rects[0].unwrap();
         // A gap from the panel, on the first row of the grid in the room.
         assert_eq!((first.right(), first.y), (PANEL.x - GAP, 60.0), "{first:?}");
@@ -1730,12 +1778,37 @@ mod tests {
     }
 
     #[test]
+    fn what_sat_under_the_panel_goes_right_under_it() {
+        let room = room();
+        let width = room.panel_width();
+        assert_eq!(width, PANEL.w);
+        let items = [
+            Want::new(None, room.width, 120.0),
+            Want { under: true, ..Want::new(None, width, 100.0) },
+            Want { under: true, ..Want::new(None, width, 80.0) },
+        ];
+        let rects = room.arrange(&items);
+        assert!(rects[0].unwrap().right() <= PANEL.x - GAP, "beside the panel: {:?}", rects[0]);
+        let media = rects[1].unwrap();
+        // A gap below the panel and as wide as it, on the grid.
+        assert_eq!((media.x, media.y, media.w), (PANEL.x, PANEL.bottom() + GAP, PANEL.w), "{media:?}");
+        assert!(on_grid(&room, &media), "{media:?}");
+        let card = rects[2].unwrap();
+        assert_eq!(card.x, PANEL.x, "{card:?}");
+        assert!(card.y >= media.bottom() + GAP && card.y < media.bottom() + GAP + CELL, "under the first: {card:?}");
+    }
+
+    #[test]
     fn with_both_sides_full_items_go_above_the_clock() {
         // The clock begins at 600, three cells above the panel.
         let panel = Rect::new(636.0, 700.0, 648.0, 340.0);
         let room = Room::beside(Rect::new(0.0, 0.0, 1920.0, 1080.0), panel, 600.0).unwrap();
         let tall = span(22);
-        let rects = room.arrange(&[(None, room.width, tall), (None, room.width, tall), (None, room.width, 120.0)]);
+        let rects = room.arrange(&[
+            Want::new(None, room.width, tall),
+            Want::new(None, room.width, tall),
+            Want::new(None, room.width, 120.0),
+        ]);
         let above = rects[2].unwrap();
         assert!(above.bottom() <= 700.0 - 3.0 * CELL - GAP && above.x >= panel.x, "{above:?}");
         assert!(!above.intersects(&room.blocked));
@@ -1791,7 +1864,7 @@ mod tests {
     fn items_stay_where_they_were_put_and_others_go_around_them() {
         let room = room();
         let spot = Spot { across: 0.0, down: 0.0, right: false, bottom: true };
-        let rects = room.arrange(&[(None, COLUMN, 120.0), (Some(spot), COLUMN, 120.0)]);
+        let rects = room.arrange(&[Want::new(None, COLUMN, 120.0), Want::new(Some(spot), COLUMN, 120.0)]);
         let put = rects[1].unwrap();
         // In the bottom left corner, on the grid that starts at the panel.
         assert!(on_grid(&room, &put), "{put:?}");
@@ -1799,7 +1872,7 @@ mod tests {
         assert!(put.bottom() <= 1080.0 - MARGIN && put.bottom() > 1080.0 - MARGIN - CELL, "{put:?}");
         assert!(!rects[0].unwrap().intersects(&put));
         // A spot on top of another item's gives way.
-        let clash = room.arrange(&[(Some(spot), COLUMN, 120.0), (Some(spot), COLUMN, 120.0)]);
+        let clash = room.arrange(&[Want::new(Some(spot), COLUMN, 120.0), Want::new(Some(spot), COLUMN, 120.0)]);
         assert!(!clash[0].unwrap().intersects(&clash[1].unwrap()));
     }
 

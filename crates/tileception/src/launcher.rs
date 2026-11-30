@@ -2233,7 +2233,13 @@ impl Tileception {
                 cards.push((plugin.to_string(), card.clone(), laid));
             }
         }
-        let dashboard = if self.launcher.home { self.dashboard_slots() } else { Vec::new() };
+        // Items the panel has grown over, with a longer list of results
+        // than the apps it shows with nothing typed, hide until it shrinks.
+        let dashboard = if self.launcher.home {
+            self.dashboard_slots().into_iter().filter(|slot| !slot.rect.intersects(&panel)).collect()
+        } else {
+            Vec::new()
+        };
         let adding = if self.launcher.home { self.dashboard_adding(footer) } else { None };
         LauncherLayout {
             panel,
@@ -2252,17 +2258,23 @@ impl Tileception {
         }
     }
 
+    /// The welcome screen's dashboard items as they show now: without the
+    /// ones its panel has grown over.
+    pub(crate) fn home_dashboard_slots(&self) -> Vec<crate::dashboard::Slot> {
+        self.launcher_layout().dashboard
+    }
+
     /// What the dashboard keeps clear for the welcome screen's panel:
-    /// centred, under its clock, as tall as the panel grows with a full
-    /// list of results (the most apps, or the most search results and
-    /// "Ask the Wizard"), in whole cells of the dashboard's grid. Also
-    /// while the welcome screen is closed.
+    /// centred, under its clock, as tall as the panel is with nothing
+    /// typed (a full grid of apps), in whole cells of the dashboard's grid.
+    /// Also while the welcome screen is closed. A longer list of results
+    /// grows the panel over the items below it, which hide meanwhile: see
+    /// `launcher_layout`.
     pub(crate) fn home_panel(&self) -> Rect {
         let screen = self.output_rect();
         let width = (screen.w - 32.0).clamp(1.0, PANEL_W);
         let tiles = MAX_ROWS.div_ceil(self.home_columns()) as f64 * TILE_H;
-        let rows = (MAX_ROWS + 1) as f64 * ROW_H;
-        let height = crate::dashboard::whole_cells(PAD * 2.0 + FIELD_H + CAPTION_H + tiles.max(rows) + FOOTER_H);
+        let height = crate::dashboard::whole_cells(PAD * 2.0 + FIELD_H + CAPTION_H + tiles + FOOTER_H);
         Rect::new(screen.x + (screen.w - width) / 2.0, home_top(screen), width, height)
     }
 

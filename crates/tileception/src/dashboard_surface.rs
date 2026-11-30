@@ -375,7 +375,7 @@ impl Tileception {
         if !(self.dashboard_shown() && self.launcher.home && self.launcher_takes(point)) || self.dashboard_holding() {
             return None;
         }
-        self.dashboard_surface_under(&self.dashboard_slots(), point)
+        self.dashboard_surface_under(&self.home_dashboard_slots(), point)
     }
 
     /// The pointer over the dashboard: an item's surface gets motion on the
