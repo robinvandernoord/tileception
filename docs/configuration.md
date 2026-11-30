@@ -237,9 +237,17 @@ beside the drag's card with three lines: what **Shift** (Convert), **Ctrl**
 (Tools) and **Alt** (Actions) hold for those files. Only actions that fit the
 kind of file and the number of files are listed.
 
+Set `file_actions_preview = false` under `[general]` to keep the panel hidden
+until you tap **Shift**, **Ctrl** or **Alt**. The preview is on by default
+when file actions are enabled.
+
 Tap one of those keys to open its list, and tap it again to step through it.
-The mouse wheel and **Up** and **Down** browse the open list and carry on into
-the next one past either end. Holding a key still reaches the program you drag
+Once the panel is visible, start typing to search all three groups by action
+or format. For example, type `webp` or `copy path`. Use the wheel or **Up** and
+**Down** to choose a result, then release. A search with no matches leaves
+the normal drop available.
+When browsing by group, the wheel and arrow keys carry on into the next group
+past either end. Holding a key still reaches the program you drag
 from, so its own copy or move choice keeps working, and Super shortcuts are
 left alone. **Esc** closes the list again; releasing then drops as usual.
 
@@ -248,6 +256,10 @@ action out instead. **Copy path** (one path per line for several files),
 **Show in file manager** and **Open a terminal here** work. Every other entry
 is marked as not available yet: releasing on it changes nothing and drops
 nothing.
+
+Completed browser downloads work when the browser offers their saved local
+paths. A webpage link or image offered as a URL does not have a local file
+path for these actions.
 
 ### Touchscreen mapping
 
