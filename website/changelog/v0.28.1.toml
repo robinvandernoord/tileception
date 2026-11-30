@@ -1,0 +1,6 @@
+version = "0.28.1"
+date = 2026-11-30
+
+[[fixes]]
+area = "dashboard"
+text = "The media player card and the launcher cards that plugins add, such as timers, appear directly under the welcome screen's panel again, as wide as the panel, until you drag them elsewhere. You can now drag other dashboard items below the panel too. When typing makes the list of results longer, the panel grows down over those items, and they hide until the list is short again."
