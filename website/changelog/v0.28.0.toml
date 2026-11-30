@@ -1,0 +1,27 @@
+version = "0.28.0"
+date = 2026-11-30
+lede = "Dashboard items can be resized, and a grid shows where they will snap."
+
+[[features]]
+area = "dashboard"
+title = "Dashboard items can be resized"
+text = "To resize an item on the dashboard, point at it and drag the handle in its bottom-right corner. It changes one grid cell at a time, and its top-left corner stays where it is. Pictures and plugin surfaces change in width and height. Notifications and plugin cards change only in width, because their height fits their content. While you move or resize an item, a grid shows where it will snap, and items can now also go above the clock."
+
+[features.media]
+kind = "image"
+src = "dashboard-after.jpg"
+alt = "The welcome screen with a grid over the desktop and a highlighted picture of hills on the right, larger than the two cards on the left"
+caption = "A picture on the dashboard being resized. The grid shows while its corner is dragged, and the picture is now wider and taller than the cards on the left."
+
+[[features]]
+area = "doctor"
+title = "The Wizard can read the architecture guide"
+text = "The guides the Wizard gives its agent now include `architecture.md`, which describes how Tileception is built and the design decisions behind it."
+
+[[fixes]]
+area = "portals"
+text = "File choosers and permission prompts, such as Save as and Open file, now open after you log in even if the desktop portal's GTK backend failed earlier, for example at boot. If the backend still does not start, Tileception writes a warning to its log."
+
+[[fixes]]
+area = "greeter"
+text = "With the login screen installed by `make install-greeter`, the password prompt of `tileception greeter set` now shows its own message instead of a command line."
