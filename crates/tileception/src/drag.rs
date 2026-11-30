@@ -6,7 +6,8 @@
 //! text, with how many items there are. To know that, the list of files or
 //! the text is read from the program once, in the background, as the drag
 //! starts. A drag that came from another machine shows the same card (see
-//! `handoff/drag.rs`).
+//! `handoff/drag.rs`). With `general.file_actions` on, local files dragged
+//! here also get the file-action reel beside the card (`drag_actions.rs`).
 
 use std::{
     io::Read,
@@ -36,6 +37,8 @@ use tileception_handoff::{DragKind, DragPreview, pack_thumbnail, unpack_rgba};
 
 use crate::{
     Tileception,
+    drag_actions::{Reel, draw_reel},
+    file_actions::Selection,
     render::{OutputElement, enlarged, physical_point},
     shapes::Shape,
     theme::Colour,
@@ -61,18 +64,27 @@ pub struct LocalDrag {
     icon: Option<WlSurface>,
     /// Where the icon goes from the pointer, as the program moved it.
     icon_offset: Point<i32, Logical>,
-    /// Filled in from the background once the program said what it drags.
-    described: Arc<Mutex<Option<DragPreview>>>,
+    /// Filled in from the background once the program said what it drags,
+    /// with the local files among it.
+    described: Arc<Mutex<Option<Described>>>,
     pub card: Option<Card>,
+    /// Whether to offer the file-action reel for this drag.
+    file_actions: bool,
+    /// The file-action reel, for local files with the setting on.
+    pub reel: Option<Reel>,
 }
+
+/// What the background learned about a drag.
+type Described = (DragPreview, Option<Selection>);
 
 impl LocalDrag {
     /// What is dragged, once known.
     pub fn preview(&mut self) -> Option<&DragPreview> {
         if self.card.is_none()
-            && let Some(preview) = self.described.lock().ok().and_then(|mut described| described.take())
+            && let Some((preview, selection)) = self.described.lock().ok().and_then(|mut described| described.take())
         {
             self.card = Some(Card::new(preview));
+            self.reel = selection.filter(|_| self.file_actions).and_then(Reel::new);
         }
         self.card.as_ref().map(|card| &card.preview)
     }
@@ -102,10 +114,20 @@ impl Tileception {
             source.as_ref().and_then(|source| with_source_metadata(source, |meta| meta.mime_types.clone()).ok());
         let mime_types = mime_types.unwrap_or_default();
         let described = Arc::new(Mutex::new(None));
+        let file_actions = self.config.file.general.file_actions;
         if let Some(source) = &source {
-            describe(source, &mime_types, described.clone());
+            describe(source, &mime_types, file_actions, described.clone());
         }
-        self.drag = Some(LocalDrag { source, mime_types, icon, icon_offset: Point::default(), described, card: None });
+        self.drag = Some(LocalDrag {
+            source,
+            mime_types,
+            icon,
+            icon_offset: Point::default(),
+            described,
+            card: None,
+            file_actions,
+            reel: None,
+        });
         // Started by another machine's pointer in a window shown there.
         self.drag_out_of_away();
         self.schedule_render();
@@ -129,36 +151,53 @@ impl Tileception {
         true
     }
 
-    /// What a drag shows by the pointer: its program's icon, or a card.
+    /// What a drag shows by the pointer: its program's icon, or a card;
+    /// and the file-action reel beside either when it has one.
     pub fn drag_elements(&mut self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
         if self.draws_lock_screen() {
             return Vec::new();
         }
         let pointer = self.pointer;
         let scale = self.scale;
-        if let Some(drag) = self.drag.as_mut().filter(|_| !self.handoff.drags.sent_away()) {
+        let away = self.handoff.drags.sent_away();
+        let mut icon_elements = None;
+        if let Some(drag) = self.drag.as_mut().filter(|_| !away) {
+            drag.preview();
             if let Some(icon) = &drag.icon {
                 let position = (pointer.x + f64::from(drag.icon_offset.x), pointer.y + f64::from(drag.icon_offset.y));
                 let origin = physical_point(position, scale);
                 let surfaces = render_elements_from_surface_tree(renderer, icon, origin, 1.0, 1.0, Kind::Unspecified);
-                return enlarged(surfaces, origin, scale).collect();
+                icon_elements = Some(enlarged(surfaces, origin, scale).collect::<Vec<_>>());
             }
-            drag.preview();
         }
+        let card_at = (pointer.x + CARD_OFFSET.0, pointer.y + CARD_OFFSET.1);
         let card = match &self.drag {
-            Some(drag) if drag.icon.is_none() && !self.handoff.drags.sent_away() => drag.card.as_ref(),
+            _ if icon_elements.is_some() => None,
+            Some(drag) if !away => drag.card.as_ref(),
             _ => self.handoff.drags.incoming_card(),
         };
-        let Some(card) = card else { return Vec::new() };
+        let reel = self.drag.as_ref().filter(|_| !away).and_then(|drag| drag.reel.as_ref());
+        if card.is_none() && reel.is_none() {
+            return icon_elements.unwrap_or_default();
+        }
+        let screen = self.output_rect();
         let mut painter = Painter::new(self, renderer);
-        draw_card(&mut painter, card, (pointer.x + CARD_OFFSET.0, pointer.y + CARD_OFFSET.1));
-        painter.finish()
+        // Beside the program's own icon, the reel lines up with the pointer.
+        let anchor =
+            card.map_or(Rect::new(card_at.0, card_at.1, 32.0, 32.0), |card| draw_card(&mut painter, card, card_at));
+        if let Some(reel) = reel {
+            draw_reel(&mut painter, reel, anchor, (pointer.x, pointer.y), screen);
+        }
+        let mut elements = painter.finish();
+        elements.extend(icon_elements.unwrap_or_default());
+        elements
     }
 }
 
 /// The card: a thumbnail with the name under it, or a line icon with the
 /// name beside it; a badge with the count when there is more than one.
-fn draw_card(painter: &mut Painter, card: &Card, (left, top): (f64, f64)) {
+/// Returns where it was drawn.
+fn draw_card(painter: &mut Painter, card: &Card, (left, top): (f64, f64)) -> Rect {
     let theme = painter.theme();
     let preview = &card.preview;
     let radius = theme.popup_radius;
@@ -205,6 +244,7 @@ fn draw_card(painter: &mut Painter, card: &Card, (left, top): (f64, f64)) {
         painter.shape(badge, Shape { radius: 11.0, fill: (theme.accent, theme.accent_end), ..Default::default() });
         painter.text(&count, badge, style.align(Align::Centre));
     }
+    rect
 }
 
 /// A thumbnail's size in logical pixels, one per pixel of it.
@@ -213,8 +253,9 @@ fn thumbnail_size(preview: &DragPreview) -> (f64, f64) {
 }
 
 /// Asks the dragging program for its list of files or its text, and works
-/// out the preview from it in the background.
-fn describe(source: &WlDataSource, mime_types: &[String], into: Arc<Mutex<Option<DragPreview>>>) {
+/// out the preview from it in the background; with `files`, also which
+/// local files are dragged, for the file-action reel.
+fn describe(source: &WlDataSource, mime_types: &[String], files: bool, into: Arc<Mutex<Option<Described>>>) {
     let has = |wanted: &str| mime_types.iter().any(|mime| mime == wanted);
     let wanted = if has("text/uri-list") {
         Some("text/uri-list")
@@ -230,22 +271,30 @@ fn describe(source: &WlDataSource, mime_types: &[String], into: Arc<Mutex<Option
             thumbnail: None,
         };
         if let Ok(mut described) = into.lock() {
-            *described = Some(preview);
+            *described = Some((preview, None));
         }
         return;
     };
     let Ok((reader, writer)) = UnixStream::pair() else { return };
     source.send(wanted.to_string(), std::os::fd::AsFd::as_fd(&writer));
     drop(writer);
-    let files = wanted == "text/uri-list";
+    let uri_list = wanted == "text/uri-list";
     let spawned = std::thread::Builder::new().name("tileception-drag-describe".into()).spawn(move || {
         let _ = reader.set_read_timeout(Some(DESCRIBE_WAIT));
         let mut bytes = Vec::new();
         let _ = reader.take(DESCRIBE_LIMIT).read_to_end(&mut bytes);
         let text = String::from_utf8_lossy(&bytes);
-        let preview = if files { preview_of_uris(&parse_uri_list(&text)) } else { preview_of_text(&text) };
+        let (preview, selection) = if uri_list {
+            let uris = parse_uri_list(&text);
+            // Only when every entry is a local file: links have no actions.
+            let paths: Option<Vec<PathBuf>> = uris.iter().map(|uri| file_path(uri)).collect();
+            let selection = paths.filter(|paths| files && !paths.is_empty()).map(Selection::new);
+            (preview_of_uris(&uris), selection)
+        } else {
+            (preview_of_text(&text), None)
+        };
         if let Ok(mut described) = into.lock() {
-            *described = Some(preview);
+            *described = Some((preview, selection));
         }
     });
     if let Err(error) = spawned {

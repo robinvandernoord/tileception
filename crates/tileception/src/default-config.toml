@@ -59,6 +59,12 @@ autostart = []
 # positions in the desktop arrangement. Also called Full-edge pointer crossing
 # in Settings. Applies when saved; no special build is needed.
 # stretch_screen_edges = false
+# While dragging files, show what Shift, Ctrl and Alt hold for them beside
+# the drag's card: conversions, tools and file actions. Tap a key to open its
+# list, scroll or press Up and Down to browse, Esc for a normal drop. Only
+# Copy path, Show in file manager and Open a terminal here work so far;
+# the others are listed as not available yet and do nothing.
+# file_actions = false
 
 [clipboard]
 # Keep the regular copy/paste clipboard after its source application closes.

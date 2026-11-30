@@ -1,0 +1,452 @@
+//! The file-action reel: when `general.file_actions` is on, dragging local
+//! files shows a small panel beside the drag's card with what Shift, Ctrl
+//! and Alt hold for them (Convert, Tools, Actions; see `file_actions.rs`).
+//!
+//! Tapping one of those keys opens its list as a reel; the wheel and Up and
+//! Down browse it, running on into the next list past either end. Tapping
+//! the same key again steps through its list. Held, the keys still reach
+//! the dragging program for its own copy or move choice, and Super is left
+//! alone. Esc closes the list again, back to a normal drop.
+//!
+//! With an action chosen, releasing the button calls the drop off (the
+//! program under the pointer gets nothing and the dragging program hears
+//! it was cancelled) and then carries out the action. Actions that are not
+//! available yet do nothing at all.
+
+use std::time::{Duration, Instant};
+
+use smithay::{
+    input::{
+        keyboard::keysyms,
+        pointer::{ButtonEvent, MotionEvent},
+    },
+    utils::SERIAL_COUNTER,
+};
+use tileception_core::Rect;
+
+use crate::{
+    Tileception,
+    config::Mods,
+    file_actions::{self, Effect, Entry, Family, Selection, Status},
+    input::AxisInput,
+    shapes::Shape,
+    theme::Colour,
+    ui::{Align, Painter, Style},
+};
+
+/// A modifier let go sooner than this after being pressed is a tap.
+const TAP: Duration = Duration::from_millis(450);
+/// Scrolling stopped this long ago starts counting afresh.
+const WHEEL_PAUSE: Duration = Duration::from_millis(260);
+/// Touchpad travel, in its scroll units, for one step.
+const FINGER_STEP: f64 = 40.0;
+const WIDTH: f64 = 280.0;
+const ROW: f64 = 28.0;
+/// Rows the open reel shows, the chosen one in the middle.
+const REEL_ROWS: usize = 5;
+const PREVIEWS: usize = 3;
+
+/// The panel's state for one drag.
+pub struct Reel {
+    selection: Selection,
+    lists: [Vec<Entry>; 3],
+    open: Option<Family>,
+    index: [usize; 3],
+    wheel_rest: f64,
+    wheel_at: Option<Instant>,
+    /// A modifier pressed on its own, and when.
+    tap: Option<(Family, Instant)>,
+}
+
+impl Reel {
+    /// None when nothing could be done with the selection.
+    pub fn new(selection: Selection) -> Option<Reel> {
+        let provider = file_actions::provider();
+        let lists = Family::ALL.map(|family| provider.actions(&selection, family));
+        if lists.iter().all(Vec::is_empty) {
+            return None;
+        }
+        Some(Reel { selection, lists, open: None, index: [0; 3], wheel_rest: 0.0, wheel_at: None, tap: None })
+    }
+
+    fn list(&self, family: Family) -> &[Entry] {
+        &self.lists[family.index()]
+    }
+
+    /// What a release would carry out.
+    pub fn chosen(&self) -> Option<&Entry> {
+        let family = self.open?;
+        self.list(family).get(self.index[family.index()])
+    }
+
+    /// One row on; past either end into the next list that has any.
+    fn step(&mut self, direction: i64) {
+        let Some(family) = self.open else {
+            self.open = Family::ALL.into_iter().find(|family| !self.list(*family).is_empty());
+            return;
+        };
+        let length = self.list(family).len() as i64;
+        let next = self.index[family.index()] as i64 + direction;
+        if (0..length).contains(&next) {
+            self.index[family.index()] = next as usize;
+            return;
+        }
+        let count = Family::ALL.len();
+        for turn in 1..=count {
+            let position = (family.index() as i64 + direction.signum() * turn as i64).rem_euclid(count as i64) as usize;
+            let other = Family::ALL[position];
+            let length = self.list(other).len();
+            if length > 0 {
+                self.open = Some(other);
+                self.index[position] = if direction < 0 { length - 1 } else { 0 };
+                return;
+            }
+        }
+    }
+
+    /// A tapped key opens its list, or steps through it when already open.
+    fn jump(&mut self, family: Family) {
+        if self.open == Some(family) {
+            let length = self.list(family).len();
+            if length > 0 {
+                self.index[family.index()] = (self.index[family.index()] + 1) % length;
+            }
+        } else {
+            self.open = Some(family);
+        }
+    }
+
+    fn scroll(&mut self, amount: f64) -> i64 {
+        let now = Instant::now();
+        if self.wheel_at.is_none_or(|last| now.duration_since(last) > WHEEL_PAUSE) {
+            self.wheel_rest = 0.0;
+        }
+        self.wheel_at = Some(now);
+        self.wheel_rest += amount;
+        let steps = self.wheel_rest.trunc();
+        self.wheel_rest -= steps;
+        steps as i64
+    }
+}
+
+fn family_of(sym: u32) -> Option<Family> {
+    match sym {
+        keysyms::KEY_Shift_L | keysyms::KEY_Shift_R => Some(Family::Convert),
+        keysyms::KEY_Control_L | keysyms::KEY_Control_R => Some(Family::Tools),
+        keysyms::KEY_Alt_L | keysyms::KEY_Alt_R | keysyms::KEY_Meta_L | keysyms::KEY_Meta_R => Some(Family::Actions),
+        _ => None,
+    }
+}
+
+impl Tileception {
+    /// The reel of a local drag still here, once its files are known.
+    fn drag_reel(&mut self) -> Option<&mut Reel> {
+        if self.handoff.drags.sent_away() {
+            return None;
+        }
+        let drag = self.drag.as_mut()?;
+        drag.preview();
+        drag.reel.as_mut()
+    }
+
+    /// A key during a drag. True when the reel took it from the programs.
+    pub(crate) fn drag_reel_key(&mut self, sym: u32, pressed: bool, held: Mods) -> bool {
+        let Some(reel) = self.drag_reel() else { return false };
+        if let Some(family) = family_of(sym) {
+            if pressed {
+                // Only on its own: Super with it is a shortcut.
+                reel.tap = (!held.logo).then(|| (family, Instant::now()));
+            } else if let Some((tapped, since)) = reel.tap.take()
+                && tapped == family
+                && since.elapsed() < TAP
+            {
+                reel.jump(family);
+                self.schedule_render();
+            }
+            // The program still sees its modifiers, for copy or move.
+            return false;
+        }
+        reel.tap = None;
+        if !pressed || held != Mods::default() {
+            return false;
+        }
+        match sym {
+            keysyms::KEY_Up => reel.step(-1),
+            keysyms::KEY_Down => reel.step(1),
+            keysyms::KEY_Escape if reel.open.is_some() => reel.open = None,
+            _ => return false,
+        }
+        self.schedule_render();
+        true
+    }
+
+    /// The wheel during a drag browses the reel. True when it took it.
+    pub(crate) fn drag_reel_scroll(&mut self, event: &AxisInput) -> bool {
+        let Some(reel) = self.drag_reel() else { return false };
+        let amount = match (event.vertical_v120, event.vertical) {
+            (Some(v120), _) => v120 / 120.0,
+            (None, Some(amount)) => amount / FINGER_STEP,
+            (None, None) => 0.0,
+        };
+        let steps = reel.scroll(amount);
+        for _ in 0..steps.abs() {
+            reel.step(steps.signum());
+        }
+        if steps != 0 {
+            self.schedule_render();
+        }
+        true
+    }
+
+    /// The button that holds the drag came up with an action chosen: call
+    /// the drop off, then carry the action out. False leaves the release
+    /// to the normal path, which drops as usual.
+    pub(crate) fn drag_reel_release(&mut self, button: u32, time: u32) -> bool {
+        let pointer = self.seat.get_pointer().expect("seat has a pointer");
+        if pointer.grab_start_data().is_none_or(|start| start.button != button) {
+            return false;
+        }
+        let Some(reel) = self.drag_reel() else { return false };
+        let Some(entry) = reel.chosen().cloned() else { return false };
+        let selection = reel.selection.clone();
+        // Away from every surface first, so the release drops onto nothing
+        // and the dragging program is told the drag was cancelled.
+        let location = pointer.current_location();
+        pointer.motion(self, None, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
+        let state = smithay::backend::input::ButtonState::Released;
+        pointer.button(self, &ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time });
+        pointer.frame(self);
+        let effect = file_actions::provider().run(&selection, &entry);
+        self.carry_out(effect, &entry);
+        self.schedule_render();
+        true
+    }
+
+    fn carry_out(&mut self, effect: Effect, entry: &Entry) {
+        match effect {
+            Effect::CopyText(text) => self.copy_text(text),
+            Effect::OpenTerminal(folder) => {
+                if self.terminal.trim().is_empty() {
+                    self.notify_locally(
+                        "No terminal to open",
+                        "Set general.terminal in the config.",
+                        tileception_notify::Urgency::Normal,
+                    );
+                } else {
+                    self.open_terminal_in(&folder.to_string_lossy());
+                }
+            }
+            Effect::Reveal { uris, folder } => {
+                // The file manager interface selects the files; without a
+                // file manager that offers it, just open their folder.
+                let script = "dbus-send --session --print-reply --dest=org.freedesktop.FileManager1 \
+                    /org/freedesktop/FileManager1 org.freedesktop.FileManager1.ShowItems \
+                    \"array:string:$1\" string: >/dev/null 2>&1 || exec xdg-open \"$2\"";
+                let args = ["-c", script, "sh", &uris.join(","), &folder.to_string_lossy()];
+                self.spawn("sh", &args.map(String::from));
+            }
+            Effect::Nothing => {
+                tracing::info!("file actions: {} is not available yet; the drop was called off", entry.label);
+            }
+        }
+    }
+}
+
+/// The panel beside the drag's card (`anchor`): a line per key with a few
+/// of its actions, the open one a reel, and what a release would do.
+pub fn draw_reel(painter: &mut Painter, reel: &Reel, anchor: Rect, pointer: (f64, f64), screen: Rect) {
+    let theme = painter.theme();
+    let line_style = Style::new(theme.font_size * 0.85, theme.text);
+    let small = Style::new(theme.font_size * 0.78, theme.muted);
+    let chosen = reel.chosen();
+    // What a release would do, with room for its wrapped lines.
+    let (headline, detail) = match chosen {
+        Some(entry) => describe(entry, &reel.selection),
+        None if reel.open.is_some() => {
+            ("Nothing here for these files".to_string(), "Esc for a normal drop".to_string())
+        }
+        None => (String::new(), "Scroll, or tap a key to open its list".to_string()),
+    };
+    let text_width = WIDTH - 28.0;
+    let headline_height =
+        if headline.is_empty() { 0.0 } else { painter.measure(&headline, text_width, line_style.lines(2)).1 };
+    let detail_height = painter.measure(&detail, text_width, small.lines(3)).1;
+    let foot_height =
+        if reel.open.is_some() { headline_height + detail_height + 16.0 + 10.0 } else { detail_height + 10.0 };
+    let reel_height = REEL_ROWS as f64 * ROW;
+    let height = 6.0 + 3.0 * (ROW + 4.0) + if reel.open.is_some() { reel_height } else { 0.0 } + foot_height;
+
+    // Beside the card, or to the left of the pointer when there is no room;
+    // the chosen row level with the card.
+    let mut left = anchor.right() + 8.0;
+    if left + WIDTH > screen.right() - 6.0 {
+        left = pointer.0 - WIDTH - 14.0;
+    }
+    let open_at = reel.open.map_or(0, Family::index) as f64;
+    let anchor_y = 3.0 + open_at * (ROW + 4.0) + 2.0 + if reel.open.is_some() { ROW + 2.5 * ROW } else { ROW / 2.0 };
+    let wanted = anchor.y + anchor.h.min(60.0) / 2.0 - anchor_y;
+    let top = wanted.min(screen.bottom() - height - 6.0).max(screen.y + 6.0);
+    let panel = Rect::new(left, top, WIDTH, height);
+    // Framed like the drag's card beside it.
+    let frame = Shape {
+        border_width: 1.0,
+        border: theme.border,
+        glow_radius: 18.0,
+        glow: Colour([0.0, 0.0, 0.0, 0.35]),
+        ..Shape::filled(theme.surface_raised.alpha(0.96), theme.popup_radius)
+    };
+    painter.shape(panel, frame);
+
+    let well = theme.background.alpha(0.55);
+    let mut line_top = panel.y + 3.0;
+    for family in Family::ALL {
+        let list = reel.list(family);
+        let open = reel.open == Some(family);
+        let block =
+            Rect::new(panel.x + 5.0, line_top + 2.0, panel.w - 10.0, ROW + if open { reel_height } else { 0.0 });
+        if open {
+            painter.fill(block, well, 7.0);
+        }
+        let centre = block.y + ROW / 2.0;
+        let cap_style = Style::new(theme.font_size * 0.68, if open { theme.on_accent } else { theme.muted }).bold();
+        let cap_width = (painter.measure(family.key(), 60.0, cap_style).0 + 10.0).max(30.0);
+        let cap = Rect::new(block.x + 8.0, centre - 8.0, cap_width, 16.0);
+        if open {
+            painter.shape(cap, Shape { radius: 4.0, fill: (theme.accent, theme.accent_end), ..Default::default() });
+        } else {
+            painter.shape(
+                cap,
+                Shape { border_width: 1.0, border: theme.border, ..Shape::filled(theme.surface_raised, 4.0) },
+            );
+        }
+        painter.text(family.key(), cap, cap_style.align(Align::Centre));
+        let name = Rect::new(cap.right() + 7.0, block.y, 58.0, ROW);
+        painter.text(family.label(), name, line_style.bold());
+        let more = if open {
+            format!("{} of {}", reel.index[family.index()] + 1, list.len())
+        } else if list.len() > PREVIEWS {
+            format!("+{}", list.len() - PREVIEWS)
+        } else {
+            String::new()
+        };
+        let faint = Style::new(theme.font_size * 0.75, theme.muted.alpha(0.8));
+        let more_width = if more.is_empty() { 0.0 } else { painter.measure(&more, 80.0, faint).0 };
+        painter.text(&more, Rect::new(block.right() - 8.0 - more_width, block.y, more_width + 1.0, ROW), faint);
+        if !open {
+            let peek = peek(list);
+            let room = block.right() - 8.0 - more_width - 6.0 - name.right();
+            painter.text(&peek, Rect::new(name.right(), block.y, room.max(1.0), ROW), small);
+        } else {
+            draw_rows(painter, reel, family, Rect::new(block.x, block.y + ROW, block.w, reel_height));
+        }
+        line_top += block.h + 4.0;
+    }
+
+    // What a release does, or how to start.
+    if reel.open.is_some() {
+        let not_yet = chosen.is_some_and(|entry| entry.status == Status::NotYet);
+        let note = Rect::new(panel.x + 5.0, line_top + 3.0, panel.w - 10.0, headline_height + detail_height + 14.0);
+        painter.fill(note, well, 7.0);
+        let colour = if not_yet { theme.warning } else { theme.text };
+        let headline_rect = Rect::new(note.x + 9.0, note.y + 6.0, text_width, headline_height);
+        painter.text(&headline, headline_rect, line_style.colour(colour).lines(2));
+        let detail_rect = Rect::new(note.x + 9.0, headline_rect.bottom() + 2.0, text_width, detail_height);
+        painter.text(&detail, detail_rect, small.lines(3));
+    } else {
+        painter.text(&detail, Rect::new(panel.x + 13.0, line_top + 2.0, text_width, detail_height), small.lines(3));
+    }
+}
+
+/// The open list as a drum: the chosen row in a band in the middle.
+fn draw_rows(painter: &mut Painter, reel: &Reel, family: Family, area: Rect) {
+    let theme = painter.theme();
+    let list = reel.list(family);
+    let index = reel.index[family.index()];
+    let middle = (REEL_ROWS / 2) as f64;
+    let band = Rect::new(area.x + 4.0, area.y + middle * ROW, area.w - 8.0, ROW);
+    painter.fill(band, theme.accent.alpha(0.16), 6.0);
+    painter.fill(Rect::new(band.x, band.y + 4.0, 2.0, ROW - 8.0), theme.accent, 1.0);
+    let alpha = painter.alpha;
+    for slot in 0..REEL_ROWS {
+        let offset = slot as i64 - middle as i64;
+        let Some(entry) = usize::try_from(index as i64 + offset).ok().and_then(|position| list.get(position)) else {
+            continue;
+        };
+        let row = Rect::new(area.x + 8.0, area.y + slot as f64 * ROW, area.w - 16.0, ROW);
+        let fade = match offset.abs() {
+            0 => 1.0,
+            1 => 0.75,
+            _ => 0.35,
+        };
+        let not_yet = entry.status == Status::NotYet;
+        painter.alpha = alpha * fade * if not_yet { 0.6 } else { 1.0 };
+        let current = offset == 0;
+        let colour = if current { theme.text } else { theme.muted };
+        let lead = Rect::new(row.x, row.y, 40.0, ROW);
+        match entry.tag {
+            Some(tag) => {
+                let badge = Rect::new(lead.x, row.y + 7.0, 40.0, 14.0);
+                painter.shape(
+                    badge,
+                    Shape { border_width: 1.0, border: theme.border, ..Shape::filled(Colour::TRANSPARENT, 4.0) },
+                );
+                let style = Style::new(theme.font_size * 0.62, colour).bold().align(Align::Centre);
+                painter.text(tag, badge, style);
+            }
+            None => painter.glyph(
+                entry.icon,
+                Rect::new(lead.x + 12.0, row.y + 6.0, 16.0, 16.0),
+                16,
+                if current { theme.accent } else { colour },
+            ),
+        }
+        let state_text = if not_yet { "Not yet" } else { "" };
+        let state_style =
+            Style::new(theme.font_size * 0.72, if current && not_yet { theme.warning } else { theme.muted });
+        let state_width = if not_yet { painter.measure(state_text, 80.0, state_style).0 } else { 0.0 };
+        let label = Rect::new(lead.right() + 8.0, row.y, row.right() - lead.right() - 14.0 - state_width, ROW);
+        painter.text(&entry.label, label, Style::new(theme.font_size * 0.88, colour));
+        if not_yet {
+            painter.text(state_text, Rect::new(row.right() - state_width, row.y, state_width + 1.0, ROW), state_style);
+        }
+    }
+    painter.alpha = alpha;
+}
+
+/// A few of a list's actions, the working ones first.
+fn peek(list: &[Entry]) -> String {
+    if list.is_empty() {
+        return "Nothing for these files".into();
+    }
+    let ready = list.iter().filter(|entry| entry.status == Status::Ready);
+    let rest = list.iter().filter(|entry| entry.status != Status::Ready);
+    ready.chain(rest).take(PREVIEWS).map(|entry| entry.short.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// Two lines on what releasing would do with this entry chosen.
+fn describe(entry: &Entry, selection: &Selection) -> (String, String) {
+    match entry.status {
+        Status::Ready => {
+            let headline = match entry.key {
+                "path" if selection.count() > 1 => format!("Release to copy the paths of {}", selection.subject()),
+                "path" => format!("Release to copy the path of {}", selection.subject()),
+                "reveal" => format!("Release to show {} in the file manager", selection.subject()),
+                "terminal" => {
+                    let folder =
+                        selection.folder().map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
+                    format!("Release to open a terminal in {folder}")
+                }
+                _ => format!("Release: {}", entry.label),
+            };
+            (headline, format!("{}. Nothing is dropped. Esc for a normal drop.", entry.outcome))
+        }
+        Status::NotYet => {
+            let would =
+                if entry.makes { format!("Would make {}. ", entry.outcome) } else { format!("{}. ", entry.outcome) };
+            (
+                format!("{}: not available yet", entry.label),
+                format!("{would}Releasing changes nothing and drops nothing. Esc for a normal drop."),
+            )
+        }
+    }
+}
