@@ -1,10 +1,10 @@
 #!/bin/sh
 # Undoes install-greeter.sh: tileception-setup switches back to the login
 # screen it replaced and restores greetd's config, then this removes
-# /usr/local/bin/tileception, the greeter's memory of the last login, the
-# shared looks and their AccountsService extension. greetd and
-# /etc/tileception/greeter.toml are kept; pass --purge to remove the config
-# too. The switch back takes effect at the next boot.
+# /usr/local/bin/tileception with its polkit policy, the greeter's memory of
+# the last login, the shared looks and their AccountsService extension.
+# greetd and /etc/tileception/greeter.toml are kept; pass --purge to remove
+# the config too. The switch back takes effect at the next boot.
 set -e
 cd "$(dirname "$0")/.."
 TILECEPTION_SETUP_LIB=1 . resources/tileception-setup
@@ -17,8 +17,8 @@ if [ -e /usr/local/bin/tileception ]; then
     if systemctl is-active --quiet greetd.service; then
         echo "Kept /usr/local/bin/tileception while greetd runs; run this again after a reboot to remove it"
     else
-        sudo rm -f /usr/local/bin/tileception
-        echo "Removed /usr/local/bin/tileception"
+        sudo rm -f /usr/local/bin/tileception /usr/share/polkit-1/actions/org.tileception.greeter.policy
+        echo "Removed /usr/local/bin/tileception and its polkit policy"
     fi
 fi
 if [ -e /var/lib/tileception-greeter ]; then

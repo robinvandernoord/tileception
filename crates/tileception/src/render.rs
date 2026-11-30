@@ -46,6 +46,7 @@ smithay::backend::renderer::element::render_elements! {
     Texture = TextureRenderElement<GlesTexture>,
     Clipped = CropRenderElement<AreaElement>,
     Backdrop = crate::frost::Backdrop,
+    Rain = crate::greeter::rain_gl::RainElement,
     Rounded = crate::rounded::Rounded<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
     RoundedCropped = crate::rounded::CroppedRounded,
 }
@@ -462,7 +463,7 @@ impl Tileception {
                 push_shape(&mut elements, shapes.as_ref(), &drawn.content, outline);
             }
             // Plugins' own surfaces go over the frames drawn for them.
-            let slots = self.dashboard_slots(self.home_centre());
+            let slots = self.dashboard_slots();
             elements.extend(self.dashboard_surface_elements(renderer, &slots));
             let mut painter = crate::ui::Painter::new(self, renderer);
             painter.alpha = fade;

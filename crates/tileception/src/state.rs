@@ -216,6 +216,8 @@ pub struct Tileception {
     pub rounded: std::cell::OnceCell<Option<smithay::backend::renderer::gles::GlesTexProgram>>,
     /// Blurred backdrops for frosted panels.
     pub frost: std::cell::RefCell<crate::frost::Frost>,
+    /// The greeter's rain texture and shader.
+    pub rain: std::cell::RefCell<crate::greeter::rain_gl::RainCache>,
     /// The apps listening for whether blur behind windows is drawn.
     pub blur_managers: crate::blur::Managers,
     pub power_menu: Option<crate::power::PowerMenu>,
@@ -451,6 +453,7 @@ impl Tileception {
             shapes: Default::default(),
             rounded: Default::default(),
             frost: Default::default(),
+            rain: Default::default(),
             blur_managers: Default::default(),
             power_menu: None,
             feedback: None,

@@ -2155,7 +2155,10 @@ impl Tileception {
         let grid = self.home_grid();
         let columns = if grid { self.home_columns() } else { 1 };
         let row_h = if grid { TILE_H } else { ROW_H };
-        let available = (screen.h - 32.0 - PAD * 2.0 - FIELD_H - CAPTION_H - FOOTER_H).max(row_h);
+        // The welcome screen's panel grows down from its usual top edge and
+        // never above it.
+        let room_h = if self.launcher.home { screen.bottom() - 16.0 - home_top(screen) } else { screen.h - 32.0 };
+        let available = (room_h - PAD * 2.0 - FIELD_H - CAPTION_H - FOOTER_H).max(row_h);
         // A plugin's prompt takes the results' place.
         let prompt_h = self.prompt_height(width - 2.0 * PAD).map(|height| height.min(available));
         let results = if prompt_h.is_some() { 0 } else { results };
@@ -2179,7 +2182,7 @@ impl Tileception {
         // A fixed top edge, so the field stays put while results come and go.
         // The welcome screen sits lower, under its clock.
         let top = if self.launcher.home {
-            (screen.y + screen.h * 0.30).max(screen.y + 180.0).min(screen.bottom() - 16.0 - height).max(screen.y + 16.0)
+            home_top(screen).min(screen.bottom() - 16.0 - height).max(screen.y + 16.0)
         } else {
             (screen.y + screen.h * 0.18).min(screen.bottom() - 16.0 - height).max(screen.y + 16.0)
         };
@@ -2210,14 +2213,15 @@ impl Tileception {
         let prompt = prompt_h.map(|height| Rect::new(panel.x + PAD, caption.bottom(), panel.w - 2.0 * PAD, height));
         let text = Rect::new(field.x + 44.0, field.y, field.w - 58.0, field.h);
         // Under the panel: what is playing, then the plugins' cards, as far
-        // as the screen has room for them.
+        // as the screen has room for them. The welcome screen has them on
+        // its dashboard instead.
         let lowest = screen.bottom() - 8.0;
-        let playing = self.media.snapshot.media.active().is_some();
+        let playing = !self.launcher.home && self.media.snapshot.media.active().is_some();
         let media = playing
             .then(|| crate::controls::media_card_layout(panel.x, panel.bottom() + 12.0, panel.w))
             .filter(|card| card.rect.bottom() <= lowest);
         let mut cards = Vec::new();
-        if media.is_some() || !playing {
+        if !self.launcher.home && (media.is_some() || !playing) {
             let mut top = media.as_ref().map_or(panel.bottom() + 12.0, |card| card.rect.bottom() + CARD_GAP);
             let offered = self.plugins.as_ref().map(crate::plugins::Host::launcher_cards).unwrap_or_default();
             for (plugin, card) in offered {
@@ -2229,7 +2233,7 @@ impl Tileception {
                 cards.push((plugin.to_string(), card.clone(), laid));
             }
         }
-        let dashboard = if self.launcher.home { self.dashboard_slots(panel) } else { Vec::new() };
+        let dashboard = if self.launcher.home { self.dashboard_slots() } else { Vec::new() };
         let adding = if self.launcher.home { self.dashboard_adding(footer) } else { None };
         LauncherLayout {
             panel,
@@ -2248,17 +2252,26 @@ impl Tileception {
         }
     }
 
-    /// Where the welcome screen's panel stands, across its width, for the
-    /// dashboard beside it when the welcome screen is not open.
-    pub(crate) fn home_centre(&self) -> Rect {
+    /// What the dashboard keeps clear for the welcome screen's panel:
+    /// centred, under its clock, as tall as the panel grows with a full
+    /// list of results (the most apps, or the most search results and
+    /// "Ask the Wizard"), in whole cells of the dashboard's grid. Also
+    /// while the welcome screen is closed.
+    pub(crate) fn home_panel(&self) -> Rect {
         let screen = self.output_rect();
         let width = (screen.w - 32.0).clamp(1.0, PANEL_W);
-        Rect::new(screen.x + (screen.w - width) / 2.0, screen.y, width, screen.h)
+        let tiles = MAX_ROWS.div_ceil(self.home_columns()) as f64 * TILE_H;
+        let rows = (MAX_ROWS + 1) as f64 * ROW_H;
+        let height = crate::dashboard::whole_cells(PAD * 2.0 + FIELD_H + CAPTION_H + tiles.max(rows) + FOOTER_H);
+        Rect::new(screen.x + (screen.w - width) / 2.0, home_top(screen), width, height)
     }
 
-    /// The launcher's panel as laid out now.
-    pub(crate) fn launcher_panel(&self) -> Rect {
-        self.launcher_layout().panel
+    /// Where the welcome screen's clock begins at the top, or its panel
+    /// when there is no room for the clock: what the dashboard keeps clear
+    /// above the panel, also while the welcome screen is closed.
+    pub(crate) fn home_clock_top(&self) -> f64 {
+        let top = self.home_panel().y;
+        clock_top(top, self.output_rect().y).unwrap_or(top)
     }
 
     /// The welcome screen with nothing typed: apps as a grid of tiles.
@@ -2321,6 +2334,17 @@ impl Tileception {
         }
         if let Some((rect, click)) = Tileception::dashboard_remove_at(&layout.dashboard, point) {
             return Some(crate::ui::PointerTarget::button(rect, PointerAction::Dashboard(click)));
+        }
+        // The button resizing an item is held, not clicked.
+        if Tileception::dashboard_resize_at(&layout.dashboard, point).is_some() {
+            return None;
+        }
+        for slot in &layout.dashboard {
+            if let crate::dashboard::Shown::Media { card } = &slot.what
+                && let Some(target) = self.media_pointer_target(card, point)
+            {
+                return Some(target);
+            }
         }
         if layout.dashboard.iter().any(|slot| slot.rect.contains(point)) {
             // Only a card's controls (and the button removing an item) are buttons; the items themselves are
@@ -2400,14 +2424,13 @@ impl Tileception {
         // Fades in while dropping into place.
         let shown = ease_out(self.launcher.opened.elapsed().as_secs_f64() / 0.16);
         painter.alpha = shown as f32;
-        let clock_space = layout.panel.y - self.output_rect().y - 48.0;
-        if self.launcher.home && clock_space >= 100.0 {
+        let clock = clock_top(layout.panel.y, self.output_rect().y).filter(|_| self.launcher.home);
+        if let Some(top) = clock {
             // The welcome screen leaves the wallpaper as it is, under a clock.
             let now = LocalTime::now();
             let clock = now.as_ref().map(LocalTime::clock).unwrap_or_default();
             let date = now.as_ref().map(LocalTime::date).unwrap_or_default();
-            let scale = (clock_space / 156.0).min(1.0);
-            let top = layout.panel.y - 156.0 * scale;
+            let scale = (layout.panel.y - top) / 156.0;
             let shadow = Colour([0.0, 0.0, 0.0, 0.45]);
             let clock_style =
                 Style::new(theme.font_size * 5.4 * scale as f32, theme.text).weight(300).align(Align::Centre);
@@ -3260,7 +3283,9 @@ fn subtitle(app: &tileception_apps::App) -> Option<&str> {
 
 /// The largest image `copy-image` takes.
 const MAX_IMAGE: u64 = 64 * 1024 * 1024;
-const PANEL_W: f64 = 620.0;
+/// Fifteen cells of the dashboard's grid, so the items around the welcome
+/// screen's panel line up with its sides.
+pub(crate) const PANEL_W: f64 = 648.0;
 const PAD: f64 = 10.0;
 const FIELD_H: f64 = 52.0;
 const CAPTION_H: f64 = 32.0;
@@ -3319,12 +3344,25 @@ impl LauncherLayout {
         self.panel.contains(point)
             || self.media.as_ref().is_some_and(|card| card.rect.contains(point))
             || self.cards.iter().any(|(_, _, laid)| laid.rect.contains(point))
-            || self
-                .dashboard
-                .iter()
-                .any(|slot| slot.rect.contains(point) || crate::dashboard::remove_button(slot.rect).contains(point))
+            || self.dashboard.iter().any(|slot| {
+                slot.rect.contains(point)
+                    || crate::dashboard::remove_button(slot.rect).contains(point)
+                    || crate::dashboard::resize_button(slot.rect).contains(point)
+            })
             || self.adding.as_ref().is_some_and(|adding| adding.covers(point))
     }
+}
+
+/// The welcome screen panel's top edge, unless it is too tall for it.
+fn home_top(screen: Rect) -> f64 {
+    (screen.y + screen.h * 0.30).max(screen.y + 180.0)
+}
+
+/// Where the welcome screen's clock begins above a panel at `panel_top`;
+/// None when there is no room for it.
+fn clock_top(panel_top: f64, screen_top: f64) -> Option<f64> {
+    let space = panel_top - screen_top - 48.0;
+    (space >= 100.0).then(|| panel_top - 156.0 * (space / 156.0).min(1.0))
 }
 
 fn launcher_settings_button(footer: Rect) -> Rect {

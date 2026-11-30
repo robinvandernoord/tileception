@@ -5385,6 +5385,7 @@ fn export_docs_to(root: &std::path::Path) -> std::io::Result<()> {
         ("wizard.md", include_str!("../../../docs/wizard.md")),
         ("troubleshooting.md", include_str!("../../../docs/troubleshooting.md")),
         ("development.md", include_str!("../../../docs/development.md")),
+        ("architecture.md", include_str!("../../../docs/architecture.md")),
         ("index.md", include_str!("../../../docs/index.md")),
     ] {
         let content = content.replace("(../crates/tileception/src/default-config.toml)", "(../default-config.toml)");
@@ -5587,6 +5588,12 @@ fn doctor_context(mode: &str) -> String {
          rfkill, switched off). `bluetooth on|off`, `connect|disconnect|forget <name>`, `search` and \
          `pair <name>` act on it. Failed connections show a notification with the reason; sound output follows \
          the sound server (PipeWire/WirePlumber).\n\
+         - When an app's dialog never opens (Save as, Open file, a permission prompt), one possible cause is \
+         the desktop portal's GTK backend not running, if the app asks the portal for it. Check `systemctl --user \
+         status xdg-desktop-portal-gtk`, `journalctl --user -b -u xdg-desktop-portal-gtk` and the log for a \
+         warning about it before changing anything. If it failed, `systemctl --user reset-failed \
+         xdg-desktop-portal-gtk` and `systemctl --user start xdg-desktop-portal-gtk` start it again; once it \
+         runs, have the user try the dialog again. troubleshooting.md explains the causes.\n\
          - Updates: `tileception msg updates` lists what waits (APT, Flatpak, Snap, firmware, uvenv). \
          `tileception msg updates history since YYYY-MM-DD` lists what apt updated, installed and removed from \
          that day on, with versions, newest first; use it for questions such as \"what changed since Tuesday?\", \
@@ -5866,7 +5873,7 @@ mod tests {
             let folder = file.parent().unwrap();
             for link in text.split("](").skip(1).filter_map(|rest| rest.split(')').next()) {
                 let target = link.split('#').next().unwrap();
-                if target.ends_with(".md") && target != "PLAN.md" {
+                if target.ends_with(".md") {
                     assert!(folder.join(target).is_file(), "{} links to missing {target}", file.display());
                 }
             }

@@ -362,9 +362,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.start_sleep_watch();
         state.start_screensaver();
         export_session_environment(&state);
-        if argv.iter().any(|argument| argument == RESTARTED) {
-            restart_portals();
-        }
+        start_portals(argv.iter().any(|argument| argument == RESTARTED));
     }
     // TILECEPTION_PORTAL serves the portal backend from a nested or headless
     // instance, on its session bus, for tests with a portal of their own.
@@ -522,28 +520,63 @@ fn run_greeter(nested: bool, headless: bool) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-/// The portal backends that are Wayland clients, started again after a
-/// restart in place. They exit with the old compositor, and the portal
-/// frontend at once asks D-Bus to start them again, before this one listens;
-/// that start fails, and dbus-daemon waits its whole start timeout (two
-/// minutes) before trying again. Meanwhile every app that asks the portal
-/// for settings as it starts (GTK 4 ones, such as Ghostty) opens no window.
-/// A backend that comes up and takes its name ends the wait.
-const RESTARTED_PORTALS: [&str; 2] = ["xdg-desktop-portal-gtk.service", "xdg-desktop-portal-wlr.service"];
+/// The portal backends that are Wayland clients, started for every session
+/// once it has told systemd and D-Bus its display.
+///
+/// One started without a display exits at once, and after a few tries
+/// systemd gives up on it (`start-limit-hit`). With the user's systemd
+/// lingering, that can happen at boot, before anyone logs in, and a logout
+/// does not end it. An app that then asks for a file chooser or a
+/// permission prompt gets no dialog. A login therefore forgets such failures
+/// and starts the backends, leaving one that already runs alone: an app
+/// started at login may be using it, and another session's screen share
+/// may be too.
+///
+/// After a restart in place they exit with the old compositor, and the
+/// portal frontend at once asks D-Bus to start them again, before this one
+/// listens; that start fails, and dbus-daemon waits its whole start timeout
+/// (two minutes) before trying again, so GTK 4 apps that ask the portal for
+/// settings as they start open no window meanwhile. Then they are restarted.
+const PORTAL_BACKENDS: [&str; 2] = ["xdg-desktop-portal-gtk.service", "xdg-desktop-portal-wlr.service"];
 
-fn restart_portals() {
-    // Queued, not waited for: the compositor keeps starting meanwhile.
-    let spawned = std::process::Command::new("systemctl")
-        .args(["--user", "--no-block", "restart"])
-        .args(RESTARTED_PORTALS)
-        .spawn();
-    match spawned {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+/// Forgets earlier failures of the portal backends and starts them, or
+/// restarts them after a restart in place, each on a thread of its own so
+/// the compositor keeps starting meanwhile and one that hangs does not hold
+/// up the other. Waits for each to come up and says in the log which did
+/// not, and why.
+fn start_portals(restart: bool) {
+    let verb = if restart { "restart" } else { "start" };
+    for unit in PORTAL_BACKENDS {
+        let spawned = std::thread::Builder::new().name("portal-start".into()).spawn(move || {
+            // Not loaded or not failed is fine: there is nothing to forget.
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "reset-failed", unit])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            // Waits for the start job, so a backend that fails later on,
+            // after its start limit or a timeout, is reported too.
+            match std::process::Command::new("systemctl").args(["--user", verb, unit]).output() {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => {
+                    let reason = String::from_utf8_lossy(&output.stderr);
+                    let reason = reason.trim();
+                    if unit == PORTAL_BACKENDS[0] {
+                        tracing::warn!(
+                            "{unit} did not start ({}): {reason} File choosers and permission prompts that apps \
+                             ask the desktop portal for will not open. `journalctl --user -u {unit}` says why.",
+                            output.status
+                        );
+                    } else {
+                        tracing::warn!("{unit} did not start ({}): {reason}", output.status);
+                    }
+                }
+                Err(error) => tracing::warn!("could not run systemctl to {verb} {unit}: {error}"),
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::warn!("could not start {unit}: {error}");
         }
-        Err(error) => tracing::warn!("could not restart the portal backends: {error}"),
     }
 }
 
@@ -560,9 +593,11 @@ fn export_session_environment(state: &Tileception) {
         .env("WAYLAND_DISPLAY", &state.socket_name)
         .env("XDG_SESSION_TYPE", "wayland")
         .env("XDG_CURRENT_DESKTOP", std::env::var_os("XDG_CURRENT_DESKTOP").unwrap_or_else(|| "Tileception".into()))
-        .env_remove("DISPLAY")
         .arg("--systemd")
         .args(vars)
+        // No X display until Xwayland is ready and names its own: one left
+        // from another desktop would send programs started meanwhile there.
+        .arg("DISPLAY=")
         .status();
     if !matches!(status, Ok(exit_status) if exit_status.success()) {
         tracing::warn!("could not export the session environment to D-Bus");

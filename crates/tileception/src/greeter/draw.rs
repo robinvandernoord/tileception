@@ -4,7 +4,7 @@
 use smithay::backend::renderer::{element::memory::MemoryRenderBuffer, gles::GlesRenderer};
 use tileception_core::{Point, Rect};
 
-use super::{Action, Auth, Greeter, access::Aid, rain, settings::Panel, settings::WallpaperFallback};
+use super::{Action, Auth, Greeter, access::Aid, rain, rain_gl, settings::Panel, settings::WallpaperFallback};
 use crate::{
     Tileception,
     render::OutputElement,
@@ -492,20 +492,15 @@ impl Tileception {
         };
         // Quieter behind the clock, so it stands out.
         let strength: f32 = if clock.is_some() { 0.55 } else { 1.0 };
+        let mut quarters = rain_gl::Quarters::new(grid.cols, grid.rows);
+        let mut lit_cells = Vec::new();
+        let mut clock_cells = Vec::new();
         for col in 0..grid.cols {
             let cells = rain::column(col, grid.rows, moment);
             for (row, lit) in cells.into_iter().enumerate() {
                 let cell = grid.rect(col, row);
                 if clock.as_ref().is_some_and(|carved| carved[row * grid.cols + col]) {
-                    // The clock's tiles, with the rain passing over them.
-                    let inset = (grid.cell * 0.05).max(1.0);
-                    let tile = Rect::new(cell.x + inset, cell.y + inset, cell.w - 2.0 * inset, cell.h - 2.0 * inset);
-                    painter.solid(tile, head.mix(white, 0.1).alpha(0.82));
-                    if let Some(lit) = lit.filter(|lit| lit.bright > 0.4) {
-                        for part in rain::quadrants(lit.glyph, cell) {
-                            painter.solid(part, head.mix(white, 0.75).alpha(lit.bright));
-                        }
-                    }
+                    clock_cells.push((cell, lit));
                     continue;
                 }
                 let Some(lit) = lit else { continue };
@@ -514,8 +509,42 @@ impl Tileception {
                 } else {
                     tail.mix(head, lit.bright).alpha((0.12 + 0.8 * lit.bright) * strength)
                 };
-                for part in rain::quadrants(lit.glyph, cell) {
+                quarters.light(col, row, lit.glyph, colour.0);
+                lit_cells.push((lit.glyph, cell, colour));
+            }
+        }
+        // One element drawn by a shader; a rectangle per quarter when the
+        // shader is not available.
+        let area = Rect::new(
+            grid.left + painter.offset.0,
+            grid.top + painter.offset.1,
+            grid.cols as f64 * grid.cell,
+            grid.rows as f64 * grid.cell,
+        );
+        let output = self.output.as_ref().map(|output| output.name()).unwrap_or_default();
+        let gap = ((grid.cell * 0.1).max(1.0) * self.scale) as f32;
+        let alpha = painter.alpha;
+        let geometry = crate::render::physical(&area, self.scale);
+        let element = (alpha > 0.0)
+            .then(|| self.rain.borrow_mut().element(painter.renderer(), &output, quarters, geometry, gap, alpha))
+            .flatten();
+        if let Some(element) = element {
+            painter.element(OutputElement::Rain(element));
+        } else {
+            for (glyph, cell, colour) in lit_cells {
+                for part in rain::quadrants(glyph, cell) {
                     painter.solid(part, colour);
+                }
+            }
+        }
+        // The clock's tiles, with the rain passing over them.
+        for (cell, lit) in clock_cells {
+            let inset = (grid.cell * 0.05).max(1.0);
+            let tile = Rect::new(cell.x + inset, cell.y + inset, cell.w - 2.0 * inset, cell.h - 2.0 * inset);
+            painter.solid(tile, head.mix(white, 0.1).alpha(0.82));
+            if let Some(lit) = lit.filter(|lit| lit.bright > 0.4) {
+                for part in rain::quadrants(lit.glyph, cell) {
+                    painter.solid(part, head.mix(white, 0.75).alpha(lit.bright));
                 }
             }
         }

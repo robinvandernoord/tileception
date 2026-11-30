@@ -215,14 +215,23 @@ dashboard behind them. The dashboard needs room beside the welcome screen; on a 
 show. Tap **Super** to put the welcome screen and dashboard away for a plain
 desktop, and tap it again to bring them back.
 
-Drag an item on the welcome screen's dashboard to put it anywhere beside the
-welcome screen. It snaps to an 8-pixel grid, and an item dropped on another
-moves to the nearest free place; the others stay where they are. Drag a
-picture or plugin surface by its title, anything else from anywhere but its
-buttons. Item positions are saved in
-`~/.local/state/tileception/dashboard-layout.toml` relative to the nearest
-screen corner, so they stay in place on different screen sizes. Delete this
-file to reset to the default layout.
+Drag a dashboard item to place it anywhere beside the welcome screen or above
+the clock. A grid appears while you drag so items snap neatly into alignment.
+If you drop an item on top of another, it moves to the nearest free spot while
+the rest stay put. Drag a picture or plugin surface by its title, and other
+items from anywhere except their buttons.
+
+To resize an item, hover over it and drag the resize handle in its bottom-right
+corner. It resizes one grid cell at a time, keeping its top-left corner fixed.
+Pictures and plugin surfaces can be resized in both width and height;
+notifications and plugin cards resize only in width, since their height adjusts
+automatically to their content. Resizing stops before overlapping another item
+or the welcome screen.
+
+Item positions and sizes are saved in
+`~/.local/state/tileception/dashboard-layout.toml`. Positions are stored
+relative to the nearest screen corner so items stay in place across different
+screen sizes. Delete this file to reset to the default layout.
 
 To remove an item, point at it and click the round **x** on its corner. It
 stays away, also after a restart, until you bring it back with the **+** beside

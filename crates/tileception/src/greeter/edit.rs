@@ -253,10 +253,20 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
-/// Has `pkexec` run this program's `greeter write` with `text`, after an
-/// administrator authenticated, if the file is still the `read` one.
+/// Where the greeter's own tileception is installed: the package's, then
+/// install-greeter.sh's. Their polkit policies name these paths.
+const GREETER_BINARIES: [&str; 2] = ["/usr/bin/tileception", "/usr/local/bin/tileception"];
+
+/// Has `pkexec` run `greeter write` with `text`, after an administrator
+/// authenticated, if the file is still the `read` one. It runs the greeter's
+/// own tileception, which checks the file as the login screen will read it,
+/// matches the polkit policy that gives the prompt its message, and is not
+/// a copy in someone's home folder. Without one, this program writes.
 fn write_as_admin(read: &str, text: &str) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|error| format!("cannot find this program: {error}"))?;
+    let exe = match GREETER_BINARIES.iter().map(Path::new).find(|path| path.is_file()) {
+        Some(path) => path.to_path_buf(),
+        None => std::env::current_exe().map_err(|error| format!("cannot find this program: {error}"))?,
+    };
     let mut child =
         Command::new("pkexec").arg(&exe).args(["greeter", "write", read]).stdin(Stdio::piped()).spawn().map_err(
             |error| {

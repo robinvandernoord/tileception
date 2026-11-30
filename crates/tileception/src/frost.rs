@@ -34,7 +34,7 @@ use smithay::{
             gles::{
                 GlesError, GlesFrame, GlesRenderer, GlesTexProgram, GlesTexture, Uniform, UniformName, UniformType,
             },
-            utils::{CommitCounter, DamageSet, OpaqueRegions, draw_render_elements},
+            utils::{CommitCounter, DamageSet, OpaqueRegions},
         },
     },
     utils::{Buffer as BufferCoords, Physical, Point, Rectangle, Scale, Size, Transform},
@@ -861,8 +861,7 @@ impl Frost {
             let mut bound = renderer.bind(even).map_err(|error| error.to_string())?;
             let mut frame = renderer.render(&mut bound, size, Transform::Normal).map_err(|error| error.to_string())?;
             frame.clear(clear.into(), &needed[0]).map_err(|error| error.to_string())?;
-            draw_render_elements::<GlesRenderer, _, _>(&mut frame, one, &wanted, &needed[0])
-                .map_err(|error| error.to_string())?;
+            draw_scene(&mut frame, &wanted, &needed[0]).map_err(|error| error.to_string())?;
             // The next pass samples this texture in the same GL context.
             frame.finish().map(|_| ()).map_err(|error| error.to_string())?;
         }
@@ -882,6 +881,46 @@ impl Frost {
         cache.generation += 1;
         Ok(cache.generation)
     }
+}
+
+/// Draws `elements` (topmost first) where `damage` is, leaving out those
+/// hidden behind opaque ones above. Smithay's `draw_render_elements` also
+/// works out the damage left visible around every opaque element, which
+/// frost does not use: with thousands of small opaque elements, such as the
+/// greeter's rain, that alone took most of a frame.
+fn draw_scene<E: RenderElement<GlesRenderer>>(
+    frame: &mut GlesFrame<'_, '_>,
+    elements: &[E],
+    damage: &[PhysicalRect],
+) -> Result<(), GlesError> {
+    let one = Scale::from(1.0);
+    let mut opaque: Vec<PhysicalRect> = Vec::new();
+    let mut shown = Vec::with_capacity(elements.len());
+    for element in elements {
+        let geometry = element.geometry(one);
+        if !damage.iter().any(|rect| rect.overlaps(geometry))
+            || geometry.subtract_rects(opaque.iter().copied()).is_empty()
+        {
+            continue;
+        }
+        opaque.extend(element.opaque_regions(one).into_iter().map(|mut region| {
+            region.loc += geometry.loc;
+            region
+        }));
+        shown.push((element, geometry));
+    }
+    for (element, geometry) in shown.into_iter().rev() {
+        let parts: Vec<_> = damage
+            .iter()
+            .filter_map(|rect| rect.intersection(geometry))
+            .map(|mut rect| {
+                rect.loc -= geometry.loc;
+                rect
+            })
+            .collect();
+        element.draw(frame, element.src(), geometry, &parts, &[])?;
+    }
+    Ok(())
 }
 
 fn padded(rect: PhysicalRect, radius: i32) -> PhysicalRect {

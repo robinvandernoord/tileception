@@ -225,11 +225,17 @@ impl Tileception {
         if self.is_locked() || (self.feedback.is_none() && self.overlay_under(point)) {
             return None;
         }
+        if self.dashboard_resizing() {
+            return Some(smithay::input::pointer::CursorIcon::NwseResize);
+        }
         if self.panel_reordering() || self.dashboard_dragging() {
             return Some(smithay::input::pointer::CursorIcon::Grabbing);
         }
         if let Some(target) = self.shell_pointer_target(point) {
             return Some(target.cursor);
+        }
+        if self.dashboard_resizable(point) {
+            return Some(smithay::input::pointer::CursorIcon::NwseResize);
         }
         if self.dashboard_grabbable(point) {
             return Some(smithay::input::pointer::CursorIcon::Grab);
@@ -375,6 +381,7 @@ pub mod glyph {
     pub const WIDTH_MEDIUM: &str = r#"<path d="M5 12h14" stroke-width="3.5"/>"#;
     pub const WIDTH_THICK: &str = r#"<path d="M5 12h14" stroke-width="6"/>"#;
     pub const DUCK: &str = r#"<circle cx="10" cy="8" r="3.5"/><path d="M13.5 8.5l3 .5-3 1.2M7 11.5C4.5 11.5 3 13 3 14.8 3 18 6.5 20 11 20s8.5-2.5 9-7c-2 1-4.5 1-6.5-.6"/>"#;
+    pub const RESIZE: &str = r#"<path d="M14 20h6v-6M20 20l-7-7M10 4H4v6M4 4l7 7"/>"#;
 
     /// The symbol for a plugin icon named `glyph:<name>`; the plug for an
     /// unknown name, none for a name without the prefix.
@@ -879,6 +886,16 @@ impl<'a> Painter<'a> {
 
     pub fn theme(&self) -> &'a crate::theme::Theme {
         &self.state.theme
+    }
+
+    /// The renderer, for an element the painter has no method for.
+    pub fn renderer(&mut self) -> &mut GlesRenderer {
+        self.renderer
+    }
+
+    /// A ready-made element above what is painted so far.
+    pub fn element(&mut self, element: OutputElement) {
+        self.layers.push(element);
     }
 
     /// The elements, topmost first as the renderer wants them, with any
