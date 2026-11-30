@@ -148,6 +148,10 @@ what was tried.
 
 Track future work in [GitHub Issues](https://github.com/robinvandernoord/tileception/issues?q=is%3Aissue+is%3Aopen+label%3Aroadmap).
 Use the `roadmap` label with a `horizon:`, `area:` and `status:` label.
+When you start working on a GitHub issue, add the `claimed` label and link
+your work in the issue. If it is already claimed, check who is working on
+it and coordinate before starting. Remove the label when you finish or
+release the issue for someone else to pick up.
 Keep lasting design decisions in [Architecture and design decisions](docs/architecture.md).
 
 ## Buttons
