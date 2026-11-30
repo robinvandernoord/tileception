@@ -234,9 +234,39 @@ pub(crate) fn span(cells: u32) -> f64 {
     f64::from(cells) * CELL - GAP
 }
 
+/// This length rounded up to whole cells of the grid, as [`span`] counts
+/// them: what the welcome screen's panel takes, so it lines up with the
+/// items around it.
+pub(crate) fn whole_cells(length: f64) -> f64 {
+    span(((length + GAP) / CELL - 1e-9).ceil().max(1.0) as u32)
+}
+
 /// The cells nearest to this length, as [`span`] counts them.
 fn cells_near(length: f64) -> u32 {
     ((length + GAP) / CELL).round().max(1.0) as u32
+}
+
+/// The size between `now` and `wanted`, both included, that `fits` and is
+/// nearest to `wanted`, so a pointer that leaps past where an item can grow
+/// still grows it as far as it can go. On a tie, the one nearest in width.
+fn nearest_fitting(now: Cells, wanted: Cells, fits: impl Fn(Cells) -> bool) -> Option<Cells> {
+    let between = |start: u32, target: u32| {
+        let (low, high) = (start.min(target), start.max(target));
+        (low..=high).map(move |cells| (cells.abs_diff(target), cells))
+    };
+    let rows: Vec<(u32, Option<u32>)> = match (now.rows, wanted.rows) {
+        (Some(now_rows), Some(wanted_rows)) => {
+            between(now_rows, wanted_rows).map(|(off, rows)| (off, Some(rows))).collect()
+        }
+        (_, wanted_rows) => vec![(0, wanted_rows)],
+    };
+    between(now.columns, wanted.columns)
+        .flat_map(|(columns_off, columns)| {
+            rows.iter().map(move |&(rows_off, rows)| ((columns_off + rows_off, columns_off), Cells { columns, rows }))
+        })
+        .filter(|(_, cells)| fits(*cells))
+        .min_by_key(|(off, _)| *off)
+        .map(|(_, cells)| cells)
 }
 
 /// The most cells that fit in this length.
@@ -260,8 +290,22 @@ enum Loading {
     Failed,
 }
 
+/// The keys of Tileception's own items. A plugin's are `plugin/id`.
+const NOTIFICATIONS_KEY: &str = "notifications";
+const MEDIA_KEY: &str = "media";
+
+/// The title of one of Tileception's own items in the list of what can be
+/// added, or the key itself for a plugin's item that is not offered now.
+fn title_of(key: &str) -> String {
+    match key {
+        NOTIFICATIONS_KEY => "Notifications".to_string(),
+        MEDIA_KEY => "Now playing".to_string(),
+        _ => key.to_string(),
+    }
+}
+
 /// The file in the state directory with where the user put the items, by
-/// key: `notifications` or `plugin/id`.
+/// key: `notifications`, `media` or `plugin/id`.
 const LAYOUT: &str = "dashboard-layout.toml";
 /// Space between items.
 const GAP: f64 = MARGIN / 2.0;
@@ -389,7 +433,7 @@ struct Drag {
 
 /// One item on the dashboard and where it goes.
 pub(crate) struct Slot {
-    /// `notifications`, or `plugin/id`.
+    /// `notifications`, `media` or `plugin/id`.
     pub key: String,
     pub rect: Rect,
     pub what: Shown,
@@ -401,6 +445,7 @@ impl Shown {
         let rows = |size: Size| span(rows.unwrap_or_else(|| size.rows()).max(MIN_ROWS));
         match self {
             Shown::Notifications { .. } => NOTIFICATIONS,
+            Shown::Media { .. } => crate::controls::media_card_layout(0.0, 0.0, width).rect.h,
             Shown::Card { card, .. } => crate::panel::card_layout(card, 0.0, 0.0, width).rect.h,
             Shown::Picture { picture, .. } => rows(picture.size),
             Shown::Surface { surface, .. } => rows(surface.size),
@@ -419,6 +464,10 @@ pub(crate) enum Shown {
     Notifications {
         count: usize,
         latest: String,
+    },
+    /// What is playing, with its buttons.
+    Media {
+        card: crate::controls::MediaCard,
     },
     Card {
         plugin: String,
@@ -497,31 +546,45 @@ pub(crate) fn resize_button(rect: Rect) -> Rect {
 }
 
 /// The dashboard's room around the welcome screen: the screen within a
-/// margin, less the clock and the panel under it, which run down to the
-/// bottom.
+/// margin, less the clock and the panel under it. The grid starts at the
+/// panel's top left corner, so the items beside, above and below the panel
+/// line up with it.
 pub(crate) struct Room {
     bounds: Rect,
-    /// Where no item goes: the clock and the panel, a margin around them.
+    /// Where the grid's lines cross: the panel's top left corner.
+    origin: Point,
+    /// Where no item goes: the clock and the panel in whole cells, a gap
+    /// around them.
     blocked: Rect,
     /// Where a fresh dashboard fills, in turn: left and right of the
-    /// panel, then above the clock.
-    zones: [Rect; 3],
+    /// panel, then above the clock, then below the panel.
+    zones: [Rect; 4],
     /// The width an item gets unless it was resized: whole cells.
     width: f64,
 }
 
 impl Room {
-    /// Around `centre`, the clock and panel from their top edge down.
-    /// None when there is no room for an item beside it.
-    pub(crate) fn beside(area: Rect, centre: Rect) -> Option<Room> {
+    /// Around the welcome screen's `panel`, whose clock begins at
+    /// `clock_top` above it. None when there is no room for an item beside
+    /// it.
+    pub(crate) fn beside(area: Rect, panel: Rect, clock_top: f64) -> Option<Room> {
         let bounds = area.inset(MARGIN);
-        let top = (centre.y - MARGIN).max(bounds.y);
-        let blocked = Rect::new(centre.x - MARGIN, top, centre.w + 2.0 * MARGIN, (area.bottom() - top).max(0.0));
+        let origin = Point::new(panel.x, panel.y);
+        let clock_rows = ((panel.y - clock_top) / CELL - 1e-9).ceil().max(0.0);
+        let top = panel.y - clock_rows * CELL;
+        let blocked = Rect::new(panel.x - GAP, top - GAP, panel.w + 2.0 * GAP, panel.bottom() - top + 2.0 * GAP);
         let left = Rect::new(bounds.x, bounds.y, (blocked.x - bounds.x).max(0.0), bounds.h);
         let right = Rect::new(blocked.right(), bounds.y, (bounds.right() - blocked.right()).max(0.0), bounds.h);
         let above = Rect::new(blocked.x, bounds.y, blocked.w, (blocked.y - bounds.y).max(0.0));
+        let below = Rect::new(blocked.x, blocked.bottom(), blocked.w, (bounds.bottom() - blocked.bottom()).max(0.0));
         let columns = cells_within(left.w.min(right.w).min(COLUMN));
-        (columns >= MIN_COLUMNS).then_some(Room { bounds, blocked, zones: [left, right, above], width: span(columns) })
+        (columns >= MIN_COLUMNS).then_some(Room {
+            bounds,
+            origin,
+            blocked,
+            zones: [left, right, above, below],
+            width: span(columns),
+        })
     }
 
     /// Whether a rectangle lies in the room, clear of the clock and panel
@@ -537,7 +600,8 @@ impl Room {
     }
 
     /// The rectangle moved into the room, and out from over the clock and
-    /// panel to the nearest side, if it fits there.
+    /// panel to the nearest side, if it fits there: left, right, above or
+    /// below.
     fn clamp(&self, rect: Rect) -> Option<Rect> {
         let bounds = self.bounds;
         if rect.w > bounds.w + 1e-9 || rect.h > bounds.h + 1e-9 {
@@ -557,6 +621,7 @@ impl Room {
             Rect::new(blocked.x - rect.w, inside.y, rect.w, rect.h),
             Rect::new(blocked.right(), inside.y, rect.w, rect.h),
             Rect::new(inside.x, blocked.y - rect.h, rect.w, rect.h),
+            Rect::new(inside.x, blocked.bottom(), rect.w, rect.h),
         ]
         .into_iter()
         .filter(|moved| bounds.contains_rect(moved) && !self.blocks(moved))
@@ -567,18 +632,19 @@ impl Room {
     /// fits within `zone`, and the top edges of its rows for this height.
     fn grid(&self, zone: Rect, width: f64, height: f64) -> (Vec<f64>, Vec<f64>) {
         let steps = |origin: f64, start: f64, end: f64, length: f64| {
-            let first = ((start - origin) / CELL - 1e-9).ceil().max(0.0) as u32;
+            let first = ((start - origin) / CELL - 1e-9).ceil() as i32;
             (first..)
                 .map(move |index| origin + f64::from(index) * CELL)
                 .take_while(move |edge| edge + length <= end + 1e-9)
                 .collect::<Vec<f64>>()
         };
-        (steps(self.bounds.x, zone.x, zone.right(), width), steps(self.bounds.y, zone.y, zone.bottom(), height))
+        (steps(self.origin.x, zone.x, zone.right(), width), steps(self.origin.y, zone.y, zone.bottom(), height))
     }
 
     /// The first free place on the grid for an item this large, as a fresh
     /// dashboard fills: down beside the panel on the left, then on the
-    /// right, each column nearer the panel first, then above the clock.
+    /// right, each column nearer the panel first, then above the clock,
+    /// then below the panel.
     fn first_free(&self, width: f64, height: f64, others: &[Rect]) -> Option<Rect> {
         for (index, zone) in self.zones.iter().enumerate() {
             let (mut across, down) = self.grid(*zone, width, height);
@@ -598,6 +664,17 @@ impl Room {
             }
         }
         None
+    }
+
+    /// The place on the grid nearest to this rectangle, within the room.
+    /// A spot saved on a grid that started elsewhere, or measured from the
+    /// room's far side, lands between its lines.
+    fn snap(&self, rect: Rect) -> Option<Rect> {
+        let (across, down) = self.grid(self.bounds, rect.w, rect.h);
+        let nearest = |edges: Vec<f64>, wanted: f64| {
+            edges.into_iter().min_by(|one, other| (one - wanted).abs().total_cmp(&(other - wanted).abs()))
+        };
+        Some(Rect::new(nearest(across, rect.x)?, nearest(down, rect.y)?, rect.w, rect.h))
     }
 
     /// The free place on the grid nearest to where an item is wanted.
@@ -624,7 +701,7 @@ impl Room {
         let mut rects = vec![None; items.len()];
         for (index, (spot, width, height)) in items.iter().enumerate() {
             let Some(spot) = spot else { continue };
-            if let Some(rect) = self.clamp(spot.rect(self.bounds, *width, *height))
+            if let Some(rect) = self.clamp(spot.rect(self.bounds, *width, *height)).and_then(|rect| self.snap(rect))
                 && self.free(&rect, &placed)
             {
                 placed.push(rect);
@@ -694,9 +771,8 @@ impl Tileception {
     /// centre on it, also on a split screen, and the peek keeps the room
     /// the welcome screen leaves, so items stay put between the two.
     pub(crate) fn dashboard_room(&self) -> Option<Room> {
-        let centre = self.home_centre();
-        let top = self.home_clock_top().clamp(centre.y, centre.bottom());
-        Room::beside(self.screen_room(), Rect::new(centre.x, top, centre.w, centre.bottom() - top))
+        let panel = self.home_panel();
+        Room::beside(self.screen_room(), panel, self.home_clock_top().min(panel.y))
     }
 
     /// The items and where they go around the welcome screen's clock and
@@ -710,8 +786,10 @@ impl Tileception {
             .zip(rects)
             .filter_map(|((key, mut what), rect)| {
                 let rect = rect?;
-                if let Shown::Card { card, laid, .. } = &mut what {
-                    *laid = crate::panel::card_layout(card, rect.x, rect.y, rect.w);
+                match &mut what {
+                    Shown::Card { card, laid, .. } => *laid = crate::panel::card_layout(card, rect.x, rect.y, rect.w),
+                    Shown::Media { card } => *card = crate::controls::media_card_layout(rect.x, rect.y, rect.w),
+                    _ => {}
                 }
                 Some(Slot { key, rect, what })
             })
@@ -760,8 +838,8 @@ impl Tileception {
 
     /// Resizes the held item so its bottom right corner is as near the
     /// pointer as the grid and the room allow, its top left staying put.
-    /// When the size wanted does not fit, it changes only across or down,
-    /// if that fits, else not at all.
+    /// When the size wanted does not fit, it takes the nearest one between
+    /// that and its size now that does: see [`nearest_fitting`].
     fn dashboard_resize_to(&mut self, point: Point) {
         let Some(drag) = self.dashboard.drag.as_ref().filter(|drag| drag.resize) else { return };
         let key = drag.key.clone();
@@ -775,13 +853,12 @@ impl Tileception {
             columns: cells_near(corner.x - slot.rect.x).max(MIN_COLUMNS),
             rows: slot.what.tall().then(|| cells_near(corner.y - slot.rect.y).max(MIN_ROWS)),
         };
-        let tries = [wanted, Cells { rows: now.rows, ..wanted }, Cells { columns: now.columns, ..wanted }];
-        let fits = tries.into_iter().find_map(|cells| {
+        let rect_for = |cells: Cells| {
             let width = span(cells.columns);
-            let rect = Rect::new(slot.rect.x, slot.rect.y, width, slot.what.height(width, cells.rows));
-            room.free(&rect, &others).then_some((cells, rect))
-        });
-        let Some((cells, rect)) = fits else { return };
+            Rect::new(slot.rect.x, slot.rect.y, width, slot.what.height(width, cells.rows))
+        };
+        let Some(cells) = nearest_fitting(now, wanted, |cells| room.free(&rect_for(cells), &others)) else { return };
+        let rect = rect_for(cells);
         if cells == now {
             return;
         }
@@ -790,97 +867,88 @@ impl Tileception {
         self.schedule_render();
     }
 
-    /// Every item's key and what it shows, in the plugins' order.
-    fn dashboard_items(&self, width: f64) -> (Vec<String>, Vec<Shown>) {
-        let mut keys = Vec::new();
+    /// Every item offered now, removed or not, in the plugins' order: its
+    /// key, its title in the list of what can be added, and what it shows.
+    /// Tileception's own come first: the notifications, then what is
+    /// playing. A plugin's cards for the launcher come after its items.
+    fn dashboard_offered_items(&self, width: f64) -> Vec<(String, String, Shown)> {
+        let mut offered = Vec::new();
         let mut ring = KeyRing::default();
-        let mut shown = Vec::new();
         // There until removed, also with none: an item that comes and goes
         // with the count could not be put back on purpose.
-        let count = self.notification_count();
-        if self.shell().notifications().is_builtin() && !self.dashboard.hidden.contains("notifications") {
-            ring.take("notifications");
-            keys.push("notifications".to_string());
-            shown.push(Shown::Notifications { count, latest: self.latest_notification().unwrap_or_default() });
+        if self.shell().notifications().is_builtin() {
+            ring.take(NOTIFICATIONS_KEY);
+            let latest = self.latest_notification().unwrap_or_default();
+            let what = Shown::Notifications { count: self.notification_count(), latest };
+            offered.push((NOTIFICATIONS_KEY.to_string(), title_of(NOTIFICATIONS_KEY), what));
         }
-        let offered = self.plugins.as_ref().map(crate::plugins::Host::dashboard_items).unwrap_or_default();
-        for (plugin, item) in offered {
-            let (item_id, what) = match item {
-                Item::Card(card) => {
-                    let laid = crate::panel::card_layout(card, 0.0, 0.0, width);
-                    (&card.key, Shown::Card { plugin: plugin.to_string(), card: card.clone(), laid })
-                }
-                Item::Image(picture) => {
-                    (&picture.key, Shown::Picture { plugin: plugin.to_string(), picture: picture.light() })
-                }
-                Item::Surface(surface) => {
-                    (&surface.key, Shown::Surface { plugin: plugin.to_string(), surface: surface.clone() })
-                }
-            };
+        // Only while something plays, as it was under the panel.
+        if self.media.snapshot.media.active().is_some() {
+            ring.take(MEDIA_KEY);
+            let card = crate::controls::media_card_layout(0.0, 0.0, width);
+            offered.push((MEDIA_KEY.to_string(), title_of(MEDIA_KEY), Shown::Media { card }));
+        }
+        let mut add = |plugin: &str, item_id: &str, title: &str, what: Shown| {
             // Keys must tell items apart, even ones with the same id.
             let key = ring.free(format!("{plugin}/{item_id}"));
-            if !self.dashboard.hidden.contains(&key) {
-                ring.take(&key);
-                keys.push(key);
-                shown.push(what);
+            ring.take(&key);
+            let title = if title.is_empty() { item_id } else { title };
+            offered.push((key, format!("{title} ({plugin})"), what));
+        };
+        let items = self.plugins.as_ref().map(crate::plugins::Host::dashboard_items).unwrap_or_default();
+        let cards = self.plugins.as_ref().map(crate::plugins::Host::launcher_cards).unwrap_or_default();
+        for (plugin, item) in items {
+            let plugin_name = plugin.to_string();
+            match item {
+                Item::Card(card) => {
+                    let laid = crate::panel::card_layout(card, 0.0, 0.0, width);
+                    add(plugin, &card.key, &card.title, Shown::Card { plugin: plugin_name, card: card.clone(), laid });
+                }
+                Item::Image(picture) => {
+                    let what = Shown::Picture { plugin: plugin_name, picture: picture.light() };
+                    add(plugin, &picture.key, &picture.title, what);
+                }
+                Item::Surface(surface) => {
+                    let what = Shown::Surface { plugin: plugin_name, surface: surface.clone() };
+                    add(plugin, &surface.key, &surface.title, what);
+                }
             }
         }
-        (keys, shown)
+        for (plugin, card) in cards {
+            let laid = crate::panel::card_layout(card, 0.0, 0.0, width);
+            let what = Shown::Card { plugin: plugin.to_string(), card: Box::new(card.clone()), laid };
+            add(plugin, &card.key, &card.title, what);
+        }
+        offered
+    }
+
+    /// Every item's key and what it shows, less the removed ones.
+    fn dashboard_items(&self, width: f64) -> (Vec<String>, Vec<Shown>) {
+        self.dashboard_offered_items(width)
+            .into_iter()
+            .filter(|(key, _, _)| !self.dashboard.hidden.contains(key))
+            .map(|(key, _, what)| (key, what))
+            .unzip()
     }
 
     /// Every item's key that is offered now, removed or not.
     fn dashboard_offered(&self) -> Vec<String> {
-        let mut keys = Vec::new();
-        let mut ring = KeyRing::default();
-        if self.shell().notifications().is_builtin() {
-            ring.take("notifications");
-            keys.push("notifications".to_string());
-        }
-        let offered = self.plugins.as_ref().map(crate::plugins::Host::dashboard_items).unwrap_or_default();
-        for (plugin, item) in offered {
-            let item_id = match item {
-                Item::Card(card) => &card.key,
-                Item::Image(picture) => &picture.key,
-                Item::Surface(surface) => &surface.key,
-            };
-            let key = ring.free(format!("{plugin}/{item_id}"));
-            ring.take(&key);
-            keys.push(key);
-        }
-        keys
+        self.dashboard_offered_items(COLUMN).into_iter().map(|(key, _, _)| key).collect()
     }
 
     /// What can be put on the dashboard: removed items, and installed
     /// plugins with dashboard items that are switched off.
     fn dashboard_offers(&self) -> Vec<Offer> {
-        let titles: HashMap<String, String> = {
-            let mut ring = KeyRing::default();
-            let mut titles = HashMap::new();
-            let offered = self.plugins.as_ref().map(crate::plugins::Host::dashboard_items).unwrap_or_default();
-            for (plugin, item) in offered {
-                let (item_id, title) = match item {
-                    Item::Card(card) => (&card.key, &card.title),
-                    Item::Image(picture) => (&picture.key, &picture.title),
-                    Item::Surface(surface) => (&surface.key, &surface.title),
-                };
-                let key = ring.free(format!("{plugin}/{item_id}"));
-                ring.take(&key);
-                let title = if title.is_empty() { item_id.clone() } else { title.clone() };
-                titles.insert(key, format!("{title} ({plugin})"));
-            }
-            titles
-        };
+        let titles: HashMap<String, String> =
+            self.dashboard_offered_items(COLUMN).into_iter().map(|(key, title, _)| (key, title)).collect();
         let counted = self.shell().notifications().is_builtin();
         let mut offers: Vec<Offer> = self
             .dashboard
             .hidden
             .iter()
-            .filter(|key| counted || key.as_str() != "notifications")
+            .filter(|key| counted || key.as_str() != NOTIFICATIONS_KEY)
             .map(|key| Offer {
-                title: match key.as_str() {
-                    "notifications" => "Notifications".to_string(),
-                    _ => titles.get(key).cloned().unwrap_or_else(|| key.clone()),
-                },
+                title: titles.get(key).cloned().unwrap_or_else(|| title_of(key)),
                 detail: "Hidden \u{2014} click to restore",
                 click: Click::Restore(key.clone()),
             })
@@ -1032,6 +1100,7 @@ impl Tileception {
                 return false;
             }
             Shown::Surface { .. } if inner(slot.rect).contains(point) => return false,
+            Shown::Media { card } if media_button(card, point) => return false,
             _ => {}
         }
         let click = Self::dashboard_click_at(slots, point).map(|(_, click)| click);
@@ -1099,6 +1168,7 @@ impl Tileception {
         slots.iter().find(|slot| slot.rect.contains(point)).is_some_and(|slot| match &slot.what {
             Shown::Card { card, laid, .. } => crate::panel::card_action_at(card, laid, point).is_none(),
             Shown::Surface { .. } => !inner(slot.rect).contains(point),
+            Shown::Media { card } => !media_button(card, point),
             _ => true,
         })
     }
@@ -1186,7 +1256,7 @@ impl Tileception {
             Shown::Picture { plugin, picture } => {
                 picture.action.clone().map(|action| (slot.rect, Click::Plugin(plugin.clone(), action)))
             }
-            Shown::Surface { .. } => None,
+            Shown::Surface { .. } | Shown::Media { .. } => None,
         }
     }
 
@@ -1241,6 +1311,12 @@ impl Tileception {
                     painter.text(&title, text, Style::new(theme.font_size * 1.05, theme.text).bold());
                     let detail = Rect::new(text.x, text.bottom() + 2.0, text.w, 22.0);
                     painter.text(latest, detail, Style::new(theme.font_size * 0.9, theme.muted).lines(1));
+                }
+                Shown::Media { card } => {
+                    painter.popup(card.rect);
+                    if let Some(player) = self.media.snapshot.media.active() {
+                        self.draw_media_card(painter, card, player, pointer);
+                    }
                 }
                 Shown::Card { card, laid, .. } => {
                     painter.popup(laid.rect);
@@ -1399,26 +1475,41 @@ impl Tileception {
 /// Lines between the grid's cells, through the gaps between items, over
 /// the room but not the clock and panel.
 fn draw_grid(painter: &mut Painter, room: &Room, colour: Colour) {
-    let (bounds, blocked) = (room.bounds, room.blocked);
+    let (bounds, blocked, origin) = (room.bounds, room.blocked, room.origin);
     let line = |painter: &mut Painter, rect: Rect| {
         if rect.w > 0.0 && rect.h > 0.0 {
             painter.fill(rect, colour, 0.0);
         }
     };
-    for index in 0..=cells_within(bounds.w) {
-        let across = bounds.x + f64::from(index) * CELL - GAP / 2.0;
-        let bottom = if across > blocked.x && across < blocked.right() { blocked.y } else { bounds.bottom() };
-        line(painter, Rect::new(across - 0.5, bounds.y, 1.0, bottom - bounds.y));
+    // The lines halfway through the gaps, from the first in the room on.
+    let lines = |origin: f64, start: f64, end: f64| {
+        let first = ((start - origin) / CELL).ceil() as i32;
+        (first..)
+            .map(move |index| origin + f64::from(index) * CELL - GAP / 2.0)
+            .take_while(move |line_at| *line_at <= end)
+    };
+    for across in lines(origin.x, bounds.x, bounds.right() + GAP) {
+        if across > blocked.x && across < blocked.right() {
+            line(painter, Rect::new(across - 0.5, bounds.y, 1.0, blocked.y - bounds.y));
+            line(painter, Rect::new(across - 0.5, blocked.bottom(), 1.0, bounds.bottom() - blocked.bottom()));
+        } else {
+            line(painter, Rect::new(across - 0.5, bounds.y, 1.0, bounds.h));
+        }
     }
-    for index in 0..=cells_within(bounds.h) {
-        let down = bounds.y + f64::from(index) * CELL - GAP / 2.0;
-        if down > blocked.y {
+    for down in lines(origin.y, bounds.y, bounds.bottom() + GAP) {
+        if down > blocked.y && down < blocked.bottom() {
             line(painter, Rect::new(bounds.x, down - 0.5, blocked.x - bounds.x, 1.0));
             line(painter, Rect::new(blocked.right(), down - 0.5, bounds.right() - blocked.right(), 1.0));
         } else {
             line(painter, Rect::new(bounds.x, down - 0.5, bounds.w, 1.0));
         }
     }
+}
+
+/// Whether the pointer is on one of the media card's buttons, which take
+/// a press themselves instead of holding the item.
+fn media_button(card: &crate::controls::MediaCard, point: Point) -> bool {
+    [card.previous, card.play, card.next].iter().any(|button| button.contains(point))
 }
 
 /// The room inside an item's frame, under its title strip.
@@ -1532,9 +1623,28 @@ fn base64(text: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// The panel, nine cells tall, in the middle of the screen.
+    const PANEL: Rect = Rect::new(636.0, 324.0, 648.0, 384.0);
+
     fn room() -> Room {
-        // 1920 by 1080 with a 620 wide panel in the middle.
-        Room::beside(Rect::new(0.0, 0.0, 1920.0, 1080.0), Rect::new(650.0, 300.0, 620.0, 400.0)).unwrap()
+        // 1920 by 1080, with the clock from 168: four cells above the
+        // panel, so what is blocked runs from 136 to 720.
+        Room::beside(Rect::new(0.0, 0.0, 1920.0, 1080.0), PANEL, 168.0).unwrap()
+    }
+
+    /// Whether a rectangle lies on the grid, which starts at the panel.
+    fn on_grid(room: &Room, rect: &Rect) -> bool {
+        (rect.x - room.origin.x).rem_euclid(CELL) == 0.0 && (rect.y - room.origin.y).rem_euclid(CELL) == 0.0
+    }
+
+    #[test]
+    fn the_panel_is_whole_cells() {
+        assert_eq!(crate::launcher::PANEL_W, span(15));
+        assert_eq!(whole_cells(span(9)), span(9));
+        assert_eq!(whole_cells(span(9) - 30.0), span(9));
+        assert_eq!(whole_cells(span(9) + 1.0), span(10));
+        let room = room();
+        assert_eq!(room.blocked, Rect::new(624.0, 136.0, 672.0, 584.0));
     }
 
     #[test]
@@ -1609,38 +1719,61 @@ mod tests {
         let width = room.width;
         let rects = room.arrange(&[(None, width, small), (None, width, small), (None, width, 900.0)]);
         let first = rects[0].unwrap();
-        let panel = 650.0 - MARGIN;
-        assert!(first.right() <= panel && first.right() > panel - CELL && first.y == MARGIN, "{first:?}");
-        assert_eq!(rects[1].unwrap().y, MARGIN + small + GAP, "below the first");
+        // A gap from the panel, on the first row of the grid in the room.
+        assert_eq!((first.right(), first.y), (PANEL.x - GAP, 60.0), "{first:?}");
+        assert_eq!(rects[1].unwrap().y, 60.0 + small + GAP, "below the first");
         let third = rects[2].unwrap();
-        assert!(third.x >= 1270.0 + MARGIN && third.x < 1270.0 + MARGIN + CELL, "too tall for what is left: {third:?}");
-        // Everything on the grid.
+        assert_eq!((third.x, third.y), (PANEL.right() + GAP, 60.0), "too tall for what is left: {third:?}");
         for rect in rects.iter().flatten() {
-            assert_eq!(((rect.x - MARGIN) % CELL, (rect.y - MARGIN) % CELL), (0.0, 0.0), "{rect:?}");
+            assert!(on_grid(&room, rect), "{rect:?}");
         }
     }
 
     #[test]
     fn with_both_sides_full_items_go_above_the_clock() {
-        // The clock begins at 600, with the panel under it.
-        let room = Room::beside(Rect::new(0.0, 0.0, 1920.0, 1080.0), Rect::new(650.0, 600.0, 620.0, 480.0)).unwrap();
-        let tall = 1080.0 - 2.0 * MARGIN;
+        // The clock begins at 600, three cells above the panel.
+        let panel = Rect::new(636.0, 700.0, 648.0, 340.0);
+        let room = Room::beside(Rect::new(0.0, 0.0, 1920.0, 1080.0), panel, 600.0).unwrap();
+        let tall = span(22);
         let rects = room.arrange(&[(None, room.width, tall), (None, room.width, tall), (None, room.width, 120.0)]);
         let above = rects[2].unwrap();
-        assert!(above.bottom() <= 600.0 - MARGIN && above.x >= 650.0 - MARGIN, "{above:?}");
+        assert!(above.bottom() <= 700.0 - 3.0 * CELL - GAP && above.x >= panel.x, "{above:?}");
         assert!(!above.intersects(&room.blocked));
     }
 
     #[test]
     fn nothing_goes_over_the_clock_or_panel() {
         let room = room();
-        // Dropped onto the panel: out to the nearest side, here above it.
-        let moved = room.clamp(Rect::new(700.0, 200.0, room.width, 120.0)).unwrap();
-        assert!(moved.bottom() <= 300.0 - MARGIN + 1e-9 && moved.x == 700.0, "{moved:?}");
-        // Too tall to go above: beside it.
+        // Dropped onto the clock: out to the nearest side, here above it.
+        let moved = room.clamp(Rect::new(700.0, 150.0, room.width, 80.0)).unwrap();
+        assert!(moved.bottom() <= 136.0 + 1e-9 && moved.x == 700.0, "{moved:?}");
+        // Too tall to go above or below: beside it.
         let beside = room.clamp(Rect::new(700.0, 400.0, room.width, 600.0)).unwrap();
-        assert!(beside.right() <= 650.0 - MARGIN + 1e-9, "{beside:?}");
+        assert!(beside.right() <= PANEL.x - GAP + 1e-9, "{beside:?}");
         assert!(!room.free(&Rect::new(700.0, 500.0, 100.0, 100.0), &[]));
+        // Below the panel is free.
+        assert!(room.free(&Rect::new(700.0, 720.0, 100.0, 100.0), &[]));
+        assert!(!room.free(&Rect::new(700.0, 710.0, 100.0, 100.0), &[]));
+    }
+
+    #[test]
+    fn a_resize_past_the_room_grows_as_far_as_it_fits() {
+        let now = Cells { columns: 8, rows: Some(3) };
+        // Room for two more columns and one more row, asked for in one leap.
+        let fits = |cells: Cells| cells.columns <= 10 && cells.rows.is_some_and(|rows| rows <= 4);
+        let leap = Cells { columns: 11, rows: Some(6) };
+        assert_eq!(nearest_fitting(now, leap, fits), Some(Cells { columns: 10, rows: Some(4) }));
+        // Shrinking, and a size that fits as asked, are taken as they are.
+        let smaller = Cells { columns: 6, rows: Some(2) };
+        assert_eq!(nearest_fitting(now, smaller, fits), Some(smaller));
+        // A card has no rows of its own.
+        let card = Cells { columns: 8, rows: None };
+        let wider = |cells: Cells| cells.columns <= 9;
+        assert_eq!(
+            nearest_fitting(card, Cells { columns: 12, rows: None }, wider),
+            Some(Cells { columns: 9, rows: None })
+        );
+        assert_eq!(nearest_fitting(now, leap, |_| false), None);
     }
 
     #[test]
@@ -1660,7 +1793,10 @@ mod tests {
         let spot = Spot { across: 0.0, down: 0.0, right: false, bottom: true };
         let rects = room.arrange(&[(None, COLUMN, 120.0), (Some(spot), COLUMN, 120.0)]);
         let put = rects[1].unwrap();
-        assert_eq!((put.x, put.bottom()), (MARGIN, 1080.0 - MARGIN), "bottom left corner");
+        // In the bottom left corner, on the grid that starts at the panel.
+        assert!(on_grid(&room, &put), "{put:?}");
+        assert!(put.x >= MARGIN && put.x < MARGIN + CELL, "{put:?}");
+        assert!(put.bottom() <= 1080.0 - MARGIN && put.bottom() > 1080.0 - MARGIN - CELL, "{put:?}");
         assert!(!rects[0].unwrap().intersects(&put));
         // A spot on top of another item's gives way.
         let clash = room.arrange(&[(Some(spot), COLUMN, 120.0), (Some(spot), COLUMN, 120.0)]);
@@ -1685,24 +1821,28 @@ mod tests {
         let other = Rect::new(300.0, 200.0, room.width, 140.0);
         let wanted = Rect::new(103.0, 499.0, room.width, 140.0);
         let snapped = room.nearest_free(wanted, &[other]).unwrap();
-        assert_eq!(((snapped.x - room.bounds.x) % CELL, (snapped.y - room.bounds.y) % CELL), (0.0, 0.0));
+        assert!(on_grid(&room, &snapped), "{snapped:?}");
         assert!((snapped.x - 103.0).abs() <= CELL / 2.0 && (snapped.y - 499.0).abs() <= CELL / 2.0);
         // Onto the other item: the nearest free place instead.
         let onto = room.nearest_free(Rect::new(300.0, 210.0, room.width, 140.0), &[other]).unwrap();
         assert!(room.free(&onto, &[other]));
-        // Above the clock is free.
-        let above = room.nearest_free(Rect::new(700.0, 100.0, room.width, 120.0), &[]).unwrap();
-        assert!(above.bottom() <= 300.0 - MARGIN + 1e-9 && (above.x - 700.0).abs() <= CELL, "{above:?}");
-        // Low over the panel: beside it, on the nearer side.
-        let left = room.nearest_free(Rect::new(700.0, 800.0, room.width, 120.0), &[]).unwrap();
-        assert!(left.right() <= 650.0 - MARGIN + 1e-9, "{left:?}");
-        let right = room.nearest_free(Rect::new(900.0, 800.0, room.width, 120.0), &[]).unwrap();
-        assert!(right.x >= 1270.0 + MARGIN - 1e-9, "{right:?}");
+        // Above the clock is free, and below the panel.
+        let above = room.nearest_free(Rect::new(700.0, 50.0, room.width, span(2)), &[]).unwrap();
+        assert!(above.bottom() <= 136.0 + 1e-9 && (above.x - 700.0).abs() <= CELL, "{above:?}");
+        let below = room.nearest_free(Rect::new(700.0, 800.0, room.width, 120.0), &[]).unwrap();
+        assert!(below.y >= 720.0 - 1e-9 && (below.x - 700.0).abs() <= CELL, "{below:?}");
+        // High over the panel: beside it, on the nearer side.
+        let left = room.nearest_free(Rect::new(650.0, 330.0, room.width, 120.0), &[]).unwrap();
+        assert!(left.right() <= PANEL.x - GAP + 1e-9, "{left:?}");
+        let right = room.nearest_free(Rect::new(1000.0, 330.0, room.width, 120.0), &[]).unwrap();
+        assert!(right.x >= PANEL.right() + GAP - 1e-9, "{right:?}");
     }
 
     #[test]
     fn no_room_on_a_narrow_area() {
-        assert!(Room::beside(Rect::new(0.0, 0.0, 800.0, 600.0), Rect::new(100.0, 100.0, 600.0, 400.0)).is_none());
+        assert!(
+            Room::beside(Rect::new(0.0, 0.0, 800.0, 600.0), Rect::new(100.0, 100.0, 600.0, 400.0), 100.0).is_none()
+        );
     }
 
     #[test]
