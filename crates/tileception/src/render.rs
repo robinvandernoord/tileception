@@ -46,6 +46,7 @@ smithay::backend::renderer::element::render_elements! {
     Texture = TextureRenderElement<GlesTexture>,
     Clipped = CropRenderElement<AreaElement>,
     Backdrop = crate::frost::Backdrop,
+    Rain = crate::greeter::rain_gl::RainElement,
     Rounded = crate::rounded::Rounded<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
     RoundedCropped = crate::rounded::CroppedRounded,
 }

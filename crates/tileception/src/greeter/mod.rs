@@ -20,6 +20,7 @@ mod greetd;
 pub(crate) mod keymap;
 mod layout;
 mod rain;
+pub(crate) mod rain_gl;
 mod readings;
 mod sessions;
 mod settings;

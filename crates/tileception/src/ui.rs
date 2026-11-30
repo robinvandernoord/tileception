@@ -888,6 +888,16 @@ impl<'a> Painter<'a> {
         &self.state.theme
     }
 
+    /// The renderer, for an element the painter has no method for.
+    pub fn renderer(&mut self) -> &mut GlesRenderer {
+        self.renderer
+    }
+
+    /// A ready-made element above what is painted so far.
+    pub fn element(&mut self, element: OutputElement) {
+        self.layers.push(element);
+    }
+
     /// The elements, topmost first as the renderer wants them, with any
     /// tooltips over the rest.
     pub fn finish(mut self) -> Vec<OutputElement> {
