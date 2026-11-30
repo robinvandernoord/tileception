@@ -434,9 +434,7 @@ impl Tileception {
             if state.portal_shortcut_key(keycode, trigger, pressed) {
                 return FilterResult::Intercept(Vec::new());
             }
-            // While dragging files: modifier taps, Up, Down and Esc for
-            // the file-action reel.
-            if state.drag_reel_key(raw_sym, pressed, Mods::from_state(mods)) {
+            if state.drag_reel_key(raw_sym, sym, pressed, Mods::from_state(mods)) {
                 return FilterResult::Intercept(Vec::new());
             }
             if let Some(tap) = state.track_tap(pressed, raw_sym, Mods::from_state(mods)) {

@@ -121,6 +121,8 @@ pub struct General {
     /// Offer conversions, tools and file actions beside dragged files,
     /// opened by tapping Shift, Ctrl or Alt. Off unless opted into.
     pub file_actions: bool,
+    /// Preview the file-action groups before a modifier opens the reel.
+    pub file_actions_preview: bool,
 }
 
 impl Default for General {
@@ -142,6 +144,7 @@ impl Default for General {
             welcome: true,
             stretch_screen_edges: false,
             file_actions: false,
+            file_actions_preview: true,
         }
     }
 }
