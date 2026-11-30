@@ -182,6 +182,33 @@ The default is `false`, which uses the screens' positions in the desktop
 arrangement. Settings calls this **Full-edge pointer crossing**. It applies
 when you save and does not require a special build.
 
+### File actions while dragging
+
+To get conversions, tools and file actions beside files you drag:
+
+```toml
+[general]
+file_actions = true
+```
+
+It is off by default, also for config files written before the setting
+existed. With it on, dragging local files from a program shows a small panel
+beside the drag's card with three lines: what **Shift** (Convert), **Ctrl**
+(Tools) and **Alt** (Actions) hold for those files. Only actions that fit the
+kind of file and the number of files are listed.
+
+Tap one of those keys to open its list, and tap it again to step through it.
+The mouse wheel and **Up** and **Down** browse the open list and carry on into
+the next one past either end. Holding a key still reaches the program you drag
+from, so its own copy or move choice keeps working, and Super shortcuts are
+left alone. **Esc** closes the list again; releasing then drops as usual.
+
+With an action chosen, releasing the button calls the drop off and carries the
+action out instead. **Copy path** (one path per line for several files),
+**Show in file manager** and **Open a terminal here** work. Every other entry
+is marked as not available yet: releasing on it changes nothing and drops
+nothing.
+
 ### Touchscreen mapping
 
 Map an exact touchscreen device name from **Settings > Displays** to an output
