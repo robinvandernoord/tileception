@@ -1,7 +1,7 @@
 //! `tileception --greeter`: a greetd greeter drawn by the compositor itself,
 //! laid out like a Tileception desktop. The login screen is a few tiles (login,
-//! clock, session), the people are tabs on the login tile, actions live in a
-//! launcher, and errors arrive as notifications. See `docs/design-greeter.html`.
+//! clock, session), the people are tabs or tiles on the login tile, actions
+//! live in a launcher, and errors arrive as notifications. See `docs/design-greeter.html`.
 //!
 //! The greeter is a lock state of the compositor ([`LockState::Greeter`]), so
 //! nothing of the desktop can be reached; logging in hands the seat back to
@@ -11,12 +11,16 @@
 //! tile with only the signed-in person, the clock, and what happened while
 //! they were away, checking the password with PAM instead of greetd.
 
+mod access;
 mod accounts;
 mod card;
 mod draw;
+pub(crate) mod edit;
 mod greetd;
 pub(crate) mod keymap;
 mod layout;
+mod rain;
+mod readings;
 mod sessions;
 mod settings;
 
@@ -37,21 +41,26 @@ use tileception_notify::Urgency;
 use zeroize::Zeroizing;
 
 pub use card::ShareConfig;
+pub(crate) use card::current_uid;
 pub use settings::GreeterFile;
 
 use self::{
+    access::Aid,
     accounts::Account,
     greetd::{ErrorType, Greetd, Prompt, Request, Response, Responses},
     sessions::Session,
-    settings::{Memory, Panel},
+    settings::{Memory, Panel, UsersAs, WallpaperFallback},
 };
-use crate::{Tileception, config::Mods, lock::LockState, password::SecretField, theme::Colour};
+use crate::{Tileception, config::Mods, lock::LockState, text_input::SecretField, theme::Colour};
 
 /// The password `--greeter` accepts when there is no greetd to ask.
 const DEMO_PASSWORD: &str = "tide";
 /// Someone's card as read: who (by index), the card, and their wallpaper
 /// decoded for the screen (RGBA, width, height).
-type FoundCard = (usize, card::Card, Option<(Vec<u8>, u32, u32)>);
+/// Someone's card, their wallpaper at the screen's size if wanted, whether
+/// only the wallpaper was read again (for a new screen size), and which
+/// read it came from.
+type FoundCard = (usize, card::Card, Option<(Vec<u8>, u32, u32)>, bool, u64);
 
 /// The greeter's log of its last run, `greeter.log` beside its memory file
 /// (normally /var/lib/tileception-greeter), started afresh each time. None
@@ -89,9 +98,6 @@ pub enum Mode {
     Lock {
         /// "18:02", said on the login tile.
         locked_at: String,
-        /// How many notifications there were when the screen locked, to count
-        /// the ones that came in since.
-        notifications: usize,
     },
 }
 
@@ -113,6 +119,8 @@ pub enum Action {
     Layout(usize),
     /// Any layout xkb knows, by position in the catalogue.
     Keymap(usize),
+    /// Switches larger text or high contrast.
+    Aid(Aid),
 }
 
 #[derive(Debug, Default)]
@@ -151,6 +159,10 @@ pub struct Greeter {
     focus: Panel,
     /// The highlighted row while the Session panel has focus.
     session_cursor: usize,
+    /// The highlighted switch while the Accessibility panel has focus.
+    aid_cursor: usize,
+    /// The `[theme]` look, before anyone's accent and the accessibility switches.
+    base_theme: Option<crate::theme::Theme>,
     palette: Option<Palette>,
     greetd: Option<Greetd>,
     responses: Option<Responses>,
@@ -167,8 +179,18 @@ pub struct Greeter {
     switched_at: Instant,
     previous_user: usize,
     previous_accent: (Colour, Colour),
-    /// Shared wallpapers, by person, filling the screen.
-    wallpapers: HashMap<usize, MemoryRenderBuffer>,
+    /// Shared wallpapers, by person, each with its size in pixels: the
+    /// largest screen's, which a smaller screen shows the middle of.
+    wallpapers: HashMap<usize, (MemoryRenderBuffer, (i32, i32))>,
+    /// The size, in pixels, the shared wallpapers were read at: the
+    /// largest screen's. Read again when that changes.
+    wallpaper_size: (u32, u32),
+    /// The latest read of the cards: wallpapers from an earlier one, read
+    /// at a size since replaced, are not shown.
+    card_read: u64,
+    /// A read is under way: a new size waits for it to end, so sizes
+    /// passing by quickly do not each decode every wallpaper.
+    cards_busy: bool,
     /// Super went down with nothing else: letting go opens the launcher.
     super_tap: bool,
     /// Started without greetd: logging in only says what it would do.
@@ -205,9 +227,6 @@ impl Greeter {
             .and_then(|login| accounts.iter().position(|account| account.login == login))
             .unwrap_or(0);
         tracing::info!("greeter: {} people, {} sessions", accounts.len(), sessions.len());
-        if file.users_as == settings::UsersAs::Tiles {
-            tracing::info!("greeter: users_as = \"tiles\" is not drawn yet; showing tabs");
-        }
         let mut greeter = Greeter::with(file, accounts, sessions, memory, memory_path, user);
         if greeter.file.panels.columns.iter().flatten().any(|panel| *panel == Panel::Motd) {
             greeter.motd = greeter.file.motd.message();
@@ -238,12 +257,14 @@ impl Greeter {
             memory,
             memory_path,
             user,
-            name: SecretField::default(),
+            name: SecretField::appending(),
             named: false,
-            field: SecretField::default(),
+            field: SecretField::appending(),
             chosen: HashMap::new(),
             focus: Panel::Login,
             session_cursor: 0,
+            aid_cursor: 0,
+            base_theme: None,
             palette: None,
             greetd: None,
             responses: None,
@@ -258,6 +279,9 @@ impl Greeter {
             previous_user: user,
             previous_accent: (Colour::TRANSPARENT, Colour::TRANSPARENT),
             wallpapers: HashMap::new(),
+            wallpaper_size: (0, 0),
+            card_read: 0,
+            cards_busy: false,
             super_tap: false,
             demo: false,
             notice: None,
@@ -276,8 +300,10 @@ impl Greeter {
     }
 
     /// The lock screen of a session: only `login` is shown, the theme stays
-    /// the session's, and nothing is remembered.
-    pub fn lock(login: &str, notifications: usize) -> Greeter {
+    /// the session's, and nothing is remembered. `still` reduces motion as
+    /// the session does without animations. With `rain`, the clock is drawn
+    /// in the rain behind the tiles instead of in a tile of its own.
+    pub fn lock(login: &str, still: bool, rain: bool) -> Greeter {
         let account = accounts::list(&[]).into_iter().find(|listed| listed.login == login).unwrap_or_else(|| Account {
             login: login.to_string(),
             name: login.to_string(),
@@ -285,19 +311,40 @@ impl Greeter {
             icon: None,
             accent: None,
         });
+        let administrator = GreeterFile::load();
         let file = GreeterFile {
             // The administrator decides what a locked screen may show.
-            lock: GreeterFile::load().lock,
-            per_user: settings::PerUser { accent: false, wallpaper: false, ..Default::default() },
+            lock: administrator.lock,
+            reduce_motion: administrator.reduce_motion || still,
+            per_user: settings::PerUser {
+                accent: false,
+                wallpaper: false,
+                wallpaper_fallback: if rain { WallpaperFallback::Rain } else { WallpaperFallback::Generated },
+            },
             ..Default::default()
         };
         let mut greeter = Greeter::with(file, vec![account], Vec::new(), Memory::default(), PathBuf::new(), 0);
-        greeter.mode = Mode::Lock { locked_at: draw::local_time("%H:%M"), notifications };
+        greeter.mode = Mode::Lock { locked_at: draw::local_time("%H:%M") };
         greeter
+    }
+
+    /// Whether the administrator lets this lock screen say anything about
+    /// notifications (`show_notification_count` in greeter.toml).
+    pub fn shows_notifications(&self) -> bool {
+        self.locked() && self.file.lock.show_notification_count
     }
 
     fn locked(&self) -> bool {
         matches!(self.mode, Mode::Lock { .. })
+    }
+
+    /// Locked with rain behind: the clock is drawn in the rain above the
+    /// tiles, which keep to a band along the bottom. High contrast has no
+    /// rain, so the tiles fill the screen again.
+    fn rain_clock(&self) -> bool {
+        self.locked()
+            && self.file.per_user.wallpaper_fallback == WallpaperFallback::Rain
+            && !self.aid_on(Aid::HighContrast)
     }
 
     fn other(&self) -> bool {
@@ -313,6 +360,21 @@ impl Greeter {
     /// locked, only the signed-in person.
     fn people(&self) -> usize {
         if self.locked() { self.accounts.len() } else { self.accounts.len() + 1 }
+    }
+
+    /// Whether people are shown as tiles of their own: with `users_as =
+    /// "tiles"` and more than one person to choose from, never locked.
+    fn cards(&self) -> bool {
+        !self.locked() && self.file.users_as == UsersAs::Tiles && self.accounts.len() > 1
+    }
+
+    /// Whether an accessibility switch is on. Locked, they are the session's business.
+    fn aid_on(&self, aid: Aid) -> bool {
+        !self.locked()
+            && match aid {
+                Aid::LargerText => self.memory.larger_text,
+                Aid::HighContrast => self.memory.high_contrast,
+            }
     }
 
     fn selected(&self) -> Option<&Account> {
@@ -429,6 +491,9 @@ impl Greeter {
         if !self.other() && !self.locked() {
             list.push((Action::Person(self.accounts.len()), "Log in as someone not listed".to_string()));
         }
+        if !self.locked() {
+            list.extend(Aid::ALL.map(|aid| (Action::Aid(aid), aid.action(self.aid_on(aid)))));
+        }
         let active = self.active_layout();
         for (index, (layout, variant)) in self.layouts.iter().enumerate() {
             if self.keymap.is_some() || index != self.layout {
@@ -450,6 +515,7 @@ impl Greeter {
             let aliases = match action {
                 Action::Firmware => "bios firmware setup reboot",
                 Action::PowerOff => "power off shutdown",
+                Action::Aid(aid) => aid.aliases(),
                 _ => "",
             };
             let label = format!("{} {aliases}", label.to_lowercase());
@@ -526,6 +592,7 @@ impl Tileception {
         (greeter.greetd, greeter.responses) = (Some(connected.0), Some(connected.1));
         let theme = self.theme.clone();
         greeter.previous_accent = greeter.accent_of(&theme, greeter.user);
+        greeter.base_theme = Some(theme);
         let people: Vec<(usize, String, u32)> = greeter
             .accounts
             .iter()
@@ -535,8 +602,8 @@ impl Tileception {
         let wallpapers = greeter.file.per_user.wallpaper;
         self.greeter = Some(Box::new(greeter));
         self.lock = LockState::Greeter;
-        self.apply_greeter_accent();
-        self.read_greeter_cards(people, wallpapers);
+        self.apply_greeter_look();
+        self.read_greeter_cards(people, wallpapers, false);
         self.greeter_keyboard_layouts();
         self.greeter_person_keymap();
         self.force_keyboard_focus_sync();
@@ -546,26 +613,40 @@ impl Tileception {
 
     /// Reads everyone's card off the event loop: AccountsService may be slow
     /// to answer, and the login screen must not wait for it.
-    fn read_greeter_cards(&mut self, people: Vec<(usize, String, u32)>, wallpapers: bool) {
+    fn read_greeter_cards(&mut self, people: Vec<(usize, String, u32)>, wallpapers: bool, refit: bool) {
         use smithay::reexports::calloop::channel;
         let (sender, receiver) = channel::channel::<FoundCard>();
-        let inserted = self.loop_handle.insert_source(receiver, |event, _, state| {
-            if let channel::Event::Msg(found) = event {
-                state.greeter_card_read(found);
+        let inserted = self.loop_handle.insert_source(receiver, |event, _, state| match event {
+            channel::Event::Msg(found) => state.greeter_card_read(found),
+            // The read is over; a size that changed meanwhile is read next.
+            channel::Event::Closed => {
+                if let Some(greeter) = state.greeter.as_deref_mut() {
+                    greeter.cards_busy = false;
+                }
             }
         });
         if let Err(error) = inserted {
             tracing::warn!("greeter: cards not read: {error}");
             return;
         }
-        let screen = self.output_rect();
-        let size = ((screen.w * self.scale).round() as u32, (screen.h * self.scale).round() as u32);
+        // The screens may not be there yet, or change mode and scale later:
+        // read again at the new size then (greeter_refit_wallpapers).
+        let size = self.greeter_screen_pixels();
+        let mut read = 0;
+        if let Some(greeter) = self.greeter.as_deref_mut() {
+            greeter.wallpaper_size = size;
+            greeter.card_read += 1;
+            read = greeter.card_read;
+            greeter.cards_busy = true;
+        }
+        let wallpapers = wallpapers && size.0 > 0 && size.1 > 0;
         let spawned = std::thread::Builder::new().name("tileception-greeter-cards".into()).spawn(move || {
             let folder = card::folder();
             for (index, login, uid) in people {
-                let mut found = card::read(&login, uid, &folder);
+                let mut found =
+                    if refit { card::read_wallpaper(uid, &folder) } else { card::read(&login, uid, &folder) };
                 // A wallpaper but no colours: take them from the picture.
-                if found.accent.is_none() {
+                if found.accent.is_none() && !refit {
                     let small = found.wallpaper.as_deref().and_then(|file| card::decode(file, 96, 54));
                     found.accent = small.and_then(|rgba| card::accent_from(&rgba));
                 }
@@ -575,7 +656,7 @@ impl Tileception {
                     .filter(|_| wallpapers)
                     .and_then(|file| card::decode(file, size.0, size.1))
                     .map(|rgba| (rgba, size.0, size.1));
-                if sender.send((index, found, pixels)).is_err() {
+                if sender.send((index, found, pixels, refit, read)).is_err() {
                     break;
                 }
             }
@@ -585,10 +666,20 @@ impl Tileception {
         }
     }
 
-    fn greeter_card_read(&mut self, (index, found, pixels): FoundCard) {
+    fn greeter_card_read(&mut self, (index, found, pixels, refit, read): FoundCard) {
         let Some(greeter) = self.greeter.as_deref_mut() else { return };
+        // A wallpaper read at a size since replaced: a later read brings it.
+        let latest = read == greeter.card_read;
+        let pixels = pixels.filter(|_| latest);
+        // No longer shared: the picture shown from an earlier read goes too.
+        // So is one that no longer decodes when read again.
+        if latest && (found.wallpaper.is_none() || (refit && pixels.is_none())) {
+            greeter.wallpapers.remove(&index);
+        }
         let Some(account) = greeter.accounts.get_mut(index) else { return };
-        account.accent = found.accent;
+        if !refit {
+            account.accent = found.accent;
+        }
         if let Some((rgba, width, height)) = pixels {
             let buffer = MemoryRenderBuffer::from_slice(
                 &rgba,
@@ -598,16 +689,53 @@ impl Tileception {
                 smithay::utils::Transform::Normal,
                 None,
             );
-            greeter.wallpapers.insert(index, buffer);
+            greeter.wallpapers.insert(index, (buffer, (width as i32, height as i32)));
         }
-        if index == greeter.user {
+        if index == greeter.user && !refit {
             // Crossfade from the made-up accent to the shared one.
             greeter.previous_accent = (self.theme.accent, self.theme.accent_end);
             greeter.previous_user = index;
             greeter.switched_at = Instant::now();
-            self.apply_greeter_accent();
+            self.apply_greeter_look();
         }
         self.schedule_render();
+    }
+
+    /// The largest screen's size in pixels, which shared wallpapers are read
+    /// at: a smaller screen shows part of it, never a corner of the screen
+    /// without it. `(0, 0)` before there is a screen.
+    fn greeter_screen_pixels(&self) -> (u32, u32) {
+        self.all_outputs()
+            .iter()
+            .filter_map(|output| {
+                // Turned on its side, a screen is as tall as its mode is wide.
+                let mode = output.current_mode()?;
+                Some(output.current_transform().transform_size(mode.size))
+            })
+            .map(|size| (size.w.max(0) as u32, size.h.max(0) as u32))
+            .fold((0, 0), |(width, height), (mode_width, mode_height)| (width.max(mode_width), height.max(mode_height)))
+    }
+
+    /// Reads shared wallpapers again when the screens' size changed since:
+    /// a screen that came up, or changed mode or scale, after the login
+    /// screen started.
+    pub(crate) fn greeter_refit_wallpapers(&mut self) {
+        let Some(greeter) = self.greeter.as_deref() else { return };
+        if !greeter.file.per_user.wallpaper || greeter.cards_busy {
+            return;
+        }
+        let size = self.greeter_screen_pixels();
+        if size == greeter.wallpaper_size || size.0 == 0 || size.1 == 0 {
+            return;
+        }
+        let people: Vec<(usize, String, u32)> = greeter
+            .accounts
+            .iter()
+            .enumerate()
+            .map(|(index, account)| (index, account.login.clone(), account.uid))
+            .collect();
+        tracing::info!("greeter: shared wallpapers read again at {}x{}", size.0, size.1);
+        self.read_greeter_cards(people, true, true);
     }
 
     /// Publishes this session's look for the login screen, off the event loop.
@@ -617,7 +745,9 @@ impl Tileception {
         }
         let screen = self.output_rect();
         let size = ((screen.w * self.scale).round() as u32, (screen.h * self.scale).round() as u32);
-        let publish = card::Publish::from_theme(&self.theme, self.config.file.greeter.share, size);
+        let mut publish = card::Publish::from_theme(&self.theme, self.config.file.greeter.share, size);
+        // From a wallpaper folder, the picture showing.
+        publish.wallpaper = self.wallpaper_path();
         let spawned = std::thread::Builder::new()
             .name("tileception-greeter-card".into())
             .spawn(move || publish.run(&card::folder()));
@@ -626,13 +756,30 @@ impl Tileception {
         }
     }
 
-    /// Shows the selected person's accent everywhere, notifications included.
-    fn apply_greeter_accent(&mut self) {
+    /// Shows the selected person's accent everywhere, notifications included,
+    /// with the accessibility switches over it.
+    fn apply_greeter_look(&mut self) {
         let Some(greeter) = self.greeter.as_deref().filter(|greeter| !greeter.locked()) else { return };
-        let base = crate::theme::Theme::from_file(&greeter.file.theme).unwrap_or_else(|_| self.theme.clone());
+        let base = greeter.base_theme.clone().unwrap_or_else(|| self.theme.clone());
         let (accent, accent_end) = greeter.accent_of(&base, greeter.user);
-        self.theme.accent = accent;
-        self.theme.accent_end = accent_end;
+        let base = crate::theme::Theme { accent, accent_end, ..base };
+        self.theme = access::apply(&base, greeter.aid_on(Aid::LargerText), greeter.aid_on(Aid::HighContrast));
+    }
+
+    /// Turns an accessibility switch on or off, and remembers it for the next boot.
+    fn toggle_greeter_aid(&mut self, aid: Aid) {
+        let Some(greeter) = self.greeter.as_deref_mut().filter(|greeter| !greeter.locked()) else { return };
+        let memory = &mut greeter.memory;
+        match aid {
+            Aid::LargerText => memory.larger_text = !memory.larger_text,
+            Aid::HighContrast => memory.high_contrast = !memory.high_contrast,
+        }
+        if !greeter.demo
+            && let Err(error) = greeter.memory.save(&greeter.memory_path)
+        {
+            tracing::warn!("greeter: could not remember the accessibility switches: {error}");
+        }
+        self.apply_greeter_look();
     }
 
     fn select_person(&mut self, index: usize) {
@@ -658,7 +805,7 @@ impl Tileception {
         greeter.attempts = 0;
         greeter.failed_at = None;
         greeter.session_cursor = greeter.session_of_selected();
-        self.apply_greeter_accent();
+        self.apply_greeter_look();
         self.greeter_person_keymap();
     }
 
@@ -705,8 +852,10 @@ impl Tileception {
             keysyms::KEY_Down => Some(Dir::Down),
             _ => None,
         };
-        // Up and down choose a session while that panel has focus.
-        let choosing = greeter.focus == Panel::Session && matches!(dir, Some(Dir::Up | Dir::Down)) && !logo;
+        // Up and down choose a session or a switch while that panel has focus.
+        let choosing = matches!(greeter.focus, Panel::Session | Panel::Accessibility)
+            && matches!(dir, Some(Dir::Up | Dir::Down))
+            && !logo;
         if let Some(dir) = dir
             && !choosing
         {
@@ -726,8 +875,12 @@ impl Tileception {
             match sym {
                 keysyms::KEY_u | keysyms::KEY_U => greeter.field.clear(),
                 // Words are not shown in a password, so Ctrl+Backspace takes all of it.
-                keysyms::KEY_BackSpace if !greeter.busy() => greeter.typing_into().clear(),
-                keysyms::KEY_a | keysyms::KEY_A => greeter.typing_into().select_all(),
+                keysyms::KEY_BackSpace if !greeter.busy() => {
+                    greeter.typing_into().key(sym, mods);
+                }
+                keysyms::KEY_a | keysyms::KEY_A => {
+                    greeter.typing_into().key(sym, mods);
+                }
                 keysyms::KEY_space if greeter.layouts.len() > 1 && greeter.keymap.is_none() => {
                     self.next_keyboard_layout();
                 }
@@ -739,6 +892,21 @@ impl Tileception {
         match sym {
             keysyms::KEY_Tab => self.step_person(if mods.shift { -1 } else { 1 }),
             keysyms::KEY_ISO_Left_Tab => self.step_person(-1),
+            keysyms::KEY_Up | keysyms::KEY_Down if greeter.focus == Panel::Accessibility => {
+                if sym == keysyms::KEY_Up && greeter.aid_cursor == 0 {
+                    self.move_greeter_focus(Dir::Up);
+                } else if sym == keysyms::KEY_Up {
+                    greeter.aid_cursor -= 1;
+                } else {
+                    greeter.aid_cursor = (greeter.aid_cursor + 1).min(Aid::ALL.len() - 1);
+                }
+            }
+            keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
+                if greeter.focus == Panel::Accessibility =>
+            {
+                let aid = Aid::ALL[greeter.aid_cursor.min(Aid::ALL.len() - 1)];
+                self.toggle_greeter_aid(aid);
+            }
             keysyms::KEY_Up | keysyms::KEY_Down => {
                 if sym == keysyms::KEY_Up && greeter.session_cursor == 0 {
                     self.move_greeter_focus(Dir::Up);
@@ -764,23 +932,12 @@ impl Tileception {
             keysyms::KEY_BackSpace if !greeter.busy() => {
                 greeter.focus = Panel::Login;
                 greeter.typed_at = Instant::now();
-                if greeter.other() && !greeter.named {
-                    greeter.name.backspace();
-                } else {
-                    greeter.field.backspace();
-                }
+                greeter.typing_into().key(sym, mods);
             }
-            _ if !greeter.busy() => {
-                let typed = if greeter.other() && !greeter.named {
-                    greeter.name.type_key(sym)
-                } else {
-                    greeter.field.type_key(sym)
-                };
-                if typed {
-                    greeter.focus = Panel::Login;
-                    greeter.typed_at = Instant::now();
-                    greeter.failed_at = None;
-                }
+            _ if !greeter.busy() && greeter.typing_into().key(sym, mods).changed => {
+                greeter.focus = Panel::Login;
+                greeter.typed_at = Instant::now();
+                greeter.failed_at = None;
             }
             _ => {}
         }
@@ -989,6 +1146,10 @@ impl Tileception {
                 self.set_greeter_keymap(None, Some(layout));
                 return;
             }
+            Action::Aid(aid) => {
+                self.toggle_greeter_aid(aid);
+                return;
+            }
             Action::Keymap(keymap) => {
                 let picked = greeter.known().get(keymap).map(|known| (known.layout.clone(), known.variant.clone()));
                 if picked.is_some() {
@@ -1143,7 +1304,16 @@ impl Tileception {
         let Some(greeter) = self.greeter.as_deref() else { return Vec::new() };
         let screen = self.output_rect();
         let area = Rect::new(screen.x, screen.y + draw::BAR_H, screen.w, (screen.h - draw::BAR_H).max(0.0));
-        layout::place(&greeter.file.panels, area, self.config.file.general.gap.clamp(4.0, 32.0))
+        let gap = self.config.file.general.gap.clamp(4.0, 32.0);
+        if greeter.rain_clock() {
+            // The clock is in the rain above, so only the login card needs a
+            // tile, and what happened while away a strip under it.
+            let placed = self.greeter_rain_lock(greeter);
+            let mut panels = vec![(Panel::Login, placed.login)];
+            panels.extend(placed.away.map(|strip| (Panel::Session, strip)));
+            return panels;
+        }
+        layout::place(&greeter.file.panels, area, gap)
     }
 
     /// A press of the main button.
@@ -1179,6 +1349,13 @@ impl Tileception {
                 self.greeter_submit();
             }
             Some(draw::Target::Run(action)) => self.run_greeter_action(action),
+            Some(draw::Target::Aid(row)) => {
+                greeter.focus = Panel::Accessibility;
+                greeter.aid_cursor = row;
+                if let Some(aid) = Aid::ALL.get(row) {
+                    self.toggle_greeter_aid(*aid);
+                }
+            }
             Some(draw::Target::Launcher) => self.toggle_greeter_palette(),
             Some(draw::Target::Layout) => self.open_layout_picker(),
             Some(draw::Target::Panel(panel)) => {
@@ -1305,6 +1482,50 @@ impl Greeter {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn greeter(users_as: UsersAs, people: &[&str]) -> Greeter {
+        let accounts = people
+            .iter()
+            .map(|login| Account { login: (*login).into(), name: (*login).into(), uid: 1000, icon: None, accent: None })
+            .collect();
+        let file = GreeterFile { users_as, ..GreeterFile::default() };
+        Greeter::with(file, accounts, Vec::new(), Memory::default(), PathBuf::new(), 0)
+    }
+
+    #[test]
+    fn people_are_tiles_only_when_there_is_a_choice() {
+        assert!(greeter(UsersAs::Tiles, &["robin", "sam"]).cards());
+        assert!(!greeter(UsersAs::Tiles, &["robin"]).cards());
+        assert!(!greeter(UsersAs::Tabs, &["robin", "sam"]).cards());
+        let mut locked = greeter(UsersAs::Tiles, &["robin", "sam"]);
+        locked.mode = Mode::Lock { locked_at: "18:02".into() };
+        assert!(!locked.cards());
+    }
+
+    #[test]
+    fn the_launcher_switches_accessibility() {
+        let labels = |greeter: &Greeter| -> Vec<String> {
+            greeter
+                .actions(None)
+                .into_iter()
+                .filter(|(action, _)| matches!(action, Action::Aid(_)))
+                .map(|(_, label)| label)
+                .collect()
+        };
+        let mut login = greeter(UsersAs::Tabs, &["robin"]);
+        assert_eq!(labels(&login), ["Turn on larger text", "Turn on high contrast"]);
+        login.memory.larger_text = true;
+        assert_eq!(labels(&login), ["Turn off larger text", "Turn on high contrast"]);
+        login.palette = Some(Palette { query: "contrast".into(), ..Default::default() });
+        assert_eq!(labels(&login), ["Turn on high contrast"]);
+        // Locked, the session's own settings apply.
+        login.palette = None;
+        login.mode = Mode::Lock { locked_at: "18:02".into() };
+        assert!(labels(&login).is_empty());
+        assert!(!login.aid_on(Aid::LargerText));
+    }
+
     #[test]
     fn ordinals() {
         let got: Vec<String> = [1, 2, 3, 4, 11, 12, 13, 21, 22, 101, 111].into_iter().map(super::ordinal).collect();

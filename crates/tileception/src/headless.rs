@@ -11,7 +11,7 @@ use smithay::{
     backend::{
         allocator::gbm::GbmDevice,
         drm::{DrmDeviceFd, DrmNode},
-        egl::{EGLContext, EGLDisplay},
+        egl::{EGLContext, EGLDevice, EGLDisplay},
         renderer::{ImportDma, ImportMemWl, gles::GlesRenderer},
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
@@ -39,23 +39,48 @@ pub fn init(
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .find(|path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("renderD")))
             .ok_or_else(|| std::io::Error::other("no render node in /dev/dri"))
-    })?;
-    tracing::info!("headless on {}", path.display());
-    let file = std::fs::OpenOptions::new().read(true).write(true).open(&path)?;
-    let descriptor = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
-    let node = DrmNode::from_path(&path)?;
-    let gbm = GbmDevice::new(descriptor)?;
-    // SAFETY: This GBM device is owned by Smithay and has no externally managed EGL display.
-    #[allow(unsafe_code, reason = "Smithay requires an explicit opt-in to initialize a native EGL display")]
-    let egl = unsafe { EGLDisplay::new(gbm)? };
-    // SAFETY: The newly created context belongs exclusively to this event-loop thread.
-    #[allow(unsafe_code, reason = "Smithay requires the caller to guarantee exclusive EGL context ownership")]
-    let renderer = unsafe { GlesRenderer::new(EGLContext::new(&egl)?)? };
+    });
+    let renderer = match path {
+        Ok(path) => {
+            tracing::info!("headless on {}", path.display());
+            let file = std::fs::OpenOptions::new().read(true).write(true).open(&path)?;
+            let descriptor = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
+            let node = DrmNode::from_path(&path)?;
+            let gbm = GbmDevice::new(descriptor)?;
+            // SAFETY: This GBM device is owned by Smithay and has no externally managed EGL display.
+            #[allow(unsafe_code, reason = "Smithay requires an explicit opt-in to initialize a native EGL display")]
+            let egl = unsafe { EGLDisplay::new(gbm)? };
+            // SAFETY: The newly created context belongs exclusively to this event-loop thread.
+            #[allow(unsafe_code, reason = "Smithay requires the caller to guarantee exclusive EGL context ownership")]
+            let renderer = unsafe { GlesRenderer::new(EGLContext::new(&egl)?)? };
+            let feedback = DmabufFeedbackBuilder::new(node.dev_id(), renderer.dmabuf_formats()).build()?;
+            let mut dmabuf_state = DmabufState::new();
+            let global =
+                dmabuf_state.create_global_with_default_feedback::<Tileception>(&state.display_handle, &feedback);
+            state.dmabuf = Some((dmabuf_state, global));
+            state.dmabuf_feedback = Some(feedback);
+            state.image_copy.formats = Some(crate::image_copy::CaptureFormats::new(
+                node.dev_id(),
+                renderer.egl_context().dmabuf_render_formats().iter().copied(),
+            ));
+            renderer
+        }
+        Err(error) => {
+            // Without a GPU, as in containers and CI: Mesa's software
+            // renderer. Clients then share memory only, without dmabuf.
+            let device = EGLDevice::enumerate()?.find(EGLDevice::is_software).ok_or(error)?;
+            tracing::info!("headless on the software renderer");
+            // SAFETY: This EGL device display is created and owned here only.
+            #[allow(unsafe_code, reason = "Smithay requires an explicit opt-in to initialize a native EGL display")]
+            let egl = unsafe { EGLDisplay::new(device)? };
+            // SAFETY: The newly created context belongs exclusively to this event-loop thread.
+            #[allow(unsafe_code, reason = "Smithay requires the caller to guarantee exclusive EGL context ownership")]
+            unsafe {
+                GlesRenderer::new(EGLContext::new(&egl)?)?
+            }
+        }
+    };
     state.shm_state.update_formats(renderer.shm_formats());
-    let feedback = DmabufFeedbackBuilder::new(node.dev_id(), renderer.dmabuf_formats()).build()?;
-    let mut dmabuf_state = DmabufState::new();
-    let global = dmabuf_state.create_global_with_default_feedback::<Tileception>(&state.display_handle, &feedback);
-    state.dmabuf = Some((dmabuf_state, global));
 
     let (width, height) = std::env::var("TILECEPTION_HEADLESS_SIZE")
         .ok()
@@ -94,11 +119,10 @@ pub fn init(
                 model: "Headless".into(),
             },
         );
-        state.advertise_output(&output);
         let mode = Mode { size: (width, height).into(), refresh: 60_000 };
         output.change_current_state(Some(mode), Some(Transform::Normal), None, Some((0, 0).into()));
         output.set_preferred(mode);
-        state.add_output(output.clone());
+        state.connect_output(output.clone());
         outputs.push(output);
     }
     state.headless = Some(Box::new(Headless { renderer, outputs }));
@@ -117,15 +141,26 @@ impl Tileception {
     fn headless_tick(&mut self) {
         let Some(mut headless) = self.headless.take() else { return };
         self.update_settings_client(&mut headless.renderer);
+        self.update_updates_client(&mut headless.renderer);
+        self.update_doctor_client(&mut headless.renderer);
         let elapsed = self.start.elapsed();
         self.process_streams(&mut headless.renderer);
+        self.process_window_copies(&mut headless.renderer);
+        // Mirrors have no desktop: the loop below passes them by.
+        self.process_headless_mirrors(&mut headless.renderer);
         for output in &headless.outputs {
             if self.output_named(&output.name()).is_none() {
                 continue;
             }
             self.with_output(output, |state| {
                 state.update_bar();
-                state.process_captures(&mut headless.renderer);
+                state.process_special_captures(&mut headless.renderer);
+                state.process_captures(&mut headless.renderer, None);
+                // Nothing reaches a screen here: what would be shown counts as
+                // shown at every tick.
+                if let Some(feedback) = state.presentation_feedback(None) {
+                    crate::frame_timing::presented_now(feedback, crate::frame_timing::refresh_of(output));
+                }
                 for (_, window) in state.windows.iter().filter(|(window_id, _)| state.screen_shows(**window_id)) {
                     window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
                 }
@@ -133,6 +168,7 @@ impl Tileception {
             });
         }
         self.headless = Some(headless);
+        self.release_all_fifo();
         self.after_frame();
     }
 }

@@ -17,11 +17,20 @@ between views.
 
 ## Settings
 
-Settings keeps unapplied drafts while you move between categories or close and
-reopen its window. Back returns to the category and keeps the screen's draft,
-including unfinished input. Apply changes saves and applies it in one step;
-Discard screen explicitly removes that screen's edits since opening it.
-Drafts last for the current session and are not saved across a compositor restart.
+Settings keeps unapplied drafts while you move between categories. Back returns
+to the category and keeps the screen's draft, including unfinished input. Apply
+changes saves and applies it in one step; Discard screen explicitly removes that
+screen's edits since opening it.
+
+If you close Settings with unapplied changes, you'll be asked to **Apply**
+(save and close, or press **Enter**), **Discard** (close without saving), or
+**Cancel** (or press **Escape** to stay open). Drafts aren't kept after
+closing, so Settings always opens with the current `config.toml`.
+
+While Settings is open it follows `config.toml`: when the file changes on disk,
+settings you have not touched show the new values. Edited settings keep your
+changes; Settings warns you if the file also changed that value, and applying
+overwrites the file with your version.
 
 In Settings, use **Ctrl+Page Up/Down** to switch categories and **Alt+Up** to
 go Back. **Tab** and **Shift+Tab** move between controls, **Page Up/Down**
@@ -31,15 +40,19 @@ category sidebar scrolls independently; move the pointer over it to scroll.
 ### Display Settings
 
 Open **Displays** to arrange screens, choose resolution and refresh rate,
-rotate or mirror a screen, change its scale, or split it into workspace areas.
-Disabled connected screens stay in the list so you can enable them again.
-At least one connected screen must remain enabled. Rotation labels follow
-Wayland's counterclockwise convention; mirroring happens before rotation.
+rotate or flip a screen (**Rotation and flip**), change its scale, or split it
+into workspace areas. Use **Mirror** to make a screen show another one instead
+of a desktop of its own, for example on a projector (see
+[Mirroring a screen](configuration.md#mirroring-a-screen)). Disabled connected
+screens stay in the list so you can enable them again. At least one connected
+screen must remain enabled. Rotation labels follow Wayland's counterclockwise
+convention; flipping happens before rotation.
 
 **Apply changes** previews display changes for 15 seconds without saving the
 configuration. Choose **Keep changes** to save, or **Revert** to restore the
 previous setup. Escape, Alt+Up, closing Settings and the countdown ending also
-restore it. Your draft stays available to retry. A display change or config
+restore it. Your draft stays available to retry, unless you close Settings and
+discard it. A display change or config
 reload cancels an active preview. If saving fails, the preview reverts and the
 error appears in Settings.
 
@@ -86,7 +99,7 @@ until you click it again, click elsewhere or press **Escape**. On the map:
 - Click a window to zoom to it.
 - Drag to pan to another part of the layout at the current zoom level.
 
-The line below the map says what letting go would show. On a split screen the
+The label below the map previews the view you'll land on when you release. On a split screen the
 map shows every area side by side, and choosing something in another area makes
 that area active. You can also open the map by typing **Minimap** in the
 launcher. [Configuration](configuration.md#desktop-components) shows how to hide
@@ -102,7 +115,10 @@ scroll and show hover effects without taking the keyboard.
 
 - Drag the gap between two areas to change their widths. Resizing a window on
   the side where its area meets the next one moves that gap too.
-- Alt-drag a window into another area to move it there.
+- Alt-drag a window into another area to move it there. A floating window
+  belongs to the area the pointer was in when you let go, but it can reach
+  over the areas beside it and stays where you put it when an area's width
+  changes. Clicking it makes its area active.
 - **Super+M** zooms to the focused window within its area. **Super+F** covers
   the whole monitor.
 - The overview and the minimized-window strip belong to the active area.
@@ -134,7 +150,7 @@ group where the first selected window was. Use **Super+U** to zoom back out, or
 | Super+G                     | Combine selected windows into tabs                             |
 | Super+Tab / Super+Shift+Tab | Switch to the next / previous tab                              |
 | Super+V / Super+Shift+F     | Switch windows between floating and tiled                      |
-| Super+D                     | Show or hide the Desktop tile                                  |
+| Super+D                     | Clear the desk, or restore the cleared windows                 |
 | Super+H                     | Minimize windows                                               |
 | Super+Shift+H               | Restore the most recently minimized window                     |
 | Super+C                     | Close windows                                                  |
@@ -163,14 +179,63 @@ in a tile. Drag a tab to another tile's edge to separate it into its own tile.
 **Super+V** switches a window between floating above the layout and being tiled.
 Floating windows can be moved and resized with the same Alt-drag controls.
 
-### The Desktop tile
+Dialogs float by themselves. A dialog opens centred over the window it belongs
+to, in that window's area on a split screen; this includes the file chooser
+and other dialogs the desktop portal shows for a program, and the dialogs of
+X11 programs. While a dialog that
+its program marks as modal is open, focusing or clicking its window focuses
+the dialog instead, until the dialog is closed. A fullscreen window returns
+to the layout when that happens, so the dialog can be seen.
 
-**Super+D** shows or hides the Desktop tile, a space in the layout for floating
-windows. Drag a tiled window onto it to make that window floating, or drag a
-floating window to another tile's edge to make it tiled again.
+### Clearing the desk
 
-The Desktop tile is also visible when there are no tiled windows. Floating
-windows remain available when the tile is hidden.
+**Super+D** clears the desk of the screen: every window there, tiled and
+floating, goes to the minimized-window strip. On a split screen this clears
+every area, each into its own strip, so the welcome screen and its dashboard
+show. Press it again to bring them back exactly where they were. Windows you had minimized before stay
+minimized, and windows closed in the meantime are left out.
+
+While the desk is clear you can still open windows, or restore single ones
+from the strip. While any window is on the desk, **Super+D** clears it, and
+these windows join the ones waiting; once the desk is empty, **Super+D**
+brings them all back together. Windows you minimize yourself with **Super+H**
+stay minimized.
+
+Hold **Super+D** instead of tapping it to peek: windows fade to outlines over
+the dashboard for as long as you hold it, and come back when you let go. The desk is not
+cleared. A hold lasts past the keyboard's repeat delay.
+
+### The dashboard
+
+When the desk is clear or empty, the welcome screen shows a dashboard beside
+it: how many notifications there are (click to open them) and what
+[plugins](plugins.md#dashboard) put there, such as cards, pictures and
+animations. Holding **Super+D** fades the windows to outlines and shows the
+dashboard behind them. The dashboard needs room beside the welcome screen; on a narrow screen it does not
+show. Tap **Super** to put the welcome screen and dashboard away for a plain
+desktop, and tap it again to bring them back.
+
+Drag an item on the welcome screen's dashboard to put it anywhere beside the
+welcome screen. It snaps to an 8-pixel grid, and an item dropped on another
+moves to the nearest free place; the others stay where they are. Drag a
+picture or plugin surface by its title, anything else from anywhere but its
+buttons. Item positions are saved in
+`~/.local/state/tileception/dashboard-layout.toml` relative to the nearest
+screen corner, so they stay in place on different screen sizes. Delete this
+file to reset to the default layout.
+
+To remove an item, point at it and click the round **x** on its corner. It
+stays away, also after a restart, until you bring it back with the **+** beside
+the settings button in the welcome screen's footer. The **+** button appears
+whenever there are hidden items or disabled dashboard plugins you can add back.
+Choosing a plugin there switches its
+dashboard items on in `config.toml`, and the plugin too when it was off.
+
+`tileception msg dashboard` lists the items by name (`notifications`, or a
+plugin's ID and the item's, such as `lava-lamp/lamp`) and says which are removed;
+`tileception msg dashboard hide <item>` removes one, and
+`tileception msg dashboard show <item>` (or `show all`) brings them back.
+Removed items are kept in the same file, so deleting it brings them back too.
 
 ### Minimized windows
 
@@ -183,21 +248,61 @@ Click a preview to restore the window to its previous place, or drag it out to
 choose a new position. **Super+Shift+H** restores the most recently minimized
 window.
 
+### Game mode
+
+In game mode, Tileception's own Super shortcuts step aside, so Super and
+every Super combination reach the game, including Super with the mouse wheel
+or a click, and dragging with Alt. A brief banner appears at the top of the
+screen when game mode turns on, and a struck-through banner when it turns off.
+Alt+Tab goes to the game too, and does not switch windows. Pressing Super on
+its own, or Alt+Tab, shows the notice again.
+
+Game mode comes on by itself when you play a game, whichever launcher started
+it. The focused window must be a game and must be fullscreen or have taken the
+mouse pointer. Tileception counts a window as a game when:
+
+- it reports the Wayland game content type;
+- it runs under Wine, as Windows games do;
+- its program, or the program that started it (Steam, Lutris, Heroic, a game's
+  own launcher), has an application entry in the **Game** category.
+
+Any fullscreen window that takes the pointer and hides it, as games do for
+mouse-look, counts too. A window rule with `game = true` or `game = false`
+decides for games Tileception misses or mistakes (see
+[Window rules](configuration.md#window-rules)).
+
+Game mode stays with its game while you use another window: Super works there
+as usual, and the notice shows again when you go back to the game. Game mode
+ends when the game closes, and, if it came on by itself, when the game leaves
+fullscreen and lets go of the pointer. While it is on, the screen does not
+sleep or lock.
+
+**Super+Caps Lock** switches game mode on or off for the focused window,
+without switching Caps Lock. While a game has the keyboard, Super+Caps Lock
+always leaves game mode, whatever your key bindings say. After you switch it
+off, it does not come back by itself for that game until the game leaves
+fullscreen and lets go of the pointer, or closes. From a script or another key
+binding, use `tileception msg game-mode` (`on`, `off`, or `status`, which says
+why a window counts as a game). Switching consoles with **Ctrl+Alt+F1** to
+**F12** keeps working in game mode.
+
 ## Desktop controls
 
-| Shortcut      | Action                                |
-|---------------|---------------------------------------|
-| Super         | Open the launcher                     |
-| Super+T       | Open a terminal                       |
-| Super+B       | Open the default browser              |
-| Super+E       | Open your home folder                 |
-| Super+N       | Open notifications and sound controls |
-| Super+Enter   | Answer a popup's buttons by keyboard  |
-| Ctrl+Print    | Pick a colour from the screen         |
-| Super+/       | Open Doctor                           |
-| Super+L       | Lock the screen                       |
-| Super+X       | Open the power menu                   |
-| Super+Shift+E | End the Tileception session           |
+| Shortcut        | Action                                   |
+|-----------------|------------------------------------------|
+| Super           | Open the launcher                        |
+| Super+T         | Open a terminal                          |
+| Super+B         | Open the default browser                 |
+| Super+E         | Open your home folder                    |
+| Super+N         | Open notifications and sound controls    |
+| Super+Enter     | Answer a popup's buttons by keyboard     |
+| Shift+Print     | Take or record an area of the screen     |
+| Ctrl+Print      | Pick a colour from the screen            |
+| Super+/         | Open Wizard                              |
+| Super+L         | Lock the screen                          |
+| Super+X         | Open the power menu                      |
+| Super+Caps Lock | Switch [game mode](#game-mode) on or off |
+| Super+Shift+E   | End the Tileception session              |
 
 ### Launcher and notifications
 
@@ -207,6 +312,12 @@ open the selected result. Use the arrow keys to choose another result and
 
 The launcher also handles calculations, unit conversions, file paths and URLs.
 Prefix a shell command with `>` to run it and see its output.
+
+Conversions work offline for length, area, volume, mass, temperature, time,
+speed, data, energy, power, pressure, angle and frequency. Write them as
+`5 ft in cm`, `convert 100 f to c` or `how many ml in a cup`. Amounts can come
+in parts, as in `5 ft 10 in in cm` or `1 h 30 min in s`, and so can results:
+`180 cm in ft and in` shows `5 ft 10.87 in`. **Enter** copies the result.
 
 Press **Alt+Enter** on an application to see its desktop entry: the command it
 runs (including `[launch_args]`), the `.desktop` file it comes from and
@@ -222,17 +333,73 @@ visit most, as [z](https://github.com/rupa/z) and
 **Ctrl+Enter** opens a terminal there and **Tab** completes its path. Folders
 from typed paths work the same way.
 
+Type `timer` and a space, then how long and what for: `timer 10m tea`,
+`timer 1h30m bread`, `timer 90s` or `timer 2:30 eggs`. A bare number is
+minutes, and the name is optional and may come first. **Enter** starts the
+timer. With `at` and a time of day it is an alarm: `timer at 15:30 call the
+dentist`, `timer at 7am` or `timer at noon`. A time such as `at 3`, without am
+or pm, is the next three o'clock, morning or afternoon; write `03:00` or
+`15:00` to say which.
+
+Plain sentences work too, without `timer` in front: "set a timer for 10
+minutes", "10 minute timer for tea", "set an alarm at 7", "remind me at 3 to
+call the dentist", "remind me to stretch in 20 minutes" or "wake me up at
+6:30". The first row previews the timer or alarm and when it will go off.
+
+Each timer shows as a card under the launcher whenever it is open, with the
+time left, a bar for how far it is, and buttons to add a minute, pause or
+resume, and stop. `timer` and a space also lists the timers, where **Enter**
+offers the same actions. When time is up, you'll get a persistent notification
+until you dismiss it; the card stays for ten minutes or until you click its
+checkmark. Alarms and reminders have no pause. Timers keep running while
+Tileception restarts. If one ends during a restart, its notification arrives
+when Tileception is back. There can be 16 timers of up to a day;
+the launcher shows the cards of the four that end first.
+
+Scripts and key bindings use the same tools:
+
+```sh
+tileception msg plugin timers start '{"duration": "25m", "label": "focus"}'
+tileception msg plugin timers start '{"at": "17:00", "label": "leave"}'
+tileception msg plugin timers list
+tileception msg plugin timers pause '{"timer": "focus"}'
+tileception msg plugin timers stop '{"timer": "focus"}'
+```
+
+`[plugins.timers] enabled = false` switches timers off.
+
 "Send feedback" and `tileception msg feedback [title]` open editable title and
 feedback fields. Enter adds a line in the feedback field; the usual selection,
 word navigation and clipboard shortcuts work. Choose **Review** to see the
 exact title and issue body, including Tileception's version.
 "Include system details" starts unchecked. Checking it adds OS/version,
 architecture, backend and output pixel sizes/scales to the preview.
-Doctor's `/report` opens the same dialog over Doctor. The title is optional:
+The **Screenshot** row adds a picture: **Add screenshot...** puts the dialog
+away and opens the [area screenshot](#screenshots) tool, where you pick an
+area or a window, draw on it and redact what is private. The action bar then
+shows only **Cancel** (return to the dialog unchanged) and **Attach to
+feedback** (or press **Enter**). The attached picture shows as a thumbnail
+with its size; **Edit** opens the tool again on the same frozen screen, area
+and drawings, and **Remove** drops it. A
+GitHub link cannot carry a picture, so **Open in browser** saves the
+screenshot as `tileception-feedback-screenshot-<uid>.png` in the temporary
+folder (usually `/tmp`, readable only by you, replacing the last one) and puts
+it on the clipboard, and the issue body gets a hidden note where it belongs:
+press **Ctrl+V** there to attach it, or drag the file into the issue. Your
+previous clipboard content (up to 32 MB) is restored once you paste the
+screenshot or after two minutes—unless you copy something else first. (With
+clipboard persistence enabled, it only restores after two minutes, and a
+clipboard shared from another machine via handoff isn't restored.) Nothing is
+copied
+or saved before you open the issue.
+Wizard's `/report` opens the same dialog over Wizard. The title is optional:
 `/report` alone starts in the empty title field, `/report Wi-Fi drops` fills
 it in and starts in the feedback field. The dialog has one more option,
-"Include the last Doctor question and answer", also unchecked. Checking it
-adds your last question and the agent's answer, shortened if long.
+"Include the last Wizard question and answer", also unchecked. Checking it
+adds your last question and the agent's answer, shortened if long. While you
+pick a screenshot, the Wizard panel is left out unless this option is checked,
+since the panel shows more than the last exchange; unchecking the option
+afterwards removes a screenshot that shows the panel.
 **Tab** and **Shift+Tab** move between controls; arrow and page keys scroll.
 **Edit** or **Escape** returns from the preview to your draft; **Cancel** or
 Escape while editing closes the dialog. **Open in browser** opens the
@@ -241,19 +408,79 @@ account. Tileception does not submit the issue. Anonymous feedback remains
 deferred.
 
 Popups never take the keyboard by themselves. To answer one with buttons, such
-as the screenshot's Copy, Save and Save and copy, press **Super+Enter** (the
+as the full-screen screenshot's Copy, Save and Save and copy, press **Super+Enter** (the
 popup shows the hint): its buttons get numbers. Press a number, or choose with
 the arrow keys or **Tab** and press **Enter**. **Escape**, or **Super+Enter**
 again, gives the keyboard back without answering.
 
 **Super+N** opens notification history and sound controls, and your smart home
-devices once [set up](#smart-home). Use the panel's **Do not disturb** control
-to silence ordinary notification popups.
+devices once [set up](#smart-home). Use the switch in the panel to choose how
+notifications arrive.
 
-The panel's actions work from scripts and key bindings too:
-`tileception msg notifications clear` does what **Clear all** does, and
-`tileception msg do-not-disturb on` (or `off`, or nothing to toggle) switches
-Do not disturb.
+- **Sound** shows banners and plays notification sounds.
+- **Silent** (the default) shows banners with sound off. Turn on **Alarms still
+  ring** in the Silent menu to hear alarms from Timers.
+- **Do not disturb** silences notifications and hides ordinary banners.
+  Critical notifications, including Timers alarms, still show a banner.
+
+Click the arrow on a mode to choose how long it lasts. **Until you turn it
+off** keeps it across restarts. You can also choose **1 hour**, the next
+evening or morning, or **Until restart**. Choose **Other time...** to type a
+time such as `45m`, `1h30`, `18:00`, `6pm`, `tomorrow 9`, `evening` or
+`restart`. When a temporary mode ends, the last mode chosen without an end
+time comes back. Below the switch, the panel describes the current mode and
+shows its end, such as **until 18:00**. Click the **x** to keep the mode and
+remove its end.
+
+The bar shows a bell for Sound, a crossed-out bell for Silent or a moon for
+Do not disturb, with a badge for the notification count. Click the icon to
+open the panel. Hover over it to see the mode, when it ends and the count.
+
+The panel takes the keyboard when it opens, and again when you click in it; a
+click elsewhere gives the keyboard back to your windows. While it has the
+keyboard:
+
+| Key                         | Does                                           |
+| --------------------------- | ---------------------------------------------- |
+| **Delete** or **C**         | Clear all                                      |
+| **Up** / **Down**           | Scroll the history by one                      |
+| **Page Up** / **Page Down** | Scroll by five                                 |
+| **Home** / **End**          | Jump to the newest or the oldest               |
+| **Tab** / **Shift+Tab**     | Choose the next or previous button or notification: the media card's and the plugin cards' buttons come first |
+| **Enter** or **Space**      | Press the chosen button, or open the chosen notification, as a click would |
+| **Backspace**               | Dismiss the chosen notification                |
+| **D**                       | Switch to the next notification mode           |
+| **T**                       | Open the duration menu for the current mode    |
+| **M**                       | Mute or unmute the sound                       |
+| **Escape**                  | Close the panel                                |
+
+Super shortcuts, and keys that do not type such as volume and media keys, keep
+working while the panel has the keyboard.
+
+The bell button on each card sets the sound for that app. Choose **Like other
+apps** for the default family, pick Vibes, Knock or Breath, or choose **Off**.
+The panel saves the choice in [`[notifications.app_sounds]`](configuration.md#notifications).
+Apps that send the `suppress-sound` hint stay quiet. When a Timers alarm
+sounds, it repeats until you dismiss the notification, for up to two minutes.
+
+The eye button on a card in the panel decides whether that app's
+notifications show in full on Tileception's own lock screen: open when they
+do, crossed out when they don't. It writes the app's exception in
+[`[lock.notification_apps]`](configuration.md#lock-screen-notifications), so
+no config editing is needed.
+
+The panel's actions work from scripts and key bindings too.
+`tileception msg notifications clear` does what **Clear all** does.
+`tileception msg notification-mode` cycles modes, as does
+`tileception msg notification-mode next`. Choose `sound`, `silent` or `dnd`
+to set a mode directly. Add `for <time>` or `until <time>` after the mode to
+set an end, as in `tileception msg notification-mode dnd for 1h` or
+`tileception msg notification-mode silent until 18:00`.
+
+`tileception msg do-not-disturb on` still turns on Do not disturb. With no
+argument it toggles. Use `tileception msg do-not-disturb off` to leave
+Do not disturb. A temporary Do not disturb returns to the previous mode.
+An indefinite Do not disturb returns to Silent.
 
 In nested mode, notifications and media controls are handled by your host
 desktop by default.
@@ -263,23 +490,101 @@ desktop by default.
 The built-in bar shows application tray icons. Left-click an icon to activate
 the application, or right-click for its menu. Some applications use left-click
 to open their menu too. Middle-click invokes the application's secondary action,
-if it provides one.
+if it provides one. Scrolling vertically over an icon sends scroll steps to the
+application; smooth scrolling adds up until it reaches a whole step.
 
 When there are more icons than fit, click **…** to see the remaining applications.
-Left-click and right-click work in this list too. Scroll longer lists and menus;
-click outside to close them.
+Left-click and right-click work in this list too, and vertical scrolling over an
+entry reaches its application when the list fits without scrolling. Longer lists
+and menus scroll instead; click outside to close them.
 
 By default, the bar has three tray slots, including the overflow button. Change
 the limit in the [tray settings](configuration.md#system-tray).
 
 ### Screenshots
 
-**Print** captures the whole screen; **Shift+Print** lets you select a region.
-Both then ask whether to copy the image, save it, or do both. Dismiss the prompt
-to discard the capture, or press **Escape** during region selection to cancel.
+**Print** captures the whole screen and asks whether to copy the image, save
+it, or do both. Dismiss the prompt to discard the capture.
+
+**Shift+Print**, or "Screenshot an area" in the launcher, freezes the screen
+for picking an area. Drag one, or click a window to take all of it. A
+magnifier shows the pixels under the pointer while you pick. **F** switches
+between the frozen screen and the live one; over the live screen, the picture
+is taken when you copy or save. **Escape** cancels.
+
+Once picked, the area has handles to resize it; drag inside it to move it.
+The arrow keys move it a pixel at a time (ten with **Ctrl**), and with
+**Shift** they resize it.
+
+The tools beside the area draw on it: pen, arrow, rectangle, highlighter,
+text, numbered steps, and redact, which pixelates part of the picture so it
+cannot be read. Each has a letter key, shown when you point at it. The colour
+button holds the colours and line widths (also **1** to **6**, **[** and
+**]**); **Ctrl+Z** and **Ctrl+Y** undo and redo.
+
+Use the toolbar below the selection (or these shortcuts) to finish:
+
+| Key               | Action                                           |
+|-------------------|--------------------------------------------------|
+| Enter or Ctrl+C   | Copy the area as a PNG                           |
+| Ctrl+S            | Save it as a PNG                                 |
+| Shift+Enter       | Copy it as another format or size                |
+| Ctrl+Shift+S      | Save it as another format or size                |
+| D                 | Send it to Wizard                                |
+| Ctrl+R            | Record the area                                  |
+| O                 | Record with system sound, or without             |
+| M                 | Record with the microphone, or without           |
+| Z                 | Present the area full-screen                     |
+
+The arrows beside **Copy** and **Save** open the same menus as Shift+Enter
+and Ctrl+Shift+S: choose a size (full, half or a thumbnail) at the top, then
+click PNG, WebP or one of the JPG qualities, each with the size of its file.
+Copying a WebP or JPG also offers a PNG, for programs that paste only PNG.
+The [capture settings](configuration.md#area-screenshots) set the qualities
+and sizes.
+
+The two buttons beside **Record** toggle system audio and microphone recording.
+Both are off by default, and your choices are remembered across restarts. If
+both are on, they are mixed together. Audio is captured from the default
+PulseAudio input and output (provided by PipeWire via `pipewire-pulse`); if
+audio capture fails, recording continues silently and you'll get a
+notification.
+
+While recording, a red line marks the area and a small bar shows the time,
+the sounds being recorded, and **Stop**. Click the microphone button there to
+mute or unmute it mid-recording. Click **Stop**, or press **Shift+Print** again,
+then copy the recording as an MP4 or GIF, or save it. A GIF has no sound.
+Recording needs `ffmpeg`.
+
+**Z**, or the magnifier button, presents the area: the screen then shows only
+that area, live and as large as it fits, with dark bars beside it, for
+showing detail in a call or on a projector. Programs in the area keep
+working; the pointer stays inside it and moves at the enlarged scale. Screen
+sharing and screenshots show the enlarged area too. **Escape** ends it.
 
 Saved images go into `Screenshots` inside your configured Pictures folder,
-usually `~/Pictures/Screenshots`.
+usually `~/Pictures/Screenshots`, and recordings into `Screencasts` inside
+your Videos folder.
+
+### Sharing your screen
+
+When a program such as a browser or a video call asks to share your screen,
+the launcher opens with what you can share: your screens and, with
+xdg-desktop-portal-wlr 0.8 or newer (Ubuntu 26.04 and later), each open
+window. Type to narrow the list, then press **Enter** to share the one
+chosen; **Escape** shares nothing. A shared window is sent on its own, at its
+own size, without what lies around or over it. With the portal 0.7 that
+Ubuntu 24.04 ships, only whole screens can be shared.
+
+Browsers based on Chromium, such as Chrome, Vivaldi and Edge, show what you
+chose in a preview before sharing it; their **Share** button then shares
+that screen or window without asking again, and **Choose a different window**
+asks again.
+
+The launcher is the portal's chooser through
+`/etc/xdg/xdg-desktop-portal-wlr/Tileception` (or, for a session installed
+from source, `~/.config/xdg-desktop-portal-wlr/Tileception`). The portal reads
+it when it starts, so log out and back in after installing or updating.
 
 ### Colour picker
 
@@ -332,15 +637,20 @@ With [smart home devices](configuration.md#smart-home) set up, the notification
 panel has a **Home** block. An air conditioner shows its room temperature, a
 target you change with **-** and **+**, its mode and fan speed, and a trend
 line of the last six hours of temperature and target underneath. Below it are
-the lights and plugs by room, each with a switch. Click a light to show its
+the lights, plugs and sensors by room, each light and plug with a switch, and
+each sensor with a small trend line of its last six hours. Temperature is drawn
+in the accent colour and humidity in the second accent colour, each on its own
+scale. For a device that reports both, **Settings**, **Smart home**,
+**History** chooses temperature, humidity or both. Click a light to show its
 brightness and colour sliders. **All** lists everything in one list instead,
 with what is on first, and **All off** switches off every light and plug.
 
 The block folds to one line while nothing is on and unfolds when something
 turns on; click its title to fold or unfold it yourself, or a room's name to
 fold that room. Devices that are switched off at the wall show as unreachable
-at the bottom of their room. While something is on, a chip in the bar says
-what; click it to open the block.
+at the bottom of their room. When any device is on, a chip in the bar shows
+what's active; click it to open the block. The built-in lock screen shows the indoor
+temperature in its clock tile.
 
 In the launcher, type `home` and a space to switch devices and rooms:
 `home living` switches a room, `home airco 21` sets the air conditioner and
@@ -355,9 +665,264 @@ all.
 ### Bluetooth
 
 The notification panel's **Bluetooth** block lists paired devices with a switch
-to connect each. **Pair device** searches for 30 seconds; flip a nearby
+to connect each, each with a symbol for its kind (headphones, headset, speaker,
+mouse, keyboard, game controller, phone, computer, display or camera) when the
+device says what it is. **Pair device** searches for 30 seconds; flip a nearby
 device's switch to pair it, and confirm the code when asked. Type `bt` in the
 launcher to connect, disconnect or (`bt forget`) unpair devices.
+
+### Arranging the panel's blocks
+
+Drag a block such as Home or Bluetooth by its title to move it above or below
+the others; a line shows where it will go. Tileception remembers the order and
+shows the bar's chips in the same order. See [the plugin guide](plugins.md#panel-block)
+for where it is kept.
+
+### Updates
+
+On systems that use APT (Ubuntu, Debian, Mint), a chip appears in the bar
+while updates wait: APT packages, Flatpaks, snaps, Python tools installed with
+uvenv and, once switched on, firmware from fwupd. It counts security updates first: `3 +9` means three
+security updates and nine others. While updates install it shows progress,
+shows **Restart** when a reboot is needed, or displays an available Ubuntu
+release upgrade. When your system is up to date, the chip is hidden.
+
+Click the chip for a card with the updates by kind and three buttons:
+**Review**, **Install all** and **Security only**. **Enter** opens the
+Updates window to review them;
+**Tab**, **Shift+Tab** and the arrow keys move between the buttons, and
+**Escape** closes the card. Installing needs an
+administrator: polkit asks for the password in Tileception's prompt and
+remembers it for a few minutes. See [Administrator rights](#administrator-rights).
+
+Tileception refreshes the package lists by itself every few hours, which
+needs no password. Automatic checks are skipped on metered connections or below
+30% battery, though you can still click **Check** manually.
+
+**Review** opens the Updates window, which also opens with
+`tileception msg updates open` or "Updates" in the launcher. It has five pages;
+**Tab** and **Shift+Tab** switch between them, the arrow keys move through the
+list, **Space** ticks a row and **Enter** runs the page's main button.
+**Left** and **Right** move between the buttons at the bottom; **Enter** or
+**Space** then presses the one with the ring.
+
+| Page      | What it does                                                                                                                                                                                                                                                                                                                                 |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Available | Lists every update with its versions and download size: one row per source package, with its description and the packages built from it, then the apps and the firmware. Uncheck any updates you want to skip, then click **Install**. Click **Preview** to see what `apt-get` will do for the selected APT updates. **Check** refreshes the package lists. |
+| Kernels   | Does what [kerntop](https://github.com/robinvandernoord/kerntop) does. See below.                                                                                                                                                                                                                                                            |
+| Release   | Checks if a newer Ubuntu release is available and lists pre-upgrade checks: disk space, pending updates, third-party sources that will be disabled, AC power, and a system snapshot. **Upgrade** runs `do-release-upgrade` in a terminal to complete the upgrade interactively. Afterwards it lists disabled sources, shows whether each supports the new release yet, and **Switch on** updates a source to the new release and re-enables it. |
+| History   | Past APT activity from the log. **Ask the Wizard** sends the packages of one entry to the Wizard; **Copy list** copies them. **Last task log** opens everything the last task printed.                                                                                                                                                            |
+| Settings  | Notifications, automatic updates, firmware updates, which releases are offered, and the Ubuntu mirror. See below.                                                                                                                                                                                                                                                                                  |
+
+Flatpaks of the system and of your own installation, and snaps, are listed
+under **Apps**. Asking for them uses the network, so they are listed when the
+package lists are refreshed and when the window opens, not on a metered
+connection or low battery; in between the last list stays. With
+[`[updates] firmware`](configuration.md#updates) on (or **Firmware** switched
+on in the window's Settings page), firmware from
+fwupd is listed under **Firmware** and is never ticked by itself: a firmware
+update is installed only when you tick it, and some devices finish it while
+the computer restarts. Python tools you installed with
+[uvenv](https://github.com/robinvandernoord/uvenv) are listed under **Tools**
+when a newer version is on PyPI, and uvenv itself when a newer uvenv is out.
+This needs uvenv 3.13 or newer, for `uvenv outdated`; tools installed from
+git or a local folder, such as plugins, are left out. One **Install**
+installs the APT updates first, then the Flatpaks, the snaps, the firmware
+and the uvenv tools, each with its own tool.
+
+The strip under the list acts on the highlighted row. **Notes** shows what
+changed: the changelog entries since the installed version for APT
+(`apt-get changelog`, which asks the archive), the commit messages of a
+Flatpak's remote, what `snap info` says, the release notes of firmware, or a
+uvenv tool's summary and links from PyPI (uvenv's own changelog for uvenv).
+Press **N** for the same. **Skip version** leaves that version out: the row
+moves to **Skipped and held**, muted, and comes back when a newer version
+arrives. **Hold** keeps an APT package at its version with `apt-mark hold`
+until **Release** lets it update again. Skipping is remembered by Tileception
+alone; a hold is apt's own and also applies in a terminal.
+
+Below the list, the Available page summarizes side effects of installing all
+updates: packages that will be removed, updates held back by APT, and phased
+updates that will roll out later automatically. When installing
+everything would remove packages, **Install all** in the card and **Install**
+in the window show the preview first; nothing is removed unseen.
+
+**Housekeeping** lists unused dependencies. Click **Review** to preview what
+`apt-get autoremove` will delete, then **Remove** to clean them up.
+
+While packages are installed or removed the computer stays on: restarting,
+switching off, suspending and logging out wait for the task. If you pick one in
+the power menu, it runs automatically when the update finishes (pick it again
+to cancel, or it cancels automatically if the task fails). On systems with
+`systemd-logind`, reboot and sleep requests from other apps are also delayed
+until the task finishes.
+
+Everything the last task printed is kept, also across a restart of
+Tileception. After a failure the window offers **Show log**, and **Repair**
+when apt says the package system needs one. Repair shows what
+`apt-get --fix-broken install` would do, then runs `dpkg --configure -a`
+followed by that.
+
+The Kernels page lists kernels by series; click a series, or press **Space**
+on it, to fold it. It shows every installed kernel and every kernel apt offers
+for the flavour you are running, with unsigned and debug builds left out.
+**All variants** adds the other flavours and those builds, with only the series
+you have kernels of unfolded.
+
+The running kernel is protected and the newest other one is marked as the
+fallback. **Install** and **Remove** put a kernel on the queue instead of acting
+at once. Installing takes the matching headers along; removing takes the
+modules and headers that nothing else then uses. **Preview** shows what
+`apt-get` would do with the whole queue, **Apply queue** does it as one
+transaction and **Clear** empties it. **Purge: on** also deletes configuration
+files for removed kernels; turn it off to keep them. **Queue old kernels**
+queues everything except the running kernel and the fallback. The page warns
+when no fallback is installed, and when the queue would leave none.
+
+Leftover headers, and leftover modules and tools, of kernels that are gone are
+listed apart and queued per kind. Nothing on this page runs `autoremove`.
+
+While a kernel or firmware update waits, the power menu shows **Restart and
+install** (key **N**) beside **Restart**: it installs everything that waits,
+firmware included, and restarts once that has succeeded.
+
+The Settings page turns automatic updates on and off. Tileception does not
+schedule anything itself: the switch turns the periodic run of
+`unattended-upgrades` on or off in `/etc/apt/apt.conf.d/20auto-upgrades`, and
+the row says what it covers, such as security updates or Ubuntu Pro. On
+Linux Mint it switches Update Manager's automatic upgrades timer instead,
+preserving its system blacklist, and covers what Update Manager installs: every update
+but its blacklist, or fewer when `/etc/mintupdate-automatic-upgrades.conf`
+narrows it. Where neither is installed, the row says so.
+
+On Ubuntu, a switch below it offers every release instead of only LTS
+releases: it sets `Prompt=` to `normal` or `lts` in
+`/etc/update-manager/release-upgrades` and asks for a newer release at once.
+Each release between two LTS releases is supported for 9 months, so the next
+one has to follow. Switching back to LTS only takes effect at the next LTS
+release; there is no way back to an older one. The switch does not offer
+`never`, and it is left out when the file says `never`, so a system set that way by
+hand stays as it is. Linux Mint has no such file and no switch.
+
+Below that, the page shows the current Ubuntu mirror. Click **Test** to
+benchmark your current mirror, the main archive, and Ubuntu mirrors for your
+country, sorting reachable mirrors fastest-first by download speed and showing
+latency and sync delay alongside each one.
+**Use** switches to one: it rewrites the Ubuntu entries of the
+package sources, leaving the security pocket alone, and refreshes the lists.
+On Linux Mint these are in `official-package-repositories.list`, beside Mint's
+own mirror, which stays as it is;
+when that refresh fails, the old sources are put back. Once a day the mirror
+in use is tested by itself, and the page and the window's sidebar warn when it
+cannot be reached or is a day or more behind.
+
+| Key         | Action on the Kernels page                             |
+| ----------- | ------------------------------------------------------ |
+| A           | Switch between the recommended view and all variants   |
+| Q, or Space | Queue the highlighted kernel, or take it off the queue |
+| I / D       | Queue the highlighted kernel to install / to remove    |
+| U           | Tick or untick the leftovers                           |
+| P           | Preview the queue, and go back                         |
+| C           | Clear the queue                                        |
+| R           | Refresh the package lists                              |
+| Enter       | Apply the queue                                        |
+
+Type `up` in the launcher for the same actions as rows. The first row always
+opens Updates; below it are install everything, install the security updates,
+clean up old kernels, upgrade to the next release and check now.
+
+From scripts and key bindings:
+
+| Command                                              | Action                                                         |
+| ---------------------------------------------------- | -------------------------------------------------------------- |
+| `tileception msg updates`                            | List what is waiting                                           |
+| `tileception msg updates check`                      | Refresh the package lists                                      |
+| `tileception msg updates install`                    | Install every update                                           |
+| `tileception msg updates install security`           | Install the security updates                                   |
+| `tileception msg updates install <package>...`       | Install the named updates                                      |
+| `tileception msg updates kernels`                    | List kernels: running, fallback, old, available                |
+| `tileception msg updates clean`                      | Remove old kernels and leftover kernel packages                |
+| `tileception msg updates autoremove`                 | Remove packages that are no longer needed                      |
+| `tileception msg updates repair`                     | Repair the package system, when apt asks for it                |
+| `tileception msg updates log`                        | Print what the last task printed                               |
+| `tileception msg updates upgrade`                    | Start the release upgrade in a terminal                        |
+| `tileception msg updates changelog <name>`           | Show what changed in an update                                 |
+| `tileception msg updates hold <package>...`          | Hold APT packages at their version; `unhold` releases them     |
+| `tileception msg updates skip <name>`                | Skip the waiting version of an update; `unskip` brings it back |
+| `tileception msg updates automatic [on\|off]`        | Show automatic update status, or turn automatic updates on or off |
+| `tileception msg updates mirrors`                    | Test the mirrors; ask again for the results                    |
+| `tileception msg updates mirror <url>`               | Use this mirror                                                |
+| `tileception msg updates history [since YYYY-MM-DD]` | What apt changed, with versions, newest first                  |
+
+Where two sources have an update by the same name, such as a Flatpak in both
+the system and your own installation, or a package and a snap, name it with
+its source in front: `apt:`, `flatpak:`, `flatpak-user:`, `snap:`,
+`firmware:` or `uvenv:`, as in `tileception msg updates skip snap:firefox`. A name alone
+then says which to choose from.
+
+Wizard reads the history the same way, so it can answer "what changed since
+Tuesday?".
+
+#### Administrator rights
+
+Changes to packages are made by a small helper,
+`/usr/libexec/tileception-updates-helper`, that polkit starts as root. It
+takes a task such as "install these updates", never a command line, and
+checks every package, Flatpak, snap, device and mirror address. Its policy has two actions: refreshing the package
+lists is allowed without a password for the person at the computer, and
+everything else asks for an administrator. To change who may do what, add a
+polkit rule for `org.tileception.updates.refresh` or
+`org.tileception.updates.change`.
+
+Tileception is the session's polkit agent, so the same prompt answers other
+programs that ask polkit for an administrator, such as `pkexec`. The password
+goes to polkit's own checker and nowhere else. To use another agent, set
+`[shell] polkit = "none"` and start that agent yourself.
+
+Where polkit or an agent is missing, the helper runs through `sudo` instead,
+and Tileception's prompt passes what you type to `sudo` for that one task.
+
+Flatpaks of your own installation and uvenv tools are updated as you,
+without the helper.
+See [Configuration](configuration.md#updates) to switch the chip or its
+notification off, or to choose when the notification comes.
+
+### Network
+
+With NetworkManager running, a Wi-Fi or cable icon in the bar shows how you
+are connected, with the signal strength; hover it for the network's name.
+Click it, or type **Network** in the launcher, to open the network card:
+
+- The switch at the top turns Wi-Fi on or off.
+- Click a network to join it. Saved and open networks join at once; for a
+  secured one, type its password and press **Enter**. **Show** reveals what you
+  typed; copying works only while it shows.
+- **Disconnect** leaves the network you are on.
+
+While the card is open it has the keyboard: **Up** and **Down** choose a
+network, **Enter** joins it (or leaves the one you are on), and **Escape** goes
+back from the password or closes the card. **Tab** and **Shift+Tab** move to
+**Disconnect** and **Network settings** and back to the list; **Enter** presses
+the chosen button. If a password turns out wrong, the
+card asks for it again. **Network settings** at the bottom of the card opens
+the Network page in Settings.
+
+The Network page lists the same networks with a **Join** button next to each,
+plus extra details not shown in the card. It acts on NetworkManager at once
+rather than as part of the Settings draft:
+
+- The connections that are up, with their addresses, gateway, DNS servers,
+  interface and hardware address.
+- Saved Wi-Fi networks. The switch decides whether one joins by itself when in
+  range; **Forget**, clicked twice, removes it with its password.
+- Joining a network by name: a secured one chosen above asks for its password
+  here, and a name that is not in the list joins as a hidden network. Leave the
+  password empty for an open network.
+- **Open editor** starts `nm-connection-editor`, when it is installed, for
+  static addresses, VPNs and enterprise Wi-Fi.
+
+`tileception msg network status` prints the same information, and
+`tileception msg network wifi off` switches Wi-Fi off from a script or binding.
 
 ## Gestures
 
@@ -370,9 +935,16 @@ launcher to connect, disconnect or (`bt forget`) unpair devices.
 | Three-finger pinch in / out     | Zoom one level out / in                        |
 | Four-finger swipe up / down     | Show the overview / zoom to the focused window |
 | Four-finger swipe left / right  | Go forward / back through previous views       |
+| **Super** + three-finger swipe  | Move the focused window that way               |
+| **Super** + four-finger swipe   | Drag the divider beside the focused window     |
 
 Swipes move the layout with your fingers, so swiping left brings the window on
-the right into focus.
+the right into focus. Letting go before a swipe has gone far enough goes back.
+
+Holding **Super** manages windows instead: a three-finger swipe moves the
+focused window past its neighbour, like **Super+Shift** and an arrow key, and a
+four-finger swipe moves the divider next to it as far as your fingers go, like
+dragging it with the pointer. The divider stays where you let go.
 
 You can also hold **Super** and pinch with two fingers to zoom out or in.
 Gestures without a Tileception binding are passed to the application, so an
@@ -390,8 +962,8 @@ the overview. Ordinary touches on application windows are passed to the app.
 The [default configuration](../crates/tileception/src/default-config.toml) lists
 all gesture bindings and touchpad options.
 
-## Doctor
+## Wizard
 
 **Super+/** opens an optional coding-agent panel for questions and changes to
-your desktop setup. See the [Doctor guide](doctor.md) for agent setup, sign-in,
+your desktop setup. See the [Wizard guide](wizard.md) for agent setup, sign-in,
 permissions and image attachments.

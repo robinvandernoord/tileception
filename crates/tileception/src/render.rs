@@ -15,7 +15,7 @@
 use smithay::{
     backend::renderer::{
         element::{
-            AsRenderElements, Id, Kind,
+            AsRenderElements, Element, Id, Kind,
             memory::MemoryRenderBufferRenderElement,
             solid::SolidColorRenderElement,
             surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
@@ -46,6 +46,8 @@ smithay::backend::renderer::element::render_elements! {
     Texture = TextureRenderElement<GlesTexture>,
     Clipped = CropRenderElement<AreaElement>,
     Backdrop = crate::frost::Backdrop,
+    Rounded = crate::rounded::Rounded<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
+    RoundedCropped = crate::rounded::CroppedRounded,
 }
 
 smithay::backend::renderer::element::render_elements! {
@@ -57,6 +59,8 @@ smithay::backend::renderer::element::render_elements! {
     Memory = MemoryRenderBufferRenderElement<GlesRenderer>,
     Shape = PixelShaderElement,
     Texture = TextureRenderElement<GlesTexture>,
+    Rounded = crate::rounded::Rounded<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
+    RoundedCropped = crate::rounded::CroppedRounded,
 }
 
 /// How long a session takes to fade in from black, in seconds: it follows the
@@ -71,6 +75,27 @@ pub enum FadeIn {
     /// Until the first frame is drawn.
     Waiting,
     Since(std::time::Instant),
+}
+
+/// What an area draws, topmost layer first. On a split screen each layer of
+/// every area goes above the next layer of any area, so a floating window
+/// that reaches over the area beside its own stays above that area's tiles.
+#[derive(Default)]
+pub(crate) struct AreaLayers {
+    /// Menus and tooltips of the area's windows.
+    pub popups: Vec<OutputElement>,
+    /// Floating windows, not cut to the area.
+    pub floats: Vec<OutputElement>,
+    /// Tiles, tabs and their backgrounds, cut to the area.
+    pub tiles: Vec<OutputElement>,
+}
+
+impl AreaLayers {
+    fn extend(&mut self, other: AreaLayers) {
+        self.popups.extend(other.popups);
+        self.floats.extend(other.floats);
+        self.tiles.extend(other.tiles);
+    }
 }
 
 /// How one window is drawn this frame.
@@ -101,7 +126,6 @@ impl Tileception {
         let view = self.world.view(now);
         let moving = self.world.is_animating(now);
         let overview = self.world.in_overview();
-        let screen = self.world.screen();
         let focus = self.world.focus().filter(|_| self.is_active_output());
 
         if let Some(window_id) = self.fullscreen
@@ -109,8 +133,24 @@ impl Tileception {
         {
             let geo = window.geometry();
             let out = self.output_rect();
-            let content = Rect::new(out.x, out.y, geo.size.w as f64, geo.size.h as f64);
-            let origin = (content.x - geo.loc.x as f64, content.y - geo.loc.y as f64).into();
+            let (width, height) = (geo.size.w.max(1) as f64, geo.size.h.max(1) as f64);
+            // A window that cannot grow to the screen (a browser's picture in
+            // picture caps itself) is enlarged to fit; others are only shrunk,
+            // so one a pixel short stays sharp. Either way, in the middle.
+            let capped = match crate::state::max_size(window) {
+                (Some(max_width), _) if f64::from(max_width) < out.w => true,
+                (_, Some(max_height)) => f64::from(max_height) < out.h,
+                _ => false,
+            };
+            let fit = (out.w / width).min(out.h / height);
+            let scale = if capped { fit } else { fit.min(1.0) };
+            let content = Rect::new(
+                out.x + (out.w - width * scale) / 2.0,
+                out.y + (out.h - height * scale) / 2.0,
+                width * scale,
+                height * scale,
+            );
+            let origin = (content.x - geo.loc.x as f64 * scale, content.y - geo.loc.y as f64 * scale).into();
             let leaf = self.world.tree().leaf_of(window_id).unwrap_or(self.world.tree().root());
             return vec![Drawn {
                 window_id,
@@ -119,7 +159,7 @@ impl Tileception {
                 slot: out,
                 content,
                 origin,
-                scale: (1.0, 1.0),
+                scale: (scale, scale),
                 live: true,
             }];
         }
@@ -127,7 +167,8 @@ impl Tileception {
         let dragged = self.move_drag.filter(|drag| !drag.free).map(|drag| drag.window);
         let mut out = Vec::new();
         for placement in self.world.placements(view) {
-            if !placement.rect.intersects(&screen) || Some(placement.window) == dragged {
+            // Floating windows may hang over the areas beside their own.
+            if !placement.rect.intersects(&self.world.room_for(placement.role)) || Some(placement.window) == dragged {
                 continue;
             }
             let Some(geo) = self.window_geometry(placement.window) else { continue };
@@ -174,21 +215,24 @@ impl Tileception {
     /// The whole frame: everything below plus the wallpaper at the bottom.
     pub fn frame_elements(&mut self, renderer: &mut GlesRenderer, now: f64) -> Vec<OutputElement> {
         self.update_settings_client(renderer);
+        self.update_updates_client(renderer);
+        self.update_doctor_client(renderer);
         if let Some(shapes) = self.shapes.get() {
-            shapes.next_frame();
+            shapes.next_frame(self.output.as_ref());
         }
         if self.draws_lock_screen() {
             self.wallpaper_buffer();
         }
         let wallpaper = if self.is_locked() { None } else { self.wallpaper_buffer() };
-        self.frost.borrow_mut().begin();
-        let others = self.other_area_elements(renderer, now);
-        let (mut elements, scene) = self.render_elements(renderer, now, others);
-        if let Some(buffer) = wallpaper {
+        self.begin_frost(renderer);
+        let others = self.other_area_elements(renderer, now, None);
+        let (mut elements, scene) = self.render_elements(renderer, now, others, None);
+        if let Some(drawn) = wallpaper {
             let output_rect = self.output_rect();
-            push_image(&mut elements, renderer, &buffer, (output_rect.x, output_rect.y), self.scale);
+            push_wallpaper(&mut elements, renderer, &drawn, (output_rect.x, output_rect.y), self.scale);
         }
         self.add_frost(renderer, &mut elements, scene);
+        let mut elements = self.zoom_elements(renderer, elements);
         if self.fade_in == FadeIn::Waiting {
             self.fade_in = FadeIn::Since(std::time::Instant::now());
         }
@@ -203,29 +247,36 @@ impl Tileception {
         elements
     }
 
-    /// The windows of a split screen's other areas, each cut to its area,
-    /// for `render_elements`.
-    pub fn other_area_elements(&mut self, renderer: &mut GlesRenderer, now: f64) -> Vec<OutputElement> {
+    /// The windows of a split screen's other areas, their tiles each cut to
+    /// its area, for `render_elements`.
+    pub(crate) fn other_area_elements(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        now: f64,
+        feedback: Option<&crate::capture::FeedbackCapture>,
+    ) -> AreaLayers {
+        let mut layers = AreaLayers::default();
         if self.is_locked() || self.fullscreen.is_some() {
-            return Vec::new();
+            return layers;
         }
         let current = self.area_index();
-        let mut elements = Vec::new();
         for index in (0..self.area_count()).filter(|index| *index != current) {
-            elements
-                .extend(self.with_local_area(index, |state| state.area_elements(renderer, now)).unwrap_or_default());
+            layers.extend(
+                self.with_local_area(index, |state| state.area_elements(renderer, now, feedback)).unwrap_or_default(),
+            );
         }
-        elements
+        layers
     }
 
     /// The whole frame but the wallpaper; `others` are the other areas'
     /// windows. Also returns where the scene under Tileception's panels (the
     /// windows, layers and wallpaper) starts, for frost.
-    pub fn render_elements(
+    pub(crate) fn render_elements(
         &self,
         renderer: &mut GlesRenderer,
         now: f64,
-        others: Vec<OutputElement>,
+        others: AreaLayers,
+        feedback: Option<&crate::capture::FeedbackCapture>,
     ) -> (Vec<OutputElement>, usize) {
         if self.is_locked() {
             // Only the locker (and the volume card); black where it has not drawn yet.
@@ -234,7 +285,18 @@ impl Tileception {
             elements.extend(panels);
             let scene = elements.len();
             elements.extend(backdrop);
-            elements.push(solid(&self.output_rect(), [0.0, 0.0, 0.0, 1.0], self.scale));
+            // The same id every frame, or the whole screen counts as changed
+            // and a still lock screen is drawn again at every refresh.
+            let black = [0.0, 0.0, 0.0, 1.0];
+            let area = physical(&self.output_rect(), self.scale);
+            let kept = self.shapes(renderer).map_or_else(Id::new, |shapes| shapes.solid_id(area, black));
+            elements.push(OutputElement::Solid(SolidColorRenderElement::new(
+                kept,
+                area,
+                0usize,
+                black,
+                Kind::Unspecified,
+            )));
             return (elements, scene);
         }
         let shapes = self.shapes(renderer);
@@ -242,25 +304,37 @@ impl Tileception {
         let view = self.world.view(now);
         let active = self.is_active_output();
         let mut elements: Vec<OutputElement> = Vec::new();
+        // The area picker covers everything, on its own screen.
+        elements.extend(self.shot_elements(renderer));
+        elements.extend(self.recording_elements(renderer));
         elements.extend(self.settings_identify_elements(renderer));
         if active {
-            if self.feedback.is_some() {
+            // Hover highlights belong to the dialog, so its screenshot leaves them out too.
+            if self.feedback_visible() {
                 elements.extend(self.shell_pointer_feedback(renderer));
             }
             elements.extend(self.feedback_elements(renderer));
             elements.extend(self.colour_pick_elements(renderer));
             elements.extend(self.osd_elements(renderer));
+            elements.extend(self.game_toast_elements(renderer));
+            elements.extend(self.password_prompt_elements(renderer));
             elements.extend(self.power_menu_elements(renderer));
             elements.extend(self.handoff_elements(renderer));
         }
         // Overlay layers (slurp, launchers) go over Tileception's own panels,
         // so a region pick can include the Doctor or the notifications.
         elements.extend(self.layer_elements(renderer, &[Layer::Overlay]));
+        if active && self.feedback.is_none() {
+            elements.extend(self.shell_pointer_feedback(renderer));
+        }
+        // Hover tooltips of the bar and the tray, and the bar's cards
+        // (calendar, map, updates, network), go over every panel, so one stays
+        // readable beside the open notifications or the Wizard. The lock screen, the volume card and
+        // the prompts above stay over them.
+        let (bar, tray, tooltips) = self.bar_and_tray_elements(renderer, feedback, active);
+        elements.extend(tooltips);
         if active {
-            if self.feedback.is_none() {
-                elements.extend(self.shell_pointer_feedback(renderer));
-            }
-            elements.extend(self.tray_elements(renderer));
+            elements.extend(tray);
             // The welcome screen is part of the desktop: notifications go over it.
             if !self.launcher.home {
                 elements.extend(self.launcher_elements(renderer));
@@ -268,14 +342,16 @@ impl Tileception {
         }
         // These stay on the screen they appeared on, whichever is active.
         elements.extend(self.notification_elements(renderer));
-        elements.extend(self.doctor_elements(renderer));
+        if self.doctor_here() && feedback.is_none_or(|capture| capture.draw_wizard()) {
+            elements.extend(self.doctor_elements(renderer));
+        }
         // Over the strip, which it can stand on.
         elements.extend(self.duck_elements(renderer));
         if active {
-            elements.extend(self.strip_elements(renderer));
+            elements.extend(self.strip_elements(renderer, feedback));
             elements.extend(self.selection_elements(renderer));
         }
-        elements.extend(self.bar_elements(renderer));
+        elements.extend(bar);
         // Under the bar, so the calendar and the map open over it.
         if active && self.launcher.home {
             elements.extend(self.launcher_elements(renderer));
@@ -289,11 +365,16 @@ impl Tileception {
                 elements.extend(self.x11_overlay_elements(renderer));
             }
             for drawn in &self.drawn_windows(now) {
+                if !self.draw_capture_window(drawn.window_id, feedback) {
+                    continue;
+                }
                 if let Some(window) = self.windows.get(&drawn.window_id) {
                     let origin = physical_point((drawn.origin.x, drawn.origin.y), self.scale);
                     let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
                         window.render_elements(renderer, origin, Scale::from(1.0), 1.0);
-                    elements.extend(enlarged(surfaces, origin, self.scale));
+                    let surfaces: Vec<_> = enlarged(surfaces, origin, self.scale * drawn.scale.0).collect();
+                    self.blur_window(window, drawn, None, &surfaces);
+                    elements.extend(surfaces);
                 }
             }
             return (elements, scene);
@@ -313,7 +394,9 @@ impl Tileception {
                 drag.size.1,
             );
             push_shape(&mut elements, shapes.as_ref(), &rect, self.frame(true, false));
-            elements.extend(self.picture(renderer, drag.window, &rect));
+            if self.draw_capture_window(drag.window, feedback) {
+                elements.extend(self.picture(renderer, drag.window, &rect));
+            }
             push_shape(
                 &mut elements,
                 shapes.as_ref(),
@@ -323,7 +406,7 @@ impl Tileception {
             if let Some(preview) = drag.target.and_then(|target| self.world.drop_preview(target, view)) {
                 let shape = Shape {
                     radius: theme.radius,
-                    fill: (theme.accent.alpha(0.16), theme.accent_end.alpha(0.16)),
+                    fill: (theme.accent.alpha(0.16), theme.accent.alpha(0.16)),
                     border_width: 2.0,
                     border: theme.accent,
                     ..Default::default()
@@ -332,17 +415,30 @@ impl Tileception {
             }
         }
 
-        elements.extend(self.area_elements(renderer, now));
-        elements.extend(others);
+        // This area's layers over the other areas' same layers.
+        let own = self.area_elements(renderer, now, feedback);
+        elements.extend(own.popups);
+        elements.extend(others.popups);
+        elements.extend(own.floats);
+        elements.extend(others.floats);
+        elements.extend(own.tiles);
+        elements.extend(others.tiles);
 
         // Bottommost: desktop widgets and wallpaper.
         elements.extend(self.layer_elements(renderer, &[Layer::Bottom, Layer::Background]));
         (elements, scene)
     }
 
-    /// The context area's windows, tabs and tiles, topmost first: cut to the
-    /// area on a split screen, so its neighbours slide out under the next area.
-    fn area_elements(&self, renderer: &mut GlesRenderer, now: f64) -> Vec<OutputElement> {
+    /// The context area's windows, tabs and tiles, topmost first. On a split
+    /// screen tiles and their menus are cut to the area, so its neighbours
+    /// slide out under the next area; floating windows and their menus are
+    /// not, so they can reach over the next area.
+    fn area_elements(
+        &self,
+        renderer: &mut GlesRenderer,
+        now: f64,
+        feedback: Option<&crate::capture::FeedbackCapture>,
+    ) -> AreaLayers {
         let shapes = self.shapes(renderer);
         let theme = &self.theme;
         let drawn_windows = self.drawn_windows(now);
@@ -353,36 +449,88 @@ impl Tileception {
         // reach over a neighbour or past their own window's border (within
         // the area, on a split screen).
         let mut elements: Vec<OutputElement> = Vec::new();
+        let fade = self.peek_fade();
+        if fade > 0.0 {
+            // Holding Super+D: windows fade to outlines over the dashboard.
+            let outline = Shape {
+                radius: theme.radius,
+                border_width: 1.5,
+                border: theme.text.alpha(0.55 * fade),
+                ..Default::default()
+            };
+            for drawn in &drawn_windows {
+                push_shape(&mut elements, shapes.as_ref(), &drawn.content, outline);
+            }
+            // Plugins' own surfaces go over the frames drawn for them.
+            let slots = self.dashboard_slots(self.home_centre());
+            elements.extend(self.dashboard_surface_elements(renderer, &slots));
+            let mut painter = crate::ui::Painter::new(self, renderer);
+            painter.alpha = fade;
+            self.draw_dashboard(&mut painter, &slots);
+            elements.extend(painter.finish());
+            if fade < 1.0 {
+                for drawn in &drawn_windows {
+                    if !self.draw_capture_window(drawn.window_id, feedback) {
+                        continue;
+                    }
+                    let faded = match self.windows.get(&drawn.window_id) {
+                        Some(window) if drawn.live => live_faded(renderer, window, drawn, self.scale, 1.0 - fade, None),
+                        _ => self.picture_faded(renderer, drawn.window_id, &drawn.content, 1.0 - fade),
+                    };
+                    elements.extend(faded);
+                }
+            }
+            let tiles = match self.area_clip() {
+                Some(clip) => clip_elements(elements, &clip, self.scale),
+                None => elements,
+            };
+            return AreaLayers { tiles, ..AreaLayers::default() };
+        }
         let mut popups = Vec::new();
+        let mut float_popups = Vec::new();
+        let mut floats = Vec::new();
+        let area = self.area_clip();
         for drawn in &drawn_windows {
+            if !self.draw_capture_window(drawn.window_id, feedback) {
+                continue;
+            }
             if self.handoff.windows.is_remote(drawn.window_id) {
                 // Another machine's window, drawn from its pictures, in a
                 // frame of the guest colour.
                 let focused = Some(drawn.window_id) == focus;
                 let floating = drawn.role == WindowRole::Floating;
-                push_shape(&mut elements, shapes.as_ref(), &drawn.content, self.guest_frame(focused, !floating));
+                let (layer, menus) =
+                    if floating { (&mut floats, &mut float_popups) } else { (&mut elements, &mut popups) };
+                push_shape(layer, shapes.as_ref(), &drawn.content, self.guest_frame(focused, !floating));
                 let shown = (drawn.content.w / drawn.scale.0, drawn.content.h / drawn.scale.1);
-                popups.extend(self.remote_popup_elements(renderer, drawn.window_id, &drawn.content, drawn.scale));
-                elements.extend(self.remote_elements(renderer, drawn.window_id, &drawn.content, shown, 1.0));
+                menus.extend(self.remote_popup_elements(renderer, drawn.window_id, &drawn.content, drawn.scale));
+                layer.extend(self.remote_elements(renderer, drawn.window_id, &drawn.content, shown, 1.0));
                 continue;
             }
             let Some(window) = self.windows.get(&drawn.window_id) else { continue };
             let focused = Some(drawn.window_id) == focus && self.windows.len() > 1;
             let floating = drawn.role == WindowRole::Floating;
+            // Tiles are drawn with rounded corners; floating windows keep
+            // their own corners and shadows.
+            let round = if floating { None } else { self.round_corners(renderer, &drawn.content) };
             // A tabbed tile's frame takes in its strip of tabs.
             let mut frame_rect = drawn.content;
             if let Some(strip) = strips.iter().find(|strip| strip.tile == drawn.leaf) {
                 frame_rect =
                     Rect::new(drawn.content.x, strip.rect.y, drawn.content.w, drawn.content.bottom() - strip.rect.y);
             }
-            push_shape(&mut elements, shapes.as_ref(), &frame_rect, self.frame(focused, !floating));
-            if drawn.live {
-                popups.extend(popup_elements(renderer, window, drawn, self.scale));
-                elements.extend(live(renderer, window, drawn, self.scale));
+            let surfaces = if drawn.live {
+                let menus = if floating { &mut float_popups } else { &mut popups };
+                menus.extend(popup_elements(renderer, window, drawn, self.scale));
+                live_faded(renderer, window, drawn, self.scale, 1.0, round.as_ref())
             } else {
-                elements.extend(self.picture(renderer, drawn.window_id, &drawn.content));
-            }
+                self.picture_rounded(renderer, drawn.window_id, &drawn.content, 1.0, round.as_ref())
+            };
             if floating {
+                // Not cut to the area: it may reach over the next one.
+                push_shape(&mut floats, shapes.as_ref(), &frame_rect, self.frame(focused, false));
+                self.blur_window(window, drawn, None, &surfaces);
+                floats.extend(surfaces);
                 // Floating windows cast a soft shadow onto the layout.
                 let shadow = Shape {
                     radius: theme.radius,
@@ -390,17 +538,27 @@ impl Tileception {
                     glow: Colour([0.0, 0.0, 0.0, 0.4]),
                     ..Default::default()
                 };
-                push_shape(&mut elements, shapes.as_ref(), &drawn.content, shadow);
+                push_shape(&mut floats, shapes.as_ref(), &drawn.content, shadow);
+                continue;
             }
+            let mask_corners =
+                round.is_none() || plain_touches_corners(&surfaces, &frame_rect, area, theme.radius, self.scale);
+            push_shape(&mut elements, shapes.as_ref(), &frame_rect, self.frame(focused, mask_corners));
+            let surfaces = match &area {
+                Some(clip) => clip_elements(surfaces, clip, self.scale),
+                None => surfaces,
+            };
+            self.blur_window(window, drawn, area, &surfaces);
+            elements.extend(surfaces);
         }
-
-        elements.splice(0..0, popups);
 
         for strip in &strips {
             elements.extend(self.tab_strip_elements(renderer, shapes.as_ref(), strip, focus));
         }
 
-        // Tile backgrounds, so slots read as places even before a window draws.
+        // Tile backgrounds, so slots read as places before a window draws
+        // and around one that does not fill its tile. Not under the window
+        // itself: one with a translucent background shows what is behind.
         let half_gap = self.world.settings.gap / 2.0;
         let tree = self.world.tree();
         for leaf in tree.leaves(tree.root()) {
@@ -412,13 +570,40 @@ impl Tileception {
             if !rect.intersects(&self.world.screen()) {
                 continue;
             }
-            push_shape(&mut elements, shapes.as_ref(), &rect, Shape::filled(theme.surface, theme.radius));
+            let fill = Shape::filled(theme.surface, theme.radius);
+            let window = drawn_windows.iter().find(|drawn| drawn.leaf == leaf && drawn.role != WindowRole::Floating);
+            match window {
+                None => push_shape(&mut elements, shapes.as_ref(), &rect, fill),
+                Some(drawn) => {
+                    for band in around(&rect, &drawn.content) {
+                        let band = match &area {
+                            Some(area) => intersection(&band, area),
+                            None => Some(band),
+                        };
+                        let Some(band) = band else { continue };
+                        let mut piece = Vec::new();
+                        push_shape(&mut piece, shapes.as_ref(), &rect, fill);
+                        elements.extend(crop_elements(piece, &band, self.scale));
+                    }
+                }
+            }
         }
 
-        match self.area_clip() {
-            Some(clip) => clip_elements(elements, &clip, self.scale),
+        let clip = |elements: Vec<OutputElement>| match &area {
+            Some(clip) => clip_elements(elements, clip, self.scale),
             None => elements,
-        }
+        };
+        float_popups.extend(clip(popups));
+        AreaLayers { popups: float_popups, floats, tiles: clip(elements) }
+    }
+
+    /// A feedback still can exclude the Wizard's window and every preview of it.
+    pub(crate) fn draw_capture_window(
+        &self,
+        window: WindowId,
+        feedback: Option<&crate::capture::FeedbackCapture>,
+    ) -> bool {
+        !self.is_doctor_window(window) || feedback.is_none_or(|capture| capture.draw_wizard())
     }
 
     /// The compiled shape shader, made on first use with this renderer.
@@ -435,11 +620,13 @@ impl Tileception {
                 }
             }
         }
-        self.shapes.get().cloned().map(|shapes| shapes.at_scale(self.scale))
+        self.shapes.get().map(|shapes| shapes.on_output(self.output.as_ref(), self.scale))
     }
 
-    /// A window's frame: rounded corners masked in the background colour (for
-    /// tiles), a hairline border, and the accent with a glow when focused.
+    /// A window's frame: a hairline border, and the accent with a glow when
+    /// focused. With `mask_corners`, the corners outside its rounded rectangle
+    /// are painted in the background colour, for a tile whose surfaces could
+    /// not be cut to it (`rounded.rs`) or another machine's window.
     /// On a laptop the accent follows the battery: green while charging,
     /// yellow to red as it runs low.
     fn frame(&self, focused: bool, mask_corners: bool) -> Shape {
@@ -449,6 +636,9 @@ impl Tileception {
             radius: theme.radius,
             border_width: 1.0,
             border: if focused { accent } else { theme.border },
+            // The focused window's border runs to the accent's end colour,
+            // unless it shows the battery.
+            border_end: (focused && accent == theme.accent).then_some(theme.accent_end),
             glow_radius: if focused { theme.glow } else { 0.0 },
             glow: accent.alpha(0.27),
             corner_mask: if mask_corners { theme.background } else { Colour::TRANSPARENT },
@@ -463,6 +653,7 @@ impl Tileception {
         Shape {
             border_width: 1.5,
             border: if focused { guest } else { guest.alpha(0.55) },
+            border_end: None,
             glow_radius: if focused { self.theme.glow } else { 0.0 },
             glow: guest.alpha(0.27),
             ..self.frame(focused, mask_corners)
@@ -513,7 +704,7 @@ impl Tileception {
             }
             drop(text);
             let mark_shape = if active {
-                Shape { radius: 2.0, fill: (theme.accent, theme.accent_end), ..Default::default() }
+                Shape { radius: 2.0, fill: theme.accent_fill(), ..Default::default() }
             } else {
                 Shape::filled(theme.muted.alpha(0.5), 2.0)
             };
@@ -532,7 +723,7 @@ impl Tileception {
             if active {
                 // The shown tab: tinted, with an accent line along the bottom.
                 let underline = Rect::new(tab.x + 2.0, tab.bottom() - 2.0, tab.w - 4.0, 2.0);
-                let line = Shape { radius: 1.0, fill: (theme.accent, theme.accent_end), ..Default::default() };
+                let line = Shape { radius: 1.0, fill: theme.accent_line(), ..Default::default() };
                 push_shape(&mut out, shapes, &underline, line);
                 let tint = if focused { theme.accent.alpha(0.12) } else { theme.surface_raised };
                 push_shape(&mut out, shapes, &tab, Shape::filled(tint, 4.0));
@@ -573,10 +764,15 @@ impl Tileception {
         {
             self.cursor_status = CursorImageStatus::default_named();
         }
-        let pos = self.pointer;
+        // Enlarged with the area while one is presented.
+        let pos = self.zoom_pointer();
         let scale = self.scale;
         if cursor.scale != scale {
             *cursor = Cursor::load(scale);
+        }
+        // Grown by shaking the mouse, or bursting.
+        if let Some(elements) = self.shaken_pointer(renderer, cursor, pos) {
+            return elements;
         }
         let mut next_frame = None;
         let status =
@@ -651,6 +847,18 @@ impl Tileception {
         content: &Rect,
         alpha: f32,
     ) -> Vec<OutputElement> {
+        self.picture_rounded(renderer, window_id, content, alpha, None)
+    }
+
+    /// A window picture, its surfaces cut to `round` when given.
+    fn picture_rounded(
+        &self,
+        renderer: &mut GlesRenderer,
+        window_id: WindowId,
+        content: &Rect,
+        alpha: f32,
+        round: Option<&Round>,
+    ) -> Vec<OutputElement> {
         if let Some(geo) = self.window_geometry(window_id).filter(|_| self.handoff.windows.is_remote(window_id)) {
             let shown = (f64::from(geo.size.w), f64::from(geo.size.h));
             return self.remote_elements(renderer, window_id, content, shown, alpha);
@@ -676,9 +884,21 @@ impl Tileception {
             window.render_elements(renderer, origin, Scale::from(1.0), alpha);
         surfaces
             .into_iter()
-            .filter_map(|surface| {
-                let scaled = RescaleRenderElement::from_element(surface, origin, scale);
-                CropRenderElement::from_element(scaled, 1.0, crop).map(OutputElement::Scaled)
+            .filter_map(|surface| match round {
+                Some(round) => {
+                    match crate::rounded::round(&round.program, surface, origin, scale, round.outline, round.radius) {
+                        crate::rounded::Cut::Rounded(rounded) => {
+                            CropRenderElement::from_element(rounded, 1.0, crop).map(OutputElement::RoundedCropped)
+                        }
+                        crate::rounded::Cut::Plain(scaled) => {
+                            CropRenderElement::from_element(scaled, 1.0, crop).map(OutputElement::Scaled)
+                        }
+                    }
+                }
+                None => {
+                    let scaled = RescaleRenderElement::from_element(surface, origin, scale);
+                    CropRenderElement::from_element(scaled, 1.0, crop).map(OutputElement::Scaled)
+                }
             })
             .collect()
     }
@@ -723,20 +943,66 @@ fn popup_elements(
 }
 
 /// A live window without its popups, uniformly fitted into its slot.
-fn live(
+/// How a tiled window's surfaces are cut to its rounded rectangle.
+#[derive(Debug, Clone)]
+pub(crate) struct Round {
+    program: smithay::backend::renderer::gles::GlesTexProgram,
+    /// Physical pixels.
+    outline: Rectangle<i32, Physical>,
+    radius: f32,
+}
+
+impl Tileception {
+    /// The rounding for a window drawn at `content`, if the shader compiled.
+    fn round_corners(&self, renderer: &mut GlesRenderer, content: &Rect) -> Option<Round> {
+        let program = self
+            .rounded
+            .get_or_init(|| {
+                crate::rounded::compile(renderer)
+                    .map_err(|error| tracing::error!("rounded corner shader: {error}"))
+                    .ok()
+            })
+            .clone()?;
+        Some(Round { program, outline: physical(content, self.scale), radius: self.theme.radius * self.scale as f32 })
+    }
+}
+
+/// A live window at some opacity, its surfaces cut to `round` when given.
+fn live_faded(
     renderer: &mut GlesRenderer,
     window: &smithay::desktop::Window,
     drawn: &Drawn,
     scale: f64,
+    alpha: f32,
+    round: Option<&Round>,
 ) -> Vec<OutputElement> {
     let origin = physical_point((drawn.origin.x, drawn.origin.y), scale);
     let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = match window.toplevel() {
         Some(toplevel) => {
-            render_elements_from_surface_tree(renderer, toplevel.wl_surface(), origin, 1.0, 1.0, Kind::Unspecified)
+            render_elements_from_surface_tree(renderer, toplevel.wl_surface(), origin, 1.0, alpha, Kind::Unspecified)
         }
-        None => window.render_elements(renderer, origin, Scale::from(1.0), 1.0),
+        None => window.render_elements(renderer, origin, Scale::from(1.0), alpha),
     };
-    enlarged(surfaces, origin, scale * drawn.scale.0).collect()
+    let enlarge = scale * drawn.scale.0;
+    match round {
+        Some(round) => surfaces
+            .into_iter()
+            .map(|surface| {
+                match crate::rounded::round(
+                    &round.program,
+                    surface,
+                    origin,
+                    enlarge.into(),
+                    round.outline,
+                    round.radius,
+                ) {
+                    crate::rounded::Cut::Rounded(rounded) => OutputElement::Rounded(rounded),
+                    crate::rounded::Cut::Plain(plain) => OutputElement::Live(plain),
+                }
+            })
+            .collect(),
+        None => enlarged(surfaces, origin, enlarge).collect(),
+    }
 }
 
 /// Client surfaces made at `origin` with their offsets in logical pixels,
@@ -775,6 +1041,31 @@ pub fn push_image(
     }
 }
 
+/// The wallpaper, under the one it replaces while that fades out.
+pub fn push_wallpaper(
+    out: &mut Vec<OutputElement>,
+    renderer: &mut GlesRenderer,
+    drawn: &crate::wallpaper::Drawn,
+    position: (f64, f64),
+    scale: f64,
+) {
+    let position = ((position.0 * scale).round(), (position.1 * scale).round());
+    let layers = drawn.previous.iter().map(|(buffer, alpha)| (buffer, Some(*alpha))).chain([(&drawn.buffer, None)]);
+    for (buffer, alpha) in layers {
+        if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            position,
+            buffer,
+            alpha,
+            None,
+            None,
+            Kind::Unspecified,
+        ) {
+            out.push(OutputElement::Memory(element));
+        }
+    }
+}
+
 /// A point in logical pixels, in whole physical ones.
 pub fn physical_point(point: (f64, f64), scale: f64) -> Point<i32, Physical> {
     ((point.0 * scale).round() as i32, (point.1 * scale).round() as i32).into()
@@ -789,6 +1080,8 @@ pub(crate) fn clip_elements(elements: Vec<OutputElement>, rect: &Rect, scale: f6
             let inner = match element {
                 OutputElement::Live(element) => AreaElement::Live(element),
                 OutputElement::Scaled(element) => AreaElement::Scaled(element),
+                OutputElement::Rounded(element) => AreaElement::Rounded(element),
+                OutputElement::RoundedCropped(element) => AreaElement::RoundedCropped(element),
                 OutputElement::Solid(element) => AreaElement::Solid(element),
                 OutputElement::Memory(element) => AreaElement::Memory(element),
                 OutputElement::Shape(element) => AreaElement::Shape(element),
@@ -798,6 +1091,65 @@ pub(crate) fn clip_elements(elements: Vec<OutputElement>, rect: &Rect, scale: f6
             CropRenderElement::from_element(inner, 1.0, crop).map(OutputElement::Clipped)
         })
         .collect()
+}
+
+/// Whether the frame must cover a corner of a surface the shader could not cut.
+fn plain_touches_corners(
+    surfaces: &[OutputElement],
+    frame: &Rect,
+    area: Option<Rect>,
+    radius: f32,
+    scale: f64,
+) -> bool {
+    let corners = crate::rounded::corners(physical(frame, scale), radius * scale as f32);
+    let clip = area.map(|area| physical(&area, scale));
+    surfaces.iter().any(|surface| {
+        if !matches!(surface, OutputElement::Live(_) | OutputElement::Scaled(_)) {
+            return false;
+        }
+        let geometry = surface.geometry(1.0.into());
+        corners.iter().any(|corner| {
+            corner.intersection(geometry).is_some_and(|overlap| {
+                !overlap.is_empty() && clip.is_none_or(|clip| overlap.intersection(clip).is_some())
+            })
+        })
+    })
+}
+
+/// Cuts elements to `rect`, as `clip_elements` does, but also those an area
+/// would not cut: the pieces of a tile's background each need their own cut.
+fn crop_elements(elements: Vec<OutputElement>, rect: &Rect, scale: f64) -> Vec<OutputElement> {
+    let crop = physical(rect, scale);
+    elements
+        .into_iter()
+        .filter_map(|element| match element {
+            OutputElement::Shape(element) => {
+                CropRenderElement::from_element(AreaElement::Shape(element), 1.0, crop).map(OutputElement::Clipped)
+            }
+            other => Some(other),
+        })
+        .collect()
+}
+
+/// Where two rectangles overlap, if they do.
+pub(crate) fn intersection(one: &Rect, other: &Rect) -> Option<Rect> {
+    let (left, top) = (one.x.max(other.x), one.y.max(other.y));
+    let (right, bottom) = (one.right().min(other.right()), one.bottom().min(other.bottom()));
+    (right > left && bottom > top).then(|| Rect::new(left, top, right - left, bottom - top))
+}
+
+/// The parts of `outer` that `hole` leaves uncovered: up to four bands, the
+/// top and bottom ones full width. Slivers under half a pixel are left out.
+fn around(outer: &Rect, hole: &Rect) -> Vec<Rect> {
+    const SLIVER: f64 = 0.5;
+    let Some(hole) = intersection(outer, hole) else { return vec![*outer] };
+    let bands = [
+        Rect::new(outer.x, outer.y, outer.w, hole.y - outer.y),
+        Rect::new(outer.x, hole.bottom(), outer.w, outer.bottom() - hole.bottom()),
+        Rect::new(outer.x, hole.y, hole.x - outer.x, hole.h),
+        Rect::new(hole.right(), hole.y, outer.right() - hole.right(), hole.h),
+    ];
+    bands.into_iter().filter(|band| band.w >= SLIVER && band.h >= SLIVER).collect()
 }
 
 /// A rectangle in logical pixels, in whole physical ones.
@@ -817,4 +1169,44 @@ pub fn solid(rect: &Rect, colour: [f32; 4], scale: f64) -> OutputElement {
         colour,
         Kind::Unspecified,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tuple(rect: &Rect) -> (f64, f64, f64, f64) {
+        (rect.x, rect.y, rect.w, rect.h)
+    }
+
+    #[test]
+    fn a_window_that_fills_its_tile_leaves_no_background() {
+        let tile = Rect::new(10.0, 10.0, 400.0, 300.0);
+        assert!(around(&tile, &tile).is_empty());
+        // Rounding of a scaled window leaves no sliver either.
+        assert!(around(&tile, &Rect::new(10.2, 10.0, 399.8, 300.0)).is_empty());
+    }
+
+    #[test]
+    fn a_smaller_window_leaves_the_background_around_it() {
+        let tile = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let window = Rect::new(100.0, 50.0, 200.0, 100.0);
+        let bands: Vec<_> = around(&tile, &window).iter().map(tuple).collect();
+        assert_eq!(
+            bands,
+            vec![
+                (0.0, 0.0, 400.0, 50.0),
+                (0.0, 150.0, 400.0, 150.0),
+                (0.0, 50.0, 100.0, 100.0),
+                (300.0, 50.0, 100.0, 100.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_window_elsewhere_leaves_the_whole_background() {
+        let tile = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let bands: Vec<_> = around(&tile, &Rect::new(500.0, 0.0, 100.0, 100.0)).iter().map(tuple).collect();
+        assert_eq!(bands, vec![tuple(&tile)]);
+    }
 }

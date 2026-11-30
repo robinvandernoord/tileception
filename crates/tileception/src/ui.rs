@@ -11,7 +11,10 @@ use smithay::input::keyboard::xkb;
 use smithay::{
     backend::{
         allocator::Fourcc,
-        renderer::{element::memory::MemoryRenderBuffer, gles::GlesRenderer},
+        renderer::{
+            element::{Kind, memory::MemoryRenderBuffer, solid::SolidColorRenderElement},
+            gles::GlesRenderer,
+        },
     },
     utils::Transform,
 };
@@ -22,7 +25,7 @@ use crate::{
     Tileception,
     render::{OutputElement, push_image},
     shapes::{Shape, Shapes},
-    theme::Colour,
+    theme::{ButtonStyle, Colour},
 };
 
 /// A control's stable identity, bounds and pointer affordance. Buttons arm on
@@ -38,6 +41,13 @@ pub(crate) struct PointerTarget {
 /// Components supply their own action type and activation handler.
 pub(crate) trait PointerAction: PartialEq + 'static {
     fn activate(&self, state: &mut Tileception, rect: Rect, point: tileception_core::Point);
+
+    /// A middle click on this. A text field takes it: it places its caret
+    /// there and pastes the primary selection (what was last selected
+    /// anywhere), with `Tileception::paste_primary`. Returns whether it did.
+    fn middle_click(&self, _state: &mut Tileception, _rect: Rect, _point: tileception_core::Point) -> bool {
+        false
+    }
 }
 
 // Erasure lets the input stack hold a button from any component. Equality is
@@ -46,6 +56,7 @@ trait ErasedPointerAction {
     fn as_any(&self) -> &dyn std::any::Any;
     fn same(&self, other: &dyn ErasedPointerAction) -> bool;
     fn activate(&self, state: &mut Tileception, rect: Rect, point: tileception_core::Point);
+    fn middle_click(&self, state: &mut Tileception, rect: Rect, point: tileception_core::Point) -> bool;
 }
 
 impl<Action: PointerAction> ErasedPointerAction for Action {
@@ -57,6 +68,9 @@ impl<Action: PointerAction> ErasedPointerAction for Action {
     }
     fn activate(&self, state: &mut Tileception, rect: Rect, point: tileception_core::Point) {
         PointerAction::activate(self, state, rect, point);
+    }
+    fn middle_click(&self, state: &mut Tileception, rect: Rect, point: tileception_core::Point) -> bool {
+        PointerAction::middle_click(self, state, rect, point)
     }
 }
 
@@ -93,6 +107,10 @@ impl PointerTarget {
         self.action.activate(state, self.rect, point);
     }
 
+    pub fn middle_click(&self, state: &mut Tileception, point: tileception_core::Point) -> bool {
+        self.action.middle_click(state, self.rect, point)
+    }
+
     pub fn button_event(armed: &mut Option<Self>, target: Option<Self>, pressed: bool) -> PointerEvent {
         if pressed {
             *armed = None;
@@ -119,11 +137,18 @@ impl Tileception {
         if !self.is_locked() && self.feedback.is_some() {
             return self.feedback_pointer_target(point);
         }
-        if self.is_locked() || self.overlay_under(point) {
+        // The area picker covers the shell's controls and takes the pointer itself.
+        if self.is_locked() || self.shot.is_some() || self.overlay_under(point) {
             return None;
+        }
+        if self.password_prompt.is_some() {
+            return self.password_prompt_pointer_target(point);
         }
         if self.power_menu.is_some() {
             return self.power_pointer_target(point);
+        }
+        if let Some(target) = self.recording_pointer_target(point) {
+            return Some(target);
         }
         if let Some(target) = self.handoff_pointer_target(point) {
             return Some(target);
@@ -134,11 +159,19 @@ impl Tileception {
         if self.launcher.open && !self.launcher.home && self.launcher_takes(point) {
             return self.launcher_pointer_target(point);
         }
+        // The bar's cards are drawn over the Wizard and the notifications.
+        if self.bar_card_at(point) && self.bar_takes(point) {
+            return self.bar_pointer_target(point);
+        }
         if self.doctor_contains(point) {
             return self.doctor_pointer_target(point);
         }
         if self.notifications_contain(point) {
             return self.notification_pointer_target(point);
+        }
+        // The network card opens over the welcome screen.
+        if self.network.zoom.open {
+            return self.bar_pointer_target(point);
         }
         if self.launcher.open && self.launcher_takes(point) {
             return self.launcher_pointer_target(point);
@@ -167,15 +200,42 @@ impl Tileception {
         true
     }
 
+    /// A middle button over the compositor's own controls: pressed on a
+    /// text field, it pastes the primary selection there. Returns whether
+    /// the button was taken.
+    pub(crate) fn shell_middle_button(&mut self, pressed: bool) -> bool {
+        if !pressed {
+            return std::mem::take(&mut self.middle_pasted);
+        }
+        let point = tileception_core::Point::new(self.pointer.x, self.pointer.y);
+        self.middle_pasted = self.shell_pointer_target(point).is_some_and(|target| target.middle_click(self, point));
+        if self.middle_pasted {
+            self.schedule_render();
+        }
+        self.middle_pasted
+    }
+
     pub(crate) fn shell_pointer_cursor(&self) -> Option<smithay::input::pointer::CursorIcon> {
+        if !self.is_locked()
+            && let Some(cursor) = self.shot_cursor()
+        {
+            return Some(cursor);
+        }
         let point = tileception_core::Point::new(self.pointer.x, self.pointer.y);
         if self.is_locked() || (self.feedback.is_none() && self.overlay_under(point)) {
             return None;
         }
+        if self.panel_reordering() || self.dashboard_dragging() {
+            return Some(smithay::input::pointer::CursorIcon::Grabbing);
+        }
         if let Some(target) = self.shell_pointer_target(point) {
             return Some(target.cursor);
         }
+        if self.dashboard_grabbable(point) {
+            return Some(smithay::input::pointer::CursorIcon::Grab);
+        }
         (self.feedback.is_some()
+            || self.password_prompt.is_some()
             || self.power_menu.is_some()
             || (self.launcher.open && self.launcher_takes(point))
             || self.doctor_contains(point)
@@ -212,7 +272,30 @@ pub mod glyph {
     pub const THERMOMETER: &str = r#"<path d="M14 14.8V5a2 2 0 0 0-4 0v9.8a4 4 0 1 0 4 0z"/><path d="M12 11v6"/>"#;
     pub const FAN: &str = r#"<circle cx="12" cy="12" r="2"/><path d="M12 10c0-4 1-7 4-7 2 0 3 2 2 4-1 2-4 3-6 3zM14 12c4 0 7 1 7 4 0 2-2 3-4 2-2-1-3-4-3-6zM12 14c0 4-1 7-4 7-2 0-3-2-2-4 1-2 4-3 6-3zM10 12c-4 0-7-1-7-4 0-2 2-3 4-2 2 1 3 4 3 6z"/>"#;
     pub const WIFI_OFF: &str = r#"<path d="M2 9a15 15 0 0 1 6-3.4M22 9a15 15 0 0 0-9-3.9M5 12.5a10 10 0 0 1 4-2.3M8.5 16a5 5 0 0 1 7 0M3 3l18 18"/>"#;
+    /// Wi-Fi at full strength: a narrow fan that keeps to the text's height.
+    /// The others light fewer arcs.
+    pub const WIFI: &str = r#"<path d="M3.4 9.3a12.5 12.5 0 0 1 17.2 0M6.2 12.4a8.5 8.5 0 0 1 11.6 0M9 15.5a4.5 4.5 0 0 1 6 0M12 19h.01"/>"#;
+    pub const WIFI_2: &str = r#"<path d="M6.2 12.4a8.5 8.5 0 0 1 11.6 0M9 15.5a4.5 4.5 0 0 1 6 0M12 19h.01"/>"#;
+    pub const WIFI_1: &str = r#"<path d="M9 15.5a4.5 4.5 0 0 1 6 0M12 19h.01"/>"#;
+    pub const WIFI_0: &str = r#"<path d="M12 19h.01"/>"#;
+    /// Wi-Fi switched off or offline: the fan faded and struck through.
+    pub const WIFI_DISABLED: &str = r#"<path d="M3.4 9.3a12.5 12.5 0 0 1 17.2 0M6.2 12.4a8.5 8.5 0 0 1 11.6 0M9 15.5a4.5 4.5 0 0 1 6 0" stroke-opacity=".35"/><path d="M4 4l16 16"/>"#;
+    /// A wired network: three linked boxes.
+    pub const ETHERNET: &str = r#"<rect x="9" y="2" width="6" height="6" rx="1"/><rect x="3" y="16" width="6" height="6" rx="1"/><rect x="15" y="16" width="6" height="6" rx="1"/><path d="M12 8v4M6 16v-4h12v4"/>"#;
     pub const BLUETOOTH: &str = r#"<path d="M7 7l10 10-5 5V2l5 5L7 17"/>"#;
+    /// Headphones: a band over two ear cups.
+    pub const HEADPHONES: &str = r#"<path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4" height="7" rx="1.5"/><rect x="17" y="14" width="4" height="7" rx="1.5"/>"#;
+    /// A headset: the headphones' band and cups with a microphone boom.
+    pub const HEADSET: &str = r#"<path d="M4 13v-1a8 8 0 0 1 16 0v1"/><rect x="3" y="12" width="4" height="6" rx="1.5"/><rect x="17" y="12" width="4" height="6" rx="1.5"/><path d="M5 18v.5A3.5 3.5 0 0 0 8.5 22H11"/>"#;
+    /// A loudspeaker box with its woofer and tweeter.
+    pub const SPEAKER: &str =
+        r#"<rect x="5" y="2" width="14" height="20" rx="2"/><circle cx="12" cy="14" r="4"/><path d="M12 6.5h.01"/>"#;
+    pub const MOUSE: &str = r#"<rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 7v4"/>"#;
+    pub const PHONE: &str = r#"<rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/>"#;
+    pub const GAMEPAD: &str = r#"<path d="M7 7h10a4 4 0 0 1 4 4v3.5a2.5 2.5 0 0 1-4.5 1.5L15 14H9l-1.5 2A2.5 2.5 0 0 1 3 14.5V11a4 4 0 0 1 4-4z"/><path d="M7 9.5v3M5.5 11h3M15.5 10.5h.01M17.5 12h.01"/>"#;
+    /// The gamepad struck through, for game mode off.
+    pub const GAMEPAD_OFF: &str = r#"<path d="M7 7h10a4 4 0 0 1 4 4v3.5a2.5 2.5 0 0 1-4.5 1.5L15 14H9l-1.5 2A2.5 2.5 0 0 1 3 14.5V11a4 4 0 0 1 4-4z"/><path d="M7 9.5v3M5.5 11h3M3 3l18 18"/>"#;
+    pub const LAPTOP: &str = r#"<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/>"#;
     pub const MINUS: &str = r#"<path d="M5 12h14"/>"#;
     pub const PLUS: &str = r#"<path d="M12 5v14M5 12h14"/>"#;
     pub const LOCK: &str = r#"<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>"#;
@@ -223,7 +306,10 @@ pub mod glyph {
     pub const POWER: &str = r#"<path d="M12 2v10M18.4 6.6a9 9 0 1 1-12.8 0"/>"#;
     pub const SEARCH: &str = r#"<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>"#;
     pub const BELL: &str = r#"<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.9 1.9 0 0 0 3.4 0"/>"#;
+    pub const BELL_OFF: &str =
+        r#"<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.9 1.9 0 0 0 3.4 0M3 3l18 18"/>"#;
     pub const CLOSE: &str = r#"<path d="M18 6L6 18M6 6l12 12"/>"#;
+    pub const DOWNLOAD: &str = r#"<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>"#;
     pub const COPY: &str = r#"<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/>"#;
     pub const CHECK: &str = r#"<path d="M5 12.5l4.5 4.5L19 7.5"/>"#;
     pub const ARROW_RIGHT: &str = r#"<path d="M5 12h14M13 6l6 6-6 6"/>"#;
@@ -268,6 +354,26 @@ pub mod glyph {
     pub const ZOOM_IN: &str = r#"<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4M8 11h6M11 8v6"/>"#;
     pub const ZOOM_OUT: &str = r#"<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4M8 11h6"/>"#;
     pub const ARROW_LEFT: &str = r#"<path d="M19 12H5M11 6l-6 6 6 6"/>"#;
+    // The area screenshot's tools and actions.
+    pub const MOVE: &str = r#"<path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/>"#;
+    pub const PEN: &str = r#"<path d="M4 20l1-4.5L16 4.5a2.1 2.1 0 0 1 3 3L8 18.5z"/><path d="M14 7l3 3"/>"#;
+    pub const ARROW_UP_RIGHT: &str = r#"<path d="M6 18L18 6M9 6h9v9"/>"#;
+    pub const SQUARE: &str = r#"<rect x="4" y="5" width="16" height="14" rx="1.5"/>"#;
+    pub const HIGHLIGHTER: &str = r#"<path d="M9 14l-3 3v2h5l2-2"/><path d="M8 13l7-9 5 4-8 9z"/><path d="M4 21h16"/>"#;
+    pub const TYPE: &str = r#"<path d="M5 7V5h14v2M12 5v14M9 19h6"/>"#;
+    pub const STEP: &str = r#"<circle cx="12" cy="12" r="9"/><path d="M10.5 9.5L12.5 8v8"/>"#;
+    pub const REDACT: &str = r#"<rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M4 12h16M12 4v16"/><path d="M4 8h4v4M12 12h4v4M8 16v4M16 4v4h4" stroke-opacity=".5"/>"#;
+    pub const UNDO: &str = r#"<path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>"#;
+    pub const REDO: &str = r#"<path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>"#;
+    pub const EYE: &str =
+        r#"<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>"#;
+    /// [`EYE`] crossed out: hidden, such as an app's notifications on the
+    /// lock screen.
+    pub const EYE_OFF: &str = r#"<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path d="M3 3l18 18"/>"#;
+    pub const RECORD: &str = r#"<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5"/>"#;
+    pub const WIDTH_THIN: &str = r#"<path d="M5 12h14" stroke-width="1.5"/>"#;
+    pub const WIDTH_MEDIUM: &str = r#"<path d="M5 12h14" stroke-width="3.5"/>"#;
+    pub const WIDTH_THICK: &str = r#"<path d="M5 12h14" stroke-width="6"/>"#;
     pub const DUCK: &str = r#"<circle cx="10" cy="8" r="3.5"/><path d="M13.5 8.5l3 .5-3 1.2M7 11.5C4.5 11.5 3 13 3 14.8 3 18 6.5 20 11 20s8.5-2.5 9-7c-2 1-4.5 1-6.5-.6"/>"#;
 
     /// The symbol for a plugin icon named `glyph:<name>`; the plug for an
@@ -289,8 +395,29 @@ pub mod glyph {
             "fan" => FAN,
             "wifi_off" => WIFI_OFF,
             "bluetooth" => BLUETOOTH,
+            "headphones" => HEADPHONES,
+            "headset" => HEADSET,
+            "speaker" => SPEAKER,
+            "mouse" => MOUSE,
+            "keyboard" => KEYBOARD,
+            "gamepad" => GAMEPAD,
+            "gamepad-off" => GAMEPAD_OFF,
+            "phone" => PHONE,
+            "laptop" => LAPTOP,
+            "monitor" => MONITOR,
+            "camera" => CAMERA,
             "bell" => BELL,
             "lock" => LOCK,
+            "play" => PLAY,
+            "pause" => PAUSE,
+            "stop" => STOP,
+            "next" => NEXT,
+            "previous" => PREVIOUS,
+            "clock" => CLOCK,
+            "plus" => PLUS,
+            "minus" => MINUS,
+            "check" => CHECK,
+            "close" => CLOSE,
             _ => PLUG,
         })
     }
@@ -479,10 +606,16 @@ pub struct LocalTime {
 }
 
 impl LocalTime {
-    #[allow(unsafe_code, reason = "the local time zone is applied through libc's reentrant localtime_r")]
+    #[allow(unsafe_code, reason = "time accepts a null pointer and only returns the current time")]
     pub fn now() -> Option<LocalTime> {
         // SAFETY: time accepts a null pointer and only returns the current time.
         let now = unsafe { libc::time(std::ptr::null_mut()) };
+        Self::at(now)
+    }
+
+    /// The local time at a Unix time in seconds.
+    #[allow(unsafe_code, reason = "the local time zone is applied through libc's reentrant localtime_r")]
+    pub fn at(now: libc::time_t) -> Option<LocalTime> {
         let mut calendar = std::mem::MaybeUninit::<libc::tm>::uninit();
         // SAFETY: localtime_r reads `now` and fills the caller-owned `calendar`, which lives past the call.
         let filled = unsafe { libc::localtime_r(&now, calendar.as_mut_ptr()) };
@@ -582,6 +715,148 @@ impl Style {
     }
 }
 
+/// How much a button asks for attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// The one that carries the accent: what the surface is for.
+    Primary,
+    /// An outlined button beside it.
+    Plain,
+    /// [`Look::Plain`], for something to be careful with.
+    Warning,
+    /// Bare until the pointer is over it, for buttons inside a row or card.
+    Quiet,
+    /// The one chosen of a set side by side, such as a segment of a switch:
+    /// tinted with the accent, its icon in the accent.
+    Chosen,
+}
+
+/// A button: what it shows and the state it is in. [`Painter::button`] turns
+/// that into its shape, colours and text, so every button looks alike and a
+/// change of style is made in one place.
+#[derive(Debug, Clone, Copy)]
+pub struct Button<'a> {
+    label: &'a str,
+    glyph: Option<&'static str>,
+    /// A dot of this colour, for picking a colour.
+    swatch: Option<Colour>,
+    /// An arrow joined to its right, which opens more choices.
+    split: Option<Split>,
+    /// A second, smaller line under the label, such as a file size.
+    detail: Option<&'a str>,
+    look: Look,
+    enabled: bool,
+    focused: bool,
+    round: bool,
+}
+
+/// The arrow part of a split button: a button and, joined to its right
+/// behind a thin line, an arrow that opens more ways to do the same.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Split {
+    /// How wide the arrow part is, at the right of the button's rect.
+    pub width: f64,
+    /// Whether the pointer is over the arrow (the `hover` of
+    /// [`Painter::button`] is then about the main part).
+    pub hover: bool,
+    /// Whether what the arrow opens is open.
+    pub open: bool,
+    /// A dot on the arrow: a choice made there is in effect.
+    pub marked: bool,
+}
+
+impl<'a> Button<'a> {
+    pub fn new(label: &'a str, look: Look) -> Button<'a> {
+        Button {
+            label,
+            glyph: None,
+            swatch: None,
+            split: None,
+            detail: None,
+            look,
+            enabled: true,
+            focused: false,
+            round: false,
+        }
+    }
+    pub fn primary(label: &'a str) -> Button<'a> {
+        Button::new(label, Look::Primary)
+    }
+    pub fn plain(label: &'a str) -> Button<'a> {
+        Button::new(label, Look::Plain)
+    }
+    pub fn quiet(label: &'a str) -> Button<'a> {
+        Button::new(label, Look::Quiet)
+    }
+    /// A button that shows a line icon instead of a label.
+    pub fn glyph(glyph: &'static str, look: Look) -> Button<'static> {
+        Button { glyph: Some(glyph), ..Button::new("", look) }
+    }
+    /// The label with a line icon before it.
+    pub fn icon(self, glyph: &'static str) -> Button<'a> {
+        Button { glyph: Some(glyph), ..self }
+    }
+    /// A smaller second line under the label.
+    pub fn detail(self, detail: &'a str) -> Button<'a> {
+        Button { detail: Some(detail), ..self }
+    }
+    /// A split button: see [`Split`].
+    pub fn split(self, split: Split) -> Button<'a> {
+        Button { split: Some(split), ..self }
+    }
+    /// A button that shows a dot of a colour, for picking that colour.
+    pub fn swatch(colour: Colour, look: Look) -> Button<'static> {
+        Button { swatch: Some(colour), ..Button::new("", look) }
+    }
+    /// One that cannot be pressed now is drawn faint and ignores the pointer.
+    pub fn enabled(self, enabled: bool) -> Button<'a> {
+        Button { enabled, ..self }
+    }
+    /// Whether the keyboard is on it, which draws a ring.
+    pub fn focused(self, focused: bool) -> Button<'a> {
+        Button { focused, ..self }
+    }
+    /// Fully rounded ends, for icon buttons.
+    pub fn round(self) -> Button<'a> {
+        Button { round: true, ..self }
+    }
+}
+
+/// The shape of a button that carries the accent and the colour of what is
+/// written on it, in the theme's [`ButtonStyle`]:
+///
+/// - halo: a [`Shape::halo`] on the popup surface, with more of the accent in
+///   it and a wider glow under the pointer;
+/// - gradient: filled from the accent to its end colour;
+/// - flat: filled with the accent alone, under a line of light.
+///
+/// The filled ones turn lighter and glow under the pointer.
+fn accent_button(theme: &crate::theme::Theme, radius: f32, hover: bool) -> (Shape, Colour) {
+    let lit = |colour: Colour| if hover { colour.mix(Colour([1.0; 4]), 0.14) } else { colour };
+    let filled = |fill: (Colour, Colour), highlight: f32| Shape {
+        fill,
+        highlight,
+        glow_radius: if hover { theme.glow * 0.75 } else { 0.0 },
+        glow: theme.accent.alpha(0.33),
+        radius,
+        ..Default::default()
+    };
+    match theme.buttons {
+        ButtonStyle::Halo => {
+            let halo = Shape::halo(theme, theme.popup(), radius);
+            let shape = if hover {
+                let fill = theme.popup().mix(theme.accent, 0.34);
+                Shape { fill: (fill, fill), highlight: 0.14, glow: theme.accent.alpha(0.42), ..halo }
+            } else {
+                Shape { glow_radius: theme.glow * 0.78, glow: theme.accent.alpha(0.26), ..halo }
+            };
+            (shape, theme.text)
+        }
+        ButtonStyle::Gradient => (filled((lit(theme.accent), lit(theme.accent_end)), 0.0), theme.on_accent),
+        ButtonStyle::Flat => (filled((lit(theme.accent), lit(theme.accent)), 0.28), theme.on_accent),
+    }
+}
+
 /// Draws the compositor's own interface back to front (in painting order),
 /// optionally faded and shifted as a whole for animations.
 pub struct Painter<'a> {
@@ -589,6 +864,9 @@ pub struct Painter<'a> {
     renderer: &'a mut GlesRenderer,
     shapes: Option<Shapes>,
     layers: Vec<OutputElement>,
+    /// What `tooltip` drew, bottom first, kept apart so it can go above
+    /// every panel and popover.
+    tooltips: Vec<OutputElement>,
     pub alpha: f32,
     pub offset: (f64, f64),
 }
@@ -596,17 +874,38 @@ pub struct Painter<'a> {
 impl<'a> Painter<'a> {
     pub fn new(state: &'a Tileception, renderer: &'a mut GlesRenderer) -> Painter<'a> {
         let shapes = state.shapes(renderer);
-        Painter { state, renderer, shapes, layers: Vec::new(), alpha: 1.0, offset: (0.0, 0.0) }
+        Painter { state, renderer, shapes, layers: Vec::new(), tooltips: Vec::new(), alpha: 1.0, offset: (0.0, 0.0) }
     }
 
     pub fn theme(&self) -> &'a crate::theme::Theme {
         &self.state.theme
     }
 
-    /// The elements, topmost first as the renderer wants them.
+    /// The elements, topmost first as the renderer wants them, with any
+    /// tooltips over the rest.
     pub fn finish(mut self) -> Vec<OutputElement> {
+        self.layers.append(&mut self.tooltips);
         self.layers.reverse();
         self.layers
+    }
+
+    /// The elements and, apart, the tooltips, each topmost first, for a
+    /// caller that puts the tooltips above other panels (see
+    /// `Tileception::render_elements`).
+    pub fn finish_with_tooltips(mut self) -> (Vec<OutputElement>, Vec<OutputElement>) {
+        self.layers.reverse();
+        self.tooltips.reverse();
+        (self.layers, self.tooltips)
+    }
+
+    /// Draws a tooltip or hover preview: over everything else this painter
+    /// draws, and over every panel when the caller uses
+    /// `finish_with_tooltips`.
+    pub fn tooltip(&mut self, draw: impl FnOnce(&mut Painter<'_>)) {
+        let start = self.layers.len();
+        draw(self);
+        let drawn = self.layers.split_off(start);
+        self.tooltips.extend(drawn);
     }
 
     /// Clip a scrolling block, including its text and icons, to a viewport.
@@ -636,6 +935,31 @@ impl<'a> Painter<'a> {
         self.shape(rect, Shape::filled(colour, radius));
     }
 
+    /// A plain rectangle, without rounding or a border: cheaper than
+    /// [`Painter::fill`] where thousands are drawn, as in the greeter's rain.
+    pub fn solid(&mut self, rect: Rect, colour: Colour) {
+        if self.alpha <= 0.0 {
+            return;
+        }
+        let rect = self.shifted(rect);
+        let colour = colour.alpha(self.alpha).0;
+        let Some(shapes) = &self.shapes else {
+            self.layers.push(crate::render::solid(&rect, colour, self.state.scale));
+            return;
+        };
+        let area = crate::render::physical(&rect, self.state.scale);
+        // The same rectangle keeps its id, so it is not drawn again: the
+        // greeter's rain is thousands of them.
+        let id = shapes.solid_id(area, colour);
+        self.layers.push(OutputElement::Solid(SolidColorRenderElement::new(
+            id,
+            area,
+            0usize,
+            colour,
+            Kind::Unspecified,
+        )));
+    }
+
     /// A panel background: with frost on, translucent over a blur of what
     /// is behind it.
     pub fn frosted(&mut self, rect: Rect, shape: Shape) {
@@ -661,6 +985,28 @@ impl<'a> Painter<'a> {
                 alpha: self.alpha,
                 over_panels,
             });
+        }
+    }
+
+    /// The whole of a buffer of this many pixels, scaled into `rect`.
+    pub fn image_scaled(&mut self, buffer: &MemoryRenderBuffer, pixels: (f64, f64), rect: Rect) {
+        if self.alpha <= 0.0 {
+            return;
+        }
+        let scale = self.state.scale;
+        let position = (((rect.x + self.offset.0) * scale).round(), ((rect.y + self.offset.1) * scale).round());
+        let shown = (((rect.w * scale).round() as i32).max(1), ((rect.h * scale).round() as i32).max(1));
+        let alpha = (self.alpha < 1.0).then_some(self.alpha);
+        if let Ok(element) = smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement::from_buffer(
+            self.renderer,
+            position,
+            buffer,
+            alpha,
+            Some(smithay::utils::Rectangle::from_size(pixels.into())),
+            Some(shown.into()),
+            smithay::backend::renderer::element::Kind::Unspecified,
+        ) {
+            self.layers.push(OutputElement::Memory(element));
         }
     }
 
@@ -739,6 +1085,27 @@ impl<'a> Painter<'a> {
         (width, height)
     }
 
+    /// One line of text centred in `rect` by the pixels it draws instead of
+    /// its line box, for a short label in a small shape, such as a count in
+    /// a badge: digits have no descenders, so their line box leaves them off
+    /// centre. Returns its size, like [`Painter::text`].
+    pub fn text_on_ink(&mut self, label: &str, rect: Rect, style: Style) -> (f64, f64) {
+        let image = self.state.text.borrow_mut().styled(
+            label,
+            &self.state.theme.font,
+            style.size,
+            style.colour,
+            rect.w.max(1.0) as f32,
+            style.weight,
+            0,
+        );
+        let Some(image) = image else { return (0.0, 0.0) };
+        let (centre_x, centre_y) = image.ink.map(|ink| ink.centre()).unwrap_or((image.width / 2.0, image.height / 2.0));
+        let position = (rect.x + rect.w / 2.0 - centre_x, rect.y + rect.h / 2.0 - centre_y);
+        self.image(&image.buffer, position);
+        (image.width, image.height)
+    }
+
     /// The size text would take, without drawing it.
     pub fn measure(&self, label: &str, max_width: f64, style: Style) -> (f64, f64) {
         self.measure_font(label, max_width, style, &self.state.theme.font)
@@ -748,8 +1115,7 @@ impl<'a> Painter<'a> {
         self.state
             .text
             .borrow_mut()
-            .styled(label, font, style.size, style.colour, max_width.max(1.0) as f32, style.weight, style.lines)
-            .map(|rendered| (rendered.width, rendered.height))
+            .styled_size(label, font, style.size, style.colour, max_width.max(1.0) as f32, style.weight, style.lines)
             .unwrap_or((0.0, 0.0))
     }
 
@@ -758,6 +1124,128 @@ impl<'a> Painter<'a> {
         if let Some(image) = self.state.glyphs.image(glyph, size, colour) {
             let position = (rect.x + (rect.w - size as f64) / 2.0, rect.y + (rect.h - size as f64) / 2.0);
             self.image(&image, position);
+        }
+    }
+
+    /// A button filling `rect`; `hover` is whether the pointer is over it.
+    /// Every button is drawn here: see the Buttons section of AGENTS.md.
+    /// An on/off switch, 34 by 20, at the centre of `rect`'s right edge.
+    /// Returns where it was drawn.
+    pub fn switch(&mut self, rect: Rect, on: bool) -> Rect {
+        let theme = &self.state.theme;
+        let (accent, raised, border, on_accent, muted) =
+            (theme.accent_fill(), theme.surface_raised, theme.border, theme.on_accent, theme.muted);
+        let switch = Rect::new(rect.right() - 38., rect.y + (rect.h - 20.) / 2., 34., 20.);
+        self.shape(
+            switch,
+            Shape {
+                radius: 10.,
+                fill: if on { accent } else { (raised, raised) },
+                border_width: if on { 0. } else { 1. },
+                border,
+                ..Default::default()
+            },
+        );
+        self.fill(
+            Rect::new(switch.x + if on { 17. } else { 3. }, switch.y + 3., 14., 14.),
+            if on { on_accent } else { muted },
+            7.,
+        );
+        switch
+    }
+
+    pub fn button(&mut self, rect: Rect, button: Button<'_>, hover: bool) {
+        let theme = self.theme();
+        let Button { label, glyph, swatch, split, detail, look, enabled, focused, round } = button;
+        let hover = hover && enabled;
+        let radius = if round { rect.h as f32 / 2.0 } else { theme.radius };
+        let outlined = |fill: Colour| Shape { border_width: 1.0, border: theme.border, ..Shape::filled(fill, radius) };
+        let (shape, colour) = match (look, enabled) {
+            (Look::Quiet | Look::Chosen, false) => (None, theme.muted.alpha(0.5)),
+            (_, false) => (Some(outlined(Colour::TRANSPARENT)), theme.muted),
+            (Look::Primary, true) => {
+                let (shape, colour) = accent_button(theme, radius, hover);
+                (Some(shape), colour)
+            }
+            (Look::Quiet, true) => (hover.then(|| Shape::filled(theme.surface_raised, radius)), theme.text),
+            (Look::Chosen, true) => (
+                Some(Shape {
+                    border_width: 1.0,
+                    border: theme.accent.alpha(0.6),
+                    ..Shape::filled(theme.accent.alpha(if hover { 0.24 } else { 0.18 }), radius)
+                }),
+                theme.text,
+            ),
+            (Look::Plain | Look::Warning, true) => (
+                Some(outlined(if hover { theme.border } else { theme.surface_raised })),
+                if look == Look::Warning { theme.warning } else { theme.text },
+            ),
+        };
+        // Beside the accent of a primary button, whether its border or its
+        // fill, the focus ring is in the text colour.
+        let ring = if look == Look::Primary && enabled { theme.text } else { theme.accent };
+        let shape = match (shape, focused) {
+            (shape, true) => Some(Shape {
+                border_width: 2.0,
+                border: ring,
+                border_end: None,
+                ..shape.unwrap_or_else(|| Shape::filled(Colour::TRANSPARENT, radius))
+            }),
+            (shape, false) => shape,
+        };
+        if let Some(shape) = shape {
+            self.shape(rect, shape);
+        }
+        let primary = look == Look::Primary;
+        let ink = if look == Look::Chosen && enabled { theme.accent } else { colour };
+        match (glyph, swatch) {
+            (_, Some(fill)) => {
+                let side = (rect.w.min(rect.h) * 0.5).round();
+                let dot = Rect::new(rect.x + (rect.w - side) / 2.0, rect.y + (rect.h - side) / 2.0, side, side);
+                let ring =
+                    Shape { border_width: 1.5, border: colour.alpha(0.55), ..Shape::filled(fill, side as f32 / 2.0) };
+                self.shape(dot, ring);
+            }
+            (Some(glyph), None) if !label.is_empty() => {
+                // The icon, then the label, centred together in the main part.
+                let main = Rect::new(rect.x, rect.y, rect.w - split.map_or(0.0, |split| split.width), rect.h);
+                let style = Style::new(theme.font_size * 0.88, colour).weight(if primary { 600 } else { 500 });
+                let (text_w, _) = self.measure(label, main.w, style);
+                let (icon, space) = (15.0, 6.0);
+                let left = main.x + ((main.w - icon - space - text_w) / 2.0).max(4.0);
+                self.glyph(glyph, Rect::new(left, main.y, icon, main.h), 15, ink);
+                self.text(label, Rect::new(left + icon + space, main.y, text_w + 2.0, main.h), style);
+            }
+            (Some(glyph), None) => self.glyph(glyph, rect, if primary { 14 } else { 15 }, ink),
+            (None, None) => {
+                let main = Rect::new(rect.x, rect.y, rect.w - split.map_or(0.0, |split| split.width), rect.h);
+                let style = Style::new(theme.font_size * 0.88, colour).weight(if primary { 600 } else { 500 });
+                match detail {
+                    Some(detail) => {
+                        // The label above the middle, the detail under it.
+                        let top = Rect::new(main.x, main.y + 2.0, main.w, main.h * 0.55 - 2.0);
+                        let bottom = Rect::new(main.x, top.bottom() - 1.0, main.w, main.h - top.h - 3.0);
+                        self.text(label, top, style.align(Align::Centre));
+                        let small = Style::new(theme.font_size * 0.72, colour.alpha(0.7)).align(Align::Centre);
+                        self.text(detail, bottom, small);
+                    }
+                    None => {
+                        self.text(label, main, style.align(Align::Centre));
+                    }
+                }
+            }
+        }
+        if let Some(split) = split {
+            let arrow = Rect::new(rect.right() - split.width, rect.y, split.width, rect.h);
+            if enabled && (split.hover || split.open) {
+                let inset = Rect::new(arrow.x + 1.0, arrow.y + 2.0, arrow.w - 3.0, arrow.h - 4.0);
+                self.fill(inset, theme.text.alpha(if split.hover { 0.14 } else { 0.08 }), (radius - 2.0).max(2.0));
+            }
+            self.fill(Rect::new(arrow.x, arrow.y + 7.0, 1.0, arrow.h - 14.0), colour.alpha(0.35), 0.0);
+            self.glyph(glyph::CHEVRON_DOWN, arrow, 13, colour);
+            if split.marked {
+                self.fill(Rect::new(arrow.right() - 9.0, arrow.y + 7.0, 5.0, 5.0), theme.accent, 2.5);
+            }
         }
     }
 
@@ -921,5 +1409,144 @@ impl crate::Tileception {
         let total: usize = rows.iter().map(|(_, (_, bytes))| bytes).sum();
         out.push_str(&format!("{:<11} {:>4}        {:>8.1} MiB", "total", "", mib(total)));
         out
+    }
+}
+
+/// Boxes laid out by Taffy (flexbox and grid): a panel describes its parts
+/// by how they sit together, rather than working out each offset by hand.
+/// [`Layout::compute`] then gives where each part ended up on screen.
+pub struct Layout {
+    tree: taffy::TaffyTree<()>,
+    /// Where the root's top left corner goes.
+    origin: (f64, f64),
+}
+
+/// Taffy fails only for a node of another tree.
+const OWN_NODE: &str = "a node of this layout";
+
+impl Layout {
+    pub fn new(origin: (f64, f64)) -> Self {
+        let mut tree = taffy::TaffyTree::new();
+        // Fractional positions, as elsewhere: drawing rounds them to pixels.
+        tree.disable_rounding();
+        Layout { tree, origin }
+    }
+
+    /// A box with nothing in it.
+    pub fn leaf(&mut self, style: taffy::Style) -> taffy::NodeId {
+        self.tree.new_leaf(style).expect(OWN_NODE)
+    }
+
+    /// A box holding `children`, in order.
+    pub fn node(&mut self, style: taffy::Style, children: &[taffy::NodeId]) -> taffy::NodeId {
+        self.tree.new_with_children(style, children).expect(OWN_NODE)
+    }
+
+    /// Lays out the boxes under `root`, which gives its own size.
+    pub fn compute(mut self, root: taffy::NodeId) -> Placed {
+        use taffy::style_helpers::TaffyMaxContent;
+        self.tree.compute_layout(root, taffy::Size::MAX_CONTENT).expect(OWN_NODE);
+        Placed { tree: self.tree, origin: self.origin }
+    }
+}
+
+/// Boxes of a [`Layout`] in their places.
+pub struct Placed {
+    tree: taffy::TaffyTree<()>,
+    origin: (f64, f64),
+}
+
+impl Placed {
+    /// Where `node` is on screen. Taffy places each box within its parent,
+    /// so this adds up the offsets of every box above it.
+    pub fn rect(&self, node: taffy::NodeId) -> Rect {
+        let layout = self.tree.layout(node).expect(OWN_NODE);
+        let (mut x_pos, mut y_pos) = (f64::from(layout.location.x), f64::from(layout.location.y));
+        let mut parent = self.tree.parent(node);
+        while let Some(above) = parent {
+            let above_layout = self.tree.layout(above).expect(OWN_NODE);
+            x_pos += f64::from(above_layout.location.x);
+            y_pos += f64::from(above_layout.location.y);
+            parent = self.tree.parent(above);
+        }
+        Rect::new(
+            self.origin.0 + x_pos,
+            self.origin.1 + y_pos,
+            f64::from(layout.size.width),
+            f64::from(layout.size.height),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, fs, path::Path};
+
+    /// Boxes inside boxes come back where they are on screen, not within
+    /// their parent.
+    #[test]
+    fn layout_rects_are_absolute() {
+        use super::Layout;
+        use taffy::prelude::{FlexDirection, JustifyContent, Size, length};
+        use tileception_core::Rect;
+        let mut layout = Layout::new((100., 50.));
+        let button = || taffy::Style { size: Size { width: length(110.), height: length(34.) }, ..Default::default() };
+        let cancel = layout.leaf(button());
+        let confirm = layout.leaf(button());
+        let message = layout.leaf(taffy::Style { flex_grow: 1., ..Default::default() });
+        let buttons = layout.node(
+            taffy::Style { justify_content: JustifyContent::END, gap: length(8.), ..Default::default() },
+            &[cancel, confirm],
+        );
+        let root = layout.node(
+            taffy::Style {
+                flex_direction: FlexDirection::Column,
+                size: Size { width: length(400.), height: length(200.) },
+                padding: length(16.),
+                gap: length(8.),
+                ..Default::default()
+            },
+            &[message, buttons],
+        );
+        let placed = layout.compute(root);
+        assert_eq!(placed.rect(root), Rect::new(100., 50., 400., 200.));
+        assert_eq!(placed.rect(message), Rect::new(116., 66., 368., 126.));
+        assert_eq!(placed.rect(confirm), Rect::new(374., 200., 110., 34.));
+        assert_eq!(placed.rect(cancel), Rect::new(256., 200., 110., 34.));
+    }
+
+    /// The accent gradient written out by hand is how a button ends up
+    /// looking unlike the others. These are the marks that keep it; anything
+    /// new takes `Painter::button`, or a named fill of `Theme`.
+    #[test]
+    fn the_accent_gradient_is_not_drawn_by_hand() {
+        fn count(folder: &Path, needle: &str, found: &mut BTreeMap<String, usize>) {
+            for entry in fs::read_dir(folder).expect("the source folder can be read").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    count(&path, needle, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let uses = fs::read_to_string(&path).expect("a source file is text").matches(needle).count();
+                    if uses > 0 {
+                        found.insert(path.display().to_string(), uses);
+                    }
+                }
+            }
+        }
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let needle = ["(theme.accent, ", "theme.accent_end)"].concat();
+        let mut found = BTreeMap::new();
+        count(&source, &needle, &mut found);
+        let allowed = [
+            ("bar.rs", 1),
+            ("greeter/mod.rs", 2),
+            ("launcher.rs", 2),
+            ("panel/mod.rs", 1),
+            ("updates/popover.rs", 1),
+            ("updates/window.rs", 2),
+        ];
+        let allowed: BTreeMap<String, usize> =
+            allowed.into_iter().map(|(file, uses)| (source.join(file).display().to_string(), uses)).collect();
+        assert_eq!(found, allowed);
     }
 }

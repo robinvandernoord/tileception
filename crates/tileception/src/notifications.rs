@@ -21,19 +21,26 @@ use tileception_notify::{Event, Image, Notification, NotifyService, Request, Urg
 
 use crate::{
     Tileception,
+    lock::{LockState, Shown},
     render::OutputElement,
     shapes::Shape,
-    ui::{Align, Painter, Style, ago, ease_out, glyph},
+    ui::{Align, Button, Look, Painter, Style, ago, ease_out, glyph},
 };
 
 #[derive(Default)]
 pub struct Notifications {
-    service: Option<NotifyService>,
+    pub(crate) service: Option<NotifyService>,
     events: Option<mpsc::Receiver<Event>>,
     source: Option<smithay::reexports::calloop::RegistrationToken>,
     active: BTreeMap<u32, Arc<Notification>>,
     history: Vec<Arc<Notification>>,
     pub open: bool,
+    /// Whether the open panel has the keyboard: from opening it or a click
+    /// in it until a click elsewhere.
+    pub focused: bool,
+    /// What Tab chose in the panel: a button above the history or a
+    /// notification.
+    selected: Option<Chosen>,
     /// The screen the panel or the popups showing appeared on; the active
     /// one when unset.
     pub home: Option<Output>,
@@ -49,14 +56,45 @@ pub struct Notifications {
     /// The popup whose buttons have the keyboard (Super+Enter), and the
     /// highlighted button. Only ever on request: popups never take it.
     pub answering: Option<(u32, usize)>,
+    /// What came in since Tileception's own lock screen showed, oldest first.
+    while_locked: Vec<Arc<Notification>>,
+    /// Sound, Silent or Do not disturb, and until when.
+    pub(crate) mode: crate::notification_mode::ModeState,
+    /// Checks for the mode's end.
+    pub(crate) mode_timer: Option<smithay::reexports::calloop::RegistrationToken>,
+    pub(crate) sounds: crate::sound::Sounds,
+    /// The menu under a mode's arrow, while open.
+    pub(crate) mode_menu: Option<crate::notification_switch::ModeMenu>,
+    /// The menu of a card's bell, while open.
+    pub(crate) sound_menu: Option<crate::notification_switch::SoundMenu>,
+    /// Whether a press in the mode menu's time field is selecting.
+    pub(crate) field_drag: bool,
 }
 
-/// The category of [`Tileception::notify_locally`]'s notifications: the only
-/// ones shown on a lock screen, which keeps everyone else's to itself.
+/// What Tab and Shift+Tab move between in the panel: the buttons above the
+/// history first, top to bottom, then the notifications.
+#[derive(Debug, Clone, PartialEq)]
+enum Chosen {
+    Button(crate::panel::PanelButton),
+    /// A notification in the history, by id.
+    Notification(u32),
+}
+
+/// The most notifications kept for the lock screen.
+const WHILE_LOCKED: usize = 100;
+
+/// The category of [`Tileception::notify_locally`]'s notifications, which a
+/// lock screen always shows; everyone else's follow `[lock]`.
 const LOCAL_CATEGORY: &str = "x-tileception.local";
 
 /// The category of questions waiting for an answer, which stay off a lock screen.
 const PROMPT_CATEGORY: &str = "x-tileception.prompt";
+
+/// The category of the built-in alarms (Timers), which ring until dismissed.
+pub const ALARM_CATEGORY: &str = "x-tileception.alarm";
+
+/// How many notifications Page Up and Page Down scroll the panel by.
+const PAGE: isize = 5;
 
 /// How long a notification of Tileception's own stays up.
 const LOCAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -71,16 +109,30 @@ enum NotificationKind {
 #[derive(Clone, PartialEq)]
 enum PointerAction {
     Clear,
-    Dnd,
-    Close { identifier: u32, kind: NotificationKind, history: bool },
-    Invoke { identifier: u32, kind: NotificationKind, key: String },
+    Close {
+        identifier: u32,
+        kind: NotificationKind,
+        history: bool,
+    },
+    Invoke {
+        identifier: u32,
+        kind: NotificationKind,
+        key: String,
+    },
+    /// "Show on lock screen" for the app's desktop entry and name.
+    LockScreen {
+        desktop_entry: Option<String>,
+        app_name: String,
+    },
 }
 
 impl crate::ui::PointerAction for PointerAction {
     fn activate(&self, state: &mut Tileception, _rect: Rect, _point: Point) {
         match self {
             Self::Clear => state.clear_notifications(),
-            Self::Dnd => state.toggle_dnd(),
+            Self::LockScreen { desktop_entry, app_name } => {
+                state.toggle_lock_screen_app(desktop_entry.as_deref(), app_name)
+            }
             Self::Close { identifier, kind: NotificationKind::Local, .. } => {
                 state.close_local_notification(*identifier)
             }
@@ -125,6 +177,7 @@ impl Tileception {
                 self.notifications.service = Some(service);
                 self.notifications.events = Some(events);
                 self.notifications.source = Some(token);
+                self.start_notification_mode();
             }
             Err(error) => tracing::error!("could not start notifications: {error}"),
         }
@@ -137,6 +190,9 @@ impl Tileception {
         }
         self.notifications.service = None;
         self.notifications.events = None;
+        self.stop_notification_mode();
+        self.notifications.sounds.stop_all();
+        self.close_switch_menus();
         let questions = &self.notifications.questions;
         self.notifications.active.retain(|notification_id, _| questions.contains(notification_id));
         self.notifications.history.clear();
@@ -155,18 +211,23 @@ impl Tileception {
         for event in events {
             match event {
                 Event::Shown(notification) | Event::Replaced(notification) => {
+                    if !self.notifications.active.contains_key(&notification.id) {
+                        self.notification_sound(&notification);
+                    }
                     self.notifications_appear();
                     self.notifications.thumbnails.borrow_mut().remove(&notification.id);
-                    self.notifications.active.insert(notification.id, Arc::new(notification));
+                    let notification = Arc::new(notification);
+                    self.came_in_while_locked(&notification);
+                    self.notifications.active.insert(notification.id, notification);
                 }
                 Event::Closed { id: notification_id, .. } => {
                     self.notifications.active.remove(&notification_id);
+                    self.notifications.sounds.stop(notification_id);
                 }
             }
         }
-        if self.notifications.open {
-            self.refresh_notification_history();
-        }
+        // The dashboard shows how many there are, also with the panel shut.
+        self.refresh_notification_history();
         self.check_answering();
         self.schedule_render();
     }
@@ -177,11 +238,268 @@ impl Tileception {
         }
         // Open on another screen, it comes over to this one.
         self.notifications.open = !self.notifications.open || !self.notifications_here();
+        self.notifications.focused = self.notifications.open;
         self.notifications.home = self.outputs.active.clone();
         self.notifications.offset = 0;
+        self.notifications.selected = None;
+        if !self.notifications.open {
+            self.close_switch_menus();
+        }
         if self.notifications.open {
+            self.doctor.focused = false;
             self.refresh_notification_history();
         }
+        self.force_keyboard_focus_sync();
+    }
+
+    pub fn close_notifications(&mut self) {
+        self.close_switch_menus();
+        let focused = self.notifications.focused;
+        self.notifications.open = false;
+        self.notifications.focused = false;
+        if focused {
+            self.force_keyboard_focus_sync();
+        }
+    }
+
+    /// Whether keys go to the open panel.
+    pub fn notifications_keyboard(&self) -> bool {
+        self.notifications.open && self.notifications.focused
+    }
+
+    /// A left press anywhere while the panel is open, before anything takes
+    /// it: inside, the panel takes the keyboard; outside, the desktop gets it
+    /// back. The press itself is handled as usual. A modal dialog, the power
+    /// menu or the tray's menu keeps the keyboard where it is.
+    pub fn notifications_press(&mut self, point: Point) {
+        if !self.notifications.open
+            || self.is_locked()
+            || self.feedback.is_some()
+            || self.password_prompt.is_some()
+            || self.power_menu.is_some()
+            || self.colour_pick.is_some()
+            || self.shot.is_some()
+            || self.tray.open
+            || self.bar_card_at(point)
+        {
+            return;
+        }
+        let area = self.mode_switch_area();
+        self.switch_press(area, point);
+        // What shell_pointer_target puts above the panel takes the press.
+        let covered = self.overlay_under(point)
+            || self.handoff_pointer_target(point).is_some()
+            || (self.launcher.open && !self.launcher.home && self.launcher_takes(point))
+            || self.doctor_contains(point);
+        let inside = !covered && self.notifications_here() && self.notification_panel().contains(point);
+        if inside != self.notifications.focused {
+            self.notifications.focused = inside;
+            if inside {
+                self.doctor.focused = false;
+            }
+            self.force_keyboard_focus_sync();
+        }
+    }
+
+    /// Keys while the panel has the keyboard. Delete or C clears the history;
+    /// the arrows, the page keys, Home and End scroll it. Tab and Shift+Tab
+    /// choose a button on the media or plugin cards, or a notification;
+    /// Enter or Space presses the button or opens the notification, and
+    /// Backspace dismisses it. D switches to the next mode, T opens how long
+    /// the mode lasts, M mutes the sound and Esc closes the panel.
+    pub fn notification_panel_key(&mut self, sym: u32, mods: crate::config::Mods) {
+        use smithay::input::keyboard::keysyms;
+        // An open menu has the keys; its time field takes Ctrl ones too.
+        if self.notifications.mode_menu.as_ref().is_some_and(|menu| menu.field.is_some()) && !mods.logo {
+            return self.mode_menu_key(sym, mods);
+        }
+        if mods.ctrl || mods.alt || mods.logo {
+            return;
+        }
+        if self.notifications.mode_menu.is_some() {
+            return self.mode_menu_key(sym, mods);
+        }
+        if self.notifications.sound_menu.is_some() && crate::text_input::plain(sym) == keysyms::KEY_Escape {
+            self.notifications.sound_menu = None;
+            return self.schedule_render();
+        }
+        let selected = self.selected_notification();
+        let buttons = self.panel_buttons();
+        let chosen_button = self.chosen_panel_button().cloned();
+        // One place per stop: the buttons, then the history.
+        let count = buttons.len() as isize;
+        let last = self.notifications.history.len() as isize - 1;
+        let place = match &chosen_button {
+            Some(chosen) => buttons.iter().position(|button| button == chosen).map(|index| index as isize),
+            None => selected.as_ref().map(|(index, _)| *index as isize + count),
+        };
+        let top = self.notifications.offset as isize;
+        // From nothing chosen, Tab starts at the first button, or else at
+        // the top card in view.
+        let first = if count > 0 { 0 } else { top };
+        match crate::text_input::plain(sym) {
+            keysyms::KEY_Escape => self.close_notifications(),
+            keysyms::KEY_Delete | keysyms::KEY_c | keysyms::KEY_C => self.clear_notifications(),
+            keysyms::KEY_d | keysyms::KEY_D if self.mode_switch_area().is_some() => self.next_notification_mode(),
+            keysyms::KEY_t | keysyms::KEY_T if self.mode_switch_area().is_some() => {
+                let mode = self.notifications.mode.mode;
+                self.toggle_mode_menu(mode);
+            }
+            keysyms::KEY_m | keysyms::KEY_M => {
+                use crate::media::{Adjust, Control, Level};
+                let mute = Control::Level(Level::Volume, Adjust::Mute(tileception_media::Toggle::Flip));
+                if let Err(error) = self.media_command(mute) {
+                    tracing::info!("{error}");
+                }
+            }
+            keysyms::KEY_Tab if mods.shift => {
+                self.choose_panel_stop(&buttons, place.map_or(count + last, |place| place - 1))
+            }
+            keysyms::KEY_ISO_Left_Tab => {
+                self.choose_panel_stop(&buttons, place.map_or(count + last, |place| place - 1))
+            }
+            keysyms::KEY_Tab => self.choose_panel_stop(&buttons, place.map_or(first, |place| place + 1)),
+            keysyms::KEY_Up => self.notification_scroll(-1),
+            keysyms::KEY_Down => self.notification_scroll(1),
+            keysyms::KEY_Page_Up => self.notification_scroll(-PAGE),
+            keysyms::KEY_Page_Down => self.notification_scroll(PAGE),
+            keysyms::KEY_Home => self.notifications.offset = 0,
+            keysyms::KEY_End => self.notification_scroll(last.max(0)),
+            keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space => {
+                if let Some(button) = &chosen_button {
+                    self.press_panel_button(button);
+                } else if let Some((_, notification)) = &selected {
+                    self.open_notification(notification);
+                }
+            }
+            keysyms::KEY_BackSpace => {
+                if let Some((index, notification)) = &selected {
+                    let index = *index;
+                    // The next one down takes its place, or the one above at the end.
+                    let next = self
+                        .history_newest_first()
+                        .nth(index + 1)
+                        .or_else(|| index.checked_sub(1).and_then(|above| self.history_newest_first().nth(above)))
+                        .map(|next| next.id);
+                    self.dismiss_from_history(notification);
+                    self.notifications.selected = next.map(Chosen::Notification);
+                    self.reveal_selected();
+                }
+            }
+            _ => return,
+        }
+        self.schedule_render();
+    }
+
+    /// The history as the panel lists it.
+    fn history_newest_first(&self) -> impl Iterator<Item = &Arc<Notification>> {
+        self.notifications.history.iter().rev()
+    }
+
+    /// The chosen notification and its place in the list, while it is there.
+    fn selected_notification(&self) -> Option<(usize, Arc<Notification>)> {
+        let Some(Chosen::Notification(selected)) = self.notifications.selected else { return None };
+        self.history_newest_first()
+            .enumerate()
+            .find(|(_, notification)| notification.id == selected)
+            .map(|(index, notification)| (index, notification.clone()))
+    }
+
+    /// Chooses the notification at `index` in the list, kept within it, and
+    /// scrolls it into view.
+    fn select_notification(&mut self, index: isize) {
+        let len = self.notifications.history.len();
+        if len == 0 {
+            return;
+        }
+        let index = index.clamp(0, len as isize - 1) as usize;
+        let selected = self.history_newest_first().nth(index).map(|notification| notification.id);
+        self.notifications.selected = selected.map(Chosen::Notification);
+        self.reveal_selected();
+    }
+
+    /// The buttons above the history Tab reaches, in order: the media
+    /// card's that work now, then the plugin cards'.
+    fn panel_buttons(&self) -> Vec<crate::panel::PanelButton> {
+        use crate::panel::PanelButton;
+        use tileception_media::PlayerCommand;
+        let controls = self.panel_controls();
+        let mut buttons = Vec::new();
+        if controls.controls.media.is_some()
+            && let Some(player) = self.media.snapshot.media.active()
+        {
+            for command in [PlayerCommand::Previous, PlayerCommand::PlayPause, PlayerCommand::Next] {
+                if crate::controls::media_can(player, command) {
+                    buttons.push(PanelButton::Media(command));
+                }
+            }
+        }
+        buttons.extend(self.panel_card_buttons(&controls.plugins));
+        buttons
+    }
+
+    /// The button chosen with Tab, while the panel has the keyboard.
+    pub(crate) fn chosen_panel_button(&self) -> Option<&crate::panel::PanelButton> {
+        match &self.notifications.selected {
+            Some(Chosen::Button(button)) if self.notifications_keyboard() => Some(button),
+            _ => None,
+        }
+    }
+
+    /// Chooses the stop at `index`, kept within them: a button, or past
+    /// the buttons, a notification.
+    fn choose_panel_stop(&mut self, buttons: &[crate::panel::PanelButton], index: isize) {
+        let total = buttons.len() + self.notifications.history.len();
+        if total == 0 {
+            return;
+        }
+        let index = index.clamp(0, total as isize - 1) as usize;
+        match buttons.get(index) {
+            Some(button) => self.notifications.selected = Some(Chosen::Button(button.clone())),
+            None => self.select_notification((index - buttons.len()) as isize),
+        }
+    }
+
+    /// What a click on the button does.
+    fn press_panel_button(&mut self, button: &crate::panel::PanelButton) {
+        use crate::panel::PanelButton;
+        match button {
+            PanelButton::Media(command) => self.media_request(tileception_media::Request::Player(*command)),
+            PanelButton::Card { plugin, card, button } => {
+                let layout = self.panel_controls().plugins;
+                self.panel_press_card_button(&layout, plugin, card, *button);
+            }
+        }
+    }
+
+    /// Scrolls the panel so the chosen notification shows in full.
+    fn reveal_selected(&mut self) {
+        let Some((index, notification)) = self.selected_notification() else { return };
+        if index < self.notifications.offset {
+            self.notifications.offset = index;
+            return;
+        }
+        while self.notifications.offset < index
+            && !self.notification_cards().iter().any(|card| card.notification.id == notification.id)
+        {
+            self.notifications.offset += 1;
+        }
+    }
+
+    /// What a click on the card does: its default action, if it has one.
+    fn open_notification(&mut self, notification: &Notification) {
+        if notification.default_action {
+            self.press_notification_button(notification, "default");
+        } else if let Some((key, _)) = notification.actions.first() {
+            self.press_notification_button(notification, &key.clone());
+        }
+    }
+
+    /// What the card's close button does in the panel.
+    fn dismiss_from_history(&mut self, notification: &Notification) {
+        let kind = self.notification_kind(notification);
+        let action = PointerAction::Close { identifier: notification.id, kind, history: true };
+        crate::ui::PointerAction::activate(&action, self, Rect::default(), Point::new(0.0, 0.0));
     }
 
     /// Whether the notifications show on the output being drawn or handled.
@@ -358,6 +676,89 @@ impl Tileception {
         }
     }
 
+    /// Tileception's own lock screen has just come up: what it shows of
+    /// notifications starts from nothing.
+    pub fn notifications_locked(&mut self) {
+        self.notifications.while_locked.clear();
+    }
+
+    /// Keeps what comes in while Tileception's own lock screen shows, as the
+    /// history would (not transient ones), a replacement in its place.
+    fn came_in_while_locked(&mut self, notification: &Arc<Notification>) {
+        if !matches!(self.lock, LockState::BuiltIn) || notification.transient {
+            return;
+        }
+        let kept = &mut self.notifications.while_locked;
+        match kept.iter_mut().find(|entry| entry.id == notification.id) {
+            Some(entry) => *entry = notification.clone(),
+            None => kept.push(notification.clone()),
+        }
+        if kept.len() > WHILE_LOCKED {
+            kept.remove(0);
+        }
+    }
+
+    /// How much of a notification the lock screen shows, while locked:
+    /// `None` when it is not restricted (unlocked, or Tileception's own).
+    fn lock_shows(&self, notification: &Notification) -> Option<Shown> {
+        if !self.is_locked() || notification.category.as_deref() == Some(LOCAL_CATEGORY) {
+            return None;
+        }
+        // Questions wait for an answer after unlocking.
+        if notification.category.as_deref() == Some(PROMPT_CATEGORY)
+            || self.notifications.questions.contains(&notification.id)
+            || !matches!(self.lock, LockState::BuiltIn)
+        {
+            return Some(Shown::None);
+        }
+        let allowed = self.greeter.as_deref().is_some_and(crate::greeter::Greeter::shows_notifications);
+        Some(self.config.file.lock.on_lock_screen(&lock_apps(notification), allowed, self.do_not_disturb()))
+    }
+
+    /// For the lock screen: how many notifications came in since it showed
+    /// that it may count, and those it may show more of, newest first.
+    pub fn lock_screen_notifications(&self) -> (usize, Vec<(Arc<Notification>, Shown)>) {
+        let mut count = 0;
+        let mut shown = Vec::new();
+        for notification in self.notifications.while_locked.iter().rev() {
+            let level = self.lock_shows(notification).unwrap_or(Shown::Full);
+            if level >= Shown::Count {
+                count += 1;
+            }
+            if level >= Shown::Apps {
+                shown.push((notification.clone(), level));
+            }
+        }
+        (count, shown)
+    }
+
+    /// The notification panel's "Show on lock screen" for an app: writes
+    /// its exception in `[lock.notification_apps]`.
+    fn toggle_lock_screen_app(&mut self, desktop_entry: Option<&str>, app_name: &str) {
+        let apps = [desktop_entry.unwrap_or_default(), app_name];
+        let lock = &self.config.file.lock;
+        let shown = lock.toggled(&apps);
+        let keys: Vec<String> = lock.app_keys(&apps).into_iter().map(str::to_string).collect();
+        let Some(first) = keys.first().cloned() else { return };
+        let written = crate::config_edit::set_lock_notification_app(
+            &crate::config::path(),
+            &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+            shown,
+        );
+        match written {
+            Ok(()) => {
+                // At once, before the config file is read again.
+                let exceptions = &mut self.config.file.lock.notification_apps;
+                exceptions.retain(|key, _| !keys.contains(key));
+                if let Some(shown) = shown {
+                    exceptions.insert(first, shown);
+                }
+                self.schedule_render();
+            }
+            Err(error) => self.notify_locally("Could not change the lock screen", &error, Urgency::Normal),
+        }
+    }
+
     pub fn do_not_disturb(&self) -> bool {
         self.notifications.service.as_ref().is_some_and(|service| service.do_not_disturb())
     }
@@ -369,15 +770,28 @@ impl Tileception {
         Some((service.history_len(), service.do_not_disturb()))
     }
 
-    pub fn toggle_dnd(&mut self) {
-        if let Some(service) = &self.notifications.service {
-            service.send(Request::SetDoNotDisturb(!service.do_not_disturb()));
+    /// Plays what a new notification sounds like in the Sound mode: by its
+    /// urgency, in its app's family. The built-in alarms ring until they are
+    /// dismissed, also in Silent when `alarms_in_silent` says so. Nothing
+    /// sounds in Do not disturb.
+    fn notification_sound(&mut self, notification: &Notification) {
+        use crate::notification_mode::Mode;
+        let config = &self.config.file.notifications;
+        let alarm = notification.category.as_deref() == Some(ALARM_CATEGORY);
+        let allowed = match self.notifications.mode.mode {
+            Mode::Sound => true,
+            Mode::Silent => alarm && config.alarms_in_silent,
+            Mode::DoNotDisturb => false,
+        };
+        if !allowed || notification.suppress_sound {
+            return;
         }
-    }
-
-    pub fn set_dnd(&mut self, enabled: bool) {
-        if let Some(service) = &self.notifications.service {
-            service.send(Request::SetDoNotDisturb(enabled));
+        let Some(family) = config.app_sound(&lock_apps(notification)).family() else { return };
+        let volume = f32::from(config.volume.min(100)) / 100.0;
+        if alarm {
+            self.notifications.sounds.ring(notification.id, family, volume);
+        } else {
+            self.notifications.sounds.play(family, crate::sound::Clip::for_urgency(notification.urgency), volume);
         }
     }
 
@@ -387,14 +801,24 @@ impl Tileception {
         self.notification_request(Request::DismissAll);
     }
 
+    /// How many notifications the history holds.
+    pub fn notification_count(&self) -> usize {
+        self.notifications.history.len()
+    }
+
+    /// The newest notification's summary.
+    pub fn latest_notification(&self) -> Option<String> {
+        self.notifications.history.last().map(|notification| notification.summary.clone())
+    }
+
     pub fn notification_scroll(&mut self, delta: isize) {
         let len = self.notifications.history.len();
         self.notifications.offset = self.notifications.offset.saturating_add_signed(delta).min(len.saturating_sub(1));
     }
 
     /// The history panel, against the right edge.
-    fn notification_panel(&self) -> Rect {
-        let screen = self.usable_rect();
+    pub(crate) fn notification_panel(&self) -> Rect {
+        let screen = self.beside_sliding_bar(self.usable_rect());
         let width = screen.w.clamp(1.0, PANEL_W);
         Rect::new(screen.right() - width, screen.y, width, screen.h.max(1.0))
     }
@@ -406,8 +830,8 @@ impl Tileception {
         let below = if controls.rect.h > 0.0 { controls.rect.bottom() + 10.0 } else { panel.y + 58.0 };
         let plugins = self.panel_layout(panel.x + 12.0, below, panel.w - 24.0);
         let below = if plugins.rect.h > 0.0 { plugins.rect.bottom() + 10.0 } else { below };
-        // Without the built-in service there is no Do not disturb to switch.
-        let dnd_h = if self.builtin_notifications() { 48.0 } else { 0.0 };
+        // Without the built-in service there is no mode to switch.
+        let dnd_h = if self.builtin_notifications() { crate::notification_switch::SWITCH_H } else { 0.0 };
         let dnd = Rect::new(panel.x + 12.0, below, panel.w - 24.0, dnd_h);
         PanelControls {
             clear: Rect::new(panel.right() - 16.0 - 96.0, panel.y + 14.0, 96.0, 32.0),
@@ -438,13 +862,12 @@ impl Tileception {
             return cards;
         }
         let width = (screen.w - 24.0).clamp(1.0, POPUP_W);
-        let locked = self.is_locked();
         let mut items: Vec<_> = self
             .notifications
             .active
             .values()
             .filter(|notification| {
-                notification.show_popup && (!locked || notification.category.as_deref() == Some(LOCAL_CATEGORY))
+                notification.show_popup && self.lock_shows(notification).is_none_or(|shown| shown >= Shown::Apps)
             })
             .cloned()
             .collect();
@@ -473,11 +896,35 @@ impl Tileception {
     /// Lays out one card with its top left at (x, y).
     fn card_layout(&self, notification: Arc<Notification>, left: f64, card_top: f64, width: f64, popup: bool) -> Card {
         let theme = &self.theme;
+        // On the lock screen: no buttons, and the content only in full.
+        let locked = self.lock_shows(&notification);
+        let content = locked.is_none_or(|shown| shown >= Shown::Full);
         let mut cursor = card_top + 14.0;
-        let header = Rect::new(left + 16.0, cursor, width - 56.0, 20.0);
+        let mut header = Rect::new(left + 16.0, cursor, width - 56.0, 20.0);
         let close = Rect::new(left + width - 36.0, card_top + 8.0, 28.0, 28.0);
+        // In the panel, apps' own notifications say whether they show on the lock screen.
+        let lock_toggle = (!popup
+            && self.builtin_lock_screen()
+            && notification.category.as_deref() != Some(LOCAL_CATEGORY)
+            && notification.category.as_deref() != Some(PROMPT_CATEGORY)
+            && lock_apps(&notification).iter().any(|app| !app.is_empty()))
+        .then(|| Rect::new(close.x - 32.0, close.y, 28.0, 28.0));
+        if lock_toggle.is_some() {
+            header.w -= 32.0;
+        }
+        // And the sound they make, while the built-in service runs.
+        let bell = (!popup
+            && self.notifications.service.is_some()
+            && notification.category.as_deref() != Some(LOCAL_CATEGORY)
+            && notification.category.as_deref() != Some(PROMPT_CATEGORY)
+            && lock_apps(&notification).iter().any(|app| !app.is_empty()))
+        .then(|| Rect::new(lock_toggle.unwrap_or(close).x - 32.0, close.y, 28.0, 28.0));
+        if bell.is_some() {
+            header.w -= 32.0;
+        }
         cursor = header.bottom() + 10.0;
-        let preview = self.notification_preview(&notification).map(|(_, image_width, image_height)| {
+        let picture = if content { self.notification_preview(&notification) } else { None };
+        let preview = picture.map(|(_, image_width, image_height)| {
             let placed = Rect::new(
                 left + 16.0 + ((width - 32.0 - image_width as f64) / 2.0).max(0.0),
                 cursor,
@@ -492,7 +939,8 @@ impl Tileception {
         let text_x = icon.map_or(left + 16.0, |icon_rect| icon_rect.right() + 12.0);
         let text_w = left + width - 16.0 - text_x;
         let summary = Rect::new(text_x, cursor, text_w, 22.0);
-        let body_text = plain_body(&notification.body);
+        let summary_text = if content { notification.summary.clone() } else { "New notification".into() };
+        let body_text = if content { plain_body(&notification.body) } else { "Shown after unlocking".into() };
         let body_h = if body_text.trim().is_empty() {
             0.0
         } else {
@@ -511,7 +959,7 @@ impl Tileception {
         };
         let body = Rect::new(text_x, summary.bottom() + 2.0, text_w, body_h);
         cursor = body.bottom().max(icon.map_or(0.0, |icon_rect| icon_rect.bottom()));
-        let count = notification.actions.len();
+        let count = if locked.is_some() { 0 } else { notification.actions.len() };
         let actions = if count > 0 {
             let top = cursor + 12.0;
             let gap = 8.0;
@@ -522,7 +970,36 @@ impl Tileception {
             Vec::new()
         };
         let rect = Rect::new(left, card_top, width, cursor + 16.0 - card_top);
-        Card { notification, rect, header, close, preview, icon, summary, body, body_text, actions, popup }
+        Card {
+            notification,
+            rect,
+            header,
+            close: if locked.is_some() { None } else { Some(close) },
+            lock_toggle,
+            bell,
+            preview,
+            icon,
+            summary,
+            summary_text,
+            body,
+            body_text,
+            actions,
+            popup,
+        }
+    }
+
+    /// The bell of the card with this notification, while it is in view.
+    pub(crate) fn card_bell(&self, notification_id: u32) -> Option<Rect> {
+        if !self.notifications.open {
+            return None;
+        }
+        self.notification_cards().into_iter().find(|card| card.notification.id == notification_id)?.bell
+    }
+
+    /// Where the mode switch is, while the panel shows it.
+    pub(crate) fn mode_switch_area(&self) -> Option<Rect> {
+        (self.notifications.open && self.builtin_notifications() && self.notifications.service.is_some())
+            .then(|| self.panel_controls().dnd)
     }
 
     pub fn notifications_contain(&self, point: Point) -> bool {
@@ -544,11 +1021,18 @@ impl Tileception {
     pub(crate) fn notification_pointer_target(&self, point: Point) -> Option<crate::ui::PointerTarget> {
         use crate::ui::PointerTarget;
         if self.notifications.open {
+            // The menus go over everything else in the panel.
+            if let Some(target) = self.sound_menu_pointer_target(point) {
+                return target;
+            }
             let controls = self.panel_controls();
-            for (rect, action) in [(controls.clear, PointerAction::Clear), (controls.dnd, PointerAction::Dnd)] {
-                if rect.contains(point) && (action != PointerAction::Dnd || self.builtin_notifications()) {
-                    return Some(PointerTarget::button(rect, action));
-                }
+            if let Some(area) = self.mode_switch_area()
+                && let Some(target) = self.switch_pointer_target(area, point)
+            {
+                return target;
+            }
+            if controls.clear.contains(point) {
+                return Some(PointerTarget::button(controls.clear, PointerAction::Clear));
             }
             if let Some(target) = self.controls_pointer_target(&controls.controls, point) {
                 return Some(target);
@@ -559,17 +1043,24 @@ impl Tileception {
         }
         for card in self.notification_cards() {
             let notification = &card.notification;
-            let kind = if notification.category.as_deref() == Some(LOCAL_CATEGORY) {
-                NotificationKind::Local
-            } else if self.notifications.questions.contains(&notification.id) {
-                NotificationKind::Question
-            } else {
-                NotificationKind::Service
-            };
-            if card.close.contains(point) {
+            let kind = self.notification_kind(notification);
+            if let Some(close) = card.close.filter(|close| close.contains(point)) {
                 return Some(PointerTarget::button(
-                    card.close,
+                    close,
                     PointerAction::Close { identifier: notification.id, kind, history: self.notifications.open },
+                ));
+            }
+            if let Some(bell) = card.bell.filter(|bell| bell.contains(point)) {
+                let apps = lock_apps(notification).map(str::to_string);
+                return Some(self.bell_target(bell, notification.id, apps));
+            }
+            if let Some(toggle) = card.lock_toggle.filter(|toggle| toggle.contains(point)) {
+                return Some(PointerTarget::button(
+                    toggle,
+                    PointerAction::LockScreen {
+                        desktop_entry: notification.desktop_entry.clone(),
+                        app_name: notification.app_name.clone(),
+                    },
                 ));
             }
             for (rect, (key, _)) in card.actions.iter().zip(&notification.actions) {
@@ -580,7 +1071,11 @@ impl Tileception {
                     ));
                 }
             }
-            if notification.default_action && card.rect.contains(point) && kind == NotificationKind::Service {
+            if notification.default_action
+                && card.rect.contains(point)
+                && kind == NotificationKind::Service
+                && card.close.is_some()
+            {
                 return Some(PointerTarget::button(
                     card.rect,
                     PointerAction::Invoke { identifier: notification.id, kind, key: "default".into() },
@@ -588,6 +1083,16 @@ impl Tileception {
             }
         }
         None
+    }
+
+    fn notification_kind(&self, notification: &Notification) -> NotificationKind {
+        if notification.category.as_deref() == Some(LOCAL_CATEGORY) {
+            NotificationKind::Local
+        } else if self.notifications.questions.contains(&notification.id) {
+            NotificationKind::Question
+        } else {
+            NotificationKind::Service
+        }
     }
 
     /// Presses one of a notification's buttons, by its action key: clicked,
@@ -695,7 +1200,6 @@ impl Tileception {
         }
         let theme = &self.theme;
         let pointer = Point::new(self.pointer.x, self.pointer.y);
-        let dnd = self.notifications.service.as_ref().is_some_and(|service| service.do_not_disturb());
         let mut painter = Painter::new(self, renderer);
         if self.notifications.open {
             let panel = self.notification_panel();
@@ -713,8 +1217,7 @@ impl Tileception {
                 let style = Style::new(theme.font_size * 0.8, theme.on_accent).bold().align(Align::Centre);
                 let width = (painter.measure(&label, 100.0, style).0 + 14.0).max(22.0);
                 let chip = Rect::new(panel.x + 18.0 + title_w + 10.0, panel.y + 20.0, width, 20.0);
-                painter
-                    .shape(chip, Shape { radius: 10.0, fill: (theme.accent, theme.accent_end), ..Default::default() });
+                painter.shape(chip, Shape { radius: 10.0, fill: theme.accent_fill(), ..Default::default() });
                 painter.text(&label, chip, style);
             }
             if count > 0 {
@@ -739,59 +1242,8 @@ impl Tileception {
             self.draw_controls(&mut painter, &controls.controls, pointer);
             self.draw_panel_blocks(&mut painter, &controls.plugins, pointer);
 
-            if self.builtin_notifications() {
-                // Do not disturb, as a row with a switch.
-                let row = controls.dnd;
-                let hover = row.contains(pointer);
-                painter.shape(
-                    row,
-                    Shape {
-                        border_width: 1.0,
-                        border: if dnd { theme.accent.alpha(0.4) } else { theme.border },
-                        ..Shape::filled(if hover { theme.surface_raised } else { theme.surface }, theme.radius)
-                    },
-                );
-                painter.glyph(
-                    glyph::MOON,
-                    Rect::new(row.x + 8.0, row.y, 32.0, row.h),
-                    17,
-                    if dnd { theme.accent } else { theme.muted },
-                );
-                painter.text(
-                    "Do not disturb",
-                    Rect::new(row.x + 44.0, row.y + 5.0, row.w - 110.0, 20.0),
-                    Style::new(theme.font_size, theme.text),
-                );
-                let sub = if dnd { "Popups are silenced" } else { "Popups are shown" };
-                painter.text(
-                    sub,
-                    Rect::new(row.x + 44.0, row.y + 24.0, row.w - 110.0, 18.0),
-                    Style::new(theme.font_size * 0.9, theme.muted),
-                );
-                let track = Rect::new(row.right() - 56.0, row.y + (row.h - 24.0) / 2.0, 42.0, 24.0);
-                let knob_x = if dnd { track.right() - 21.0 } else { track.x + 3.0 };
-                if dnd {
-                    painter.shape(
-                        track,
-                        Shape {
-                            radius: 12.0,
-                            fill: (theme.accent, theme.accent_end),
-                            glow_radius: 10.0,
-                            glow: theme.accent.alpha(0.25),
-                            ..Default::default()
-                        },
-                    );
-                } else {
-                    painter.shape(
-                        track,
-                        Shape { border_width: 1.0, border: theme.border, ..Shape::filled(theme.background, 12.0) },
-                    );
-                }
-                painter.fill(
-                    Rect::new(knob_x, track.y + 3.0, 18.0, 18.0),
-                    if dnd { theme.on_accent } else { theme.muted },
-                    9.0,
-                );
+            if let Some(area) = self.mode_switch_area() {
+                self.draw_mode_switch(&mut painter, area, pointer);
             }
             painter.fill(Rect::new(panel.x + 12.0, controls.cards_top - 10.0, panel.w - 24.0, 1.0), theme.border, 0.0);
 
@@ -805,7 +1257,7 @@ impl Tileception {
                 );
                 painter.glyph(glyph::BELL, Rect::new(panel.x, mid - 32.0, panel.w, 64.0), 28, theme.muted);
                 let (headline, detail) = if !self.builtin_notifications() {
-                    ("Notifications are handled elsewhere", "Switched off or replaced in [shell]")
+                    ("Built-in notifications are off", "See Notifications in Settings")
                 } else if self.notifications.service.is_some() {
                     ("No notifications", "You're all caught up")
                 } else {
@@ -822,12 +1274,37 @@ impl Tileception {
                     Style::new(theme.font_size * 0.9, theme.muted).align(Align::Centre),
                 );
             }
-            let hints: &[(&str, &str)] = if self.builtin_notifications() {
-                &[("Esc", "Close"), ("Scroll", "Older")]
+            let builtin = self.builtin_notifications();
+            let typing = self.notifications.mode_menu.as_ref().is_some_and(|menu| menu.field.is_some());
+            let mut hints: Vec<(&str, &str)> = if !self.notifications_keyboard() {
+                if builtin { vec![("Esc", "Close"), ("Scroll", "Older")] } else { vec![("Esc", "Close")] }
+            } else if typing {
+                vec![("Enter", "Set"), ("Esc", "Back")]
+            } else if self.notifications.mode_menu.is_some() {
+                vec![("Enter", "Choose"), ("Esc", "Close menu")]
+            } else if self.chosen_panel_button().is_some() {
+                vec![("Enter", "Press"), ("Tab", "Next"), ("Esc", "Close")]
+            } else if self.selected_notification().is_some() {
+                vec![("Enter", "Open"), ("Backspace", "Dismiss"), ("Del", "Clear all"), ("Esc", "Close")]
+            } else if builtin && count > 0 {
+                vec![("Del", "Clear all"), ("Tab", "Choose"), ("D", "Mode"), ("T", "How long"), ("M", "Mute")]
+            } else if !self.panel_buttons().is_empty() {
+                let mut hints = vec![("Tab", "Choose")];
+                if builtin {
+                    hints.extend([("D", "Mode"), ("T", "How long"), ("M", "Mute")]);
+                }
+                hints.push(("Esc", "Close"));
+                hints
+            } else if builtin {
+                vec![("D", "Mode"), ("T", "How long"), ("M", "Mute"), ("Esc", "Close")]
             } else {
-                &[("Esc", "Close")]
+                vec![("M", "Mute"), ("Esc", "Close")]
             };
-            painter.key_hints(hints, panel.x + 18.0, panel.bottom() - 26.0, false);
+            // As many as fit.
+            while hints.len() > 1 && painter.key_hints(&hints, 0.0, 0.0, true) > panel.w - 36.0 {
+                hints.pop();
+            }
+            painter.key_hints(&hints, panel.x + 18.0, panel.bottom() - 26.0, false);
         }
 
         for card in self.notification_cards() {
@@ -842,6 +1319,10 @@ impl Tileception {
             painter.offset = (0.0, 0.0);
             painter.alpha = 1.0;
         }
+        if let Some(area) = self.mode_switch_area() {
+            self.draw_mode_menu(&mut painter, area, pointer);
+            self.draw_sound_menu(&mut painter, pointer);
+        }
         painter.finish()
     }
 
@@ -854,15 +1335,15 @@ impl Tileception {
         if card.popup {
             painter.popup(rect);
         } else {
-            painter.shape(
-                rect,
-                Shape { border_width: 1.0, border: theme.border, ..Shape::filled(theme.surface, theme.popup_radius) },
-            );
+            // The card chosen with the keyboard has the focus ring.
+            let chosen = self.notifications_keyboard()
+                && self.notifications.selected == Some(Chosen::Notification(notification.id));
+            let (border_width, border) = if chosen { (2.0, theme.accent) } else { (1.0, theme.border) };
+            painter.shape(rect, Shape { border_width, border, ..Shape::filled(theme.surface, theme.popup_radius) });
         }
         // The accent stripe on the left edge; red for critical notifications.
         let stripe = Rect::new(rect.x + 5.0, rect.y + 14.0, 3.0, rect.h - 28.0);
-        let (stripe_start, stripe_end) =
-            if critical { (theme.danger, theme.danger) } else { (theme.accent, theme.accent_end) };
+        let (stripe_start, stripe_end) = if critical { (theme.danger, theme.danger) } else { theme.accent_fill() };
         painter.shape(stripe, Shape { radius: 1.5, fill: (stripe_start, stripe_end), ..Default::default() });
 
         // Header: app icon, app name and how long ago.
@@ -890,17 +1371,40 @@ impl Tileception {
             painter.key_hints(&hint, header_right + 8.0, card.header.y + card.header.h / 2.0, false);
         }
         let app = if notification.app_name.is_empty() { "Notification" } else { &notification.app_name };
-        let header = format!("{app}  \u{00b7}  {}", ago(notification.created));
+        // Hovering "Show on lock screen" says in the header what a click does.
+        let on_lock_screen = self.config.file.lock.shows_in_full(&lock_apps(notification));
+        let sound = self.config.file.notifications.app_sound(&lock_apps(notification)).family();
+        let header = match (card.lock_toggle, card.bell) {
+            (Some(toggle), _) if toggle.contains(pointer) && on_lock_screen => format!("Hide {app} on the lock screen"),
+            (Some(toggle), _) if toggle.contains(pointer) => format!("Show {app} on the lock screen"),
+            (_, Some(bell)) if bell.contains(pointer) => match sound {
+                Some(family) => format!("{app} sounds: {}", family.name()),
+                None => format!("{app} sounds: Off"),
+            },
+            _ => format!("{app}  \u{00b7}  {}", ago(notification.created)),
+        };
         painter.text(
             &header,
             Rect::new(cursor_x, card.header.y, (header_right - cursor_x).max(0.0), card.header.h),
             Style::new(theme.font_size * 0.9, theme.muted).lines(1),
         );
-        let hover_close = card.close.contains(pointer);
-        if hover_close {
-            painter.fill(card.close, theme.surface_raised, card.close.w as f32 / 2.0);
+        if let Some(bell) = card.bell {
+            let open = self.notifications.sound_menu.as_ref().is_some_and(|menu| menu.notification == notification.id);
+            let sign = if sound.is_some() { glyph::BELL } else { glyph::BELL_OFF };
+            painter.button(bell, Button::glyph(sign, Look::Quiet).round(), bell.contains(pointer) || open);
         }
-        painter.glyph(glyph::CLOSE, card.close, 14, if hover_close { theme.text } else { theme.muted });
+        if let Some(toggle) = card.lock_toggle {
+            // The eye says which way it is; the button stays quiet either way.
+            let eye = if on_lock_screen { glyph::EYE } else { glyph::EYE_OFF };
+            painter.button(toggle, Button::glyph(eye, Look::Quiet).round(), toggle.contains(pointer));
+        }
+        if let Some(close) = card.close {
+            let hover_close = close.contains(pointer);
+            if hover_close {
+                painter.fill(close, theme.surface_raised, close.w as f32 / 2.0);
+            }
+            painter.glyph(glyph::CLOSE, close, 14, if hover_close { theme.text } else { theme.muted });
+        }
 
         if let (Some(preview_rect), Some((image, width, height))) =
             (card.preview, self.notification_preview(notification))
@@ -914,7 +1418,7 @@ impl Tileception {
         if let (Some(icon_rect), Some(icon)) = (card.icon, self.notification_icon(notification, ICON)) {
             painter.image(&icon, (icon_rect.x, icon_rect.y));
         }
-        painter.text(&notification.summary, card.summary, Style::new(theme.font_size * 1.02, theme.text).bold());
+        painter.text(&card.summary_text, card.summary, Style::new(theme.font_size * 1.02, theme.text).bold());
         if card.body.h > 0.0 {
             painter.text(
                 card.body_text.trim(),
@@ -931,7 +1435,7 @@ impl Tileception {
                     *action,
                     Shape {
                         radius: theme.radius,
-                        fill: (theme.accent.alpha(alpha), theme.accent_end.alpha(alpha * 0.6)),
+                        fill: (theme.accent.alpha(alpha), theme.accent.alpha(alpha * 0.6)),
                         border_width: 1.0,
                         border: theme.accent.alpha(0.5),
                         ..Default::default()
@@ -989,7 +1493,7 @@ impl Tileception {
     }
 
     /// An app icon for the notification, from its hints or the sending app.
-    fn notification_icon(&self, notification: &Notification, size: u32) -> Option<MemoryRenderBuffer> {
+    pub(crate) fn notification_icon(&self, notification: &Notification, size: u32) -> Option<MemoryRenderBuffer> {
         let named = |name: &str| {
             let path = name.strip_prefix("file://").unwrap_or(name);
             if path.starts_with('/') {
@@ -1054,10 +1558,16 @@ struct Card {
     notification: Arc<Notification>,
     rect: Rect,
     header: Rect,
-    close: Rect,
+    /// None on the lock screen, which has no buttons for apps.
+    close: Option<Rect>,
+    /// "Show on lock screen", in the panel.
+    lock_toggle: Option<Rect>,
+    /// The app's sound, in the panel.
+    bell: Option<Rect>,
     preview: Option<Rect>,
     icon: Option<Rect>,
     summary: Rect,
+    summary_text: String,
     body: Rect,
     body_text: String,
     actions: Vec<Rect>,
@@ -1071,13 +1581,21 @@ impl Card {
         let down = |rect: &mut Rect| rect.y += delta;
         down(&mut self.rect);
         down(&mut self.header);
-        down(&mut self.close);
+        self.close.iter_mut().for_each(down);
+        self.lock_toggle.iter_mut().for_each(down);
+        self.bell.iter_mut().for_each(down);
         down(&mut self.summary);
         down(&mut self.body);
         self.preview.iter_mut().for_each(down);
         self.icon.iter_mut().for_each(down);
         self.actions.iter_mut().for_each(down);
     }
+}
+
+/// The names an app's lock screen exception may be under: its desktop entry
+/// (empty when it gave none), then its name.
+fn lock_apps(notification: &Notification) -> [&str; 2] {
+    [notification.desktop_entry.as_deref().unwrap_or_default(), notification.app_name.as_str()]
 }
 
 fn read_picture(path: &str) -> Option<image::RgbaImage> {
@@ -1123,7 +1641,7 @@ fn load_preview(notification: &Notification) -> Option<Preview> {
     Some((buffer, scaled.width() as i32, scaled.height() as i32))
 }
 
-fn plain_body(markup: &str) -> String {
+pub(crate) fn plain_body(markup: &str) -> String {
     let mut out = String::new();
     let mut tag = false;
     let mut quote = None;

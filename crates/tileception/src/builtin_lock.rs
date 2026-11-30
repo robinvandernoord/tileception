@@ -35,6 +35,12 @@ impl Tileception {
         self.builtin_locker.user.as_deref()
     }
 
+    /// Whether locking shows Tileception's own lock screen, rather than
+    /// running another locker or nothing.
+    pub fn builtin_lock_screen(&self) -> bool {
+        self.shell().lock().is_builtin() && self.config.file.general.lock_command.is_none()
+    }
+
     pub fn lock_session(&mut self, suspend: bool) {
         if suspend && !self.config.file.general.suspend_enabled {
             tracing::warn!("suspend is disabled by [general] suspend_enabled = false");
@@ -46,6 +52,10 @@ impl Tileception {
         let command = match self.shell().lock() {
             crate::shell::Part::Off => {
                 tracing::warn!("locking is switched off in [shell]");
+                // Suspending still happens, without a lock.
+                if suspend {
+                    self.spawn("systemctl", &["suspend".into()]);
+                }
                 return;
             }
             crate::shell::Part::Command(line) => Some(self.expand_wallpaper(&line)),
@@ -87,8 +97,11 @@ impl Tileception {
         locker.submitted = None;
         let unavailable = locker.user.is_none() || locker.worker.is_none();
         let login = locker.user.clone().unwrap_or_else(|| "Locked".into());
-        let notifications = self.notification_status().map_or(0, |(count, _)| count);
-        let mut screen = Greeter::lock(&login, notifications);
+        self.notifications_locked();
+        // Without animations in the session, the lock screen holds still too.
+        let still = self.world.settings.animation <= 0.0;
+        let rain = self.config.file.lock.backdrop == crate::lock::Backdrop::Rain;
+        let mut screen = Greeter::lock(&login, still, rain);
         if unavailable {
             screen.notice = Some(UNAVAILABLE.into());
         }
@@ -100,7 +113,7 @@ impl Tileception {
         self.power_menu = None;
         self.launcher.open = false;
         self.settings_release();
-        self.notifications.open = false;
+        self.close_notifications();
         self.move_drag = None;
         self.resize_drag = None;
         self.gap_drag = None;

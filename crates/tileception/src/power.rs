@@ -29,7 +29,7 @@ impl PowerAction {
     pub const ALL: [PowerAction; 5] =
         [PowerAction::Lock, PowerAction::LogOut, PowerAction::Suspend, PowerAction::Restart, PowerAction::PowerOff];
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             PowerAction::Lock => "Lock",
             PowerAction::LogOut => "Log out",
@@ -163,23 +163,29 @@ impl Tileception {
         self.power_page(if menu.uefi_available { Page::ConfirmUefi } else { Page::More }, MORE_UEFI);
     }
 
+    /// The actions on the main page.
+    pub(crate) fn power_actions(&self) -> Vec<PowerAction> {
+        PowerAction::ALL.to_vec()
+    }
+
     fn power_columns(&self) -> usize {
-        (((self.output_rect().w - 32.0 + GAP) / (BUTTON + GAP)).floor() as usize).clamp(1, PowerAction::ALL.len() + 1)
+        (((self.output_rect().w - 32.0 + GAP) / (BUTTON + GAP)).floor() as usize)
+            .clamp(1, self.power_actions().len() + 1)
     }
 
     /// Where each button sits, with each row centred on the output.
     fn power_buttons(&self) -> Vec<(PowerAction, Rect)> {
         let out = self.output_rect();
-        let count = PowerAction::ALL.len() + 1;
+        let actions = self.power_actions();
+        let count = actions.len() + 1;
         let columns = self.power_columns();
         let rows = count.div_ceil(columns);
         let width = BUTTON.min((out.w - 32.0).max(1.0));
         let height = BUTTON.min(((out.h - 160.0).max(1.0) - (rows - 1) as f64 * GAP) / rows as f64).max(72.0);
         let total_h = rows as f64 * height + (rows - 1) as f64 * GAP;
         let top = out.y + (out.h - total_h) / 2.0;
-        PowerAction::ALL
-            .iter()
-            .copied()
+        actions
+            .into_iter()
             .chain(std::iter::once(PowerAction::More))
             .enumerate()
             .map(|(index, action)| {
@@ -238,12 +244,13 @@ impl Tileception {
 
     fn power_item_action(&self, index: usize) -> Option<PointerItem> {
         let menu = self.power_menu?;
+        let actions = self.power_actions();
         match (menu.page, index) {
-            (Page::Main, index) if index < PowerAction::ALL.len() => Some(PointerItem::Run(PowerAction::ALL[index])),
-            (Page::Main, index) if index == PowerAction::ALL.len() => Some(PointerItem::Page(Page::More, 0)),
+            (Page::Main, index) if index < actions.len() => Some(PointerItem::Run(actions[index])),
+            (Page::Main, index) if index == actions.len() => Some(PointerItem::Page(Page::More, 0)),
             (Page::More, MORE_WAKE) if self.wake_enabled() => Some(PointerItem::Page(Page::Wake, 1)),
             (Page::More, MORE_UEFI) if menu.uefi_available => Some(PointerItem::Page(Page::ConfirmUefi, 0)),
-            (Page::More, MORE_BACK) => Some(PointerItem::Page(Page::Main, PowerAction::ALL.len())),
+            (Page::More, MORE_BACK) => Some(PointerItem::Page(Page::Main, actions.len())),
             (Page::ConfirmUefi, 0) => Some(PointerItem::Page(Page::More, MORE_UEFI)),
             (Page::ConfirmUefi, 1) => Some(PointerItem::Run(PowerAction::Uefi)),
             (Page::Wake, 1) => Some(PointerItem::SuspendUntil),
@@ -353,8 +360,22 @@ impl Tileception {
 
     /// Runs an action; the menu closes first.
     pub fn run_power_action(&mut self, action: PowerAction) {
+        // While packages change the computer stays on: the action waits.
+        if self.updates_hold_power(action) {
+            // Back to the buttons, where the menu says what waits.
+            let actions = self.power_actions();
+            let selected = actions.iter().position(|known| *known == action).unwrap_or(actions.len());
+            if self.power_menu.is_some() {
+                self.power_page(Page::Main, selected);
+            }
+            return;
+        }
         if action != PowerAction::More {
             self.close_power_menu();
+        }
+        if matches!(action, PowerAction::Restart | PowerAction::PowerOff | PowerAction::Uefi) {
+            // systemd ends the session without the event loop stopping.
+            self.remember_doctor_window();
         }
         match action {
             PowerAction::Lock => self.lock_session(false),
@@ -383,16 +404,17 @@ impl Tileception {
             };
         }
         let columns = if page == Page::Main { self.power_columns() } else { 1 };
+        let actions = self.power_actions();
         let Some(menu) = self.power_menu.as_mut() else { return };
         let count = match page {
-            Page::Main => PowerAction::ALL.len() + 1,
+            Page::Main => actions.len() + 1,
             Page::More => 3,
             Page::ConfirmUefi | Page::Wake => 2,
         };
         match sym {
             keysyms::KEY_Escape => match page {
                 Page::Main => self.close_power_menu(),
-                Page::More => self.power_page(Page::Main, PowerAction::ALL.len()),
+                Page::More => self.power_page(Page::Main, actions.len()),
                 Page::ConfirmUefi | Page::Wake => self.power_page(Page::More, MORE_UEFI),
             },
             keysyms::KEY_Left | keysyms::KEY_ISO_Left_Tab => menu.selected = (menu.selected + count - 1) % count,
@@ -412,7 +434,7 @@ impl Tileception {
                 } else if page == Page::More && letter == Some('u') {
                     self.activate_power_item(MORE_UEFI);
                 } else if page == Page::Main
-                    && let Some(action) = PowerAction::ALL.iter().find(|candidate| Some(candidate.key()) == letter)
+                    && let Some(action) = actions.iter().find(|candidate| Some(candidate.key()) == letter)
                 {
                     self.run_power_action(*action);
                 }
@@ -516,25 +538,18 @@ impl Tileception {
                 let active = index == menu.selected && *enabled;
                 painter.shape(
                     *rect,
-                    Shape {
-                        radius: theme.radius,
-                        border_width: 1.0,
-                        border: if active { theme.accent } else { theme.border },
-                        fill: if active {
-                            (theme.accent, theme.accent_end)
-                        } else {
-                            (theme.panel(theme.popup()), theme.panel(theme.popup()))
-                        },
-                        ..Default::default()
+                    if active {
+                        Shape::halo(theme, theme.panel(theme.popup()), theme.radius)
+                    } else {
+                        Shape {
+                            border_width: 1.0,
+                            border: theme.border,
+                            highlight: 0.05,
+                            ..Shape::filled(theme.panel(theme.popup()), theme.radius)
+                        }
                     },
                 );
-                let colour = if !enabled {
-                    theme.muted
-                } else if active {
-                    theme.on_accent
-                } else {
-                    theme.text
-                };
+                let colour = if *enabled { theme.text } else { theme.muted };
                 painter.text(label, *rect, Style::new(theme.font_size, colour).align(Align::Centre));
             }
             let hints: &[(&str, &str)] = if menu.page == Page::Wake {
@@ -557,40 +572,58 @@ impl Tileception {
             Rect::new(screen.x, top - 64.0, screen.w, 32.0),
             Style::new(theme.font_size * 1.5, theme.text).weight(300).align(Align::Centre),
         );
+        if self.updates.holds_power() {
+            let waits = match self.updates.power_after() {
+                Some(action) => {
+                    format!(
+                        "{} follows when the updates are installed. Choose it again to call it off.",
+                        action.label()
+                    )
+                }
+                None => "Updates are installing: restarting, switching off, suspending and logging out wait for them."
+                    .to_string(),
+            };
+            painter.text(
+                &waits,
+                Rect::new(screen.x + 16.0, top - 30.0, screen.w - 32.0, 22.0),
+                Style::new(theme.font_size * 0.9, theme.warning).align(Align::Centre),
+            );
+        }
         for (index, (action, rect)) in buttons.into_iter().enumerate() {
             let selected = index == menu.selected;
             let enabled = action != PowerAction::Suspend || self.config.file.general.suspend_enabled;
             let active = selected && enabled;
             painter.shape(
                 rect,
-                Shape {
-                    radius: theme.radius,
-                    border_width: 1.0,
-                    border: if active { theme.accent.alpha(0.7) } else { theme.border },
-                    fill: if active {
-                        (theme.accent, theme.accent_end)
-                    } else {
-                        (theme.panel(theme.popup()), theme.panel(theme.popup()))
-                    },
-                    glow_radius: if active { theme.glow * 0.5 } else { 0.0 },
-                    glow: theme.accent.alpha(0.16),
-                    ..Default::default()
+                if active {
+                    Shape::halo(theme, theme.panel(theme.popup()), theme.radius)
+                } else {
+                    Shape {
+                        border_width: 1.0,
+                        border: theme.border,
+                        highlight: 0.05,
+                        ..Shape::filled(theme.panel(theme.popup()), theme.radius)
+                    }
                 },
             );
             let foreground = if !enabled {
                 theme.muted.alpha(0.5)
             } else if selected {
-                theme.on_accent
+                theme.text
             } else {
                 theme.text.alpha(0.85)
             };
+            // The chosen one's icon is lit in the accent.
             painter.glyph(
                 action.glyph(),
                 Rect::new(rect.x, rect.y + rect.h * 0.18, rect.w, rect.h * 0.36),
                 28,
-                foreground,
+                if active { theme.accent } else { foreground },
             );
-            let label = if enabled { action.label() } else { "Suspend off" };
+            let label = match action {
+                _ if !enabled => "Suspend off",
+                action => action.label(),
+            };
             let style = Style::new(theme.font_size, foreground).align(Align::Centre);
             painter.text(
                 label,
@@ -600,15 +633,12 @@ impl Tileception {
             // The letter that picks it, in the corner.
             let key = action.key().to_ascii_uppercase().to_string();
             let chip = Rect::new(rect.right() - 26.0, rect.y + 8.0, 18.0, 18.0);
-            let (chip_fill, chip_text) = if selected && enabled {
-                (theme.on_accent.alpha(0.18), theme.on_accent)
-            } else {
-                (theme.surface_raised, theme.muted)
-            };
+            let (chip_fill, chip_text) =
+                if selected && enabled { (theme.accent, theme.on_accent) } else { (theme.surface_raised, theme.muted) };
             painter.fill(chip, chip_fill, 4.0);
             painter.text(&key, chip, Style::new(theme.font_size * 0.75, chip_text).bold().align(Align::Centre));
         }
-        let arrows = if self.power_columns() < PowerAction::ALL.len() + 1 {
+        let arrows = if self.power_columns() < self.power_actions().len() + 1 {
             "\u{2190}\u{2191}\u{2193}\u{2192}"
         } else {
             "\u{2190}\u{2192}"

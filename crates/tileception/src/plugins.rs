@@ -1,5 +1,6 @@
 //! Plugins: executables speaking MCP over stdio, found through manifests and
-//! `[plugins.<id>]`. For now they add launcher sources.
+//! `[plugins.<id>]`. They add launcher sources and cards, panel blocks, bar
+//! chips, readings on the lock screen, commands and tools for Doctor's agent.
 //!
 //! The compositor owns one [`Host`]. Every plugin gets a worker thread that
 //! owns its process and all of its I/O, so a slow plugin holds up only
@@ -29,6 +30,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use smithay::reexports::calloop::channel;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::Tileception;
 
@@ -43,9 +45,25 @@ pub enum Place {
     Panel,
     /// `tileception msg plugin` and key bindings.
     Command,
+    /// Tools offered to Doctor's agent, called once Doctor's policy allows.
+    Doctor,
+    /// Tileception's own lock screen: readings only, so it never calls a
+    /// tool.
+    Lock,
 }
 
 impl Place {
+    /// The place a plugin's `tileception://` resource fills, for the places
+    /// that have one.
+    fn showing(uri: &str) -> Option<Place> {
+        match uri {
+            LAUNCHER => Some(Place::Launcher),
+            PANEL => Some(Place::Panel),
+            LOCK => Some(Place::Lock),
+            _ => None,
+        }
+    }
+
     /// Whether a new request cancels the place's earlier ones. The panel's
     /// clicks and commands all go through; each gets its own number.
     fn cancels(self) -> bool {
@@ -56,7 +74,7 @@ impl Place {
 /// The current request generation of every place; for places that do not
 /// cancel, the last request's number.
 #[derive(Default)]
-struct Generations([AtomicU64; 3]);
+struct Generations([AtomicU64; 5]);
 
 impl Generations {
     fn get(&self, place: Place) -> &AtomicU64 {
@@ -76,6 +94,15 @@ pub struct PluginConfig {
     /// Chips in the bar: only with this block, unless it says
     /// `enabled = false`.
     pub bar: Option<BarOptions>,
+    /// Items on the dashboard of a cleared desk: only with this block,
+    /// unless it says `enabled = false`.
+    pub dashboard: Option<DashboardOptions>,
+    /// Tools for Doctor's agent: offered whenever the plugin offers them,
+    /// unless this block says `enabled = false`.
+    pub doctor: Option<DoctorOptions>,
+    /// Readings on the lock screen: only with this block, unless it says
+    /// `enabled = false`.
+    pub lock: Option<LockOptions>,
     /// Launcher prefixes from before the `[launcher]` block.
     pub prefixes: Option<Vec<String>>,
 }
@@ -85,6 +112,38 @@ impl PluginConfig {
     pub fn in_bar(&self) -> bool {
         self.bar.as_ref().is_some_and(|bar| bar.enabled != Some(false))
     }
+
+    /// Whether the plugin draws dashboard surfaces, over a connection of
+    /// its own.
+    pub fn draws_surfaces(&self) -> bool {
+        self.on_dashboard() && self.dashboard.as_ref().is_some_and(|dashboard| dashboard.surface == Some(true))
+    }
+
+    /// Whether the plugin's process is confined. It is one process for
+    /// every place, so this holds with the dashboard switched off too.
+    pub fn confined(&self) -> bool {
+        self.dashboard.as_ref().is_some_and(|dashboard| dashboard.confined == Some(true))
+    }
+
+    /// Whether the plugin's items show on the dashboard.
+    pub fn on_dashboard(&self) -> bool {
+        self.dashboard.as_ref().is_some_and(|dashboard| dashboard.enabled != Some(false))
+    }
+
+    /// Whether the plugin's readings show on the lock screen.
+    pub fn on_lock_screen(&self) -> bool {
+        self.lock.as_ref().is_some_and(|lock| lock.enabled != Some(false))
+    }
+
+    /// Whether the plugin's cards show under the launcher.
+    pub fn launcher_cards(&self) -> bool {
+        self.launcher.as_ref().and_then(|launcher| launcher.cards) != Some(false)
+    }
+
+    /// Whether Doctor's agent gets the plugin's tools.
+    pub fn for_doctor(&self) -> bool {
+        self.doctor.as_ref().and_then(|doctor| doctor.enabled) != Some(false)
+    }
 }
 
 /// A plugin's `[launcher]` block.
@@ -92,12 +151,43 @@ impl PluginConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct LauncherOptions {
     pub prefixes: Option<Vec<String>>,
+    /// `false` hides the plugin's cards under the launcher.
+    pub cards: Option<bool>,
 }
 
 /// A plugin's `[bar]` block.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BarOptions {
+    pub enabled: Option<bool>,
+}
+
+/// A plugin's `[dashboard]` block.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DashboardOptions {
+    pub enabled: Option<bool>,
+    /// Started with `WAYLAND_SOCKET`, a connection of its own on which it
+    /// may draw its `surface` items.
+    pub surface: Option<bool>,
+    /// Started confined: without the user's files, apart from a private
+    /// folder, and without network. See `confine.rs`.
+    pub confined: Option<bool>,
+}
+
+/// A plugin's `[doctor]` block.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DoctorOptions {
+    pub enabled: Option<bool>,
+    /// Only these of the tools the plugin offers to Doctor.
+    pub tools: Option<Vec<String>>,
+}
+
+/// A plugin's `[lock]` block.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LockOptions {
     pub enabled: Option<bool>,
 }
 
@@ -154,13 +244,45 @@ fn overlay(base: &mut PluginConfig, overlay: PluginConfig) {
     if overlay.enabled.is_some() {
         base.enabled = overlay.enabled;
     }
-    if let Some(prefixes) = overlay.launcher.and_then(|launcher| launcher.prefixes) {
-        base.launcher.get_or_insert_default().prefixes = Some(prefixes);
+    if let Some(launcher) = overlay.launcher {
+        if let Some(prefixes) = launcher.prefixes {
+            base.launcher.get_or_insert_default().prefixes = Some(prefixes);
+        }
+        if launcher.cards.is_some() {
+            base.launcher.get_or_insert_default().cards = launcher.cards;
+        }
     }
     if let Some(bar) = overlay.bar {
         let base = base.bar.get_or_insert_default();
         if bar.enabled.is_some() {
             base.enabled = bar.enabled;
+        }
+    }
+    if let Some(dashboard) = overlay.dashboard {
+        let base = base.dashboard.get_or_insert_default();
+        if dashboard.enabled.is_some() {
+            base.enabled = dashboard.enabled;
+        }
+        if dashboard.surface.is_some() {
+            base.surface = dashboard.surface;
+        }
+        if dashboard.confined.is_some() {
+            base.confined = dashboard.confined;
+        }
+    }
+    if let Some(doctor) = overlay.doctor {
+        let base = base.doctor.get_or_insert_default();
+        if doctor.enabled.is_some() {
+            base.enabled = doctor.enabled;
+        }
+        if doctor.tools.is_some() {
+            base.tools = doctor.tools;
+        }
+    }
+    if let Some(lock) = overlay.lock {
+        let base = base.lock.get_or_insert_default();
+        if lock.enabled.is_some() {
+            base.enabled = lock.enabled;
         }
     }
 }
@@ -194,6 +316,10 @@ pub struct Action {
 pub enum ActionKind {
     Copy {
         text: String,
+        /// A password or code: offered with `x-kde-passwordManagerHint`,
+        /// kept out of clipboard persistence and handoff.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sensitive: bool,
     },
     Open {
         target: String,
@@ -217,10 +343,208 @@ pub enum ActionKind {
     Settings {
         page: String,
     },
+    /// Asks for input or waits in the launcher, in steps that call the
+    /// plugin's tools. Launcher only.
+    Prompt {
+        prompt: Box<Prompt>,
+    },
+}
+
+impl ActionKind {
+    /// What a prompt's tool may ask the launcher to do afterwards: what a
+    /// row may do, except calling tools or prompting again.
+    pub fn after_prompt(&self) -> bool {
+        !matches!(self, ActionKind::Tool { .. } | ActionKind::Prompt { .. })
+    }
 }
 
 fn empty_object() -> Value {
     json!({})
+}
+
+/// Steps and fields a prompt may have at most.
+pub const PROMPT_STEPS: usize = 8;
+/// Few enough fields that a prompt with its text and an error fits on a
+/// 768 pixel high screen.
+pub const PROMPT_FIELDS: usize = 4;
+
+/// A small dialog in the launcher for a plugin, such as unlocking a vault
+/// with a passphrase or a security key. It opens on its first step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "PromptShape")]
+pub struct Prompt {
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    pub steps: Vec<Step>,
+}
+
+/// A prompt as sent, before it is checked.
+#[derive(Deserialize)]
+struct PromptShape {
+    title: String,
+    #[serde(default)]
+    detail: String,
+    #[serde(default)]
+    icon: Option<String>,
+    steps: Vec<Step>,
+}
+
+impl TryFrom<PromptShape> for Prompt {
+    type Error = String;
+
+    fn try_from(shape: PromptShape) -> Result<Self, String> {
+        let PromptShape { title, detail, icon, steps } = shape;
+        if steps.is_empty() || steps.len() > PROMPT_STEPS {
+            return Err(format!("a prompt needs 1 to {PROMPT_STEPS} steps"));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for step in &steps {
+            if step.step_id.is_empty() || !ids.insert(step.step_id.as_str()) {
+                return Err("prompt step ids must be nonempty and unique".into());
+            }
+            if step.tool.is_empty() || !step.arguments.is_object() {
+                return Err(format!("prompt step {}: needs a tool and object arguments", step.step_id));
+            }
+            if let StepKind::Fields { fields, .. } = &step.kind {
+                let mut names = std::collections::BTreeSet::new();
+                if fields.is_empty() || fields.len() > PROMPT_FIELDS {
+                    return Err(format!("prompt step {}: needs 1 to {PROMPT_FIELDS} fields", step.step_id));
+                }
+                if fields.iter().any(|field| field.name.is_empty() || !names.insert(field.name.as_str())) {
+                    return Err(format!("prompt step {}: field names must be nonempty and unique", step.step_id));
+                }
+                if fields.iter().any(|field| field.secret && !field.value.is_empty()) {
+                    return Err(format!("prompt step {}: secret fields cannot have a value", step.step_id));
+                }
+            }
+        }
+        for step in &steps {
+            if let Some(alternate) = &step.alternate
+                && !ids.contains(alternate.step.as_str())
+            {
+                return Err(format!("prompt step {}: no step {:?} to switch to", step.step_id, alternate.step));
+            }
+        }
+        Ok(Prompt { title, detail, icon, steps })
+    }
+}
+
+impl Prompt {
+    pub fn step_index(&self, step_id: &str) -> Option<usize> {
+        self.steps.iter().position(|step| step.step_id == step_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    #[serde(rename = "id")]
+    pub step_id: String,
+    /// Shown above the step's fields, or while waiting.
+    #[serde(default)]
+    pub text: String,
+    /// A second way through, such as a passphrase instead of a key.
+    #[serde(default)]
+    pub alternate: Option<Alternate>,
+    pub tool: String,
+    #[serde(default = "empty_object")]
+    pub arguments: Value,
+    /// Seconds the tool may take.
+    #[serde(default)]
+    pub timeout: Option<f64>,
+    #[serde(flatten)]
+    pub kind: StepKind,
+}
+
+impl Step {
+    /// How long the step's tool may take: its `timeout`, from 3 to 60
+    /// seconds; else 30 for a wait and the usual 3 for fields.
+    pub fn timeout(&self) -> Duration {
+        let default = match self.kind {
+            StepKind::Wait => Duration::from_secs(30),
+            StepKind::Fields { .. } => TIMEOUT,
+        };
+        let seconds = self.timeout.unwrap_or(default.as_secs_f64());
+        Duration::from_secs_f64(seconds.clamp(TIMEOUT.as_secs_f64(), 60.0))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StepKind {
+    /// Calls its tool on entering and waits for the answer, such as a
+    /// security key being touched.
+    Wait,
+    /// Fields to fill in; submitting calls the tool with their values.
+    Fields {
+        fields: Vec<PromptField>,
+        /// The submit button's label.
+        #[serde(default)]
+        submit: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromptField {
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    /// Masked, wiped from memory once sent, and never logged.
+    #[serde(default)]
+    pub secret: bool,
+    /// What the field holds when the step opens, such as a default or the
+    /// current setting. Secret fields always start empty.
+    #[serde(default)]
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Alternate {
+    pub title: String,
+    pub step: String,
+}
+
+/// A tool call's arguments. Secret ones, such as a typed passphrase, are
+/// wiped from memory when dropped, however the call ends.
+pub struct Arguments {
+    value: Value,
+    secret: bool,
+}
+
+impl Arguments {
+    pub fn secret(value: Value) -> Self {
+        Self { value, secret: true }
+    }
+
+    pub fn value_mut(&mut self) -> &mut Value {
+        &mut self.value
+    }
+}
+
+impl From<Value> for Arguments {
+    fn from(value: Value) -> Self {
+        Self { value, secret: false }
+    }
+}
+
+impl Drop for Arguments {
+    fn drop(&mut self) {
+        if self.secret {
+            wipe(&mut self.value);
+        }
+    }
+}
+
+/// Overwrites every string in a JSON value.
+fn wipe(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(wipe),
+        Value::Object(map) => map.values_mut().for_each(wipe),
+        _ => {}
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -239,12 +563,61 @@ pub struct Described {
     pub launcher: Option<Info>,
     /// The `tileception://` resources it offers, subscribed to.
     pub resources: Vec<String>,
+    /// Its `tools/list` entries.
+    pub tools: Vec<Value>,
 }
 
 /// The resource holding a plugin's panel block.
 pub const PANEL: &str = "tileception://panel";
 /// The resource holding a plugin's bar chips.
 pub const BAR: &str = "tileception://bar";
+/// The resource holding a plugin's cards under the launcher.
+pub const LAUNCHER: &str = "tileception://launcher";
+/// The resource holding a plugin's items on the dashboard.
+pub const DASHBOARD: &str = "tileception://dashboard";
+
+/// The resource naming the tools a plugin offers Doctor's agent.
+pub const DOCTOR: &str = "tileception://doctor";
+
+/// What a plugin offers Doctor's agent: some of its tools, by name, and
+/// what to tell the agent about them.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct DoctorOffer {
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+}
+
+/// The tools Doctor's agent gets from a plugin: its `tools/list` entries
+/// for what it offers Doctor, narrowed to the `[doctor]` block's `tools`.
+pub fn doctor_tools(listed: &[Value], offer: &DoctorOffer, options: Option<&DoctorOptions>) -> Vec<Value> {
+    let chosen = options.and_then(|options| options.tools.as_ref());
+    listed
+        .iter()
+        .filter(|tool| {
+            let Some(name) = tool["name"].as_str() else { return false };
+            offer.tools.iter().any(|offered| offered == name)
+                && chosen.is_none_or(|chosen| chosen.iter().any(|wanted| wanted == name))
+        })
+        .map(|tool| {
+            let mut tool = tool.clone();
+            // Answers go to the agent as the plugin gave them, checked by nobody.
+            if let Some(entry) = tool.as_object_mut() {
+                entry.remove("outputSchema");
+            }
+            tool
+        })
+        .collect()
+}
+
+/// Whether a `tools/list` entry says its tool only reads.
+pub fn read_only(tool: &Value) -> bool {
+    tool["annotations"]["readOnlyHint"] == true
+}
+
+/// The resource holding a plugin's readings on the lock screen.
+pub const LOCK: &str = "tileception://lock";
 
 /// What [`Host::handle`] changed.
 #[derive(Debug, Default)]
@@ -252,6 +625,14 @@ pub struct Changed {
     pub routes: bool,
     pub panels: bool,
     pub bar: bool,
+    /// The cards under the launcher.
+    pub cards: bool,
+    /// The dashboard's items.
+    pub dashboard: bool,
+    /// Whose dashboard items were read again; all when unset.
+    pub dashboard_plugin: Option<String>,
+    /// The readings on the lock screen.
+    pub lock: bool,
     /// Other resources read anew, as (plugin, uri).
     pub resources: Vec<(String, String)>,
 }
@@ -283,6 +664,12 @@ pub enum Event {
         uri: String,
         result: Result<Value, String>,
     },
+    /// A plugin that draws dashboard surfaces started: Tileception's end
+    /// of its Wayland connection.
+    DashboardClient {
+        plugin: String,
+        stream: std::os::unix::net::UnixStream,
+    },
     /// A message a plugin sent on its own.
     Notification {
         plugin: String,
@@ -309,7 +696,25 @@ pub enum Event {
 
 enum Request {
     Search { generation: u64, prefix: String, query: String },
-    Tool { place: Place, generation: u64, name: String, arguments: Value },
+    Tool { place: Place, generation: u64, name: String, arguments: Arguments, terms: Terms },
+}
+
+/// How a request is made: its deadline, and whether a cancelled one is let
+/// go rather than awaited until its deadline.
+#[derive(Debug, Clone, Copy)]
+struct Terms {
+    timeout: Duration,
+    /// For the launcher's prompts: a plugin told to stop waiting for a
+    /// security key need not answer, and is not ended for that.
+    forget: bool,
+    /// The message holds a secret: serialized without spare copies and wiped.
+    secret: bool,
+}
+
+impl Default for Terms {
+    fn default() -> Self {
+        Self { timeout: TIMEOUT, forget: false, secret: false }
+    }
 }
 
 /// The compositor's end of one plugin's worker thread.
@@ -345,6 +750,7 @@ impl Worker {
             wake: Arc::new(ear),
             resources: Vec::new(),
             dirty: std::collections::BTreeSet::new(),
+            events: Some(events.clone()),
         };
         let thread = std::thread::Builder::new()
             .name(format!("plugin {name}"))
@@ -380,6 +786,11 @@ pub struct Host {
     epoch: u64,
     /// Enabled plugins, highest priority first.
     order: Vec<(String, PluginConfig)>,
+    /// Installed plugins with a `[dashboard]` block that is switched off,
+    /// or that are switched off themselves: whether the plugin is on.
+    dormant: Vec<(String, bool)>,
+    /// The order the user chose for the panel and the bar, by plugin.
+    arrangement: Vec<String>,
     infos: BTreeMap<String, Result<Described, String>>,
     /// Diagnostics from reading manifests and config.
     found: Vec<String>,
@@ -392,8 +803,19 @@ pub struct Host {
     panels: BTreeMap<String, crate::panel::block::Block>,
     /// Bar chips by plugin.
     bars: BTreeMap<String, crate::panel::block::Bar>,
+    /// Cards under the launcher by plugin.
+    cards: BTreeMap<String, Vec<crate::panel::block::Card>>,
+    /// Dashboard items by plugin.
+    dashboards: BTreeMap<String, Vec<crate::dashboard::Item>>,
+    /// What each plugin offers Doctor's agent.
+    doctor: BTreeMap<String, DoctorOffer>,
+    /// Readings on the lock screen by plugin.
+    locks: BTreeMap<String, Vec<crate::panel::block::Reading>>,
     /// Other resources by (plugin, uri), as last read.
     resources: BTreeMap<(String, String), Value>,
+    /// Numbers for calls that are never cancelled, unique across places,
+    /// so commands and Doctor's calls can wait on the command socket by them.
+    calls: AtomicU64,
 }
 
 impl Host {
@@ -405,6 +827,8 @@ impl Host {
             generations: Arc::default(),
             epoch: 0,
             order: Vec::new(),
+            dormant: Vec::new(),
+            arrangement: crate::panel::order::load(),
             infos: BTreeMap::new(),
             found: Vec::new(),
             workers: BTreeMap::new(),
@@ -413,7 +837,12 @@ impl Host {
             diagnostics: Vec::new(),
             panels: BTreeMap::new(),
             bars: BTreeMap::new(),
+            cards: BTreeMap::new(),
+            dashboards: BTreeMap::new(),
+            doctor: BTreeMap::new(),
+            locks: BTreeMap::new(),
             resources: BTreeMap::new(),
+            calls: AtomicU64::new(0),
         };
         host.reload();
         host
@@ -439,19 +868,29 @@ impl Host {
 
     /// Ends every worker and reads the manifests again, off this thread.
     fn reload(&mut self) {
-        self.cancel(Place::Launcher);
+        let generation = self.cancel(Place::Launcher) - 1;
+        let _ = self.events.send(Event::Action {
+            place: Place::Launcher,
+            generation,
+            result: Err("Plugins were reloaded. Please try again; re-enter any secret fields.".into()),
+        });
         self.epoch += 1;
         for (_, worker) in std::mem::take(&mut self.workers) {
             self.retired.push(worker.stop());
         }
         self.retired.retain(|thread| !thread.is_finished());
         self.order.clear();
+        self.dormant.clear();
         self.infos.clear();
         self.found.clear();
         self.routes.clear();
         self.diagnostics.clear();
         self.panels.clear();
         self.bars.clear();
+        self.cards.clear();
+        self.dashboards.clear();
+        self.doctor.clear();
+        self.locks.clear();
         self.resources.clear();
         let epoch = self.epoch;
         let settings = self.settings.clone();
@@ -466,10 +905,20 @@ impl Host {
     pub fn handle(&mut self, event: Event) -> Changed {
         let reloaded = matches!(&event, Event::Discovered { epoch, .. } if *epoch == self.epoch);
         let routes = self.handle_inner(event);
-        Changed { routes, panels: reloaded, bar: reloaded, resources: Vec::new() }
+        Changed {
+            routes,
+            panels: reloaded,
+            bar: reloaded,
+            cards: reloaded,
+            dashboard: reloaded,
+            dashboard_plugin: None,
+            lock: reloaded,
+            resources: Vec::new(),
+        }
     }
 
-    /// A resource was read: panels are kept parsed, others as they are.
+    /// A resource was read: those of places and the bar are kept parsed,
+    /// others as they are.
     pub fn handle_resource(
         &mut self,
         epoch: u64,
@@ -488,48 +937,206 @@ impl Host {
                 return changed;
             }
         };
-        if uri == PANEL {
-            match serde_json::from_value::<crate::panel::block::Block>(value) {
-                Ok(block) => {
-                    self.panels.insert(plugin, block);
-                }
-                Err(error) => {
-                    tracing::warn!("Plugin {plugin}: invalid panel block: {error}");
-                    self.panels.remove(&plugin);
-                }
+        match Place::showing(&uri) {
+            Some(Place::Panel) => self.read_panel(plugin, value, &mut changed),
+            Some(Place::Launcher) => self.read_cards(plugin, value, &mut changed),
+            Some(Place::Lock) => self.read_lock(plugin, value, &mut changed),
+            _ if uri == BAR => self.read_bar(plugin, value, &mut changed),
+            _ if uri == DASHBOARD => self.read_dashboard(plugin, value, &mut changed),
+            _ if uri == DOCTOR => self.read_doctor(plugin, value),
+            _ => {
+                self.resources.insert((plugin.clone(), uri.clone()), value);
+                changed.resources.push((plugin, uri));
             }
-            changed.panels = true;
-        } else if uri == BAR {
-            match serde_json::from_value::<crate::panel::block::Bar>(value) {
-                Ok(bar) => {
-                    self.bars.insert(plugin, bar);
-                }
-                Err(error) => {
-                    tracing::warn!("Plugin {plugin}: invalid bar chips: {error}");
-                    self.bars.remove(&plugin);
-                }
-            }
-            changed.bar = true;
-        } else {
-            self.resources.insert((plugin.clone(), uri.clone()), value);
-            changed.resources.push((plugin, uri));
         }
         changed
     }
 
-    /// The panel blocks, highest priority first.
-    pub fn panels(&self) -> Vec<(&str, &crate::panel::block::Block)> {
-        self.order.iter().filter_map(|(plugin_id, _)| Some((plugin_id.as_str(), self.panels.get(plugin_id)?))).collect()
+    fn read_panel(&mut self, plugin: String, value: Value, changed: &mut Changed) {
+        match serde_json::from_value::<crate::panel::block::Block>(value) {
+            Ok(block) => {
+                self.panels.insert(plugin, block);
+            }
+            Err(error) => {
+                tracing::warn!("Plugin {plugin}: invalid panel block: {error}");
+                self.panels.remove(&plugin);
+            }
+        }
+        changed.panels = true;
     }
 
-    /// The bar chips of plugins with a `[bar]` block, highest priority first.
+    fn read_bar(&mut self, plugin: String, value: Value, changed: &mut Changed) {
+        match serde_json::from_value::<crate::panel::block::Bar>(value) {
+            Ok(bar) => {
+                self.bars.insert(plugin, bar);
+            }
+            Err(error) => {
+                tracing::warn!("Plugin {plugin}: invalid bar chips: {error}");
+                self.bars.remove(&plugin);
+            }
+        }
+        changed.bar = true;
+    }
+
+    fn read_cards(&mut self, plugin: String, value: Value, changed: &mut Changed) {
+        match serde_json::from_value::<crate::panel::block::Launcher>(value) {
+            Ok(mut launcher) => {
+                launcher.cards.truncate(crate::panel::block::LAUNCHER_CARDS);
+                self.cards.insert(plugin, launcher.cards);
+            }
+            Err(error) => {
+                tracing::warn!("Plugin {plugin}: invalid launcher cards: {error}");
+                self.cards.remove(&plugin);
+            }
+        }
+        changed.cards = true;
+    }
+
+    fn read_dashboard(&mut self, plugin: String, value: Value, changed: &mut Changed) {
+        match serde_json::from_value::<crate::dashboard::Items>(value) {
+            Ok(mut items) => {
+                items.limit();
+                items.seal();
+                self.dashboards.insert(plugin.clone(), items.items);
+            }
+            Err(error) => {
+                tracing::warn!("Plugin {plugin}: invalid dashboard items: {error}");
+                self.dashboards.remove(&plugin);
+            }
+        }
+        changed.dashboard = true;
+        changed.dashboard_plugin = Some(plugin);
+    }
+
+    fn read_doctor(&mut self, plugin: String, value: Value) {
+        match serde_json::from_value::<DoctorOffer>(value) {
+            Ok(offer) => {
+                self.doctor.insert(plugin, offer);
+            }
+            Err(error) => {
+                tracing::warn!("Plugin {plugin}: invalid Doctor tools: {error}");
+                self.doctor.remove(&plugin);
+            }
+        }
+    }
+
+    /// Readings for the lock screen. They are kept whatever the lock
+    /// screen shows, which leaves out what its privacy hides.
+    fn read_lock(&mut self, plugin: String, value: Value, changed: &mut Changed) {
+        match serde_json::from_value::<crate::panel::block::Lock>(value) {
+            Ok(mut lock) => {
+                lock.readings.truncate(crate::panel::block::LOCK_READINGS);
+                self.locks.insert(plugin, lock.readings);
+            }
+            Err(error) => {
+                tracing::warn!("Plugin {plugin}: invalid lock screen readings: {error}");
+                self.locks.remove(&plugin);
+            }
+        }
+        changed.lock = true;
+    }
+
+    /// Enabled plugins in the user's order, else highest priority first.
+    fn arranged(&self) -> Vec<&(String, PluginConfig)> {
+        let priority: Vec<&str> = self.order.iter().map(|(plugin_id, _)| plugin_id.as_str()).collect();
+        crate::panel::order::arrange(&priority, &self.arrangement)
+            .into_iter()
+            .filter_map(|plugin_id| self.order.iter().find(|(candidate, _)| candidate == plugin_id))
+            .collect()
+    }
+
+    /// The panel blocks, in the user's order.
+    pub fn panels(&self) -> Vec<(&str, &crate::panel::block::Block)> {
+        self.arranged()
+            .into_iter()
+            .filter_map(|(plugin_id, _)| Some((plugin_id.as_str(), self.panels.get(plugin_id)?)))
+            .collect()
+    }
+
+    /// The bar chips of plugins with a `[bar]` block, in the user's order.
     pub fn bar_chips(&self) -> Vec<(&str, &crate::panel::block::BarChip)> {
-        self.order
-            .iter()
+        self.arranged()
+            .into_iter()
             .filter(|(_, config)| config.in_bar())
             .filter_map(|(plugin_id, _)| Some((plugin_id.as_str(), self.bars.get(plugin_id)?)))
             .flat_map(|(plugin_id, bar)| bar.chips.iter().map(move |chip| (plugin_id, chip)))
             .collect()
+    }
+
+    /// The cards under the launcher, in the user's order, except of
+    /// plugins whose `[launcher]` block says `cards = false`.
+    pub fn launcher_cards(&self) -> Vec<(&str, &crate::panel::block::Card)> {
+        self.arranged()
+            .into_iter()
+            .filter(|(_, config)| config.launcher_cards())
+            .filter_map(|(plugin_id, _)| Some((plugin_id.as_str(), self.cards.get(plugin_id)?)))
+            .flat_map(|(plugin_id, cards)| cards.iter().map(move |card| (plugin_id, card)))
+            .collect()
+    }
+
+    /// The dashboard items of plugins with a `[dashboard]` block, in the
+    /// user's order.
+    pub fn dashboard_items(&self) -> Vec<(&str, &crate::dashboard::Item)> {
+        self.arranged()
+            .into_iter()
+            .filter(|(_, config)| config.on_dashboard())
+            .filter_map(|(plugin_id, _)| Some((plugin_id.as_str(), self.dashboards.get(plugin_id)?)))
+            .flat_map(|(plugin_id, items)| items.iter().map(move |item| (plugin_id, item)))
+            .collect()
+    }
+
+    /// Installed plugins that could put items on the dashboard but are
+    /// switched off there, and whether each is on otherwise.
+    pub fn dashboard_dormant(&self) -> &[(String, bool)] {
+        &self.dormant
+    }
+
+    /// The readings on the lock screen of plugins with a `[lock]` block,
+    /// in the user's order. Launcher sources never show there: a plugin
+    /// gets there only through its `tileception://lock` resource.
+    pub fn lock_readings(&self) -> Vec<&crate::panel::block::Reading> {
+        self.arranged()
+            .into_iter()
+            .filter(|(_, config)| config.on_lock_screen())
+            .filter_map(|(plugin_id, _)| self.locks.get(plugin_id))
+            .flatten()
+            .collect()
+    }
+
+    /// Puts the plugins with blocks in this order, keeping the others'
+    /// places, and saves it.
+    pub fn arrange_panels(&mut self, shown: &[&str]) {
+        let priority: Vec<&str> = self.order.iter().map(|(plugin_id, _)| plugin_id.as_str()).collect();
+        self.arrangement = crate::panel::order::rearrange(&priority, &self.arrangement, shown);
+        crate::panel::order::save(&self.arrangement);
+    }
+
+    /// The plugins offering Doctor's agent tools, in priority order.
+    pub fn doctor_plugins(&self) -> Vec<&str> {
+        self.order
+            .iter()
+            .filter(|(plugin_id, config)| {
+                config.for_doctor() && self.workers.contains_key(plugin_id) && self.doctor.contains_key(plugin_id)
+            })
+            .map(|(plugin_id, _)| plugin_id.as_str())
+            .collect()
+    }
+
+    /// The tools a plugin offers Doctor's agent, and what to tell the agent
+    /// about them; `None` when it offers none.
+    pub fn doctor_offer(&self, plugin: &str) -> Option<(Vec<Value>, Option<String>)> {
+        let (_, config) = self.order.iter().find(|(plugin_id, config)| plugin_id == plugin && config.for_doctor())?;
+        let offer = self.doctor.get(plugin).filter(|_| self.workers.contains_key(plugin))?;
+        let listed = match self.infos.get(plugin) {
+            Some(Ok(described)) => described.tools.as_slice(),
+            _ => &[],
+        };
+        Some((doctor_tools(listed, offer, config.doctor.as_ref()), offer.instructions.clone()))
+    }
+
+    /// Whether the plugin is the bundled one of that name, not a replacement.
+    pub fn bundled(&self, plugin: &str) -> bool {
+        self.order.iter().any(|(plugin_id, config)| plugin_id == plugin && crate::bundled::is_bundled(plugin, config))
     }
 
     /// A resource as last read.
@@ -547,6 +1154,9 @@ impl Host {
             Event::Discovered { epoch, plugins, diagnostics } if epoch == self.epoch => {
                 self.found = diagnostics;
                 for (plugin_id, config) in plugins {
+                    if config.dashboard.is_some() && (config.enabled == Some(false) || !config.on_dashboard()) {
+                        self.dormant.push((plugin_id.clone(), config.enabled != Some(false)));
+                    }
                     if config.enabled == Some(false) {
                         continue;
                     }
@@ -598,9 +1208,9 @@ impl Host {
                     continue;
                 }
                 Some(Ok(Described { launcher: Some(info), .. })) => info,
-                Some(Ok(Described { launcher: None, resources })) => {
+                Some(Ok(Described { launcher: None, resources, .. })) => {
                     if resources.is_empty() {
-                        diagnostics.push(format!("Plugin {plugin_id}: offers nothing Tileception uses"));
+                        diagnostics.push(format!("Plugin {plugin_id}: provides no supported capabilities"));
                     }
                     continue;
                 }
@@ -680,17 +1290,48 @@ impl Host {
     /// Calls a plugin's tool from a place; the result comes back as
     /// [`Event::Action`] with the returned number.
     pub fn tool(&self, place: Place, plugin: String, name: String, arguments: Value) -> u64 {
-        let generation = if place.cancels() {
-            self.cancel(place)
-        } else {
-            self.generations.get(place).fetch_add(1, Ordering::Relaxed) + 1
-        };
+        self.send_tool(place, plugin, name, arguments.into(), Terms::default())
+    }
+
+    /// Calls a tool for a launcher prompt: within `timeout`, and when
+    /// cancelled the plugin is told so but not waited for.
+    pub fn prompt_tool(&self, plugin: String, name: String, arguments: Arguments, timeout: Duration) -> u64 {
+        let terms = Terms { timeout, forget: true, secret: false };
+        self.send_tool(Place::Launcher, plugin, name, arguments, terms)
+    }
+
+    /// A number for a call that is never cancelled, for [`Host::tool_as`].
+    pub fn call_number(&self) -> u64 {
+        self.calls.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Calls a tool from a place that never cancels, under a number from
+    /// [`Host::call_number`]: [`Event::Action`] comes back with it.
+    pub fn tool_as(&self, place: Place, number: u64, plugin: String, name: String, arguments: Value) {
+        debug_assert!(!place.cancels());
+        self.dispatch(place, number, plugin, name, arguments.into(), Terms::default());
+    }
+
+    fn send_tool(&self, place: Place, plugin: String, name: String, arguments: Arguments, terms: Terms) -> u64 {
+        let generation = if place.cancels() { self.cancel(place) } else { self.call_number() };
+        self.dispatch(place, generation, plugin, name, arguments, terms);
+        generation
+    }
+
+    fn dispatch(
+        &self,
+        place: Place,
+        generation: u64,
+        plugin: String,
+        name: String,
+        arguments: Arguments,
+        terms: Terms,
+    ) {
         if let Some(worker) = self.workers.get(&plugin) {
-            worker.send(Request::Tool { place, generation, name, arguments });
+            worker.send(Request::Tool { place, generation, name, arguments, terms });
         } else {
             let _ = self.events.send(Event::Action { place, generation, result: Err("Plugin is unavailable".into()) });
         }
-        generation
     }
 }
 
@@ -702,6 +1343,144 @@ fn route_for<'a>(routes: &'a [Route], text: &str) -> Option<(&'a Route, &'a str)
             rest.starts_with(char::is_whitespace).then_some((route, prefix.as_str()))
         })
     })
+}
+
+/// `tileception msg plugin add [--id <id>] [--bar] <command> [args...]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Add {
+    /// Given with `--id`; otherwise made from the command.
+    pub plugin_id: Option<String>,
+    /// Writes a `[bar]` block, so the plugin's chips show.
+    pub bar: bool,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+/// Plugin ids that commands or the launcher use for something else.
+const RESERVED: [&str; 2] = ["add", "plugins"];
+
+/// Commands that run a script or package: its name is the plugin's.
+const RUNNERS: [&str; 12] =
+    ["python", "python3", "node", "sh", "bash", "perl", "ruby", "deno", "bun", "npx", "uv", "uvx"];
+
+/// Runners whose subcommand comes before the script or package:
+/// `deno run`, `bun x`, `uv run`, `npx exec`.
+const SUBCOMMAND_RUNNERS: [&str; 5] = ["deno", "bun", "npx", "uv", "uvx"];
+const SUBCOMMANDS: [&str; 3] = ["run", "x", "exec"];
+
+/// A name with an extension that is not a version number: `weather.py`.
+fn has_extension(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty() && !extension.is_empty() && !extension.chars().all(|character| character.is_ascii_digit())
+    })
+}
+
+/// The script or package a runner runs: the first word that looks like a
+/// path or has an extension, or else the first that is not an option or
+/// a subcommand. Options can take values (`python3 -W ignore x.py`), so
+/// the first plain word is only the fallback.
+fn runner_target<'a>(runner: &str, args: &'a [String]) -> Option<&'a str> {
+    let subcommands: &[&str] = if SUBCOMMAND_RUNNERS.contains(&runner) { &SUBCOMMANDS } else { &[] };
+    let words: Vec<&str> =
+        args.iter().map(String::as_str).filter(|word| !word.starts_with('-') && !subcommands.contains(word)).collect();
+    let base = |word: &'a str| word.rsplit('/').next().unwrap_or(word);
+    words.iter().copied().find(|word| word.contains('/') || has_extension(base(word))).or(words.first().copied())
+}
+
+impl Add {
+    /// The words after `plugin add`; option words come before the command.
+    pub fn parse(args: &[&str]) -> Result<Self, String> {
+        const USAGE: &str = "plugin add needs a command: plugin add [--id <id>] [--bar] <command> [args...]";
+        let mut add = Self { plugin_id: None, bar: false, command: String::new(), args: Vec::new() };
+        let mut words = args.iter();
+        while let Some(word) = words.next() {
+            match *word {
+                "--id" => add.plugin_id = Some(words.next().ok_or("--id needs a plugin id")?.to_string()),
+                "--bar" => add.bar = true,
+                command => {
+                    add.command = command.to_string();
+                    add.args = words.map(ToString::to_string).collect();
+                    return Ok(add);
+                }
+            }
+        }
+        Err(USAGE.into())
+    }
+}
+
+/// Lowercase letters, digits, `-` and `_`, as manifest filenames are.
+fn valid_id(plugin_id: &str) -> bool {
+    !plugin_id.is_empty()
+        && plugin_id
+            .chars()
+            .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || "-_".contains(character))
+}
+
+/// The plugin's id from its executable's name, without an extension or a
+/// `tileception-` prefix; for an interpreter or package runner, from the
+/// script or package it runs. Plugins do not report an id of their own
+/// (MCP's `serverInfo.name` is a display name), and starting one just to
+/// ask would run it before it is set up.
+fn id_for(command: &str, args: &[String]) -> Option<String> {
+    let base = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    let mut name = base(command);
+    if RUNNERS.contains(&name.as_str()) {
+        name = base(runner_target(&name, args)?);
+        // A package's version: some-server@1.2.
+        if let Some((package, _)) = name.split_once('@').filter(|(package, _)| !package.is_empty()) {
+            name = package.to_string();
+        }
+    }
+    if has_extension(&name)
+        && let Some((stem, _)) = name.rsplit_once('.')
+    {
+        name = stem.to_string();
+    }
+    let name = name.strip_prefix("tileception-").unwrap_or(&name).to_ascii_lowercase();
+    let mut plugin_id = String::new();
+    for character in name.chars() {
+        let character = if character.is_ascii_alphanumeric() || character == '_' { character } else { '-' };
+        if !(character == '-' && plugin_id.ends_with('-')) {
+            plugin_id.push(character);
+        }
+    }
+    let plugin_id = plugin_id.trim_matches('-').to_string();
+    valid_id(&plugin_id).then_some(plugin_id)
+}
+
+/// A runner's script given as a relative path that does not exist from
+/// the compositor's folder, where the plugin starts: the user typed it
+/// from somewhere else. Packages, URLs and `npm:` specifiers are not
+/// files and are left alone.
+fn missing_script<'a>(command: &str, args: &'a [String]) -> Option<&'a str> {
+    let runner = command.rsplit('/').next().unwrap_or(command);
+    if !RUNNERS.contains(&runner) || ["npx", "uvx"].contains(&runner) {
+        return None;
+    }
+    // `python3 -m package.module` runs a module, not a file.
+    if runner.starts_with("python") && args.iter().any(|arg| arg == "-m") {
+        return None;
+    }
+    let file_like = |word: &str| word.contains('/') || has_extension(word.rsplit('/').next().unwrap_or(word));
+    let found = |word: &str| word.starts_with('/') || word.contains(':') || std::path::Path::new(word).exists();
+    let script = runner_target(runner, args)?;
+    // An option's value can look like a path too (`node -r dotenv/config
+    // /p/server.js`): refuse only when no such word is one that is found.
+    let any_found = args.iter().any(|arg| !arg.starts_with('-') && file_like(arg) && found(arg));
+    (file_like(script) && !found(script) && !any_found).then_some(script)
+}
+
+/// An executable file, or a command found on PATH.
+fn on_path(command: &str) -> bool {
+    let executable = |path: &std::path::Path| {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata().is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    };
+    if command.contains('/') {
+        return executable(std::path::Path::new(command));
+    }
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
+    std::env::split_paths(&path).any(|directory| executable(&directory.join(command)))
 }
 
 impl Drop for Host {
@@ -739,6 +1518,7 @@ impl Tileception {
         settings.bundled = crate::bundled::Options {
             home: home.enabled.then(|| home.devices.clone()),
             bluetooth_no_reconnect: !self.config.file.bluetooth.reconnect,
+            timers_unsaved: self.nested || self.headless.is_some(),
         };
         settings
     }
@@ -756,6 +1536,56 @@ impl Tileception {
         let plugins = self.plugins.as_mut().ok_or("Plugin host is not running")?;
         plugins.reload();
         Ok(())
+    }
+
+    /// `tileception msg plugin add`: writes `[plugins.<id>]` to config.toml;
+    /// the config watcher reloads it, which starts the plugin.
+    pub(crate) fn add_plugin(&mut self, add: Add) -> Result<String, String> {
+        let Add { plugin_id, bar, command, args } = add;
+        if command.contains('/') && !command.starts_with('/') {
+            return Err(format!("{command} is a relative path; give the plugin's absolute path"));
+        }
+        if !on_path(&command) {
+            return Err(format!("{command} is not an executable file or a command on PATH"));
+        }
+        if let Some(script) = missing_script(&command, &args) {
+            return Err(format!(
+                "{script} is a relative path and could not be found; provide the script's absolute path"
+            ));
+        }
+        let plugin_id = match plugin_id {
+            Some(plugin_id) => plugin_id,
+            None => id_for(&command, &args)
+                .ok_or_else(|| format!("cannot derive a plugin ID from {command}; specify one with --id"))?,
+        };
+        if !valid_id(&plugin_id) {
+            return Err(format!("{plugin_id:?} is not a plugin id: use lowercase letters, digits, - and _"));
+        }
+        if crate::bundled::IDS.contains(&plugin_id.as_str()) || RESERVED.contains(&plugin_id.as_str()) {
+            return Err(format!("{plugin_id} is a built-in name; choose another id with --id"));
+        }
+        let (installed, _) = discover(self.plugin_settings());
+        for (other, config) in &installed {
+            let same_command = config.command.as_deref() == Some(command.as_str())
+                && config.args.as_deref().unwrap_or_default() == args.as_slice();
+            if same_command {
+                return Err(format!("this command is already set up as plugin {other}"));
+            }
+            if *other == plugin_id && !self.config.file.plugins.contains_key(&plugin_id) {
+                return Err(format!(
+                    "a plugin manifest already uses the id {plugin_id}; choose another id with --id, \
+                     or configure that plugin in [plugins.{plugin_id}]"
+                ));
+            }
+        }
+        let path = crate::config::path();
+        crate::config_edit::add_plugin(&path, &plugin_id, &command, &args, bar)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(format!(
+            "Added [plugins.{plugin_id}] to {}; it starts when the config reloads. \
+             Type plugins in the launcher to check it.\n",
+            path.display()
+        ))
     }
 
     pub fn stop_plugins(&mut self) {
@@ -789,6 +1619,8 @@ impl Tileception {
             Event::Action { place: Place::Command, generation, result } => {
                 self.plugin_command_reply(generation, result)
             }
+            Event::DashboardClient { plugin, stream } => self.dashboard_client(plugin, stream),
+            Event::Action { place: Place::Doctor, generation, result } => self.doctor_tool_answered(generation, result),
             Event::Resource { epoch, plugin, uri, result } => {
                 let Some(plugins) = &mut self.plugins else { return };
                 let changed = plugins.handle_resource(epoch, plugin, uri, result);
@@ -831,7 +1663,10 @@ impl Tileception {
         if changed.panels {
             self.panel_changed();
         }
-        if changed.bar {
+        if changed.dashboard {
+            self.dashboard_changed(changed.dashboard_plugin.as_deref());
+        }
+        if changed.bar || (changed.cards && self.launcher.open) || (changed.lock && self.draws_lock_screen()) {
             self.schedule_render();
         }
         if !changed.resources.is_empty() && self.settings.open {
@@ -854,6 +1689,8 @@ struct Source {
     resources: Vec<String>,
     /// Resources the plugin said changed, not yet read again.
     dirty: std::collections::BTreeSet<String>,
+    /// Where a dashboard connection goes as soon as the plugin starts.
+    events: Option<channel::Sender<Event>>,
 }
 
 /// A worker: describe the plugin, then serve requests, read changed
@@ -909,8 +1746,14 @@ impl Source {
                 return Err("Plugin is restarting; try again shortly".into());
             }
             let environment = self.environment.read().expect("plugin environment lock").clone();
-            self.session =
-                Some(Session::start(&self.name, &self.config, self.stopping.clone(), &environment, self.wake.clone())?);
+            self.session = Some(Session::start(
+                &self.name,
+                &self.config,
+                self.stopping.clone(),
+                &environment,
+                self.wake.clone(),
+                self.events.as_ref(),
+            )?);
         }
         self.session.as_mut().ok_or_else(|| "Plugin failed to start".into())
     }
@@ -923,14 +1766,15 @@ impl Source {
         let has_launcher =
             tools["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "launcher_info"));
         let launcher = if has_launcher {
-            let value = session.tool("launcher_info", json!({}), None)?;
+            let value = session.tool("launcher_info", json!({}).into(), None, Terms::default())?;
             Some(serde_json::from_value::<Info>(value).map_err(|error| PluginError::Tool(error.to_string()))?)
         } else {
             None
         };
         let resources = session.subscribe_all()?;
         self.resources = resources.clone();
-        Ok(Described { launcher, resources })
+        let tools = tools["tools"].as_array().cloned().unwrap_or_default();
+        Ok(Described { launcher, resources, tools })
     }
 
     /// Reads every subscribed resource.
@@ -997,30 +1841,36 @@ impl Source {
                     result,
                 })
             }
-            Request::Tool { place, generation, name, arguments } if !place.cancels() => {
-                let result = self.call(&name, arguments, None);
+            Request::Tool { place, generation, name, arguments, terms } if !place.cancels() => {
+                let result = self.call(&name, arguments, None, terms);
                 Some(Event::Action { place, generation, result })
             }
-            Request::Tool { place, generation, name, arguments } => {
+            Request::Tool { place, generation, name, arguments, terms } => {
                 let current = generations.get(place);
                 if current.load(Ordering::Relaxed) != generation {
                     return None;
                 }
-                let result = self.invoke(&name, arguments, current, generation);
+                let result = self.call(&name, arguments, Some((current, generation)), terms);
                 (current.load(Ordering::Relaxed) == generation).then_some(Event::Action { place, generation, result })
             }
         }
     }
 
     fn invoke(&mut self, name: &str, arguments: Value, current: &AtomicU64, generation: u64) -> Result<Value, String> {
-        self.call(name, arguments, Some((current, generation)))
+        self.call(name, arguments.into(), Some((current, generation)), Terms::default())
     }
 
-    fn call(&mut self, name: &str, arguments: Value, cancel: Option<(&AtomicU64, u64)>) -> Result<Value, String> {
+    fn call(
+        &mut self,
+        name: &str,
+        arguments: Arguments,
+        cancel: Option<(&AtomicU64, u64)>,
+        terms: Terms,
+    ) -> Result<Value, String> {
         if Instant::now() < self.retry_after {
             return Err("Plugin is restarting; try again shortly".into());
         }
-        let result = self.connect().and_then(|session| session.tool(name, arguments, cancel));
+        let result = self.connect().and_then(|session| session.tool(name, arguments, cancel, terms));
         if matches!(result, Err(PluginError::Transport(_))) {
             self.lost();
         }
@@ -1255,6 +2105,7 @@ impl Session {
         stopping: Arc<AtomicBool>,
         environment: &Environment,
         wake: Arc<UnixDatagram>,
+        events: Option<&channel::Sender<Event>>,
     ) -> Result<Self, PluginError> {
         let command =
             config.command.as_deref().filter(|command| !command.is_empty()).ok_or("Missing executable command")?;
@@ -1269,8 +2120,34 @@ impl Session {
                 }
             }
         }
+        let args = config.args.as_deref().unwrap_or_default();
+        if config.confined() {
+            let path = environment.iter().rev().find(|(key, _)| key == "PATH").and_then(|(_, value)| value.as_deref());
+            crate::confine::Allowance::for_plugin(name, command, args, path.map(std::ffi::OsStr::new))
+                .apply(&mut process)
+                .map_err(|error| format!("Plugin {name} requires sandboxing: {error}"))?;
+        }
+        // Its own Wayland connection, for drawing on the dashboard only.
+        let mut dashboard = None;
+        if config.draws_surfaces() {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(|error| error.to_string())?;
+            let descriptor = theirs.as_raw_fd();
+            process.env("WAYLAND_SOCKET", descriptor.to_string());
+            #[allow(unsafe_code, reason = "the plugin inherits its end of the dashboard connection")]
+            // SAFETY: only async-signal-safe fcntl runs between fork and exec,
+            // on a descriptor this process owns until the child has started.
+            unsafe {
+                process.pre_exec(move || {
+                    if libc::fcntl(descriptor, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            dashboard = Some((ours, theirs));
+        }
         let mut child = process
-            .args(config.args.as_deref().unwrap_or_default())
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1280,6 +2157,14 @@ impl Session {
         let input = child.stdin.take().ok_or("Missing plugin stdin")?;
         let output = child.stdout.take().ok_or("Missing plugin stdout")?;
         let stderr = child.stderr.take().ok_or("Missing plugin stderr")?;
+        // Our end joins the dashboard's display before the plugin is asked
+        // anything, so it may connect first; closing our copy of its end
+        // leaves the plugin's the only one.
+        if let Some((ours, _theirs)) = dashboard
+            && let Some(events) = events
+        {
+            let _ = events.send(Event::DashboardClient { plugin: name.to_string(), stream: ours });
+        }
         let name = name.to_string();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stderr);
@@ -1337,7 +2222,11 @@ impl Session {
         if initialized["protocolVersion"] != "2025-06-18" || !initialized["capabilities"]["tools"].is_object() {
             return Err("Plugin must support MCP 2025-06-18 tools".into());
         }
-        session.write(json!({"jsonrpc":"2.0","method":"notifications/initialized"}), Instant::now() + TIMEOUT, None)?;
+        session.write(
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            Instant::now() + TIMEOUT,
+            None,
+        )?;
         session.capabilities = initialized["capabilities"].clone();
         Ok(session)
     }
@@ -1376,13 +2265,43 @@ impl Session {
         serde_json::from_str(text).map_err(|error| PluginError::Tool(format!("{uri}: {error}")))
     }
 
-    fn tool(&mut self, name: &str, arguments: Value, cancel: Option<(&AtomicU64, u64)>) -> Result<Value, PluginError> {
-        let result = self.request("tools/call", json!({ "name": name, "arguments": arguments }), cancel)?;
+    fn tool(
+        &mut self,
+        name: &str,
+        mut arguments: Arguments,
+        cancel: Option<(&AtomicU64, u64)>,
+        terms: Terms,
+    ) -> Result<Value, PluginError> {
+        // Moved, not copied as `json!` would, so a secret has one copy.
+        let mut params = serde_json::Map::new();
+        params.insert("name".into(), name.into());
+        params.insert("arguments".into(), std::mem::take(&mut arguments.value));
+        let terms = Terms { secret: arguments.secret, ..terms };
+        let result = self.request_with("tools/call", Value::Object(params), cancel, terms)?;
         tool_result(result)
     }
 
-    fn write(&mut self, value: Value, deadline: Instant, cancel: Option<(&AtomicU64, u64)>) -> Result<(), PluginError> {
-        let mut bytes = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
+    fn write(
+        &mut self,
+        value: &Value,
+        deadline: Instant,
+        cancel: Option<(&AtomicU64, u64)>,
+    ) -> Result<(), PluginError> {
+        self.write_with(value, deadline, cancel, false)
+    }
+
+    /// Writes one message. A secret one is serialized into a buffer of the
+    /// exact size, so growing it leaves no copies behind, and wiped after.
+    fn write_with(
+        &mut self,
+        value: &Value,
+        deadline: Instant,
+        cancel: Option<(&AtomicU64, u64)>,
+        secret: bool,
+    ) -> Result<(), PluginError> {
+        let capacity = if secret { serialized_len(value)? + 1 } else { 0 };
+        let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
+        serde_json::to_writer(&mut *bytes, value).map_err(|error| error.to_string())?;
         if bytes.len() > LIMIT {
             return Err("Plugin request exceeds 1 MiB".into());
         }
@@ -1411,12 +2330,45 @@ impl Session {
         params: Value,
         cancel: Option<(&AtomicU64, u64)>,
     ) -> Result<Value, PluginError> {
+        self.request_with(method, params, cancel, Terms::default())
+    }
+
+    fn request_with(
+        &mut self,
+        method: &str,
+        params: Value,
+        cancel: Option<(&AtomicU64, u64)>,
+        terms: Terms,
+    ) -> Result<Value, PluginError> {
+        self.exchange(method, params, cancel, terms).map_err(|error| match error {
+            PluginError::Transport(message) if message == TIMED_OUT => {
+                format!("Plugin timed out after {} seconds", terms.timeout.as_secs()).into()
+            }
+            error => error,
+        })
+    }
+
+    fn exchange(
+        &mut self,
+        method: &str,
+        params: Value,
+        cancel: Option<(&AtomicU64, u64)>,
+        terms: Terms,
+    ) -> Result<Value, PluginError> {
         self.next_id += 1;
         let request_id = self.next_id;
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + terms.timeout;
+        let mut message = serde_json::Map::new();
+        message.insert("jsonrpc".into(), "2.0".into());
+        message.insert("id".into(), request_id.into());
+        message.insert("method".into(), method.into());
+        message.insert("params".into(), params);
+        // Wiped when it goes, if secret, whichever way this ends.
+        let message = Arguments { value: Value::Object(message), secret: terms.secret };
         check(deadline, cancel)?;
         // Finish the frame before observing cancellation so the stream stays valid.
-        self.write(json!({ "jsonrpc": "2.0", "id": request_id, "method": method, "params": params }), deadline, None)?;
+        self.write_with(&message.value, deadline, None, terms.secret)?;
+        drop(message);
         loop {
             if self.stopping.load(Ordering::Relaxed) {
                 return Err("Plugin host is stopping".into());
@@ -1424,7 +2376,7 @@ impl Session {
             if let Err(error) = check(deadline, cancel) {
                 if error == PluginError::Cancelled {
                     self.write(
-                        json!({
+                        &json!({
                             "jsonrpc": "2.0",
                             "method": "notifications/cancelled",
                             "params": { "requestId": request_id, "reason": error.to_string() }
@@ -1432,7 +2384,9 @@ impl Session {
                         deadline,
                         None,
                     )?;
-                    self.cancelled.insert(request_id, deadline);
+                    if !terms.forget {
+                        self.cancelled.insert(request_id, deadline);
+                    }
                 }
                 return Err(error);
             }
@@ -1505,7 +2459,7 @@ impl Session {
                     "error": { "code": -32601, "message": "Unsupported client method" }
                 })
             };
-            self.write(response, deadline, None)?;
+            self.write(&response, deadline, None)?;
         } else if let Some(method) = method.as_str()
             && self.notifications.len() < NOTIFICATIONS
         {
@@ -1553,7 +2507,10 @@ impl Session {
             let remaining = deadline.saturating_duration_since(Instant::now());
             i32::try_from(remaining.as_millis().saturating_add(1)).unwrap_or(i32::MAX)
         });
-        self.poll(self.output.as_raw_fd(), libc::POLLIN, timeout)?;
+        // A message read along with the last answer is already here.
+        if !self.buffered.contains(&b'\n') {
+            self.poll(self.output.as_raw_fd(), libc::POLLIN, timeout)?;
+        }
         let closed = self.fill().err();
         while let Some(message) = self.next_message()? {
             if !self.unsolicited(&message, Instant::now() + TIMEOUT)?
@@ -1577,9 +2534,29 @@ fn check(deadline: Instant, cancel: Option<(&AtomicU64, u64)>) -> Result<(), Plu
         return Err(PluginError::Cancelled);
     }
     if Instant::now() >= deadline {
-        return Err("Plugin timed out after 3 seconds".into());
+        return Err(TIMED_OUT.into());
     }
     Ok(())
+}
+
+/// What [`check`] says when time is up; [`Session::request_with`] adds how long.
+const TIMED_OUT: &str = "Plugin timed out";
+
+/// How many bytes a value serializes to.
+fn serialized_len(value: &Value) -> Result<usize, PluginError> {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_err(|error| error.to_string())?;
+    Ok(count.0)
 }
 
 impl Drop for Session {
@@ -1602,6 +2579,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plugin_ids_come_from_the_command() {
+        let derive =
+            |command: &str, args: &[&str]| id_for(command, &args.iter().map(ToString::to_string).collect::<Vec<_>>());
+        assert_eq!(derive("/usr/bin/weather", &[]).as_deref(), Some("weather"));
+        assert_eq!(derive("/opt/bin/tileception-launcher-example", &["--stdio"]).as_deref(), Some("launcher-example"));
+        assert_eq!(derive("python3", &["-u", "/home/me/My Block.py"]).as_deref(), Some("my-block"));
+        assert_eq!(derive("npx", &["-y", "@acme/notes-server@1.2"]).as_deref(), Some("notes-server"));
+        assert_eq!(derive("/usr/bin/Calendar_Sync.sh", &[]).as_deref(), Some("calendar_sync"));
+        assert_eq!(derive("python3", &[]), None);
+        assert_eq!(derive("deno", &["run", "-A", "/p/weather.ts"]).as_deref(), Some("weather"));
+        assert_eq!(derive("/usr/bin/bun", &["run", "/p/lamps.ts"]).as_deref(), Some("lamps"));
+        assert_eq!(derive("bun", &["x", "cowsay-server"]).as_deref(), Some("cowsay-server"));
+        assert_eq!(derive("uv", &["run", "--with", "httpx", "/p/feeds.py"]).as_deref(), Some("feeds"));
+        assert_eq!(derive("python3", &["-W", "ignore", "x.py"]).as_deref(), Some("x"));
+        assert_eq!(derive("python3", &["x"]).as_deref(), Some("x"));
+        assert_eq!(derive("/usr/bin/ü.ï", &[]), None);
+    }
+
+    #[test]
+    fn a_relative_script_must_exist_for_the_compositor() {
+        let missing = |command: &str, args: &[&str]| {
+            missing_script(command, &args.iter().map(ToString::to_string).collect::<Vec<_>>()).map(str::to_string)
+        };
+        assert_eq!(
+            missing("python3", &["weather-that-is-not-here.py"]).as_deref(),
+            Some("weather-that-is-not-here.py")
+        );
+        assert_eq!(missing("deno", &["run", "-A", "nowhere/lamps.ts"]).as_deref(), Some("nowhere/lamps.ts"));
+        assert_eq!(missing("python3", &["/abs/weather.py"]), None);
+        assert_eq!(missing("python3", &["Cargo.toml"]), None, "exists in the test's folder");
+        assert_eq!(missing("npx", &["-y", "@acme/notes-server"]), None);
+        assert_eq!(missing("deno", &["run", "jsr:@acme/notes.ts"]), None);
+        assert_eq!(missing("/usr/bin/weather", &["config.json"]), None);
+        // A module, and an option's value that looks like a path.
+        assert_eq!(missing("python3", &["-m", "weather.plugin"]), None);
+        assert_eq!(missing("node", &["-r", "dotenv/config", "/p/server.js"]), None);
+        assert_eq!(missing("node", &["-r", "dotenv/config", "server-not-here.js"]).as_deref(), Some("dotenv/config"));
+    }
+
+    #[test]
+    fn plugin_add_takes_options_before_the_command() {
+        assert_eq!(
+            Add::parse(&["--bar", "--id", "blocks", "python3", "block.py", "--id", "x"]),
+            Ok(Add {
+                plugin_id: Some("blocks".into()),
+                bar: true,
+                command: "python3".into(),
+                args: vec!["block.py".into(), "--id".into(), "x".into()],
+            })
+        );
+        assert!(Add::parse(&[]).is_err());
+        assert!(Add::parse(&["--bar"]).is_err());
+        assert!(Add::parse(&["--id"]).is_err());
+        assert!(valid_id("my-plugin_2"));
+        assert!(!valid_id("My plugin"));
+        assert!(!valid_id(""));
+    }
+
+    #[test]
     fn skips_invalid_rows_and_actions_independently() {
         let rows = parse_rows(json!({ "rows": [
             { "title": "First", "actions": [
@@ -1617,8 +2653,56 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].title, "First");
         assert_eq!(rows[0].actions.len(), 1);
-        assert_eq!(rows[0].actions[0].kind, ActionKind::Copy { text: "hello".into() });
+        assert_eq!(rows[0].actions[0].kind, ActionKind::Copy { text: "hello".into(), sensitive: false });
         assert_eq!(rows[1].title, "Last");
+    }
+
+    #[test]
+    fn prompts_are_checked_and_bad_ones_skipped() {
+        let prompt = |steps: Value| json!({ "title": "Prompt", "type": "prompt", "prompt": { "title": "Unlock", "steps": steps } });
+        let wait = json!({ "id": "key", "kind": "wait", "text": "Touch your security key", "tool": "unlock_key",
+            "timeout": 90, "alternate": { "title": "Use passphrase instead", "step": "password" } });
+        let fields = json!({ "id": "password", "kind": "fields", "submit": "Unlock", "tool": "unlock_password",
+            "fields": [{ "name": "passphrase", "label": "Passphrase", "secret": true }] });
+        let rows = parse_rows(json!({ "rows": [{ "title": "Vault", "actions": [
+            prompt(json!([wait, fields])),
+            // The alternate goes nowhere.
+            prompt(json!([wait])),
+            prompt(json!([fields, fields])),
+            prompt(json!([])),
+            prompt(json!([{ "id": "empty", "kind": "fields", "tool": "t", "fields": [] }])),
+            prompt(json!([{ "id": "many", "kind": "fields", "tool": "t",
+                "fields": (0..5).map(|index| json!({ "name": format!("f{index}") })).collect::<Vec<_>>() }])),
+            prompt(json!([{ "id": "odd", "kind": "dance", "tool": "t" }])),
+            prompt(json!([{ "id": "leak", "kind": "fields", "tool": "t",
+                "fields": [{ "name": "key", "secret": true, "value": "hunter2" }] }])),
+            prompt(json!((0..9).map(|index| json!({ "id": format!("s{index}"), "kind": "wait", "tool": "t" })).collect::<Vec<_>>())),
+            { "title": "Copy code", "type": "copy", "text": "123456", "sensitive": true }
+        ] }] }))
+        .unwrap();
+        let actions = &rows[0].actions;
+        assert_eq!(actions.len(), 2);
+        let ActionKind::Prompt { prompt } = &actions[0].kind else { panic!("a prompt") };
+        assert_eq!(prompt.steps.len(), 2);
+        assert_eq!(prompt.step_index("password"), Some(1));
+        assert_eq!(prompt.steps[0].kind, StepKind::Wait);
+        assert_eq!(prompt.steps[0].timeout(), Duration::from_secs(60), "clamped");
+        assert_eq!(prompt.steps[1].timeout(), TIMEOUT);
+        let StepKind::Fields { fields, submit } = &prompt.steps[1].kind else { panic!("fields") };
+        assert!(fields[0].secret);
+        assert!(fields[0].value.is_empty());
+        assert_eq!(submit.as_deref(), Some("Unlock"));
+        assert_eq!(actions[1].kind, ActionKind::Copy { text: "123456".into(), sensitive: true });
+        assert!(!actions[0].kind.after_prompt() && actions[1].kind.after_prompt());
+    }
+
+    #[test]
+    fn secret_arguments_are_wiped() {
+        let mut value = json!({ "passphrase": "hunter2", "nested": ["one", { "two": "2" }], "count": 3 });
+        wipe(&mut value);
+        assert_eq!(value, json!({ "passphrase": "", "nested": ["", { "two": "" }], "count": 3 }));
+        let message = json!({ "jsonrpc": "2.0", "params": { "text": "caf\u{e9} \"quoted\"" } });
+        assert_eq!(serialized_len(&message), Ok(serde_json::to_vec(&message).unwrap().len()));
     }
 
     #[test]
@@ -1678,6 +2762,201 @@ mod tests {
         assert!(manifest.in_bar());
         overlay(&mut manifest, settings.plugins["hidden"].clone());
         assert!(!manifest.in_bar());
+    }
+
+    #[test]
+    fn dashboard_items_and_surfaces_are_opt_in() {
+        let file: crate::config::ConfigFile = toml::from_str(
+            r#"
+            [plugins.plain]
+            command = "plain"
+
+            [plugins.cards]
+            command = "cards"
+            [plugins.cards.dashboard]
+
+            [plugins.lamp]
+            command = "lamp"
+            [plugins.lamp.dashboard]
+            surface = true
+
+            [plugins.off.dashboard]
+            enabled = false
+            "#,
+        )
+        .unwrap();
+        let settings = Settings::new(&file.plugins, &file.launcher);
+        assert!(!settings.plugins["plain"].on_dashboard());
+        assert!(settings.plugins["cards"].on_dashboard() && !settings.plugins["cards"].draws_surfaces());
+        assert!(settings.plugins["lamp"].draws_surfaces());
+        // Switched off in the config: no items and no connection either.
+        let dashboard = DashboardOptions { surface: Some(true), ..DashboardOptions::default() };
+        let mut manifest = PluginConfig { dashboard: Some(dashboard), ..PluginConfig::default() };
+        assert!(manifest.draws_surfaces());
+        overlay(&mut manifest, settings.plugins["off"].clone());
+        assert!(!manifest.on_dashboard() && !manifest.draws_surfaces());
+    }
+
+    #[test]
+    fn confinement_is_opt_in_and_the_config_decides() {
+        let file: crate::config::ConfigFile = toml::from_str(
+            r#"
+            [plugins.plain.dashboard]
+
+            [plugins.boxed.dashboard]
+            confined = true
+
+            [plugins.trusted.dashboard]
+            confined = false
+
+            [plugins.hidden.dashboard]
+            enabled = false
+            "#,
+        )
+        .unwrap();
+        let settings = Settings::new(&file.plugins, &file.launcher);
+        assert!(!settings.plugins["plain"].confined());
+        assert!(settings.plugins["boxed"].confined());
+        let asks = || PluginConfig {
+            dashboard: Some(DashboardOptions { confined: Some(true), ..DashboardOptions::default() }),
+            ..PluginConfig::default()
+        };
+        // A manifest that asks stays confined under a config that says
+        // nothing about it, also with its dashboard items switched off.
+        let mut manifest = asks();
+        overlay(&mut manifest, settings.plugins["plain"].clone());
+        assert!(manifest.confined());
+        let mut manifest = asks();
+        overlay(&mut manifest, settings.plugins["hidden"].clone());
+        assert!(manifest.confined() && !manifest.on_dashboard());
+        // The user may lift it, or confine a plugin that did not ask.
+        let mut manifest = asks();
+        overlay(&mut manifest, settings.plugins["trusted"].clone());
+        assert!(!manifest.confined());
+        let mut manifest = PluginConfig::default();
+        overlay(&mut manifest, settings.plugins["boxed"].clone());
+        assert!(manifest.confined());
+    }
+
+    #[test]
+    fn launcher_cards_show_unless_switched_off() {
+        let file: crate::config::ConfigFile = toml::from_str(
+            r#"
+            [plugins.plain]
+            command = "plain"
+
+            [plugins.hidden.launcher]
+            cards = false
+            "#,
+        )
+        .unwrap();
+        let settings = Settings::new(&file.plugins, &file.launcher);
+        assert!(settings.plugins["plain"].launcher_cards());
+        assert!(!settings.plugins["hidden"].launcher_cards());
+        // A manifest's prefixes stay when the config only hides its cards.
+        let launcher = LauncherOptions { prefixes: Some(vec!["t".into()]), cards: None };
+        let mut manifest = PluginConfig { launcher: Some(launcher), ..PluginConfig::default() };
+        assert!(manifest.launcher_cards());
+        overlay(&mut manifest, settings.plugins["hidden"].clone());
+        assert!(!manifest.launcher_cards());
+        assert_eq!(manifest.launcher.unwrap().prefixes, Some(vec!["t".into()]));
+    }
+
+    #[test]
+    fn doctor_gets_the_offered_tools_unless_switched_off() {
+        let file: crate::config::ConfigFile = toml::from_str(
+            r#"
+            [plugins.plain]
+            command = "plain"
+
+            [plugins.off.doctor]
+            enabled = false
+
+            [plugins.narrow.doctor]
+            tools = ["status"]
+            "#,
+        )
+        .unwrap();
+        let settings = Settings::new(&file.plugins, &file.launcher);
+        assert!(settings.plugins["plain"].for_doctor() && settings.plugins["narrow"].for_doctor());
+        assert!(!settings.plugins["off"].for_doctor());
+        // The config narrows a manifest's block without switching it off.
+        let mut manifest = PluginConfig { doctor: Some(DoctorOptions::default()), ..PluginConfig::default() };
+        overlay(&mut manifest, settings.plugins["narrow"].clone());
+        assert!(manifest.for_doctor());
+        assert_eq!(manifest.doctor.as_ref().unwrap().tools, Some(vec!["status".into()]));
+        overlay(&mut manifest, settings.plugins["off"].clone());
+        assert!(!manifest.for_doctor());
+        assert_eq!(manifest.doctor.as_ref().unwrap().tools, Some(vec!["status".into()]));
+
+        let listed = [
+            json!({ "name": "launcher_search", "inputSchema": { "type": "object" } }),
+            json!({ "name": "status", "annotations": { "readOnlyHint": true }, "outputSchema": { "type": "object" } }),
+            json!({ "name": "toggle", "inputSchema": { "type": "object" } }),
+            json!({ "title": "nameless" }),
+        ];
+        let offer: DoctorOffer =
+            serde_json::from_value(json!({ "tools": ["status", "toggle", "missing"], "instructions": "Lights" }))
+                .unwrap();
+        let names = |tools: Vec<Value>| tools.iter().map(|tool| tool["name"].clone()).collect::<Vec<_>>();
+        // Only what the plugin offers Doctor, never its launcher's tools.
+        let offered = doctor_tools(&listed, &offer, None);
+        assert_eq!(names(offered.clone()), [json!("status"), json!("toggle")]);
+        assert!(offered[0].get("outputSchema").is_none());
+        assert!(read_only(&offered[0]) && !read_only(&offered[1]));
+        assert_eq!(names(doctor_tools(&listed, &offer, manifest.doctor.as_ref())), [json!("status")]);
+        assert!(doctor_tools(&listed, &DoctorOffer::default(), None).is_empty());
+    }
+
+    #[test]
+    fn the_lock_screen_is_opt_in() {
+        let file: crate::config::ConfigFile = toml::from_str(
+            r#"
+            [plugins.plain]
+            command = "plain"
+            [plugins.plain.launcher]
+            prefixes = ["p"]
+            [plugins.plain.bar]
+
+            [plugins.shown]
+            command = "shown"
+            [plugins.shown.lock]
+
+            [plugins.home.lock]
+            enabled = false
+            "#,
+        )
+        .unwrap();
+        let settings = Settings::new(&file.plugins, &file.launcher);
+        // Not with a launcher source or bar chips: only with a [lock] block.
+        assert!(!settings.plugins["plain"].on_lock_screen());
+        assert!(settings.plugins["shown"].on_lock_screen());
+        // The bundled home manifest has the block; the config switches it off
+        // and keeps the rest of the manifest.
+        let options = crate::bundled::Options { home: Some(None), ..crate::bundled::Options::default() };
+        let mut home = crate::bundled::manifests(&options)
+            .unwrap()
+            .into_iter()
+            .find_map(|(plugin_id, config)| (plugin_id == "home").then_some(config))
+            .unwrap();
+        assert!(home.on_lock_screen() && home.in_bar());
+        let manifests = crate::bundled::manifests(&crate::bundled::Options::default()).unwrap();
+        assert!(manifests.iter().all(|(_, config)| !config.on_lock_screen()), "only home");
+        overlay(&mut home, settings.plugins["home"].clone());
+        assert!(!home.on_lock_screen() && home.in_bar());
+        assert!(home.command.is_some());
+        // A manifest of its own says the same.
+        let manifest: PluginConfig = toml::from_str("command = \"weather\"\n[lock]\n").unwrap();
+        assert!(manifest.on_lock_screen());
+        assert!(toml::from_str::<PluginConfig>("[lock]\nprefixes = [\"w\"]\n").is_err());
+    }
+
+    #[test]
+    fn lock_readings_are_the_lock_resource() {
+        assert_eq!(Place::showing(LOCK), Some(Place::Lock));
+        assert_eq!(Place::showing(PANEL), Some(Place::Panel));
+        assert_eq!(Place::showing(BAR), None);
+        assert!(!Place::Lock.cancels());
     }
 
     #[test]
@@ -1743,6 +3022,12 @@ for line in sys.stdin:
             time.sleep(0.1)
             print(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/later', 'params': {'n': 2}}), flush=True)
             continue
+        if name == 'together':
+            answer = json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': result})
+            news = json.dumps({'jsonrpc': '2.0', 'method': 'notifications/together', 'params': {'n': 3}})
+            sys.stdout.write(answer + '\n' + news + '\n')
+            sys.stdout.flush()
+            continue
         if name == 'exit':
             print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': result}), flush=True)
             sys.exit(0)
@@ -1767,6 +3052,7 @@ for line in sys.stdin:
             wake: Arc::new(reader),
             resources: Vec::new(),
             dirty: std::collections::BTreeSet::new(),
+            events: None,
         };
         let current = Arc::new(AtomicU64::new(0));
         assert_eq!(source.invoke("fail", json!({}), &current, 0), Err("Please sign in".into()));
@@ -1798,6 +3084,16 @@ for line in sys.stdin:
             source.session.as_mut().unwrap().notifications.drain(..).map(|(method, _)| method).collect();
         assert_eq!(methods, ["notifications/early", "notifications/later"]);
 
+        // One that came in the same read as an answer does not wait for the
+        // plugin to write again.
+        assert_eq!(source.invoke("together", json!({}), &current, 1), Ok(json!({ "ok": true })));
+        let mut bells = [0; 8];
+        while source.wake.recv(&mut bells).is_ok() {}
+        source.idle();
+        let methods: Vec<_> =
+            source.session.as_mut().unwrap().notifications.drain(..).map(|(method, _)| method).collect();
+        assert_eq!(methods, ["notifications/together"]);
+
         // A plugin exiting while idle is noticed without a request.
         assert_eq!(source.invoke("exit", json!({}), &current, 1), Ok(json!({ "ok": true })));
         for _ in 0..10 {
@@ -1811,5 +3107,38 @@ for line in sys.stdin:
         source.retry_after = Instant::now();
         source.environment.write().unwrap().push(("DISPLAY".into(), Some(":42".into())));
         assert_eq!(source.invoke("display", json!({}), &current, 1), Ok(json!({ "display": ":42" })));
+
+        // A prompt's cancelled wait is let go: the plugin need not answer
+        // and keeps running past the request's deadline.
+        let pid = source.session.as_ref().unwrap().child.id();
+        let prompt = Terms { timeout: Duration::from_millis(300), forget: true, secret: false };
+        let generation = current.clone();
+        let bell = wake.clone();
+        let cancel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            generation.store(2, Ordering::Relaxed);
+            bell.send(&[1]).unwrap();
+        });
+        assert_eq!(
+            source.call("slow", json!({}).into(), Some((&current, 1)), prompt),
+            Err("Plugin request cancelled".into())
+        );
+        cancel.join().unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        // Nothing is pending, so idling waits for the bell: ring it.
+        wake.send(&[1]).unwrap();
+        source.idle();
+        assert_eq!(source.session.as_ref().map(|session| session.child.id()), Some(pid));
+        // The late answer to it is ignored by request id.
+        assert_eq!(source.invoke("ok", json!({}), &current, 2), Ok(json!({ "ok": true })));
+
+        // A secret is sent like anything else.
+        let secret = Arguments::secret(json!({ "passphrase": "hunter2" }));
+        assert_eq!(source.call("ok", secret, None, Terms::default()), Ok(json!({ "ok": true })));
+
+        // A prompt's own deadline ends a plugin that never answers.
+        let result = source.call("slow", json!({}).into(), None, prompt);
+        assert!(result.as_ref().is_err_and(|error| error.starts_with("Plugin timed out")), "{result:?}");
+        assert!(source.session.is_none());
     }
 }

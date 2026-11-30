@@ -4,8 +4,12 @@
 //! Independent scanout devices per GPU, with one primary compositor renderer.
 //! Outputs on other GPUs show frames it draws; see `mirror`.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
 
+use crate::frame_timing::FrameDone;
 use crate::{Tileception, cursor::Cursor, mirror::Mirror};
 use smithay::{
     backend::{
@@ -14,7 +18,7 @@ use smithay::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
         },
         drm::{
-            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType,
+            DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType,
             compositor::{FrameFlags, PrimaryPlaneElement},
             exporter::gbm::GbmFramebufferExporter,
             output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
@@ -42,7 +46,7 @@ use smithay::{
         },
         drm::{
             Device as _,
-            control::{ModeTypeFlags, connector, crtc},
+            control::{Device as _, Mode as DrmMode, ModeTypeFlags, connector, crtc},
         },
         input::Libinput,
         rustix::fs::OFlags,
@@ -55,12 +59,23 @@ use smithay::{
         drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd},
     },
 };
+use smithay::{
+    desktop::utils::OutputPresentationFeedback,
+    reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback, utils::Monotonic,
+};
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 
 type Allocator = GbmAllocator<DrmDeviceFd>;
+
+/// The mode a display asks for, else the first it offers.
+fn preferred_mode(modes: &[DrmMode]) -> Option<DrmMode> {
+    modes.iter().find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED)).or(modes.first()).copied()
+}
 type Exporter = GbmFramebufferExporter<DrmDeviceFd>;
-type OutputManager = DrmOutputManager<Allocator, Exporter, (), DrmDeviceFd>;
-type Surface = DrmOutput<Allocator, Exporter, (), DrmDeviceFd>;
+/// Each queued frame carries the presentation feedback and fifo barriers of
+/// what it shows, until its page flip.
+type OutputManager = DrmOutputManager<Allocator, Exporter, FrameDone, DrmDeviceFd>;
+type Surface = DrmOutput<Allocator, Exporter, FrameDone, DrmDeviceFd>;
 
 const COLOR_FORMATS: &[Fourcc] = &[Fourcc::Argb8888, Fourcc::Abgr8888];
 
@@ -94,6 +109,15 @@ pub struct Udev {
     asked: bool,
 }
 
+impl Udev {
+    fn lit_mut(&mut self, node: DrmNode, crtc: crtc::Handle) -> Option<&mut Lit> {
+        self.gpus
+            .iter_mut()
+            .find(|gpu| gpu.node == node)
+            .and_then(|gpu| gpu.surfaces.iter_mut().find(|lit| lit.crtc == crtc))
+    }
+}
+
 struct Gpu {
     node: DrmNode,
     gbm: GbmDevice<DrmDeviceFd>,
@@ -106,6 +130,7 @@ struct Gpu {
 }
 
 struct Lit {
+    connector: connector::Handle,
     modes: Vec<smithay::reexports::drm::control::Mode>,
     mode: WlMode,
     enabled: bool,
@@ -113,12 +138,169 @@ struct Lit {
     output: Output,
     drm_output: Surface,
     frame_pending: bool,
+    /// Vblank pacing timer waiting until just before this output's next refresh.
+    render_timer: Option<RegistrationToken>,
     /// Client buffers held until scanout completes. See `frame_buffers`.
     in_flight: Vec<Buffer>,
     lock_queued: bool,
     lock_shown: bool,
     /// Frames from the primary renderer, for an output on a secondary GPU.
     mirror: Option<Mirror>,
+    /// Frames that changed nothing, waiting for the refresh that shows what
+    /// was committed for them.
+    unchanged: Vec<Unchanged>,
+    /// Feedback of frames that changed nothing, with the vblank counter
+    /// each was made at, waiting for the queued frame's flip: what was
+    /// committed for them showed if a refresh came before it.
+    flipping: Vec<(OutputPresentationFeedback, u32)>,
+}
+
+/// A frame that changed nothing on screen: its feedback and fifo batch
+/// wait until the screen has really refreshed once (its vblank counter
+/// passed `after`), unless a newer frame takes that refresh.
+struct Unchanged {
+    token: u64,
+    feedback: Option<OutputPresentationFeedback>,
+    fifo: Option<u64>,
+    /// The screen's vblank counter when the frame was made.
+    after: u32,
+}
+
+/// Numbers for frames that changed nothing, unique across screens and the
+/// screens that replace them, so a timer finds only its own frame.
+static NEXT_UNCHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// How many times a frame that changed nothing looks for its refresh
+/// before giving up on it (a screen that stopped refreshing).
+const UNCHANGED_TRIES: u32 = 8;
+
+/// The screen's latest vblank: its counter and when it happened
+/// (monotonic), asked of the kernel without waiting.
+fn latest_vblank(manager: &OutputManager, crtc: crtc::Handle) -> Option<(u32, Duration)> {
+    use smithay::reexports::drm::{Device as _, VblankWaitFlags, VblankWaitTarget, control::Device as _};
+    let device = manager.device();
+    let pipe = device.resource_handles().ok()?.crtcs().iter().position(|handle| *handle == crtc)?;
+    let reply = device
+        .wait_vblank(VblankWaitTarget::Relative(0), VblankWaitFlags::empty(), u32::try_from(pipe).ok()?, 0)
+        .ok()?;
+    Some((reply.frame(), reply.time()?))
+}
+
+/// When to look whether the screen has refreshed: just after the refresh
+/// expected next.
+fn unchanged_wait(output: &Output) -> Duration {
+    let period = match crate::frame_timing::refresh_of(output) {
+        smithay::wayland::presentation::Refresh::Fixed(period) => period,
+        _ => Duration::from_millis(16),
+    };
+    period + Duration::from_millis(1)
+}
+
+/// Reports what was committed for a frame that changed nothing as shown at
+/// the first refresh after `after`, given the screen's `latest` vblank.
+fn present_unchanged(
+    mut feedback: OutputPresentationFeedback,
+    after: u32,
+    (sequence, time): (u32, Duration),
+    refresh: smithay::wayland::presentation::Refresh,
+) {
+    // The first refresh after the frame, should several have passed.
+    let later = sequence.wrapping_sub(after).saturating_sub(1);
+    let time = match refresh {
+        smithay::wayland::presentation::Refresh::Fixed(period) => time.saturating_sub(period * later),
+        _ => time,
+    };
+    // The kernel's answer says not whether the time was measured, and an
+    // earlier refresh's is worked out.
+    let flags = wp_presentation_feedback::Kind::Vsync;
+    feedback.presented::<_, Monotonic>(time, refresh, u64::from(after.wrapping_add(1)), flags);
+}
+
+/// The vblank in `latest` when it came after the counter `after`.
+fn refreshed_since(latest: Option<(u32, Duration)>, after: u32) -> Option<(u32, Duration)> {
+    latest.filter(|(sequence, _)| sequence.wrapping_sub(after) as i32 > 0)
+}
+
+impl Lit {
+    /// A frame is being queued: frames that changed nothing stop waiting
+    /// for a refresh of their own. One whose refresh already came by
+    /// `latest` (the screen's vblank now) is reported shown; the others
+    /// wait for the queued frame's flip ([`Lit::flipped`]). Returns their
+    /// fifo batches, to go with that frame, and those waiting.
+    fn take_unchanged(
+        &mut self,
+        latest: Option<(u32, Duration)>,
+    ) -> (Vec<u64>, Vec<(OutputPresentationFeedback, u32)>) {
+        let refresh = crate::frame_timing::refresh_of(&self.output);
+        let mut fifo = Vec::new();
+        let mut waiting = Vec::new();
+        for unchanged in self.unchanged.drain(..) {
+            if let Some(feedback) = unchanged.feedback {
+                match refreshed_since(latest, unchanged.after) {
+                    Some(vblank) => present_unchanged(feedback, unchanged.after, vblank, refresh),
+                    None => waiting.push((feedback, unchanged.after)),
+                }
+            }
+            fifo.extend(unchanged.fifo);
+        }
+        (fifo, waiting)
+    }
+
+    /// The queued frame flipped at `vblank` (counter and time), or is gone
+    /// (`None`): feedback waiting for it is reported shown at the refresh
+    /// after it was made, when that came before the flip, or discarded.
+    fn flipped(&mut self, vblank: Option<(u32, Duration)>) {
+        let refresh = crate::frame_timing::refresh_of(&self.output);
+        for (mut feedback, after) in self.flipping.drain(..) {
+            match vblank.filter(|(sequence, _)| sequence.wrapping_sub(after) as i32 > 1) {
+                Some(vblank) => present_unchanged(feedback, after, vblank, refresh),
+                None => feedback.discarded(),
+            }
+        }
+    }
+
+    /// The screen goes off, sleeps or wakes, or changes mode, or the session
+    /// pauses or resumes: frames waiting for its refresh
+    /// give up, their feedback discarded and their fifo batches left to
+    /// the watchdog.
+    fn drop_unchanged(&mut self) {
+        let (_, waiting) = self.take_unchanged(None);
+        self.flipping.extend(waiting);
+        self.flipped(None);
+    }
+
+    fn cancel_render_timer(&mut self, handle: &LoopHandle<'static, Tileception>) {
+        if let Some(token) = self.render_timer.take() {
+            handle.remove(token);
+        }
+    }
+
+    /// Forgets the frame this screen waits for, and what was kept for it,
+    /// after a pause, sleep, disable or a scanout reset.
+    fn retire_frame(&mut self, handle: &LoopHandle<'static, Tileception>) {
+        self.cancel_render_timer(handle);
+        self.frame_pending = false;
+        self.in_flight.clear();
+        self.lock_queued = false;
+        self.lock_shown = false;
+        self.drop_unchanged();
+    }
+
+    /// Drops Smithay's queued and stale scanout state, then the frame this
+    /// screen waited for: a page flip from before a suspend may never
+    /// complete. The screen may blank for a frame.
+    fn reset_scanout(&mut self, handle: &LoopHandle<'static, Tileception>, context: &str) {
+        self.drm_output.with_compositor(|compositor| {
+            if let Err(err) = compositor.clear() {
+                tracing::error!("could not clear stale scanout {context}: {err}");
+            }
+            compositor.reset_buffers();
+            if let Err(err) = compositor.reset_state() {
+                tracing::error!("could not reset output {context}: {err}");
+            }
+        });
+        self.retire_frame(handle);
+    }
 }
 
 impl Lit {
@@ -176,8 +358,8 @@ impl Gpu {
             COLOR_FORMATS.iter().copied(),
             render_formats,
         );
-        let token = handle.insert_source(notifier, move |event, _, state| match event {
-            DrmEvent::VBlank(crtc) => state.on_vblank(node, crtc),
+        let token = handle.insert_source(notifier, move |event, metadata, state| match event {
+            DrmEvent::VBlank(crtc) => state.on_vblank(node, crtc, metadata.take()),
             DrmEvent::Error(error) => tracing::error!("drm {node:?}: {error:?}"),
         })?;
         tracing::info!("opened GPU {}", card.display());
@@ -265,6 +447,11 @@ pub fn init(
     let mut dmabuf_state = DmabufState::new();
     let global = dmabuf_state.create_global_with_default_feedback::<Tileception>(&state.display_handle, &feedback);
     state.dmabuf = Some((dmabuf_state, global));
+    state.dmabuf_feedback = Some(feedback);
+    state.image_copy.formats = Some(crate::image_copy::CaptureFormats::new(
+        primary.dev_id(),
+        renderer.egl_context().dmabuf_render_formats().iter().copied(),
+    ));
 
     // Explicit sync, which NVIDIA needs to avoid flicker in GPU clients.
     if supports_syncobj_eventfd(&device_fd) {
@@ -305,8 +492,12 @@ pub fn init(
             InputEvent::DeviceAdded { device } => {
                 tracing::info!("input device: {}", device.name());
                 state.touchpad_added(device.clone());
+                state.keyboard_added(device.clone());
             }
-            InputEvent::DeviceRemoved { device } => state.touchpad_removed(device),
+            InputEvent::DeviceRemoved { device } => {
+                state.touchpad_removed(device);
+                state.keyboards.retain(|candidate| candidate != device);
+            }
             _ => {}
         }
         state.process_input_event(event);
@@ -318,11 +509,13 @@ pub fn init(
             tracing::info!("session paused");
             libinput.suspend();
             if let Some(udev) = state.udev.as_mut() {
+                if let Some(poll) = udev.poll.take() {
+                    state.loop_handle.remove(poll);
+                }
                 for gpu in &mut udev.gpus {
                     gpu.manager.pause();
                     for lit in &mut gpu.surfaces {
-                        lit.frame_pending = false;
-                        lit.in_flight.clear();
+                        lit.retire_frame(&state.loop_handle);
                     }
                 }
                 udev.render_pending = false;
@@ -334,30 +527,21 @@ pub fn init(
                 tracing::error!("libinput could not resume");
             }
             if let Some(udev) = state.udev.as_mut() {
-                udev.render_pending = false;
+                if let Some(poll) = udev.poll.take() {
+                    state.loop_handle.remove(poll);
+                }
                 for gpu in &mut udev.gpus {
                     if let Err(err) = gpu.manager.activate(false) {
                         tracing::error!("drm could not resume: {err}");
                     }
                     for lit in &mut gpu.surfaces {
-                        lit.frame_pending = false;
-                        lit.in_flight.clear();
-                        lit.drm_output.with_compositor(|compositor| {
-                            // A pre-suspend page flip may never deliver its vblank. Drop
-                            // both Smithay's queued frames and the stale scanout state.
-                            if let Err(err) = compositor.clear() {
-                                tracing::error!("could not clear stale scanout: {err}");
-                            }
-                            compositor.reset_buffers();
-                            if let Err(err) = compositor.reset_state() {
-                                tracing::error!("could not reset resumed output: {err}");
-                            }
-                        });
+                        lit.reset_scanout(&state.loop_handle, "after resume");
                     }
                 }
             }
             state.idle_activity();
             state.discover_gpus();
+            state.scan_connectors();
             state.schedule_render();
         }
     })?;
@@ -376,6 +560,11 @@ pub fn init(
 
 impl Tileception {
     fn add_gpu(&mut self, device_id: libc::dev_t, path: &std::path::Path) {
+        self.add_gpu_only(device_id, path);
+        self.scan_connectors();
+    }
+
+    fn add_gpu_only(&mut self, device_id: libc::dev_t, path: &std::path::Path) {
         let Some(mut udev) = self.udev.take() else { return };
         if udev.session.is_active() && !udev.gpus.iter().any(|gpu| gpu.node.dev_id() == device_id) {
             match Gpu::open(&mut udev.session, path, &self.loop_handle) {
@@ -387,7 +576,6 @@ impl Tileception {
             }
         }
         self.udev = Some(udev);
-        self.scan_connectors();
     }
 
     fn discover_gpus(&mut self) {
@@ -401,17 +589,41 @@ impl Tileception {
         };
         for path in paths {
             if let Ok(node) = DrmNode::from_path(&path) {
-                self.add_gpu(node.dev_id(), &path);
+                self.add_gpu_only(node.dev_id(), &path);
             }
         }
+    }
+
+    /// Recovers DRM state after waking from suspend. Unlike a VT switch,
+    /// suspend often skips libseat's `ActivateSession`, and a page flip from
+    /// before it may never complete, so every screen drops its scanout state
+    /// and draws afresh. Displays docked or undocked meanwhile are scanned.
+    pub fn wake_udev(&mut self) {
+        let Some(udev) = self.udev.as_mut() else { return };
+        if !udev.session.is_active() {
+            return;
+        }
+        if let Some(poll) = udev.poll.take() {
+            self.loop_handle.remove(poll);
+        }
+        for gpu in &mut udev.gpus {
+            for lit in &mut gpu.surfaces {
+                lit.reset_scanout(&self.loop_handle, "after wake");
+            }
+        }
+        self.scan_connectors();
+        self.schedule_render();
     }
 
     fn remove_gpu(&mut self, device_id: libc::dev_t) {
         self.cancel_output_preview();
         let Some(mut udev) = self.udev.take() else { return };
+        let mut ending = false;
         if let Some(index) = udev.gpus.iter().position(|gpu| gpu.node.dev_id() == device_id) {
             let gpu = udev.gpus.remove(index);
-            for lit in gpu.surfaces {
+            for mut lit in gpu.surfaces {
+                lit.cancel_render_timer(&self.loop_handle);
+                lit.drop_unchanged();
                 self.remove_output(&lit.output);
                 self.forget_connected_output(&lit.output);
             }
@@ -419,9 +631,15 @@ impl Tileception {
             if index == 0 {
                 tracing::error!("primary rendering GPU removed; ending the session");
                 self.loop_signal.stop();
+                ending = true;
             }
         }
         self.udev = Some(udev);
+        // Settled as for an unplugged screen: one that mirrored a screen on
+        // the removed GPU gets a desktop of its own again.
+        if !ending && let Err(error) = self.configure_outputs() {
+            tracing::error!("output configuration rejected; retaining connected displays: {error}");
+        }
         self.schedule_render();
     }
 
@@ -438,21 +656,37 @@ impl Tileception {
             if !lit.enabled {
                 continue;
             }
-            if asleep {
-                if let Err(error) = lit.drm_output.with_compositor(|compositor| compositor.clear()) {
-                    tracing::warn!("could not power down {}: {error}", lit.output.name());
-                    success = false;
+            let cleared = if asleep {
+                match lit.drm_output.with_compositor(|compositor| compositor.clear()) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!("could not power down {}: {error}", lit.output.name());
+                        success = false;
+                        false
+                    }
                 }
             } else {
                 lit.drm_output.reset_buffers();
+                true
+            };
+            if cleared {
+                // The flip that frame waited for may never come, and a refresh
+                // after waking shows nothing from before.
+                lit.retire_frame(&self.loop_handle);
             }
-            lit.frame_pending = false;
-            lit.in_flight.clear();
         }
         success
     }
 
     fn scan_connectors(&mut self) {
+        // Scanning without DRM master updates DrmScanner's cache while
+        // `initialize_output` fails, leaving newly attached displays dark
+        // when the session resumes.
+        if !self.udev.as_ref().is_some_and(|udev| udev.session.is_active()) {
+            return;
+        }
+        // Revert any active display preview while `self.udev` is still
+        // installed so `configure_drm_output` restores KMS mode/enable state.
         self.cancel_output_preview();
         let Some(mut udev) = self.udev.take() else { return };
         for gpu in &mut udev.gpus {
@@ -473,13 +707,38 @@ impl Tileception {
                     }
                     DrmScanEvent::Disconnected { crtc: Some(crtc), .. } => {
                         if let Some(index) = gpu.surfaces.iter().position(|lit| lit.crtc == crtc) {
-                            let lit = gpu.surfaces.remove(index);
+                            let mut lit = gpu.surfaces.remove(index);
+                            lit.cancel_render_timer(&self.loop_handle);
+                            lit.drop_unchanged();
                             self.remove_output(&lit.output);
                             self.forget_connected_output(&lit.output);
                         }
                     }
                     _ => {}
                 }
+            }
+        }
+        // A display that stays connected can change what it offers, as a
+        // virtual machine's screen does when its window is resized. Keeping
+        // its modes current lets configure_outputs follow the new preferred
+        // mode when none is configured.
+        for gpu in &mut udev.gpus {
+            for lit in &mut gpu.surfaces {
+                let Ok(info) = gpu.manager.device().get_connector(lit.connector, false) else { continue };
+                if info.state() != connector::State::Connected || info.modes() == lit.modes.as_slice() {
+                    continue;
+                }
+                let Some(preferred) = preferred_mode(info.modes()) else { continue };
+                for mode in &lit.modes {
+                    lit.output.delete_mode(WlMode::from(*mode));
+                }
+                for mode in info.modes() {
+                    lit.output.add_mode(WlMode::from(*mode));
+                }
+                lit.output.set_preferred(WlMode::from(preferred));
+                lit.modes = info.modes().to_vec();
+                let size = WlMode::from(preferred).size;
+                tracing::info!("{} now prefers {}x{}", lit.output.name(), size.w, size.h);
             }
         }
         self.udev = Some(udev);
@@ -498,13 +757,7 @@ impl Tileception {
         crtc: crtc::Handle,
     ) {
         let name = format!("{}-{}", connector.interface().as_str(), connector.interface_id());
-        let Some(mode) = connector
-            .modes()
-            .iter()
-            .find(|candidate| candidate.mode_type().contains(ModeTypeFlags::PREFERRED))
-            .or(connector.modes().first())
-            .copied()
-        else {
+        let Some(mode) = preferred_mode(connector.modes()) else {
             return;
         };
         let wl_mode = WlMode::from(mode);
@@ -564,9 +817,9 @@ impl Tileception {
         };
         let size = wl_mode.size;
         tracing::info!("lit {name} at {}x{}@{:.2}", size.w, size.h, wl_mode.refresh as f64 / 1000.0);
-        self.advertise_output(&output);
-        self.add_output(output.clone());
+        self.connect_output(output.clone());
         surfaces.push(Lit {
+            connector: connector.handle(),
             modes: connector.modes().to_vec(),
             mode: wl_mode,
             enabled: true,
@@ -574,10 +827,13 @@ impl Tileception {
             output,
             drm_output,
             frame_pending: false,
+            render_timer: None,
             in_flight: Vec::new(),
             lock_queued: false,
             lock_shown: false,
             mirror: None,
+            unchanged: Vec::new(),
+            flipping: Vec::new(),
         });
     }
 
@@ -598,8 +854,8 @@ impl Tileception {
                     .with_compositor(|compositor| compositor.clear())
                     .map_err(|error| format!("could not disable {}: {error}", output.name()))?;
                 lit.enabled = false;
-                lit.frame_pending = false;
-                lit.in_flight.clear();
+                // Their fifo batches go with the watchdog.
+                lit.retire_frame(&self.loop_handle);
                 return Ok(());
             }
             let drm_mode = lit
@@ -619,6 +875,8 @@ impl Tileception {
                     )
                     .map_err(|error| format!("could not set mode on {}: {error}", output.name()))?;
                 lit.mode = mode;
+                // Frames waiting for a refresh of the old mode give up.
+                lit.drop_unchanged();
             }
             lit.drm_output.with_compositor(|compositor| {
                 compositor.set_output_mode_source(smithay::output::OutputModeSource::Static {
@@ -628,9 +886,21 @@ impl Tileception {
                 })
             });
             if !lit.enabled || mode_changed || output.current_transform() != transform {
+                // An enabled screen keeps waiting for a page flip in flight:
+                // the kernel delivers its event whatever `use_mode` does. When
+                // the mode fails its test, Smithay lowers bandwidth by
+                // committing frames that ask for no event of their own and
+                // forget the pending frame; the flip's event still arrives,
+                // and `frame_submitted` then simply has nothing to report.
                 lit.drm_output.reset_buffers();
-                lit.frame_pending = false;
-                lit.in_flight.clear();
+                if !lit.enabled {
+                    lit.retire_frame(&self.loop_handle);
+                } else {
+                    lit.cancel_render_timer(&self.loop_handle);
+                    lit.lock_queued = false;
+                    lit.lock_shown = false;
+                    lit.drop_unchanged();
+                }
                 lit.mirror = None;
             }
             lit.enabled = true;
@@ -650,7 +920,11 @@ impl Tileception {
     fn request_render(&mut self) {
         let Some(udev) = self.udev.as_mut() else { return };
         if udev.render_pending
-            || udev.gpus.iter().flat_map(|gpu| &gpu.surfaces).all(|lit| !lit.enabled || lit.frame_pending)
+            || udev
+                .gpus
+                .iter()
+                .flat_map(|gpu| &gpu.surfaces)
+                .all(|lit| !lit.enabled || lit.frame_pending || lit.render_timer.is_some())
         {
             return;
         }
@@ -682,21 +956,62 @@ impl Tileception {
         for layer in layer_map_for_output(output).layers() {
             layer.with_surfaces(&mut hold);
         }
+        self.with_dashboard_surfaces(&mut hold);
         buffers
     }
 
-    fn on_vblank(&mut self, node: DrmNode, crtc: crtc::Handle) {
+    fn on_vblank(&mut self, node: DrmNode, crtc: crtc::Handle, metadata: Option<DrmEventMetadata>) {
         let Some(udev) = self.udev.as_mut() else { return };
-        let Some(gpu) = udev.gpus.iter_mut().find(|gpu| gpu.node == node) else { return };
-        let Some(lit) = gpu.surfaces.iter_mut().find(|lit| lit.crtc == crtc) else { return };
+        let Some(lit) = udev.lit_mut(node, crtc) else { return };
+        if !lit.frame_pending {
+            // Still retire any pending flip inside Smithay so `queue_frame`
+            // never stalls behind an already-completed flip.
+            let fifo = match lit.drm_output.frame_submitted() {
+                Ok(Some(done)) => {
+                    if let Some(mut feedback) = done.feedback {
+                        feedback.discarded();
+                    }
+                    done.fifo
+                }
+                Ok(None) | Err(_) => Vec::new(),
+            };
+            for frame in fifo {
+                self.release_fifo_frame(frame);
+            }
+            return;
+        }
         lit.frame_pending = false;
         // The flip waited for the frame's GPU work, so clients may have
         // these buffers back.
         lit.in_flight.clear();
         lit.lock_shown = lit.lock_queued;
-        if let Err(err) = lit.drm_output.frame_submitted() {
-            tracing::warn!("frame submit: {err}");
-        }
+        let flip = match metadata {
+            Some(DrmEventMetadata { time: DrmEventTime::Monotonic(time), sequence }) => Some((sequence, time)),
+            _ => None,
+        };
+        lit.flipped(flip);
+        let fifo = match lit.drm_output.frame_submitted() {
+            Ok(Some(done)) => {
+                if let Some(mut feedback) = done.feedback {
+                    let refresh = crate::frame_timing::refresh_of(&lit.output);
+                    match metadata {
+                        Some(DrmEventMetadata { time: DrmEventTime::Monotonic(time), sequence }) => {
+                            let flags = wp_presentation_feedback::Kind::Vsync
+                                | wp_presentation_feedback::Kind::HwClock
+                                | wp_presentation_feedback::Kind::HwCompletion;
+                            feedback.presented::<_, Monotonic>(time, refresh, u64::from(sequence), flags);
+                        }
+                        _ => crate::frame_timing::presented_now(feedback, refresh),
+                    }
+                }
+                done.fifo
+            }
+            Ok(None) => Vec::new(),
+            Err(err) => {
+                tracing::warn!("frame submit: {err}");
+                Vec::new()
+            }
+        };
         // The sleep inhibitor must cover every output, not just the first
         // monitor whose page flip completes.
         let refresh = lit.output.current_mode().map_or(60_000, |mode| mode.refresh);
@@ -705,24 +1020,76 @@ impl Tileception {
         if locked_everywhere {
             self.sleep_frame_shown();
         }
-        // The next frame is drawn just before it is due rather than right
-        // away, so what clients commit in the meantime still makes it.
-        // Asking for a frame before then waits for this one.
-        let Some(udev) = self.udev.as_mut() else { return };
-        if udev.render_pending {
-            return;
+        // The next frame for this output is drawn just before it is due rather
+        // than right away, so what clients commit in the meantime still makes
+        // it, without stalling other outputs' refresh cadence. The timer is
+        // set before fifo programs are let go, so their commits wait for it.
+        let mut fallback_render = false;
+        if let Some(udev) = self.udev.as_mut()
+            && let Some(lit) = udev.lit_mut(node, crtc)
+            && lit.enabled
+        {
+            lit.cancel_render_timer(&self.loop_handle);
+            let period = Duration::from_secs_f64(1000.0 / f64::from(refresh.max(1_000)));
+            match self.loop_handle.insert_source(
+                Timer::from_duration(period.saturating_sub(RENDER_BUDGET)),
+                move |_, _, state| {
+                    if let Some(udev) = state.udev.as_mut()
+                        && let Some(lit) = udev.lit_mut(node, crtc)
+                    {
+                        lit.render_timer = None;
+                    }
+                    state.request_render();
+                    TimeoutAction::Drop
+                },
+            ) {
+                Ok(token) => lit.render_timer = Some(token),
+                Err(_) => fallback_render = true,
+            }
         }
-        let period = Duration::from_secs_f64(1000.0 / f64::from(refresh.max(1_000)));
-        udev.render_pending = true;
-        let drawn = self.loop_handle.insert_source(
-            Timer::from_duration(period.saturating_sub(RENDER_BUDGET)),
-            |_, _, state| {
-                state.render_udev();
+        if fallback_render {
+            self.request_render();
+        }
+        for frame in fifo {
+            self.release_fifo_frame(frame);
+        }
+    }
+
+    /// Looks whether the screen has refreshed since a frame that changed
+    /// nothing was made: if so, what was committed for it showed at the
+    /// first refresh after, reported with that refresh's counter and time;
+    /// if not yet, it looks again a refresh later. It is discarded when the
+    /// screen stopped showing frames, a newer frame took the refresh (it is
+    /// gone then), or no refresh came after [`UNCHANGED_TRIES`] looks.
+    fn resolve_unchanged(&mut self, node: DrmNode, crtc: crtc::Handle, token: u64, tries: u32) {
+        let Some(udev) = self.udev.as_mut() else { return };
+        let showing = udev.session.is_active() && !self.idle.off;
+        let Some(gpu) = udev.gpus.iter_mut().find(|gpu| gpu.node == node) else { return };
+        let latest = latest_vblank(&gpu.manager, crtc);
+        let Some(lit) = gpu.surfaces.iter_mut().find(|lit| lit.crtc == crtc) else { return };
+        let Some(index) = lit.unchanged.iter().position(|unchanged| unchanged.token == token) else { return };
+        let after = lit.unchanged[index].after;
+        let refreshed = refreshed_since(latest, after);
+        if refreshed.is_none() && showing && lit.enabled && tries < UNCHANGED_TRIES {
+            let wait = unchanged_wait(&lit.output);
+            let retry = self.loop_handle.insert_source(Timer::from_duration(wait), move |_, _, state| {
+                state.resolve_unchanged(node, crtc, token, tries + 1);
                 TimeoutAction::Drop
-            },
-        );
-        if drawn.is_err() {
-            self.render_udev();
+            });
+            if retry.is_ok() {
+                return;
+            }
+        }
+        let unchanged = lit.unchanged.remove(index);
+        let refresh = crate::frame_timing::refresh_of(&lit.output);
+        if let Some(mut feedback) = unchanged.feedback {
+            match refreshed.filter(|_| showing && lit.enabled) {
+                Some(vblank) => present_unchanged(feedback, after, vblank, refresh),
+                None => feedback.discarded(),
+            }
+        }
+        if let Some(frame) = unchanged.fifo {
+            self.release_fifo_frame(frame);
         }
     }
 
@@ -734,6 +1101,8 @@ impl Tileception {
         }
         if !udev.session.is_active() || self.idle.off {
             self.udev = Some(udev);
+            // No frame is coming to let them through.
+            self.release_all_fifo();
             return;
         }
         let now = self.now();
@@ -741,81 +1110,176 @@ impl Tileception {
         // step shows that step.
         self.update_duck();
         let mut queued = false;
+        // Fifo barriers of frames that will not flip, let go at the end.
+        let mut release_now = Vec::new();
         let mut gpus = std::mem::take(&mut udev.gpus);
         let Some(gbm) = gpus.first().map(|primary| primary.gbm.clone()) else {
             self.udev = Some(udev);
             return;
         };
         self.process_streams(&mut udev.renderer);
-        for gpu in &mut gpus {
-            for lit in &mut gpu.surfaces {
-                if !lit.enabled || lit.frame_pending {
-                    continue;
-                }
-                let output = lit.output.clone();
-                self.with_output(&output, |state| {
-                    state.update_bar();
-                    state.process_captures(&mut udev.renderer);
-                    let clear = state.clear_colour();
-                    let renderer = gpu.renderer.as_mut().unwrap_or(&mut udev.renderer);
-                    let mut elements = if state.is_active_output() {
-                        state.cursor_elements(renderer, &mut udev.cursor)
-                    } else {
-                        Vec::new()
-                    };
-                    let elements = if let Some(secondary) = gpu.renderer.as_mut() {
+        self.process_window_copies(&mut udev.renderer);
+        // Screens with a desktop first, then the mirrors, which show what
+        // their sources just drew.
+        for mirrors in [false, true] {
+            for gpu in &mut gpus {
+                for lit in &mut gpu.surfaces {
+                    if !lit.enabled
+                        || lit.frame_pending
+                        || lit.render_timer.is_some()
+                        || self.mirror_source(&lit.output).is_some() != mirrors
+                    {
+                        continue;
+                    }
+                    if mirrors {
+                        queued |= self.render_mirror(lit, &gbm, &mut udev.renderer, gpu.renderer.as_mut());
+                        continue;
+                    }
+                    let output = lit.output.clone();
+                    let secondary = gpu.renderer.is_some();
+                    let node = gpu.node;
+                    self.with_output(&output, |state| {
+                        state.update_bar();
+                        state.process_special_captures(&mut udev.renderer);
+                        let clear = state.clear_colour();
                         let scene = state.frame_elements(&mut udev.renderer, now);
-                        let size = state.output_pixels();
-                        // The pointer is drawn by the secondary GPU itself, so
-                        // moving it needs nothing new from the primary.
-                        lit.mirrored(&gbm, &mut udev.renderer, secondary, &scene, size, clear).map(|frame| {
-                            elements.push(frame);
-                            elements
-                        })
-                    } else {
-                        elements.extend(state.frame_elements(&mut udev.renderer, now));
-                        Ok(elements)
-                    };
-                    let renderer = gpu.renderer.as_mut().unwrap_or(&mut udev.renderer);
-                    let rendered = match &elements {
-                        Ok(elements) => lit
-                            .drm_output
-                            .render_frame(renderer, elements, clear, FrameFlags::DEFAULT)
-                            .map_err(|error| format!("render: {error:?}")),
-                        Err(error) => Err(format!("secondary GPU frame: {error}")),
-                    };
-                    match rendered {
-                        Ok(result) if !result.is_empty => {
-                            // If KMS cannot wait on the render fence, finish GPU work
-                            // before scanout rather than displaying an unfinished frame.
-                            if result.needs_sync()
-                                && let PrimaryPlaneElement::Swapchain(element) = &result.primary_element
-                                && let Err(err) = element.sync.wait()
-                            {
-                                tracing::warn!("render sync: {err:?}");
-                            } else {
-                                match lit.drm_output.queue_frame(()) {
-                                    Ok(()) => {
-                                        queued = true;
-                                        lit.frame_pending = true;
-                                        lit.lock_queued = state.is_locked();
-                                        lit.in_flight = state.frame_buffers(&lit.output);
+                        state.process_captures(&mut udev.renderer, Some(&scene));
+                        state.draw_for_mirrors(&mut udev.renderer, &scene);
+                        let renderer = gpu.renderer.as_mut().unwrap_or(&mut udev.renderer);
+                        let mut elements = if state.is_active_output() {
+                            state.cursor_elements(renderer, &mut udev.cursor)
+                        } else {
+                            Vec::new()
+                        };
+                        let elements = if let Some(secondary) = gpu.renderer.as_mut() {
+                            let size = state.output_pixels();
+                            // The pointer is drawn by the secondary GPU itself, so
+                            // moving it needs nothing new from the primary.
+                            lit.mirrored(&gbm, &mut udev.renderer, secondary, &scene, size, clear).map(|frame| {
+                                elements.push(frame);
+                                elements
+                            })
+                        } else {
+                            elements.extend(scene);
+                            Ok(elements)
+                        };
+                        let renderer = gpu.renderer.as_mut().unwrap_or(&mut udev.renderer);
+                        let rendered = match &elements {
+                            Ok(elements) => lit
+                                .drm_output
+                                .render_frame(renderer, elements, clear, FrameFlags::DEFAULT)
+                                .map_err(|error| format!("render: {error:?}")),
+                            Err(error) => Err(format!("secondary GPU frame: {error}")),
+                        };
+                        match rendered {
+                            Ok(result) if !result.is_empty => {
+                                // A picture made on the primary GPU holds the
+                                // surfaces its own pass drew.
+                                let states = if secondary {
+                                    lit.mirror.as_ref().map(|mirror| mirror.states())
+                                } else {
+                                    Some(&result.states)
+                                };
+                                let feedback = state.presentation_feedback(states);
+                                let batch = state.take_fifo_barriers();
+                                let mut fifo: Vec<u64> = state.fifo_in_flight(batch).into_iter().collect();
+                                // If KMS cannot wait on the render fence, finish GPU work
+                                // before scanout rather than displaying an unfinished frame.
+                                let unfinished = match &result.primary_element {
+                                    PrimaryPlaneElement::Swapchain(element) if result.needs_sync() => element
+                                        .sync
+                                        .wait()
+                                        .inspect_err(|err| tracing::warn!("render sync: {err:?}"))
+                                        .is_err(),
+                                    _ => false,
+                                };
+                                // Looked at once that wait is over, as the
+                                // screen may have refreshed during it.
+                                let latest =
+                                    if lit.unchanged.is_empty() { None } else { latest_vblank(&gpu.manager, lit.crtc) };
+                                let (unchanged_fifo, waiting) = lit.take_unchanged(latest);
+                                fifo.extend(unchanged_fifo);
+                                lit.flipping.extend(waiting);
+                                let done = FrameDone { feedback, fifo: fifo.clone() };
+                                if unfinished {
+                                    lit.flipped(None);
+                                    release_now.extend(fifo);
+                                } else {
+                                    match lit.drm_output.queue_frame(done) {
+                                        Ok(()) => {
+                                            queued = true;
+                                            lit.frame_pending = true;
+                                            lit.lock_queued = state.is_locked();
+                                            lit.in_flight = state.frame_buffers(&lit.output);
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!("queue frame: {err}");
+                                            lit.flipped(None);
+                                            release_now.extend(fifo);
+                                        }
                                     }
-                                    Err(err) => tracing::warn!("queue frame: {err}"),
                                 }
                             }
+                            Ok(result) => {
+                                // Nothing changed on screen: what was committed is
+                                // already shown.
+                                let locked = state.is_locked();
+                                lit.lock_queued = locked;
+                                lit.lock_shown = locked;
+                                let states = if secondary {
+                                    lit.mirror.as_ref().map(|mirror| mirror.states())
+                                } else {
+                                    Some(&result.states)
+                                };
+                                let feedback = state.presentation_feedback(states);
+                                let batch = state.take_fifo_barriers();
+                                let fifo = state.fifo_in_flight(batch);
+                                if feedback.is_some() || fifo.is_some() {
+                                    match latest_vblank(&gpu.manager, lit.crtc) {
+                                        None => {
+                                            // The kernel cannot say when the screen
+                                            // refreshes: shown as of now.
+                                            if let Some(feedback) = feedback {
+                                                let refresh = crate::frame_timing::refresh_of(&lit.output);
+                                                crate::frame_timing::presented_now(feedback, refresh);
+                                            }
+                                            release_now.extend(fifo);
+                                        }
+                                        Some((after, _)) => {
+                                            let token = NEXT_UNCHANGED.fetch_add(1, Ordering::Relaxed);
+                                            lit.unchanged.push(Unchanged { token, feedback, fifo, after });
+                                            let crtc = lit.crtc;
+                                            let timer = Timer::from_duration(unchanged_wait(&lit.output));
+                                            let registered =
+                                                state.loop_handle.insert_source(timer, move |_, _, state| {
+                                                    state.resolve_unchanged(node, crtc, token, 0);
+                                                    TimeoutAction::Drop
+                                                });
+                                            if let Err(error) = registered {
+                                                tracing::warn!("presentation timer: {error}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!("{}: {error}", lit.output.name());
+                                let batch = state.take_fifo_barriers();
+                                release_now.extend(state.fifo_in_flight(batch));
+                            }
                         }
-                        Ok(_) => {}
-                        Err(error) => tracing::warn!("{}: {error}", lit.output.name()),
-                    }
-                    let elapsed = state.start.elapsed();
-                    // Minimized windows are hidden: no frames, so they need not draw.
-                    // Windows in every area of a split screen draw.
-                    for (_, window) in state.windows.iter().filter(|(window_id, _)| state.screen_shows(**window_id)) {
-                        window.send_frame(&lit.output, elapsed, Some(Duration::ZERO), |_, _| Some(lit.output.clone()));
-                    }
-                    state.send_layer_frames(elapsed);
-                });
+                        let elapsed = state.start.elapsed();
+                        // Minimized windows are hidden: no frames, so they need not draw.
+                        // Windows in every area of a split screen draw.
+                        for (_, window) in state.windows.iter().filter(|(window_id, _)| state.screen_shows(**window_id))
+                        {
+                            window.send_frame(&lit.output, elapsed, Some(Duration::ZERO), |_, _| {
+                                Some(lit.output.clone())
+                            });
+                        }
+                        state.send_layer_frames(elapsed);
+                    });
+                }
             }
         }
         udev.gpus = gpus;
@@ -829,7 +1293,12 @@ impl Tileception {
             (true, true) => QUIET_FRAMES - ASKED_FRAMES,
             (false, _) => udev.quiet.saturating_add(1),
         };
-        if udev.gpus.iter().flat_map(|gpu| &gpu.surfaces).any(|lit| lit.enabled && !lit.frame_pending) {
+        if udev
+            .gpus
+            .iter()
+            .flat_map(|gpu| &gpu.surfaces)
+            .any(|lit| lit.enabled && !lit.frame_pending && lit.render_timer.is_none())
+        {
             // Nothing changed on screen: look again in about a frame, and
             // less often once it has been still for a while. Input and
             // client commits ask for a frame themselves.
@@ -854,9 +1323,77 @@ impl Tileception {
                 })
                 .ok();
         }
+        let all_locked_shown = self.is_locked()
+            && udev.gpus.iter().flat_map(|gpu| &gpu.surfaces).filter(|lit| lit.enabled).all(|lit| lit.lock_shown);
         self.udev = Some(udev);
-        self.sleep_frame_queued(queued);
+        // Let go once the renderer is back, so the commits they free are
+        // drawn in the next frame.
+        for frame in release_now {
+            self.release_fifo_frame(frame);
+        }
+        self.sleep_frame_queued(queued || !all_locked_shown);
         self.after_frame();
+    }
+
+    /// Draws a mirroring screen: its source's last frame, scaled to fit.
+    /// Nothing waits on it: programs are paced by the source's frames, so
+    /// it reports no presentation and sends no frame callbacks. Returns
+    /// whether a frame was queued.
+    fn render_mirror(
+        &mut self,
+        lit: &mut Lit,
+        gbm: &GbmDevice<DrmDeviceFd>,
+        primary: &mut GlesRenderer,
+        secondary: Option<&mut GlesRenderer>,
+    ) -> bool {
+        let black = [0.0, 0.0, 0.0, 1.0];
+        let scene = self.mirror_elements(&lit.output);
+        self.process_mirror_captures(primary, &lit.output, &scene);
+        let (elements, renderer) = match secondary {
+            Some(secondary) => {
+                let size = lit.output.current_transform().transform_size(lit.mode.size);
+                match lit.mirrored(gbm, primary, secondary, &scene, (size.w, size.h), black) {
+                    Ok(frame) => (vec![frame], secondary),
+                    Err(error) => {
+                        tracing::warn!("{}: secondary GPU frame: {error}", lit.output.name());
+                        return false;
+                    }
+                }
+            }
+            None => (scene, primary),
+        };
+        let result = match lit.drm_output.render_frame(renderer, &elements, black, FrameFlags::DEFAULT) {
+            Ok(result) if !result.is_empty => result,
+            Ok(_) => {
+                // Nothing changed on screen: what was committed is already shown.
+                let locked = self.is_locked();
+                lit.lock_queued = locked;
+                lit.lock_shown = locked;
+                return false;
+            }
+            Err(error) => {
+                tracing::warn!("{}: render: {error:?}", lit.output.name());
+                return false;
+            }
+        };
+        if let PrimaryPlaneElement::Swapchain(element) = &result.primary_element
+            && result.needs_sync()
+            && let Err(error) = element.sync.wait()
+        {
+            tracing::warn!("render sync: {error:?}");
+            return false;
+        }
+        match lit.drm_output.queue_frame(FrameDone { feedback: None, fifo: Vec::new() }) {
+            Ok(()) => {
+                lit.frame_pending = true;
+                lit.lock_queued = self.is_locked();
+                true
+            }
+            Err(error) => {
+                tracing::warn!("queue frame: {error}");
+                false
+            }
+        }
     }
 
     /// Opens a device for a VT switch, from the keyboard shortcut.

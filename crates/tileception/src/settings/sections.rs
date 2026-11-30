@@ -83,42 +83,66 @@ struct Menu {
     options: Vec<(String, String)>,
     selected: usize,
     first: usize,
+    /// How far the list is scrolled, in pixels of scrolling; `first` is
+    /// its nearest row.
+    scrolled: f64,
     filter: TextInput,
     picker: bool,
     icons: std::collections::BTreeMap<String, String>,
 }
 
 impl Tileception {
+    /// Places the caret in the field that was pressed: a picker's filter,
+    /// the search, or the value being edited. `extend` selects.
     pub(super) fn section_text_caret(&mut self, point: Point, extend: bool) {
         let layout = self.section_layout();
+        let menu = self.section_menu_rect(&layout);
         let Some(screen) = self.settings.section.as_mut() else { return };
-        let Some((field, input)) = &mut screen.edit else { return };
-        let Some((rect, _)) =
-            layout.fields.iter().find(|(_, candidate)| candidate.path == field.path && candidate.label == field.label)
-        else {
-            return;
-        };
-        let secret = matches!(field.form, Form::Secret) && !screen.reveal;
-        let shown = if secret { "•".repeat(input.text.chars().count()) } else { input.text.clone() };
-        let cursor = if secret { input.text[..input.cursor].chars().count() * "•".len() } else { input.cursor };
-        let position = self.text.borrow_mut().field_hit(
-            &shown,
-            &self.theme.font,
-            11.,
-            (rect.w - 20.) as f32,
-            cursor,
-            (point.x - rect.x - 10.).max(0.) as f32,
-        );
-        let position = if secret {
-            input
-                .text
-                .char_indices()
-                .nth(shown[..position].chars().count())
-                .map_or(input.text.len(), |(offset, _)| offset)
-        } else {
-            position
-        };
-        input.move_to(position, extend);
+        let mut text = self.text.borrow_mut();
+        let font = &self.theme.font;
+        // As each is drawn in `section_draw`.
+        if let Some(open) = screen.menu.as_mut() {
+            if open.picker {
+                let search = Rect::new(menu.x + 8., menu.y + 7., menu.w - 16., 30.);
+                let x_pos = (point.x - search.x - 32.).max(0.) as f32;
+                open.filter.click(&mut text, font, 12., (search.w - 44.) as f32, x_pos, extend);
+            }
+        } else if screen.searching {
+            let Some((rect, _)) = layout.hits.iter().find(|(_, action)| *action == Action::Search) else { return };
+            let x_pos = (point.x - rect.x - 10.).max(0.) as f32;
+            screen.search.click(&mut text, font, 11., (rect.w - 20.) as f32, x_pos, extend);
+        } else if let Some((field, input)) = &mut screen.edit {
+            let Some((rect, _)) = layout
+                .fields
+                .iter()
+                .find(|(_, candidate)| candidate.path == field.path && candidate.label == field.label)
+            else {
+                return;
+            };
+            let width = rect.w - draw::field_extra(field, screen.kind) - 24.;
+            // A secret stays masked until it is revealed.
+            input.hidden = matches!(field.form, Form::Secret) && !screen.reveal;
+            input.click_masked(
+                &mut text,
+                "*",
+                font,
+                12.,
+                width as f32,
+                (point.x - rect.x - 12.).max(0.) as f32,
+                extend,
+            );
+        }
+    }
+
+    /// What is selected in the field the pointer was in, for a middle click.
+    pub(super) fn section_selected_text(&self) -> Option<String> {
+        let screen = self.settings.section.as_ref()?;
+        match (&screen.menu, &screen.edit) {
+            (Some(menu), _) => menu.filter.selected_text(),
+            (None, _) if screen.searching => screen.search.selected_text(),
+            (None, Some((_, input))) => input.selected_text(),
+            (None, None) => None,
+        }
     }
 
     pub(super) fn section_pointer_target(&self, point: Point) -> Option<interaction::Target> {
@@ -206,6 +230,9 @@ impl Tileception {
         if self.settings.page == Some(apps_page()) {
             self.settings_load_apps();
         }
+        if self.settings.page == Some(network_page::network_page()) {
+            self.network_request(crate::network::manager::Request::Scan);
+        }
         if self.settings.section.is_some() {
             return;
         }
@@ -246,6 +273,35 @@ impl Tileception {
         self.schedule_render();
     }
 
+    /// Brings the open and parked screens up to date after config.toml
+    /// changed on disk. Returns the screens whose edits were kept over it.
+    pub(super) fn sections_refreshed(&mut self) -> Vec<&'static str> {
+        let Ok(source) = self.settings_document() else { return Vec::new() };
+        let mut screens: Vec<_> = self.settings.section.take().into_iter().collect();
+        let open = !screens.is_empty();
+        screens.append(&mut self.settings.parked_sections);
+        let mut kept = Vec::new();
+        for screen in &mut screens {
+            match screen.refreshed(&source) {
+                Ok(model::Refresh::Same) => {}
+                Ok(model::Refresh::Kept) => kept.push(FIELDS[screen.field].label),
+                Ok(model::Refresh::New(mut fresh)) => {
+                    self.section_detected_displays(&mut fresh);
+                    fresh.keep_view(screen);
+                    *screen = *fresh;
+                }
+                // Its edits stay; staging reports what is wrong with them.
+                Err(error) => tracing::warn!("could not refresh a Settings screen: {error}"),
+            }
+        }
+        let mut screens = screens.into_iter();
+        if open {
+            self.settings.section = screens.next();
+        }
+        self.settings.parked_sections = screens.collect();
+        kept
+    }
+
     fn section_back(&mut self, discard: bool) {
         self.section_cancel_recording();
         if discard && let Some(before) = self.settings.edges_before.take() {
@@ -277,7 +333,7 @@ impl Tileception {
             self.settings.message = "Unfinished draft kept. Reopen its screen to finish it before Apply.".into();
             self.settings.error = false;
         } else {
-            self.settings.message = "Draft kept. Apply saves it; closing Settings keeps it for later.".into();
+            self.settings.message = "Draft kept. Apply saves it.".into();
         }
     }
 
@@ -368,6 +424,19 @@ impl Tileception {
             self.schedule_render();
             return;
         }
+        // A press in the value being edited only places the caret there:
+        // the edit goes on, with what it can undo.
+        if let Action::Field(index) = action
+            && let Some(screen) = self.settings.section.as_ref()
+            && let Some((editing, _)) = &screen.edit
+            && screen
+                .fields(&self.section_outputs(), &self.touch.devices)
+                .get(index)
+                .is_some_and(|field| field.path == editing.path && field.label == editing.label)
+        {
+            self.schedule_render();
+            return;
+        }
         let Some(mut screen) = self.settings.section.take() else { return };
         if let Err(error) = screen.finish_input() {
             screen.error = error;
@@ -378,6 +447,7 @@ impl Tileception {
         screen.focus = Some(action);
         screen.searching = action == Action::Search;
         screen.error.clear();
+        screen.notice.clear();
         match action {
             Action::Row(index) => {
                 screen.selected = Some(index);
@@ -395,6 +465,7 @@ impl Tileception {
                                 options: options.clone(),
                                 selected,
                                 first: 0,
+                                scrolled: 0.,
                                 filter: TextInput::default(),
                                 picker: false,
                                 icons: Default::default(),
@@ -404,16 +475,7 @@ impl Tileception {
                             let value = screen.read(&field.path) != "true";
                             screen.write(&field.path, toml::Value::Boolean(value));
                         }
-                        _ => {
-                            screen.edit = Some((
-                                field.clone(),
-                                TextInput {
-                                    text: screen.read(&field.path),
-                                    cursor: screen.read(&field.path).len(),
-                                    anchor: None,
-                                },
-                            ))
-                        }
+                        _ => screen.edit = Some((field.clone(), TextInput::new(screen.read(&field.path)))),
                     }
                 }
             }
@@ -467,6 +529,7 @@ impl Tileception {
                     options,
                     selected: 0,
                     first: 0,
+                    scrolled: 0.,
                     filter: TextInput::default(),
                     picker: true,
                     icons,
@@ -496,11 +559,10 @@ impl Tileception {
 
     pub(super) fn section_scroll(&mut self, amount: f64) {
         let layout = self.section_layout();
+        let visible = ((self.section_menu_rect(&layout).h - 44.) / 32.).floor().max(1.) as usize;
         if let Some(screen) = self.settings.section.as_mut() {
             if let Some(menu) = screen.menu.as_mut() {
-                let count = menu.filtered().len();
-                menu.first =
-                    (menu.first as f64 + (amount / 32.).round()).clamp(0., count.saturating_sub(1) as f64) as usize;
+                menu.scroll(amount, visible);
             } else if layout.list.contains(Point::new(self.settings.pointer.0, self.settings.pointer.1)) {
                 let total = if screen.kind == Kind::Sharing {
                     430. + self.handoff.peers.len() as f64 * 48.
@@ -539,21 +601,16 @@ impl Tileception {
     }
 
     pub(super) fn section_paste(&mut self, text: &str) {
-        let text: String = text
-            .chars()
-            .map(|character| if matches!(character, '\n' | '\r' | '\t') { ' ' } else { character })
-            .filter(|character| !character.is_control())
-            .collect();
         if let Some(screen) = self.settings.section.as_mut() {
             if let Some(menu) = screen.menu.as_mut().filter(|menu| menu.picker) {
-                menu.filter.insert(text.trim());
+                menu.filter.paste(text.trim());
                 menu.first = 0;
                 menu.selected = 0;
             } else if screen.searching {
-                screen.search.insert(text.trim());
+                screen.search.paste(text.trim());
                 screen.filter_changed();
             } else if let Some((_, input)) = screen.edit.as_mut() {
-                input.insert(&text);
+                input.paste(text);
             }
         }
         self.schedule_render();
@@ -625,32 +682,7 @@ impl Tileception {
         let inline = self.section_is_page();
         let layout = self.section_layout();
         let Some(screen) = self.settings.section.as_mut() else { return };
-        if mods.ctrl && matches!(sym, keysyms::KEY_v | keysyms::KEY_V) {
-            self.paste(Paste::Settings(self.settings.editor_epoch));
-            return;
-        }
-        if mods.ctrl && matches!(sym, keysyms::KEY_c | keysyms::KEY_C | keysyms::KEY_x | keysyms::KEY_X) {
-            let input = if let Some(menu) = screen.menu.as_mut().filter(|menu| menu.picker) {
-                Some(&mut menu.filter)
-            } else if screen.searching {
-                Some(&mut screen.search)
-            } else {
-                screen
-                    .edit
-                    .as_mut()
-                    .filter(|(field, _)| !matches!(field.form, Form::Secret) || screen.reveal)
-                    .map(|(_, input)| input)
-            };
-            if let Some(input) = input {
-                let text = input.text[input.selection()].to_string();
-                if matches!(sym, keysyms::KEY_x | keysyms::KEY_X) {
-                    input.delete(false, false);
-                }
-                self.copy_text(text);
-            }
-            self.schedule_render();
-            return;
-        }
+        let target = Paste::Settings(self.settings.editor_epoch);
         if let Some(menu) = screen.menu.as_mut() {
             let count = menu.filtered().len();
             match sym {
@@ -673,9 +705,13 @@ impl Tileception {
                     self.section_choose(selected);
                 }
                 _ if menu.picker => {
-                    edit_key(&mut menu.filter, &mut self.settings.compose, sym, mods);
-                    menu.first = 0;
-                    menu.selected = 0;
+                    let key = menu.filter.key(&mut self.settings.compose, sym, mods);
+                    // Other values: back to the first of them.
+                    if key.changed {
+                        menu.first = 0;
+                        menu.selected = 0;
+                    }
+                    self.field_clipboard(key.clipboard, target);
                 }
                 _ => {}
             }
@@ -697,8 +733,8 @@ impl Tileception {
                 screen.list_scroll = 0.;
             } else if screen.edit.take().is_none() {
                 if inline {
-                    // Keep the draft when closing a page, just like the other pages.
-                    self.close_settings();
+                    // Close as from the other pages, asking about unapplied changes.
+                    self.request_close_settings();
                 } else {
                     self.section_back(false);
                 }
@@ -759,7 +795,7 @@ impl Tileception {
                             screen.scroll.min(top).max((top + 90. - layout.body.h).max(0.)).min(layout.max_scroll);
                         if !matches!(field.form, Form::Toggle | Form::Choice(_)) {
                             let text = screen.read(&field.path);
-                            screen.edit = Some((field.clone(), TextInput { cursor: text.len(), text, anchor: None }));
+                            screen.edit = Some((field.clone(), TextInput::new(text)));
                         }
                     }
                     self.settings.editor_epoch = self.settings.editor_epoch.wrapping_add(1);
@@ -768,15 +804,21 @@ impl Tileception {
         } else if sym == keysyms::KEY_Page_Down || sym == keysyms::KEY_Page_Up {
             self.section_scroll(if sym == keysyms::KEY_Page_Down { 180. } else { -180. });
         } else if screen.searching {
-            edit_key(&mut screen.search, &mut self.settings.compose, sym, mods);
-            screen.filter_changed();
-        } else if let Some((_, input)) = screen.edit.as_mut() {
+            let key = screen.search.key(&mut self.settings.compose, sym, mods);
+            if key.changed {
+                screen.filter_changed();
+            }
+            self.field_clipboard(key.clipboard, target);
+        } else if let Some((field, input)) = screen.edit.as_mut() {
             if sym == keysyms::KEY_Return {
                 if let Err(error) = screen.finish_input() {
                     screen.error = error;
                 }
             } else {
-                edit_key(input, &mut self.settings.compose, sym, mods);
+                // A secret stays on the page until it is revealed.
+                input.hidden = matches!(field.form, Form::Secret) && !screen.reveal;
+                let key = input.key(&mut self.settings.compose, sym, mods);
+                self.field_clipboard(key.clipboard, target);
             }
         } else if matches!(sym, keysyms::KEY_Return | keysyms::KEY_space)
             && let Some(action) = screen.focus
@@ -788,6 +830,18 @@ impl Tileception {
 }
 
 impl Menu {
+    /// Scrolls by `amount` pixels, a row per wheel notch (15 pixels), so
+    /// that `visible` rows stay filled. A touchpad's smaller steps add up.
+    fn scroll(&mut self, amount: f64, visible: usize) {
+        const ROW: f64 = 15.;
+        let last = self.filtered().len().saturating_sub(visible) as f64 * ROW;
+        // Keys and a new filter move `first` by themselves.
+        let from =
+            if (self.scrolled / ROW).round() as usize == self.first { self.scrolled } else { self.first as f64 * ROW };
+        self.scrolled = (from + amount).clamp(0., last);
+        self.first = (self.scrolled / ROW).round() as usize;
+    }
+
     fn filtered(&self) -> Vec<(&str, &str)> {
         let query = self.filter.text.to_lowercase();
         self.options
@@ -803,22 +857,50 @@ pub(super) fn edges() -> usize {
     FIELDS.iter().position(|field| field.key == "general.stretch_screen_edges").expect("full-edge crossing is a field")
 }
 
-pub(super) fn edit_key(input: &mut TextInput, compose: &mut Option<xkb::compose::State>, sym: u32, mods: Mods) {
-    match sym {
-        keysyms::KEY_a | keysyms::KEY_A if mods.ctrl => input.select_all(),
-        keysyms::KEY_Left | keysyms::KEY_Right => {
-            input.move_horizontal(sym == keysyms::KEY_Right, mods.ctrl || mods.alt, mods.shift)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(count: usize) -> Menu {
+        Menu {
+            field: 0,
+            options: (0..count).map(|index| (format!("Option {index}"), index.to_string())).collect(),
+            selected: 0,
+            first: 0,
+            scrolled: 0.,
+            filter: TextInput::default(),
+            picker: false,
+            icons: Default::default(),
         }
-        keysyms::KEY_Home | keysyms::KEY_End => {
-            input.move_to(if sym == keysyms::KEY_Home { 0 } else { input.text.len() }, mods.shift)
+    }
+
+    #[test]
+    fn a_wheel_notch_scrolls_a_row() {
+        let mut menu = options(40);
+        // A wheel notch is 15 pixels.
+        menu.scroll(15., 10);
+        assert_eq!(menu.first, 1);
+        menu.scroll(-15., 10);
+        assert_eq!(menu.first, 0);
+        // A touchpad's small steps add up to rows.
+        for _ in 0..6 {
+            menu.scroll(5., 10);
         }
-        keysyms::KEY_BackSpace | keysyms::KEY_Delete => input.delete(sym == keysyms::KEY_Delete, mods.ctrl || mods.alt),
-        keysyms::KEY_u | keysyms::KEY_U if mods.ctrl => input.clear(),
-        _ if !mods.ctrl && !mods.alt && !mods.logo => {
-            if let Some(text) = crate::ui::compose_text(compose, sym) {
-                input.insert(&text);
-            }
-        }
-        _ => {}
+        assert_eq!(menu.first, 2);
+    }
+
+    #[test]
+    fn scrolling_stops_with_the_last_option_in_view() {
+        let mut menu = options(40);
+        menu.scroll(10_000., 10);
+        assert_eq!(menu.first, 30);
+        // Back from the end at once, without first undoing the overshoot.
+        menu.scroll(-15., 10);
+        assert_eq!(menu.first, 29);
+        menu.scroll(-10_000., 10);
+        assert_eq!(menu.first, 0);
+        let mut short = options(5);
+        short.scroll(100., 10);
+        assert_eq!(short.first, 0);
     }
 }

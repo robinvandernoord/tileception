@@ -13,26 +13,37 @@ mod answers;
 mod appearance;
 mod bar;
 mod battery;
+mod blur;
 mod builtin_lock;
 mod bundled;
 mod calc;
+mod calendar;
 mod capture;
 mod clipboard;
 mod colour_pick;
 mod commands;
 mod config;
 mod config_edit;
+mod confine;
 mod controls;
 mod cursor;
+mod dashboard;
+mod dashboard_shm;
+mod dashboard_surface;
+mod desk;
 mod doctor;
+mod doctor_mcp;
 mod doctor_policy;
 mod drag;
 mod drag_actions;
 mod duck;
 mod feedback;
 mod file_actions;
+mod file_chooser;
 mod focus;
+mod frame_timing;
 mod frost;
+mod game;
 mod gestures;
 mod global_shortcuts;
 mod greeter;
@@ -40,7 +51,9 @@ mod handlers;
 mod handoff;
 mod headless;
 mod home;
+mod ics;
 mod idle;
+mod image_copy;
 mod inject;
 mod input;
 mod ipc;
@@ -54,25 +67,39 @@ mod media;
 mod minimap;
 mod minimized;
 mod mirror;
+mod mirroring;
+mod network;
+mod notification_mode;
+mod notification_switch;
 mod notifications;
 mod osd;
 mod outputs;
 mod panel;
 mod password;
 mod persistence;
+mod plugin_install;
 mod plugins;
 mod pointer_lock;
+mod polkit;
 mod power;
 mod remote_desktop;
 mod render;
+mod rounded;
 mod rules;
 mod scale;
+mod screen_cast;
 mod screensaver;
 mod selection;
+mod send;
 mod settings;
+mod shake;
 mod shapes;
+mod share_pick;
 mod shell;
+mod shortcuts_inhibit;
+mod shot;
 mod sleep;
+mod sound;
 mod state;
 mod text;
 mod text_input;
@@ -84,11 +111,14 @@ mod tray_bus;
 mod udev;
 #[allow(clippy::min_ident_chars, reason = "ui is the established name for the interface drawing module")]
 mod ui;
+mod updates;
 mod wake;
 mod wallpaper;
 mod winit;
+mod x11_paste;
 mod xwayland;
 mod zones;
+mod zoom;
 
 use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
 
@@ -101,17 +131,23 @@ Usage:
   tileception msg <command> [args...]
   tileception msg --help
   tileception config get|set|add <section.key> [value]
+  tileception greeter show|get|set|path [key] [value]
   tileception setup [options]
   tileception pair [<passphrase words...> | --new | --off | --show]
   tileception plugin <id>
+  tileception doctor-mcp <plugin id>
 
 Starts the Tileception compositor, or with `msg` controls a running one.
 `config` reads or changes one setting in config.toml, keeping its comments
-(`tileception config --help`). `setup` chooses the desktop's parts and the
-login screen again (`tileception setup --help`). `pair` shows or sets the
-passphrase that lets other computers share this mouse and keyboard
+(`tileception config --help`); `greeter` does the same for the login
+screen's settings, asking for an administrator's password to change them
+(`tileception greeter --help`). `setup` re-runs desktop and login screen
+setup (`tileception setup --help`). `pair` shows or sets the passphrase
+that lets other computers share this mouse and keyboard
 (`tileception pair --help`). `plugin` serves a bundled plugin over MCP;
-Tileception starts these itself.
+Tileception starts these itself. `doctor-mcp` exposes a plugin's tools to
+Doctor's agent over MCP, confirming each call with the compositor
+(started automatically).
 A command after `--` is started once the compositor is up.
 
 Modes:
@@ -136,19 +172,22 @@ Files:
   ~/.local/state/tileception/tileception.log the session's log (from
                                              tileception-session)
   /etc/tileception/greeter.toml              the greeter's settings
-  /var/lib/tileception-greeter/state.toml    who logged in last, and with
-                                             which session (greeter)
+  /var/lib/tileception-greeter/state.toml    last logged-in user and session
+                                             (greeter)
 
 Environment:
   TILECEPTION_SOCKET         command socket for `msg`; set for programs inside
-  TILECEPTION_TERMINAL       the terminal `terminal` opens
+  TILECEPTION_TERMINAL       terminal emulator launched by the `terminal` command
   TILECEPTION_SCALE          output scale, overriding [outputs]
   TILECEPTION_HEADLESS_SIZE  headless screen size, such as 1280x800
   TILECEPTION_RENDER_NODE    headless render node, such as /dev/dri/renderD128
+  TILECEPTION_UPDATES        start the update manager nested or headless too
+  TILECEPTION_POLKIT         be the polkit agent nested or headless too
+  TILECEPTION_PORTAL         serve the portal backend nested or headless too
   RUST_LOG                   log filter (default: info,smithay=warn)
   GREETD_SOCK                greetd's socket, set by greetd (greeter)
   TILECEPTION_GREETER_CONFIG the greeter's settings file, for tests
-  TILECEPTION_GREETER_STATE  the greeter's memory file, for tests
+  TILECEPTION_GREETER_STATE  greeter state file, for tests
   TILECEPTION_GREETER_PASSWD a passwd file to list people from, for tests
   TILECEPTION_GREETER_SESSIONS Wayland session directories, for tests
 ";
@@ -180,6 +219,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if argv.first().map(String::as_str) == Some("pick-source") {
+        if let Err(err) = share_pick::run() {
+            eprintln!("tileception pick-source: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if argv.first().map(String::as_str) == Some("pair") {
         if let Err(err) = handoff::pair::run(&argv[1..]) {
             eprintln!("tileception pair: {err}");
@@ -199,9 +245,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if argv.first().map(String::as_str) == Some("doctor-mcp") {
+        if let Err(err) = doctor_mcp::run(&argv[1..]) {
+            eprintln!("tileception doctor-mcp: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if argv.first().map(String::as_str) == Some("home") {
         if let Err(err) = home::run(&argv[1..]) {
             eprintln!("tileception home: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if argv.first().map(String::as_str) == Some("greeter") {
+        if let Err(err) = greeter::edit::run(&argv[1..]) {
+            eprintln!("tileception greeter: {err}");
             std::process::exit(1);
         }
         return Ok(());
@@ -274,6 +334,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let display: Display<Tileception> = Display::new()?;
     let mut state = Tileception::new(&mut event_loop, display, config, nested);
     state.init_idle();
+    crate::frame_timing::init(&mut state);
 
     if headless {
         headless::init(&mut event_loop, &mut state)?;
@@ -283,6 +344,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         udev::init(&mut event_loop, &mut state)?;
     }
     config::watch(&event_loop.handle(), config_path);
+    wallpaper::watch(&event_loop.handle());
     let socket = ipc::socket_path(&state.socket_name.to_string_lossy());
     ipc::listen(&mut event_loop, &socket)?;
     state.ipc_socket = Some(socket.clone());
@@ -302,6 +364,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.start_sleep_watch();
         state.start_screensaver();
         export_session_environment(&state);
+        if argv.iter().any(|argument| argument == RESTARTED) {
+            restart_portals();
+        }
+    }
+    // TILECEPTION_PORTAL serves the portal backend from a nested or headless
+    // instance, on its session bus, for tests with a portal of their own.
+    if (nested || headless) && std::env::var_os("TILECEPTION_PORTAL").is_some() {
+        state.start_portal();
+    }
+    // TILECEPTION_POLKIT makes a nested or headless instance the polkit
+    // agent of what it starts, for tests.
+    if state.session_services || std::env::var_os("TILECEPTION_POLKIT").is_some() {
+        state.polkit_wanted = true;
+        state.start_polkit();
     }
     // TILECEPTION_POWER_SUPPLY points at a stand-in for /sys/class/power_supply,
     // for tests; such a battery never notifies, hibernates or changes profiles.
@@ -309,6 +385,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(root) => state.start_battery(Some(root.into()), false),
         None if !nested && !headless => state.start_battery(None, true),
         None => {}
+    }
+    // A nested or headless instance shares its system with the desktop it
+    // runs in, which already shows the updates: there, only on request.
+    if (!nested && !headless) || std::env::var_os("TILECEPTION_UPDATES").is_some() {
+        state.start_updates();
+    }
+    // TILECEPTION_NETWORK_BUS points at a stand-in for NetworkManager, for tests.
+    match std::env::var(crate::network::manager::BUS_VARIABLE) {
+        Ok(address) => state.start_network(Some(address)),
+        Err(_) if !headless => state.start_network(None),
+        Err(_) => {}
     }
     let notification_bus = std::env::var("TILECEPTION_NOTIFICATION_BUS").ok();
     state.notification_bus = notification_bus.clone();
@@ -340,6 +427,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.start_xwayland();
     state.init_launcher();
     state.init_plugins();
+    state.init_installer();
+    state.apply_calendar();
     let args: Vec<String> = std::env::args().skip_while(|argument| argument != "--").skip(1).collect();
     if let Some((cmd, rest)) = args.split_first() {
         state.spawn(cmd, rest);
@@ -348,10 +437,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Events for clients (keys above all) go out as soon as they are made,
     // not with the next frame.
     event_loop.run(None, &mut state, |state| {
+        state.game_mode_refresh();
         let _ = state.display_handle.flush_clients();
+        state.flush_dashboard_clients();
     })?;
+    // Restart replaces this process without running its destructors.
+    drop(state.recording.take());
     let _ = std::fs::remove_file(&socket);
     state.clipboard.stop();
+    // Logging out, quitting and restarting close no windows.
+    state.remember_doctor_window();
     state.stop_plugins();
     if state.restart {
         return Err(restart_in_place().into());
@@ -418,7 +513,10 @@ fn run_greeter(nested: bool, headless: bool) -> Result<(), Box<dyn std::error::E
     }
     state.start_greeter(file)?;
     event_loop.run(None, &mut state, |state| {
+        // A screen that came up, or changed mode, scale or rotation since.
+        state.greeter_refit_wallpapers();
         let _ = state.display_handle.flush_clients();
+        state.flush_dashboard_clients();
     })?;
     if let Some(socket) = socket {
         let _ = std::fs::remove_file(socket);
@@ -426,11 +524,36 @@ fn run_greeter(nested: bool, headless: bool) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// The portal backends that are Wayland clients, started again after a
+/// restart in place. They exit with the old compositor, and the portal
+/// frontend at once asks D-Bus to start them again, before this one listens;
+/// that start fails, and dbus-daemon waits its whole start timeout (two
+/// minutes) before trying again. Meanwhile every app that asks the portal
+/// for settings as it starts (GTK 4 ones, such as Ghostty) opens no window.
+/// A backend that comes up and takes its name ends the wait.
+const RESTARTED_PORTALS: [&str; 2] = ["xdg-desktop-portal-gtk.service", "xdg-desktop-portal-wlr.service"];
+
+fn restart_portals() {
+    // Queued, not waited for: the compositor keeps starting meanwhile.
+    let spawned = std::process::Command::new("systemctl")
+        .args(["--user", "--no-block", "restart"])
+        .args(RESTARTED_PORTALS)
+        .spawn();
+    match spawned {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(error) => tracing::warn!("could not restart the portal backends: {error}"),
+    }
+}
+
 /// Lets D-Bus and systemd started programs (portals, notification daemons,
 /// gnome-terminal-server) find this session.
 fn export_session_environment(state: &Tileception) {
     let mut vars = vec!["WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP"];
-    for var in ["SSH_AUTH_SOCK", "GNOME_DESKTOP_SESSION_ID"] {
+    for var in ["SSH_AUTH_SOCK", "GNOME_DESKTOP_SESSION_ID", "XDG_CONFIG_DIRS"] {
         if std::env::var_os(var).is_some() {
             vars.push(var);
         }

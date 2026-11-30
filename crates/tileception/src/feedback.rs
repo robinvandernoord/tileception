@@ -1,15 +1,31 @@
 //! "Send feedback": confirm an exact preview and optional system details
 //! before opening a pre-filled GitHub issue in the browser. The issue is
 //! filed under the user's own GitHub account; nothing is sent from here.
+//!
+//! An optional screenshot is picked with the area screenshot tool, which
+//! can draw on it and blur what is private. A link cannot carry a picture,
+//! so it goes on the clipboard and into a file when the issue opens, for
+//! the user to paste or attach on GitHub themselves.
 
 use std::{
     fmt::Write as _,
     ops::Range,
-    sync::atomic::{AtomicU64, Ordering},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
-use smithay::{backend::renderer::gles::GlesRenderer, input::keyboard::keysyms};
+use smithay::{
+    backend::{
+        allocator::Fourcc,
+        renderer::{element::memory::MemoryRenderBuffer, gles::GlesRenderer},
+    },
+    input::keyboard::keysyms,
+    utils::Transform,
+};
 use tileception_core::{Point, Rect};
 
 use crate::{
@@ -17,22 +33,78 @@ use crate::{
     config::Mods,
     render::OutputElement,
     shapes::Shape,
-    ui::{Align, Painter, PointerAction, PointerTarget, Style},
+    ui::{Button, Look, Painter, PointerAction, PointerTarget, Style},
 };
 
 const NEW_ISSUE: &str = "https://github.com/robinvandernoord/tileception/issues/new";
 static NEXT_DIALOG: AtomicU64 = AtomicU64::new(0);
+/// The screenshot's thumbnail is made to fit this, in pixels, and drawn
+/// smaller.
+const PREVIEW: (u32, u32) = (192, 120);
+/// The screenshot's row, with its thumbnail and buttons.
+const SHOT_ROW: f64 = 40.0;
 
 /// The new-issue page with `title` (may be empty) and a body holding the
 /// version. The `feedback` label comes from the issue template, which GitHub
 /// applies for anyone; labels in the query only stick for people who may
 /// label issues.
 pub fn issue_url(title: &str) -> String {
-    issue_url_with_body(title, &issue_body("", None, None))
+    issue_url_with_body(title, &issue_body("", None, None, None))
 }
 
-fn issue_body(message: &str, conversation: Option<&str>, details: Option<&str>) -> String {
-    let mut body = format!("{}\n\n---\nTileception {}\n", message.trim_end(), env!("CARGO_PKG_VERSION"));
+/// Where the screenshot is saved when the issue opens, for attaching it by
+/// hand once the clipboard holds something else. Each opened issue replaces
+/// the last one's. The temporary folder may be shared, so the name carries
+/// the user id: another user's file there cannot be replaced or read.
+fn screenshot_path() -> PathBuf {
+    std::env::temp_dir().join(screenshot_name(crate::greeter::current_uid()))
+}
+
+fn screenshot_name(uid: u32) -> String {
+    format!("tileception-feedback-screenshot-{uid}.png")
+}
+
+/// Writes `png` to `path` for this user's eyes only. It is written next to
+/// it first and renamed over it, which replaces a link there rather than
+/// following it, and fails on another user's file in a shared folder.
+fn save_screenshot(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
+    use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+    let temporary = path.with_extension(format!("png.{}.new", std::process::id()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(png))
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// A hidden note where the screenshot belongs: GitHub shows comments while
+/// editing, not in the filed issue.
+fn screenshot_note(path: &str) -> String {
+    format!("<!-- Press Ctrl+V here to add the screenshot, or drag in {path} -->")
+}
+
+/// The thumbnail's size, scaled down proportionally to fit `room`.
+fn fit_preview(size: (i32, i32), room: (f64, f64)) -> (f64, f64) {
+    let (width, height) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
+    let scale = (room.0 / width).min(room.1 / height).clamp(0.0, 1.0);
+    ((width * scale).max(1.0), (height * scale).max(1.0))
+}
+
+fn issue_body(message: &str, screenshot: Option<&str>, conversation: Option<&str>, details: Option<&str>) -> String {
+    let mut body = message.trim_end().to_string();
+    if let Some(screenshot) = screenshot {
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str(&screenshot_note(screenshot));
+    }
+    let _ = write!(body, "\n\n---\nTileception {}\n", env!("CARGO_PKG_VERSION"));
     if let Some(conversation) = conversation {
         body.push('\n');
         body.push_str(conversation);
@@ -54,6 +126,8 @@ pub struct Feedback {
     title: crate::text_input::TextInput,
     message: crate::text_input::TextInput,
     details: Option<String>,
+    /// None until the user adds one with the area screenshot tool.
+    screenshot: Screenshot,
     /// Doctor's last question and answer, when opened from Doctor; only
     /// sent once the user checks it.
     conversation: Option<String>,
@@ -70,13 +144,63 @@ pub struct Feedback {
 }
 
 impl Feedback {
+    /// The Wizard goes in the screenshot only with the conversation:
+    /// it shows more than the last question and answer, so leaving the
+    /// conversation out leaves the panel out too.
+    pub(crate) fn shows_doctor(&self) -> bool {
+        self.conversation.is_some() && self.with_conversation
+    }
+
     fn body(&self) -> String {
+        let screenshot =
+            matches!(self.screenshot, Screenshot::Attached(_)).then(|| screenshot_path().display().to_string());
         issue_body(
             &self.message.text,
+            screenshot.as_deref(),
             self.conversation.as_deref().filter(|_| self.with_conversation),
             self.details.as_deref(),
         )
     }
+}
+
+enum Screenshot {
+    Off,
+    Attached(Shot),
+    /// Taken out because it showed the Wizard after the conversation
+    /// was left out.
+    Dropped,
+}
+
+/// The exact picture that goes with the issue, and its thumbnail.
+struct Shot {
+    png: Arc<[u8]>,
+    size: (u32, u32),
+    preview: MemoryRenderBuffer,
+    preview_size: (i32, i32),
+    includes_wizard: bool,
+    /// The frozen screen, area and marks, for Edit.
+    draft: Option<crate::shot::Draft>,
+}
+
+/// A picture from the area screenshot tool, with its marks drawn on.
+pub(crate) struct Picture {
+    pub png: Vec<u8>,
+    /// Its opaque RGBA pixels, for the thumbnail.
+    pub rgba: Vec<u8>,
+    pub size: (u32, u32),
+    /// The frozen screen, area and marks, for Edit.
+    pub draft: Option<crate::shot::Draft>,
+    pub includes_wizard: bool,
+}
+
+/// A thumbnail of opaque RGBA pixels that fits [`PREVIEW`]: its pixels,
+/// width and height.
+fn thumbnail(rgba: Vec<u8>, width: u32, height: u32) -> Option<(Vec<u8>, u32, u32)> {
+    use image::imageops::FilterType;
+    let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(width, height, rgba)?);
+    let preview = image.resize(PREVIEW.0, PREVIEW.1, FilterType::Triangle).to_rgba8();
+    let (width, height) = (preview.width(), preview.height());
+    Some((preview.into_raw(), width, height))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -84,6 +208,11 @@ enum Action {
     Title,
     Message,
     Conversation,
+    /// Opens the area screenshot tool to pick a picture.
+    AddShot,
+    /// Opens it again on the attached picture.
+    EditShot,
+    RemoveShot,
     Details,
     Cancel,
     Review,
@@ -105,11 +234,26 @@ impl PointerAction for Action {
             state.feedback_activate(*self);
         }
     }
+
+    fn middle_click(&self, state: &mut Tileception, _rect: Rect, point: Point) -> bool {
+        let Some(epoch) = state.feedback.as_ref().filter(|feedback| !feedback.review).map(|feedback| feedback.epoch)
+        else {
+            return false;
+        };
+        if !matches!(self, Self::Title | Self::Message) {
+            return false;
+        }
+        state.feedback_cursor_at(*self, point, false);
+        state.paste_primary(crate::launcher::Paste::Feedback(epoch, *self == Self::Title));
+        true
+    }
 }
 
 struct Layout {
     panel: Rect,
     preview: Rect,
+    /// The screenshot's row: its label, thumbnail and buttons.
+    shot: Rect,
     title: Rect,
     message: Rect,
     controls: Vec<(Action, Rect)>,
@@ -137,7 +281,8 @@ impl Tileception {
 
     /// Like [`Self::send_feedback`], offering to include `conversation`.
     pub fn open_feedback(&mut self, title: &str, conversation: Option<String>) {
-        if self.is_locked() {
+        // One is open already, waiting for its screenshot.
+        if self.is_locked() || self.shot.as_ref().is_some_and(|shot| shot.feedback().is_some()) {
             return;
         }
         self.launcher.open = false;
@@ -146,9 +291,10 @@ impl Tileception {
         self.ui_pressed = None;
         self.stop_key_repeat();
         self.feedback = Some(Feedback {
-            title: crate::text_input::TextInput { text: title.into(), cursor: title.len(), anchor: None },
-            message: Default::default(),
+            title: crate::text_input::TextInput::new(title),
+            message: crate::text_input::TextInput::default().multiline(4096),
             details: None,
+            screenshot: Screenshot::Off,
             conversation,
             with_conversation: false,
             selected: if title.is_empty() { Action::Title } else { Action::Message },
@@ -178,20 +324,61 @@ impl Tileception {
             Action::Cancel => self.close_feedback(),
             Action::Open => {
                 let Some(feedback) = &self.feedback else { return };
-                let url =
-                    if feedback.details.is_none() && !feedback.with_conversation && feedback.message.text.is_empty() {
-                        issue_url(&feedback.title.text)
-                    } else {
-                        issue_url_with_body(&feedback.title.text, &feedback.body())
-                    };
+                let png = match &feedback.screenshot {
+                    Screenshot::Attached(shot) => Some(shot.png.clone()),
+                    Screenshot::Off | Screenshot::Dropped => None,
+                };
+                let url = if feedback.details.is_none()
+                    && !feedback.with_conversation
+                    && png.is_none()
+                    && feedback.message.text.is_empty()
+                {
+                    issue_url(&feedback.title.text)
+                } else {
+                    issue_url_with_body(&feedback.title.text, &feedback.body())
+                };
                 self.close_feedback();
+                if let Some(png) = png {
+                    let path = screenshot_path();
+                    if let Err(err) = save_screenshot(&path, &png) {
+                        tracing::warn!("could not save {}: {err}", path.display());
+                    }
+                    self.lend_clipboard_png(png);
+                }
                 self.spawn("xdg-open", &[url]);
             }
+            Action::AddShot | Action::EditShot => {
+                let Some(mut feedback) = self.feedback.take() else { return };
+                feedback.selected = action;
+                feedback.selecting = None;
+                let draft = match &feedback.screenshot {
+                    Screenshot::Attached(shot) if action == Action::EditShot => shot.draft.clone(),
+                    _ => None,
+                };
+                self.ui_pressed = None;
+                self.stop_key_repeat();
+                // The dialog waits in the picker, out of its picture.
+                self.capture_for_feedback(feedback, draft);
+            }
+            Action::RemoveShot => {
+                let Some(feedback) = &mut self.feedback else { return };
+                // Removed: the picture is dropped, never saved or copied.
+                feedback.screenshot = Screenshot::Off;
+                feedback.selected = Action::AddShot;
+                feedback.scroll = 0;
+                self.schedule_render();
+            }
             Action::Conversation => {
-                if let Some(feedback) = &mut self.feedback {
-                    feedback.with_conversation = !feedback.with_conversation;
-                    feedback.selected = Action::Conversation;
-                    feedback.scroll = 0;
+                let Some(feedback) = &mut self.feedback else { return };
+                feedback.with_conversation = !feedback.with_conversation;
+                feedback.selected = Action::Conversation;
+                feedback.scroll = 0;
+                // The Wizard shows more than the last question and
+                // answer: a picture with it goes when the conversation does.
+                if !feedback.with_conversation
+                    && matches!(&feedback.screenshot, Screenshot::Attached(shot) if shot.includes_wizard)
+                {
+                    feedback.screenshot = Screenshot::Dropped;
                 }
                 self.schedule_render();
             }
@@ -216,6 +403,48 @@ impl Tileception {
             }
             Action::Title | Action::Message => {}
         }
+    }
+
+    /// Open and drawn: not waiting in the screenshot tool.
+    pub(crate) fn feedback_visible(&self) -> bool {
+        self.feedback.is_some()
+    }
+
+    /// The screenshot tool is done with `feedback`: the dialog comes back,
+    /// with the picture attached, or as it was if it could not be made.
+    pub(crate) fn feedback_attach(&mut self, mut feedback: Feedback, picture: Result<Picture, String>) {
+        match picture {
+            Ok(Picture { png, rgba, size, draft, includes_wizard }) => match thumbnail(rgba, size.0, size.1) {
+                Some((pixels, width, height)) => {
+                    let preview_size = (width as i32, height as i32);
+                    let preview = MemoryRenderBuffer::from_slice(
+                        &pixels,
+                        Fourcc::Abgr8888,
+                        preview_size,
+                        1,
+                        Transform::Normal,
+                        None,
+                    );
+                    feedback.screenshot = Screenshot::Attached(Shot {
+                        png: png.into(),
+                        size,
+                        preview,
+                        preview_size,
+                        includes_wizard,
+                        draft,
+                    });
+                    feedback.selected = Action::EditShot;
+                }
+                None => tracing::warn!("feedback screenshot: no thumbnail"),
+            },
+            Err(error) => {
+                tracing::warn!("feedback screenshot: {error}");
+                self.notify_locally("Screenshot not attached", &error, tileception_notify::Urgency::Normal);
+            }
+        }
+        self.feedback = Some(feedback);
+        self.force_keyboard_focus_sync();
+        self.schedule_render();
     }
 
     fn feedback_system_details(&self) -> String {
@@ -274,18 +503,37 @@ impl Tileception {
         let bottom = panel.bottom() - if tight { 40.0 } else { 48.0 };
         let button_h = if tight { 28.0 } else { 36.0 };
         let details = Rect::new(left, bottom - 40.0, inner, 28.0);
+        let shot = Rect::new(left, details.y - SHOT_ROW - 4.0, inner, SHOT_ROW);
         let conversation = self
             .feedback
             .as_ref()
             .is_some_and(|feedback| feedback.conversation.is_some())
-            .then(|| Rect::new(left, details.y - 32.0, inner, 28.0));
-        let switches = conversation.unwrap_or(details);
+            .then(|| Rect::new(left, shot.y - 32.0, inner, 28.0));
+        let above = conversation.unwrap_or(shot).y;
         let title = Rect::new(left, top + 16.0, inner, 28.0);
-        let message = Rect::new(left, title.bottom() + 30.0, inner, (switches.y - title.bottom() - 42.0).max(1.0));
+        let message_top = title.bottom() + 30.0;
+        let message = Rect::new(left, message_top, inner, (above - message_top - 12.0).max(1.0));
         let review = self.feedback.as_ref().is_some_and(|feedback| feedback.review);
         let mut controls = if review { Vec::new() } else { vec![(Action::Title, title), (Action::Message, message)] };
         if let Some(conversation) = conversation {
             controls.push((Action::Conversation, conversation));
+        }
+        // The screenshot's buttons, at the end of its row; the review only
+        // shows the picture.
+        let attached =
+            self.feedback.as_ref().is_some_and(|feedback| matches!(feedback.screenshot, Screenshot::Attached(_)));
+        let shot_buttons: &[(Action, f64)] = if review {
+            &[]
+        } else if attached {
+            &[(Action::EditShot, 72.0), (Action::RemoveShot, 88.0)]
+        } else {
+            &[(Action::AddShot, 156.0)]
+        };
+        let mut shot_x = shot.right() - 6.0 - shot_buttons.iter().map(|(_, width)| width + 6.0).sum::<f64>() + 6.0;
+        for (action, width) in shot_buttons {
+            let width = width.min(inner / 2.0);
+            controls.push((*action, Rect::new(shot_x, shot.y + (shot.h - 30.0) / 2.0, width, 30.0)));
+            shot_x += width + 6.0;
         }
         controls.push((Action::Details, details));
         // Buttons sit together on the right, the step forward last, and
@@ -308,7 +556,8 @@ impl Tileception {
             panel,
             title,
             message,
-            preview: Rect::new(left, top, inner, (switches.y - top - 20.0).max(1.0)),
+            preview: Rect::new(left, top, inner, (above - top - 20.0).max(1.0)),
+            shot,
             controls,
         }
     }
@@ -366,6 +615,8 @@ impl Tileception {
     }
 
     pub(crate) fn feedback_key(&mut self, sym: u32, mods: Mods) {
+        // The keypad's arrows move between the message's rows too.
+        let sym = crate::text_input::plain(sym);
         let layout = self.feedback_layout();
         let Some(feedback) = &mut self.feedback else { return };
         feedback.edited = Instant::now();
@@ -386,60 +637,17 @@ impl Tileception {
             feedback.selected = layout.controls[next].0;
         } else if !feedback.review && matches!(feedback.selected, Action::Title | Action::Message) {
             let title = feedback.selected == Action::Title;
-            if mods.ctrl && matches!(sym, keysyms::KEY_v | keysyms::KEY_V) {
-                let target = crate::launcher::Paste::Feedback(feedback.epoch, title);
-                self.paste(target);
-                return;
-            }
+            let target = crate::launcher::Paste::Feedback(feedback.epoch, title);
             let input = if title { &mut feedback.title } else { &mut feedback.message };
-            let word = mods.ctrl || mods.alt;
-            if mods.ctrl && matches!(sym, keysyms::KEY_c | keysyms::KEY_C | keysyms::KEY_x | keysyms::KEY_X) {
-                let selection = input.selection();
-                if !selection.is_empty() {
-                    let text = input.text[selection].to_string();
-                    if matches!(sym, keysyms::KEY_x | keysyms::KEY_X) {
-                        input.insert("");
-                    }
-                    self.copy_text(text);
+            match sym {
+                keysyms::KEY_Return | keysyms::KEY_KP_Enter if title => feedback.selected = Action::Message,
+                // Between the message's rows, which only its layout knows.
+                keysyms::KEY_Up | keysyms::KEY_Down | keysyms::KEY_Page_Up | keysyms::KEY_Page_Down if !title => {
+                    self.feedback_move_vertical(sym, mods.shift);
                 }
-            } else {
-                match sym {
-                    keysyms::KEY_Left | keysyms::KEY_Right => {
-                        input.move_horizontal(sym == keysyms::KEY_Right, word, mods.shift)
-                    }
-                    keysyms::KEY_BackSpace | keysyms::KEY_Delete => input.delete(sym == keysyms::KEY_Delete, word),
-                    keysyms::KEY_a | keysyms::KEY_A if mods.ctrl => input.select_all(),
-                    keysyms::KEY_u | keysyms::KEY_U if mods.ctrl => input.clear(),
-                    keysyms::KEY_Home | keysyms::KEY_End => {
-                        let start = if title || mods.ctrl {
-                            0
-                        } else {
-                            input.text[..input.cursor].rfind('\n').map_or(0, |offset| offset + 1)
-                        };
-                        let end = if title || mods.ctrl {
-                            input.text.len()
-                        } else {
-                            input.cursor
-                                + input.text[input.cursor..].find('\n').unwrap_or(input.text.len() - input.cursor)
-                        };
-                        input.move_to(if sym == keysyms::KEY_Home { start } else { end }, mods.shift);
-                    }
-                    keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
-                        if title {
-                            feedback.selected = Action::Message;
-                        } else {
-                            input.insert("\n");
-                        }
-                    }
-                    keysyms::KEY_Up | keysyms::KEY_Down | keysyms::KEY_Page_Up | keysyms::KEY_Page_Down if !title => {
-                        self.feedback_move_vertical(sym, mods.shift);
-                    }
-                    _ if !mods.ctrl && !mods.alt && !mods.logo => {
-                        if let Some(text) = crate::ui::compose_text(&mut feedback.compose, sym) {
-                            input.insert(&text);
-                        }
-                    }
-                    _ => {}
+                _ => {
+                    let key = input.key(&mut feedback.compose, sym, mods);
+                    self.field_clipboard(key.clipboard, target);
                 }
             }
         } else {
@@ -516,9 +724,8 @@ impl Tileception {
         if feedback.epoch != epoch || feedback.review {
             return;
         }
-        let line: String = text.chars().map(|character| if character.is_control() { ' ' } else { character }).collect();
         let input = if title { &mut feedback.title } else { &mut feedback.message };
-        input.insert(&line);
+        input.paste(text);
         feedback.edited = Instant::now();
         self.feedback_keep_caret();
         self.schedule_render();
@@ -554,7 +761,7 @@ impl Tileception {
             feedback.selected = action;
             feedback.edited = Instant::now();
             let input = if title { &mut feedback.title } else { &mut feedback.message };
-            input.move_to(range.start + byte, extend);
+            input.press(range.start + byte, extend);
         }
         self.feedback_keep_caret();
         self.schedule_render();
@@ -567,13 +774,17 @@ impl Tileception {
     }
 
     pub(crate) fn feedback_release(&mut self) {
-        if let Some(feedback) = &mut self.feedback {
-            feedback.selecting = None;
-        }
+        let Some(feedback) = &mut self.feedback else { return };
+        let selected = match feedback.selecting.take() {
+            Some(Action::Title) => feedback.title.selected_text(),
+            Some(_) => feedback.message.selected_text(),
+            None => None,
+        };
+        self.offer_primary(selected);
     }
 
     pub(crate) fn feedback_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
-        let Some(feedback) = &self.feedback else { return Vec::new() };
+        let Some(feedback) = self.feedback.as_ref() else { return Vec::new() };
         let layout = self.feedback_layout();
         let theme = &self.theme;
         let mut painter = Painter::new(self, renderer);
@@ -608,10 +819,11 @@ impl Tileception {
                         );
                     }
                     let track = Rect::new(rect.x + 8.0, rect.y + (rect.h - 20.0) / 2.0, 36.0, 20.0);
-                    let (checked, text) = if *action == Action::Conversation {
-                        (feedback.with_conversation, "Include the last Doctor question and answer")
-                    } else {
-                        (feedback.details.is_some(), "Include system details")
+                    let (checked, text) = match action {
+                        Action::Conversation => {
+                            (feedback.with_conversation, "Include the last Wizard question and answer")
+                        }
+                        _ => (feedback.details.is_some(), "Include system details"),
                     };
                     crate::panel::draw_switch(&mut painter, track, checked, false, true);
                     let label =
@@ -620,46 +832,27 @@ impl Tileception {
                 }
                 _ => {
                     let primary = matches!(action, Action::Review | Action::Open);
-                    painter.shape(
-                        *rect,
-                        Shape {
-                            fill: if primary {
-                                (theme.accent, theme.accent_end)
-                            } else {
-                                (theme.surface_raised, theme.surface_raised)
-                            },
-                            radius: 6.0,
-                            border_width: if selected {
-                                2.0
-                            } else if primary {
-                                0.0
-                            } else {
-                                1.0
-                            },
-                            border: if selected {
-                                if primary { theme.text } else { theme.accent }
-                            } else {
-                                theme.border
-                            },
-                            ..Default::default()
-                        },
-                    );
                     let text = match action {
                         Action::Cancel => "Cancel",
                         Action::Review => "Review",
-                        Action::Edit => "Edit",
+                        Action::Edit | Action::EditShot => "Edit",
+                        Action::AddShot => "Add screenshot...",
+                        Action::RemoveShot => "Remove",
                         _ => "Open in browser",
                     };
-                    painter.text(
-                        text,
-                        *rect,
-                        Style::new(theme.font_size, if primary { theme.on_accent } else { theme.text })
-                            .weight(if primary { 600 } else { 400 })
-                            .align(Align::Centre),
-                    );
+                    let look = if primary { Look::Primary } else { Look::Plain };
+                    let hover = rect.contains(Point::new(self.pointer.x, self.pointer.y));
+                    painter.button(*rect, Button::new(text, look).focused(selected), hover);
                 }
             }
         }
+        let buttons = layout
+            .controls
+            .iter()
+            .filter(|(action, _)| matches!(action, Action::AddShot | Action::EditShot | Action::RemoveShot))
+            .map(|(_, rect)| rect.x)
+            .fold(layout.shot.right(), f64::min);
+        self.draw_feedback_shot(&mut painter, layout.shot, buttons);
         if !feedback.review {
             for (action, rect, label, placeholder) in [
                 (Action::Title, layout.title, "Title", "Short summary"),
@@ -703,12 +896,44 @@ impl Tileception {
         if rows.len() > visible {
             let last = (scroll + visible).min(rows.len());
             painter.text(
-                &format!("Lines {} to {last} of {}. Up and Down scroll.", scroll + 1, rows.len()),
+                &format!("Lines {}\u{2013}{last} of {} \u{00b7} Up/Down to scroll", scroll + 1, rows.len()),
                 Rect::new(layout.preview.x, layout.preview.bottom() + 2.0, layout.preview.w, 18.0),
                 Style::new(theme.font_size * 0.8, theme.muted),
             );
         }
         painter.finish()
+    }
+
+    /// The screenshot's row up to its buttons at `end`: the thumbnail, if
+    /// one is attached, and what it is.
+    fn draw_feedback_shot(&self, painter: &mut Painter<'_>, rect: Rect, end: f64) {
+        let Some(feedback) = &self.feedback else { return };
+        let theme = &self.theme;
+        let mut left = rect.x + 8.0;
+        let note = match &feedback.screenshot {
+            Screenshot::Attached(shot) => {
+                let picture = Rect::new(left, rect.y + 2.0, (rect.h - 4.0) * 1.6, rect.h - 4.0);
+                // Shrunk to fit whole, so all of what is sent can be seen.
+                let (width, height) = fit_preview(shot.preview_size, (picture.w - 2.0, picture.h - 2.0));
+                let corner = (picture.x + (picture.w - width) / 2.0, picture.y + (picture.h - height) / 2.0);
+                painter.fill(Rect::new(corner.0 - 1.0, corner.1 - 1.0, width + 2.0, height + 2.0), theme.border, 3.0);
+                let pixels = (f64::from(shot.preview_size.0.max(1)), f64::from(shot.preview_size.1.max(1)));
+                painter.image_scaled(&shot.preview, pixels, Rect::new(corner.0, corner.1, width, height));
+                left = picture.right() + 10.0;
+                let doctor = if shot.includes_wizard { ", with the Wizard" } else { "" };
+                format!("{} x {}, attached{doctor}", shot.size.0, shot.size.1)
+            }
+            Screenshot::Off => "Capture an area, annotate, or blur private details".into(),
+            Screenshot::Dropped => "Screenshot removed because it included the Wizard. Add it again.".into(),
+        };
+        let width = (end - 8.0 - left).max(1.0);
+        let half = rect.h / 2.0;
+        painter.text("Screenshot", Rect::new(left, rect.y + 1.0, width, half), Style::new(theme.font_size, theme.text));
+        painter.text(
+            &note,
+            Rect::new(left, rect.y + half - 1.0, width, half),
+            Style::new(theme.font_size * 0.85, theme.muted),
+        );
     }
 
     fn draw_feedback_field(&self, painter: &mut Painter<'_>, action: Action, rect: Rect, placeholder: &str) {
@@ -793,12 +1018,62 @@ mod tests {
 
     #[test]
     fn adds_the_conversation_before_details() {
-        let body = issue_body("Broken", Some("Last Doctor question:\nWhy?\n"), Some("OS: test\n"));
+        let body = issue_body("Broken", None, Some("Last Wizard question:\nWhy?\n"), Some("OS: test\n"));
         let version = format!("Tileception {}\n", env!("CARGO_PKG_VERSION"));
         assert_eq!(
             body,
-            format!("Broken\n\n---\n{version}\nLast Doctor question:\nWhy?\n\nSystem details:\nOS: test\n")
+            format!("Broken\n\n---\n{version}\nLast Wizard question:\nWhy?\n\nSystem details:\nOS: test\n")
         );
-        assert_eq!(issue_body("Broken", None, None), format!("Broken\n\n---\n{version}"));
+        assert_eq!(issue_body("Broken", None, None, None), format!("Broken\n\n---\n{version}"));
+    }
+
+    #[test]
+    fn fits_the_whole_preview() {
+        assert_eq!(fit_preview((240, 150), (300.0, 200.0)), (240.0, 150.0));
+        assert_eq!(fit_preview((240, 150), (240.0, 75.0)), (120.0, 75.0));
+        assert_eq!(fit_preview((240, 150), (60.0, 150.0)), (60.0, 37.5));
+    }
+
+    #[test]
+    fn notes_where_the_screenshot_goes() {
+        let version = format!("Tileception {}\n", env!("CARGO_PKG_VERSION"));
+        let path = "/tmp/shot.png";
+        let note = screenshot_note(path);
+        assert!(note.starts_with("<!--") && note.ends_with("-->") && note.contains(path));
+        assert_eq!(issue_body("Broken", Some(path), None, None), format!("Broken\n\n{note}\n\n---\n{version}"));
+        assert_eq!(issue_body("", Some(path), None, None), format!("{note}\n\n---\n{version}"));
+    }
+
+    #[test]
+    fn saves_the_screenshot_for_this_user_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(screenshot_name(1000), "tileception-feedback-screenshot-1000.png");
+        assert!(screenshot_path().starts_with(std::env::temp_dir()));
+        let dir = std::env::temp_dir().join(format!("tileception-feedback-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let path = dir.join(screenshot_name(1000));
+        save_screenshot(&path, b"first").expect("saved");
+        save_screenshot(&path, b"second").expect("replaced");
+        assert_eq!(std::fs::read(&path).expect("read"), b"second");
+        assert_eq!(std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777, 0o600);
+        // A link put there is replaced, not followed.
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, b"keep").expect("written");
+        std::fs::remove_file(&path).expect("removed");
+        std::os::unix::fs::symlink(&elsewhere, &path).expect("linked");
+        save_screenshot(&path, b"third").expect("saved over the link");
+        assert_eq!(std::fs::read(&elsewhere).expect("read"), b"keep");
+        assert_eq!(std::fs::read(&path).expect("read"), b"third");
+        assert!(!std::fs::symlink_metadata(&path).expect("metadata").file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_thumbnail_fits_the_row() {
+        let (pixels, width, height) = thumbnail(vec![200; 1920 * 1080 * 4], 1920, 1080).expect("a thumbnail");
+        assert!(width <= PREVIEW.0 && height <= PREVIEW.1);
+        assert_eq!(pixels.len(), (width * height * 4) as usize);
+        assert!(thumbnail(vec![0; 3], 4, 4).is_none());
     }
 }

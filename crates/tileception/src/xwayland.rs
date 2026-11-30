@@ -131,7 +131,7 @@ impl Tileception {
                     drawn.scale,
                 ))
             }
-            None => Some((geometry.loc.to_f64(), (1.0, 1.0))),
+            None => Some(((geometry.loc - self.x11_origin()).to_f64(), (1.0, 1.0))),
         }
     }
 
@@ -351,12 +351,8 @@ impl XwmHandler for Tileception {
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(window_id) = self.x11_window_id(&window)
-            && let Some(area) = self.area_for_window(window_id)
-        {
-            self.activate_area(&area);
-            self.world.focus_window(window_id, self.now());
-            self.run(crate::input::Action::Maximize);
+        if let Some(window_id) = self.x11_window_id(&window) {
+            self.maximize_window(window_id);
         }
     }
 
@@ -418,7 +414,7 @@ impl XwmHandler for Tileception {
                     return;
                 }
                 if let Some(clip) = clip {
-                    clip.send(fd);
+                    self.serve_clip(&clip, &mime_type, fd);
                     return;
                 }
                 request_data_device_client_selection(&self.seat, mime_type, fd).map_err(|err| format!("{err:?}"))
@@ -427,6 +423,11 @@ impl XwmHandler for Tileception {
                 let clip = current_primary_selection_userdata(&self.seat).and_then(|data| data.clone());
                 if let Some(crate::launcher::Clip::Remote(remote)) = clip {
                     self.handoff_fetch(&remote, mime_type, fd);
+                    return;
+                }
+                // Text selected in one of the compositor's own fields.
+                if let Some(clip) = clip {
+                    clip.send(&mime_type, fd);
                     return;
                 }
                 request_primary_client_selection(&self.seat, mime_type, fd).map_err(|err| format!("{err:?}"))
@@ -454,7 +455,9 @@ impl XwmHandler for Tileception {
                 }
             }
             SelectionTarget::Primary => {
-                if current_primary_selection_userdata(&self.seat).is_some() {
+                // Only what X11 offered goes: not text selected since in one
+                // of the compositor's own fields.
+                if current_primary_selection_userdata(&self.seat).is_some_and(|data| data.is_none()) {
                     clear_primary_selection(&self.display_handle, &self.seat)
                 }
             }

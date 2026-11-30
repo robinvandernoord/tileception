@@ -50,13 +50,21 @@ const CALENDAR_W: f64 = 392.0;
 /// The notification count's badge on the bell.
 const BADGE_H: f64 = 14.0;
 const CALENDAR_H: f64 = 380.0;
+/// A day's row in the month.
+const CALENDAR_CELL_H: f64 = 34.0;
+/// Below the month: the events heading, then a row per event.
+const AGENDA_HEAD: f64 = 34.0;
+const AGENDA_ROW: f64 = 40.0;
+/// The most events the calendar lists.
+const AGENDA_MAX: usize = 6;
 
 const BACK: &str = r#"<path d="M15 6l-6 6 6 6"/>"#;
 const FORWARD: &str = r#"<path d="M9 6l6 6-6 6"/>"#;
-const STETHOSCOPE: &str =
-    r#"<path d="M6 3v6a5 5 0 0 0 10 0V3"/><path d="M11 14v2a4 4 0 0 0 8 0v-3"/><circle cx="19" cy="11" r="2"/>"#;
+/// The Wizard's pointed hat, its tip bent over, on a curved brim.
+const WIZARD_HAT: &str = r#"<path d="M2.5 18.5c4 2.5 15 2.5 19 0"/><path d="M6 19.6L10.5 8.5C12 5 15 3.5 18.5 3.5C16 5.5 15 8 15.2 11L17.5 19.8"/><path d="M11 14.5h.01"/>"#;
 const LAYERS: &str = r#"<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>"#;
 const SCREEN: &str = r#"<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>"#;
+const UPDATES: &str = r#"<path d="M12 19V5M5 12l7-7 7 7"/>"#;
 const BOLT: &str = r#"<path d="M13 3L6 13h5l-1 8 7-10h-5z"/>"#;
 
 /// The last error in the log, for the health light. Filled from any thread
@@ -235,6 +243,9 @@ struct Calendar {
     zoom: Zoom,
     /// Months away from the current one.
     offset: i32,
+    /// The day clicked in the month (days since 1970), whose events show
+    /// below it in place of what is coming.
+    selected: Option<i64>,
 }
 
 /// How the bar shows right now.
@@ -260,8 +271,11 @@ enum Hit {
     Crumb(NodeId),
     Slot(usize),
     Media,
-    Dnd,
     Plugin(usize),
+    Updates,
+    Network,
+    /// The calendar event's chip: the one on now, or the next today.
+    Event,
     Clock,
     Battery,
     Notifications,
@@ -274,6 +288,8 @@ enum CalendarHit {
     Previous,
     Next,
     Today,
+    /// A day in the month, in days since 1970.
+    Day(i64),
     Card,
 }
 
@@ -288,7 +304,11 @@ impl crate::ui::PointerAction for CalendarHit {
         match self {
             Self::Previous => state.bar.calendar.offset -= 1,
             Self::Next => state.bar.calendar.offset += 1,
-            Self::Today => state.bar.calendar.offset = 0,
+            Self::Today => {
+                state.bar.calendar.offset = 0;
+                state.bar.calendar.selected = None;
+            }
+            Self::Day(day) => state.select_calendar_day(*day),
             Self::Card => {}
         }
     }
@@ -318,11 +338,15 @@ struct Crumb {
 
 #[derive(Debug, Clone, Copy)]
 enum ChipKind {
+    /// Pending updates: opens the updates card.
+    Updates,
     Media,
     Capture,
-    Dnd,
     /// A plugin's chip, by its place in [`Tileception::plugin_chips`].
     Plugin(usize),
+    Network,
+    /// The event on now, or else the next today, from `[calendar]`.
+    Event,
 }
 
 #[derive(Debug, Clone)]
@@ -402,6 +426,23 @@ impl Tileception {
         Rect::new(usable.x, top, usable.w, usable.h - reserved)
     }
 
+    /// The room left beside a hairline bar, which reserves nothing but slides
+    /// in over its edge: things that keep it out, such as the notification
+    /// panel, leave that edge free so the bar's controls still take clicks.
+    pub(crate) fn beside_sliding_bar(&self, usable: Rect) -> Rect {
+        if self.bar_mode() != Mode::Hairline {
+            return usable;
+        }
+        let out = self.output_rect();
+        if self.bar_at_bottom() {
+            let bottom = usable.bottom().min(out.bottom() - BAR_H);
+            Rect::new(usable.x, usable.y, usable.w, (bottom - usable.y).max(1.0))
+        } else {
+            let top = usable.y.max(out.y + BAR_H);
+            Rect::new(usable.x, top, usable.w, (usable.bottom() - top).max(1.0))
+        }
+    }
+
     /// Follows the camera and the pointer: reserves the edge or gives it to a
     /// framed window, and slides a hairline bar open while the pointer is at
     /// its edge. Called after each frame and on pointer motion.
@@ -429,8 +470,14 @@ impl Tileception {
                 || self.bar.pressed
                 || self.tray.open
                 || self.bar.calendar.zoom.open
-                || self.bar.minimap.zoom.open);
+                || self.updates.popover.zoom.open
+                || self.bar.minimap.zoom.open
+                || self.network.zoom.open
+                || (self.notifications.open && self.notifications_here()));
         self.bar.set_revealed(reveal);
+        if (!matches!(mode, Mode::Full | Mode::Hairline) || self.is_locked()) && self.updates.popover.zoom.open {
+            self.close_updates_popover();
+        }
         if mode != Mode::Full && mode != Mode::Hairline && self.bar.calendar.zoom.open {
             self.close_calendar();
         }
@@ -442,8 +489,19 @@ impl Tileception {
         if !matches!(mode, Mode::Full | Mode::Hairline) || self.is_locked() {
             self.close_tray();
         }
+        let network_unwanted = !matches!(mode, Mode::Full | Mode::Hairline)
+            || self.is_locked()
+            // The welcome screen is the launcher too, but it is the desktop.
+            || (self.launcher.open && !self.launcher.home)
+            || self.power_menu.is_some()
+            || !self.shell().bar_network;
+        if network_unwanted && self.network.zoom.open {
+            self.close_network();
+        }
         let blocked = self.tray.open
             || self.bar.calendar.zoom.open
+            || self.updates.popover.zoom.open
+            || self.network.zoom.open
             || self.is_locked()
             || !self.is_active_output()
             || self.launcher.open
@@ -481,8 +539,8 @@ impl Tileception {
         let theme = &self.theme;
         self.text
             .borrow_mut()
-            .styled(text, &theme.font, style.size, style.colour, max.max(1.0) as f32, style.weight, style.lines)
-            .map(|rendered| rendered.width)
+            .styled_size(text, &theme.font, style.size, style.colour, max.max(1.0) as f32, style.weight, style.lines)
+            .map(|(width, _)| width)
             .unwrap_or(0.0)
     }
 
@@ -616,7 +674,12 @@ impl Tileception {
         let tray = self.tray_slots(&mut right, top, height);
         let mut chips = Vec::new();
         for (kind, label) in self.chip_list() {
-            let width = (24.0 + self.bar_measure(&label, style, 200.0) + 10.0).min(230.0);
+            // The network chip is only its icon; hovering it says the rest.
+            let width = if matches!(kind, ChipKind::Network) {
+                30.0
+            } else {
+                (24.0 + self.bar_measure(&label, style, 200.0) + 10.0).min(230.0)
+            };
             if right - width < left + 120.0 {
                 break;
             }
@@ -698,14 +761,24 @@ impl Tileception {
     /// clock first.
     fn chip_list(&self) -> Vec<(ChipKind, String)> {
         let mut chips = Vec::new();
+        // Always there, so it stays in one place.
+        if let Some((label, ..)) = self.network_chip() {
+            chips.push((ChipKind::Network, label));
+        }
+        if let Some((label, _)) = self.updates.chip().filter(|_| self.updates_available()) {
+            chips.push((ChipKind::Updates, label));
+        }
+        if let Some((event, ongoing)) = self.calendar_chip()
+            && let (Some(start), Some(end), Some(now)) =
+                (LocalTime::at(event.start), LocalTime::at(event.end), LocalTime::now())
+        {
+            chips.push((ChipKind::Event, event_chip(&event.summary, ongoing, &start, &end, &now)));
+        }
         if let Some((captured, sharing)) = self.bar.capture
             && captured.elapsed() < CAPTURE_LINGER
         {
             let label = if sharing { "Sharing screen" } else { "Screen captured" };
             chips.push((ChipKind::Capture, label.to_string()));
-        }
-        if self.notification_status().is_some_and(|(_, dnd)| dnd) {
-            chips.push((ChipKind::Dnd, "Do not disturb".to_string()));
         }
         if let Some(player) = self.media.snapshot.media.active() {
             let label = match (player.title.trim(), player.artist.trim()) {
@@ -774,9 +847,11 @@ impl Tileception {
             (
                 chip.rect,
                 match chip.kind {
+                    ChipKind::Updates => Hit::Updates,
                     ChipKind::Media => Hit::Media,
-                    ChipKind::Dnd => Hit::Dnd,
                     ChipKind::Plugin(index) => Hit::Plugin(index),
+                    ChipKind::Network => Hit::Network,
+                    ChipKind::Event => Hit::Event,
                     ChipKind::Capture => Hit::Bar,
                 },
             )
@@ -786,11 +861,17 @@ impl Tileception {
 
     pub(crate) fn bar_pointer_target(&self, point: Point) -> Option<crate::ui::PointerTarget> {
         use crate::ui::PointerTarget;
+        if self.network.zoom.open {
+            return self.network_pointer_target(point);
+        }
         if self.bar.calendar.zoom.open {
             return self
                 .calendar_controls()
                 .into_iter()
                 .find_map(|(rect, hit)| rect.contains(point).then(|| PointerTarget::button(rect, hit)));
+        }
+        if self.updates.popover.zoom.open {
+            return self.updates_popover_target(point);
         }
         if self.bar.minimap.zoom.open {
             return None;
@@ -810,6 +891,15 @@ impl Tileception {
     }
 
     /// Whether the bar (or the open calendar) takes the pointer here.
+    /// Whether `point` is on one of the bar's open cards, which lie over the
+    /// Wizard and the notifications and so take the pointer first.
+    pub(crate) fn bar_card_at(&self, point: Point) -> bool {
+        (self.bar.calendar.zoom.open && self.calendar_card().contains(point))
+            || (self.bar.minimap.zoom.open && self.minimap_card().contains(point))
+            || (self.updates.popover.zoom.open && self.updates_popover_contains(point))
+            || (self.network.zoom.open && self.network_card().contains(point))
+    }
+
     pub fn bar_takes(&self, point: Point) -> bool {
         if self.overlay_under(point) {
             return false;
@@ -817,6 +907,8 @@ impl Tileception {
         self.tray.open
             || self.bar.calendar.zoom.open
             || self.bar.minimap.zoom.open
+            || self.updates.popover.zoom.open
+            || self.network.zoom.open
             || self.bar_rect().is_some_and(|rect| rect.contains(point))
     }
 
@@ -868,6 +960,19 @@ impl Tileception {
             if button == crate::input::BTN_LEFT {
                 self.minimap_press(point);
             }
+            return true;
+        }
+        if self.updates.popover.zoom.open {
+            self.bar.pressed = true;
+            // Its buttons are pointer targets; a press beside the card closes it.
+            if !self.updates_popover_contains(point) {
+                self.close_updates_popover();
+            }
+            return true;
+        }
+        if self.network.zoom.open {
+            self.bar.pressed = true;
+            self.network_press(point);
             return true;
         }
         if self.bar.calendar.zoom.open {
@@ -927,9 +1032,10 @@ impl Tileception {
                     tracing::warn!("{error}");
                 }
             }
-            Hit::Dnd => self.toggle_dnd(),
             Hit::Plugin(index) => self.plugin_chip_clicked(index),
-            Hit::Clock => self.open_calendar(),
+            Hit::Updates => self.toggle_updates_popover(),
+            Hit::Network => self.toggle_network(),
+            Hit::Clock | Hit::Event => self.open_calendar(),
             Hit::Notifications => self.shell_notifications(),
             Hit::Tray(slot) => self.tray_slot_button(slot, crate::input::BTN_LEFT),
             Hit::Battery | Hit::Bar => {}
@@ -944,6 +1050,10 @@ impl Tileception {
         if !self.bar_takes(point) {
             return false;
         }
+        if self.network.zoom.open {
+            self.network_scroll(amount);
+            return true;
+        }
         if let Some(layout) = self.bar_layout() {
             let anchor = layout.tray.last().map(|(_, rect)| *rect).unwrap_or(layout.clock);
             if self.tray_scroll(&layout.tray, anchor, amount) {
@@ -956,6 +1066,8 @@ impl Tileception {
             self.bar.scroll -= self.bar.scroll.signum();
             if self.bar.calendar.zoom.open {
                 self.bar.calendar.offset += if down { 1 } else { -1 };
+            } else if self.updates.popover.zoom.open {
+                // The card does not scroll, and the tree stays put under it.
             } else {
                 self.run(if down { Action::StepOut } else { Action::StepIn });
             }
@@ -964,11 +1076,30 @@ impl Tileception {
     }
 
     pub fn open_calendar(&mut self) {
+        self.close_updates_popover();
         self.close_tray();
         self.close_minimap();
+        self.close_network();
         let duration = self.world.settings.animation;
         if self.bar.calendar.zoom.set(true, duration) {
             self.bar.calendar.offset = 0;
+            self.bar.calendar.selected = None;
+        }
+    }
+
+    /// Shows a clicked day's events below the month, turning to its month
+    /// when it is a neighbouring month's; clicking it again goes back to
+    /// what is coming.
+    fn select_calendar_day(&mut self, day: i64) {
+        let calendar = &mut self.bar.calendar;
+        if calendar.selected == Some(day) {
+            calendar.selected = None;
+            return;
+        }
+        calendar.selected = Some(day);
+        if let Some(now) = LocalTime::now() {
+            let (year, month, _) = civil_from_days(day);
+            calendar.offset = (year - now.year) * 12 + month - (now.month as i32 + 1);
         }
     }
 
@@ -976,6 +1107,40 @@ impl Tileception {
     pub fn close_calendar(&mut self) -> bool {
         let duration = self.world.settings.animation;
         self.bar.calendar.zoom.set(false, duration)
+    }
+
+    /// Where the updates chip is, or the clock while the chip is not shown.
+    pub(crate) fn updates_chip_rect(&self) -> Rect {
+        let layout = self.bar_layout();
+        layout
+            .as_ref()
+            .and_then(|placed| placed.chips.iter().find(|chip| matches!(chip.kind, ChipKind::Updates)))
+            .map(|chip| chip.rect)
+            .unwrap_or_else(|| self.calendar_clock(layout.as_ref()))
+    }
+
+    /// A card of this size opening from a bar element: centred on it, kept
+    /// on the screen, below the bar (above a bottom bar).
+    pub(crate) fn bar_card(&self, anchor: Rect, width: f64, height: f64) -> Rect {
+        let out = self.output_rect();
+        let width = width.min(out.w - 16.0).max(1.0);
+        let height = height.min(out.h - BAR_H - 16.0).max(1.0);
+        let left = (anchor.center().x - width / 2.0).min(out.right() - width - 8.0).max(out.x + 8.0);
+        let edge = if self.bar_at_bottom() { out.bottom() - BAR_H } else { out.y };
+        Rect::new(left, self.bar_popup_y(Rect::new(out.x, edge, out.w, BAR_H), height), width, height)
+    }
+
+    /// The network chip, or where it would be: the clock, when the chip did
+    /// not fit or the bar is hidden.
+    pub(crate) fn network_anchor(&self) -> Rect {
+        self.network_anchor_in(self.bar_layout().as_ref())
+    }
+
+    fn network_anchor_in(&self, layout: Option<&Layout>) -> Rect {
+        layout
+            .and_then(|placed| placed.chips.iter().find(|chip| matches!(chip.kind, ChipKind::Network)))
+            .map(|chip| chip.rect)
+            .unwrap_or_else(|| self.calendar_clock(layout))
     }
 
     /// The calendar card at its full size, below the clock (above it for a
@@ -998,10 +1163,49 @@ impl Tileception {
     fn calendar_card_for(&self, clock: Rect) -> Rect {
         let out = self.output_rect();
         let width = CALENDAR_W.min(out.w - 16.0).max(1.0);
-        let height = CALENDAR_H.min(out.h - BAR_H - 16.0).max(1.0);
+        let height = (CALENDAR_H + self.agenda_height()).min(out.h - BAR_H - 16.0).max(1.0);
         let left = (clock.center().x - width / 2.0).min(out.right() - width - 8.0).max(out.x + 8.0);
         let edge = if self.bar_at_bottom() { out.bottom() - BAR_H } else { out.y };
         Rect::new(left, self.bar_popup_y(Rect::new(out.x, edge, out.w, BAR_H), height), width, height)
+    }
+
+    /// The events the calendar lists, while `[calendar]` has sources: the
+    /// clicked day's, or else the coming week's.
+    fn agenda(&self) -> Vec<&crate::ics::Occurrence> {
+        if let Some(day) = self.bar.calendar.selected {
+            return crate::calendar::on_day(&self.calendar.events, day, AGENDA_MAX);
+        }
+        let now = crate::calendar::now();
+        let until = crate::calendar::local_midnight(now, crate::calendar::DAYS_AHEAD + 1);
+        crate::ics::upcoming(&self.calendar.events, now, until, AGENDA_MAX)
+    }
+
+    /// For each of `count` days from `first` (days since 1970), whether
+    /// an event is on it.
+    fn busy_days(&self, first: i64, count: usize) -> Vec<bool> {
+        let bounds: Vec<i64> = (0..=count as i64).map(|day| crate::calendar::day_start(first + day)).collect();
+        let mut busy = vec![false; count];
+        let (from, until) = (bounds[0], bounds[count]);
+        for event in &self.calendar.events {
+            let end = event.end.max(event.start + 1);
+            if end <= from || event.start >= until {
+                continue;
+            }
+            for (index, day) in busy.iter_mut().enumerate() {
+                *day |= event.start < bounds[index + 1] && end > bounds[index];
+            }
+        }
+        busy
+    }
+
+    /// Room for the events below the month: a row for each, or for saying
+    /// there are none, and one per source that could not be read.
+    fn agenda_height(&self) -> f64 {
+        if self.config.file.calendar.sources.is_empty() {
+            return 0.0;
+        }
+        let rows = self.agenda().len().max(1) + self.calendar.errors.len().min(2);
+        AGENDA_HEAD + rows as f64 * AGENDA_ROW
     }
 
     fn calendar_parts(&self, card: Rect) -> (Rect, Rect, Rect) {
@@ -1024,18 +1228,61 @@ impl Tileception {
     }
 
     fn calendar_controls(&self) -> Vec<(Rect, CalendarHit)> {
-        let (month, previous, next) = self.calendar_parts(self.calendar_card());
-        vec![
+        let card = self.calendar_card();
+        let (month, previous, next) = self.calendar_parts(card);
+        let mut controls = vec![
             (previous, CalendarHit::Previous),
             (next, CalendarHit::Next),
             (Rect::new(month.x, month.y, (previous.x - month.x).max(0.), month.h), CalendarHit::Today),
-        ]
+        ];
+        // Days only have something to show while there are calendars.
+        if !self.config.file.calendar.sources.is_empty() {
+            controls.extend(self.calendar_days(card).into_iter().map(|(cell, day)| (cell, CalendarHit::Day(day))));
+        }
+        controls
     }
 
-    pub fn bar_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
+    /// The month the calendar shows: its year, and its month from 1 to 12.
+    fn calendar_month(&self) -> Option<(i32, i32)> {
+        let now = LocalTime::now()?;
+        Some(add_months(now.year, now.month as i32 + 1, self.bar.calendar.offset))
+    }
+
+    /// The month's grid: six weeks from the Monday on or before its first,
+    /// each day's cell with the day, in days since 1970.
+    fn calendar_days(&self, card: Rect) -> Vec<(Rect, i64)> {
+        let Some((year, month)) = self.calendar_month() else { return Vec::new() };
+        let (header, _, _) = self.calendar_parts(card);
+        let grid_x = card.x + 16.0;
+        let cell_w = (card.w - 32.0) / 8.0;
+        let days_y = header.bottom() + 8.0;
+        let first = days_from_civil(year, month, 1);
+        let start = first - monday_index(first);
+        (0..42)
+            .map(|index| {
+                let (week, weekday) = (index / 7, index % 7);
+                let cell = Rect::new(
+                    grid_x + (weekday + 1) as f64 * cell_w,
+                    days_y + 24.0 + week as f64 * CALENDAR_CELL_H,
+                    cell_w,
+                    CALENDAR_CELL_H,
+                );
+                (cell, start + index)
+            })
+            .collect()
+    }
+
+    /// The bar with its popovers, the tray popover (when `include_tray`), and
+    /// apart, their hover tooltips. Shares one `bar_layout()` pass.
+    pub(crate) fn bar_and_tray_elements(
+        &self,
+        renderer: &mut GlesRenderer,
+        feedback: Option<&crate::capture::FeedbackCapture>,
+        include_tray: bool,
+    ) -> (Vec<OutputElement>, Vec<OutputElement>, Vec<OutputElement>) {
         let mode = self.bar_mode();
         if matches!(mode, Mode::Off | Mode::Covered) || self.is_locked() {
-            return Vec::new();
+            return (Vec::new(), Vec::new(), Vec::new());
         }
         let theme = &self.theme;
         let mut painter = Painter::new(self, renderer);
@@ -1046,13 +1293,19 @@ impl Tileception {
             painter.fill(Rect::new(out.x, top, out.w, 2.0), theme.accent.alpha(0.35), 0.0);
         }
         if let Some(layout) = &layout {
-            self.draw_bar(&mut painter, layout, mode);
+            self.draw_bar(&mut painter, layout, mode, feedback);
         }
         let duration = self.world.settings.animation;
+        // The cards go with the tooltips, over the Wizard and the
+        // notifications: each opens from the bar, beside them.
         let level = ease_out(self.bar.calendar.zoom.level(duration));
         if level > 0.001 {
             let clock = self.calendar_clock(layout.as_ref());
-            self.draw_calendar(&mut painter, clock, level);
+            painter.tooltip(|painter| self.draw_calendar(painter, clock, level));
+        }
+        let level = ease_out(self.updates.popover.zoom.level(duration));
+        if level > 0.001 {
+            painter.tooltip(|painter| self.draw_updates_popover(painter, level));
         }
         let level = ease_out(self.bar.minimap.zoom.level(duration));
         if level > 0.001 {
@@ -1061,23 +1314,28 @@ impl Tileception {
                 let top = if self.bar_at_bottom() { out.bottom() - BAR_H } else { out.y };
                 Rect::new(out.x + 100.0, top, 40.0, BAR_H)
             });
-            self.draw_minimap_card(&mut painter, chip, level);
+            painter.tooltip(|painter| self.draw_minimap_card(painter, chip, level));
         }
-        painter.finish()
-    }
-
-    /// Tray popovers float above the shell panels, below overlay clients.
-    pub fn tray_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
-        if matches!(self.bar_mode(), Mode::Off | Mode::Covered) || self.is_locked() {
-            return Vec::new();
+        let level = ease_out(self.network.zoom.level(duration));
+        if level > 0.001 {
+            let chip = self.network_anchor_in(layout.as_ref());
+            painter.tooltip(|painter| self.draw_network_card(painter, chip, level));
         }
-        let Some(layout) = self.bar_layout() else {
-            return Vec::new();
+        let (bar, mut tooltips) = painter.finish_with_tooltips();
+        let tray = if include_tray
+            && let Some(layout) = &layout
+            && self.tray_wants_drawing(&layout.tray)
+        {
+            let mut tray_painter = Painter::new(self, renderer);
+            let anchor = layout.tray.last().map(|(_, rect)| *rect).unwrap_or(layout.clock);
+            self.draw_tray_popup(&mut tray_painter, &layout.tray, anchor);
+            let (tray, tray_tooltips) = tray_painter.finish_with_tooltips();
+            tooltips.extend(tray_tooltips);
+            tray
+        } else {
+            Vec::new()
         };
-        let mut painter = Painter::new(self, renderer);
-        let anchor = layout.tray.last().map(|(_, rect)| *rect).unwrap_or(layout.clock);
-        self.draw_tray_popup(&mut painter, &layout.tray, anchor);
-        painter.finish()
+        (bar, tray, tooltips)
     }
 
     pub(crate) fn tray_pointer_anchor(&self) -> Option<Rect> {
@@ -1085,7 +1343,13 @@ impl Tileception {
         Some(layout.tray.last().map(|(_, rect)| *rect).unwrap_or(layout.clock))
     }
 
-    fn draw_bar(&self, painter: &mut Painter, layout: &Layout, mode: Mode) {
+    fn draw_bar(
+        &self,
+        painter: &mut Painter,
+        layout: &Layout,
+        mode: Mode,
+        feedback: Option<&crate::capture::FeedbackCapture>,
+    ) {
         let theme = &self.theme;
         let bar = layout.bar;
         let pointer = Point::new(self.pointer.x, self.pointer.y);
@@ -1115,11 +1379,11 @@ impl Tileception {
         painter.fill(Rect::new(mark_x + 9.0, mark_y, 7.0, 7.0), theme.accent, 1.5);
         painter.fill(Rect::new(mark_x + 9.0, mark_y + 9.0, 7.0, 7.0), theme.accent_end, 1.5);
 
-        // The doctor, with its health light.
+        // The Wizard, with its health light.
         let error = unseen_error(self.bar.seen_error);
         hover_fill(painter, layout.doctor, hit == Some(Hit::Doctor));
         painter.glyph(
-            STETHOSCOPE,
+            WIZARD_HAT,
             Rect::new(layout.doctor.x + 2.0, layout.doctor.y, 22.0, layout.doctor.h),
             ICON,
             theme.text,
@@ -1184,12 +1448,27 @@ impl Tileception {
 
         let plugin_chips = self.plugin_chips();
         for chip in &layout.chips {
+            if matches!(chip.kind, ChipKind::Network) {
+                // A plain icon like the bell's, not a pill.
+                hover_fill(painter, chip.rect, self.network.zoom.open || hit == Some(Hit::Network));
+                self.draw_network_icon(painter, chip.rect);
+                continue;
+            }
             let lit = match (chip.kind, hit) {
-                (ChipKind::Media, Some(Hit::Media)) | (ChipKind::Dnd, Some(Hit::Dnd)) => true,
+                (ChipKind::Updates, hit) => hit == Some(Hit::Updates) || self.updates.popover.zoom.open,
+                (ChipKind::Media, Some(Hit::Media)) => true,
+                (ChipKind::Network, _) if self.network.zoom.open => true,
+                (ChipKind::Network, Some(Hit::Network)) => true,
+                (ChipKind::Event, Some(Hit::Event)) => true,
                 (ChipKind::Plugin(index), Some(Hit::Plugin(hovered))) => index == hovered,
                 _ => false,
             };
             let (icon, tint) = match chip.kind {
+                ChipKind::Updates => match self.updates.chip().map(|(_, tone)| tone) {
+                    Some(crate::updates::Tone::Warning) => (glyph::ALERT, theme.warning),
+                    Some(crate::updates::Tone::Busy) => (glyph::RESTART, theme.accent),
+                    _ => (UPDATES, theme.accent),
+                },
                 ChipKind::Plugin(index) => {
                     let chip = plugin_chips.get(index).map(|(_, chip)| *chip);
                     let icon = chip.and_then(|chip| chip.icon.as_deref()).and_then(glyph::named).unwrap_or(glyph::PLUG);
@@ -1203,8 +1482,9 @@ impl Tileception {
                     },
                     theme.accent,
                 ),
+                ChipKind::Network => (glyph::WIFI_DISABLED, theme.muted),
                 ChipKind::Capture => (SCREEN, theme.danger),
-                ChipKind::Dnd => (glyph::MOON, theme.warning),
+                ChipKind::Event => (glyph::CALENDAR, theme.accent),
             };
             painter.shape(
                 chip.rect,
@@ -1232,7 +1512,10 @@ impl Tileception {
         hover_fill(painter, layout.notifications, bell_lit);
         let dnd = self.notification_status().is_some_and(|(_, dnd)| dnd);
         let bell = Rect::new(layout.notifications.x + 2.0, layout.notifications.y, 24.0, layout.notifications.h);
-        painter.glyph(glyph::BELL, bell, ICON, if dnd { theme.muted } else { theme.text.alpha(0.86) });
+        // The mode's own icon: a bell, a struck bell or the moon.
+        let sign =
+            if self.notifications.service.is_some() { self.notification_mode().mode.glyph() } else { glyph::BELL };
+        painter.glyph(sign, bell, ICON, if dnd { theme.muted } else { theme.text.alpha(0.86) });
         if let Some((count, _)) = self.notification_status().filter(|(unread, _)| *unread > 0) {
             let label = count.to_string();
             let width = self.badge_width(&label);
@@ -1245,27 +1528,38 @@ impl Tileception {
                 let behind = if bell_lit { theme.surface_raised } else { theme.surface };
                 painter.fill(badge.inset(-1.5), behind, (BADGE_H / 2.0 + 1.5) as f32);
             }
-            let fill = if dnd { (theme.muted, theme.muted) } else { (theme.accent, theme.accent_end) };
+            let fill = if dnd { (theme.muted, theme.muted) } else { theme.accent_fill() };
             painter.shape(badge, Shape { fill, ..Shape::filled(Colour::TRANSPARENT, (BADGE_H / 2.0) as f32) });
             let ink = if dnd { theme.surface } else { theme.on_accent };
-            // Digits have no descenders: centring the line box leaves them high.
-            let line = Rect::new(badge.x, badge.y + 1.0, badge.w, badge.h);
-            painter.text(&label, line, badge_style(theme, ink).align(Align::Centre));
+            painter.text_on_ink(&label, badge, badge_style(theme, ink));
         }
 
         // Tooltips and previews open towards the layout.
+        if hit == Some(Hit::Notifications) && !self.notifications.open && self.notifications.service.is_some() {
+            let count = self.notification_status().map_or(0, |(count, _)| count);
+            let (title, body) = self.mode_tooltip(count);
+            let left = (layout.notifications.right() - 320.0).max(bar.x + 6.0);
+            self.bar_tooltip(painter, left, bar, &title, &body);
+        }
         if hit == Some(Hit::Launcher) {
             self.bar_tooltip(painter, layout.launcher.x, bar, "Launcher", "Search apps and commands (Super)");
         }
         if hit == Some(Hit::Doctor) {
             let (title, body) = match &error {
                 Some((_, message)) => ("Something went wrong \u{b7} click to ask about it", message.as_str()),
-                None => ("Doctor", "Ask about settings, shortcuts and apps (Super+/)"),
+                None => ("Wizard", "Ask about settings, shortcuts and apps (Super+/)"),
             };
             self.bar_tooltip(painter, layout.doctor.x, bar, title, body);
         }
         if let Some(Hit::Slot(slot)) = hit {
-            self.draw_slot_preview(painter, layout, slot);
+            painter.tooltip(|painter| self.draw_slot_preview(painter, layout, slot, feedback));
+        }
+        if hit == Some(Hit::Network)
+            && !self.network.zoom.open
+            && let Some(chip) = layout.chips.iter().find(|chip| matches!(chip.kind, ChipKind::Network))
+        {
+            let (title, body) = self.network_tooltip();
+            self.bar_tooltip(painter, (chip.rect.x - 120.0).max(bar.x + 6.0), bar, &title, &body);
         }
         if let (Some(Hit::Battery), Some((rect, _)), Some(reading)) = (hit, &layout.battery, &self.battery.reading) {
             let left = (rect.x - 80.0).max(bar.x + 6.0);
@@ -1382,21 +1676,25 @@ impl Tileception {
         painter.text(&initial, rect, Style::new(theme.font_size * 0.66, theme.on_accent).bold().align(Align::Centre));
     }
 
+    /// A hover tooltip for a bar widget, in the painter's tooltip layer so
+    /// it shows over open panels and popovers.
     pub(crate) fn bar_tooltip(&self, painter: &mut Painter, preferred_x: f64, anchor: Rect, title: &str, body: &str) {
         let theme = &self.theme;
         let width = 320.0_f64.min(self.output_rect().w - 16.0);
         let left = preferred_x.min(self.output_rect().right() - width - 8.0).max(8.0);
         let body_style = Style::new(theme.font_size * 0.9, theme.muted).lines(4);
-        let (_, body_h) = (0.0, self.bar_measure_height(body, body_style, width - 24.0));
+        let body_h = self.bar_measure_height(body, body_style, width - 24.0);
         let top = self.bar_popup_y(anchor, 40.0 + body_h);
         let rect = Rect::new(left, top, width, 40.0 + body_h);
-        painter.popup(rect);
-        painter.text(
-            title,
-            Rect::new(left + 12.0, top + 8.0, width - 24.0, 20.0),
-            Style::new(theme.font_size * 0.86, theme.text).bold(),
-        );
-        painter.text(body, Rect::new(left + 12.0, top + 30.0, width - 24.0, body_h), body_style);
+        painter.tooltip(|painter| {
+            painter.popup(rect);
+            painter.text(
+                title,
+                Rect::new(left + 12.0, top + 8.0, width - 24.0, 20.0),
+                Style::new(theme.font_size * 0.86, theme.text).bold(),
+            );
+            painter.text(body, Rect::new(left + 12.0, top + 30.0, width - 24.0, body_h), body_style);
+        });
     }
 
     /// How wide the bell's badge is for `label`: round for one digit, a
@@ -1409,14 +1707,20 @@ impl Tileception {
         let theme = &self.theme;
         self.text
             .borrow_mut()
-            .styled(text, &theme.font, style.size, style.colour, max.max(1.0) as f32, style.weight, style.lines)
-            .map(|rendered| rendered.height)
+            .styled_size(text, &theme.font, style.size, style.colour, max.max(1.0) as f32, style.weight, style.lines)
+            .map(|(_, height)| height)
             .unwrap_or(0.0)
     }
 
     /// What a saved view frames, drawn small beside its slot: on a split
     /// screen, each area's part side by side.
-    fn draw_slot_preview(&self, painter: &mut Painter, layout: &Layout, slot_number: usize) {
+    fn draw_slot_preview(
+        &self,
+        painter: &mut Painter,
+        layout: &Layout,
+        slot_number: usize,
+        feedback: Option<&crate::capture::FeedbackCapture>,
+    ) {
         // Each area holding the view: its world, the node and its shape on screen.
         let parts: Vec<_> = self
             .area_worlds()
@@ -1464,7 +1768,9 @@ impl Tileception {
                 )
                 .inset(2.0);
                 painter.fill(rect, self.theme.surface, 3.0);
-                if let Some(fitted) = self.fit_into(window, rect) {
+                if let Some(fitted) = self.fit_into(window, rect)
+                    && self.draw_capture_window(window, feedback)
+                {
                     painter.window(window, fitted);
                 }
             }
@@ -1523,7 +1829,7 @@ impl Tileception {
             Style::new(theme.font_size, theme.muted),
         );
 
-        let (year, month) = add_months(now.year, now.month as i32 + 1, self.bar.calendar.offset);
+        let Some((year, month)) = self.calendar_month() else { return };
         let (header, previous, next) = self.calendar_parts(card);
         let title = format!("{} {year}", MONTHS[(month - 1) as usize]);
         let title_style = Style::new(theme.font_size * 1.05, theme.text).bold();
@@ -1538,52 +1844,148 @@ impl Tileception {
         // Week numbers, then Monday to Sunday.
         let grid_x = card.x + 16.0;
         let cell_w = (card.w - 32.0) / 8.0;
-        let cell_h = 34.0;
         let days_y = header.bottom() + 8.0;
         let small = Style::new(theme.font_size * 0.74, theme.muted).align(Align::Centre);
         for (index, name) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].iter().enumerate() {
             let cell = Rect::new(grid_x + (index + 1) as f64 * cell_w, days_y, cell_w, 22.0);
             painter.text(name, cell, small.bold());
         }
-        let first = days_from_civil(year, month, 1);
-        let start = first - monday_index(first);
         let today = days_from_civil(now.year, now.month as i32 + 1, now.day);
-        for week in 0..6 {
-            let top = days_y + 24.0 + week as f64 * cell_h;
-            let monday = start + week * 7;
-            let number = Rect::new(grid_x, top, cell_w, cell_h);
-            painter.text(&iso_week(monday).to_string(), number, small.colour(theme.muted.alpha(0.6)));
-            for weekday in 0..7 {
-                let day = monday + weekday;
-                let (_, cell_month, dom) = civil_from_days(day);
-                let cell = Rect::new(grid_x + (weekday + 1) as f64 * cell_w, top, cell_w, cell_h);
-                let inside = cell_month == month;
-                let style =
-                    Style::new(theme.font_size * 0.92, if inside { theme.text } else { theme.muted.alpha(0.5) })
-                        .align(Align::Centre);
-                if day == today {
-                    let mark = Rect::new(cell.x + (cell.w - 30.0) / 2.0, cell.y + 2.0, 30.0, 30.0);
-                    painter.shape(
-                        mark,
-                        Shape {
-                            radius: 15.0,
-                            fill: (theme.accent, theme.accent_end),
-                            glow_radius: theme.glow * 0.5,
-                            glow: theme.accent.alpha(0.3),
-                            ..Default::default()
-                        },
-                    );
-                    painter.text(&dom.to_string(), cell, style.colour(theme.on_accent).bold());
-                } else {
-                    painter.text(
-                        &dom.to_string(),
-                        cell,
-                        if weekday >= 5 && inside { style.colour(theme.text.alpha(0.7)) } else { style },
-                    );
-                }
+        let days = self.calendar_days(card);
+        let busy = self.busy_days(days.first().map_or(0, |(_, day)| *day), days.len());
+        for (index, (cell, day)) in days.into_iter().enumerate() {
+            let weekday = index % 7;
+            if weekday == 0 {
+                let number = Rect::new(grid_x, cell.y, cell_w, cell.h);
+                painter.text(&iso_week(day).to_string(), number, small.colour(theme.muted.alpha(0.6)));
+            }
+            let (_, cell_month, dom) = civil_from_days(day);
+            let inside = cell_month == month;
+            let style = Style::new(theme.font_size * 0.92, if inside { theme.text } else { theme.muted.alpha(0.5) })
+                .align(Align::Centre);
+            let mark = Rect::new(cell.x + (cell.w - 30.0) / 2.0, cell.y + 2.0, 30.0, 30.0);
+            // Hovering is shown by the pointer feedback every button gets.
+            if self.bar.calendar.selected == Some(day) {
+                let ring = Rect::new(mark.x - 2.0, mark.y - 2.0, mark.w + 4.0, mark.h + 4.0);
+                painter.shape(
+                    ring,
+                    Shape {
+                        border_width: 1.5,
+                        border: theme.accent.alpha(0.9),
+                        ..Shape::filled(Colour::TRANSPARENT, 17.0)
+                    },
+                );
+            }
+            if day == today {
+                painter.shape(
+                    mark,
+                    Shape {
+                        radius: 15.0,
+                        fill: theme.accent_fill(),
+                        glow_radius: theme.glow * 0.5,
+                        glow: theme.accent.alpha(0.3),
+                        ..Default::default()
+                    },
+                );
+                painter.text(&dom.to_string(), cell, style.colour(theme.on_accent).bold());
+            } else {
+                painter.text(
+                    &dom.to_string(),
+                    cell,
+                    if weekday >= 5 && inside { style.colour(theme.text.alpha(0.7)) } else { style },
+                );
+            }
+            // A dot below the number for a day with events.
+            if busy[index] {
+                let colour =
+                    if day == today { theme.on_accent } else { theme.accent.alpha(if inside { 0.9 } else { 0.4 }) };
+                painter.fill(Rect::new(cell.center().x - 2.0, cell.y + 25.0, 4.0, 4.0), colour, 2.0);
             }
         }
+        if self.agenda_height() > 0.0 {
+            self.draw_agenda(painter, card, today);
+        }
         (painter.alpha, painter.offset) = (alpha, offset);
+    }
+
+    /// Today's events and the coming week's below the month, or the
+    /// clicked day's.
+    fn draw_agenda(&self, painter: &mut Painter, card: Rect, today: i64) {
+        let theme = &self.theme;
+        let left = card.x + 20.0;
+        let width = card.w - 40.0;
+        let top = card.y + CALENDAR_H - 8.0;
+        let selected = self.bar.calendar.selected;
+        let heading = match selected {
+            None => "COMING UP".to_string(),
+            Some(day) => day_heading(day, today).to_uppercase(),
+        };
+        painter.fill(Rect::new(left, top, width, 1.0), theme.text.alpha(0.08), 0.0);
+        painter.text(
+            &heading,
+            Rect::new(left, top + 8.0, width, 20.0),
+            Style::new(theme.font_size * 0.7, theme.muted).bold(),
+        );
+        let now = crate::calendar::now();
+        let mut row_y = top + AGENDA_HEAD;
+        let title = Style::new(theme.font_size * 0.9, theme.text);
+        let detail = Style::new(theme.font_size * 0.74, theme.muted);
+        let events = self.agenda();
+        if events.is_empty() {
+            let none = if selected.is_some() { "Nothing on this day" } else { "Nothing in the coming week" };
+            painter.text(none, Rect::new(left, row_y, width, 22.0), detail);
+            row_y += AGENDA_ROW;
+        }
+        for event in events {
+            let Some(start) = LocalTime::at(event.start) else { continue };
+            let day = days_from_civil(start.year, start.month as i32 + 1, start.day);
+            let ongoing = event.start <= now && now < event.end.max(event.start + 1);
+            let lit = ongoing || (!event.all_day && day == today);
+            // A mark in the accent colour, faint for later days.
+            let mark = Rect::new(left, row_y + 3.0, 3.0, AGENDA_ROW - 12.0);
+            painter.fill(mark, theme.accent.alpha(if lit { 0.9 } else { 0.35 }), 1.5);
+            let summary = event.summary.split_whitespace().collect::<Vec<_>>().join(" ");
+            let summary = if summary.is_empty() { "Event".to_string() } else { summary };
+            let text_left = left + 12.0;
+            painter.text(&summary, Rect::new(text_left, row_y, width - 12.0, 20.0), title);
+            // The heading names a clicked day, so its own events need only their times.
+            let mut when = if selected == Some(day) {
+                String::new()
+            } else if day == today || (selected.is_none() && day < today) {
+                "Today".to_string()
+            } else if day == today + 1 {
+                "Tomorrow".to_string()
+            } else {
+                short_date(&start)
+            };
+            if event.all_day {
+                when = if when.is_empty() { "All day".to_string() } else { format!("{when}, all day") };
+            } else if ongoing {
+                let end = LocalTime::at(event.end)
+                    .zip(LocalTime::at(now))
+                    .map(|(end, here)| ends_at(&end, &here))
+                    .unwrap_or_default();
+                when = format!("Now, until {end}");
+            } else {
+                let end = LocalTime::at(event.end).filter(|_| event.end > event.start);
+                let times = match end {
+                    Some(end) => format!("{} \u{2013} {}", start.clock(), end.clock()),
+                    None => start.clock(),
+                };
+                when = if when.is_empty() { times } else { format!("{when}, {times}") };
+            }
+            if !event.location.trim().is_empty() {
+                let place = event.location.split_whitespace().collect::<Vec<_>>().join(" ");
+                when = format!("{when} \u{b7} {place}");
+            }
+            painter.text(&when, Rect::new(text_left, row_y + 18.0, width - 12.0, 18.0), detail);
+            row_y += AGENDA_ROW;
+        }
+        for error in self.calendar.errors.iter().take(2) {
+            let rect = Rect::new(left, row_y, width, 34.0);
+            painter.text(error, rect, detail.colour(theme.danger).lines(2));
+            row_y += AGENDA_ROW;
+        }
     }
 
     /// Starts or stops an outside bar after `[shell] bar` changed, or at startup.
@@ -1634,8 +2036,44 @@ fn short_date(now: &LocalTime) -> String {
     format!("{} {} {}", DAYS[now.weekday], now.day, &MONTHS[now.month][..3])
 }
 
+/// The event chip's text: "14:00  Review" for the next event, "until
+/// 14:30  Review" for one on now, with the weekday when it ends on a later
+/// day.
+fn event_chip(summary: &str, ongoing: bool, start: &LocalTime, end: &LocalTime, now: &LocalTime) -> String {
+    let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    let summary = if summary.is_empty() { "Event".to_string() } else { summary };
+    if ongoing { format!("until {}  {summary}", ends_at(end, now)) } else { format!("{}  {summary}", start.clock()) }
+}
+
+/// When an event on now ends: its time today, with the weekday later this
+/// week, and with the date after that.
+fn ends_at(end: &LocalTime, now: &LocalTime) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let day = |time: &LocalTime| days_from_civil(time.year, time.month as i32 + 1, time.day);
+    match day(end) - day(now) {
+        ..=0 => end.clock(),
+        1..=6 => format!("{} {}", DAYS[end.weekday], end.clock()),
+        _ => format!("{} {}", short_date(end), end.clock()),
+    }
+}
+
+/// How the calendar heads a clicked day's events: "Today", "Tomorrow",
+/// or "Thursday 26 November", with the year when it is not this year's.
+fn day_heading(day: i64, today: i64) -> String {
+    const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+    match day - today {
+        0 => return "Today".to_string(),
+        1 => return "Tomorrow".to_string(),
+        _ => {}
+    }
+    let (year, month, dom) = civil_from_days(day);
+    let (this_year, _, _) = civil_from_days(today);
+    let name = format!("{} {dom} {}", WEEKDAYS[monday_index(day) as usize], MONTHS[(month - 1) as usize]);
+    if year == this_year { name } else { format!("{name} {year}") }
+}
+
 /// A month `delta` months after `month` (1 to 12) of `year`.
-fn add_months(year: i32, month: i32, delta: i32) -> (i32, i32) {
+pub(crate) fn add_months(year: i32, month: i32, delta: i32) -> (i32, i32) {
     let index = year * 12 + (month - 1) + delta;
     (index.div_euclid(12), index.rem_euclid(12) + 1)
 }
@@ -1652,7 +2090,7 @@ fn badge_style(theme: &crate::theme::Theme, colour: Colour) -> Style {
 }
 
 /// Days since 1970-01-01 for a date in the proleptic Gregorian calendar.
-fn days_from_civil(year: i32, month: i32, day: i32) -> i64 {
+pub(crate) fn days_from_civil(year: i32, month: i32, day: i32) -> i64 {
     let adjusted_year = i64::from(if month <= 2 { year - 1 } else { year });
     let era = adjusted_year.div_euclid(400);
     let yoe = adjusted_year - era * 400;
@@ -1663,7 +2101,7 @@ fn days_from_civil(year: i32, month: i32, day: i32) -> i64 {
 }
 
 /// The date for a day number from [`days_from_civil`].
-fn civil_from_days(days: i64) -> (i32, i32, i32) {
+pub(crate) fn civil_from_days(days: i64) -> (i32, i32, i32) {
     let shifted_days = days + 719_468;
     let era = shifted_days.div_euclid(146_097);
     let doe = shifted_days - era * 146_097;
@@ -1677,7 +2115,7 @@ fn civil_from_days(days: i64) -> (i32, i32, i32) {
 }
 
 /// 0 for Monday up to 6 for Sunday.
-fn monday_index(days: i64) -> i64 {
+pub(crate) fn monday_index(days: i64) -> i64 {
     // 1970-01-01 was a Thursday.
     (days + 3).rem_euclid(7)
 }
@@ -1702,6 +2140,16 @@ mod tests {
     }
 
     #[test]
+    fn a_clicked_day_is_named_in_its_heading() {
+        let today = days_from_civil(2026, 11, 13);
+        assert_eq!(day_heading(today, today), "Today");
+        assert_eq!(day_heading(today + 1, today), "Tomorrow");
+        assert_eq!(day_heading(days_from_civil(2026, 11, 26), today), "Thursday 26 November");
+        assert_eq!(day_heading(today - 1, today), "Thursday 12 November");
+        assert_eq!(day_heading(days_from_civil(2027, 1, 4), today), "Monday 4 January 2027");
+    }
+
+    #[test]
     fn calendar_arithmetic() {
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(civil_from_days(days_from_civil(2026, 10, 16)), (2026, 10, 16));
@@ -1715,5 +2163,28 @@ mod tests {
         assert_eq!(add_months(2026, 10, 3), (2027, 1));
         assert_eq!(add_months(2026, 1, -1), (2025, 12));
         assert_eq!(add_months(2026, 12, 0), (2026, 12));
+    }
+
+    #[test]
+    fn the_event_chip_says_when() {
+        // Monday 9 November 2026 and the days after.
+        let local = |day: i32, weekday: usize, hour: i32, minute: i32| LocalTime {
+            year: 2026,
+            hour,
+            minute,
+            second: 0,
+            weekday,
+            day,
+            month: 10,
+        };
+        let now = local(9, 1, 14, 5);
+        let (start, end) = (local(9, 1, 14, 0), local(9, 1, 14, 30));
+        assert_eq!(event_chip("Review", false, &start, &end, &now), "14:00  Review");
+        assert_eq!(event_chip(" Design\n review ", true, &start, &end, &now), "until 14:30  Design review");
+        assert_eq!(event_chip("", true, &start, &end, &now), "until 14:30  Event");
+        // One ending on a later day names the day.
+        assert_eq!(event_chip("Trip", true, &start, &local(10, 2, 9, 0), &now), "until Tue 09:00  Trip");
+        // The calendar names the date of one ending a week or more later.
+        assert_eq!(ends_at(&local(16, 1, 9, 0), &now), "Mon 16 Nov 09:00");
     }
 }

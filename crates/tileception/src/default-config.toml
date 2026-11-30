@@ -6,13 +6,14 @@
 
 [general]
 # Command for the `terminal` action. Unset: the first of ghostty, foot,
-# alacritty, kitty, lxterminal, gnome-terminal that is installed.
+# alacritty, kitty, lxterminal, ptyxis, gnome-terminal that is installed.
 # terminal = "ghostty"
 
 # Pixels between windows and around the screen edge.
 gap = 12
 
-# Length of a zoom or move, in milliseconds.
+# Length of a zoom or move, in milliseconds. At 0, the lock screen holds
+# still too.
 animation_ms = 280
 
 # Smallest scale at which a resting window stays interactive. Larger windows
@@ -52,12 +53,15 @@ autostart = []
 # complete list instead.
 # default_binds = true
 # On an empty desktop (after login, or after closing the last window) show the
-# launcher with a clock: type to search, tap Super for a plain desktop.
+# launcher with a clock: type to search, tap Super for a plain desktop and
+# again to bring it back.
 # welcome = true
 # Map the whole edge proportionally when the pointer crosses to an adjacent
 # screen, including between screens of different sizes. Off: use their
 # positions in the desktop arrangement. Also called Full-edge pointer crossing
-# in Settings. Applies when saved; no special build is needed.
+# in Settings. Applies when saved; no special build is needed. With handoff,
+# it also maps this machine's shared edge onto the whole edge of the other;
+# off, the two edges meet centred, pixel for pixel.
 # stretch_screen_edges = false
 # While dragging files, show what Shift, Ctrl and Alt hold for them beside
 # the drag's card: conversions, tools and file actions. Tap a key to open its
@@ -98,13 +102,24 @@ persist = false
 # font_size = 13
 # A background image (PNG, JPEG or WebP), also shown on the lock screen.
 # wallpaper = "~/Pictures/wallpaper.jpg"
+# Or a folder of them: a picture is picked at random each session, the same
+# on every screen. The next-wallpaper command picks another.
+# wallpaper = "~/Pictures/Wallpapers"
+# With a folder, how often to pick another, such as "30m", "2h" or "1d".
+# Empty: once per session.
+# wallpaper_interval = ""
 # How it fits the screen: fill, fit, stretch or center.
 # wallpaper_fit = "fill"
 # What applications are told through the desktop portal: dark, light, or
 # default (each application's own choice).
 # colour_scheme = "dark"
+# How the main button of a panel shows the accent: halo (the surface tinted
+# with the accent, inside an accent border and glow), gradient (filled from
+# accent to accent_end) or flat (filled with accent alone).
+# buttons = "halo"
 # Frost: the bar, launcher, notifications, menus and cards turn translucent
-# and blur what is behind them. Windows stay solid.
+# and blur what is behind them, as do windows that ask for it (such as a
+# terminal with a translucent background).
 # frost = false
 
 [idle]
@@ -118,6 +133,45 @@ off_after = 600
 # desktop never shows on waking.
 # lock_before_sleep = true
 
+[lock]
+# Behind the lock screen's tiles: "wallpaper" (the [theme] wallpaper, dimmed)
+# or "rain" (tile glyphs falling in the accent colours, with the clock drawn
+# in them and the tiles in a band along the bottom).
+# backdrop = "wallpaper"
+#
+# Notifications on Tileception's own lock screen (other lockers draw only
+# themselves): "none", "count" (how many came in), "apps" (which apps, with
+# the content hidden) or "full" (what they say, without their buttons).
+# Do not disturb shows only the count, and the login screen's greeter.toml
+# can hide even that. Tileception's own notifications always show.
+# notifications = "count"
+#
+# Exceptions, by desktop entry or app name. A low default with "full" here
+# opts apps in; "full" above with lower levels here opts them out. The eye
+# button on a card in the notification panel writes these for you.
+# [lock.notification_apps]
+# "org.gnome.Calendar" = "full"
+
+[notifications]
+# The switch in the notification panel picks the mode: Sound (banners and
+# sound), Silent (banners only) or Do not disturb (no banners and no sound;
+# critical ones such as alarms still show a banner).
+#
+# The sounds in the Sound mode: "vibes", "knock" or "breath".
+sounds = "vibes"
+# How loud, in percent.
+volume = 70
+# Let the built-in alarms (Timers) ring in the Silent mode too.
+alarms_in_silent = false
+# The times "Until tomorrow morning" and "Until this evening" end.
+morning = "09:00"
+evening = "18:00"
+#
+# Another family, or "off", by desktop entry or app name. The bell button on
+# a card in the notification panel writes these for you.
+# [notifications.app_sounds]
+# "org.mozilla.Thunderbird" = "knock"
+
 [touchpad]
 # Tap to click: one finger is the left button, two the right, three the middle.
 tap = true
@@ -125,6 +179,8 @@ tap = true
 natural_scroll = false
 # Ignore the touchpad for a moment after typing.
 disable_while_typing = true
+# Turn the touchpad off while an external mouse is plugged in.
+disable_on_external_mouse = false
 # Pointer speed, from -1 (slow) to 1 (fast).
 speed = 0
 # What pressing the pad down clicks: "areas" (the bottom right corner is the
@@ -135,9 +191,14 @@ speed = 0
 swipe_distance = 60
 # Swipes and pinches bound to moving around (focus, step-in, step-out,
 # overview, maximize, back, forward) move the view with your fingers. Let go
-# before swipe_distance (or a pinch's usual amount) to cancel. false runs
-# each gesture all at once when it has gone far enough.
+# before swipe_distance (or a pinch's usual amount) to cancel. Swipes bound
+# to resize drag the divider as far as your fingers go, and it stays where
+# you let go. false runs each gesture all at once when it has gone far enough.
 follow_fingers = true
+
+[pointer]
+# Shake the mouse to make the pointer grow.
+shake_to_find = false
 
 [greeter]
 # Show your accent colours and wallpaper on the Tileception login screen
@@ -147,6 +208,15 @@ share = true
 [duck]
 # How big the rubber duck is: 1 is normal, 2 twice as big (0.5 to 4).
 size = 1
+
+[capture]
+# Area screenshots (Shift+Print). Enter and Copy give a PNG at full size; the
+# arrows beside Copy and Save open a menu with PNG, WebP (lossless) and a JPG
+# button for each of these qualities (1 to 100), and a switch between these
+# sizes: a percentage ("50%") or a thumbnail at most this many pixels on its
+# longest side ("400px"). The first size is chosen when the menu opens.
+jpg_qualities = [100, 95, 85]
+sizes = ["100%", "50%", "400px"]
 
 [media]
 # Percent per volume or brightness key press. Held keys repeat.
@@ -161,10 +231,11 @@ osd_timeout_ms = 1500
 
 [home]
 # Tuya lights, plugs and air conditioners in the notification panel (Super+N),
-# controlled on the local network. Run `tileception home import` once to fetch
-# your devices, rooms and local keys from the Tuya IoT Platform.
+# controlled on the local network. Set up in Settings > Smart home, or run
+# `tileception home import`, once to fetch your devices, rooms and local keys
+# from the Tuya IoT Platform; importing switches this on.
 enabled = false
-# Where `tileception home import` saved them (this is the default).
+# Where the import saved them (this is the default).
 # devices = "~/.config/tileception/home-devices.json"
 
 [battery]
@@ -172,8 +243,9 @@ enabled = false
 # the charge either way (hover it for the time left).
 #
 # The focus border shows the charge: this colour while charging, and at or
-# below each level while on battery. Colours are #rrggbb, or accent, warning
-# or danger from [theme]. Plugged in and not charging keeps the accent.
+# below each level while on battery. Colours are #rrggbb, or accent, warning,
+# danger, muted or text from [theme]. Plugged in and not charging keeps the
+# accent.
 # border = true
 # charging = "#8fd65a"
 # levels = [
@@ -192,12 +264,41 @@ enabled = false
 # power_profiles = true
 # power_saver_at = 20
 
+[updates]
+# On systems with APT, the bar shows a count while updates wait: security
+# updates first, then the rest. Click it, type "up" in the launcher or run
+# `tileception msg updates open` to install them, clean up old kernels or
+# start a release upgrade. Installing asks for an administrator's password,
+# through polkit.
+# enabled = true
+# One notification when new updates arrive.
+# notify = true
+# Hours between refreshes of the package lists (apt-get update), which need
+# no password. Not on a metered connection or below 30% on battery.
+# check_hours = 4
+# Days updates wait before that notification: 0 says so at once.
+# remind_after_days = 0
+# Only security updates bring the notification.
+# remind_security_only = false
+# Firmware from fwupd beside the other updates, never ticked by itself: a
+# failed flash can leave a device unusable.
+# firmware = false
+
 [bluetooth]
 # Reconnect paired devices that were connected before the computer slept or
 # the adapter was switched off, a few seconds after it is back. Devices
 # switched off by hand beforehand are left alone. A notification says why
 # when one cannot be reconnected.
 # reconnect = true
+
+[calendar]
+# Events in the bar from .ics files (~/ is your home folder) and https or
+# webcal addresses: the one on now, or else the next one today, beside the
+# clock, and in its calendar the coming week and the days with events.
+# Nothing is read or shown without sources.
+# sources = ["~/Calendars/family.ics", "https://example.org/team.ics"]
+# Minutes between reading them again.
+# refresh_minutes = 15
 
 [shell]
 # Each part of the desktop is Tileception's own ("builtin"), switched off
@@ -219,9 +320,13 @@ lock = "builtin"
 # Volume, media keys and brightness: "builtin" or "none". To use your own
 # commands instead, bind the keys to them in [binds].
 media = "builtin"
-# Doctor, the panel for asking an agent about your setup (Super+/):
-# "builtin" or "none".
-doctor = "builtin"
+# The Wizard, the panel for asking an agent about your setup (Super+/):
+# "builtin" or "none". Once called doctor, which still works.
+wizard = "builtin"
+# Asking for the administrator's password when polkit wants one, as for
+# installing updates: "builtin" or "none". With "none", start another
+# polkit agent yourself.
+polkit = "builtin"
 # The bar: where the camera is, saved views, the clock (click
 # it for a calendar) and notifications. "none" leaves the edge to the
 # windows; a command such as "waybar" runs in its place and is stopped again
@@ -234,6 +339,10 @@ bar_position = "top"
 # screen marked. Click it to open a larger map: click a window there to fly
 # to it, drag to pan at the current zoom level. Also the `minimap` command.
 bar_minimap = true
+# A chip in the bar with the Wi-Fi network or wired connection in use, when
+# NetworkManager runs. Click it to switch Wi-Fi, join a network (secured ones
+# ask for their password) or disconnect. Also the `network` command.
+bar_network = true
 # Maximum tray slots, including the overflow button. With more than this
 # many applications, the last slot becomes (…) and opens the remaining items.
 # Must be at least 1; changes apply on save.
@@ -291,6 +400,16 @@ tray_max_icons = 3
 # split = 2                     # two equal areas, or relative widths:
 #                               # split = [0.6, 0.4]
 #
+# For a presentation, a projector or TV can show another screen instead of
+# a desktop of its own: the whole picture, pointer included, as large as it
+# fits, with black bars where the shapes differ. Each screen keeps its own
+# best resolution, so mirror the smaller screen from the larger one. The
+# pointer and programs never go onto the mirror. While the other screen is
+# disabled or unplugged, the mirror is a desktop of its own again.
+#
+# [outputs."HDMI-A-1"]
+# mirror = "eDP-1"
+#
 # [outputs."*"]
 # scale = 1
 
@@ -305,8 +424,12 @@ tray_max_icons = 3
 # Handoff: share this mouse, keyboard and clipboard with other Tileception
 # machines on the network that know the same passphrase. When one appears,
 # drag its card to the edge of the screen where it stands; the pointer then
-# crosses there once its user has placed this machine too. Ctrl+Super+Escape
-# brings input back. Locking pauses sharing until you resume it on the card.
+# crosses there once its user has placed this machine too, where no other
+# screen of either machine lies beyond the edge, and not while a game or
+# other program locks the pointer. Ctrl+Super+Escape brings input back. Each
+# keyboard types with its own machine's layout wherever it types, and the
+# shortcuts of the machine the pointer is on apply, also in a window from
+# another machine. Locking pauses sharing until you resume it on the card.
 # Pick several random words for the passphrase: guesses are slowed down, but
 # a short phrase can still be guessed. Nothing listens until this is enabled
 # with a passphrase. `tileception msg handoff` shows what is connected.
@@ -336,12 +459,12 @@ tray_max_icons = 3
 # "com.spotify.Client" = ["--ozone-platform=wayland"]
 # firefox = ["-P", "work"]
 
-# Doctor's agents start from a copy already installed on this computer when
+# The Wizard's agents start from a copy already installed on this computer when
 # it finds one, else from the ACP Registry. To run a particular program
-# instead, give its command by registry id (as `doctor use` takes it): the
+# instead, give its command by registry id (as `wizard use` takes it): the
 # program, then its arguments, never through a shell. ~/ is your home folder.
 #
-# [doctor.agents]
+# [wizard.agents]
 # opencode = ["~/.opencode/bin/opencode", "acp"]
 # gemini = ["/usr/local/bin/gemini", "--acp"]
 
@@ -355,6 +478,16 @@ tray_max_icons = 3
 # enabled = false
 # [plugins.example.launcher]
 # prefixes = ["echo"]
+# cards = false  # hide its cards under the launcher
+# Tools a plugin offers the Wizard's agent, asked for by its permission mode:
+# [plugins.home.doctor]
+# enabled = false     # none for the Wizard
+# tools = ["status"]  # only these
+
+# The smart home's indoor temperature on the lock screen; plugins show
+# readings there only with a [lock] block.
+# [plugins.home.lock]
+# enabled = false
 
 [keyboard]
 # US international unless set: AltGr gives accents and dead keys (AltGr+'
@@ -400,11 +533,12 @@ repeat_rate = 30
 #   next-tab, prev-tab    in the focused tile
 #   float                 float the focused window above the layout, or dock it
 #   fullscreen            cover the whole screen with the focused window
+#   game-mode [on|off]    let Super keys reach the focused game (alone: toggle)
 #   lock                  lock the screen (see lock_command)
 #   power-menu            lock, log out, suspend, restart or power off
-#   doctor [ask <text>]   the panel for asking about your setup
-#   doctor use <agent>    pick its agent by ACP Registry id (e.g. claude-acp)
-#   doctor mode <mode>    what it may do unasked: ask, config (Tileception's
+#   wizard [ask <text>]   the panel for asking about your setup (or doctor)
+#   wizard use <agent>    pick its agent by ACP Registry id (e.g. claude-acp)
+#   wizard mode <mode>    what it may do unasked: ask, config (Tileception's
 #                         own files and commands) or yolo; backups either way
 #   volume up|down [n]    change the output volume by n percent (or the step)
 #   volume set <n>        set it; volume mute [on|off|toggle]
@@ -412,7 +546,11 @@ repeat_rate = 30
 #   brightness up|down    the screen's backlight; brightness set <n>
 #   media <what>          the last-played player: play-pause, play, pause,
 #                         next, previous, stop; plain "media" prints status
-#   desktop               show or hide the Desktop tile
+#   desktop               clear the desk, or bring back what it cleared
+#   send-key <key>        press a key for the focused window without the held
+#                         modifiers, e.g. "Alt+WheelDown" = "send-key Page_Down"
+#   send-scroll <n>       scroll the window under the pointer by n wheel
+#                         notches (down when positive), without modifiers
 #   colour-scheme <s>     tell apps to use dark, light or default styles,
 #                         until this file is next loaded
 #   reload                reload this file
@@ -430,9 +568,10 @@ repeat_rate = 30
 "Super+X" = "power-menu"
 "Super+N" = "notifications"
 "Super+Return" = "answer-notification"
-"Super+slash" = "doctor"
+"Super+slash" = "wizard"
 "Super+comma" = "settings"
 "Super+G" = "group"
+"Super+Caps_Lock" = "game-mode"
 "Super+Shift+E" = "quit"
 "Super+Escape" = ["reload", "spawn notify-send 'Tileception' 'Configuration reloaded'"]
 
@@ -480,7 +619,9 @@ repeat_rate = 30
 # Touchpad gestures, named by finger count and the way the fingers move.
 # Swipes take 3 to 5 fingers, pinches 2 to 5. Each gesture runs its binding
 # once; a gesture without a binding goes to the program under the pointer,
-# so two-finger pinches still zoom web pages unless Super is held.
+# so two-finger pinches still zoom web pages unless Super is held. Holding
+# Super, three fingers move the focused window and four drag the divider
+# beside it (the resize amount only counts with follow_fingers = false).
 "Swipe3Left" = "focus right"
 "Swipe3Right" = "focus left"
 "Swipe3Up" = "focus down"
@@ -493,6 +634,14 @@ repeat_rate = 30
 "Swipe4Down" = "maximize"
 "Swipe4Left" = "forward"
 "Swipe4Right" = "back"
+"Super+Swipe3Left" = "move left"
+"Super+Swipe3Right" = "move right"
+"Super+Swipe3Up" = "move up"
+"Super+Swipe3Down" = "move down"
+"Super+Swipe4Left" = "resize left 40"
+"Super+Swipe4Right" = "resize right 40"
+"Super+Swipe4Up" = "resize up 40"
+"Super+Swipe4Down" = "resize down 40"
 
 # The touchscreen. A swipe in from an edge (TouchEdgeTop, Bottom, Left,
 # Right), and three to five fingers that land together (TouchSwipe3Left,
@@ -502,7 +651,7 @@ repeat_rate = 30
 "TouchEdgeTop" = "overview"
 "TouchEdgeBottom" = "show-minimized"
 "TouchEdgeRight" = "notifications"
-"TouchEdgeLeft" = "doctor"
+"TouchEdgeLeft" = "wizard"
 "TouchSwipe3Left" = "focus right"
 "TouchSwipe3Right" = "focus left"
 "TouchSwipe3Up" = "focus down"
@@ -510,8 +659,10 @@ repeat_rate = 30
 "TouchPinch3In" = "step-out"
 "TouchPinch3Out" = "step-in pointer"
 
-# Screenshots (grim and slurp). Print captures the whole screen; Shift+Print
-# lets you drag a region. Both ask whether to copy, save, or do both.
+# Screenshots. Print captures the whole screen (with grim) and asks whether
+# to copy, save, or do both. Shift+Print picks an area over a still of the
+# screen: drag it or click a window, draw on it, then copy, save, ask the
+# Wizard or record it. Shift+Print again stops a recording.
 # Ctrl+Print picks a colour from the screen and copies it as hex.
 "XF86AudioRaiseVolume" = "volume up"
 "XF86AudioLowerVolume" = "volume down"
@@ -534,7 +685,7 @@ repeat_rate = 30
 "Super+Ctrl+Page_Up" = "brightness up"
 "Super+Ctrl+Page_Down" = "brightness down"
 "Print" = "spawn tileception-screenshot"
-"Shift+Print" = "spawn tileception-screenshot region --ask"
+"Shift+Print" = "snip"
 "Ctrl+Print" = "pick-colour"
 
 "Super+1" = "go 1"

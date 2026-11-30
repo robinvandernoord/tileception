@@ -16,7 +16,7 @@ use crate::{
     Tileception,
     render::OutputElement,
     shapes::Shape,
-    ui::{Painter, Style, glyph},
+    ui::{Button, Painter, Style, glyph},
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -147,7 +147,7 @@ impl Tileception {
         ]
         .into_iter()
         .filter(|(side, distance)| {
-            *distance < REACH && self.outer_edge(&output, *side) && !self.handoff.edge_taken(&output, *side)
+            *distance < REACH && self.edge_span(&output, *side).is_some() && !self.handoff.edge_taken(&output, *side)
         })
         .min_by(|(_, first), (_, second)| first.total_cmp(second))
         .map(|(side, _)| side)
@@ -202,14 +202,17 @@ impl Tileception {
         let point = tileception_core::Point::new(self.pointer.x, self.pointer.y);
         let mut painter = Painter::new(self, renderer);
 
-        if let Some(side) = self.handoff.prompt.target.filter(|_| self.handoff.prompt.drag.is_some()) {
+        if let Some(side) = self.handoff.prompt.target.filter(|_| self.handoff.prompt.drag.is_some())
+            && let Some(span) = self.output.as_ref().and_then(|output| self.edge_span(&output.name(), side))
+        {
+            // Only the part of the edge the pointer will cross at.
             let screen = self.output_rect();
             let thickness = 6.0;
             let bar = match side {
-                Side::Left => Rect::new(screen.x, screen.y, thickness, screen.h),
-                Side::Right => Rect::new(screen.right() - thickness, screen.y, thickness, screen.h),
-                Side::Top => Rect::new(screen.x, screen.y, screen.w, thickness),
-                Side::Bottom => Rect::new(screen.x, screen.bottom() - thickness, screen.w, thickness),
+                Side::Left => Rect::new(screen.x, screen.y + span.start, thickness, span.length),
+                Side::Right => Rect::new(screen.right() - thickness, screen.y + span.start, thickness, span.length),
+                Side::Top => Rect::new(screen.x + span.start, screen.y, span.length, thickness),
+                Side::Bottom => Rect::new(screen.x + span.start, screen.bottom() - thickness, span.length, thickness),
             };
             painter.shape(
                 bar,
@@ -230,9 +233,7 @@ impl Tileception {
         let text_w = layout.close.x - 8.0 - text_x;
         let name = &entry.name;
         let (title, body) = match card {
-            Card::Place => {
-                (format!("Share with {name}"), format!("Drag this card to the edge of the screen where {name} is."))
-            }
+            Card::Place => (format!("Share with {name}"), format!("Drag this card to the screen edge nearest {name}.")),
             Card::Waiting => {
                 (format!("Waiting for {name}"), format!("Sharing starts once {name} has placed this machine."))
             }
@@ -256,13 +257,7 @@ impl Tileception {
         }
         painter.glyph(glyph::CLOSE, layout.close, 13, if on_close { theme.text } else { theme.muted });
         if card == Card::Paused {
-            let hover = layout.resume.contains(point);
-            painter.fill(layout.resume, if hover { theme.accent_end } else { theme.accent }, 8.0);
-            painter.text(
-                "Resume",
-                layout.resume,
-                Style::new(theme.font_size, theme.on_accent).bold().align(crate::ui::Align::Centre),
-            );
+            painter.button(layout.resume, Button::primary("Resume"), layout.resume.contains(point));
         }
         painter.finish()
     }

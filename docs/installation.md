@@ -1,15 +1,18 @@
 # Installation
 
+Starting a computer fresh? [The Tileception ISO](iso.md) is Ubuntu's installer
+set up to install Tileception with a set of apps. The rest of this page adds
+Tileception to a system you already have.
+
 ## Packages
 
 ### Supported systems
 
-Packages are available for **amd64** and **arm64** on:
-
-| Distribution | Releases                        |
-|--------------|---------------------------------|
-| Debian       | 13 (trixie), unstable (sid)     |
-| Ubuntu       | 24.04 (noble), 26.04 (resolute) |
+Packages are available for **amd64** and **arm64** on every supported release
+of **Debian** from 13 (trixie) on and of **Ubuntu** from 24.04 (noble) on,
+interim releases included, and on Debian unstable (sid). Packages for a new
+distro release arrive with the next Tileception release, and stop once that
+distro reaches end of life.
 
 Derivatives based on these releases are supported too, including **Linux Mint**.
 The installer selects packages for the underlying Debian or Ubuntu release.
@@ -29,7 +32,11 @@ The [installer](../website/public/install) adds the signed APT repository at
 `https://apt.tileception.space` and installs `tileception` and
 `tileception-archive-keyring`. The keyring package manages the repository's
 signing key and APT source. The installer asks for your sudo password if needed;
-package installation then runs without further questions.
+package installation then runs without further questions. When they are
+missing, it also installs [uv](https://docs.astral.sh/uv/) and
+[uvenv](https://github.com/robinvandernoord/uvenv) in `~/.local/bin`, with
+their own installers: plugins install with uvenv, and some Wizard agents
+start with uv's `uvx`.
 
 Try Tileception in a window inside your current Wayland or X11 desktop:
 
@@ -90,7 +97,9 @@ make tools
 ```
 
 `make tools` installs [cargo-plane](https://github.com/robinvandernoord/cargo-plane),
-which runs builds locally or on a remote machine.
+which runs builds locally or on a remote machine. It downloads a release
+binary rather than compiling one, through cargo-binstall or, if that fails,
+directly from the cargo-plane releases.
 
 ### Choose a builder
 

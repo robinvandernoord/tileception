@@ -98,15 +98,16 @@ locked dependencies for all platforms, and ship with both installation paths.
 
 ### Crates and resources
 
-| Crate                | Responsibility                                            |
-|----------------------|-----------------------------------------------------------|
-| `tileception-core`   | Layout tree, camera, focus, history and saved views       |
-| `tileception`        | Smithay compositor, backends and built-in desktop         |
-| `tileception-apps`   | Desktop entries, icons, application actions and autostart |
-| `tileception-auth`   | PAM authentication                                        |
-| `tileception-notify` | D-Bus notification service                                |
-| `tileception-media`  | Audio, media playback and backlight controls              |
-| `tileception-acp`    | Agent registry, installation and ACP client               |
+| Crate                 | Responsibility                                                                                          |
+| --------------------- | ------------------------------------------------------------------------------------------------------- |
+| `tileception-core`    | Layout tree, camera, focus, history and saved views                                                     |
+| `tileception`         | Smithay compositor, backends and built-in desktop                                                       |
+| `tileception-apps`    | Desktop entries, icons, application actions and autostart                                               |
+| `tileception-auth`    | PAM authentication                                                                                      |
+| `tileception-notify`  | D-Bus notification service                                                                              |
+| `tileception-media`   | Audio, media playback and backlight controls                                                            |
+| `tileception-acp`     | Agent registry, installation and ACP client                                                             |
+| `tileception-updates` | Pending APT updates, kernels, release checks, apt history, and the helper that changes packages as root |
 
 The layout engine has no Smithay dependency or I/O. The compositor drives it
 with window and input events, then renders the resulting layout. DRM/KMS runs
@@ -149,10 +150,144 @@ with `tileception msg`, especially if your desktop is also running Tileception.
 The command interface supports screenshots and input injection in headless and
 nested instances. `tileception msg --help` lists the commands.
 
+A nested or headless instance leaves updates to the desktop it runs in. Set
+`TILECEPTION_UPDATES=1` to start the update manager there too. It runs
+`apt-get`, `dpkg`, `dpkg-query`, `apt-cache`, `apt-mark`, `apt-config`,
+`uname`, `do-release-upgrade`, `systemd-inhibit`, `sudo`, `flatpak`, `snap`,
+`fwupdmgr` and `curl` (for the mirror tests) from `PATH`, so stand-in scripts placed first in `PATH` give it kernels, a
+release offer or a `sudo` that asks for a password, without changing the
+system.
+
+Changes to packages run in `tileception-updates-helper`, built with
+`cargo plane build -p tileception-updates`. An instance that runs as root
+runs the task in place, with the programs from its `PATH`, so stand-ins
+still work there. Otherwise polkit starts the helper through `pkexec`, which
+needs the helper at `/usr/libexec/tileception-updates-helper` and
+`resources/org.tileception.updates.policy` in `/usr/share/polkit-1/actions`
+(`./install-session.sh` puts both there); `pkexec` clears `PATH`, so this way
+runs the real programs. Without those files, or without a polkit agent, the
+helper beside the `tileception` binary runs through `sudo`. Set
+`TILECEPTION_POLKIT=1` to make a nested or headless instance the polkit agent
+of the programs it starts.
+
+A nested or headless instance does not serve the desktop portal backend
+either, since the desktop it runs in has its own. To try screen sharing,
+typing or global shortcuts against an instance, give it a session bus of its
+own (`dbus-daemon --session --address=unix:path=...`) with
+`DBUS_SESSION_BUS_ADDRESS`, start it with `TILECEPTION_PORTAL=1`, and run
+`xdg-desktop-portal` and `xdg-desktop-portal-wlr` on that bus with the
+instance's `WAYLAND_DISPLAY`. `XDG_DESKTOP_PORTAL_DIR` points the portal at a
+directory holding this checkout's `resources/tileception.portal` with the
+system's other `.portal` files, and `XDG_CONFIG_HOME` at a directory whose
+`xdg-desktop-portal/` holds `resources/tileception-portals.conf`. Programs
+started in the instance then share its screens and windows through
+Tileception's launcher.
+
 Headless instances run Xwayland too, so X11 programs can be tried the same way.
 Start programs inside an instance with `tileception msg spawn <command line>`,
 drive them with `pointer`, `click`, `press`, `release`, `key` and `type`, and
-check the result with `screenshot <file.png>`.
+check the result with `screenshot <file.png>`. A screenshot is taken from the
+next frame drawn after the command, and `screenshot` answers once the file is
+written, so it shows the effect of the commands before it and none after. A
+program that reacts to input still needs time to draw its answer before the
+screenshot.
+
+### Screen sharing
+
+Tileception is the ScreenCast portal backend (`screen_cast.rs`). It passes
+every call through to xdg-desktop-portal-wlr, which makes the PipeWire
+stream, and adds restore data of its own. The portal asks `tileception
+pick-source` (`share_pick.rs`), its dmenu-style chooser, what to share. That
+command asks the running compositor, which shows the choices in the
+launcher. Frames come from `ext-image-copy-capture-v1` (`image_copy.rs`) or
+`wlr-screencopy` (`capture.rs`).
+
+The portal's version decides most of the behaviour. Check it with
+`dpkg-query -W xdg-desktop-portal-wlr pipewire`. Ubuntu 24.04 ships 0.7.1,
+26.04 ships 0.8.1 and 26.10 ships 0.8.4.
+
+- **0.7** captures only whole screens, through `wlr-screencopy`. It passes
+  bare output names to the chooser and never sends the Closed signal.
+- **0.8** lists windows only when the compositor offers
+  `ext-image-copy-capture-v1` with a foreign-toplevel capture source.
+  Otherwise its log says `No supported targets specified`.
+- **0.8 through the wlr-screencopy path** sends one frame and stops
+  (upstream issues #369 and #411, fixed in 0.9.0). Its
+  `ext-image-copy-capture-v1` path does not have this problem.
+- **0.8 and a resized window:** when the size changes, 0.8 restarts its
+  stream. It then creates a new frame without destroying the one Tileception
+  holds for an idle window. The protocol calls that `duplicate_frame`, and
+  posting the error kills the portal (`a frame already exists` in its
+  journal). Tileception drops the old frame without sending it events
+  instead (`FrameData::replaced`). Sending it `failed` would break the
+  stream too, because the portal's handlers act on its current frame.
+- **Failing a frame with `buffer_constraints` stalls 0.8.4.** For a window
+  whose size changed, keep drawing into the buffer it has and announce the
+  new size instead.
+- **Idle windows:** an unchanged window sends a single frame, which a call
+  may drop. Idle windows are sent again once a second (`REFRESH`).
+
+Chromium-based browsers choose in a preview session. They then start the
+real capture in a new session with the portal's restore token. Some sites,
+such as Jitsi, start that capture twice within milliseconds. The portal
+frontend deletes a token once it is used, and xdg-desktop-portal-wlr gives
+restore data only for screens. So Tileception adds its own restore data
+(`("tileception", 1, {window|screen: id})`) and answers a second start that
+quickly follows a restored one, once (`unstarted`, `RETRY`). That restore
+data is transient: a program asking for persistence until revoked gets
+persist mode 1, so the choice is not given again after it restarts. The
+chooser cannot tell which request it serves, so `SelectSources` calls are
+passed on one at a time (`choosing`), and restore data left unused when one
+ends is dropped (`Message::Forget`).
+
+While the screen is locked, shared windows and screens being streamed send
+nothing new; their frames wait until unlock. Single copies such as
+screenshots still go ahead.
+
+Restore tokens are the only way to tell a browser's "Share" from "Choose a
+different window": both send identical portal requests. Heuristics based on
+timing, new windows or the browser's "is sharing" bar were tried, and each
+one broke one of the two buttons.
+
+To try sharing against a headless instance, set it up as above. Then put a
+link to your build named `tileception` first on the `PATH` of
+xdg-desktop-portal-wlr, so that it runs your `pick-source` and not the
+installed one. Also give the portal `XDG_CONFIG_HOME/xdg-desktop-portal-wlr/Tileception`
+from `resources/xdg-desktop-portal-wlr.conf`. Start a browser in the
+instance on a getDisplayMedia test page, or on a Jitsi room, which starts
+the capture twice. Drive it with `click` and `key`, and check the stream in
+the page with `screenshot`. Use `click` without coordinates when testing
+what happens after a key closes the launcher: with coordinates the pointer
+moves first, and that can hide focus bugs. Run all of these as one
+transient user unit (`systemd-run --user --unit=...`) so that a single
+`systemctl --user stop` ends them. `pkill -f` patterns must not match your
+own shell's command line.
+
+To see what happened:
+
+- **The chooser's decisions:** set `RUST_LOG=info,smithay=warn,tileception::share_pick=debug,tileception::launcher=debug`.
+  The `share:` lines then show asked, chosen, answered from restore data,
+  and which code closed the launcher.
+- **The portal:** `journalctl --user -u xdg-desktop-portal-wlr -b` shows its
+  errors. To trace it, stop `xdg-desktop-portal-wlr.service` and run
+  `/usr/libexec/xdg-desktop-portal-wlr -r -l TRACE` with the session's
+  `WAYLAND_DISPLAY`. A frozen stream shows one `ready` and then no
+  `on process` lines.
+- **The browser:** run a second Vivaldi or Chromium with
+  `--user-data-dir=<tmp> --ozone-platform=wayland --enable-logging=stderr
+  --vmodule='*pipewire*=4,*screencast*=4,*portal*=4,*desktop_media*=4'`.
+  `desktop_capture_device ... Create(source=...)` marks the real capture.
+- **Another release's portal without a test machine:** run a container from
+  that release with `xdg-desktop-portal-wlr pipewire wireplumber dbus
+  gstreamer1.0-pipewire gstreamer1.0-tools`, as your uid, with
+  `--device /dev/dri` and the headless instance's Wayland socket
+  bind-mounted. Call `org.freedesktop.impl.portal.desktop.wlr` directly
+  (CreateSession, SelectSources, Start), then count frames with
+  `gst-launch-1.0 pipewiresrc target-object=<serial>
+  stream-properties="props,media.type=Video,media.category=Capture,media.role=Screen"
+  ! video/x-raw,format=BGRx ! fakesink silent=false -v`. WirePlumber
+  links the stream only with those properties, and negotiation fails
+  without the caps.
 
 ### Handoff between two instances
 
@@ -287,8 +422,9 @@ build and publish hooks are empty; package building and publishing happen in CI.
 Pushing the tag starts the [release workflow](../.github/workflows/release.yml):
 
 1. Check that the tag matches the version in `Cargo.toml`.
-2. Build `.deb` packages for Debian trixie and sid, and Ubuntu noble and
-   resolute, on both amd64 and arm64.
+2. Build `.deb` packages for every release `scripts/suites.sh` lists (the
+   supported Debian and Ubuntu releases, from distro-info), on both amd64 and
+   arm64.
 3. Publish the packages and a per-distribution archive-keyring package to
    `https://apt.tileception.space`, then check the repository metadata and
    package downloads.
@@ -342,7 +478,7 @@ version.
 
 When adding a Markdown guide, link it from [the documentation index](index.md)
 and add it to `export_doctor_docs` in `crates/tileception/src/doctor.rs`.
-Doctor bundles these guides into the binary for installations without source.
+Wizard bundles these guides into the binary for installations without source.
 Links to other repository files do not resolve in that copy, except the default
 config: write it exactly as `../crates/tileception/src/default-config.toml`,
 which the export rewrites.

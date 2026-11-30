@@ -1,69 +1,134 @@
 # Plugins
 
-Plugins are executable commands speaking MCP over stdio. They can add launcher
-sources, a block in the notification panel, chips in the bar, and tools for
-`tileception msg plugin`. They run as the session user, with the session's
-environment and permissions. Installing a manifest enables its executable. Only
-install plugins you trust.
+Plugins are programs that speak MCP over stdio. A plugin can add:
+
+- a source in the launcher, reached by a prefix such as `timer`;
+- cards under the launcher;
+- a block in the notification panel;
+- chips in the bar;
+- readings on the [lock screen](#lock-screen);
+- items on the [dashboard](#dashboard), including surfaces it draws itself;
+- tools that scripts call with `tileception msg plugin`;
+- tools for [the Wizard's agent](#wizard-tools).
+
+Plugins run as the session user, with the session's environment and
+permissions. Installing or enabling one lets it run, so only install plugins
+you trust.
 
 ## Bundled plugins
 
-Some plugins ship inside the `tileception` binary and need no installation:
+These plugins ship inside the `tileception` binary and need no installation:
 
 - `home`: the [smart home](configuration.md#smart-home) block, `home` in the
-  launcher and its bar chip. It runs while `[home] enabled = true`.
+  launcher, its bar chip, the indoor temperature on the [lock
+  screen](#lock-screen) and tools for the Wizard's agent. It runs while
+  `[home] enabled = true`.
 - `folders`: `z` in the launcher, for often visited folders.
+- `timers`: `timer` in the launcher, with a card under the launcher for each
+  timer. The launcher also hands sentences such as "set a timer for 10
+  minutes" to it. [Using Tileception](usage.md#launcher-and-notifications)
+  describes it.
 - `bluetooth`: the Bluetooth block and its bar chip.
 
-Tileception starts them as `tileception plugin <id>`. Change or disable them in
-`[plugins.<id>]` like any other plugin; a manifest with the same ID replaces
-one.
+They are ordinary plugins: Tileception starts each as `tileception plugin <id>`,
+which speaks MCP over stdio like any other plugin. Configure or disable
+them in `[plugins.<id>]` like any other plugin. A manifest with the same ID
+replaces the bundled plugin.
 
-## Try the example
+## Installing from GitHub
 
-The Rust example needs no credentials, services or script interpreter:
+Type `plugins add owner/repo` in the launcher, for example
+`plugins add robinvandernoord/tileception-2fas`. A full GitHub URL works too,
+and `owner/repo@v0.2.0` picks a tag, branch or full commit hash. `git` and
+[uvenv](https://github.com/robinvandernoord/uvenv) must be installed. The
+installers put uvenv and [uv](https://docs.astral.sh/uv/) in `~/.local/bin`;
+when they are missing, `tileception setup` installs them.
+
+A private repository is reached over ssh, as
+`ssh://git@github.com/owner/repo.git`, when GitHub does not let it be read
+without signing in. That needs a key GitHub accepts that ssh can use without
+asking anything, such as one in your ssh agent: check with
+`ssh -T git@github.com`. Your own ssh settings apply; git config is not
+changed, and nothing waits for a passphrase or a host key question.
+
+The first Enter finds the commit to install (the default branch's, unless you
+named another), reads `pyproject.toml` at that commit and shows the package,
+version, description, what it needs on your machine and the commit. Nothing
+is installed yet. The second Enter installs exactly that commit, even if the
+repository has changed since:
 
 ```sh
-cargo plane build -p tileception --bin tileception-launcher-example
-mkdir -p ~/.local/bin ~/.local/share/tileception/plugins
-install -m755 target/debug/tileception-launcher-example ~/.local/bin/
-cp resources/plugins/example.toml ~/.local/share/tileception/plugins/
+uvenv install --python '>=3.14' 'tileception-2fas[security-key] @ git+https://github.com/robinvandernoord/tileception-2fas@fb54a60c53c20be83553d78bedd8093f44332e0d'
 ```
 
-Ensure `~/.local/bin` is on the compositor's PATH, or put the executable's
-absolute path in the manifest. Run `tileception msg plugins reload` after
-installing a manifest.
-Open the launcher and type `echo hello`. Enter shows the row's actions. Choose
-one with Up/Down and Enter. Escape returns to search results. Copy actions
-leave the launcher open and show its usual Copied feedback.
+Each plugin gets its own environment in `~/.local/uvenv/venvs`, with its
+script linked into `~/.local/bin`, and uv downloads a suitable Python when the
+system has none. If a program with the same name already exists there,
+installation stops with an error. Plugins installed before Tileception used
+uvenv move to it at their next update. The plugin then sets itself up without asking anything
+(`install --non-interactive`) and plugins are reloaded. You'll get a
+notification when it finishes; while it runs, typing `plugins` in the launcher
+shows the current step. If the plugin still needs something from you, such as an API key or a
+login, Tileception asks for it: in the launcher when the plugin offers a setup
+prompt, otherwise in a terminal that runs its `configure` step. Plugins are
+reloaded again when setup ends.
 
-Alternatively, enable the example directly in `config.toml`:
+Only one install, update or removal runs at a time. A plugin ID belongs to one
+repository: installing a different repository with the same plugin ID or
+Python package is refused until you remove the installed one. Installing the
+same repository again is allowed.
 
-```toml
-[plugins.example]
-command = "/absolute/path/to/tileception-launcher-example"
-[plugins.example.launcher]
-prefixes = ["echo"]
+### Managing installed plugins
+
+| Launcher                  | Does                                                                   |
+| ------------------------- | ---------------------------------------------------------------------- |
+| `plugins`                 | Lists rows to add, configure and update plugins, then loaded sources and discovery errors |
+| `plugins list`            | Shows where each installed plugin came from and at which commit        |
+| `plugins configure [id]`  | Runs a plugin's setup again                                            |
+| `plugins update [id]`     | Updates one plugin, or all of them                                     |
+| `plugins remove [id]`     | Removes a plugin                                                       |
+
+`[id]` can be the start of a plugin ID; the launcher lists the installed
+plugins that match. The same works from a shell or a key binding:
+
+```sh
+tileception msg plugins add robinvandernoord/tileception-odoo
+tileception msg plugins list
+tileception msg plugins configure odoo
+tileception msg plugins update        # every installed plugin, or name one
+tileception msg plugins remove odoo
 ```
 
-Changes to this config take effect when the config reloads. After installing,
-changing or removing a manifest, run `tileception msg plugins reload` to rescan
-manifests and restart plugins without restarting Tileception or editing its
-configuration. Discovery runs asynchronously; the command returns when it has
-started. Manifests are also read on compositor startup or when plugin
-configuration changes. Type `plugins` in the launcher to see loaded sources,
-their prefixes and discovery errors. Errors are also written to the session log.
-You can ask Doctor to rediscover plugins; it can run this command directly.
+`tileception msg plugins add` installs without showing the package first. These
+commands return as soon as the work has started; a notification reports the
+result.
 
-## Discovery and configuration
+Updating is the only step that moves a plugin to a newer commit. It looks up
+where the default branch, or the tag or branch you installed, is now, and
+installs that commit. A notification lists each plugin as updated, up to date
+or failed; one failure does not stop the others.
 
-One TOML manifest per plugin is read from `/usr/share/tileception/plugins/`
-and `$XDG_DATA_HOME/tileception/plugins/` (normally
-`~/.local/share/tileception/plugins/`). The filename stem is the plugin ID.
-A user manifest replaces the system manifest with the same ID.
+Removing runs the plugin's own `uninstall` first, so it can stop its timers,
+then removes the package. It deletes the manifest only if installing created
+it; a manifest you wrote before installing stays. The plugin's configuration
+and cache stay unless its `uninstall` removes them.
 
-Manifest fields and `[plugins.<id>]` config fields are identical (the older
-`[launcher.plugins.<id>]` and top-level `prefixes` still work, with a warning):
+Installed plugins are recorded in
+`$XDG_DATA_HOME/tileception/installed-plugins.toml`. Plugins set up by hand
+keep working, but `update`, `remove` and `configure` only know the ones in
+this file.
+
+## Adding a plugin by hand
+
+### Manifests and configuration
+
+Tileception reads one TOML manifest per plugin from
+`/usr/share/tileception/plugins/` and `$XDG_DATA_HOME/tileception/plugins/`
+(normally `~/.local/share/tileception/plugins/`). The file name without
+`.toml` is the plugin ID. A user manifest replaces a system manifest with the
+same ID.
+
+A manifest and a `[plugins.<id>]` table in `config.toml` take the same fields:
 
 ```toml
 command = "/path/to/executable"
@@ -71,83 +136,217 @@ args = ["--stdio"]
 # enabled = false
 [launcher]
 # prefixes = ["weather", "w"]
+# cards = false
 [bar]
 # enabled = false
+[dashboard]
+# enabled = false
+# surface = true
+# confined = true
+
+[lock]
+# enabled = false
+
+[doctor]
+# enabled = false
+# tools = ["status"]
 ```
 
-`command` names one executable, not a shell command line. Arguments are separate
-strings. Config fields overlay the matching manifest, so disabling an installed
-plugin only needs `enabled = false`, and hiding its bar chips only
-`[plugins.<id>.bar] enabled = false`. Chips show only for plugins with a `[bar]`
-block. A panel block shows whenever the plugin offers one.
+`command` is one executable, not a shell command line: put each argument in
+`args`. It must be on the compositor's `PATH` or an absolute path. Plugins do
+not start in any particular folder, so give scripts by absolute path.
 
-Omitted prefixes come from `launcher_info`. An explicit empty prefix list
-disables routing. Prefixes are nonempty words, matched case-sensitively at the
-start of the query and followed by a space: `echo` alone still searches apps,
-`echo ` asks the plugin. Plugins never receive unrelated queries.
+Config fields overlay the manifest with the same ID. To disable an installed
+plugin, set `[plugins.<id>] enabled = false`; to hide only its bar chips, set
+`[plugins.<id>.bar] enabled = false`. The older `[launcher.plugins.<id>]` table
+and a top-level `prefixes` still work, with a warning.
+
+Each block switches on a place:
+
+- The panel block shows whenever the plugin offers one.
+- Cards under the launcher show unless `[launcher]` says `cards = false`.
+- Bar chips show only with a `[bar]` block.
+- Dashboard items show only with a `[dashboard]` block.
+  `surface = true` lets the plugin [draw its own items](#dashboard-surfaces).
+  `confined = true` starts the plugin [without the user's files or the
+  network](#confined-plugins).
+- Readings on the lock screen show only with a `[lock]` block;
+  `[plugins.home.lock] enabled = false` takes the indoor temperature off it.
+- The Wizard's agent gets the tools a plugin offers it unless `[doctor]` says
+  `enabled = false`; `tools` keeps only the tools it names.
+
+Without `prefixes`, the plugin's own from `launcher_info` apply. An empty list
+switches its launcher source off. A prefix is a nonempty word other than
+`plugins`, matched case-sensitively at the start of the query and followed by
+whitespace: `echo` alone still searches apps, while `echo hello` asks the
+plugin. Plugins never see queries without their prefix.
 
 Config overrides win over user manifests, which win over system manifests,
-which win over bundled plugins. Within the same priority, plugin IDs sort
-alphabetically. This order settles conflicting prefixes and orders the panel's
-blocks and the bar's chips. Every rejected prefix is logged and shown by
-`plugins`; a source can retain its other prefixes. A plugin overriding a
-built-in prefix takes precedence for that prefix. Reserve `plugins` for
-discovery diagnostics.
+which win over bundled plugins. Within one level, plugin IDs sort
+alphabetically. This order decides which plugin gets a prefix that two of them
+claim, and orders panel blocks, bar chips, launcher cards and dashboard items
+until the user [drags the blocks](#panel-block) into another order. A plugin
+prefix takes precedence over a built-in one such as `timer`. Rejected prefixes
+are logged; the plugin keeps its other prefixes.
 
-## MCP convention
+### Reloading and diagnostics
 
-Tileception implements the [MCP 2025-06-18 lifecycle](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle)
-and [stdio transport](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports).
-Messages are newline-delimited UTF-8 JSON-RPC 2.0. Send diagnostics to stderr,
-never stdout. The client initializes with an empty capability set, requires the
-server's `tools` capability, and sends `notifications/initialized` before
-calling tools. Client-side requests other than `ping` are unsupported. After
-starting, Tileception calls `tools/list` and, with the `resources` capability
-and `subscribe`, `resources/list`. It subscribes to every listed
-`tileception://` resource and reads it again after
-`notifications/resources/updated`.
+Changes to `config.toml` apply when the config reloads. After installing,
+changing or removing a manifest, run:
 
-Return tool results as `structuredContent` in a normal MCP tool result. For
-compatibility, a JSON object encoded in a text content block is also accepted.
-Set `isError: true` for tool failures. Resources are JSON text in
-`contents[0].text`.
+```sh
+tileception msg plugins reload
+```
+
+This rescans manifests and restarts plugins without restarting Tileception.
+It returns once discovery has started. Manifests are also read at startup and
+whenever plugin configuration changes. Wizard can run it for you.
+
+Type `plugins` in the launcher to see the loaded sources with their prefixes,
+and discovery errors such as a broken manifest, a rejected prefix or a plugin
+that failed to start. The same errors go to the session log, along with
+anything a plugin writes to stderr.
+
+### Adding from the command line
+
+`tileception msg plugin add <command> [args...]` writes a `[plugins.<id>]`
+entry for that command to `config.toml`, keeping the rest of the file as it
+is. The config reload that follows starts the plugin:
+
+```sh
+tileception msg plugin add python3 ~/plugins/weather.py
+tileception msg plugin add --bar --id lamps /opt/lamps/bin/lamps-mcp --stdio
+```
+
+The ID comes from the executable's name, without its extension or a
+`tileception-` prefix. For an interpreter or runner such as `python3`, `node`,
+`bash`, `deno`, `npx` or `uvx`, it comes from the script or package instead:
+`python3 ~/plugins/weather.py` and `deno run -A ~/plugins/weather.ts` both
+become `weather`. Tileception does not start the plugin to ask for a name.
+
+Options go before the command:
+
+- `--id <id>` sets another ID: lowercase letters, digits, `-` and `_`.
+- `--bar` adds a `[bar]` block, so the plugin's chips show.
+
+Adding is refused when:
+
+- the ID is already in `config.toml`, used by a manifest or a bundled plugin,
+  or reserved (`add`, `plugins`);
+- the same command and arguments are already set up under another ID;
+- the command is not on the compositor's `PATH` and not an absolute path;
+- a relative script path does not exist (the shell expands `~/`, so use that
+  or an absolute path);
+- an argument is empty or contains whitespace. Edit `config.toml` for such an
+  argument.
+
+Wizard can run this command for you once you approve it.
+
+### Try the example
+
+The Rust example plugin needs no credentials, services or interpreter:
+
+```sh
+cargo plane build -p tileception --bin tileception-launcher-example
+mkdir -p ~/.local/bin ~/.local/share/tileception/plugins
+install -m755 target/debug/tileception-launcher-example ~/.local/bin/
+cp resources/plugins/example.toml ~/.local/share/tileception/plugins/
+tileception msg plugins reload
+```
+
+If `~/.local/bin` is not on the compositor's `PATH`, put the executable's
+absolute path in the manifest's `command`.
+
+Open the launcher and type `echo hello`. Press **Enter** to see the row's
+actions, pick one with **Up**/**Down** and **Enter**, or press **Escape** to
+return to the results. "Call
+remember tool" keeps the text on a [card under the launcher](#launcher-cards),
+with buttons to copy and forget it. "Try a prompt" opens a [prompt](#prompts)
+that pretends to wait for a security key, then asks for a name and a secret
+and copies them as a sensitive copy.
+
+Its source,
+[`tileception-launcher-example.rs`](../crates/tileception/src/bin/tileception-launcher-example.rs),
+is a complete server in one file.
+
+## Writing a plugin
+
+### MCP basics
+
+Tileception follows the [MCP 2025-06-18 lifecycle](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle)
+and [stdio transport](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports):
+newline-delimited UTF-8 JSON-RPC 2.0 on stdin and stdout. Write diagnostics
+to stderr, never stdout.
+
+1. Tileception sends `initialize` with an empty capability set. Answer with
+   `protocolVersion` `"2025-06-18"` and a `tools` capability; anything else is
+   refused.
+2. Tileception sends `notifications/initialized`, then calls `tools/list`.
+   A plugin with a `launcher_info` tool is a launcher source.
+3. If the plugin declares the `resources` capability with `subscribe: true`,
+   Tileception calls `resources/list`, subscribes to every `tileception://`
+   resource listed, reads each one, and reads it again after each
+   `notifications/resources/updated`.
+
+| Resource                 | Shows                                  |
+| ------------------------ | -------------------------------------- |
+| `tileception://panel`    | [Panel block](#panel-block)            |
+| `tileception://bar`      | [Bar chips](#bar-chips)                |
+| `tileception://launcher` | [Launcher cards](#launcher-cards)      |
+| `tileception://dashboard`| [Dashboard items](#dashboard)          |
+
+A plugin that offers neither a launcher source nor a resource is stopped.
+
+Return tool results as `structuredContent`. A JSON object in a text content
+block is also accepted. Set `isError: true` for failures; the text content is
+shown as the error. Resources are JSON text in `contents[0].text`. A resource
+that does not parse is logged and hides that place until a valid version
+arrives. Of requests from the plugin to Tileception, only `ping` is answered;
+others, such as sampling, get a "method not found" error.
 
 ### Icons
 
-`icon` fields take an icon name from the desktop icon theme, an absolute path to
-a local image such as PNG or SVG, or `glyph:<name>` for Tileception's own
-symbols, drawn in its style: `folder`, `file`, `globe`, `terminal`, `copy`,
-`home`, `search`, `bulb`, `drop`, `thermometer`, `snowflake`, `flame`, `fan`,
-`wifi_off`, `bluetooth`, `bell` and `lock`. Panel blocks and bar chips only
-draw `glyph:` icons.
+An `icon` is an icon name from the desktop icon theme, an absolute path to a
+local image such as PNG or SVG, or `glyph:<name>` for one of Tileception's own
+symbols: `folder`, `file`, `globe`, `terminal`, `copy`, `home`, `search`,
+`bulb`, `drop`, `thermometer`, `snowflake`, `flame`, `fan`, `wifi_off`,
+`bluetooth`, `headphones`, `headset`, `speaker`, `mouse`, `keyboard`,
+`gamepad`, `phone`, `laptop`, `monitor`, `camera`, `bell`, `lock`, `clock`,
+`play`, `pause`, `stop`, `next`, `previous`, `plus`, `minus`, `check` and
+`close`. Panel blocks, cards, bar chips and lock screen readings only draw `glyph:` icons.
 
 ### Launcher
 
-Implement these [MCP tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools):
+Implement two [MCP tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools):
 
-* `launcher_info({})` returns metadata:
+* `launcher_info({})` returns the source's `name`, `description` and
+  `prefixes`, all required, and an optional default `icon`:
 
   ```json
   {"name":"Echo","description":"Echo text","icon":"edit-copy","prefixes":["echo"]}
   ```
 
-* `launcher_search({"prefix":"echo","query":"hello"})` receives the matched
-  prefix separately from the rest of the query. It returns:
+* `launcher_search({"prefix":"echo","query":"hello"})` gets the matched prefix
+  and the rest of the query separately, and returns rows:
 
   ```json
   {"rows":[{"title":"hello","detail":"Copy this text","icon":"edit-copy","actions":[{"title":"Copy","type":"copy","text":"hello"}]}]}
   ```
 
-`launcher_info.icon` sets the source's default; each row can override it with
-its own `icon`. A row falls back to the plugin icon, then a generic icon.
-`detail` and `actions` may be omitted. A row without actions is informational.
-`completion` is what Tab puts in the field, and `alternate` is an action for
-Ctrl+Enter; the footer shows both keys when a row has them.
-Up to 64 rows and 16 actions per row are retained.
-Invalid rows and actions, including unknown action types, are skipped. Other
-results still appear.
+A row needs a `title`. Its optional fields:
 
-Every action has a `title` and one of these shapes:
+- `detail`: a second line.
+- `icon`: overrides the source's icon; without either, a generic icon shows.
+- `actions`: runs when you press **Enter** (a single action runs directly;
+  multiple actions open a picker). Rows without actions are informational.
+- `completion`: text inserted into the search field when you press **Tab**.
+- `alternate`: an action for Ctrl+Enter.
+
+The footer shows Tab and Ctrl+Enter when a row has them. Tileception keeps up
+to 64 rows and 16 actions per row, and skips invalid rows and actions,
+including unknown action types, while showing the rest.
+
+Every action has a `title` and a `type`:
 
 ```json
 {"title":"Copy","type":"copy","text":"hello"}
@@ -156,45 +355,103 @@ Every action has a `title` and one of these shapes:
 {"title":"Remember","type":"tool","name":"remember","arguments":{"text":"hello"}}
 {"title":"Terminal","type":"terminal","directory":"/home/me/src"}
 {"title":"Set up","type":"settings","page":"Smart home"}
+{"title":"Unlock","type":"prompt","prompt":{"title":"Unlock vault","steps":[]}}
 ```
 
-Copy uses the compositor clipboard. Open invokes `xdg-open` with the path or
-URL. Run starts an executable with literal arguments and closes the launcher.
-Terminal opens the user's terminal in a folder. Settings opens the Settings
-page with that title. Tool invokes a tool on the same plugin, keeps the
-launcher open and displays completion or failure. Its result cannot request
-further compositor actions. One action runs directly on Enter; several actions
-open a keyboard and pointer accessible list in the existing launcher.
+| Type       | Does                                                                                      |
+| ---------- | ----------------------------------------------------------------------------------------- |
+| `copy`     | Copies `text` to the clipboard and leaves the launcher open                               |
+| `open`     | Opens a path or URL with `xdg-open`                                                       |
+| `run`      | Starts an executable with literal arguments and closes the launcher                       |
+| `tool`     | Calls a tool on the same plugin, keeps the launcher open and shows success or the error  |
+| `terminal` | Opens the user's terminal in a folder                                                     |
+| `settings` | Opens the Settings page with that title                                                   |
+| `prompt`   | Asks for input in the launcher; see [Prompts](#prompts)                                   |
 
-#### Progressive launcher results
+A `tool` action's result cannot trigger further actions.
 
-The host includes `_meta: {"tileception/generation": 123}` in the arguments of
-each `launcher_search` call. A plugin can return inexpensive rows immediately,
-then send additional rows after completing local background work:
+Add `"sensitive": true` to a copy of a password or one-time code. The copy
+then carries `x-kde-passwordManagerHint: secret`, which clipboard managers
+following KDE's convention skip. [Clipboard
+persistence](configuration.md#clipboard) does not keep it, and handoff does
+not offer it to linked machines, which then hold nothing from this machine's
+clipboard until the next copy. Pasting on this machine works as usual.
+
+#### Prompts
+
+A `prompt` action replaces the plugin's results with a small dialog, for
+example to unlock a vault. It works in rows, action lists and `alternate`, not
+in panel blocks, bar chips or cards.
+
+```json
+{"title":"Unlock","type":"prompt","prompt":{
+  "title":"Unlock vault","detail":"optional subtitle","icon":"glyph:lock",
+  "steps":[
+    {"id":"key","kind":"wait","text":"Touch your security key",
+     "tool":"unlock_key","arguments":{},"timeout":30,
+     "alternate":{"title":"Use passphrase instead","step":"password"}},
+    {"id":"password","kind":"fields","text":"optional explanation",
+     "fields":[{"name":"passphrase","label":"Passphrase","secret":true}],
+     "submit":"Unlock","tool":"unlock_password","arguments":{}}
+  ]}}
+```
+
+The prompt opens on its first step; Escape returns to the results. A prompt
+has at most eight steps. Each step has a unique `id`, optional `text`, and a
+`tool` on the same plugin with optional `arguments`. There are two kinds:
+
+- `fields`: one to four inputs. Tab and Up/Down move between them. Enter on
+  the last one, or the `submit` button (default "Continue"), calls the tool
+  with `arguments` plus each field's `name` and value. A field's optional
+  `value` fills it when the step opens, such as a default or the current
+  setting. `secret` fields always start empty, are masked, cannot be copied,
+  are never logged and are wiped once sent. A step with one field and no
+  `alternate` shows the button beside the input.
+- `wait`: calls the tool as soon as the step opens and shows `text` meanwhile.
+
+`timeout` is 3 to 60 seconds; the default is 30 for a wait and 3 for fields.
+A plugin that misses its timeout is ended like any other, so answer with an
+error shortly before it. `alternate` switches to another step, by its button
+or Ctrl+Enter. Leaving a step during a call sends `notifications/cancelled`;
+the plugin keeps running and may skip the answer.
+
+The tool's answer decides what happens next:
+
+- `isError: true`: the step shows the error and empties its secret fields.
+  Press **Enter** to retry a wait step.
+- `{"step":"<id>","text":"..."}`: switches to that step and shows the text.
+- `{"action":{...}}`: closes the prompt and runs a `copy`, `open`, `run`,
+  `terminal` or `settings` action, as if chosen from the row.
+- Anything else: closes the prompt and searches again.
+
+Text and messages are cut to two lines. Invalid prompts are skipped like
+other invalid actions.
+
+#### Progressive results
+
+Each `launcher_search` call carries `_meta: {"tileception/generation": 123}`
+in its arguments. A plugin can answer at once with what it has, then append
+rows as background work finishes:
 
 ```json
 {"jsonrpc":"2.0","method":"notifications/tileception/launcher_append","params":{"generation":123,"rows":[{"title":"Later result","actions":[{"title":"Open","type":"open","target":"https://example.org"}]}]}}
 ```
 
-Echo the generation unchanged. Rows append in notification order, up to 64
-total, using the same validation as the original response. Existing rows and
-the selected index and scroll position remain unchanged. Identical rows are
-ignored. Notifications for another query, a closed launcher, an outstanding
-initial response or an open action list are ignored. Return the initial result
-before sending additions. A new query invalidates earlier additions even when
-the query text is the same. Do not put private query text in diagnostics.
+Echo the generation unchanged, and send additions only after the initial
+answer. Appended rows go below the others, in the order they arrive, up to 64
+in total, and are validated like the initial rows. The selection and scroll
+position stay where they are, and duplicate rows are ignored. Tileception
+ignores additions for an older query, even one with the same text, and while
+the launcher is closed or an action list is open.
 
-This optional Tileception extension is separate from MCP request progress.
-Older hosts do not supply the generation token and ignore the notification;
-plugins should still return usable initial results. Cancellation of the initial
-request follows the normal MCP lifecycle. Once it has answered, a plugin should
-discard pending background work when a new search arrives. Background work
-does not extend the initial request's three-second deadline.
+The initial answer still has the three-second deadline; background work does
+not extend it. Drop pending work when a new search arrives, and do not put
+private query text in diagnostics.
 
 ### Panel block
 
-A `tileception://panel` resource is the plugin's block in the notification
-panel. The plugin describes it; Tileception lays it out and draws it, and keeps
+The `tileception://panel` resource is the plugin's block in the notification
+panel. The plugin describes it; Tileception lays it out, draws it, and keeps
 folding, the chosen view and the selected row across updates.
 
 ```json
@@ -211,71 +468,435 @@ folding, the chosen view and the selected row across updates.
            "actions":[{"title":"All off","enabled":true,"action":{"type":"tool","name":"all_off"}}]}}
 ```
 
-- The header shows `title` and `summary`, or `summary_open` while unfolded. The
-  block starts folded while `active` is 0 and unfolds when it changes; folding
-  by hand holds until it does.
-- `notice` (`{"text","action"}`) replaces the items, such as a setup hint;
-  clicking the block runs its action.
-- Several `views` get a switch in the header.
-- Items are `group` (a heading that folds its items when clicked), `row` and
-  `card`. A row has an `id`, `title`, `detail`, `icon`, `tint`, `dim` (dimmer
-  title), `alert` (detail in the danger colour), `enabled`, an optional
-  `switch` (`on`, `pending`, `action`) and `levels`. Clicking a row with levels
-  selects it and shows them.
-- A level is a bar from 0 to 100 with `title`, `value`, `unit` or `steps`
-  (words spread over the range) and `look` (`plain` or `warmth`). Dragging
-  sends its tool action with `value` added to the arguments, up to eight times
-  a second and once more on release.
-- A card is a larger tile: `value` (a big reading), `title`, `detail`, `icon`,
-  `tint`, `lit`, `enabled`, `title_action`, a `stepper` (`value`, `minus`,
-  `plus`), a `switch`, rows of `choices` (`title` and `options` with `title`,
-  `selected`, `action`) and a `trend` (`span` in seconds and `lines` of
-  `[seconds ago, value]` points, `dashed` for a target).
-- Tints are `accent`, `cool`, `warm`, `danger`, `muted` and `faded`.
-- Actions are the launcher's. Panel tool calls never cancel each other.
+`enabled` defaults to `false` on rows, cards, buttons and footer actions, and
+a disabled one is drawn faded and ignores clicks. Set `"enabled": true` on
+everything the user should be able to use.
+
+- The header shows `title` and `summary`, or `summary_open` while the block is
+  unfolded. The block starts folded while `active` is 0 and unfolds when
+  `active` changes; folding by hand holds until it changes again.
+- `notice` (`{"text","action"}`) replaces the items, for example with a setup
+  hint. Clicking the block runs its action.
+- With more than one entry in `views`, the header gets a switch between them.
+- `footer` has a `text`, `good` (lights the dot before the text) and
+  `actions`, each with a `title`, `enabled` and `action`.
+- Items are `group`, `row` and `card`. A group is a heading that folds its
+  `items` when clicked, with an optional `detail`.
+- A row has an `id` (unique in the block, so the selection survives updates),
+  `title`, `detail`, `icon`, `tint`, `dim` (dimmer title, for something
+  switched off), `alert` (detail in the danger colour), `enabled`, an optional
+  `switch` (`on`, `pending`, `action`), `levels`, and a `trend` like a card's,
+  drawn small at the right of a row without a switch. Clicking a row with
+  levels selects it and shows them.
+- A level is a bar from 0 to 100 with `title`, `value`, and `unit` or `steps`
+  (words spread over the range, such as Warm, Neutral and Cool), and `look`
+  (`plain` or `warmth`). Dragging sends its tool action with `value` added to
+  the arguments, up to eight times a second and once more on release.
+- A card is a larger tile with:
+  - `id`, `title`, `detail`, `icon`, `tint` and `enabled`;
+  - `value`, a big reading such as a temperature. Without it, the title takes
+    its place;
+  - `lit`, which makes the stepper's value and chosen options stand out while
+    the thing is on;
+  - `title_action`, run when the title is clicked;
+  - `buttons`, right of the title. Each has a `title`, `icon`, `primary`
+    (filled with the accent, for the main button), `enabled` and `action`,
+    and shows its `glyph:` icon, or its title without one;
+  - `stepper` (`value`, `minus`, `plus` actions) and `switch`, after the
+    buttons;
+  - `choices`: rows with a `title` and `options`, each with `title`,
+    `selected` and `action`;
+  - `trend`: `span` in seconds and `lines`, each with `points` as
+    `[seconds ago, value]` pairs. `dashed` draws a target; `secondary` draws a
+    second kind of reading, such as humidity beside temperature, in the
+    second accent colour on its own scale;
+  - `progress`: a bar along the bottom, `{"value": 0 to 100}`.
+- Tints are `accent`, `cool`, `warm`, `danger`, `muted` (the default) and
+  `faded`.
+- Actions take the launcher's action shapes, except `prompt`. Panel tool calls
+  never cancel each other.
+
+Users can drag blocks into another order (see [Using
+Tileception](usage.md#arranging-the-panels-blocks)). The order is saved in
+`$XDG_STATE_HOME/tileception/plugin-order.toml` (normally
+`~/.local/state/tileception/plugin-order.toml`) and also orders bar chips,
+launcher cards and dashboard items. Plugins missing from the file, such as new
+ones, follow in priority order. Delete the file to go back to the priority
+order.
 
 ### Bar chips
 
-A `tileception://bar` resource holds the plugin's chips, shown left of the
-clock while it has any, for plugins with a `[bar]` block:
+The `tileception://bar` resource holds the plugin's chips. They show left of
+the clock, in the panel's order, for plugins with a `[bar]` block:
 
 ```json
 {"chips":[{"label":"Floor lamp","icon":"glyph:bulb","tint":"warm"}]}
 ```
 
-A chip with an `action` runs it when clicked. Without one, clicking opens the
-notification panel with the plugin's block unfolded. Return no chips to show
-nothing.
+Clicking a chip runs its `action`. A chip without one opens the notification
+panel with the plugin's block unfolded. Return an empty list to show nothing.
+
+### Launcher cards
+
+The `tileception://launcher` resource holds cards shown under the launcher
+while it is open, such as the timers plugin's card for each timer:
+
+```json
+{"cards":[{"id":"tea","title":"Tea","detail":"Timer running","value":"2:41",
+  "icon":"glyph:clock","tint":"accent","enabled":true,
+  "buttons":[
+    {"title":"Pause","icon":"glyph:pause","primary":true,"enabled":true,
+     "action":{"type":"tool","name":"pause","arguments":{"timer":"tea"}}},
+    {"title":"Stop","enabled":true,
+     "action":{"type":"tool","name":"stop","arguments":{"timer":"tea"}}}],
+  "progress":{"value":35}}]}
+```
+
+These are the panel block's cards, drawn the same way, up to four per plugin.
+They stack under the built-in media card, in plugin order. Cards that do not
+fit above the bottom of the screen are left out, last ones first, so a long
+list of results can hide them all.
+
+Cards respond to the pointer only. Tool and copy actions leave the launcher
+open with the query and results as they were; `open`, `run`, `terminal` and
+`settings` close it. To animate a card, such as a countdown, send
+`notifications/resources/updated` each time it changes.
+
+### Dashboard
+
+The dashboard shows beside the welcome screen when the desk is clear or empty,
+and behind the windows while Super+D is held. [Using
+Tileception](usage.md#the-dashboard) describes how users arrange, remove and
+add items.
+
+Plugins with a `[dashboard]` block put items on it from the
+`tileception://dashboard` resource:
+
+```json
+{"items":[
+  {"type":"card","id":"tea","title":"Tea","value":"2:41","icon":"glyph:clock"},
+  {"type":"image","id":"radar","title":"Rain radar","size":"medium",
+   "src":"/home/me/.cache/radar.png","action":{"type":"open","target":"https://example.org/radar"}},
+  {"type":"surface","id":"lamp","title":"Lava lamp","size":"large"}]}
+```
+
+- `card` is the panel block's card, drawn the same way and as tall as its
+  content.
+- `image` is a PNG, JPEG, WebP or SVG: an absolute path to a regular file of
+  at most 8 MiB, or a `data:image/...;base64,` URI. Files are read again after
+  each `notifications/resources/updated`, so any program that can write an
+  image file can draw on the dashboard. Clicking the image runs its optional
+  `action`.
+- `surface` is drawn by the plugin itself; see [Dashboard
+  surfaces](#dashboard-surfaces).
+
+A plugin shows up to 64 cards, and up to six images and surfaces together.
+Items past either limit are left out. Images and surfaces have the lower
+limit because each holds a picture of up to 4096 pixels a side in memory, so
+the limit keeps one plugin from taking a large share of it. A seventh
+surface's `get_item` is a `too_many` protocol error.
+
+`size` sets the height of an image or surface: `small`, `medium` or `large`.
+Every item is as wide as a dashboard column. Tileception frames images and
+surfaces with their `title` and the plugin's name.
+
+Give each item a stable, unique `id`. Tileception remembers where the user
+put an item, and whether they removed it, by `<plugin id>/<item id>`, which is
+also the name `tileception msg dashboard` uses. New items fill the first free
+places, down the left of the welcome screen and then the right, in plugin
+order; items that do not fit are left out.
+
+An installed plugin whose `[dashboard]` block is switched off, or which is
+itself switched off, is offered under the **+** in the welcome screen's
+footer. Choosing it switches it on in `config.toml`.
+
+#### Dashboard surfaces
+
+With `surface = true` in its `[dashboard]` block, a plugin is started with
+`WAYLAND_SOCKET`, one end of a Wayland connection made for it alone. Wayland
+client libraries (libwayland in C, pywayland, wayland-rs and others) use it in
+place of `WAYLAND_DISPLAY` without extra code. The connection offers
+`wl_compositor`, `wl_subcompositor`, `wl_shm`, `zwp_linux_dmabuf_v1` (where
+Tileception runs on a GPU, so not in a nested or software-rendered instance),
+`wp_viewporter`, `wp_fractional_scale_manager_v1`, a `wl_seat` with a pointer
+and no keyboard, and
+[`tileception_dashboard_v1`](../resources/protocols/tileception-dashboard-v1.xml),
+installed as `/usr/share/tileception/protocols/tileception-dashboard-v1.xml`.
+It has no windows, outputs, clipboard or screen capture.
+
+To draw an item:
+
+1. List it as a `surface` item in the dashboard resource.
+2. Create a `wl_surface` and pass it to `tileception_dashboard_v1.get_item`
+   with the item's `id`.
+3. Draw at the size and buffer scale from the item's `configure` event, in
+   buffers of at most 4096 pixels a side. A size of 0 by 0 means the item is
+   not on screen; keep the last buffer.
+
+A toolkit that draws on the GPU (EGL or Vulkan) finds `zwp_linux_dmabuf_v1`
+and passes its buffers without copying them through shared memory. The
+buffer scale in `configure` is the screen's scale rounded up, so at a scale of
+1.5 such a buffer is drawn smaller than it is. To stay sharp there, take a
+`wp_fractional_scale_v1` for the surface, draw the configured size times its
+`preferred_scale`, and give the buffer the configured size with
+`wp_viewport.set_destination`; GTK, Qt and SDL do this by themselves.
+
+Buffers have limits too: a `wl_shm_pool` of at most 64 MiB (one buffer of
+the largest size), at most 24 pools, and at most 48 buffers at a time,
+shared memory and dmabuf together. Destroy a buffer of a size the item no
+longer has once its `release` event says Tileception is done with it. A
+plugin that goes over a limit, with shared memory or a dmabuf, loses its
+connection, with the reason in the protocol error.
+
+Tileception clips what is drawn to the item's size. Frame callbacks arrive
+only while the item is on screen, so a plugin that draws on each callback
+uses no CPU while the dashboard is hidden. The surface gets pointer motion,
+buttons and scroll while the pointer is over it.
+
+The protocol limits what the plugin can do to the desktop, not what its
+process can do: it still runs as the session user, unless its manifest
+[confines it](#confined-plugins).
+
+[`resources/plugins/lava-lamp`](../resources/plugins/lava-lamp) is a complete
+example in Python with pywayland: a lava lamp that changes colour when
+clicked, and a card whose Shake button calls the plugin's tool. Install
+pywayland, copy `lava-lamp.toml` to `~/.local/share/tileception/plugins/` and
+set its `command` to the absolute path of `lava-lamp.py`.
+
+#### Confined plugins
+
+A plugin that only draws and answers needs neither the user's files nor the
+network. With `confined = true` in its `[dashboard]` block, its process, and
+whatever that process starts, gets only:
+
+- the system folders to read and run programs from: `/usr`, `/bin`, `/sbin`,
+  `/lib*`, `/etc`, `/opt`, `/nix/store`, `/sys` and the font cache;
+- the place it is installed, to read and run: its Python environment and the
+  Python that environment was made from, or the folder its program lies in.
+  A program in a shared `bin` such as `~/.local/bin`, directly in the home
+  folder, or in a folder the home folder lies in (`/home`) gets only its own
+  file. Arguments never open anything, with one exception: the script that
+  a system interpreter (`python3`, `node`, `ruby`, `perl`, `lua`, `bash`,
+  `sh`) gets as its first argument is readable, as that one file. Modules
+  beside such a script are not, so a plugin added by hand as
+  `command = "python3"` with a script must be a single file to run confined;
+  install it instead, or make the script the `command`, to open its folder.
+  Python packages from `pip install --user` live in `~/.local/lib`, which a
+  confined plugin cannot read: the [lava lamp](#dashboard-surfaces) runs
+  confined only with pywayland installed system-wide or in its own
+  environment;
+- one private folder to write, `$XDG_STATE_HOME/tileception/plugins/<id>`
+  (`~/.local/state/tileception/plugins/<id>`), kept between runs and named in
+  `TILECEPTION_PLUGIN_DATA`. `XDG_CACHE_HOME`, `XDG_RUNTIME_DIR` and `TMPDIR`
+  point into it, so caches, temporary files and the buffer files Wayland
+  libraries create land there. A program written there cannot be started,
+  though an interpreter can still read a script from it;
+- `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom` and
+  the GPU in `/dev/dri`;
+- what it was started with: its pipes to Tileception and, with
+  `surface = true`, its dashboard connection;
+- a small environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`,
+  `LANGUAGE`, `LC_*`, `TZ`, `XDG_DATA_DIRS`, `XDG_CONFIG_DIRS`, `PYTHON*`
+  and `TILECEPTION_PROTOCOLS` from the session, and the variables above.
+  The addresses of the session's bus, displays and SSH agent, and whatever
+  tokens the session's environment holds, stay behind.
+
+Everything else is refused: the home folder, `/tmp`, the session's runtime
+folder, other disks. The plugin can still see that a file exists and how big
+it is, never what is in it.
+
+It cannot make a socket that reaches anything: `socket`, `connect`, `bind`
+and `io_uring_setup` are refused, and of socket pairs only stream and
+sequenced-packet ones are left, which talk to each other alone. So it has no
+network (TCP, UDP or anything else, the local machine included), no D-Bus,
+and no way to the desktop's own Wayland or X11 display or to other programs'
+sockets. What is not covered: a socket that another program hands it over a
+connection it already has. Tileception hands it none.
+
+Linux's Landlock and seccomp do this, applied by Tileception before the
+plugin's program starts; the plugin needs no code for it and cannot undo it.
+Landlock needs Linux 5.13 or later. From Linux 6.12 the plugin also cannot
+send signals to programs outside itself; before that it can, as the session
+user. On a kernel without Landlock a plugin that asks for confinement is not
+started, and the log says why, instead of running unconfined.
+
+Confinement starts when Tileception runs the plugin. Installing does not have
+it: `plugins add`, updating and removing run the package's installer and the
+plugin's own `install`, `status` and `uninstall` as the session user with
+everything that user can reach, as any installed program does. Confinement
+protects against what a plugin does while it runs, not against a package you
+should not have installed.
+
+The option belongs to the plugin's one process, so it also holds for the
+plugin's launcher rows, bar chips and panel block, and when its dashboard
+items are switched off. `[plugins.<id>.dashboard] confined = false` in
+`config.toml` lifts it for a plugin you trust, and `confined = true` there
+confines a plugin whose manifest does not ask; a plugin that needs the
+network or your files then fails where it uses them.
+
+### Wizard tools
+
+A `tileception://doctor` resource names the tools the [Wizard](wizard.md)'s agent
+may use, from the plugin's `tools/list`, and what to tell the agent about
+them:
+
+```json
+{"tools":["status","why","set","toggle"],
+ "instructions":"The user's smart home devices. `status` lists them."}
+```
+
+The Wizard gives its agent one MCP server per plugin, named after the plugin ID,
+when an agent conversation starts: a plugin installed later reaches the agent
+from the next conversation (`/clear`) or restart (`/restart`). The server is
+`tileception doctor-mcp <id>`, which the agent starts. It lists the tools with
+their `tools/list` entries (without `outputSchema`) and passes each call to
+Tileception, which applies [the Wizard's permission mode](wizard.md#plugin-tools)
+and then calls the running plugin, like any other tool action. The agent never
+starts the plugin itself, and tools the plugin does not name here are refused.
+
+Mark tools that only read with the MCP annotation `"readOnlyHint": true`. The
+Wizard's Tweak mode lets bundled plugins' marked tools go ahead without asking;
+an installed plugin's tools still ask, since the mark is its own claim. Answer with
+`structuredContent`; the agent reads its `text` field when it has one, else
+the JSON. The Wizard's calls have the usual three-second deadline once allowed.
+
+### Lock screen
+
+A `tileception://lock` resource holds readings for Tileception's own lock
+screen, for plugins with a `[lock]` block. Without the block, nothing of the
+plugin shows there, whatever it offers. The bundled smart home plugin offers
+the indoor temperature:
+
+```json
+{"readings":[{"title":"Indoors","value":"21.5°","icon":"glyph:thermometer"}]}
+```
+
+Readings are read-only: anyone at the locked screen can see them, so they take
+no input and have no actions, and a reading should not name people, devices or
+rooms. They show as pills in the clock tile, after the reading's `glyph:` icon,
+up to two per plugin, in the panel's order, as far as the tile is wide. A
+label is cut after 32 characters. Return no readings to show nothing.
+
+They follow the lock screen's privacy: when its `[lock]` settings in
+[`greeter.toml`](greeter.md#settings) show neither media nor the notification
+count, the lock screen shows nothing of the session until unlocked, readings
+included. They never show on the login screen, nor on the screen of an external
+locker such as swaylock, which draws only itself. Launcher sources never reach
+the lock screen; only this resource does.
 
 ### Commands
 
 `tileception msg plugin <id> <tool> [json]` calls a plugin's tool with a JSON
-object of arguments, for scripts and key bindings, and prints the answer: its
-`text` field, else the JSON. The command waits up to five seconds.
+object of arguments, for scripts and key bindings. It prints the result's
+`text` field, or the whole JSON without one, and waits up to five seconds. A
+plugin with the ID `add` cannot be called this way.
+
+## Making a plugin installable
+
+`plugins add` installs Python packages. The repository needs a
+`pyproject.toml` with a `[project]` table and one console script, such as
+`tileception-odoo`. With several scripts, Tileception uses the one named like
+the package, or the one `[tool.tileception] script` names. The script takes
+these subcommands:
+
+| Subcommand                  | Does                                                                                  | Required              |
+| --------------------------- | ------------------------------------------------------------------------------------- | --------------------- |
+| `serve`                     | Speaks MCP on stdin and stdout; the manifest runs this                                | yes                   |
+| `install --non-interactive` | Writes the manifest and anything else it needs, such as systemd units, and asks nothing | yes                 |
+| `configure`                 | Asks what it needs in the terminal, then finishes what `install` could not            | when it has questions |
+| `status`                    | Prints JSON with `"configured"` (`true` or `false`), `"detail"` and an optional `"setup"` prompt | when it has `configure` |
+| `uninstall`                 | Undoes `install`: stops timers, removes units and the manifest. `--purge` also removes configuration and cache | yes |
+
+`install --non-interactive` runs after every install and update, so it must be
+safe to run again. It has no terminal and must not wait for input. When it
+cannot finish without answers, it does what it can and makes `status` report
+`"configured": false`; Tileception then starts setup as described below. Keep
+it quick: no other install, update or removal can run until it ends, and it is
+stopped after 30 minutes. Start long work, such as a first sync, in the
+background without waiting for it, for example with
+`systemctl --user start --no-block` on a `Type=oneshot` service.
+
+`status` must answer within a minute. Output that is not JSON, or a missing
+`"configured"`, counts as configured.
+
+`configure` may use `input`, `getpass`, a full-screen picker or another
+program's login, such as `gh auth login`. Exit with 0 once the plugin works.
+
+When `install` writes no manifest, Tileception writes
+`~/.local/share/tileception/plugins/<id>.toml` with the script's absolute path
+and `args = ["serve"]`. Prefixes then come from `launcher_info`. Write your
+own manifest to add `[bar]` or `[dashboard]` blocks.
+
+An optional `[tool.tileception]` table in `pyproject.toml` adds details:
+
+```toml
+[tool.tileception]
+id = "2fas"                      # plugin ID; default: the package name without tileception-
+script = "tileception-2fas"      # needed when [project.scripts] has several scripts
+extras = ["security-key"]        # installed with the package
+needs = ["the 2fas CLI"]         # shown before installing
+```
+
+A plugin ID may contain letters, digits, `-` and `_`, and cannot be
+`plugins`. `requires-python` is passed to uvenv, whose uv finds or downloads a
+Python that fits.
+
+### Setting up in the launcher
+
+A plugin whose questions fit in a few fields can ask them in the launcher
+instead of a terminal. Add a `"setup"` key to the `status` output, holding a
+[prompt](#prompts) in the same shape a `prompt` action takes:
+
+```json
+{"configured": false, "detail": "No API key yet",
+ "setup": {"title": "Set up Odoo", "icon": "glyph:globe", "steps": [
+   {"id": "connect", "kind": "fields", "tool": "setup", "timeout": 30,
+    "submit": "Connect",
+    "fields": [
+      {"name": "web_url", "label": "Web URL", "value": "https://example.com"},
+      {"name": "api_key", "label": "API key", "secret": true}]}]}}
+```
+
+After an install or update with `"configured": false`, Tileception opens this
+prompt in the launcher. `plugins configure` opens it whenever `status` offers
+one, so it also works for changing settings later: fill each field's `value`
+with the current setting. The prompt's tools run in the plugin's `serve`
+process, which saves what the fields send.
+
+The tool answers like any prompt step: an error stays on the step and
+`{"step": ...}` moves to another. Any other response finishes setup: the
+launcher closes, plugins reload, and you'll get a notification that the plugin
+is ready. Escape cancels setup.
+
+Start with a `fields` step rather than a `wait`, since the plugin has only
+just started when the prompt opens. Ask only what fits in fields, and keep
+`configure` for everything else, such as choosing from a long list.
+Tileception also runs `configure` when the screen is locked, when another
+program is the launcher, when another prompt is open, or when the setup
+prompt is invalid.
+
+While it is not configured, a plugin can also answer every search with a
+"Set up" row whose action is the same prompt.
 
 ## Lifecycle and limits
 
-Discovery, process I/O and tool calls run outside the compositor event loop,
-on a worker per plugin, so a slow plugin delays only itself. Each request has
-a three-second deadline and a 1 MiB message limit. An idle worker keeps
-reading, so notifications arrive at once and a crash shows without a request.
+Each plugin runs on its own worker thread, outside the compositor's event
+loop, so a slow plugin only delays itself. Every request has a three-second
+deadline, unless a prompt step sets another, and messages are limited to
+1 MiB. An idle worker keeps reading, so notifications arrive at once and a
+crash shows up without a request.
 
-Editing or closing the launcher cancels its current generation. Queued stale
-searches are skipped and stale results never replace newer rows. An in-flight
-cancelled request receives `notifications/cancelled`. The process stays running,
-and late responses are ignored by request id. If a request has not finished by
-its deadline, the plugin's isolated process group is terminated. Broken pipes
-and protocol errors also terminate that group. The next request restarts the
-source after a one-second cooldown; a plugin with resources restarts after the
-cooldown by itself, subscribes again and is read anew. A failed startup or
-metadata call is reported in diagnostics and retried on configuration change or
-the next compositor startup. Plugins that offer neither launcher prefixes nor
-resources are stopped. Processes are cleaned up during configuration
-replacement and normal compositor shutdown.
+Editing or closing the launcher cancels its pending search: queued searches
+are skipped, an in-flight request gets `notifications/cancelled`, and late
+answers are ignored. The plugin keeps running.
 
-Tool errors are displayed without restarting the plugin. Messages written to
-stderr appear in the compositor log with the plugin name. Plugins receive
-DISPLAY once Xwayland is ready; those already running start again then.
+A plugin that misses a deadline, closes its pipes or breaks the protocol is
+stopped, along with its process group. The next request starts it again after
+a one-second pause; a plugin with resources restarts by itself after that
+pause, subscribes again and is read anew. A tool error does not restart the
+plugin. A failed start or `launcher_info` call shows under `plugins` and is
+retried after the next configuration change or reload.
 
-The source for the complete runnable server is
-[`tileception-launcher-example.rs`](../crates/tileception/src/bin/tileception-launcher-example.rs).
+Plugins get `DISPLAY` once Xwayland is ready; plugins already running are
+restarted then. All plugin processes are stopped when the configuration
+replaces them and when Tileception exits.
