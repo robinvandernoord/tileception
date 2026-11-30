@@ -540,13 +540,14 @@ fn run_greeter(nested: bool, headless: bool) -> Result<(), Box<dyn std::error::E
 const PORTAL_BACKENDS: [&str; 2] = ["xdg-desktop-portal-gtk.service", "xdg-desktop-portal-wlr.service"];
 
 /// Forgets earlier failures of the portal backends and starts them, or
-/// restarts them after a restart in place, on a thread of its own so the
-/// compositor keeps starting meanwhile. Waits for each to come up and says
-/// in the log which did not, and why.
+/// restarts them after a restart in place, each on a thread of its own so
+/// the compositor keeps starting meanwhile and one that hangs does not hold
+/// up the other. Waits for each to come up and says in the log which did
+/// not, and why.
 fn start_portals(restart: bool) {
-    let spawned = std::thread::Builder::new().name("portal-start".into()).spawn(move || {
-        let verb = if restart { "restart" } else { "start" };
-        for unit in PORTAL_BACKENDS {
+    let verb = if restart { "restart" } else { "start" };
+    for unit in PORTAL_BACKENDS {
+        let spawned = std::thread::Builder::new().name("portal-start".into()).spawn(move || {
             // Not loaded or not failed is fine: there is nothing to forget.
             let _ = std::process::Command::new("systemctl")
                 .args(["--user", "reset-failed", unit])
@@ -572,10 +573,10 @@ fn start_portals(restart: bool) {
                 }
                 Err(error) => tracing::warn!("could not run systemctl to {verb} {unit}: {error}"),
             }
+        });
+        if let Err(error) = spawned {
+            tracing::warn!("could not start {unit}: {error}");
         }
-    });
-    if let Err(error) = spawned {
-        tracing::warn!("could not start the portal backends: {error}");
     }
 }
 
