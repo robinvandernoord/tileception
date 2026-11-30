@@ -5385,6 +5385,7 @@ fn export_docs_to(root: &std::path::Path) -> std::io::Result<()> {
         ("wizard.md", include_str!("../../../docs/wizard.md")),
         ("troubleshooting.md", include_str!("../../../docs/troubleshooting.md")),
         ("development.md", include_str!("../../../docs/development.md")),
+        ("architecture.md", include_str!("../../../docs/architecture.md")),
         ("index.md", include_str!("../../../docs/index.md")),
     ] {
         let content = content.replace("(../crates/tileception/src/default-config.toml)", "(../default-config.toml)");
@@ -5872,7 +5873,7 @@ mod tests {
             let folder = file.parent().unwrap();
             for link in text.split("](").skip(1).filter_map(|rest| rest.split(')').next()) {
                 let target = link.split('#').next().unwrap();
-                if target.ends_with(".md") && target != "PLAN.md" {
+                if target.ends_with(".md") {
                     assert!(folder.join(target).is_file(), "{} links to missing {target}", file.display());
                 }
             }
