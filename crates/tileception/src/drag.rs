@@ -70,6 +70,7 @@ pub struct LocalDrag {
     pub card: Option<Card>,
     /// Whether to offer the file-action reel for this drag.
     file_actions: bool,
+    file_actions_preview: bool,
     /// The file-action reel, for local files with the setting on.
     pub reel: Option<Reel>,
 }
@@ -84,7 +85,8 @@ impl LocalDrag {
             && let Some((preview, selection)) = self.described.lock().ok().and_then(|mut described| described.take())
         {
             self.card = Some(Card::new(preview));
-            self.reel = selection.filter(|_| self.file_actions).and_then(Reel::new);
+            self.reel =
+                selection.filter(|_| self.file_actions).and_then(|files| Reel::new(files, self.file_actions_preview));
         }
         self.card.as_ref().map(|card| &card.preview)
     }
@@ -126,6 +128,7 @@ impl Tileception {
             described,
             card: None,
             file_actions,
+            file_actions_preview: self.config.file.general.file_actions_preview,
             reel: None,
         });
         // Started by another machine's pointer in a window shown there.
@@ -176,7 +179,8 @@ impl Tileception {
             Some(drag) if !away => drag.card.as_ref(),
             _ => self.handoff.drags.incoming_card(),
         };
-        let reel = self.drag.as_ref().filter(|_| !away).and_then(|drag| drag.reel.as_ref());
+        let reel =
+            self.drag.as_ref().filter(|_| !away).and_then(|drag| drag.reel.as_ref()).filter(|reel| reel.visible());
         if card.is_none() && reel.is_none() {
             return icon_elements.unwrap_or_default();
         }
