@@ -4,6 +4,14 @@ The release notes with screenshots are on [tileception.space/changelog](https://
 
 <!-- next-version-placeholder -->
 
+## v0.28.1 (2026-11-30)
+
+### Fix
+* **dashboard:** place media and launcher cards below the panel by default again
+
+### Documentation
+* **usage:** explain dashboard placement and hiding
+
 ## v0.28.0 (2026-11-30)
 
 ### Features
