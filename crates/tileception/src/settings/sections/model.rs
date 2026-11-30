@@ -12,6 +12,7 @@ pub(super) enum Kind {
     Arguments,
     Rules,
     Battery,
+    AppSounds,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -66,6 +67,8 @@ pub(in crate::settings) struct Screen {
     pub search: TextInput,
     pub searching: bool,
     pub error: String,
+    /// The file changed on disk while this screen held edits.
+    pub notice: String,
     pub(super) edit: Option<(Field, TextInput)>,
     pub(super) focus: Option<Action>,
     pub(super) menu: Option<Menu>,
@@ -77,6 +80,16 @@ pub(in crate::settings) struct Screen {
     pub advanced: bool,
     pub(super) monitors: Vec<displays::Monitor>,
     pub(super) map_drag: Option<displays::Drag>,
+}
+
+/// What became of a screen when its source changed.
+pub(in crate::settings) enum Refresh {
+    /// Its section did not change.
+    Same,
+    /// It keeps edits over a changed section.
+    Kept,
+    /// Read again, as it had no edits.
+    New(Box<Screen>),
 }
 
 pub(super) struct Spec;
@@ -128,6 +141,7 @@ impl Screen {
             "launch_args" => Kind::Arguments,
             "rules" => Kind::Rules,
             "battery.levels" => Kind::Battery,
+            "notifications.app_sounds" => Kind::AppSounds,
             _ => return Err("Unsupported settings screen".into()),
         };
         let original = crate::config_edit::section_text(source, key)?;
@@ -216,6 +230,7 @@ impl Screen {
             search: TextInput::default(),
             searching: false,
             error: String::new(),
+            notice: String::new(),
             edit: None,
             focus: None,
             menu: None,
@@ -241,6 +256,48 @@ impl Screen {
             || self.edit.as_ref().is_some_and(|(field, input)| input.text != self.read(&field.path))
             || self.rows.iter().any(Row::changed)
     }
+    /// Follows the draft document after it became `source`. A screen with no
+    /// edits is read again; an edited one keeps its edits, which then replace
+    /// the new section on Apply.
+    pub fn refreshed(&mut self, source: &str) -> Result<Refresh, String> {
+        let excerpt = crate::config_edit::section_text(source, FIELDS[self.field].key)?;
+        if super::super::refresh::same_toml(&excerpt, &self.original) {
+            // Only its layout around it changed; staging compares the text.
+            self.original = excerpt;
+            return Ok(Refresh::Same);
+        }
+        if self.changed() {
+            self.original = excerpt;
+            self.notice =
+                "config.toml changed on disk. Your edits here are kept; applying them replaces the file's.".into();
+            return Ok(Refresh::Kept);
+        }
+        Ok(Refresh::New(Box::new(Self::new(self.field, source)?)))
+    }
+
+    /// Keeps what the person was looking at from the screen this one replaces:
+    /// the selected entry, scrolling, search and an untouched field's caret.
+    pub fn keep_view(&mut self, old: &Self) {
+        if let Some(name) = old.row().map(|row| row.name.clone())
+            && let Some(index) = self.rows.iter().position(|row| row.name == name)
+        {
+            self.selected = Some(index);
+            self.scroll = old.scroll;
+            if let Some((field, _)) = &old.edit {
+                let text = self.read(&field.path);
+                self.edit = Some((field.clone(), TextInput::new(text)));
+            }
+        }
+        self.list_scroll = old.list_scroll;
+        self.search = TextInput::new(old.search.text.clone());
+        self.search.cursor = old.search.cursor;
+        self.searching = old.searching;
+        self.reveal = old.reveal;
+        self.advanced = old.advanced;
+        self.focus = old.focus;
+        self.error = self.validate_displays().err().unwrap_or_default();
+    }
+
     pub(super) fn row(&self) -> Option<&Row> {
         self.selected.and_then(|index| self.rows.get(index))
     }
@@ -500,6 +557,15 @@ impl Screen {
                 "Run once when the session starts. Shell syntax is supported.",
                 Form::Text,
             )),
+            Kind::AppSounds => {
+                name("App", "Enter the app name or its desktop entry ID, e.g. org.mozilla.Thunderbird.");
+                fields.push(Spec::key(
+                    "",
+                    "Sound",
+                    "Applies to this app in Sound mode.",
+                    Spec::choice(&[("Vibes", "vibes"), ("Knock", "knock"), ("Breath", "breath"), ("Off", "off")]),
+                ));
+            }
             Kind::Arguments => {
                 name("Application", "Desktop file name, for example firefox.desktop.");
                 array_fields(&mut fields, &row.value, "", "Argument", Form::Text);
@@ -645,11 +711,16 @@ impl Screen {
                     "Enable on both computers and use the same passphrase.",
                     Form::Toggle,
                 ));
-                fields.push(Spec::key("name", "Computer name", "Empty uses this computer's host name.", Form::Text));
+                fields.push(Spec::key(
+                    "name",
+                    "Computer name",
+                    "Leave empty to use this computer's hostname.",
+                    Form::Text,
+                ));
                 fields.push(Spec::key(
                     "passphrase",
                     "Shared passphrase",
-                    "Enter the same secret on both computers. Sharing does not listen without one.",
+                    "Use the same passphrase on both computers. Sharing stays off without one.",
                     Form::Secret,
                 ));
                 fields.push(Spec::key(
@@ -686,7 +757,32 @@ impl Screen {
                         "Disabled screens stay in this list so you can enable them again.",
                         Form::Toggle,
                     ));
+                    let mut sources = vec![("Not mirrored: a desktop of its own".to_string(), "inherit".to_string())];
+                    sources.extend(
+                        self.rows
+                            .iter()
+                            .filter(|other| {
+                                other.name != "*"
+                                    && other.name != row.name
+                                    && other.value.get("enabled").and_then(Value::as_bool) != Some(false)
+                                    && other.value.get("mirror").is_none()
+                            })
+                            .map(|other| (format!("Mirror of {}", other.name), other.name.clone())),
+                    );
+                    if let Some(value) = row.value.get("mirror").and_then(Value::as_str)
+                        && !sources.iter().any(|(_, candidate)| candidate == value)
+                    {
+                        sources.push((format!("Mirror of {value} (unavailable)"), value.into()));
+                    }
+                    fields.push(Spec::key(
+                        "mirror",
+                        "Mirror",
+                        "Show another screen here, scaled to fit, as for a projector. Mirror the smaller screen \
+                         from the larger one.",
+                        Form::Choice(sources),
+                    ));
                 }
+                let mirroring = row.name != "*" && row.value.get("mirror").is_some();
                 let mut modes = vec![("Preferred resolution and refresh".into(), "preferred".into())];
                 if let Some(monitor) = self.monitors.iter().find(|monitor| monitor.name == row.name) {
                     for mode in &monitor.modes {
@@ -723,6 +819,10 @@ impl Screen {
                         ("Mirrored, 90° clockwise", "flipped-270"),
                     ]),
                 ));
+                if mirroring {
+                    // A mirror has no desktop to scale, place or split.
+                    return fields;
+                }
                 fields.push(Spec::key(
                     "scale",
                     "Scale",
@@ -783,6 +883,7 @@ impl Screen {
         let (name, value) = match self.kind {
             Kind::Startup => (String::new(), string("")),
             Kind::Arguments => (String::new(), Value::Array(vec![string("")])),
+            Kind::AppSounds => (String::new(), string("off")),
             Kind::Shortcuts => (String::new(), string("launcher")),
             Kind::Battery => (
                 String::new(),
@@ -891,7 +992,7 @@ impl Screen {
             if self.shadowed(index) {
                 continue;
             }
-            if matches!(self.kind, Kind::Displays | Kind::Touch | Kind::Arguments | Kind::Shortcuts) {
+            if matches!(self.kind, Kind::Displays | Kind::Touch | Kind::Arguments | Kind::Shortcuts | Kind::AppSounds) {
                 if row.name.trim().is_empty() {
                     return Err("Each entry needs a name.".into());
                 }
@@ -1167,6 +1268,8 @@ fn describe_command(command: &str) -> String {
         ("minimize", _) => "Minimize",
         ("restore", _) => "Restore a minimized window",
         ("show-minimized", _) => "Show minimized windows",
+        ("send-key", _) => return format!("Press {}", first.replace('_', " ")),
+        ("send-scroll", _) => return format!("Scroll {first} notches"),
         ("select", _) => "Select windows",
         ("group", _) => "Group the selection into tabs",
         ("next-tab", _) => "Next tab",
@@ -1180,7 +1283,7 @@ fn describe_command(command: &str) -> String {
         ("forward", _) => "Next view",
         ("save", _) => return format!("Save view {first}"),
         ("go", _) => return format!("Go to view {first}"),
-        ("desktop", _) => "Show or hide the Desktop",
+        ("desktop", _) => "Show desktop",
         ("minimap", _) => "Minimap",
         ("launcher", _) => "Open the launcher",
         ("settings", _) => "Open Settings",
@@ -1189,11 +1292,12 @@ fn describe_command(command: &str) -> String {
         ("lock", _) => "Lock the screen",
         ("power-menu", _) => "Power menu",
         ("screenshot", _) => "Screenshot",
-        ("doctor", _) => "Doctor",
+        ("wizard" | "doctor", _) => "Wizard",
         ("duck", _) => "Rubber duck",
         ("handoff", "home") => "Bring input back",
         ("handoff", _) => "Sharing",
         ("reload", _) => "Reload the configuration",
+        ("next-wallpaper", _) => "Next wallpaper",
         ("vt", _) => return format!("Switch to console {first}"),
         ("quit", _) => "Log out",
         ("restart", _) => "Restart Tileception",
@@ -1223,4 +1327,73 @@ fn describe_command(command: &str) -> String {
         }
     };
     text.into()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
+mod tests {
+    use super::*;
+
+    fn displays(source: &str) -> Screen {
+        let field = FIELDS.iter().position(|field| field.key == "outputs").unwrap();
+        Screen::new(field, source).unwrap()
+    }
+
+    fn scale(screen: &Screen) -> String {
+        screen.read(&Path::Key("scale".into()))
+    }
+
+    const SCALED: &str = "[outputs.winit]\nscale = 1.25\n";
+    const AUTO: &str = "[outputs.winit]\nscale = \"auto\"\n";
+
+    #[test]
+    fn untouched_screens_read_the_new_source() {
+        let mut screen = displays(SCALED);
+        assert_eq!(scale(&screen), "1.25");
+        let Ok(Refresh::New(mut fresh)) = screen.refreshed(AUTO) else { panic!("an untouched screen is read again") };
+        fresh.keep_view(&screen);
+        assert_eq!(scale(&fresh), "auto");
+        assert_eq!(fresh.row().unwrap().name, "winit");
+        assert!(!fresh.changed());
+    }
+
+    #[test]
+    fn edited_screens_keep_their_edits() {
+        let mut screen = displays(SCALED);
+        screen.write(&Path::Key("scale".into()), Value::Float(1.5));
+        assert!(matches!(screen.refreshed(AUTO), Ok(Refresh::Kept)));
+        assert_eq!(scale(&screen), "1.5");
+        // The edit now replaces the new section.
+        assert_eq!(screen.original, crate::config_edit::section_text(AUTO, "outputs").unwrap());
+        assert!(screen.source().unwrap().contains("scale = 1.5"));
+    }
+
+    #[test]
+    fn other_sections_changing_leave_screens_alone() {
+        let mut screen = displays(SCALED);
+        screen.write(&Path::Key("scale".into()), Value::Float(1.5));
+        let source = format!("[theme]\nradius = 4\n\n{SCALED}");
+        assert!(matches!(screen.refreshed(&source), Ok(Refresh::Same)));
+        assert_eq!(scale(&screen), "1.5");
+    }
+
+    #[test]
+    fn an_untouched_open_field_shows_the_new_value() {
+        let mut screen = displays(SCALED);
+        let field = Spec::key("scale", "Scale", "", Form::Scale);
+        screen.edit = Some((field, TextInput::new("1.25")));
+        assert!(!screen.changed());
+        let Ok(Refresh::New(mut fresh)) = screen.refreshed(AUTO) else { panic!("an untouched screen is read again") };
+        fresh.keep_view(&screen);
+        assert_eq!(fresh.edit.as_ref().map(|(_, input)| input.text.as_str()), Some("auto"));
+    }
+
+    #[test]
+    fn scale_input_that_is_not_a_number_is_refused() {
+        let mut screen = displays(AUTO);
+        let field = Spec::key("scale", "Scale", "", Form::Scale);
+        screen.edit = Some((field, TextInput::new("auto1.5")));
+        assert_eq!(screen.finish_input(), Err("Scale must be auto or a number from 0.5 to 4.".into()));
+        assert!(screen.edit.is_some(), "the input stays to be corrected");
+    }
 }

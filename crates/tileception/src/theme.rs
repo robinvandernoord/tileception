@@ -1,5 +1,6 @@
 //! Tide, the look of Tileception: flat graphite surfaces, small radii and a
-//! teal to blue accent with a soft glow. Colours can be overridden in the
+//! teal accent with a soft glow, running to blue along thin lines and the
+//! focused window's border. Colours can be overridden in the
 //! `[theme]` section of the config.
 
 use serde::{Deserialize, Serialize};
@@ -72,13 +73,19 @@ pub struct ThemeFile {
     pub glow: f32,
     pub font: String,
     pub font_size: f32,
-    /// A background image (PNG, JPEG or WebP); `~/` is your home folder.
+    /// A background image (PNG, JPEG or WebP), or a folder of them to pick
+    /// from at random; `~/` is your home folder.
     pub wallpaper: Option<String>,
+    /// With a folder: how often another picture is picked, such as "30m".
+    /// Empty: once per session.
+    pub wallpaper_interval: String,
     /// fill, fit, stretch or center.
     pub wallpaper_fit: String,
     /// What applications are told to use: dark, light or default (their own
     /// choice).
     pub colour_scheme: String,
+    /// How a primary button carries the accent: halo, gradient or flat.
+    pub buttons: String,
     /// Tileception's own panels translucent, blurring what is behind them.
     pub frost: bool,
 }
@@ -104,8 +111,10 @@ impl Default for ThemeFile {
             font: "Noto Sans".into(),
             font_size: 13.0,
             wallpaper: None,
+            wallpaper_interval: String::new(),
             wallpaper_fit: "fill".into(),
             colour_scheme: "dark".into(),
+            buttons: "halo".into(),
             frost: false,
         }
     }
@@ -132,9 +141,33 @@ pub struct Theme {
     pub font: String,
     pub font_size: f32,
     pub wallpaper: Option<std::path::PathBuf>,
+    pub wallpaper_interval: Option<std::time::Duration>,
     pub wallpaper_fit: crate::wallpaper::Scaling,
     pub colour_scheme: ColourScheme,
+    pub buttons: ButtonStyle,
     pub frost: bool,
+}
+
+/// How a primary button carries the accent. `Painter::button` draws each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonStyle {
+    /// The surface tinted with the accent, inside an accent border and glow.
+    Halo,
+    /// Filled from the accent to its end colour.
+    Gradient,
+    /// Filled with the accent alone, under a line of light.
+    Flat,
+}
+
+impl ButtonStyle {
+    pub fn parse(value: &str) -> Result<ButtonStyle, String> {
+        match value {
+            "halo" => Ok(ButtonStyle::Halo),
+            "gradient" => Ok(ButtonStyle::Gradient),
+            "flat" => Ok(ButtonStyle::Flat),
+            other => Err(format!("buttons {other:?} is not halo, gradient or flat")),
+        }
+    }
 }
 
 /// Whether applications should use their light or dark styles.
@@ -178,8 +211,10 @@ impl Theme {
             font: file.font.clone(),
             font_size: file.font_size.clamp(6.0, 72.0),
             wallpaper: file.wallpaper.as_deref().filter(|path| !path.is_empty()).map(crate::wallpaper::expand_home),
+            wallpaper_interval: crate::wallpaper::parse_interval(&file.wallpaper_interval)?,
             wallpaper_fit: crate::wallpaper::Scaling::parse(&file.wallpaper_fit)?,
             colour_scheme: ColourScheme::parse(&file.colour_scheme)?,
+            buttons: ButtonStyle::parse(&file.buttons)?,
             frost: file.frost,
         })
     }
@@ -189,6 +224,24 @@ impl Theme {
     /// Popups (launcher, notifications, menus) sit a step above tiles.
     pub fn popup(&self) -> Colour {
         self.surface.mix(self.surface_raised, 0.5)
+    }
+
+    /// The fill of a control that carries the accent, such as a switch that
+    /// is on or a badge: one hue, so small and large controls match.
+    pub fn accent_fill(&self) -> (Colour, Colour) {
+        (self.accent, self.accent)
+    }
+
+    /// The fill of a thin accent line, such as the shown tab's underline:
+    /// from the accent to its end colour.
+    pub fn accent_line(&self) -> (Colour, Colour) {
+        (self.accent, self.accent_end)
+    }
+
+    /// The fill behind the selected row of a list: the accent, fading out to
+    /// the right.
+    pub fn selected(&self) -> (Colour, Colour) {
+        (self.accent.alpha(0.18), self.accent.alpha(0.04))
     }
 
     /// A panel background: translucent when frosted.
@@ -218,6 +271,16 @@ mod tests {
         assert!(Colour::parse("#12345").is_err());
         assert_eq!(Theme::default().colour_scheme, ColourScheme::Dark);
         assert!(ColourScheme::parse("dim").is_err());
+    }
+
+    #[test]
+    fn buttons_are_halo_unless_chosen() {
+        assert_eq!(Theme::default().buttons, ButtonStyle::Halo);
+        for (name, style) in [("gradient", ButtonStyle::Gradient), ("flat", ButtonStyle::Flat)] {
+            let file: ThemeFile = toml::from_str(&format!("buttons = {name:?}")).unwrap();
+            assert_eq!(Theme::from_file(&file).unwrap().buttons, style);
+        }
+        assert!(ButtonStyle::parse("glossy").is_err());
     }
 
     #[test]

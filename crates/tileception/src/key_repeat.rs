@@ -29,27 +29,34 @@ impl Repeat {
                 Command::Media(media) => media.repeats(),
                 Command::LauncherKey(sym, mods)
                 | Command::DuckKey(sym, mods)
+                | Command::NetworkKey(sym, mods)
                 | Command::DoctorKey(sym, mods)
                 | Command::FeedbackKey(sym, mods)
+                | Command::UpdatesKey(sym, mods)
                 | Command::SettingsKey(sym, mods) => edits(*sym, *mods),
                 Command::PowerMenuKey(sym) => edits(*sym, Mods::default()),
-                Command::ColourPickKey(sym, mods) => edits(*sym, *mods),
+                Command::ColourPickKey(sym, mods) | Command::ShotKey(sym, mods) => edits(*sym, *mods),
                 Command::NotificationKey(sym, _) => {
                     matches!(*sym, keysyms::KEY_Left | keysyms::KEY_Right | keysyms::KEY_Up | keysyms::KEY_Down)
                 }
+                Command::NotificationPanelKey(sym, _) => matches!(
+                    crate::text_input::plain(*sym),
+                    keysyms::KEY_Up | keysyms::KEY_Down | keysyms::KEY_Page_Up | keysyms::KEY_Page_Down
+                ),
                 _ => false,
             });
         repeats.then(|| Repeat::Commands(commands.to_vec()))
     }
 }
 
-/// Whether holding the key keeps editing or moving: deleting, the arrows, and
-/// typing without Ctrl, Alt or Super. Enter, Esc and Tab act only once.
+/// Whether holding the key keeps editing or moving: deleting, the arrows
+/// (also the keypad's), undoing and redoing, and typing without Ctrl, Alt or
+/// Super. Enter, Esc and Tab act only once.
 pub fn edits(sym: u32, mods: Mods) -> bool {
-    const EDITING: [u32; 9] = [
+    let sym = crate::text_input::plain(sym);
+    const EDITING: [u32; 8] = [
         keysyms::KEY_BackSpace,
         keysyms::KEY_Delete,
-        keysyms::KEY_KP_Delete,
         keysyms::KEY_Left,
         keysyms::KEY_Right,
         keysyms::KEY_Up,
@@ -57,7 +64,12 @@ pub fn edits(sym: u32, mods: Mods) -> bool {
         keysyms::KEY_Page_Up,
         keysyms::KEY_Page_Down,
     ];
+    let undo = mods.ctrl
+        && !mods.alt
+        && !mods.logo
+        && matches!(sym, keysyms::KEY_z | keysyms::KEY_Z | keysyms::KEY_y | keysyms::KEY_Y);
     EDITING.contains(&sym)
+        || undo
         || (!mods.ctrl
             && !mods.alt
             && !mods.logo
@@ -112,12 +124,16 @@ impl Tileception {
                 let still = commands.iter().all(|command| match command {
                     Command::LauncherKey(..) => self.launcher.open,
                     Command::SettingsKey(..) => self.settings_focused(),
+                    Command::UpdatesKey(..) => self.password_prompt.is_some() || self.updates_window_focused(),
                     Command::DuckKey(..) => self.duck.typing(),
-                    Command::DoctorKey(..) => self.doctor.open && self.doctor.focused,
+                    Command::NetworkKey(..) => self.network.zoom.open,
+                    Command::DoctorKey(..) => self.doctor_has_keys(),
                     Command::PowerMenuKey(_) => self.power_menu.is_some(),
                     Command::FeedbackKey(sym, mods) => self.feedback_key_repeats(*sym, *mods),
                     Command::ColourPickKey(..) => self.colour_pick.is_some(),
+                    Command::ShotKey(..) => self.shot.is_some(),
                     Command::NotificationKey(..) => self.notifications.answering.is_some(),
+                    Command::NotificationPanelKey(..) => self.notifications_keyboard(),
                     _ => true,
                 });
                 if !still {

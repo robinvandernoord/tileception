@@ -1,6 +1,289 @@
 # Changelog
 
+The release notes with screenshots are on [tileception.space/changelog](https://tileception.space/changelog/).
+
 <!-- next-version-placeholder -->
+
+## v0.27.0 (2026-11-29)
+
+### Features
+* **outputs:** mirror one screen on another, for a projector or presentation
+* **lock:** add a digital rain backdrop to the lock and login screens
+* **greeter:** change login screen settings with `tileception greeter`
+* **input:** let wheel bindings send a key or a longer scroll
+* **split:** let floating windows reach over neighbouring areas
+* **tray:** scroll over a tray icon to control its app
+* **pointer:** grow the cursor when you shake it
+* **dashboard:** show up to 64 cards per plugin
+
+### Fixes
+* **outputs:** recover screens after sleep and hotplug, and keep their layout
+* **apps:** handle apps whose desktop entry starts them through a shell, such as Steam
+
+### Performance
+* **wallpaper:** load wallpapers in the background, per screen
+* **lock:** stop redrawing a still lock screen at every refresh
+
+## v0.26.0 (2026-11-22)
+
+### Features
+* **notifications:** add notification modes and sounds
+* **game-mode:** add game mode and frame presentation timing
+* **wizard:** improve agent discovery and copy selection
+
+### Fixes
+* **screenshot:** wait for captured frame to be written
+* **greeter:** center shared wallpapers on smaller screens
+* **game-mode:** handle window switching while gaming
+* **doctor:** restore message drafts after path entry
+* **settings:** reconcile stale editor drafts after undo
+* **screenshot:** drop captures after command timeouts
+* **scanout:** report presentation feedback across queued frames
+* **greeter:** refit shared wallpapers to screen size
+* **settings:** keep invalid config files editable
+* **copy:** clarify interface labels and guidance
+* **packaging:** set default apps for Tileception sessions
+
+### Performance
+* **settings:** lay out overview cards with a responsive grid
+* **windows:** redraw built-in windows by damaged regions
+
+## v0.25.0 (2026-11-21)
+
+### Features
+* **screencast:** let apps share screens and supported windows (26.04+)
+* **greeter:** arrange people as window-style tiles
+* **input:** manage windows with touchpad gestures
+* **session:** expand the greeter and lock screen
+* **plugins:** add dashboard isolation and agent tools
+
+### Fixes
+* **installer:** preserve user-owned portal and greetd config
+* **doctor:** restrict tweak mode to bundled plugin tools
+* **screencast:** isolate portal choices and pause streams while locked
+* **setup:** repair PAM integration for kept greeter
+* **session:** reuse the desktop SSH agent
+* **portal:** prefer Tileception settings backend
+
+### Documentation
+* **screencast:** document portal and protocol requirements
+
+## v0.24.0 (2026-11-20)
+
+### Feature
+* **updates:** manage release tracks and restore switched-off sources
+
+### Fix
+* **release:** guard ISO publishing and clarify apt errors
+
+## v0.23.2 (2026-11-19)
+
+### Fix
+* **iso:** detect installable Ghostty packages
+
+## v0.23.1 (2026-11-19)
+
+### ISO
+
+* Set Ghostty as default terminal on 26.04+
+
+## v0.23.0 (2026-11-19)
+
+### Features
+* **zoom:** present selected areas full-screen
+* **render:** add per-window blur support
+* **updates:** support uvenv tools and plugin setup
+* **touchpad:** support disabling touchpad with external mouse
+
+### Fixes
+* **notifications:** keep sliding bar controls clickable
+* **updates:** make review the primary popover action
+* **input:** sync keyboard lock lights with seat state
+* **session:** restart portal backends after compositor restart
+* **plugins:** install private repositories over ssh
+
+## v0.22.0 (2026-11-18)
+
+### Features
+* **snip:** annotate feedback screenshots and record audio
+* **panels:** add keyboard focus to card actions
+* **updates:** make firmware discovery opt-in
+* **wizard:** rename Doctor and add a pop-out window
+
+### Fix
+* **auth:** clarify how password prompts handle secrets
+
+### Documentation
+* **guides:** update Wizard, Snip and plugin instructions
+
+## v0.21.1 (2026-11-18)
+
+### Packaging
+* **deb:** build packages for supported Debian and Ubuntu releases (including non-LTS)
+* **iso:** let desktop setup proceed while snaps seed
+
+## v0.21.0 (2026-11-17)
+
+### Features
+* **plugins:** install and manage plugins from GitHub
+* **config:** support resilient config loading and rotating wallpapers
+* **capture:** add area screenshots, annotations, and recording
+
+### Fixes
+* **config:** preserve external spawn commands in legacy binds
+* **doctor:** prioritize send button pointer target
+
+### Documentation
+* **screenshots:** document area capture controls
+
+## v0.20.0 (2026-11-16)
+
+### Features
+* **inject:** add scroll input command
+* **settings:** support smooth scrolling in menus
+* **compositor:** support shortcut inhibition and Ptyxis
+
+### Fixes
+* **udev:** refresh modes when display resolution changes
+* **media:** provide a valid PipeWire PulseAudio cookie
+* **xwayland:** handle client maximize requests
+
+### Documentation
+* **doctor:** bundle ISO documentation
+* **iso:** add Ubuntu installer guide
+
+## v0.19.1 (2026-11-15)
+
+### Documentation
+* **release:** generate changelog after release
+* **website:** keep zoom snap points at their intended levels
+
+## v0.19.0 (2026-11-13)
+
+### Features
+* **settings:** confirm close and follow config changes
+* **calendar:** show and browse ical events
+* **plugins:** add plugins with tileception msg
+* **handoff:** route input across mismatched screens
+* **smart-home:** add configurable reading history
+* **greeter:** support reduced motion
+* **bluetooth:** show device kinds in icons
+* **desk:** add Super+D peek and plugin dashboard
+
+### Fixes
+* **plugins:** reject unsendable plugin arguments
+* **desk:** remove tiled drag-to-float target
+
+## v0.18.0 (2026-11-13)
+
+### Features
+* **notifications:** add keyboard navigation to notification panel
+* **smart-home:** manage device imports and cloud options in settings
+* **battery:** accept more theme colours for thresholds
+* **doctor:** give the agent release history
+* **feedback:** add optional screenshot attachments
+* **updates:** show live mirror test progress
+* **updates:** support Linux Mint update management
+* **website:** refresh Tileception site icons
+* **session:** show Tileception logo in fastfetch
+* **updates:** add multi-source update management
+
+### Fixes
+* **handoff:** avoid overwriting files with duplicate names
+* **greeter:** keep sessions with an empty TryExec
+* **notify:** preserve caller-supplied replacement IDs
+* **power:** suspend when the lock is switched off
+* **apps:** ignore empty TryExec values
+* **apps:** honor default associations regardless of group order
+* **calc:** evaluate percentages of powers correctly
+* **windows:** keep requested size within layout slot
+* **xwayland:** offset window placement by output origin
+* **fastfetch:** show text logo and system modules
+* **settings:** read shared Wayland keymaps from offset zero
+* **updates:** fit update window controls to narrow areas
+* **floats:** keep floating windows inside their area
+* **ui:** center badge labels by their visible ink
+* **clipboard:** paste arbitrary X11 selection types
+
+### Documentation
+* **smart-home:** document settings-based device setup
+* **usage:** explain feedback screenshots
+
+## v0.17.0 (2026-11-12)
+
+### Features
+* **wallpaper:** reload images when files change
+* **outputs:** restore windows when displays return
+
+## v0.16.1 (2026-11-11)
+
+### Fix
+* **session:** keep the SSH agent socket stable
+
+## v0.16.0 (2026-11-11)
+
+### Features
+* **updates:** run package tasks through a polkit helper
+* **updates:** preview and manage package transactions
+* **theme:** add configurable primary button styles
+* **ui:** unify button styling and accent treatment
+* **text-input:** unify field editing and pointer selection
+
+### Fixes
+* **ui:** refine accent highlights and focus styling
+* **updates:** preserve apt package state and refresh scans
+* **launcher:** place submit button beside lone prompt field
+
+### Documentation
+* **updates:** explain transaction previews and maintenance
+
+## v0.15.0 (2026-11-10)
+
+### Features
+* **calc:** expand offline unit conversions
+* **plugins:** add interactive launcher prompts
+* **timers:** add bundled timers and alarms
+* **plugins:** add launcher cards
+* **panel:** allow rearranging plugin blocks
+* **updates:** add APT update manager
+* **network:** add NetworkManager controls and Settings page
+
+### Fixes
+* **floating:** keep floating windows visible and on top
+* **settings:** keep a section in place when Settings edits it
+* **input:** end a drag when the button is released over a panel
+* **state:** exit fullscreen before focusing a new window
+* **handoff:** preserve pause state across session locks
+* **layout:** do not panic resizing between two squeezed tiles
+
+### Documentation
+* **plugins:** document launcher cards and timers
+
+## v0.14.1 (2026-11-10)
+
+### Fixes
+* **paste:** keep handoff pipes in blocking mode
+* **render:** fit size-capped windows to the output (#63)
+
+## v0.14.0 (2026-11-10)
+
+### Features
+* **tools:** add direct cargo-plane binary fallback
+* **doctor:** use agents that are already installed
+* **doctor:** add /report to send feedback from Doctor
+* **clipboard:** ship the persistence helper
+* **plugins:** support reloads/rediscover via `msg`
+* **plugins:** stream launcher search results
+
+### Fixes
+* **launcher:** complete a bare "~" to the home folder
+* **install:** report cargo-plane download failures clearly
+* **duck:** schedule redraws around animation changes
+* **doctor:** restart an agent that does not stop when asked
+* **settings:** stop scaling the Settings window twice
+
+### Documentation
+* **config:** clarify defaults and add configuration examples
 
 ## v0.13.0 (2026-11-08)
 

@@ -84,14 +84,12 @@ impl Tileception {
                 (format!("Could not restore displays: {error}"), true)
             }
             _ if timed_out => (
-                "The changes were not kept within 15 seconds, so the displays went back. Your changes are \
-                 still here: Apply to try again."
-                    .into(),
+                "The 15-second preview ended. Your edits are still in Settings. Click Apply to try again.".into(),
                 false,
             ),
             _ => (
-                "The screens changed or the config reloaded, so the displays went back. Your changes are still \
-                 here: Apply to try again."
+                "Displays reverted because monitors changed or the config reloaded. Your edits are still here \u{2014} \
+                 click Apply to try again."
                     .into(),
                 false,
             ),
@@ -108,8 +106,7 @@ impl Tileception {
         };
         match result {
             Ok(()) => {
-                self.settings.message =
-                    "The displays went back. Your changes are still here: Apply to try again.".into();
+                self.settings.message = "Display layout restored. Click Apply to try your edits again.".into();
                 self.settings.error = false;
             }
             Err(error) => {
@@ -212,18 +209,11 @@ impl Tileception {
             Rect::new(rect.x + 16., rect.y + 12., rect.w - 32., 38.),
             Style::new(18., theme.text),
         );
-        painter.text(&format!("Reverting in {seconds} seconds. Nothing is saved until Keep changes. Escape reverts and keeps your draft."), Rect::new(rect.x + 16., rect.y + 58., rect.w - 32., 72.), Style::new(12., theme.muted).lines(3));
+        painter.text(&format!("Reverting in {seconds} seconds. Changes aren't saved until you click Keep changes. Press Escape to revert and keep your draft."), Rect::new(rect.x + 16., rect.y + 58., rect.w - 32., 72.), Style::new(12., theme.muted).lines(3));
         for (button, action, label) in self.display_confirmation_buttons() {
             let focused = preview.keep_focused == (action == Action::Keep);
-            painter.shape(
-                button,
-                Shape {
-                    border_width: 1.,
-                    border: if focused { theme.accent } else { theme.border },
-                    ..Shape::filled(theme.surface, 5.)
-                },
-            );
-            painter.text(label, button, Style::new(12., theme.text).align(Align::Centre));
+            let hover = button.contains(Point::new(self.settings.pointer.0, self.settings.pointer.1));
+            painter.button(button, Button::plain(label).focused(focused), hover);
         }
     }
 }

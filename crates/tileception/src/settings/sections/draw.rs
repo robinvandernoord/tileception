@@ -223,6 +223,7 @@ impl Tileception {
             Kind::Battery => {
                 "Choose the focused border colour at each charge threshold. The lowest matching threshold wins."
             }
+            Kind::AppSounds => "Choose a sound set or mute an app. Other apps use the default sound set.",
         };
         if screen.kind != Kind::Displays || layout.panel.w >= 900. {
             painter.text(
@@ -380,7 +381,7 @@ impl Tileception {
                         Shape {
                             radius: 10.,
                             fill: if enabled {
-                                (theme.accent, theme.accent_end)
+                                theme.accent_fill()
                             } else {
                                 (theme.surface_raised, theme.surface_raised)
                             },
@@ -391,7 +392,7 @@ impl Tileception {
                     );
                     painter.fill(
                         Rect::new(switch.x + if enabled { 17. } else { 3. }, switch.y + 3., 14., 14.),
-                        if enabled { theme.text } else { theme.muted },
+                        if enabled { theme.on_accent } else { theme.muted },
                         7.,
                     );
                     if focused {
@@ -421,7 +422,7 @@ impl Tileception {
                             painter.shape(
                                 Rect::new(segment.x + 3., segment.y + 3., segment.w - 6., segment.h - 6.),
                                 Shape {
-                                    fill: (theme.accent.alpha(0.22), theme.accent_end.alpha(0.14)),
+                                    fill: (theme.accent.alpha(0.18), theme.accent.alpha(0.18)),
                                     border_width: 1.,
                                     border: theme.accent.alpha(0.6),
                                     radius: 4.,
@@ -455,8 +456,11 @@ impl Tileception {
                 if editing {
                     let (_, input) = screen.edit.as_ref().expect("active input");
                     let mask = "*".repeat(input.text.chars().count());
+                    // One mask character per character, so the caret and
+                    // the selection show where they are.
+                    let masked = |offset: usize| input.text[..offset].chars().count();
                     let (text, cursor, anchor) = if secret {
-                        (mask.as_str(), mask.len(), input.anchor.map(|_| 0))
+                        (mask.as_str(), masked(input.cursor), input.anchor.map(masked))
                     } else {
                         (input.text.as_str(), input.cursor, input.anchor)
                     };
@@ -553,13 +557,21 @@ impl Tileception {
                     Kind::Battery => {
                         ("No battery colours", "Add a charge level to colour the focused border below it.")
                     }
+                    Kind::AppSounds => (
+                        "No app-specific sounds yet",
+                        "Add an app here or click the bell next to one of its notifications in the notification panel.",
+                    ),
                     _ => ("Nothing here yet", "Use Add to create the first entry."),
                 }
             } else {
                 ("Nothing selected", "Choose an entry from the list to edit it.")
             };
-            let left = if screen.rows.is_empty() { layout.list.x } else { layout.body.x };
-            let block = Rect::new(left, layout.body.y + 12., (layout.panel.right() - left - 24.).max(1.), 80.);
+            let (left, top) = if screen.rows.is_empty() {
+                (layout.list.x, layout.list.y.max(layout.body.y))
+            } else {
+                (layout.body.x, layout.body.y)
+            };
+            let block = Rect::new(left, top + 12., (layout.panel.right() - left - 24.).max(1.), 80.);
             painter.text(title, Rect::new(block.x, block.y, block.w, 26.), Style::new(15., theme.text).weight(500));
             painter.text(text, Rect::new(block.x, block.y + 28., block.w, 40.), Style::new(12., theme.muted).lines(2));
         }
@@ -623,7 +635,7 @@ impl Tileception {
                     switch,
                     Shape {
                         radius: 8.,
-                        fill: if enabled { (theme.accent, theme.accent_end) } else { (theme.surface, theme.surface) },
+                        fill: if enabled { theme.accent_fill() } else { (theme.surface, theme.surface) },
                         border_width: if enabled { 0. } else { 1. },
                         border: theme.border,
                         ..Default::default()
@@ -631,7 +643,7 @@ impl Tileception {
                 );
                 painter.fill(
                     Rect::new(switch.x + if enabled { 16. } else { 2. }, switch.y + 2., 12., 12.),
-                    if enabled { theme.text } else { theme.muted },
+                    if enabled { theme.on_accent } else { theme.muted },
                     6.,
                 );
                 continue;
@@ -722,25 +734,10 @@ impl Tileception {
                 _ => "",
             };
             let primary = *action == Action::Stage;
-            painter.shape(
-                *rect,
-                Shape {
-                    fill: if primary {
-                        (theme.accent, theme.accent_end)
-                    } else {
-                        (theme.surface_raised, theme.surface_raised)
-                    },
-                    border_width: if screen.focus == Some(*action) { 1. } else { 0. },
-                    border: theme.accent,
-                    radius: 5.,
-                    ..Default::default()
-                },
-            );
-            painter.text(
-                label,
-                *rect,
-                Style::new(11., if primary { theme.on_accent } else { theme.text }).align(Align::Centre),
-            );
+            let focused = screen.focus == Some(*action);
+            let hover = rect.contains(Point::new(self.settings.pointer.0, self.settings.pointer.1));
+            let look = if primary { Look::Primary } else { Look::Plain };
+            painter.button(*rect, Button::new(label, look).focused(focused), hover);
             if *action == Action::Back {
                 painter.glyph(glyph::ARROW_LEFT, Rect::new(rect.x + 6., rect.y + 7., 16., 16.), 14, theme.text);
             }
@@ -751,10 +748,12 @@ impl Tileception {
         painter.fill(Rect::new(layout.panel.x, layout.panel.bottom() - 68., layout.panel.w, 1.), theme.border, 0.);
         let status = if !screen.error.is_empty() {
             screen.error.as_str()
+        } else if !screen.notice.is_empty() {
+            screen.notice.as_str()
         } else if screen.kind == Kind::Displays && !self.settings.message.is_empty() {
             self.settings.message.as_str()
         } else if screen.kind == Kind::Displays {
-            "Apply tries the changes first: keep them within 15 seconds or they go back."
+            "Apply previews changes for 15 seconds before reverting automatically."
         } else {
             "Back keeps your changes as a draft. Apply saves them."
         };
@@ -766,9 +765,14 @@ impl Tileception {
                 // The settings-wide error colours its own message only, not
                 // the hint shown in its place on other screens.
                 if !screen.error.is_empty()
-                    || screen.kind == Kind::Displays && self.settings.error && !self.settings.message.is_empty()
+                    || screen.notice.is_empty()
+                        && screen.kind == Kind::Displays
+                        && self.settings.error
+                        && !self.settings.message.is_empty()
                 {
                     theme.danger
+                } else if !screen.notice.is_empty() {
+                    theme.text
                 } else {
                     theme.muted
                 },
@@ -966,7 +970,7 @@ pub(in crate::settings) fn draw_scrollbar(
     );
 }
 
-fn field_extra(field: &Field, kind: Kind) -> f64 {
+pub(super) fn field_extra(field: &Field, kind: Kind) -> f64 {
     let picker = field.pick || kind == Kind::Shortcuts && field.path == Path::Name && matches!(field.form, Form::Text);
     (if picker { 94. } else { 0. })
         + (if field.removable.is_some() { 40. } else { 0. })

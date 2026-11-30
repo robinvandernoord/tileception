@@ -21,9 +21,12 @@ use smithay::{
         output::OutputManagerState,
         selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
         shell::wlr_layer::WlrLayerShellState,
-        shell::xdg::{SurfaceCachedState, ToplevelSurface, XdgShellState, decoration::XdgDecorationState},
+        shell::xdg::{
+            SurfaceCachedState, ToplevelSurface, XdgShellState, decoration::XdgDecorationState, dialog::XdgDialogState,
+        },
         shm::ShmState,
         socket::ListeningSocketSource,
+        xdg_foreign::XdgForeignState,
         xwayland_shell::XWaylandShellState,
     },
     xwayland::{X11Surface, X11Wm},
@@ -84,6 +87,11 @@ pub struct Tileception {
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
+    pub xdg_foreign_state: XdgForeignState,
+    /// Windows that have been put where a dialog of their parent goes. A
+    /// parent named again later leaves them where the user has them.
+    settled_dialogs: std::collections::HashSet<WindowId>,
+    _xdg_dialog_state: XdgDialogState,
     pub xdg_decoration_state: XdgDecorationState,
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
@@ -96,7 +104,12 @@ pub struct Tileception {
     pub ext_data_control_state: smithay::wayland::selection::ext_data_control::DataControlState,
     /// The window list for taskbars and switchers.
     pub toplevels: crate::toplevels::Toplevels,
+    /// Screen and window sharing through ext-image-copy-capture.
+    pub image_copy: crate::image_copy::ImageCopy,
+    /// What the screen cast portal and the share chooser tell each other.
+    pub sharing: crate::share_pick::Sharing,
     pub pointer_constraints_state: smithay::wayland::pointer_constraints::PointerConstraintsState,
+    pub keyboard_shortcuts_inhibit_state: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
     pub relative_pointer_state: smithay::wayland::relative_pointer::RelativePointerManagerState,
     pub pointer_gestures_state: smithay::wayland::pointer_gestures::PointerGesturesState,
     pub xwayland_shell_state: XWaylandShellState,
@@ -115,10 +128,14 @@ pub struct Tileception {
     pub popups: PopupManager,
     pub seat: Seat<Self>,
     pub dmabuf: Option<(DmabufState, DmabufGlobal)>,
+    /// What the dmabuf global tells clients, for the dashboard's display to say the same.
+    pub dmabuf_feedback: Option<smithay::wayland::dmabuf::DmabufFeedback>,
     pub syncobj_state: Option<DrmSyncobjState>,
     pub cursor_status: CursorImageStatus,
     /// A frame is already asked for when the animated pointer's next picture is due.
     pub cursor_wake_pending: bool,
+    /// Shaking the mouse to make the pointer grow.
+    pub shake: crate::shake::Shake,
     /// Set when running as the session's compositor.
     pub udev: Option<Box<crate::udev::Udev>>,
 
@@ -158,10 +175,16 @@ pub struct Tileception {
     pub touch: crate::touch::Touch,
     /// Touchpads, set up again from `[touchpad]` when the config reloads.
     pub touchpads: Vec<smithay::reexports::input::Device>,
+    /// Keyboards, whose Caps, Num and Scroll Lock lights follow the seat.
+    pub keyboards: Vec<smithay::reexports::input::Device>,
     /// A modifier pressed on its own, which fires its tap binding if it is
     /// let go before anything else happens.
     pub tap_armed: Option<crate::config::Mods>,
     pub tap_fired: Vec<crate::commands::Command>,
+    /// Super+D: held to peek, tapped to clear the desk.
+    pub desk: crate::desk::Desk,
+    pub dashboard: crate::dashboard::Dashboard,
+    pub dashboard_surfaces: crate::dashboard_surface::Surfaces,
     pub key_repeat: crate::key_repeat::KeyRepeat,
     /// Set by a lock screen or greeter key to repeat while it is held.
     pub greeter_repeat: Option<crate::key_repeat::Repeat>,
@@ -169,6 +192,9 @@ pub struct Tileception {
     pub terminal: String,
     pub ipc_socket: Option<std::path::PathBuf>,
     pub(crate) keyboard_focus: Option<WindowId>,
+    /// Keys held down whose press Tileception kept (a binding, a panel), so
+    /// their release is not given to the program either.
+    pub(crate) kept_keys: std::collections::HashSet<u32>,
     keyboard_dirty: bool,
     pub layer_shell_state: WlrLayerShellState,
     /// A layer surface (launcher, lock screen) holding the keyboard.
@@ -186,17 +212,32 @@ pub struct Tileception {
     pub theme: crate::theme::Theme,
     pub text: std::cell::RefCell<crate::text::Text>,
     pub shapes: std::cell::OnceCell<crate::shapes::Shapes>,
+    /// The rounded corner shader for tiled windows; `None` if it did not compile.
+    pub rounded: std::cell::OnceCell<Option<smithay::backend::renderer::gles::GlesTexProgram>>,
     /// Blurred backdrops for frosted panels.
     pub frost: std::cell::RefCell<crate::frost::Frost>,
+    /// The apps listening for whether blur behind windows is drawn.
+    pub blur_managers: crate::blur::Managers,
     pub power_menu: Option<crate::power::PowerMenu>,
     pub feedback: Option<crate::feedback::Feedback>,
     /// A colour pick in progress, which takes the pointer and keyboard.
     pub colour_pick: Option<crate::colour_pick::ColourPick>,
+    /// An area screenshot being picked.
+    pub shot: Option<crate::shot::Shot>,
+    /// An area being recorded.
+    pub recording: Option<crate::shot::record::Recording>,
+    /// A snipped area presented over the whole screen.
+    pub zoom: Option<crate::zoom::Zoom>,
     pub launcher: crate::launcher::Launcher,
     /// Plugins, once started.
     pub plugins: Option<crate::plugins::Host>,
+    /// Installs, updates and removes plugins from repositories.
+    pub installer: crate::plugin_install::Installer,
     pub settings: crate::settings::Settings,
     pub(crate) ui_pressed: Option<crate::ui::PointerTarget>,
+    /// A middle click pasted into one of the compositor's own fields: its
+    /// release is not for anything else.
+    pub(crate) middle_pasted: bool,
     /// Line icons for the compositor's own interface.
     pub glyphs: crate::ui::Glyphs,
     pub notifications: crate::notifications::Notifications,
@@ -226,12 +267,24 @@ pub struct Tileception {
     pub tray: crate::tray::Tray,
     pub persistence: crate::persistence::Persistence,
     pub idle: crate::idle::Idle,
+    pub game: crate::game::GameMode,
+    pub fifo: crate::frame_timing::Fifo,
     pub battery: crate::battery::Battery,
+    pub updates: crate::updates::Updates,
+    /// The password prompt, for polkit or the update manager's `sudo`.
+    pub(crate) password_prompt: Option<crate::password::Prompt>,
+    pub polkit: crate::polkit::Polkit,
+    /// This instance may be the polkit agent at all.
+    pub polkit_wanted: bool,
+    pub network: crate::network::Network,
+    /// Events from `[calendar]`.
+    pub calendar: crate::calendar::Agenda,
     pub sleep: crate::sleep::Sleep,
     pub handoff: crate::handoff::Handoff,
-    pub wallpaper: Option<crate::wallpaper::Wallpaper>,
-    /// A wallpaper that could not be loaded, so it is not retried every frame.
-    pub wallpaper_failed: Option<std::path::PathBuf>,
+    pub wallpaper: crate::wallpaper::Shown,
+    pub wallpaper_loader: crate::wallpaper::Loader,
+    /// The picture from a wallpaper folder, shared by every screen.
+    pub wallpaper_rotation: crate::wallpaper::Rotation,
     /// Set when running without a screen.
     pub headless: Option<Box<crate::headless::Headless>>,
 }
@@ -247,7 +300,11 @@ impl Tileception {
 
         let compositor_state = CompositorState::new::<Self>(&display_handle);
         crate::capture::init_screencopy(&display_handle);
+        crate::image_copy::init_image_copy(&display_handle);
+        crate::blur::init_blur(&display_handle);
         let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
+        let xdg_foreign_state = XdgForeignState::new::<Self>(&display_handle);
+        let xdg_dialog_state = XdgDialogState::new::<Self>(&display_handle);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
         let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
@@ -287,6 +344,7 @@ impl Tileception {
             .unwrap_or_else(|| default_terminal(launcher.apps()));
         let settings = config.world_settings();
         let theme = config.theme.clone();
+        let wallpaper_rotation = crate::wallpaper::Rotation::new(theme.wallpaper.as_deref());
 
         Tileception {
             start: Instant::now(),
@@ -297,6 +355,9 @@ impl Tileception {
             restart: false,
             compositor_state,
             xdg_shell_state,
+            xdg_foreign_state,
+            settled_dialogs: std::collections::HashSet::new(),
+            _xdg_dialog_state: xdg_dialog_state,
             xdg_decoration_state,
             shm_state,
             output_manager_state,
@@ -310,6 +371,10 @@ impl Tileception {
             pointer_constraints_state: smithay::wayland::pointer_constraints::PointerConstraintsState::new::<Self>(
                 &display_handle,
             ),
+            keyboard_shortcuts_inhibit_state:
+                smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState::new::<Self>(
+                    &display_handle,
+                ),
             relative_pointer_state: smithay::wayland::relative_pointer::RelativePointerManagerState::new::<Self>(
                 &display_handle,
             ),
@@ -326,9 +391,11 @@ impl Tileception {
             popups: PopupManager::default(),
             seat,
             dmabuf: None,
+            dmabuf_feedback: None,
             syncobj_state: None,
             cursor_status: CursorImageStatus::default_named(),
             cursor_wake_pending: false,
+            shake: Default::default(),
             udev: None,
             world: World::new(settings, Rect::new(0.0, 0.0, 1280.0, 800.0)),
             windows: HashMap::new(),
@@ -351,8 +418,12 @@ impl Tileception {
             gesture: None,
             touch: Default::default(),
             touchpads: Vec::new(),
+            keyboards: Vec::new(),
             tap_armed: None,
             tap_fired: Vec::new(),
+            desk: Default::default(),
+            dashboard: crate::dashboard::Dashboard::load(),
+            dashboard_surfaces: Default::default(),
             key_repeat: Default::default(),
             greeter_repeat: None,
             pending_press: None,
@@ -372,18 +443,27 @@ impl Tileception {
             builtin_locker: Default::default(),
             greeter: None,
             pending_captures: Vec::new(),
+            image_copy: Default::default(),
+            sharing: Default::default(),
             capture_cursor: None,
             theme,
             text: Default::default(),
             shapes: Default::default(),
+            rounded: Default::default(),
             frost: Default::default(),
+            blur_managers: Default::default(),
             power_menu: None,
             feedback: None,
             colour_pick: None,
+            shot: None,
+            zoom: None,
+            recording: None,
             launcher,
             plugins: None,
+            installer: Default::default(),
             settings: Default::default(),
             ui_pressed: None,
+            middle_pasted: false,
             glyphs: Default::default(),
             notifications: Default::default(),
             media: Default::default(),
@@ -406,11 +486,21 @@ impl Tileception {
             tray: Default::default(),
             persistence: crate::persistence::Persistence::load(),
             idle: Default::default(),
+            game: Default::default(),
+            kept_keys: Default::default(),
+            fifo: Default::default(),
             battery: Default::default(),
+            updates: Default::default(),
+            password_prompt: None,
+            polkit: Default::default(),
+            polkit_wanted: false,
+            network: Default::default(),
+            calendar: Default::default(),
             sleep: Default::default(),
             handoff: Default::default(),
-            wallpaper: None,
-            wallpaper_failed: None,
+            wallpaper: Default::default(),
+            wallpaper_loader: Default::default(),
+            wallpaper_rotation,
             headless: None,
         }
     }
@@ -581,6 +671,8 @@ impl Tileception {
         });
         let window_id = self.next_id();
         self.settings_client_window(&toplevel, window_id);
+        self.updates_client_window(&toplevel, window_id);
+        self.doctor_client_window(&toplevel, window_id);
         self.windows.insert(window_id, Window::new_wayland_window(toplevel));
     }
 
@@ -597,13 +689,11 @@ impl Tileception {
         if self.send_child_away(window_id) {
             return;
         }
-        let parent_area = self
-            .windows
-            .get(&window_id)
-            .and_then(|window| window.toplevel())
-            .and_then(|toplevel| toplevel.parent())
-            .and_then(|parent| self.window_id(&parent))
-            .and_then(|parent| self.area_for_window(parent));
+        let parent = self.parent_window(window_id);
+        if parent.is_some() {
+            self.settled_dialogs.insert(window_id);
+        }
+        let parent_area = parent.and_then(|parent| self.area_for_window(parent));
         if let Some(area) = parent_area
             && self.context_area().as_ref() != Some(&area)
         {
@@ -612,19 +702,34 @@ impl Tileception {
         }
         let Some(window) = self.windows.get(&window_id) else { return };
         let rule = crate::rules::decide(&self.config.file.rules, &app_id(window), &window_title(window));
-        let float = rule.float.unwrap_or_else(|| self.is_settings_window(window_id) || wants_float(window));
+        let float = rule.float.unwrap_or_else(|| {
+            self.is_settings_window(window_id)
+                || self.is_updates_window(window_id)
+                || (self.is_doctor_window(window_id) && self.doctor.float.is_some())
+                || wants_float(window)
+        });
         let placement = if float { Placement::Float } else { Placement::Dock };
         tracing::info!(window = window_id.0, app = app_id(window), ?placement, "new window");
+        // The new window takes the keyboard. Behind a fullscreen window it
+        // would do so unseen, so that one returns to the layout first.
+        if let Some(full) = self.fullscreen.filter(|full| *full != window_id && !rule.minimized) {
+            self.set_fullscreen(full, false);
+        }
         let now = self.now();
         self.world.add_window(window_id, placement, now);
         self.restore_window_layout(window_id);
         if let Some([width, height]) = rule.size.filter(|_| float) {
-            self.world.size_float(window_id, f64::from(width), f64::from(height));
+            self.size_float(window_id, f64::from(width), f64::from(height));
+        }
+        // The Wizard's window floats where it did when it was closed.
+        if let Some(rect) = self.doctor.float.filter(|_| float && self.is_doctor_window(window_id)) {
+            self.world.set_float_rect(window_id, rect);
+            self.world.fit_float(window_id);
         }
         if let Some(x11) = self.windows.get(&window_id).and_then(|placed| placed.x11_surface()) {
             let geometry = x11.geometry();
             if self.world.float_needs_size(window_id) && geometry.size.w > 0 && geometry.size.h > 0 {
-                self.world.size_float(window_id, geometry.size.w as f64, geometry.size.h as f64);
+                self.size_float(window_id, geometry.size.w as f64, geometry.size.h as f64);
             }
         }
         self.apply_layout();
@@ -638,6 +743,111 @@ impl Tileception {
         } else if rule.fullscreen {
             self.set_fullscreen(window_id, true);
         }
+    }
+
+    /// The window a dialog belongs to: its xdg-shell parent, named by the
+    /// program itself or by another one through xdg-foreign, or the window an
+    /// X11 one is transient for.
+    pub(crate) fn parent_window(&self, window_id: WindowId) -> Option<WindowId> {
+        let window = self.windows.get(&window_id)?;
+        if let Some(toplevel) = window.toplevel() {
+            return toplevel.parent().and_then(|parent| self.window_id(&parent)).filter(|parent| *parent != window_id);
+        }
+        let transient_for = window.x11_surface()?.is_transient_for()?;
+        self.windows
+            .iter()
+            .find(|(_, other)| other.x11_surface().is_some_and(|x11| x11.window_id() == transient_for))
+            .map(|(parent, _)| *parent)
+            .filter(|parent| *parent != window_id)
+    }
+
+    /// Takes the size a new floating window chose. A dialog opens centred
+    /// over the window it belongs to when that is on screen, anything else
+    /// in the middle of the screen.
+    pub(crate) fn size_float(&mut self, window_id: WindowId, width: f64, height: f64) {
+        self.world.size_float(window_id, width, height);
+        self.centre_over_parent(window_id);
+    }
+
+    fn centre_over_parent(&mut self, window_id: WindowId) {
+        let Some(parent) = self.parent_window(window_id) else { return };
+        let screen = self.world.screen();
+        let over = self
+            .world
+            .placements(self.world.target_view())
+            .into_iter()
+            .find(|placement| placement.window == parent)
+            .map(|placement| placement.rect)
+            .filter(|rect| rect.intersects(&screen));
+        if let Some(over) = over {
+            self.world.centre_float_over(window_id, over);
+        }
+    }
+
+    /// A window was given a parent, or lost it, after it opened. A portal's
+    /// dialog names the window it belongs to through xdg-foreign, which can
+    /// arrive once the dialog is already shown: it then goes to where a
+    /// dialog of that window would have opened.
+    pub fn window_parent_changed(&mut self, window_id: WindowId) {
+        let Some(parent) = self.parent_window(window_id) else {
+            // A modal dialog let go of its parent.
+            return self.apply_layout();
+        };
+        // Not placed yet: it opens beside its parent on its first commit.
+        let Some(area) = self.area_for_window(window_id) else { return };
+        // Shown on another machine, the window stays there. A parent that
+        // is shown on another machine does not draw it over either.
+        if self.handoff.windows.is_remote(window_id) || self.handoff.windows.away.contains_key(&window_id) {
+            return;
+        }
+        // Only for its first parent: after that the user may have tiled or
+        // moved it, and it stays where they have it.
+        if !self.settled_dialogs.insert(window_id) {
+            return self.apply_layout();
+        }
+        let Some(parent_area) = self.area_for_window(parent) else { return };
+        if area != parent_area && self.move_window_to_area(window_id, &parent_area, false).is_err() {
+            return;
+        }
+        if self.context_area().as_ref() != Some(&parent_area) {
+            self.with_area(&parent_area, |state| state.settle_over_parent(window_id));
+        } else {
+            self.settle_over_parent(window_id);
+        }
+        self.schedule_render();
+    }
+
+    /// Floats a window that became a dialog, over the window it belongs to.
+    fn settle_over_parent(&mut self, window_id: WindowId) {
+        if !self.world.contains_window(window_id) || self.fullscreen == Some(window_id) {
+            return;
+        }
+        if self.world.float_rect(window_id).is_none() {
+            let Some(window) = self.windows.get(&window_id) else { return };
+            let rule = crate::rules::decide(&self.config.file.rules, &app_id(window), &window_title(window));
+            if rule.float == Some(false) {
+                return;
+            }
+            let now = self.now();
+            self.world.toggle_float(window_id, now);
+        }
+        // A window still choosing its size is centred once it has.
+        if !self.world.float_needs_size(window_id) {
+            self.centre_over_parent(window_id);
+        }
+        self.apply_layout();
+    }
+
+    /// The modal dialog that keeps a window from being used, if it has one
+    /// in this layout.
+    fn modal_dialog_of(&self, window_id: WindowId) -> Option<WindowId> {
+        let modals: Vec<(WindowId, WindowId)> = self
+            .windows
+            .iter()
+            .filter(|(dialog, window)| window.toplevel().is_some_and(is_modal) && self.world.contains_window(**dialog))
+            .filter_map(|(dialog, _)| Some((*dialog, self.parent_window(*dialog)?)))
+            .collect();
+        blocking_dialog(window_id, &modals)
     }
 
     pub fn remove_window(&mut self, surface: &WlSurface) {
@@ -654,6 +864,7 @@ impl Tileception {
             return;
         }
         self.selection.windows.remove(&window_id);
+        self.settled_dialogs.remove(&window_id);
         if self.windows.remove(&window_id).is_none() {
             return;
         }
@@ -681,10 +892,21 @@ impl Tileception {
     /// they redraw during the animation. In Overview nothing is resized: the
     /// windows keep the size they have when framed and are drawn scaled.
     pub fn apply_layout(&mut self) {
+        // A window with a modal dialog open cannot be used until the dialog
+        // is answered: focusing it, however, focuses the dialog.
+        if let Some(dialog) = self.world.focus().and_then(|focus| self.modal_dialog_of(focus)) {
+            // Only the fullscreen window is drawn, and the dialog must be
+            // seen to be answered: fullscreen ends, as it does when a new
+            // window opens. That lays out again, and comes back here.
+            if let Some(full) = self.fullscreen.filter(|full| *full != dialog && self.windows.contains_key(full)) {
+                return self.set_fullscreen(full, false);
+            }
+            self.world.focus_window(dialog, self.now());
+        }
         let focus = self.world.focus();
         if !self.world.in_overview() {
-            let screen = self.world.screen();
             for placement in self.world.placements(self.world.target_view()) {
+                let screen = self.world.room_for(placement.role);
                 if !placement.rect.intersects(&screen) {
                     continue;
                 }
@@ -693,8 +915,7 @@ impl Tileception {
                 if Some(placement.window) == self.fullscreen || self.world.float_needs_size(placement.window) {
                     continue;
                 }
-                let size: Size<i32, Logical> =
-                    (placement.rect.w.round().max(1.0) as i32, placement.rect.h.round().max(1.0) as i32).into();
+                let size = slot_size(&placement.rect);
                 let Some(window) = self.windows.get(&placement.window) else {
                     // Another machine's window: its owner sizes it, and keeps
                     // its menus on this screen.
@@ -712,7 +933,7 @@ impl Tileception {
                 } else if let Some(x11) = window.x11_surface() {
                     // X11 programs place their menus from this position.
                     let loc = (placement.rect.x.round() as i32, placement.rect.y.round() as i32);
-                    let _ = x11.configure(Rectangle::new(loc.into(), size));
+                    let _ = x11.configure(Rectangle::new(self.x11_origin() + Point::from(loc), size));
                 }
             }
         }
@@ -763,8 +984,10 @@ impl Tileception {
         } else if self.is_locked() {
             self.lock_surface().map(|surface| KeyboardFocus::Wayland(surface.clone()))
         } else if self.feedback.is_some()
+            || self.password_prompt.is_some()
             || self.power_menu.is_some()
             || self.colour_pick.is_some()
+            || self.shot.is_some()
             || self.notifications.answering.is_some()
         {
             None
@@ -776,7 +999,12 @@ impl Tileception {
         } else if let Some(layer) = &self.layer_focus {
             // Over the launcher and the Doctor too: slurp needs its Esc.
             Some(KeyboardFocus::Wayland(layer.clone()))
-        } else if self.launcher.open || (self.doctor.open && self.doctor.focused) || self.duck.typing() {
+        } else if self.launcher.open
+            || (self.doctor.open && self.doctor.focused)
+            || self.duck.typing()
+            || self.network.zoom.open
+            || self.notifications_keyboard()
+        {
             None
         } else {
             remote = focus.filter(|window_id| self.handoff.windows.is_remote(*window_id));
@@ -827,7 +1055,7 @@ impl Tileception {
         } else if let Some(x11) = window.x11_surface() {
             let _ = x11.set_fullscreen(enable);
             if enable {
-                let _ = x11.configure(Rectangle::new((0, 0).into(), size));
+                let _ = x11.configure(Rectangle::new(self.x11_origin(), size));
             }
         }
         self.fullscreen = enable.then_some(window_id);
@@ -839,6 +1067,15 @@ impl Tileception {
 
     /// Takes a window out of the layout without closing it, leaving
     /// fullscreen first.
+    /// The maximize button in a program's own title bar: frames the window
+    /// on its own, like the Maximize action, and a second press goes back.
+    pub fn maximize_window(&mut self, window_id: WindowId) {
+        let Some(area) = self.area_for_window(window_id) else { return };
+        self.activate_area(&area);
+        self.world.focus_window(window_id, self.now());
+        self.run(crate::input::Action::Maximize);
+    }
+
     pub fn minimize_window(&mut self, window_id: WindowId) {
         if let Some(area) = self.area_for_window(window_id)
             && self.context_area().as_ref() != Some(&area)
@@ -856,6 +1093,15 @@ impl Tileception {
             self.peek_minimized();
         }
         self.apply_layout();
+    }
+
+    /// Where this output's top left corner is on the X screen. Xwayland lays
+    /// the outputs out as Wayland does, and constrains the X pointer to them:
+    /// an X11 window placed in output coordinates on an output that is not
+    /// leftmost (or with a gap where an output was) hangs partly off every
+    /// output in X, and clicks there land at the nearest output's edge.
+    pub fn x11_origin(&self) -> Point<i32, Logical> {
+        self.output.as_ref().map_or_else(Default::default, Output::current_location)
     }
 
     /// The whole output in logical pixels, including what bars reserve.
@@ -890,8 +1136,45 @@ impl Tileception {
     }
 }
 
+/// The dialog that takes the focus of `window`, given every modal dialog
+/// with its parent: the newest of the window's own, and that dialog's own
+/// modal dialog when it has one too.
+fn blocking_dialog(window: WindowId, modals: &[(WindowId, WindowId)]) -> Option<WindowId> {
+    let mut blocked = window;
+    let mut found = None;
+    // No longer than the dialogs there are, whatever the programs claim.
+    for _ in 0..modals.len() {
+        // Window ids grow, so the largest is the dialog opened last.
+        let newest = modals
+            .iter()
+            .filter(|(_, parent)| *parent == blocked)
+            .map(|(dialog, _)| *dialog)
+            .max_by_key(|dialog| dialog.0);
+        let Some(dialog) = newest else { break };
+        found = Some(dialog);
+        blocked = dialog;
+    }
+    found
+}
+
+/// Whether a window said through `xdg_dialog_v1` that it is a modal dialog.
+fn is_modal(toplevel: &ToplevelSurface) -> bool {
+    with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+            .is_some_and(|data| data.lock().expect("toplevel role").modal)
+    })
+}
+
 /// Dialogs and fixed-size windows float instead of tiling.
 pub(crate) fn wants_float(window: &Window) -> bool {
+    // The desktop portal's dialogs, such as its file chooser. They are
+    // always dialogs, also for a program that named no window of its own
+    // for them to belong to.
+    if app_id(window).starts_with("xdg-desktop-portal") {
+        return true;
+    }
     if let Some(toplevel) = window.toplevel() {
         let (min, max) = with_states(toplevel.wl_surface(), |states| {
             let mut guard = states.cached_state.get::<SurfaceCachedState>();
@@ -911,6 +1194,28 @@ pub(crate) fn wants_float(window: &Window) -> bool {
         return x11.is_transient_for().is_some() || dialog || fixed;
     }
     false
+}
+
+/// The size to ask of a window laid out in `slot`: the whole pixels it holds.
+/// Rounding up would make the window half a pixel too big, so it would be
+/// drawn a hair smaller than it is, resampled and blurry.
+pub(crate) fn slot_size(slot: &Rect) -> Size<i32, Logical> {
+    // A slot a rounding error short of a whole pixel still gets that pixel.
+    let whole = |length: f64| (length + 1e-6).floor().max(1.0) as i32;
+    (whole(slot.w), whole(slot.h)).into()
+}
+
+/// The largest size a window lets itself be, either side unlimited if `None`.
+pub(crate) fn max_size(window: &Window) -> (Option<i32>, Option<i32>) {
+    let size = if let Some(toplevel) = window.toplevel() {
+        with_states(toplevel.wl_surface(), |states| states.cached_state.get::<SurfaceCachedState>().current().max_size)
+    } else if let Some(max) = window.x11_surface().and_then(|x11| x11.max_size()) {
+        max
+    } else {
+        return (None, None);
+    };
+    // Zero means no limit on that side.
+    ((size.w > 0).then_some(size.w), (size.h > 0).then_some(size.h))
 }
 
 /// Not before a window's first configure: foot crashes on an enter then.
@@ -970,7 +1275,10 @@ impl Tileception {
         self.update_home();
         self.update_toplevels();
         self.update_duck();
+        self.configure_dashboard_items();
+        self.refresh_dashboard_pointer();
         let _ = self.display_handle.flush_clients();
+        self.flush_dashboard_clients();
     }
 }
 
@@ -1034,12 +1342,12 @@ fn terminal_name(terminal: &str) -> &str {
 /// not declare them.
 fn known_terminal_args(name: &str) -> tileception_apps::TerminalArgs {
     let exec = match name {
-        "gnome-terminal" => "--",
+        "gnome-terminal" | "ptyxis" => "--",
         "xfce4-terminal" => "-x",
         _ => "-e",
     };
     let dir = match name {
-        "ghostty" | "foot" | "alacritty" | "gnome-terminal" | "xfce4-terminal" | "lxterminal" => {
+        "ghostty" | "foot" | "alacritty" | "ptyxis" | "gnome-terminal" | "xfce4-terminal" | "lxterminal" => {
             Some("--working-directory=")
         }
         "kitty" => Some("--directory="),
@@ -1058,12 +1366,12 @@ pub(crate) fn shell_word(value: &str) -> String {
 /// The terminal when none is configured: the user's choice in
 /// `xdg-terminals.list`, else the first of these that is installed, else
 /// any installed terminal emulator.
-fn default_terminal(apps: &tileception_apps::AppIndex) -> String {
+pub(crate) fn default_terminal(apps: &tileception_apps::AppIndex) -> String {
     if let Some(chosen) = apps.preferred_terminal() {
         return chosen.exec.clone();
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
-    ["ghostty", "foot", "alacritty", "kitty", "lxterminal", "gnome-terminal"]
+    ["ghostty", "foot", "alacritty", "kitty", "lxterminal", "ptyxis", "gnome-terminal"]
         .into_iter()
         .find(|terminal| std::env::split_paths(&path).any(|dir| dir.join(terminal).is_file()))
         .map(String::from)
@@ -1074,9 +1382,55 @@ fn default_terminal(apps: &tileception_apps::AppIndex) -> String {
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    /// Set for a dashboard plugin's own connection.
+    pub dashboard: Option<crate::dashboard_surface::Owner>,
 }
 
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_modal_dialog_takes_its_parents_focus() {
+        let win = WindowId;
+        // Nothing modal, or modal for another window.
+        assert_eq!(blocking_dialog(win(1), &[]), None);
+        assert_eq!(blocking_dialog(win(1), &[(win(3), win(2))]), None);
+        assert_eq!(blocking_dialog(win(1), &[(win(2), win(1))]), Some(win(2)));
+        // The dialog itself is not blocked.
+        assert_eq!(blocking_dialog(win(2), &[(win(2), win(1))]), None);
+        // Two on one parent: the one opened last, in whatever order they come.
+        assert_eq!(blocking_dialog(win(1), &[(win(2), win(1)), (win(5), win(1))]), Some(win(5)));
+        assert_eq!(blocking_dialog(win(1), &[(win(5), win(1)), (win(2), win(1))]), Some(win(5)));
+        // A modal dialog of the dialog comes first.
+        assert_eq!(blocking_dialog(win(1), &[(win(2), win(1)), (win(3), win(2))]), Some(win(3)));
+        // Parents in a circle end somewhere instead of going round for ever.
+        assert!(blocking_dialog(win(1), &[(win(2), win(1)), (win(1), win(2))]).is_some());
+    }
+
+    #[test]
+    fn a_window_never_asks_for_more_than_its_slot_holds() {
+        for (length, expected) in [(312.5, 312), (312.4, 312), (312.9, 312), (313.0, 313), (312.9999999, 313), (0.3, 1)]
+        {
+            let size = slot_size(&Rect::new(0.0, 0.0, length, length));
+            assert_eq!((size.w, size.h), (expected, expected), "slot {length}");
+        }
+        // Drawn at its slot, such a window needs no scaling, so it stays sharp.
+        for length in [312.5, 631.0, 383.0 / 2.0, 1274.0 / 3.0] {
+            let size = slot_size(&Rect::new(0.0, 0.0, length, length));
+            assert!(f64::from(size.w) <= length + 1e-6, "slot {length}");
+        }
+    }
+
+    #[test]
+    fn ptyxis_runs_commands_after_a_double_dash_and_opens_in_a_folder() {
+        let args = known_terminal_args("ptyxis");
+        assert_eq!(args.exec.as_deref(), Some("--"));
+        assert_eq!(args.dir.as_deref(), Some("--working-directory="));
+    }
 }

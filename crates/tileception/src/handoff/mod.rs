@@ -11,8 +11,10 @@
 
 mod clipboard;
 mod drag;
+mod edges;
 mod files;
 mod forward;
+mod keymap;
 pub mod pair;
 mod prompt;
 mod screens;
@@ -23,7 +25,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use serde::{Deserialize, Serialize};
 use smithay::reexports::calloop::{RegistrationToken, channel};
-use tileception_handoff::{DEFAULT_PORT, Event, Held, Message, PeerId, Service, Settings};
+use tileception_handoff::{DEFAULT_PORT, Event, Held, Message, PeerId, Service, Settings, Source};
 use zeroize::Zeroizing;
 
 pub use clipboard::RemoteClip;
@@ -144,8 +146,6 @@ pub struct Handoff {
     pub(crate) held: Held,
     pub(crate) prompt: prompt::Prompt,
     pub(crate) clipboard: clipboard::Clipboard,
-    /// Whether sharing has been paused for a lock that has not been resumed.
-    locked: bool,
     /// Windows shown on other machines, and theirs shown here.
     pub(crate) windows: windows::Windows,
     /// Machines that know the passphrase but run another protocol, by name.
@@ -156,6 +156,10 @@ pub struct Handoff {
     pub(crate) files: files::Files,
     /// The last absolute pointer position, to turn absolute motion into steps.
     pub(crate) absolute: Option<smithay::utils::Point<f64, smithay::utils::Logical>>,
+    /// How long each side's part of a shared edge is.
+    pub(crate) edges: edges::Edges,
+    /// The keyboard layout each machine types with.
+    pub(crate) layouts: keymap::Layouts,
 }
 
 impl Handoff {
@@ -401,10 +405,10 @@ impl Tileception {
         match event {
             Event::Incompatible { address, name, protocol } => {
                 if self.handoff.incompatible.insert(name.clone(), protocol) != Some(protocol) {
-                    let summary = format!("{name} runs a different Tileception");
+                    let summary = format!("{name} is running a different Tileception version");
                     let body = format!(
-                        "It speaks handoff protocol {protocol} and this computer {}, so they cannot share. \
-                         Update both to the same version.",
+                        "It uses handoff protocol {protocol}, while this computer uses {}. Update both machines \
+                         to the same version to share.",
                         tileception_handoff::PROTOCOL
                     );
                     tracing::warn!("handoff: {name} at {address} speaks protocol {protocol}");
@@ -413,6 +417,9 @@ impl Tileception {
             }
             Event::Connected { peer, name, .. } => {
                 self.handoff.incompatible.remove(&name);
+                // A new connection is told everything again.
+                self.handoff.edges.forget(peer);
+                self.keymap_peer_gone(peer);
                 // A new connection asks again, unless this user said no.
                 let entry =
                     self.handoff.peers.entry(peer).or_insert(Peer { name: name.clone(), link: Link::Dismissed });
@@ -430,6 +437,8 @@ impl Tileception {
                 self.clipboard_peer_gone(peer);
                 self.drags_peer_gone(peer);
                 self.windows_peer_lost(peer);
+                self.handoff.edges.forget(peer);
+                self.keymap_peer_gone(peer);
                 if !self.handoff.prompt.dismissed.contains(&peer) {
                     self.handoff.peers.remove(&peer);
                 }
@@ -440,6 +449,7 @@ impl Tileception {
     }
 
     fn handoff_message(&mut self, peer: PeerId, message: Message) {
+        let session_locked = self.is_locked();
         let Some(entry) = self.handoff.peers.get_mut(&peer) else { return };
         match message {
             Message::Arranged => match &mut entry.link {
@@ -462,6 +472,7 @@ impl Tileception {
                 self.handoff.prompt.dismissed.insert(peer);
                 self.unlink(peer);
                 self.windows_peer_gone(peer);
+                self.handoff.edges.forget(peer);
             }
             Message::Paused => {
                 if let Link::Linked { paused, .. } = &mut entry.link
@@ -473,7 +484,11 @@ impl Tileception {
                 self.pause_streams(Some(peer));
             }
             Message::Resumed => {
-                if self.handoff.locked {
+                // Still paused from here: locked now, or locked before and
+                // not yet resumed for this machine. A lock that paused
+                // nobody leaves nothing to wait for.
+                let ours = matches!(entry.link, Link::Linked { paused: Some(Pause::Ours), .. });
+                if session_locked || ours {
                     self.handoff.send(peer, Message::Paused);
                 } else if let Link::Linked { paused, .. } = &mut entry.link {
                     *paused = None;
@@ -490,6 +505,7 @@ impl Tileception {
                 self.handoff.away = true;
                 // Its keys stop coming: a pick it was making here ends.
                 self.cancel_colour_pick();
+                self.hand_over_shot();
             }
             // Only right after the pointer arrived here from that machine.
             Message::PickColour => {
@@ -537,6 +553,8 @@ impl Tileception {
             | Message::DragLink { .. }
             | Message::DragEnd { .. }
             | Message::DragUpdate { .. }) => self.drag_message(peer, message),
+            Message::Span { length } => self.peer_span(peer, length),
+            Message::Keymap(keymap) => self.peer_keymap(peer, keymap),
             Message::ScreenSize { width, height } => {
                 let room = tileception_handoff::Room {
                     left: 0,
@@ -566,6 +584,10 @@ impl Tileception {
             peer,
             Message::ScreenSize { width: screen.w.round().max(1.0) as u32, height: screen.h.round().max(1.0) as u32 },
         );
+        // Where the pointer crosses, and what keys from here mean.
+        self.handoff.edges.retell(peer);
+        self.share_edges();
+        self.tell_keymap(peer);
         self.resume_windows(peer);
     }
 
@@ -580,15 +602,15 @@ impl Tileception {
 
     /// Called whenever the session locks or unlocks.
     pub fn handoff_lock_changed(&mut self) {
-        let locked = self.is_locked();
-        if !locked || self.handoff.locked {
+        if !self.is_locked() {
             // Unlocking leaves sharing paused; the card offers to resume.
             return;
         }
-        self.handoff.locked = true;
         if self.handoff.forwarding.is_some() {
             self.stop_forwarding(forward::Back::Home);
         }
+        // The lock screen types with this machine's layout.
+        self.type_with(Source::Local);
         let peers: Vec<PeerId> = self.handoff.peers.keys().copied().collect();
         for peer in peers {
             self.drags_peer_gone(peer);
@@ -606,7 +628,6 @@ impl Tileception {
         if self.is_locked() {
             return Err("the session is locked".into());
         }
-        self.handoff.locked = false;
         let mut resumed = false;
         for (peer, entry) in &mut self.handoff.peers {
             if let Link::Linked { paused: paused @ Some(Pause::Ours), .. } = &mut entry.link {
@@ -626,8 +647,8 @@ impl Tileception {
         if self.handoff.edge_taken(&edge.output, edge.side) {
             return Err("another machine is at that edge".into());
         }
-        if !self.outer_edge(&edge.output, edge.side) {
-            return Err("another screen of this machine is at that edge".into());
+        if self.edge_span(&edge.output, edge.side).is_none() {
+            return Err("other screens of this machine cover that edge".into());
         }
         let entry = self.handoff.peers.get_mut(&peer).ok_or("that machine is gone")?;
         let theirs = match &entry.link {
@@ -736,19 +757,6 @@ impl Tileception {
             status.push('\n');
         }
         status
-    }
-
-    /// Whether nothing of this machine lies beyond an edge of a screen.
-    pub(crate) fn outer_edge(&self, output: &str, side: Side) -> bool {
-        let Some(target) = self.output_named(output) else { return false };
-        let Some(rect) = output_bounds(&target) else { return false };
-        let beyond = match side {
-            Side::Left => tileception_core::Point::new(rect.x - 1.0, rect.y + rect.h / 2.0),
-            Side::Right => tileception_core::Point::new(rect.right() + 1.0, rect.y + rect.h / 2.0),
-            Side::Top => tileception_core::Point::new(rect.x + rect.w / 2.0, rect.y - 1.0),
-            Side::Bottom => tileception_core::Point::new(rect.x + rect.w / 2.0, rect.bottom() + 1.0),
-        };
-        !self.all_outputs().iter().filter_map(output_bounds).any(|other| other.contains(beyond))
     }
 }
 

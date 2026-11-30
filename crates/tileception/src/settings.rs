@@ -6,7 +6,8 @@ use smithay::{
 };
 use tileception_core::{Point, Rect, WindowId};
 
-mod client;
+pub(crate) mod client;
+mod closing;
 mod colour;
 mod connect;
 mod defaults_page;
@@ -15,7 +16,11 @@ mod editor;
 mod home_page;
 mod interaction;
 mod keymap;
-mod sections;
+mod network_page;
+mod notifications_page;
+mod overview;
+mod refresh;
+pub(crate) mod sections;
 
 use crate::{
     Tileception,
@@ -23,7 +28,7 @@ use crate::{
     render::OutputElement,
     shapes::Shape,
     theme::Colour,
-    ui::{Align, Painter, Style, glyph},
+    ui::{Align, Button, Look, Painter, Style, glyph},
 };
 
 #[derive(Clone, Copy)]
@@ -32,6 +37,8 @@ enum Control {
     Number(f64, f64, f64, &'static str),
     Choice(&'static [&'static str]),
     Text,
+    /// A path, typed or chosen in the file chooser with one of these.
+    Path(&'static [crate::file_chooser::Pick]),
     Colour,
     Section,
     Keyboard,
@@ -80,7 +87,7 @@ const CATEGORIES: &[Category] = &[
     Category {
         title: "Power & battery",
         summary: "Idle, locking & battery",
-        description: "Idle time, screen locking and battery care.",
+        description: "Screen locking, idle timeouts and battery settings.",
         icon: glyph::POWER,
     },
     Category {
@@ -119,6 +126,18 @@ const CATEGORIES: &[Category] = &[
         description: "The applications that open links, folders and files.",
         icon: glyph::FILE,
     },
+    Category {
+        title: network_page::TITLE,
+        summary: "Wi-Fi, saved & hidden networks",
+        description: "Join or manage Wi-Fi networks. Changes apply immediately.",
+        icon: glyph::WIFI,
+    },
+    Category {
+        title: notifications_page::TITLE,
+        summary: "Sound settings & mode end times",
+        description: "Switch notification modes in the notification panel.",
+        icon: glyph::BELL,
+    },
 ];
 
 /// The height of the sidebar's list of pages.
@@ -142,8 +161,20 @@ const fn field(
 }
 
 const FIELDS: &[Field] = &[
-    field(0, "theme.accent", "Accent colour", "The start of the focused window's gradient.", Control::Colour),
-    field(0, "theme.accent_end", "Accent end", "Use the same colour for a solid accent.", Control::Colour),
+    field(
+        0,
+        "theme.accent",
+        "Accent colour",
+        "Buttons and switches, and the start of the focused window's border.",
+        Control::Colour,
+    ),
+    field(
+        0,
+        "theme.accent_end",
+        "Second accent colour",
+        "Set both accent colours to the same value for a solid border.",
+        Control::Colour,
+    ),
     field(
         0,
         "theme.font_size",
@@ -163,10 +194,17 @@ const FIELDS: &[Field] = &[
         0,
         "theme.colour_scheme",
         "Application appearance",
-        "The preference sent to applications.",
+        "Tell apps whether you prefer light or dark mode.",
         Control::Choice(&["dark", "light", "default"]),
     ),
     field(0, "theme.frost", "Frosted panels", "Translucent bar, menus and notifications.", Control::Toggle),
+    field(
+        0,
+        "theme.buttons",
+        "Button style",
+        "How primary buttons use the accent colour.",
+        Control::Choice(&["halo", "gradient", "flat"]),
+    ),
     field(
         1,
         "general.gap",
@@ -198,7 +236,7 @@ const FIELDS: &[Field] = &[
     field(
         1,
         "general.share_removed_space",
-        "Redistribute closed windows",
+        "Fill space left by closed windows",
         "Spread the space over the row when a window closes.",
         Control::Toggle,
     ),
@@ -206,7 +244,7 @@ const FIELDS: &[Field] = &[
         1,
         "general.restore_layout",
         "Restore window positions",
-        "Remember positions as apps reopen. Experimental; one output. Does not start apps.",
+        "Restore positions when you reopen apps. Experimental, for one display.",
         Control::Toggle,
     ),
     field(
@@ -225,6 +263,13 @@ const FIELDS: &[Field] = &[
     ),
     field(2, "shell.bar_minimap", "Layout minimap", "A small map of your window tree in the bar.", Control::Toggle),
     field(
+        11,
+        "shell.bar_network",
+        "Network chip",
+        "Show connection status in the bar. Click it to join a network.",
+        Control::Toggle,
+    ),
+    field(
         2,
         "shell.tray_max_icons",
         "Tray slots",
@@ -240,10 +285,59 @@ const FIELDS: &[Field] = &[
         Control::Choice(&["builtin", "none"]),
     ),
     field(
+        notifications_page::PAGE,
+        "notifications.sounds",
+        "Notification sounds",
+        "Default sound set for apps in Sound mode.",
+        Control::Choice(&["vibes", "knock", "breath"]),
+    ),
+    field(
+        notifications_page::PAGE,
+        "notifications.volume",
+        "Volume",
+        "Applies to notifications and timer alarms.",
+        Control::Number(0., 100., 5., "%"),
+    ),
+    field(
+        notifications_page::PAGE,
+        "notifications.alarms_in_silent",
+        "Timer alarms in Silent mode",
+        "Let alarms ring while regular notifications stay quiet.",
+        Control::Toggle,
+    ),
+    field(
+        notifications_page::PAGE,
+        "notifications.morning",
+        "Morning",
+        "End time for the morning option in the mode menu, e.g. 09:00.",
+        Control::Text,
+    ),
+    field(
+        notifications_page::PAGE,
+        "notifications.evening",
+        "Evening",
+        "End time for the evening option in the mode menu, e.g. 18:00.",
+        Control::Text,
+    ),
+    field(
+        notifications_page::PAGE,
+        "notifications.app_sounds",
+        "Per-app sounds",
+        "Choose different sounds or turn them off for individual apps.",
+        Control::Section,
+    ),
+    field(
         2,
-        "shell.doctor",
-        "Doctor",
+        "shell.wizard",
+        "Wizard",
         "The assistant panel opened with Super+/.",
+        Control::Choice(&["builtin", "none"]),
+    ),
+    field(
+        2,
+        "shell.polkit",
+        "Password prompt",
+        "Use Tileception's password prompt for polkit requests or let another agent handle them.",
         Control::Choice(&["builtin", "none"]),
     ),
     field(3, "keyboard.layout", "Keyboard layout", "Choose a layout and variant.", Control::Keyboard),
@@ -270,12 +364,26 @@ const FIELDS: &[Field] = &[
         "Avoid accidental input while using the keyboard.",
         Control::Toggle,
     ),
+    field(
+        3,
+        "touchpad.disable_on_external_mouse",
+        "Ignore touchpad with a mouse",
+        "Turn the touchpad off while an external mouse is plugged in.",
+        Control::Toggle,
+    ),
     field(3, "touchpad.speed", "Pointer speed", "From slower to faster.", Control::Number(-1., 1., 0.1, "")),
     field(
         3,
         "touchpad.follow_fingers",
         "Gestures follow your fingers",
-        "Swipes and pinches move the view as you go; let go early to cancel.",
+        "Swipes and pinches move the view as you go. Let go early to cancel.",
+        Control::Toggle,
+    ),
+    field(
+        3,
+        "pointer.shake_to_find",
+        "Shake to find the pointer",
+        "Shake the mouse to make the pointer grow.",
         Control::Toggle,
     ),
     field(
@@ -303,7 +411,7 @@ const FIELDS: &[Field] = &[
         4,
         "battery.power_saver_at",
         "Power saver at",
-        "Switch profiles at or below this charge.",
+        "Use Power Saver at or below this level while on battery.",
         Control::Number(0., 50., 1., "%"),
     ),
     field(
@@ -317,7 +425,7 @@ const FIELDS: &[Field] = &[
         4,
         "battery.hibernate_at",
         "Hibernate at",
-        "Once per discharge. Zero disables hibernation.",
+        "Hibernate once when the battery drops to this level. Set to 0 to disable.",
         Control::Number(0., 20., 1., "%"),
     ),
     field(4, "battery.alerts", "Low battery alerts", "Notifications at 20, 15 and 10 percent.", Control::Toggle),
@@ -328,12 +436,18 @@ const FIELDS: &[Field] = &[
         "Show connected devices in the notification panel.",
         Control::Toggle,
     ),
-    field(5, "home.devices", "Device file", "Empty uses the standard home-devices.json path.", Control::Text),
+    field(
+        5,
+        "home.devices",
+        "Device file",
+        "Leave empty to use the default home-devices.json path.",
+        Control::Path(&[crate::file_chooser::Pick::File]),
+    ),
     field(
         6,
         "shell.lock",
-        "Locker",
-        "Built-in, off, or an external locker command.",
+        "Lock screen",
+        "Built-in, off, or an external lock screen command.",
         Control::Choice(&["builtin", "none"]),
     ),
     field(
@@ -343,13 +457,20 @@ const FIELDS: &[Field] = &[
         "Optional custom command. {wallpaper} expands to the wallpaper path.",
         Control::Text,
     ),
+    field(
+        6,
+        "lock.notifications",
+        "Notifications when locked",
+        "Choose what the lock screen shows: nothing, a count, app names or full notifications.",
+        Control::Choice(&["none", "count", "apps", "full"]),
+    ),
     field(6, "general.suspend_enabled", "Allow suspend", "Show suspend in the power menu.", Control::Toggle),
     field(6, "general.welcome", "Welcome launcher", "Show the launcher on an empty desktop.", Control::Toggle),
     field(7, "general.autostart", "Autostart commands", "Commands run once when the session starts.", Control::Section),
     field(
         7,
         "general.default_binds",
-        "Default shortcuts",
+        "Built-in shortcuts",
         "Include the built-in bindings; custom shortcuts override them.",
         Control::Toggle,
     ),
@@ -357,7 +478,20 @@ const FIELDS: &[Field] = &[
     field(7, "general.terminal", "Default terminal", "Terminal command used by the desktop.", Control::Text),
     field(7, "launch_args", "Application arguments", "Extra arguments by desktop file name.", Control::Section),
     field(0, "theme.font", "Interface font", "Font family used by built-in panels.", Control::Text),
-    field(0, "theme.wallpaper", "Wallpaper", "Image path. Empty uses the background colour.", Control::Text),
+    field(
+        0,
+        "theme.wallpaper",
+        "Wallpaper",
+        "Image or folder path. Leave empty to use the background colour.",
+        Control::Path(&[crate::file_chooser::Pick::Picture, crate::file_chooser::Pick::Folder]),
+    ),
+    field(
+        0,
+        "theme.wallpaper_interval",
+        "Change wallpaper every",
+        "Applies when you choose a wallpaper folder.",
+        Control::Choice(&["", "15m", "30m", "1h", "3h", "1d"]),
+    ),
     field(
         0,
         "theme.wallpaper_fit",
@@ -423,12 +557,12 @@ const FIELDS: &[Field] = &[
     field(2, "duck.size", "Rubber duck size", "1 is the normal size.", Control::Number(0.5, 4., 0.25, "x")),
     field(3, "keyboard.variant", "Keyboard variant", "XKB variant, such as altgr-intl.", Control::Text),
     field(3, "keyboard.options", "Keyboard options", "XKB options, such as compose:ralt.", Control::Text),
-    field(3, "keyboard.model", "Keyboard model", "Empty uses the default XKB model.", Control::Text),
+    field(3, "keyboard.model", "Keyboard model", "Leave empty to use the default XKB model.", Control::Text),
     field(
         3,
         "touchpad.click_method",
         "Touchpad click method",
-        "Empty uses the device default.",
+        "Leave empty to use the device default.",
         Control::Choice(&["areas", "clickfinger"]),
     ),
     field(
@@ -464,14 +598,14 @@ const FIELDS: &[Field] = &[
         8,
         "outputs",
         "Displays",
-        "Arrange monitors, how the pointer crosses between them, scaling and screen areas.",
+        "Arrange and scale displays. Set screen areas and how the pointer crosses edges.",
         Control::Section,
     ),
     field(
         8,
         "general.stretch_screen_edges",
         "Full-edge pointer crossing",
-        "Map the whole screen edge proportionally onto the neighboring screen.",
+        "Map the whole screen edge proportionally onto the neighboring screen or shared computer.",
         Control::Toggle,
     ),
     field(8, "touchscreens", "Touchscreens", "Choose the display each touchscreen controls.", Control::Section),
@@ -505,14 +639,31 @@ enum Hit {
     HomeLink(usize),
     HomeRefresh,
     HomeCloud(bool),
+    /// A device's history readings: the device's row on the page, and the
+    /// choice of temperature, humidity or both.
+    HomeReadings(usize, usize),
     /// Default apps: an entry's application button, one of its menu's
     /// applications, and showing all file types.
     AppDefault(usize),
     AppChoice(usize, usize),
     AppsAll,
+    /// Network: the Wi-Fi switch, a saved network's auto-join switch and
+    /// Forget, the hidden network's fields and Join, and the editor.
+    NetWifi,
+    /// A network in range: join it, or leave the one Wi-Fi is on.
+    NetVisible(usize),
+    NetAuto(usize),
+    NetForget(usize),
+    NetName,
+    NetPassword,
+    NetReveal,
+    NetJoin,
+    NetEditor,
     Reference,
     AdvancedAppearance,
     ReviewChanges,
+    /// Notifications: hear a family's sound, or stop it.
+    SoundPreview(crate::sound::Family, crate::sound::Clip),
 }
 
 #[derive(Default)]
@@ -558,6 +709,8 @@ pub struct Settings {
     apps_menu: Option<(usize, usize)>,
     /// Defaults chosen and not applied yet, part of the draft.
     apps_pending: Vec<defaults_page::Pending>,
+    /// Network: the hidden network's form.
+    network: network_page::Page,
     /// Smart home: devices were imported, so the page shows them instead of
     /// the setup steps.
     home_ready: bool,
@@ -566,6 +719,9 @@ pub struct Settings {
     home_trouble: bool,
     /// Names and places from the device file, while not connected.
     home_listed: Vec<(String, String)>,
+    /// The devices that report both temperature and humidity, with the
+    /// readings their history shows.
+    home_readings: Vec<home_page::ReadingsChoice>,
     /// The device file keeps cloud access, so its options can change.
     home_cloud_saved: bool,
     needs_reload: bool,
@@ -580,6 +736,10 @@ pub struct Settings {
     /// Full-edge crossing as it was when the Displays screen opened, for its Cancel.
     edges_before: Option<Option<toml::Value>>,
     display_preview: Option<display_preview::Preview>,
+    /// Closing asks what to do with unapplied changes; the focused choice.
+    close_confirm: Option<closing::Choice>,
+    /// The sound being previewed on the Notifications page, since when.
+    sound_preview: Option<(crate::sound::Family, crate::sound::Clip, std::time::Instant)>,
 }
 
 fn values(file: &ConfigFile) -> Result<Vec<Option<toml::Value>>, String> {
@@ -625,10 +785,19 @@ fn show(value: Option<&toml::Value>) -> String {
 /// empty group open the page without a heading.
 fn group(key: &str) -> &'static str {
     match key {
-        "shell.bar" | "shell.bar_position" | "shell.bar_minimap" | "shell.tray_max_icons" => "Bar",
-        "shell.launcher" | "shell.notifications" | "shell.doctor" | "shell.power_menu" | "duck.size" => "Panels",
+        "shell.bar" | "shell.bar_position" | "shell.bar_minimap" | "shell.bar_network" | "shell.tray_max_icons" => {
+            "Bar"
+        }
+        "shell.launcher"
+        | "shell.notifications"
+        | "shell.wizard"
+        | "shell.polkit"
+        | "shell.power_menu"
+        | "duck.size" => "Panels",
+        "notifications.morning" | "notifications.evening" => "Mode end times",
+        key if key.starts_with("notifications.") => "Sounds",
         "shell.media" => "Media keys",
-        "shell.lock" | "general.lock_command" => "Lock screen",
+        "shell.lock" | "general.lock_command" | "lock.notifications" => "Lock screen",
         "general.suspend_enabled" | "general.welcome" | "greeter.share" => "Session",
         "general.default_binds" | "binds" => "Shortcuts",
         "general.autostart" | "general.terminal" | "launch_args" => "Applications",
@@ -638,6 +807,7 @@ fn group(key: &str) -> &'static str {
         key if key.starts_with("media.") => "Media keys",
         key if key.starts_with("keyboard.") => "Keyboard",
         key if key.starts_with("touchpad.") => "Touchpad",
+        key if key.starts_with("pointer.") => "Pointer",
         key if key.starts_with("idle.") => "Idle",
         key if key.starts_with("battery.") => "Battery",
         _ => "",
@@ -648,9 +818,12 @@ const GROUPS: &[&str] = &[
     "",
     "Bar",
     "Panels",
+    "Mode end times",
+    "Sounds",
     "Media keys",
     "Keyboard",
     "Touchpad",
+    "Pointer",
     "Idle",
     "Battery",
     "Lock screen",
@@ -666,8 +839,18 @@ const GROUPS: &[&str] = &[
 fn choice_label(key: &str, value: &str) -> String {
     match (key, value) {
         (_, "builtin") => "Built-in".into(),
+        ("lock.notifications", "none") => "Nothing".into(),
+        ("lock.notifications", "count") => "Count only".into(),
+        ("lock.notifications", "apps") => "App names".into(),
+        ("lock.notifications", "full") => "Full content".into(),
         (_, "none") => "Off".into(),
         ("theme.colour_scheme", "default") => "Each app decides".into(),
+        ("theme.wallpaper_interval", "") => "Once per session".into(),
+        ("theme.wallpaper_interval", "15m") => "Every 15 minutes".into(),
+        ("theme.wallpaper_interval", "30m") => "Every 30 minutes".into(),
+        ("theme.wallpaper_interval", "1h") => "Every hour".into(),
+        ("theme.wallpaper_interval", "3h") => "Every 3 hours".into(),
+        ("theme.wallpaper_interval", "1d") => "Every day".into(),
         (_, "center") => "Centre".into(),
         (_, "areas") => "Click areas".into(),
         (_, "clickfinger") => "Finger count".into(),
@@ -739,6 +922,10 @@ struct Frame {
     home: Option<home_page::HomeFrame>,
     /// The Default apps page's rows.
     apps: Option<defaults_page::AppsFrame>,
+    /// The Network page's cards.
+    network: Option<network_page::NetworkFrame>,
+    /// The Notifications page's family cards.
+    sounds: Option<notifications_page::SoundsFrame>,
     /// The battery colour thresholds, under their row on Power & battery.
     levels: Vec<(Rect, usize)>,
     max_scroll: f64,
@@ -753,7 +940,7 @@ fn viewport(frame: &Frame) -> Rect {
     )
 }
 
-fn intersect(left: Rect, right: Rect) -> Option<Rect> {
+pub(crate) fn intersect(left: Rect, right: Rect) -> Option<Rect> {
     let start_x = left.x.max(right.x);
     let start_y = left.y.max(right.y);
     let end_x = left.right().min(right.right());
@@ -795,6 +982,56 @@ fn level_parts(row: Rect) -> LevelParts {
     }
 }
 
+/// How the message about mistakes in config.toml starts.
+const PROBLEMS: &str = "Fix config.toml before applying";
+
+/// Why changes wait: config.toml is not TOML at all. A parse error runs
+/// over several lines, pointing at the spot; its first says enough.
+fn unreadable_message(error: &str) -> String {
+    let first = error.lines().next().unwrap_or(error).trim_end_matches(':');
+    format!("{PROBLEMS} (Edit config.toml): {first}")
+}
+
+/// Why changes wait: what is wrong in config.toml.
+fn problems_message(problems: &[crate::config::Problem]) -> String {
+    format!("{PROBLEMS} (Edit config.toml): {}", crate::config::describe(problems))
+}
+
+/// What a path field's dropdown offers: the file chooser for each kind of
+/// path, then typing one.
+fn path_options(picks: &[crate::file_chooser::Pick]) -> Vec<String> {
+    use crate::file_chooser::Pick;
+    let mut options: Vec<String> = picks
+        .iter()
+        .map(|pick| match pick {
+            Pick::Picture => "Choose a picture...",
+            Pick::Folder => "Choose a folder...",
+            Pick::File => "Choose a file...",
+        })
+        .map(String::from)
+        .collect();
+    options.push("Type a path...".into());
+    options
+}
+
+/// A path as wide as `width` allows, leaving out the middle so the file
+/// name stays: `~/Pictures/.../sea.png`.
+fn elide_path(painter: &Painter, path: &str, width: f64, style: Style) -> String {
+    if painter.measure(path, f64::MAX, style).0 <= width {
+        return path.to_string();
+    }
+    let (head, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let mut keep: Vec<char> = head.chars().collect();
+    while !keep.is_empty() {
+        keep.pop();
+        let text = format!("{}.../{name}", keep.iter().collect::<String>());
+        if painter.measure(&text, f64::MAX, style).0 <= width {
+            return text;
+        }
+    }
+    format!(".../{name}")
+}
+
 fn custom_command(index: usize) -> bool {
     matches!(
         FIELDS[index].key,
@@ -823,6 +1060,9 @@ fn config_line_keys(lines: &[String]) -> Vec<String> {
 
 impl Settings {
     fn options(&self, index: usize) -> Vec<String> {
+        if let Control::Path(picks) = FIELDS[index].control {
+            return path_options(picks);
+        }
         let Control::Choice(choices) = FIELDS[index].control else { return Vec::new() };
         let mut options: Vec<String> = choices.iter().map(|choice| (*choice).into()).collect();
         if FIELDS[index].key == "touchpad.click_method" {
@@ -953,13 +1193,43 @@ impl Settings {
     fn flag(&self, key: &str) -> bool {
         self.value(key).and_then(toml::Value::as_bool).unwrap_or(false)
     }
+
+    /// Whether the message reports mistakes in config.toml.
+    fn problems_shown(&self) -> bool {
+        self.error && self.message.starts_with(PROBLEMS)
+    }
+
+    /// Reports the mistakes in config.toml, or, when it has none, takes away
+    /// a report of earlier ones: a fixed file no longer holds Apply back.
+    fn show_problems(&mut self, problems: &[crate::config::Problem]) {
+        if !problems.is_empty() {
+            self.message = problems_message(problems);
+            self.error = true;
+        } else if self.problems_shown() {
+            self.message.clear();
+            self.error = false;
+        }
+    }
 }
 
 impl Tileception {
     fn settings_load(&mut self) -> Result<(), String> {
         let text = crate::config_edit::panel_text()?;
-        let config = crate::config::Config::parse(&text)?;
-        let before = values(&config.file)?;
+        // Mistakes in the file still open Settings, with what loaded; Apply
+        // waits until they are fixed (see `settings_document`). A file that
+        // is not TOML at all opens too, with the settings running now, to be
+        // repaired in the config.toml editor.
+        let before = match crate::config::Config::parse_lenient(&text) {
+            Ok((config, problems)) => {
+                self.settings.show_problems(&problems);
+                values(&config.file)?
+            }
+            Err(error) => {
+                self.settings.message = unreadable_message(&error);
+                self.settings.error = true;
+                values(&self.config.file)?
+            }
+        };
         let defaults = values(&ConfigFile::default())?;
         self.settings.draft = before.clone();
         self.settings.before = before;
@@ -971,15 +1241,47 @@ impl Tileception {
     }
 
     fn settings_document(&self) -> Result<String, String> {
-        let config = crate::config::Config::parse(&self.settings.document_draft)?;
-        let current = values(&config.file)?;
-        let changes: Vec<_> = FIELDS
+        let problems = crate::config::Config::parse_lenient(&self.settings.document_draft)?.1;
+        if !problems.is_empty() {
+            return Err(problems_message(&problems));
+        }
+        let document = self.settings_document_as_is()?;
+        crate::config::Config::parse(&document)?;
+        Ok(document)
+    }
+
+    /// The whole file as the draft has it, mistakes and all: what the
+    /// config.toml editor shows, so that they can be fixed there.
+    fn settings_document_as_is(&self) -> Result<String, String> {
+        crate::config_edit::overlay_text(&self.settings.document_draft, &self.settings_pending_changes()?)
+    }
+
+    /// The settings changed with their controls but not yet in the draft
+    /// file, as (key, value).
+    pub(super) fn settings_pending_changes(&self) -> Result<Vec<(&'static str, Option<toml::Value>)>, String> {
+        // A draft that is not TOML: the controls show the settings running
+        // now, so their changes are what differs from those.
+        let current = match crate::config::Config::parse_lenient(&self.settings.document_draft) {
+            Ok((config, _)) => values(&config.file)?,
+            Err(_) => self.settings.before.clone(),
+        };
+        Ok(FIELDS
             .iter()
             .enumerate()
             .filter(|(index, _)| current[*index] != self.settings.draft[*index])
             .map(|(index, field)| (field.key, self.settings.draft[index].clone()))
-            .collect();
-        crate::config_edit::draft_text(&self.settings.document_draft, &changes)
+            .collect())
+    }
+
+    /// What the config.toml editor shows: the file with the controls'
+    /// changes laid over it, or, when the file is too broken for them to
+    /// go in (`theme = 5` under a changed `theme.radius`), the file as it is,
+    /// with `true`: the changes are laid over the repaired file afterwards.
+    pub(super) fn settings_editor_document(&self) -> (String, bool) {
+        match self.settings_document_as_is() {
+            Ok(document) => (document, false),
+            Err(_) => (self.settings.document_draft.clone(), true),
+        }
     }
 
     fn settings_after_save(&mut self) -> Result<(), String> {
@@ -1019,8 +1321,6 @@ impl Tileception {
             .collect()
     }
 
-    /// Opens Settings in a floating window on the Desktop, or closes it.
-    /// Drafts are kept while it is closed.
     /// Opens Settings on the page with this title, as plugins ask.
     pub fn open_settings_named(&mut self, title: &str) {
         match CATEGORIES.iter().position(|category| category.title.eq_ignore_ascii_case(title.trim())) {
@@ -1037,7 +1337,7 @@ impl Tileception {
         if !self.settings.open {
             return;
         }
-        self.notifications.open = false;
+        self.close_notifications();
         self.settings.page = Some(page);
         self.settings.query.clear();
         self.settings.search_input.clear();
@@ -1046,25 +1346,19 @@ impl Tileception {
         self.schedule_render();
     }
 
+    /// Opens Settings in a floating window on the Desktop, or closes it,
+    /// asking first about unapplied changes. It opens on config.toml as it is
+    /// now: closing keeps no draft.
     pub fn toggle_settings(&mut self) {
         self.section_cancel_recording();
         if self.is_locked() {
             return;
         }
         if self.settings.open {
-            self.close_settings();
+            self.request_close_settings();
             return;
         }
-        if (self.settings.before.is_empty() || self.settings.changed() == 0)
-            && self.settings.editor.is_none()
-            && self.settings.editing.is_none()
-            && self.settings.parked_editors.is_empty()
-            && self.settings.connect.as_ref().is_none_or(|form| !form.busy())
-            && self.settings.section.is_none()
-            && self.settings.parked_sections.is_empty()
-            && self.settings.keymap.is_none()
-            && let Err(error) = self.settings_load()
-        {
+        if let Err(error) = self.settings_load() {
             tracing::warn!("could not open Settings: {error}");
             return;
         }
@@ -1073,13 +1367,13 @@ impl Tileception {
         self.power_menu = None;
         self.close_tray();
         self.close_launcher();
-        self.notifications.open = false;
+        self.close_notifications();
         if !self.settings.error {
             self.settings.message.clear();
         }
         self.settings.size = settings_size(self.world.screen());
         self.open_settings_page_section();
-        match client::Client::start(self) {
+        match client::Client::start(self, client::Kind::Settings) {
             Ok(client) => self.settings.client = Some(client),
             Err(error) => {
                 self.settings.open = false;
@@ -1109,6 +1403,9 @@ impl Tileception {
         let (width, height) = (width.min(screen.w), height.min(screen.h));
         let fitted = Rect::new(screen.x + (screen.w - width) / 2., screen.y + (screen.h - height) / 2., width, height);
         self.world.set_float_rect(window, fitted);
+        // Draw at the new size from now on, rather than old-sized frames
+        // until the window confirms it.
+        self.settings.size = (width, height);
         self.settings.dropdown = None;
         self.settings.colour = None;
         self.apply_layout();
@@ -1118,10 +1415,12 @@ impl Tileception {
         self.schedule_render();
     }
 
-    /// Takes the Settings window away, wherever it is; the draft stays.
+    /// Takes the Settings window away, wherever it is, without asking, and
+    /// drops what was not applied. `request_close_settings` asks first.
     pub(crate) fn close_settings(&mut self) {
         self.settings_revert_displays();
         self.settings_release();
+        self.section_cancel_recording();
         self.settings.open = false;
         if let Some(client) = self.settings.client.take() {
             self.loop_handle.remove(client.source);
@@ -1131,7 +1430,31 @@ impl Tileception {
         self.settings.focus = None;
         self.settings.colour = None;
         self.settings.dropdown = None;
+        self.settings_drop_draft();
         self.schedule_render();
+    }
+
+    /// Forgets unapplied changes and every screen, editor and picker that
+    /// holds some. A smart-home import that is still running carries on and
+    /// finishes in the background.
+    fn settings_drop_draft(&mut self) {
+        let settings = &mut self.settings;
+        settings.close_confirm = None;
+        settings.editing = None;
+        settings.editor = None;
+        settings.parked_editors.clear();
+        settings.section = None;
+        settings.parked_sections.clear();
+        settings.keymap = None;
+        settings.edges_before = None;
+        settings.level_drag = None;
+        settings.needs_reload = false;
+        settings.draft.clone_from(&settings.before);
+        settings.document_draft.clone_from(&settings.document_before);
+        if settings.connect.as_ref().is_none_or(|form| !form.busy()) {
+            settings.connect = None;
+        }
+        self.settings_discard_apps();
     }
 
     pub(crate) fn is_settings_window(&self, window: WindowId) -> bool {
@@ -1205,6 +1528,7 @@ impl Tileception {
                 self.settings.pressed = None;
             }
             client::Event::Button(pressed) => self.settings_pointer_button(pressed),
+            client::Event::MiddleClick => self.settings_middle_click(),
             client::Event::Scroll(amount) => self.settings_scroll(amount),
             client::Event::Key { sym, mods, pressed, code } => {
                 if pressed {
@@ -1224,6 +1548,8 @@ impl Tileception {
                 self.settings_release();
                 self.section_cancel_recording();
             }
+            client::Event::CloseRequested => self.request_close_settings(),
+            // The window is gone, so there is nowhere left to ask.
             client::Event::Closed => self.close_settings(),
         }
         self.settings_update_cursor();
@@ -1255,42 +1581,13 @@ impl Tileception {
         }
     }
 
-    /// Fill the client's shared-memory buffer. The scene then displays its
-    /// wl_surface normally, including in captures, previews and Overview.
+    /// Draws Settings' next frame through its client, which shows it like
+    /// any other window, including in captures, previews and Overview.
     fn render_settings_client(&self, renderer: &mut GlesRenderer) {
-        use smithay::{
-            backend::{
-                allocator::Fourcc,
-                renderer::{Bind, Offscreen, damage::OutputDamageTracker, gles::GlesTexture},
-            },
-            utils::{Rectangle, Transform},
-        };
         let Some(client) = &self.settings.client else { return };
-        if !client.needs_frame(self.scale) {
-            return;
-        }
-        let logical = (self.settings.size.0 as i32, self.settings.size.1 as i32);
-        let size =
-            ((self.settings.size.0 * self.scale).round() as i32, (self.settings.size.1 * self.scale).round() as i32);
-        let result = (|| -> Result<Vec<u8>, String> {
-            let elements = self.settings_elements(renderer);
-            let mut texture: GlesTexture =
-                renderer.create_buffer(Fourcc::Abgr8888, size.into()).map_err(|error| error.to_string())?;
-            {
-                let mut target = renderer.bind(&mut texture).map_err(|error| error.to_string())?;
-                // The elements are in physical pixels already, as on outputs.
-                let mut damage = OutputDamageTracker::new(size, 1.0, Transform::Normal);
-                let result = damage
-                    .render_output(renderer, &mut target, 0, &elements, self.theme.background.0)
-                    .map_err(|error| format!("{error:?}"))?;
-                result.sync.wait().map_err(|error| format!("{error:?}"))?;
-            }
-            crate::capture::read_region(renderer, &texture, Rectangle::from_size(size.into()))
-        })();
-        match result {
-            Ok(pixels) => client.frame(client::Frame { pixels, width: size.0, height: size.1, logical }),
-            Err(error) => tracing::warn!("could not draw Settings client: {error}"),
-        }
+        self.render_client_window(renderer, client, self.settings.size, |state, renderer| {
+            state.settings_elements(renderer)
+        });
     }
 
     fn settings_frame(&self) -> Frame {
@@ -1340,7 +1637,9 @@ impl Tileception {
             groups: Vec::new(),
             advanced: None,
             home: None,
+            sounds: None,
             apps: None,
+            network: None,
             levels: Vec::new(),
             max_scroll: 0.,
         };
@@ -1350,38 +1649,8 @@ impl Tileception {
             frame.config = Some(Rect::new(content.x, body.bottom() - config_height - 12., content.w, config_height));
         }
         if self.settings.page.is_none() && self.settings.query.is_empty() {
-            let gap = 12.;
-            let col = (content.w - gap * 2.) / 3.;
             let top = frame.top;
-            let row = ((content.h - header - 40.) / 4.).clamp(150., 176.);
-            let short = (row * 0.85).max(150.);
-            let mut rects = [
-                Rect::new(content.x, top, col, row * 2. + gap),
-                Rect::new(content.x + col + gap, top, col, row),
-                Rect::new(content.x + 2. * (col + gap), top, col, row),
-                Rect::new(content.x + col + gap, top + row + gap, col * 2. + gap, row),
-                Rect::new(content.x, top + 2. * (row + gap), col, short),
-                Rect::new(content.x + col + gap, top + 2. * (row + gap), col, short),
-                Rect::new(content.x + 2. * (col + gap), top + 2. * (row + gap), col, short),
-                Rect::new(content.x, top + 2. * (row + gap) + short + gap, col * 2. + gap, 150.),
-                Rect::new(content.x + 2. * (col + gap), top + 2. * (row + gap) + short + gap, col, 150.),
-                Rect::new(content.x, top + 2. * (row + gap) + short + 162., content.w, 150.),
-            ];
-            if content.w < 700. {
-                let half = (content.w - gap) / 2.;
-                rects = [
-                    Rect::new(content.x, top, content.w, 300.),
-                    Rect::new(content.x, top + 312., half, 150.),
-                    Rect::new(content.x + half + gap, top + 312., half, 150.),
-                    Rect::new(content.x, top + 474., content.w, 150.),
-                    Rect::new(content.x, top + 636., half, 150.),
-                    Rect::new(content.x + half + gap, top + 636., half, 150.),
-                    Rect::new(content.x, top + 798., half, 150.),
-                    Rect::new(content.x + half + gap, top + 798., half, 150.),
-                    Rect::new(content.x, top + 960., content.w, 150.),
-                    Rect::new(content.x, top + 1122., content.w, 150.),
-                ];
-            }
+            let rects = overview::cards((content.x, top), content.w, content.h - header);
             let bottom = rects.iter().map(Rect::bottom).reduce(f64::max).unwrap_or(top);
             frame.max_scroll = (bottom - body.bottom() + 20.).max(0.);
             for (index, mut rect) in rects.into_iter().enumerate() {
@@ -1467,6 +1736,18 @@ impl Tileception {
                 offset += 24. + apps.height + 20.;
                 frame.apps = Some(apps);
             }
+            if self.settings.page == Some(network_page::network_page()) && self.settings.query.is_empty() {
+                let gap = if rows.is_empty() { 0. } else { 20. };
+                let network = self.settings_network_layout(content.x, offset + gap, row_width);
+                offset += gap + network.height + 20.;
+                frame.network = Some(network);
+            }
+            if self.settings.page == Some(notifications_page::PAGE) && self.settings.query.is_empty() {
+                let gap = if rows.is_empty() { 0. } else { 20. };
+                let sounds = self.settings_sounds_layout(content.x, offset + gap, row_width);
+                offset += gap + sounds.height + 20.;
+                frame.sounds = Some(sounds);
+            }
             frame.max_scroll = (offset - viewport(&frame).h + 20.).max(0.);
             let scroll = self.settings.scroll.min(frame.max_scroll);
             let shift = scroll_top - scroll;
@@ -1478,6 +1759,12 @@ impl Tileception {
             }
             if let Some(apps) = &mut frame.apps {
                 apps.shift(shift);
+            }
+            if let Some(network) = &mut frame.network {
+                network.shift(shift);
+            }
+            if let Some(sounds) = &mut frame.sounds {
+                sounds.shift(shift);
             }
             let area = viewport(&frame);
             if let Some(top) = advanced_at {
@@ -1541,6 +1828,23 @@ impl Tileception {
                 }
                 frame.hits.extend(hits);
             }
+            if let Some(sounds) = &frame.sounds {
+                let hits: Vec<_> = sounds
+                    .buttons
+                    .iter()
+                    .filter(|(rect, _)| rect.y >= area.y && rect.bottom() <= area.bottom())
+                    .copied()
+                    .collect();
+                frame.hits.extend(hits);
+            }
+            if let Some(network) = &frame.network {
+                let hits: Vec<_> = network
+                    .hits()
+                    .into_iter()
+                    .filter(|(rect, _)| rect.y >= area.y && rect.bottom() <= area.bottom())
+                    .collect();
+                frame.hits.extend(hits);
+            }
         }
         if let Some((index, _)) = self.settings.dropdown {
             for (position, rect) in self.settings_dropdown_rects(&frame, index).into_iter().enumerate() {
@@ -1557,7 +1861,7 @@ impl Tileception {
     }
 
     pub fn settings_scroll(&mut self, amount: f64) {
-        if self.settings.display_preview.is_some() {
+        if self.settings.display_preview.is_some() || self.settings.close_confirm.is_some() {
             return;
         }
         self.settings.pressed = None;
@@ -1614,16 +1918,7 @@ impl Tileception {
         if let Hit::Field(index) = hit
             && self.settings.editing == Some(index)
         {
-            let inset = if matches!(FIELDS[index].control, Control::Colour) { 34. } else { 10. };
-            let cursor = self.text.borrow_mut().field_hit(
-                &self.settings.input.text,
-                &self.theme.font,
-                11.,
-                (rect.w - inset - 8.) as f32,
-                self.settings.input.cursor,
-                (point.x - rect.x - inset).max(0.) as f32,
-            );
-            self.settings.input.move_to(cursor, false);
+            // The press that got here places the caret, as `settings_text_caret`.
             self.schedule_render();
             return;
         }
@@ -1681,7 +1976,9 @@ impl Tileception {
 
     pub fn settings_release(&mut self) {
         self.settings.pressed = None;
-        self.settings.text_drag = false;
+        if std::mem::take(&mut self.settings.text_drag) {
+            self.offer_primary(self.settings_selected_text());
+        }
         if let Some(picker) = &mut self.settings.colour {
             picker.drag = None;
         }
@@ -1690,7 +1987,7 @@ impl Tileception {
         self.settings.level_drag = None;
     }
 
-    fn settings_finish_edit(&mut self) -> bool {
+    pub(super) fn settings_finish_edit(&mut self) -> bool {
         let Some(index) = self.settings.editing else { return true };
         let text = self.settings.input.text.trim();
         if matches!(FIELDS[index].control, Control::Colour) && Colour::parse(text).is_err() {
@@ -1699,7 +1996,8 @@ impl Tileception {
             return false;
         }
         self.settings.draft[index] =
-            if matches!(FIELDS[index].control, Control::Text | Control::Keyboard) && text.is_empty() {
+            if matches!(FIELDS[index].control, Control::Text | Control::Path(_) | Control::Keyboard) && text.is_empty()
+            {
                 None
             } else {
                 Some(toml::Value::String(text.into()))
@@ -1710,8 +2008,61 @@ impl Tileception {
         true
     }
 
+    /// Starts typing in a field, with its draft as the text.
+    fn settings_edit_text(&mut self, index: usize) {
+        let text = self.settings.draft[index].as_ref().and_then(toml::Value::as_str).unwrap_or("").to_string();
+        self.settings.input = crate::text_input::TextInput::new(text);
+        self.settings.editor_epoch = self.settings.editor_epoch.wrapping_add(1);
+        self.settings.editing = Some(index);
+    }
+
+    /// Opens the file chooser for a path field, starting where its draft
+    /// points, and puts what is chosen in the draft.
+    fn settings_choose_path(&mut self, index: usize, pick: crate::file_chooser::Pick) {
+        use crate::file_chooser::Pick;
+        let current =
+            self.settings.draft[index].as_ref().and_then(toml::Value::as_str).map(crate::wallpaper::expand_home);
+        let folder = current
+            .and_then(|path| if path.is_dir() { Some(path) } else { path.parent().map(std::path::Path::to_path_buf) })
+            .filter(|folder| folder.is_dir())
+            .or_else(|| {
+                let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+                Some(if pick == Pick::File { home } else { home.join("Pictures") }).filter(|folder| folder.is_dir())
+            });
+        let title = match pick {
+            Pick::Picture => "Choose a wallpaper",
+            Pick::Folder => "Choose a wallpaper folder",
+            Pick::File => "Choose a file",
+        };
+        self.settings.message = "Waiting for the file chooser...".into();
+        self.settings.error = false;
+        self.choose_file(title, pick, folder, move |state, chosen| {
+            if !state.settings.open {
+                return;
+            }
+            match chosen {
+                Ok(Some(path)) => {
+                    if state.settings.editing == Some(index) {
+                        state.settings.editing = None;
+                    }
+                    state.settings.draft[index] = Some(toml::Value::String(crate::file_chooser::tilde(&path)));
+                    state.settings.message.clear();
+                }
+                Ok(None) => state.settings.message.clear(),
+                Err(error) => {
+                    state.settings.message =
+                        format!("Could not open the file chooser: {error}. Choose Type a path instead.");
+                    state.settings.error = true;
+                }
+            }
+            state.invalidate_settings_client();
+            state.schedule_render();
+        });
+    }
+
     fn settings_activate(&mut self, hit: Hit, position: Option<f64>) {
         self.settings_connect_release();
+        self.settings_network_release(hit);
         if hit == Hit::Discard {
             self.settings.editing = None;
         } else if !self.settings_finish_edit() {
@@ -1725,14 +2076,10 @@ impl Tileception {
             self.settings.apps_menu = None;
         }
         match hit {
-            Hit::Close => self.toggle_settings(),
+            Hit::Close => self.request_close_settings(),
             Hit::Search => {
                 if self.settings.search_input.text != self.settings.query {
-                    self.settings.search_input = crate::text_input::TextInput {
-                        text: self.settings.query.clone(),
-                        cursor: self.settings.query.len(),
-                        anchor: None,
-                    };
+                    self.settings.search_input = crate::text_input::TextInput::new(self.settings.query.clone());
                 }
             }
             Hit::EditDocument => self.open_settings_editor(None, false),
@@ -1773,10 +2120,30 @@ impl Tileception {
                 self.settings_choose_app(entry, choice);
                 self.settings.focus = Some(Hit::AppDefault(entry));
             }
+            Hit::SoundPreview(family, clip) => self.settings_preview_sound(family, clip),
             Hit::AppsAll => {
                 self.settings.apps_all = !self.settings.apps_all;
                 self.settings_load_apps();
             }
+            Hit::NetWifi
+            | Hit::NetVisible(_)
+            | Hit::NetAuto(_)
+            | Hit::NetForget(_)
+            | Hit::NetName
+            | Hit::NetPassword
+            | Hit::NetReveal
+            | Hit::NetJoin
+            | Hit::NetEditor => self.settings_network_activate(hit),
+            Hit::HomeReadings(row, choice) => match self.settings_home_choose_readings(row, choice) {
+                Ok(message) => {
+                    self.settings.message = message;
+                    self.settings.error = false;
+                }
+                Err(error) => {
+                    self.settings.message = error;
+                    self.settings.error = true;
+                }
+            },
             Hit::HomeCloud(sensors) => match self.settings_home_cloud(sensors) {
                 Ok(()) => {
                     self.settings.message = self.settings_home_cloud_label(sensors);
@@ -1791,13 +2158,14 @@ impl Tileception {
             Hit::Option(index, position) => {
                 let options = self.settings.options(index);
                 if let Some(option) = options.get(position) {
-                    if custom_command(index) && position + 1 == options.len() {
-                        let text =
-                            self.settings.draft[index].as_ref().and_then(toml::Value::as_str).unwrap_or("").to_string();
-                        self.settings.input = crate::text_input::TextInput { cursor: text.len(), text, anchor: None };
-                        self.settings.editor_epoch = self.settings.editor_epoch.wrapping_add(1);
-                        self.settings.editing = Some(index);
-                    } else if FIELDS[index].key == "touchpad.click_method" && position == 0 {
+                    if let Control::Path(picks) = FIELDS[index].control {
+                        match picks.get(position) {
+                            Some(pick) => self.settings_choose_path(index, *pick),
+                            None => self.settings_edit_text(index),
+                        }
+                    } else if custom_command(index) && position + 1 == options.len() {
+                        self.settings_edit_text(index);
+                    } else if FIELDS[index].key == "touchpad.click_method" && position == 0 || option.is_empty() {
                         self.settings.draft[index] = None;
                     } else {
                         self.settings.draft[index] = Some(toml::Value::String(option.clone()));
@@ -1824,6 +2192,8 @@ impl Tileception {
                 self.settings.parked_editors.clear();
                 self.settings_discard_apps();
                 match self.settings_load() {
+                    // The file still has mistakes: that stays the message.
+                    Ok(()) if self.settings.problems_shown() => self.settings.focus = None,
                     Ok(()) => {
                         self.settings.message = "Draft discarded. Loaded current desktop settings.".into();
                         self.settings.error = false;
@@ -1838,14 +2208,20 @@ impl Tileception {
             Hit::Apply => {
                 if !self.settings.parked_sections.is_empty() {
                     self.settings.section = Some(self.settings.parked_sections.remove(0));
-                    self.settings.message = "Finish the saved screen draft before applying.".into();
+                    // A warning shown stays: it still holds.
+                    if !self.settings.error {
+                        self.settings.message = "Finish the saved screen draft before applying.".into();
+                    }
                     self.schedule_render();
                     return;
                 }
                 if !self.settings.parked_editors.is_empty() {
                     self.settings.editor = Some(self.settings.parked_editors.remove(0));
                     self.settings.editor_epoch = self.settings.editor_epoch.wrapping_add(1);
-                    self.settings.message = "Finish the saved editor draft before applying.".into();
+                    // A warning shown stays: it still holds.
+                    if !self.settings.error {
+                        self.settings.message = "Finish the saved editor draft before applying.".into();
+                    }
                     self.schedule_render();
                     return;
                 }
@@ -1873,6 +2249,8 @@ impl Tileception {
                         return;
                     }
                 }
+                // That read the draft of config.toml, so it has no mistakes now.
+                self.settings.show_problems(&[]);
                 let changes: Vec<_> = FIELDS
                     .iter()
                     .enumerate()
@@ -1992,6 +2370,11 @@ impl Tileception {
                 let value = self.settings.draft[index].as_ref();
                 let next = match FIELDS[index].control {
                     Control::Toggle => toml::Value::Boolean(!value.and_then(toml::Value::as_bool).unwrap_or(false)),
+                    Control::Path(_) => {
+                        self.settings.dropdown = Some((index, 0));
+                        self.schedule_render();
+                        return;
+                    }
                     Control::Choice(_) => {
                         let options = self.settings.options(index);
                         let current = value.and_then(toml::Value::as_str).unwrap_or("");
@@ -2025,10 +2408,7 @@ impl Tileception {
                         }
                     }
                     Control::Text | Control::Colour => {
-                        let text = value.and_then(toml::Value::as_str).unwrap_or("").to_string();
-                        self.settings.input = crate::text_input::TextInput { cursor: text.len(), text, anchor: None };
-                        self.settings.editor_epoch = self.settings.editor_epoch.wrapping_add(1);
-                        self.settings.editing = Some(index);
+                        self.settings_edit_text(index);
                         self.schedule_render();
                         return;
                     }
@@ -2040,13 +2420,17 @@ impl Tileception {
     }
 
     pub fn settings_key(&mut self, sym: u32, mods: Mods) {
+        // The keypad's Enter is Enter everywhere in Settings.
+        let sym = if sym == keysyms::KEY_KP_Enter { keysyms::KEY_Return } else { sym };
         self.settings.pressed = None;
         self.invalidate_settings_client();
-        if self.settings_display_preview_key(sym, mods) {
+        if self.settings_close_key(sym, mods) || self.settings_display_preview_key(sym, mods) {
             return;
         }
-        let page_navigation =
-            self.settings.editor.is_none() && !self.settings_connect_typing() && self.settings.keymap.is_none();
+        let page_navigation = self.settings.editor.is_none()
+            && !self.settings_connect_typing()
+            && !self.settings_network_typing()
+            && self.settings.keymap.is_none();
         if !page_navigation && mods.alt && sym == keysyms::KEY_Up {
             self.settings_key(keysyms::KEY_Escape, Mods::default());
             return;
@@ -2089,6 +2473,9 @@ impl Tileception {
             return;
         }
         if self.settings_connect_key(sym, mods) {
+            return;
+        }
+        if self.settings_network_key(sym, mods) {
             return;
         }
         if self.settings.editor.is_some() {
@@ -2136,7 +2523,7 @@ impl Tileception {
                 self.settings.search_input.clear();
                 self.settings.scroll = 0.;
             } else {
-                self.toggle_settings();
+                self.request_close_settings();
             }
         } else if mods.ctrl && matches!(sym, keysyms::KEY_f | keysyms::KEY_F) {
             if self.settings_finish_edit() {
@@ -2178,24 +2565,11 @@ impl Tileception {
             if sym == keysyms::KEY_Return {
                 self.settings_finish_edit();
             } else if self.settings.editing.is_some() {
-                if mods.ctrl && matches!(sym, keysyms::KEY_c | keysyms::KEY_C | keysyms::KEY_x | keysyms::KEY_X) {
-                    let text = self.settings.input.text[self.settings.input.selection()].to_string();
-                    self.copy_text(text);
-                    if matches!(sym, keysyms::KEY_x | keysyms::KEY_X) {
-                        self.settings.input.delete(false, false);
-                    }
-                } else {
-                    sections::edit_key(&mut self.settings.input, &mut self.settings.compose, sym, mods);
-                }
+                let key = self.settings.input.key(&mut self.settings.compose, sym, mods);
+                self.field_clipboard(key.clipboard, crate::launcher::Paste::Settings(self.settings.editor_epoch));
             } else {
-                if mods.ctrl && matches!(sym, keysyms::KEY_c | keysyms::KEY_C | keysyms::KEY_x | keysyms::KEY_X) {
-                    self.copy_text(self.settings.search_input.text[self.settings.search_input.selection()].to_string());
-                    if matches!(sym, keysyms::KEY_x | keysyms::KEY_X) {
-                        self.settings.search_input.delete(false, false);
-                    }
-                } else {
-                    sections::edit_key(&mut self.settings.search_input, &mut self.settings.compose, sym, mods);
-                }
+                let key = self.settings.search_input.key(&mut self.settings.compose, sym, mods);
+                self.field_clipboard(key.clipboard, crate::launcher::Paste::Settings(self.settings.editor_epoch));
                 self.settings.query.clone_from(&self.settings.search_input.text);
                 self.settings.scroll = 0.;
             }
@@ -2275,7 +2649,7 @@ impl Tileception {
                 count => format!("{count} settings match \"{}\".", state.query),
             }
         } else if state.page == Some(5) && !state.home_ready {
-            "Not set up yet: follow the three steps below.".into()
+            "Follow the steps below to connect your devices.".into()
         } else if state.page == Some(5) {
             self.settings_home_status()
         } else {
@@ -2313,6 +2687,12 @@ impl Tileception {
             if let Some(apps) = &frame.apps {
                 self.settings_draw_apps_page(painter, apps, pointer);
             }
+            if let Some(network) = &frame.network {
+                self.settings_draw_network_page(painter, network, pointer);
+            }
+            if let Some(sounds) = &frame.sounds {
+                self.settings_draw_sounds(painter, sounds);
+            }
         });
         for (rect, hit) in &frame.hits {
             let focused = state.focus == Some(*hit);
@@ -2321,14 +2701,7 @@ impl Tileception {
                 Hit::Page(page) if rect.x < frame.body.x => {
                     let active = state.page == page && state.query.is_empty();
                     if active {
-                        painter.shape(
-                            *rect,
-                            Shape {
-                                fill: (theme.accent.alpha(0.18), theme.accent_end.alpha(0.07)),
-                                radius: 6.,
-                                ..Default::default()
-                            },
-                        );
+                        painter.shape(*rect, Shape { fill: theme.selected(), radius: 6., ..Default::default() });
                     } else if hovered {
                         painter.fill(*rect, theme.surface, 6.);
                     }
@@ -2419,6 +2792,11 @@ impl Tileception {
                     }
                     painter.glyph(glyph::CLOSE, *rect, 18, if hovered { theme.text } else { theme.muted });
                 }
+                Hit::HomeReadings(row, choice) => {
+                    let (label, chosen) = self.settings_home_readings_button(row, choice);
+                    let look = if chosen { Look::Primary } else { Look::Plain };
+                    painter.button(*rect, Button::new(label, look).focused(focused), hovered);
+                }
                 Hit::HomeCloud(sensors) => {
                     let label = &state.home_cloud_labels[usize::from(!sensors)];
                     let enabled = label.ends_with(": on");
@@ -2437,7 +2815,7 @@ impl Tileception {
                         Shape {
                             radius: 10.,
                             fill: if enabled {
-                                (theme.accent, theme.accent_end)
+                                theme.accent_fill()
                             } else {
                                 (theme.surface_raised, theme.surface_raised)
                             },
@@ -2446,7 +2824,7 @@ impl Tileception {
                     );
                     painter.fill(
                         Rect::new(switch.x + if enabled { 17. } else { 3. }, switch.y + 3., 14., 14.),
-                        theme.text,
+                        if enabled { theme.on_accent } else { theme.muted },
                         7.,
                     );
                 }
@@ -2477,6 +2855,12 @@ impl Tileception {
                     };
                     painter.glyph(icon, Rect::new(rect.right() - 28., rect.y, 20., rect.h), 13, theme.muted);
                 }
+                Hit::SoundPreview(family, clip) => {
+                    let playing = self.settings_previewing(family, clip);
+                    let sign = if playing { glyph::STOP } else { glyph::PLAY };
+                    let button = Button::plain(notifications_page::clip_label(clip)).icon(sign);
+                    painter.button(*rect, button.focused(focused), hovered);
+                }
                 Hit::ReviewChanges if state.section.is_some() => {}
                 Hit::ReviewChanges => {
                     if hovered || state.review_changes {
@@ -2496,51 +2880,28 @@ impl Tileception {
                 }
                 Hit::Apply | Hit::Discard | Hit::ResetSection => {
                     let enabled = *hit == Hit::ResetSection || changes > 0;
-                    let primary = *hit == Hit::Apply && enabled;
-                    let fill = if primary {
-                        (theme.accent, theme.accent_end)
-                    } else if *hit == Hit::ResetSection && !hovered {
-                        (Colour::TRANSPARENT, Colour::TRANSPARENT)
-                    } else {
-                        (theme.surface_raised, theme.surface_raised)
+                    let button = match hit {
+                        Hit::Apply => Button::primary("Apply changes"),
+                        Hit::Discard => Button::plain("Discard"),
+                        _ => Button::plain("Restore defaults"),
                     };
-                    painter.shape(
-                        *rect,
-                        Shape {
-                            fill,
-                            radius: 6.,
-                            border_width: if primary { 0. } else { 1. },
-                            border: if hovered && enabled { theme.muted } else { theme.border },
-                            ..Default::default()
-                        },
-                    );
-                    let label = match hit {
-                        Hit::Apply => "Apply changes",
-                        Hit::Discard => "Discard",
-                        _ => "Restore defaults",
-                    };
-                    painter.text(
-                        label,
-                        *rect,
-                        Style::new(
-                            if primary { 12. } else { 11. },
-                            if primary {
-                                theme.on_accent
-                            } else if enabled {
-                                theme.text
-                            } else {
-                                theme.muted.alpha(0.6)
-                            },
-                        )
-                        .weight(if primary { 600 } else { 400 })
-                        .align(Align::Centre),
-                    );
+                    painter.button(*rect, button.enabled(enabled).focused(focused && enabled), hovered);
                 }
                 _ => {}
             }
             if focused
-                && !matches!(hit, Hit::Search | Hit::Card(_) | Hit::Field(_) | Hit::Reset(_) | Hit::AdvancedAppearance)
-                && (!matches!(hit, Hit::Apply | Hit::Discard) || changes > 0)
+                && !matches!(
+                    hit,
+                    Hit::Search
+                        | Hit::Card(_)
+                        | Hit::Field(_)
+                        | Hit::Reset(_)
+                        | Hit::AdvancedAppearance
+                        | Hit::Apply
+                        | Hit::Discard
+                        | Hit::ResetSection
+                        | Hit::SoundPreview(..)
+                )
             {
                 painter
                     .shape(*rect, Shape { radius: 6., border_width: 1., border: theme.accent, ..Default::default() });
@@ -2596,6 +2957,7 @@ impl Tileception {
             && state.selected().is_empty()
             && frame.home.is_none()
             && frame.apps.is_none()
+            && frame.network.is_none()
         {
             painter.text(
                 "Try a word such as accent, gap, bar or battery.",
@@ -2695,6 +3057,7 @@ impl Tileception {
         self.settings_pointer_feedback(&mut painter);
         self.draw_keymap_picker(&mut painter);
         self.settings_draw_display_preview(&mut painter);
+        self.settings_draw_close_confirm(&mut painter);
         painter.finish()
     }
 
@@ -2717,7 +3080,7 @@ impl Tileception {
         );
         painter.shape(
             Rect::new(rect.x + 16., rect.y + 16., 36., 36.),
-            Shape { fill: (theme.accent.alpha(0.16), theme.accent_end.alpha(0.08)), radius: 8., ..Default::default() },
+            Shape { fill: (theme.accent.alpha(0.16), theme.accent.alpha(0.16)), radius: 8., ..Default::default() },
         );
         painter.glyph(category.icon, Rect::new(rect.x + 16., rect.y + 16., 36., 36.), 20, theme.accent);
         painter.text(
@@ -2815,7 +3178,7 @@ impl Tileception {
                 ("Status", if self.settings_home_ready() { self.settings_home_status() } else { "Not set up".into() }),
             ],
             6 => vec![
-                ("Locker", text("shell.lock", "Built-in")),
+                ("Lock screen", text("shell.lock", "Built-in")),
                 ("Suspend", if state.flag("general.suspend_enabled") { "Allowed" } else { "Hidden" }.into()),
                 ("Login screen look", switch("greeter.share")),
             ],
@@ -2899,26 +3262,7 @@ impl Tileception {
                     Rect::new(control.x + 12., control.y, control.w - 60., control.h),
                     Style::new(12., theme.text),
                 );
-                let switch = Rect::new(control.right() - 38., control.y + (control.h - 20.) / 2., 34., 20.);
-                painter.shape(
-                    switch,
-                    Shape {
-                        radius: 10.,
-                        fill: if enabled {
-                            (theme.accent, theme.accent_end)
-                        } else {
-                            (theme.surface_raised, theme.surface_raised)
-                        },
-                        border_width: if enabled { 0. } else { 1. },
-                        border: theme.border,
-                        ..Default::default()
-                    },
-                );
-                painter.fill(
-                    Rect::new(switch.x + if enabled { 17. } else { 3. }, switch.y + 3., 14., 14.),
-                    if enabled { theme.text } else { theme.muted },
-                    7.,
-                );
+                painter.switch(control, enabled);
             }
             Control::Number(min, max, _, unit) => {
                 let number = state.number(field.key, min);
@@ -2929,9 +3273,11 @@ impl Tileception {
                 let fraction = ((number - min) / (max - min)).clamp(0., 1.);
                 painter.shape(
                     Rect::new(track.x, track.y, track.w * fraction, 3.),
-                    Shape { fill: (theme.accent, theme.accent_end), radius: 2., ..Default::default() },
+                    Shape { fill: theme.accent_fill(), radius: 2., ..Default::default() },
                 );
-                painter.fill(Rect::new(track.x + track.w * fraction - 6., track.y - 5., 13., 13.), theme.text, 7.);
+                let knob = Rect::new(track.x + track.w * fraction - 6., track.y - 5., 13., 13.);
+                painter.fill(knob.inset(-3.), theme.accent.alpha(0.2), 10.);
+                painter.fill(knob, theme.text, 7.);
                 painter.text(
                     &number_label(field.key, number, unit),
                     Rect::new(control.x + 102., control.y, 56., control.h),
@@ -3002,6 +3348,13 @@ impl Tileception {
                 );
                 let label = match (value.and_then(toml::Value::as_str), field.control) {
                     (_, _) if editing => state.input.text.clone(),
+                    (None, Control::Choice(_)) if field.key == "theme.wallpaper_interval" => {
+                        choice_label(field.key, "")
+                    }
+                    (Some(text), Control::Path(_)) => text.to_string(),
+                    (None, Control::Path(picks)) if picks.contains(&crate::file_chooser::Pick::Picture) => {
+                        "None".into()
+                    }
                     (Some(text), Control::Choice(_)) => choice_label(field.key, text),
                     (None, Control::Choice(_)) if field.key == "touchpad.click_method" => "Device default".into(),
                     _ => show(value),
@@ -3031,7 +3384,27 @@ impl Tileception {
                         },
                     );
                 }
-                let colour = swatch.is_some();
+                // A picture field shows the picture, or a folder's current one.
+                let thumbnail = match field.control {
+                    Control::Path(picks) if !editing && picks.contains(&crate::file_chooser::Pick::Picture) => {
+                        value.and_then(toml::Value::as_str).map(crate::wallpaper::expand_home).map(|path| {
+                            let showing = self.theme.wallpaper.as_ref() == Some(&path);
+                            match self.wallpaper_path() {
+                                Some(picture) if showing && path.is_dir() => (picture, false),
+                                _ => (path.clone(), path.is_dir()),
+                            }
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some((path, folder)) = &thumbnail {
+                    let spot = Rect::new(control.x + 7., control.y + (control.h - 22.) / 2., 22., 22.);
+                    match (folder, self.launcher.icons.image(path, 22)) {
+                        (false, Some(image)) => painter.image(&image, (spot.x, spot.y)),
+                        _ => painter.glyph(glyph::FOLDER, spot, 16, theme.muted),
+                    }
+                }
+                let colour = swatch.is_some() || thumbnail.is_some();
                 let text_rect = Rect::new(
                     control.x + if colour { 34. } else { 10. },
                     control.y,
@@ -3058,13 +3431,17 @@ impl Tileception {
                     }
                 } else {
                     let unset = value.is_none() && !matches!(field.control, Control::Choice(_));
-                    painter.text(
-                        &label,
-                        Rect::new(text_rect.x, text_rect.y, text_rect.w - 14., text_rect.h),
-                        Style::new(11., if unset { theme.muted } else { theme.text }),
-                    );
+                    let style = Style::new(11., if unset { theme.muted } else { theme.text });
+                    let label = if matches!(field.control, Control::Path(_)) {
+                        elide_path(painter, &label, text_rect.w - 14., style)
+                    } else {
+                        label
+                    };
+                    painter.text(&label, Rect::new(text_rect.x, text_rect.y, text_rect.w - 14., text_rect.h), style);
                 }
-                if matches!(field.control, Control::Choice(_) | Control::Keyboard) {
+                if matches!(field.control, Control::Choice(_) | Control::Keyboard)
+                    || matches!(field.control, Control::Path(_)) && !editing
+                {
                     painter.glyph(
                         glyph::CHEVRON_DOWN,
                         Rect::new(control.right() - 22., control.y, 16., control.h),
@@ -3144,9 +3521,11 @@ impl Tileception {
         painter.fill(track, theme.border, 2.);
         painter.shape(
             Rect::new(track.x, track.y, track.w * fraction, 3.),
-            Shape { fill: (theme.accent, theme.accent_end), radius: 2., ..Default::default() },
+            Shape { fill: theme.accent_fill(), radius: 2., ..Default::default() },
         );
-        painter.fill(Rect::new(track.x + track.w * fraction - 6., track.y - 5., 13., 13.), theme.text, 7.);
+        let knob = Rect::new(track.x + track.w * fraction - 6., track.y - 5., 13., 13.);
+        painter.fill(knob.inset(-3.), theme.accent.alpha(0.2), 10.);
+        painter.fill(knob, theme.text, 7.);
         let hovered = parts.remove.contains(pointer);
         if hovered {
             painter.fill(parts.remove, theme.surface_raised, 6.);

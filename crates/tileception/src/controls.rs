@@ -11,7 +11,7 @@ use crate::{
     Tileception,
     media::{Adjust, Level, SliderId},
     shapes::Shape,
-    ui::{Align, Painter, Style, glyph},
+    ui::{Align, Button, Look, Painter, Style, glyph},
 };
 
 /// Height of one slider row.
@@ -109,6 +109,15 @@ impl crate::ui::PointerAction for PointerControl {
                 state.slider_set(*kind, value);
             }
         }
+    }
+}
+
+/// Whether the player takes `command` now, which enables its button.
+pub(crate) fn media_can(player: &Player, command: PlayerCommand) -> bool {
+    match command {
+        PlayerCommand::Previous => player.can_previous,
+        PlayerCommand::Next => player.can_next,
+        _ => player.can_pause || player.can_play,
     }
 }
 
@@ -472,11 +481,27 @@ impl Tileception {
             );
         }
         if let (Some(card), Some(player)) = (&controls.media, snapshot.media.active()) {
-            self.draw_media_card(painter, card, player, pointer);
+            let focused = match self.chosen_panel_button() {
+                Some(crate::panel::PanelButton::Media(command)) => Some(*command),
+                _ => None,
+            };
+            self.draw_media_card_focused(painter, card, player, pointer, focused);
         }
     }
 
     pub fn draw_media_card(&self, painter: &mut Painter, card: &MediaCard, player: &Player, pointer: Point) {
+        self.draw_media_card_focused(painter, card, player, pointer, None);
+    }
+
+    /// The media card, with a focus ring on the button for `focused`.
+    fn draw_media_card_focused(
+        &self,
+        painter: &mut Painter,
+        card: &MediaCard,
+        player: &Player,
+        pointer: Point,
+        focused: Option<PlayerCommand>,
+    ) {
         let theme = &self.theme;
         painter.shape(
             card.rect,
@@ -488,26 +513,22 @@ impl Tileception {
         if !player.artist.is_empty() {
             painter.text(&player.artist, card.artist, Style::new(theme.font_size * 0.9, theme.muted));
         }
-        let button = |painter: &mut Painter, rect: Rect, icon: &'static str, enabled: bool, primary: bool| {
-            let hover = enabled && rect.contains(pointer);
-            if primary {
-                painter.shape(
-                    rect,
-                    Shape { radius: rect.h as f32 / 2.0, fill: (theme.accent, theme.accent_end), ..Default::default() },
-                );
-                painter.glyph(icon, rect, 14, theme.on_accent);
-                return;
-            }
-            if hover {
-                painter.fill(rect, theme.surface_raised, rect.h as f32 / 2.0);
-            }
-            painter.glyph(icon, rect, 15, if enabled { theme.text } else { theme.muted.alpha(0.5) });
-        };
-        button(painter, card.previous, glyph::PREVIOUS, player.can_previous, false);
-        let playing = player.status == Status::Playing;
-        let play_glyph = if playing { glyph::PAUSE } else { glyph::PLAY };
-        button(painter, card.play, play_glyph, player.can_pause || player.can_play, true);
-        button(painter, card.next, glyph::NEXT, player.can_next, false);
+        for (command, rect) in [
+            (PlayerCommand::Previous, card.previous),
+            (PlayerCommand::PlayPause, card.play),
+            (PlayerCommand::Next, card.next),
+        ] {
+            let look = if command == PlayerCommand::PlayPause { Look::Primary } else { Look::Quiet };
+            let icon = match command {
+                PlayerCommand::Previous => glyph::PREVIOUS,
+                PlayerCommand::Next => glyph::NEXT,
+                _ if player.status == Status::Playing => glyph::PAUSE,
+                _ => glyph::PLAY,
+            };
+            let drawn =
+                Button::glyph(icon, look).round().enabled(media_can(player, command)).focused(focused == Some(command));
+            painter.button(rect, drawn, rect.contains(pointer));
+        }
 
         let now = Instant::now();
         let position = player.position(now);
@@ -520,7 +541,7 @@ impl Tileception {
             let share = (position.as_secs_f64() / length.as_secs_f64().max(1.0)).clamp(0.0, 1.0);
             painter.fill(card.progress, theme.border, 1.5);
             let done = Rect::new(card.progress.x, card.progress.y, (card.progress.w * share).max(3.0), card.progress.h);
-            painter.shape(done, Shape { radius: 1.5, fill: (theme.accent, theme.accent_end), ..Default::default() });
+            painter.shape(done, Shape { radius: 1.5, fill: theme.accent_line(), ..Default::default() });
         }
     }
 
@@ -673,8 +694,7 @@ pub fn level_bar(painter: &mut Painter, area: Rect, value: u32, max: u32, muted:
     }
     let value = value as f64;
     let normal = value.min(100.0);
-    let (start, end) =
-        if muted { (theme.muted.alpha(0.6), theme.muted.alpha(0.6)) } else { (theme.accent, theme.accent_end) };
+    let (start, end) = if muted { (theme.muted.alpha(0.6), theme.muted.alpha(0.6)) } else { theme.accent_fill() };
     if normal > 0.0 {
         painter.shape(
             Rect::new(bar.x, bar.y, (x_of(normal) - bar.x).max(4.0), bar.h),

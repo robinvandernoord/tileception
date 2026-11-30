@@ -26,9 +26,9 @@ https://github.com/user-attachments/assets/c50f14f1-2a80-40f7-99ce-b32fb67fa9fa
 Tileception is in alpha. Expect changes between releases. Currently, only one
 monitor is supported; additional monitors stay inactive in a Tileception session.
 
-Packages are available for **Debian 13 / sid** and **Ubuntu 24.04 / 26.04**, on
-**amd64** and **arm64**, including derivatives based on those releases, such as
-**Linux Mint**.
+Packages are available for **Debian 13 and later, and sid**, and **Ubuntu 24.04
+and later**, interim releases included, on **amd64** and **arm64**, including
+derivatives based on those releases, such as **Linux Mint**.
 
 ```sh
 curl -fsSL https://tileception.space/install | sh
@@ -49,7 +49,7 @@ answer up front, pass options after `sh -s --`:
 # No questions, recommended setup
 curl -fsSL https://tileception.space/install | sh -s -- --non-interactive --preset recommended
 
-# Minimal: no bar, notifications or Doctor
+# Minimal: no bar, notifications or Wizard
 curl -fsSL https://tileception.space/install | sh -s -- --non-interactive --preset minimal
 
 # Recommended, but your own programs in place of Tileception's launcher and bar
@@ -61,7 +61,7 @@ curl -fsSL https://tileception.space/install | sh -s -- --greeter tileception
 
 Presets are `recommended`, `minimal`, `customize` and `keep`. `--bar`,
 `--launcher`, `--notifications`, `--power-menu` and `--lock` take `builtin`,
-`none` or a command; `--media` and `--doctor` take `builtin` or `none`. Run `tileception-setup --help`
+`none` or a command; `--media` and `--wizard` take `builtin` or `none`. Run `tileception-setup --help`
 after installing for every option, or run `tileception-setup` again at any time
 to change your choices.
 
@@ -99,7 +99,7 @@ screen, power menu, and volume and brightness controls. You can disable built-in
 components or use external tools such as Waybar, fuzzel and swaylock through the
 [configuration](#configuration).
 
-Doctor, an optional panel opened with **Super+/**, lets a coding agent of your
+Wizard, an optional panel opened with **Super+/**, lets a coding agent of your
 choice answer questions about your setup and change it for you.
 
 Touchpad gestures, touchscreen input and fractional display scaling are supported
@@ -126,7 +126,7 @@ place so your current desktop can keep its Super shortcuts.
 | Super+C           | Close the focused window                             |
 | Super+L           | Lock the screen                                      |
 | Super+X           | Open the power menu                                  |
-| Super+/           | Open Doctor                                          |
+| Super+/           | Open Wizard                                          |
 
 Hold **Super** and scroll to zoom in towards the pointer or back out. Hold
 **Alt** and drag with the left mouse button to move a window, or with the right
@@ -182,7 +182,7 @@ Session logs are in `~/.local/state/tileception/tileception.log`, or under
 `$XDG_STATE_HOME/tileception/` if set. Nested sessions print logs to the terminal
 you started them from. Check logs for personal information before sharing them.
 
-- [Documentation](docs/index.md): all user guides, including Doctor and the
+- [Documentation](docs/index.md): all user guides, including Wizard and the
   login screen.
 - [Troubleshooting](docs/troubleshooting.md): startup problems, config errors
   and logs.
@@ -190,7 +190,8 @@ you started them from. Check logs for personal information before sharing them.
   dependencies, tests and linting.
 - [Roadmap and architecture](PLAN.md): current direction and how the crates fit
   together.
-- [Changelog](CHANGELOG.md): changes between releases.
+- [What's new](https://tileception.space/changelog/): what changed in each
+  release, with screenshots. [CHANGELOG.md](CHANGELOG.md) is the plain list.
 
 Tileception is MIT licensed. Its nested tiling model is inspired by TrellisWM
 for macOS.

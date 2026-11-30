@@ -6,6 +6,7 @@
 pub(crate) mod bluetooth;
 mod folders;
 pub(crate) mod home;
+pub(crate) mod timers;
 
 use std::{
     collections::HashSet,
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 use crate::plugins::PluginConfig;
 
 /// The bundled plugins' ids.
-const IDS: &[&str] = &["home", "folders", "bluetooth"];
+pub(crate) const IDS: &[&str] = &["home", "folders", "timers", "bluetooth"];
 
 /// What the bundled manifests depend on in the config.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -29,15 +30,15 @@ pub struct Options {
     pub home: Option<Option<String>>,
     /// `[bluetooth] reconnect = false`.
     pub bluetooth_no_reconnect: bool,
+    /// Timers are not kept in the state folder: nested and headless
+    /// instances share it with the desktop.
+    pub timers_unsaved: bool,
 }
 
 /// The compiled-in manifests: this very executable, started as
 /// `tileception plugin <id>`, highest priority first.
 pub fn manifests(options: &Options) -> Result<Vec<(String, PluginConfig)>, String> {
-    let exe = std::env::current_exe().map_err(|error| format!("Bundled plugins: {error}"))?;
-    // After an upgrade replaced the binary, /proc still names the old one.
-    let exe = exe.to_string_lossy();
-    let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe).to_string();
+    let exe = exe().map_err(|error| format!("Bundled plugins: {error}"))?;
     let manifest = |plugin_id: &str, extra: Vec<String>| {
         let mut args = vec!["plugin".to_string(), plugin_id.to_string()];
         args.extend(extra);
@@ -51,14 +52,33 @@ pub fn manifests(options: &Options) -> Result<Vec<(String, PluginConfig)>, Strin
         let extra = devices.iter().flat_map(|path| ["--devices".to_string(), path.clone()]).collect();
         let (plugin_id, mut config) = manifest("home", extra);
         config.bar = Some(crate::plugins::BarOptions::default());
+        config.lock = Some(crate::plugins::LockOptions::default());
         manifests.push((plugin_id, config));
     }
     manifests.push(manifest("folders", Vec::new()));
+    let unsaved = options.timers_unsaved.then(|| "--no-save".to_string());
+    manifests.push(manifest("timers", unsaved.into_iter().collect()));
     let no_reconnect = options.bluetooth_no_reconnect.then(|| "--no-reconnect".to_string());
     let (plugin_id, mut config) = manifest("bluetooth", no_reconnect.into_iter().collect());
     config.bar = Some(crate::plugins::BarOptions::default());
     manifests.push((plugin_id, config));
     Ok(manifests)
+}
+
+/// This executable, to start again as a plugin or tool server.
+pub fn exe() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    // After an upgrade replaced the binary, /proc still names the old one.
+    let exe = exe.to_string_lossy();
+    Ok(exe.strip_suffix(" (deleted)").unwrap_or(&exe).to_string())
+}
+
+/// Whether `config` starts this executable's bundled plugin `plugin_id`,
+/// rather than a plugin installed in its place.
+pub fn is_bundled(plugin_id: &str, config: &PluginConfig) -> bool {
+    IDS.contains(&plugin_id)
+        && config.command.as_ref().is_some_and(|command| exe().is_ok_and(|exe| *command == exe))
+        && config.args.as_ref().is_some_and(|args| args.len() >= 2 && args[0] == "plugin" && args[1] == plugin_id)
 }
 
 /// `tileception plugin <id>`: serves that plugin over stdio until stdin closes.
@@ -67,6 +87,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some("folders") => serve(&mut folders::Folders::default()),
         Some("home") => serve(&mut home::HomePlugin::new(&args[1..])?),
         Some("bluetooth") => serve(&mut bluetooth::BluetoothPlugin::new(&args[1..])),
+        Some("timers") => serve(&mut timers::TimersPlugin::new(&args[1..])),
         Some("-h" | "--help" | "help") | None => {
             println!(
                 "Usage: tileception plugin <id>\n\nServes a bundled plugin over MCP on stdin and stdout; Tileception starts these itself.\nBundled plugins: {}",
@@ -326,8 +347,14 @@ mod tests {
             without_home.last().unwrap().1.args.as_deref(),
             Some(&["plugin", "bluetooth"].map(String::from)[..])
         );
-        let with_home =
-            manifests(&Options { home: Some(Some("/tmp/devices.json".into())), bluetooth_no_reconnect: true }).unwrap();
+        assert_eq!(without_home[1].1.args.as_deref(), Some(&["plugin", "timers"].map(String::from)[..]));
+        let with_home = manifests(&Options {
+            home: Some(Some("/tmp/devices.json".into())),
+            bluetooth_no_reconnect: true,
+            timers_unsaved: true,
+        })
+        .unwrap();
+        assert_eq!(with_home[2].1.args.as_deref(), Some(&["plugin", "timers", "--no-save"].map(String::from)[..]));
         assert_eq!(
             with_home.last().unwrap().1.args.as_deref(),
             Some(&["plugin", "bluetooth", "--no-reconnect"].map(String::from)[..])

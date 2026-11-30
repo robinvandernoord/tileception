@@ -18,7 +18,7 @@ use tileception_home::{
 use zeroize::Zeroizing;
 
 use super::*;
-use crate::{password::SecretField, text_input::TextInput};
+use crate::text_input::{SecretField, TextInput};
 
 const REGIONS: &[(&str, &str)] = &[
     ("eu", "Central Europe"),
@@ -196,7 +196,6 @@ impl Tileception {
         };
         let cloud = store::load(&path).ok().and_then(|file| file.cloud);
         let client_id = cloud.as_ref().map_or_else(String::new, |access| access.client_id.clone());
-        let cursor = client_id.len();
         let region = cloud.as_ref().and_then(|access| {
             REGIONS.iter().position(|(region, _)| {
                 tileception_home::cloud::host(region) == tileception_home::cloud::host(&access.region)
@@ -204,7 +203,7 @@ impl Tileception {
         });
         self.settings.editor_epoch = self.settings.editor_epoch.wrapping_add(1);
         self.settings.connect = Some(Connect {
-            client_id: TextInput { text: client_id, cursor, anchor: None },
+            client_id: TextInput::new(client_id),
             secret: SecretField::default(),
             stored: cloud
                 .as_ref()
@@ -381,10 +380,7 @@ impl Tileception {
                 );
             }
             let draft = self.settings_document()?;
-            let patches = [
-                ("home.enabled", Some(toml::Value::Boolean(true))),
-                ("home.devices", form.devices.clone().map(toml::Value::String)),
-            ];
+            let patches = import_patches(form.devices.clone());
             // Prepare the rebase before writing: preserve other pending panel changes.
             let new_before = crate::config_edit::draft_text(&self.settings.document_before, &patches)?;
             let new_draft = crate::config_edit::draft_text(&draft, &patches)?;
@@ -453,6 +449,37 @@ impl Tileception {
         }
     }
 
+    /// Places the caret in the Access ID or Access Secret that was pressed;
+    /// `extend` selects. Returns whether the form's field took it.
+    pub(super) fn settings_connect_caret(&mut self, point: Point, extend: bool) -> bool {
+        let Some(layout) = self.connect_layout() else { return false };
+        let Some(form) = self.settings.connect.as_mut().filter(|form| form.active && form.job.is_none()) else {
+            return false;
+        };
+        let Some(rect) =
+            layout.fields.get(form.focus).filter(|rect| form.focus < 2 && (extend || rect.contains(point)))
+        else {
+            return false;
+        };
+        // As drawn in `settings_draw_connect`.
+        let (width, x_pos) = ((rect.w - 24.) as f32, (point.x - rect.x - 12.).max(0.) as f32);
+        let mut text = self.text.borrow_mut();
+        if form.focus == 0 {
+            form.client_id.click(&mut text, &self.theme.font, 12., width, x_pos, extend);
+        } else {
+            // One mask character for each of the secret's.
+            let mask = "*".repeat(form.secret.chars());
+            let character = text.field_hit(&mask, &self.theme.font, 12., width, form.secret.caret().0, x_pos);
+            form.secret.press(character, extend);
+        }
+        true
+    }
+
+    /// What is selected in the Access ID, for a middle click: never the secret.
+    pub(super) fn settings_connect_selected_text(&self) -> Option<String> {
+        self.settings.connect.as_ref().filter(|form| form.active && form.focus == 0)?.client_id.selected_text()
+    }
+
     pub(super) fn settings_connect_paste(&mut self, text: &str) {
         if let Some(form) = self.settings.connect.as_mut().filter(|form| form.job.is_none()) {
             if form.focus == 1 {
@@ -461,8 +488,7 @@ impl Tileception {
                     form.invalid = Some(1);
                 }
             } else if form.focus == 0 {
-                let text: String = text.chars().filter(|character| !character.is_control()).collect();
-                form.client_id.insert(&text);
+                form.client_id.paste(text);
             }
         }
         self.schedule_render();
@@ -501,9 +527,6 @@ impl Tileception {
         } else if mods.ctrl && sym == keysyms::KEY_Return {
             self.start_settings_connect();
             return true;
-        } else if mods.ctrl && matches!(sym, keysyms::KEY_v | keysyms::KEY_V) {
-            self.paste(crate::launcher::Paste::Settings(self.settings.editor_epoch));
-            return true;
         } else if sym == keysyms::KEY_Tab || sym == keysyms::KEY_ISO_Left_Tab {
             // Cancel is only there when it does something.
             let stops: Vec<usize> = (0..7).filter(|stop| *stop != 5 || cancellable).collect();
@@ -536,28 +559,14 @@ impl Tileception {
             if form.invalid == Some(1) {
                 form.invalid = None;
             }
-            match sym {
-                keysyms::KEY_a | keysyms::KEY_A if mods.ctrl => form.secret.select_all(),
-                keysyms::KEY_u | keysyms::KEY_U if mods.ctrl => form.secret.clear(),
-                keysyms::KEY_BackSpace | keysyms::KEY_Delete => form.secret.backspace(),
-                _ if !mods.ctrl && !mods.alt && !mods.logo => {
-                    form.secret.type_key(sym);
-                }
-                _ => {}
-            }
+            let key = form.secret.key(sym, mods);
+            self.field_clipboard(key.clipboard, crate::launcher::Paste::Settings(self.settings.editor_epoch));
         } else if form.focus == 0 {
             if form.invalid == Some(0) {
                 form.invalid = None;
             }
-            if mods.ctrl && matches!(sym, keysyms::KEY_c | keysyms::KEY_C | keysyms::KEY_x | keysyms::KEY_X) {
-                let text = form.client_id.text[form.client_id.selection()].to_string();
-                if matches!(sym, keysyms::KEY_x | keysyms::KEY_X) {
-                    form.client_id.delete(false, false);
-                }
-                self.copy_text(text);
-            } else {
-                sections::edit_key(&mut form.client_id, &mut self.settings.compose, sym, mods);
-            }
+            let key = form.client_id.key(&mut self.settings.compose, sym, mods);
+            self.field_clipboard(key.clipboard, crate::launcher::Paste::Settings(self.settings.editor_epoch));
         }
         self.schedule_render();
         true
@@ -604,11 +613,14 @@ impl Tileception {
                         theme.muted,
                     );
                 } else {
-                    let mask = "*".repeat(form.secret.chars().min(64));
+                    // One mask character per secret character, so the caret
+                    // and selection line up; the field scrolls.
+                    let mask = "*".repeat(form.secret.chars());
                     let (text, cursor, anchor) = if index == 0 {
                         (form.client_id.text.as_str(), form.client_id.cursor, form.client_id.anchor)
                     } else {
-                        (mask.as_str(), mask.len(), form.secret.is_selected().then_some(0))
+                        let (cursor, anchor) = form.secret.caret();
+                        (mask.as_str(), cursor, anchor)
                     };
                     let field = crate::text::Field {
                         cursor,
@@ -653,9 +665,9 @@ impl Tileception {
             }
             painter.text(
                 if form.sensors || form.refresh {
-                    "Both options keep the Access Secret in your private device file, readable by you only."
+                    "Either option saves the Access Secret in your private device file."
                 } else {
-                    "The Access Secret is used for this connection only and is not kept."
+                    "The Access Secret is used once and then discarded."
                 },
                 Rect::new(layout.body.x, layout.body.y + 270., layout.body.w, 32.),
                 Style::new(11., theme.muted).lines(2),
@@ -679,26 +691,11 @@ impl Tileception {
         } else {
             vec![(6, layout.submit, submit)]
         };
+        let pointer = Point::new(self.settings.pointer.0, self.settings.pointer.1);
         for (index, rect, label) in buttons {
-            painter.shape(
-                rect,
-                Shape {
-                    radius: 5.,
-                    fill: if index == 6 && !busy {
-                        (theme.accent, theme.accent_end)
-                    } else {
-                        (theme.surface_raised, theme.surface_raised)
-                    },
-                    border_width: if form.focus == index && typing { 1. } else { 0. },
-                    border: theme.accent,
-                    ..Default::default()
-                },
-            );
-            painter.text(
-                label,
-                rect,
-                Style::new(12., if index == 6 && !busy { theme.on_accent } else { theme.text }).align(Align::Centre),
-            );
+            let focused = form.focus == index && typing;
+            let button = if index == 6 { Button::primary(label).enabled(!busy) } else { Button::plain(label) };
+            painter.button(rect, button.focused(focused), rect.contains(pointer));
         }
         if let Some(selected) = form.menu {
             let top = (layout.fields[2].bottom() + 4.).min(layout.cancel.y - REGIONS.len() as f64 * 28. - 8.);
@@ -719,5 +716,38 @@ impl Tileception {
                 );
             }
         }
+    }
+}
+
+/// What an import writes to the config: `[home]` switched on, and the
+/// device file it imported into (none for the standard path).
+fn import_patches(devices: Option<String>) -> [(&'static str, Option<toml::Value>); 2] {
+    [("home.enabled", Some(toml::Value::Boolean(true))), ("home.devices", devices.map(toml::Value::String))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn home(text: &str) -> crate::home::HomeConfig {
+        crate::config::Config::parse(text).expect("parses").file.home
+    }
+
+    #[test]
+    fn an_import_switches_the_smart_home_on() {
+        let text = crate::config_edit::draft_text("", &import_patches(None)).expect("drafts");
+        assert_eq!(home(&text), crate::home::HomeConfig { enabled: true, devices: None });
+
+        let base = "# My setup\n[home]\n# off for now\nenabled = false\n";
+        let text = crate::config_edit::draft_text(base, &import_patches(Some("~/home.json".into()))).expect("drafts");
+        assert!(text.contains("# My setup") && text.contains("# off for now"), "{text}");
+        assert_eq!(home(&text), crate::home::HomeConfig { enabled: true, devices: Some("~/home.json".into()) });
+    }
+
+    #[test]
+    fn an_import_into_the_standard_file_drops_a_stale_path() {
+        let base = "[home]\nenabled = true\ndevices = \"/old/devices.json\"\n";
+        let text = crate::config_edit::draft_text(base, &import_patches(None)).expect("drafts");
+        assert_eq!(home(&text), crate::home::HomeConfig { enabled: true, devices: None });
     }
 }

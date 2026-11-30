@@ -1,12 +1,14 @@
 //! The doctor: a panel along the left edge for asking a coding agent about
 //! your setup in plain language. It stays beside the desktop (it does not
-//! block it), so changes can be watched as they land.
+//! block it), so changes can be watched as they land. It can also pop out
+//! into a window of its own, drawn like Settings through a real xdg client;
+//! both are laid out and drawn by the same code, in the area given to it.
 //!
 //! Agents come from the ACP Registry and speak the Agent Client Protocol
 //! (`tileception-acp`). The panel picks one, starts it, logs in when the agent
 //! asks, and shows the conversation with tool calls and permission questions.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -22,7 +24,7 @@ use smithay::{
     utils::Transform,
 };
 use tileception_acp::{Agent, AgentCommand, Choice, Event, Login, LoginHow, Request, Session, SessionOption, Status};
-use tileception_core::{Point, Rect};
+use tileception_core::{Point, Rect, WindowId};
 
 use crate::{
     Tileception,
@@ -31,11 +33,12 @@ use crate::{
     launcher::Paste,
     markdown::{self, Kind, Piece, Span},
     render::OutputElement,
+    settings::client::{self, Client},
     shapes::Shape,
     text::{RichImage, RichStyle, TextImage},
     text_input::TextInput,
     theme::Colour,
-    ui::{Align, Painter, Style, ease_out, glyph},
+    ui::{Align, Button, Look, Painter, Style, ease_out, glyph},
 };
 
 pub(crate) const PANEL_W: f64 = 480.0;
@@ -76,8 +79,15 @@ const CODE_BAR: f64 = 28.0;
 const CODE_BUTTON: f64 = 24.0;
 /// How long a copied code block shows a check.
 const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1500);
+/// How often opening the panel reads the registry again. It is downloaded
+/// again only when its cached copy is a day old.
+const REGISTRY_AGAIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 /// How long a stopped agent may take to end its turn before it is restarted.
 const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+/// How long a plugin tool call waits for the user to allow it.
+const TOOL_ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+/// Characters of a plugin tool call's arguments shown when asking.
+const TOOL_TITLE_CHARS: usize = 160;
 
 /// A small picture, premultiplied, ready to draw.
 #[derive(Debug, Clone)]
@@ -142,6 +152,15 @@ pub enum Message {
         diff: Vec<DiffLine>,
         answer: Option<String>,
     },
+    /// A newer version of the running agent is in the registry. When it
+    /// comes from `outside` Tileception, updating it is left to the user.
+    Update {
+        name: String,
+        running: String,
+        latest: String,
+        outside: Option<Outside>,
+        done: bool,
+    },
     /// A file the agent changed, with the copy from before for undoing.
     Changed {
         path: PathBuf,
@@ -150,6 +169,24 @@ pub enum Message {
         removed: usize,
         undone: bool,
     },
+}
+
+/// The agent now running, as far as updates go.
+#[derive(Debug, Clone, Default)]
+struct Running {
+    version: Option<String>,
+    /// Where it comes from when Tileception did not install it, and so
+    /// cannot update it.
+    outside: Option<Outside>,
+}
+
+/// An agent program that Tileception did not install.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outside {
+    /// A copy already on this computer.
+    Installed(PathBuf),
+    /// The command under `[wizard.agents]`.
+    Configured,
 }
 
 /// Where the answer to a question goes.
@@ -161,6 +198,51 @@ pub enum AskReply {
     Read { request_id: serde_json::Value, path: PathBuf, line: Option<u64>, limit: Option<u64> },
     /// A file the agent wants to write.
     Write { request_id: serde_json::Value, path: PathBuf, content: String },
+    /// One question of the form the agent asked for ([`Doctor::form`]), by
+    /// its place among the form's fields.
+    Form { request_id: serde_json::Value, field: usize },
+    /// A plugin's tool the agent wants to call, waiting on the command
+    /// socket under `request`.
+    Tool { request: u64, plugin: String, tool: String, arguments: serde_json::Value },
+}
+
+/// A form the agent asked to have filled in, asked one question at a time.
+struct Form {
+    request_id: serde_json::Value,
+    fields: Vec<tileception_acp::FormField>,
+    /// What was answered so far, by field id.
+    answers: Vec<(String, serde_json::Value)>,
+    error: Option<&'static str>,
+}
+
+fn form_value(kind: &tileception_acp::FieldKind, value: &str) -> Result<serde_json::Value, &'static str> {
+    use serde_json::Value;
+    use tileception_acp::FieldKind;
+    let trimmed = value.trim();
+    match kind {
+        FieldKind::Choice(options) => options
+            .iter()
+            .find(|option| option.value == value)
+            .map(|option| Value::String(option.value.clone()))
+            .ok_or("Choose one of the listed answers."),
+        FieldKind::Bool => match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "yes" => Ok(Value::Bool(true)),
+            "false" | "no" => Ok(Value::Bool(false)),
+            _ => Err("Enter Yes or No."),
+        },
+        FieldKind::Number(true) => trimmed
+            .parse::<i64>()
+            .map(Value::from)
+            .or_else(|_| trimmed.parse::<u64>().map(Value::from))
+            .map_err(|_| "Enter a whole number."),
+        FieldKind::Number(false) => trimmed
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .ok_or("Enter a number."),
+        _ => Ok(Value::String(value.to_owned())),
+    }
 }
 
 /// What the panel shows in place of the conversation.
@@ -179,12 +261,80 @@ struct Saved {
     /// The model chosen per agent, by registry id.
     #[serde(default)]
     models: std::collections::BTreeMap<String, String>,
-    /// Programs found only by name that the user chose to use, by registry id.
+    /// Which copy of each agent runs, by registry id, where the user chose.
     #[serde(default)]
+    installations: std::collections::BTreeMap<String, Installation>,
+    /// Before `installations`: programs found only by name that the user
+    /// chose to use, and those they chose not to, by registry id.
+    #[serde(default, skip_serializing)]
     use_installed: std::collections::BTreeMap<String, PathBuf>,
-    /// Programs found only by name that the user chose not to use.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     skip_installed: std::collections::BTreeMap<String, PathBuf>,
+    /// The version agents not kept by Tileception last reported, by the
+    /// program's path, for those whose version cannot be read from disk.
+    #[serde(default)]
+    versions: std::collections::BTreeMap<String, String>,
+    /// Last shown in a window of its own rather than along the edge.
+    #[serde(default)]
+    window: bool,
+    /// Where that window floated when it was closed (x, y, width, height);
+    /// none when it was tiled.
+    #[serde(default)]
+    float: Option<[f64; 4]>,
+}
+
+impl Saved {
+    /// The choices of copy, with those saved before there was a choice.
+    fn installations(&mut self) -> std::collections::BTreeMap<String, Installation> {
+        let mut installations = std::mem::take(&mut self.installations);
+        for (agent_id, path) in std::mem::take(&mut self.use_installed) {
+            installations.entry(agent_id).or_insert(Installation::Own(path));
+        }
+        for agent_id in std::mem::take(&mut self.skip_installed).into_keys() {
+            installations.entry(agent_id).or_insert(Installation::Wizard);
+        }
+        installations
+    }
+}
+
+/// Which copy of an agent Wizard starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Installation {
+    /// The registry's: downloaded and kept by Tileception, or run by npx
+    /// or uvx.
+    Wizard,
+    /// A copy installed on this computer, which Wizard found.
+    Own(PathBuf),
+    /// A program the user named by its path.
+    Custom(PathBuf),
+}
+
+/// How the chosen agent starts, from the config, the user's choice and
+/// what is installed.
+#[derive(Debug, Clone, PartialEq)]
+enum Effective {
+    /// The command in `[wizard.agents]`, which the picker cannot change.
+    Configured(tileception_acp::install::Program),
+    /// A program found only by its name: the user says first whether it is
+    /// the agent.
+    Ask(PathBuf),
+    Use(Installation),
+}
+
+/// A path as typed, with `~/` for the home folder.
+fn expand_home(text: &str) -> PathBuf {
+    match text.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest),
+        None => PathBuf::from(text),
+    }
+}
+
+/// A file that can be run, and is not a desktop app that has an agent's name.
+fn runnable_agent(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        && !tileception_acp::local::desktop_app(path)
 }
 
 /// The `[doctor]` section of the config.
@@ -199,7 +349,7 @@ pub struct DoctorConfig {
 impl DoctorConfig {
     pub fn validate(&self) -> Result<(), String> {
         match self.agents.iter().find(|(_, command)| command.first().is_none_or(|program| program.trim().is_empty())) {
-            Some((agent_id, _)) => Err(format!("doctor.agents.{agent_id} needs a program to run")),
+            Some((agent_id, _)) => Err(format!("wizard.agents.{agent_id} needs a program to run")),
             None => Ok(()),
         }
     }
@@ -207,11 +357,7 @@ impl DoctorConfig {
     /// The configured command for an agent, with `~/` expanded in the program.
     fn program(&self, agent_id: &str, env: &tileception_acp::Env) -> Option<tileception_acp::install::Program> {
         let (program, args) = self.agents.get(agent_id)?.split_first()?;
-        let command = match program.strip_prefix("~/") {
-            Some(rest) => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest),
-            None => PathBuf::from(program),
-        };
-        Some(tileception_acp::install::Program { command, args: args.to_vec(), env: env.clone() })
+        Some(tileception_acp::install::Program { command: expand_home(program), args: args.to_vec(), env: env.clone() })
     }
 }
 
@@ -220,6 +366,14 @@ impl DoctorConfig {
 struct Unconfirmed {
     agent_id: String,
     path: PathBuf,
+}
+
+/// Typing the path of a program to run as the agent, in the message field.
+struct PathEntry {
+    /// Why the last path typed was not taken.
+    error: Option<String>,
+    /// The message typed before, which comes back when the path is done.
+    draft: TextInput,
 }
 
 /// Typing a secret a login asks for, one at a time.
@@ -234,9 +388,9 @@ const COMMANDS: [(&str, &str, &str); 8] = [
     ("help", "", "Show these commands"),
     ("clear", "", "Start a new conversation"),
     ("model", "[name]", "Choose the agent's model"),
-    ("mode", "[ask|tweak|yolo]", "What the agent may do without asking"),
+    ("mode", "[ask|tweak|yolo]", "Set what the agent can do without asking"),
     ("agent", "[id]", "Choose another agent"),
-    ("restart", "", "Restart the agent, as after logging in elsewhere"),
+    ("restart", "", "Restart the agent (e.g. after logging in elsewhere)"),
     ("image", "<file>", "Send a picture with the next message"),
     ("report", "[title]", "Report a problem on GitHub"),
 ];
@@ -264,9 +418,9 @@ fn last_exchange(messages: &[Message]) -> Option<String> {
         Some((end, _)) => format!("{}\n[shortened]", &text[..end]),
         None => text.to_string(),
     };
-    let mut text = format!("Last Doctor question:\n{}\n", shorten(question.trim(), REPORT_QUESTION));
+    let mut text = format!("Last Wizard question:\n{}\n", shorten(question.trim(), REPORT_QUESTION));
     if !answer.is_empty() {
-        text += &format!("\nDoctor's answer:\n{}\n", shorten(&answer, REPORT_ANSWER));
+        text += &format!("\nWizard's answer:\n{}\n", shorten(&answer, REPORT_ANSWER));
     }
     Some(text)
 }
@@ -300,15 +454,37 @@ pub struct Doctor {
     /// rather than searching PATH on every frame.
     missing: std::collections::HashMap<String, String>,
     loading: bool,
+    /// When the registry last arrived, to look again for new versions.
+    loaded: Option<Instant>,
     /// The chosen agent's registry id.
     agent: Option<String>,
-    use_installed: std::collections::BTreeMap<String, PathBuf>,
-    skip_installed: std::collections::BTreeMap<String, PathBuf>,
+    /// Which copy of each agent runs, where the user chose.
+    installations: std::collections::BTreeMap<String, Installation>,
+    /// What each registry agent needs to run the registry's own copy, and
+    /// the version of the copy Tileception keeps, looked up with `missing`.
+    missing_download: std::collections::HashMap<String, String>,
+    kept: std::collections::HashMap<String, String>,
+    versions: std::collections::BTreeMap<String, String>,
     /// Asking whether to use a program found by name before starting it.
     unconfirmed: Option<Unconfirmed>,
+    /// The path of a program to run instead is being typed.
+    path_entry: Option<PathEntry>,
+    /// The field's other text: the message while the picker shows, which
+    /// searches it instead, and the search otherwise.
+    stashed: TextInput,
     session: Option<Session>,
+    /// The running agent: its version, once it says, and the program when
+    /// Tileception did not install it (an installed copy or the config's).
+    running: Running,
+    /// Agents and versions already offered as an update, so each is
+    /// offered once.
+    offered: std::collections::BTreeSet<(String, String)>,
+    session_generation: u64,
+    /// Given to the session's plugin tool servers: their calls count only
+    /// with it, so they come from this session.
+    tool_token: Option<String>,
     status: Status,
-    events: Option<(channel::Sender<Event>, RegistrationToken)>,
+    events: Option<(channel::Sender<DoctorEvent>, RegistrationToken)>,
     /// How much the agent may do without asking.
     pub mode: Mode,
     /// Files the user allowed the agent to change during this answer.
@@ -326,6 +502,9 @@ pub struct Doctor {
     menu_selected: usize,
     /// What is typed to narrow down the open menu's values.
     menu_filter: crate::text_input::TextInput,
+    /// The field the pointer is selecting in while its button is down: the
+    /// open menu's filter (true), or else the message.
+    field_drag: Option<bool>,
     /// The open menu's first shown value, when it has more than fit.
     menu_first: usize,
     /// The remembered model per agent; put back on every new session.
@@ -352,6 +531,29 @@ pub struct Doctor {
     copied: Option<(String, Instant)>,
     /// Text selected in the conversation with the pointer.
     selected: Option<Selected>,
+    /// The button or row the keyboard is on instead of the message field:
+    /// one of [`Tileception::doctor_focusables`].
+    focus: Option<Hit>,
+    /// A message typed while a question was open, sent once the turn the
+    /// question was in has ended: its prompt and pictures.
+    follow_up: Option<(String, Vec<Attachment>)>,
+    /// Where that message is shown in `messages`: text the stopped turn
+    /// still sends goes in before it, not into the next answer.
+    follow_up_at: usize,
+    /// Shown in a window of its own rather than along the left edge; the
+    /// toggle opens it the way it was last used.
+    pub windowed: bool,
+    /// The agent's form being answered, if any.
+    form: Option<Form>,
+    /// Where its window floated when last closed; `None` when it was tiled.
+    /// A new window takes the same place.
+    pub float: Option<Rect>,
+    /// The window's client while it is open, and its window once mapped.
+    client: Option<Client>,
+    window: Option<WindowId>,
+    /// The window's size, and the pointer in it.
+    pub size: (f64, f64),
+    pointer: (f64, f64),
 }
 
 /// A place in the conversation's text: a block, by its place in
@@ -374,8 +576,9 @@ struct Selected {
 
 impl Default for Doctor {
     fn default() -> Self {
-        let saved: Saved =
+        let mut saved: Saved =
             std::fs::read_to_string(saved_path()).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default();
+        let installations = saved.installations();
         Self {
             open: false,
             home: None,
@@ -391,11 +594,20 @@ impl Default for Doctor {
             registry: None,
             missing: Default::default(),
             loading: false,
+            loaded: None,
             agent: saved.agent,
-            use_installed: saved.use_installed,
-            skip_installed: saved.skip_installed,
+            installations,
+            missing_download: Default::default(),
+            kept: Default::default(),
+            versions: saved.versions,
             unconfirmed: None,
+            path_entry: None,
+            stashed: TextInput::default(),
             session: None,
+            running: Running::default(),
+            offered: Default::default(),
+            session_generation: 0,
+            tool_token: None,
             status: Status::Starting(String::new()),
             events: None,
             mode: saved.mode,
@@ -407,6 +619,7 @@ impl Default for Doctor {
             menu: None,
             menu_selected: 0,
             menu_filter: Default::default(),
+            field_drag: None,
             menu_first: 0,
             models: saved.models,
             restore_model: false,
@@ -422,7 +635,105 @@ impl Default for Doctor {
             loads: None,
             copied: None,
             selected: None,
+            focus: None,
+            follow_up: None,
+            follow_up_at: 0,
+            form: None,
+            windowed: saved.window,
+            float: saved.float.map(|[left, top, width, height]| Rect::new(left, top, width, height)),
+            client: None,
+            window: None,
+            size: (PANEL_W + 160.0, 720.0),
+            pointer: (-1.0, -1.0),
         }
+    }
+}
+
+/// The registry's arguments for an agent, which every copy is started with.
+fn launch_args(agent: &Agent) -> Vec<String> {
+    match &agent.launch {
+        tileception_acp::Launch::Npx { args, .. }
+        | tileception_acp::Launch::Uvx { args, .. }
+        | tileception_acp::Launch::Binary { args, .. } => args.clone(),
+    }
+}
+
+/// The picker's agents that match `search` by name or id, in groups: those
+/// set up first, then the others installed here, then the rest of the
+/// registry, each in the registry's order.
+fn picker_groups<'a>(
+    agents: &'a [Agent],
+    search: &str,
+    set_up: impl Fn(&Agent) -> bool,
+    installed: impl Fn(&Agent) -> bool,
+) -> [(&'static str, Vec<&'a Agent>); 3] {
+    let search = search.trim().to_lowercase();
+    let mut groups = [("SET UP", Vec::new()), ("ON THIS COMPUTER", Vec::new()), ("ACP REGISTRY", Vec::new())];
+    let matching = agents.iter().filter(|agent| {
+        search.is_empty() || agent.name.to_lowercase().contains(&search) || agent.agent_id.contains(&search)
+    });
+    for agent in matching {
+        let group = if set_up(agent) {
+            0
+        } else if installed(agent) {
+            1
+        } else {
+            2
+        };
+        groups[group].1.push(agent);
+    }
+    groups
+}
+
+/// Session events carry their owner; registry events have no owner.
+type DoctorEvent = (Option<u64>, Event);
+
+impl Doctor {
+    /// Shows the picker or the conversation. The field searches the picker,
+    /// and the message typed so far waits meanwhile.
+    fn show(&mut self, view: View) {
+        if self.view == view {
+            return;
+        }
+        std::mem::swap(&mut self.input, &mut self.stashed);
+        if view == View::Picker {
+            self.input.clear();
+        }
+        self.view = view;
+        self.focus = None;
+        self.scroll = 0.0;
+    }
+
+    /// Leaves typing a path, giving the field back the message it held.
+    fn end_path_entry(&mut self) {
+        let Some(entry) = self.path_entry.take() else { return };
+        if self.view == View::Conversation {
+            self.input = entry.draft;
+        } else {
+            self.stashed = entry.draft;
+        }
+    }
+
+    fn retire_questions(&mut self) {
+        if self.form.take().is_some() {
+            self.input.clear();
+        }
+        for message in &mut self.messages {
+            if let Message::Ask { answer: answer @ None, .. } = message {
+                *answer = Some("Cancelled".into());
+            }
+        }
+        if matches!(self.focus, Some(Hit::Answer(..))) {
+            self.focus = None;
+        }
+    }
+
+    fn discard_session(&mut self) {
+        self.session_generation += 1;
+        self.session = None;
+        self.retire_questions();
+        self.follow_up = None;
+        self.stopping = None;
     }
 }
 
@@ -437,8 +748,11 @@ fn saved_path() -> PathBuf {
 #[derive(Debug, Clone, PartialEq)]
 enum Hit {
     Pick(String),
-    /// Whether to use the program found by name ([`Unconfirmed`]).
-    UseInstalled(bool),
+    /// Which copy of the chosen agent to run.
+    Install(Installation),
+    /// Type the path of a program to run as the chosen agent instead.
+    ChoosePath,
+    CancelPath,
     OpenPicker,
     ClosePicker,
     ReloadRegistry,
@@ -463,6 +777,10 @@ enum Hit {
     Copy(String),
     /// A code block's command, run in a terminal.
     Run(String),
+    /// Into a window of its own (true), or back to the left edge.
+    PopOut(bool),
+    /// Restart the agent on the registry's newer version, by its message.
+    Update(usize),
 }
 
 /// A row of a menu over the conversation.
@@ -470,24 +788,55 @@ enum Hit {
 enum PointerAction {
     Hit(Hit),
     Send,
+    /// Text of the conversation.
     Text,
+    /// The message field.
+    Field,
+    /// The filter of a setting's open menu.
+    Filter,
+    /// The header of the window, which moves it.
+    Move,
 }
 
 impl crate::ui::PointerAction for PointerAction {
     fn activate(&self, state: &mut Tileception, _rect: Rect, point: Point) {
-        if !state.doctor.focused {
-            state.doctor.focused = true;
-            state.force_keyboard_focus_sync();
-        }
+        state.doctor_take_keys();
         match self {
             Self::Hit(hit) => {
                 state.doctor.selected = None;
+                // Moving the doctor keeps the keyboard where it was.
+                if !matches!(hit, Hit::PopOut(_)) {
+                    state.doctor.focus = None;
+                }
                 state.doctor_hit(hit.clone());
             }
-            Self::Send if state.doctor.busy => state.doctor_hit(Hit::Stop),
+            Self::Send if state.doctor.busy && !state.doctor_redirects() && state.doctor.view == View::Conversation => {
+                state.doctor_hit(Hit::Stop)
+            }
             Self::Send => state.doctor_key(keysyms::KEY_Return, Mods::default()),
             Self::Text => state.doctor_select_from(point),
+            Self::Field => state.doctor_field_press(point, false),
+            Self::Filter => state.doctor_field_press(point, true),
+            Self::Move => {
+                if let Some(client) = &state.doctor.client {
+                    client.start_move();
+                }
+            }
         }
+    }
+
+    fn middle_click(&self, state: &mut Tileception, _rect: Rect, point: Point) -> bool {
+        let filter = match self {
+            Self::Field => false,
+            Self::Filter => true,
+            _ => return false,
+        };
+        state.doctor_take_keys();
+        state.doctor.focus = None;
+        state.doctor.selected = None;
+        state.doctor_field_caret(point, filter, false);
+        state.paste_primary(Paste::Doctor);
+        true
     }
 }
 
@@ -510,6 +859,14 @@ fn model_label(option: &SessionOption) -> String {
     } else {
         format!("{}: {}", option.name, option.current_name())
     }
+}
+
+/// The colour of a row's status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Good,
+    Quiet,
+    Warning,
 }
 
 /// A laid-out piece of the panel's middle.
@@ -536,14 +893,18 @@ enum Block {
         rect: Rect,
         title: String,
         detail: String,
+        /// What is wrong with it, in the warning colour.
         note: Option<String>,
+        /// How it is doing, where nothing is wrong.
+        status: Option<(String, Tone)>,
         hit: Option<Hit>,
         current: bool,
     },
+    /// A button; greyed out without a `hit`.
     Button {
         rect: Rect,
         label: String,
-        hit: Hit,
+        hit: Option<Hit>,
         primary: bool,
     },
     Diff {
@@ -626,9 +987,12 @@ impl Block {
 
 /// Where the panel's fixed parts go.
 struct Frame {
+    /// The whole area drawn in: the panel at the left edge, or the window.
     panel: Rect,
     title: Rect,
     agent: Rect,
+    /// Pops out into a window, or docks back at the edge.
+    pop: Rect,
     messages: Rect,
     field: Rect,
     text: Rect,
@@ -673,15 +1037,111 @@ fn code_buttons(rect: Rect, run: bool) -> (Rect, Option<Rect>) {
     (copy, run)
 }
 
+/// What a key does while the keyboard is on a button or row
+/// ([`Doctor::focus`]) rather than in the message field.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FocusKey {
+    /// To the button or row at this place among them.
+    Move(usize),
+    /// Press the one at this place.
+    Choose(usize),
+    /// Back to the message field, doing nothing else.
+    Leave,
+    Scroll(f64),
+    /// Nothing to do, and the focus stays (a modifier on its own).
+    Keep,
+    /// Back to the message field, which takes the key: typing goes on there.
+    Pass,
+}
+
+/// `sym` with `mods` on the `current` of `count` buttons or rows. With
+/// `question`, they are a question's answers, which digits pick directly.
+fn focus_key(sym: u32, mods: Mods, current: usize, count: usize, question: bool) -> FocusKey {
+    let count = count.max(1);
+    let (next, previous) = ((current + 1) % count, (current + count - 1) % count);
+    if crate::config::modifier_of(sym).is_some() {
+        return FocusKey::Keep;
+    }
+    if mods.ctrl || mods.alt || mods.logo {
+        return FocusKey::Pass;
+    }
+    match sym {
+        keysyms::KEY_Escape => FocusKey::Leave,
+        keysyms::KEY_ISO_Left_Tab => FocusKey::Move(previous),
+        keysyms::KEY_Tab if mods.shift => FocusKey::Move(previous),
+        keysyms::KEY_Tab | keysyms::KEY_Right | keysyms::KEY_Down => FocusKey::Move(next),
+        keysyms::KEY_Left | keysyms::KEY_Up => FocusKey::Move(previous),
+        keysyms::KEY_Home => FocusKey::Move(0),
+        keysyms::KEY_End => FocusKey::Move(count - 1),
+        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space | keysyms::KEY_KP_Space => {
+            FocusKey::Choose(current)
+        }
+        keysyms::KEY_Page_Up => FocusKey::Scroll(-4.0),
+        keysyms::KEY_Page_Down => FocusKey::Scroll(4.0),
+        keysyms::KEY_1..=keysyms::KEY_9 | keysyms::KEY_KP_1..=keysyms::KEY_KP_9 if question => {
+            let first = if sym >= keysyms::KEY_KP_1 { keysyms::KEY_KP_1 } else { keysyms::KEY_1 };
+            let picked = (sym - first) as usize;
+            if picked < count { FocusKey::Choose(picked) } else { FocusKey::Keep }
+        }
+        _ => FocusKey::Pass,
+    }
+}
+
+/// From the message field, the key that goes over to the `count` buttons
+/// or rows above it, and to which: Shift+Tab, or Tab, Up or Down while
+/// nothing is typed. A question's answers start at the first (the main
+/// one); a list from its end nearest the field going up, else its top.
+fn focus_entry(sym: u32, mods: Mods, field_empty: bool, count: usize, question: bool) -> Option<usize> {
+    if count == 0 || mods.ctrl || mods.alt || mods.logo {
+        return None;
+    }
+    let upwards = if question { 0 } else { count - 1 };
+    match sym {
+        keysyms::KEY_ISO_Left_Tab => Some(upwards),
+        keysyms::KEY_Tab if mods.shift => Some(upwards),
+        keysyms::KEY_Up if field_empty => Some(upwards),
+        keysyms::KEY_Tab if field_empty => Some(0),
+        keysyms::KEY_Down if field_empty && !question => Some(0),
+        _ => None,
+    }
+}
+
+/// The line under an open question's buttons: its keys while it has the
+/// keyboard, or how to get to it from the message field.
+fn ask_hint(buttons: usize, focused: bool) -> String {
+    if !focused {
+        return "Shift+Tab or Up to answer here, or send a message to decline it".into();
+    }
+    let pick = match buttons.min(9) {
+        0 | 1 => "1".to_string(),
+        last => format!("1-{last}"),
+    };
+    format!("Enter or {pick} to select, arrow keys to move, Esc to return to the message")
+}
+
+/// The one-time rejection when redirecting a turn, or cancellation.
+fn reject_choice(choices: &[Choice]) -> Option<String> {
+    choices.iter().find(|choice| choice.kind == "reject_once").map(|choice| choice.choice_id.clone())
+}
+
 /// Questions offered on an empty conversation; a click asks them.
 const EXAMPLES: [&str; 3] =
     ["Make the gaps between windows smaller", "Use Ghostty as my terminal", "Why is my wallpaper not showing?"];
 
 impl Tileception {
     /// The `doctor` command: opens the panel (taking the keyboard), or
-    /// closes it when it already has the keyboard.
+    /// closes it when it already has the keyboard. Popped out, it focuses
+    /// the window, or closes it when it is focused already.
     pub fn toggle_doctor(&mut self) {
         if self.is_locked() {
+            return;
+        }
+        if self.doctor.windowed {
+            if self.doctor_window_focused() {
+                self.close_doctor();
+            } else {
+                self.open_doctor();
+            }
             return;
         }
         // Open is enough: after a click elsewhere took the keyboard, the same
@@ -694,34 +1154,270 @@ impl Tileception {
         }
     }
 
-    /// Does nothing when the doctor is switched off in `[shell]`.
+    /// Opens the doctor the way it was last used: along the edge, or as its
+    /// window, which is focused when it is open already. Does nothing when
+    /// the doctor is switched off in `[shell]`.
     pub fn open_doctor(&mut self) {
         if !self.shell().doctor() {
             tracing::info!("the doctor is switched off in [shell]");
             return;
         }
+        if self.launcher.open {
+            self.close_launcher();
+        }
+        self.notifications.focused = false;
+        self.doctor.edited = Instant::now();
+        // Loaded again now and then, so new versions of agents show.
+        let stale = self.doctor.loaded.is_none_or(|loaded| loaded.elapsed() > REGISTRY_AGAIN);
+        if (self.doctor.registry.is_none() || stale) && !self.doctor.loading {
+            self.load_registry(false);
+        }
+        if self.doctor.windowed {
+            self.open_doctor_window();
+            return self.doctor_changed();
+        }
         if !self.doctor_here() {
             self.doctor.opened = Instant::now();
         }
         self.doctor.home = self.outputs.active.clone();
-        if self.launcher.open {
-            self.close_launcher();
-        }
         self.doctor.open = true;
         self.doctor.focused = true;
-        self.doctor.edited = Instant::now();
-        if self.doctor.registry.is_none() && !self.doctor.loading {
-            self.load_registry(false);
+        self.force_keyboard_focus_sync();
+        self.doctor_changed();
+    }
+
+    /// Starts the doctor's window, or brings it forward when it is open.
+    fn open_doctor_window(&mut self) {
+        if let Some(window) = self.doctor.window {
+            self.fly_to_window(window);
+            return;
+        }
+        if self.doctor.client.is_some() {
+            // Started; its window is on its way.
+            return;
+        }
+        self.doctor.open = true;
+        self.doctor.focused = false;
+        self.doctor.pointer = (-1.0, -1.0);
+        match Client::start(self, client::Kind::Doctor) {
+            Ok(started) => self.doctor.client = Some(started),
+            Err(error) => {
+                self.doctor.open = false;
+                tracing::warn!("could not open the doctor's window: {error}");
+            }
         }
         self.force_keyboard_focus_sync();
+    }
+
+    /// Keeps where the doctor's window is, for the next one: floating or
+    /// tiled, it comes back the same way. Also when the session ends with
+    /// the window open, which closes nothing.
+    pub fn remember_doctor_window(&mut self) {
+        let Some(window) = self.doctor.window else { return };
+        let float = match self.area_for_window(window) {
+            Some(area) if self.context_area().as_ref() != Some(&area) => {
+                self.with_area(&area, |state| state.world.floating_geometry(window)).flatten()
+            }
+            // Minimized, a floating window still has its place.
+            _ => self.world.floating_geometry(window),
+        };
+        if float != self.doctor.float {
+            self.doctor.float = float;
+            self.save_doctor();
+        }
+    }
+
+    /// Puts the doctor away, panel or window. The conversation stays.
+    pub fn close_doctor(&mut self) {
+        self.remember_doctor_window();
+        self.doctor.open = false;
+        self.doctor.focused = false;
+        self.doctor.field_drag = None;
+        self.doctor.window = None;
+        if let Some(started) = self.doctor.client.take() {
+            self.loop_handle.remove(started.source);
+        }
+        self.force_keyboard_focus_sync();
+        self.doctor_changed();
+    }
+
+    /// Pops the doctor out into its own window, or docks it at the left
+    /// edge again, and remembers which for next time.
+    fn set_doctor_windowed(&mut self, windowed: bool) {
+        if self.doctor.windowed == windowed {
+            return;
+        }
+        let open = self.doctor.open;
+        self.close_doctor();
+        self.doctor.windowed = windowed;
+        self.save_doctor();
+        if open {
+            self.open_doctor();
+        }
+    }
+
+    /// The doctor has changed: draw it again, in its window too.
+    fn doctor_changed(&mut self) {
+        if let Some(started) = &self.doctor.client {
+            started.invalidate();
+        }
         self.schedule_render();
     }
 
-    pub fn close_doctor(&mut self) {
-        self.doctor.open = false;
-        self.doctor.focused = false;
-        self.force_keyboard_focus_sync();
-        self.schedule_render();
+    pub(crate) fn is_doctor_window(&self, window: WindowId) -> bool {
+        self.doctor.window == Some(window)
+    }
+
+    /// Whether the doctor's window is open and has the keyboard.
+    fn doctor_window_focused(&self) -> bool {
+        self.doctor.window.is_some()
+            && self.world.focus() == self.doctor.window
+            && self.is_active_output()
+            && !self.world.in_overview()
+    }
+
+    /// Whether typing goes to the doctor now, in either form.
+    pub(crate) fn doctor_has_keys(&self) -> bool {
+        if self.doctor.windowed { self.doctor_window_focused() } else { self.doctor.open && self.doctor.focused }
+    }
+
+    /// A click in the doctor gives it the keyboard. Its window has it
+    /// already: windows take the keyboard when clicked.
+    fn doctor_take_keys(&mut self) {
+        if !self.doctor.windowed && !self.doctor.focused {
+            self.doctor.focused = true;
+            self.force_keyboard_focus_sync();
+        }
+    }
+
+    /// Where the pointer is, in the coordinates the doctor is laid out in.
+    fn doctor_pointer(&self) -> Point {
+        if self.doctor.windowed {
+            Point::new(self.doctor.pointer.0, self.doctor.pointer.1)
+        } else {
+            Point::new(self.pointer.x, self.pointer.y)
+        }
+    }
+
+    /// A new toplevel: the doctor's own window, when it is from its client.
+    pub(crate) fn doctor_client_window(
+        &mut self,
+        surface: &smithay::wayland::shell::xdg::ToplevelSurface,
+        window: WindowId,
+    ) {
+        use smithay::reexports::wayland_server::Resource;
+        let ours =
+            self.doctor.client.as_ref().is_some_and(|started| {
+                surface.wl_surface().client().is_some_and(|owner| owner.id() == started.client_id)
+            });
+        if ours {
+            self.doctor.window = Some(window);
+        }
+    }
+
+    pub(crate) fn doctor_client_event(
+        &mut self,
+        client_id: &smithay::reexports::wayland_server::backend::ClientId,
+        event: client::Event,
+    ) {
+        if self.doctor.client.as_ref().is_none_or(|started| started.client_id != *client_id) {
+            return;
+        }
+        // Moving over the window redraws it only when what is under the
+        // pointer changes (a hover) or something is being dragged: each
+        // frame of it costs the compositor a full draw.
+        let hover = |state: &Self| state.doctor_pointer_target(state.doctor_pointer()).map(|target| target.rect);
+        let before = matches!(event, client::Event::Motion(_)).then(|| hover(self));
+        if before.is_none() {
+            self.doctor_changed();
+        }
+        if let Some(area) = self.doctor.window.and_then(|window| self.area_for_window(window))
+            && self.context_area().as_ref() != Some(&area)
+        {
+            let client_id = client_id.clone();
+            self.with_area(&area, move |state| state.doctor_client_event(&client_id, event));
+            return;
+        }
+        match event {
+            client::Event::Resize(width, height) => {
+                self.doctor.size = (f64::from(width), f64::from(height));
+                if self.doctor.menu.is_some() {
+                    self.reveal_menu_selected();
+                }
+            }
+            client::Event::Motion(point) => {
+                self.doctor.pointer = (point.x, point.y);
+                let dragged = self.doctor_drag_at(point);
+                if dragged || before != Some(hover(self)) {
+                    self.doctor_changed();
+                }
+            }
+            client::Event::Leave => self.doctor.pointer = (-1.0, -1.0),
+            client::Event::Button(true) => {
+                let point = self.doctor_pointer();
+                self.doctor_press_at(point);
+            }
+            client::Event::Button(false) => {
+                self.doctor_release_at();
+            }
+            client::Event::MiddleClick => {
+                let point = self.doctor_pointer();
+                if let Some(target) = self.doctor_pointer_target(point) {
+                    target.middle_click(self, point);
+                }
+            }
+            client::Event::Scroll(amount) if amount != 0.0 => {
+                self.doctor_scroll(if amount > 0.0 { 1.0 } else { -1.0 });
+            }
+            client::Event::Scroll(_) => {}
+            client::Event::Key { sym, mods, pressed, code } => {
+                if pressed {
+                    self.doctor_key(sym, mods);
+                    if crate::key_repeat::edits(sym, mods) {
+                        self.start_key_repeat(
+                            code,
+                            crate::key_repeat::Repeat::Commands(vec![crate::commands::Command::DoctorKey(sym, mods)]),
+                        );
+                    }
+                } else {
+                    self.key_released(code, crate::config::modifier_of(sym).is_some());
+                }
+            }
+            client::Event::Unfocus => {
+                self.stop_key_repeat();
+                self.doctor.field_drag = None;
+            }
+            // Like the panel, the window keeps its conversation when closed.
+            client::Event::Closed | client::Event::CloseRequested => return self.close_doctor(),
+        }
+        let cursor = self
+            .doctor_pointer_target(self.doctor_pointer())
+            .map_or(smithay::input::pointer::CursorIcon::Default, |target| target.cursor);
+        if let Some(started) = &self.doctor.client {
+            started.cursor(cursor);
+        }
+    }
+
+    /// Draws the doctor's window when it changed, in the context of the
+    /// screen that shows it.
+    pub(crate) fn update_doctor_client(&mut self, renderer: &mut GlesRenderer) {
+        if self.doctor.client.is_none() {
+            return;
+        }
+        if let Some(area) = self.doctor.window.and_then(|window| self.area_for_window(window))
+            && self.context_area().as_ref() != Some(&area)
+        {
+            self.with_area(&area, |state| state.render_doctor_client(renderer));
+        } else {
+            self.render_doctor_client(renderer);
+        }
+    }
+
+    fn render_doctor_client(&self, renderer: &mut GlesRenderer) {
+        let Some(client) = &self.doctor.client else { return };
+        self.render_client_window(renderer, client, self.doctor.size, |state, renderer| {
+            state.doctor_view_elements(renderer)
+        });
     }
 
     /// Opens the panel and asks `question` straight away.
@@ -737,13 +1433,15 @@ impl Tileception {
     }
 
     /// Where agent events come in, on the compositor thread.
-    fn doctor_emitter(&mut self) -> Option<tileception_acp::Emit> {
+    fn doctor_emitter(&mut self, generation: Option<u64>) -> Option<tileception_acp::Emit> {
         if self.doctor.events.is_none() {
-            let (sender, receiver) = channel::channel::<Event>();
+            let (sender, receiver) = channel::channel::<DoctorEvent>();
             let token = self
                 .loop_handle
                 .insert_source(receiver, |event, _, state| {
-                    if let channel::Event::Msg(event) = event {
+                    if let channel::Event::Msg((generation, event)) = event
+                        && generation.is_none_or(|generation| generation == state.doctor.session_generation)
+                    {
                         state.doctor_event(event);
                     }
                 })
@@ -753,34 +1451,231 @@ impl Tileception {
         }
         let sender = Mutex::new(self.doctor.events.as_ref()?.0.clone());
         Some(Arc::new(move |event| {
-            let _ = sender.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).send(event);
+            let _ = sender.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).send((generation, event));
         }))
     }
 
     fn load_registry(&mut self, refresh: bool) {
-        if let Some(emit) = self.doctor_emitter() {
+        if let Some(emit) = self.doctor_emitter(None) {
             self.doctor.loading = true;
             tileception_acp::fetch_registry(refresh, emit);
         }
     }
 
+    /// Tells the user once when the registry has a newer version of the
+    /// running agent than it reports, with a button to update it when
+    /// Tileception installed it.
+    fn offer_update(&mut self) {
+        let (Some(running), Some(agent)) = (self.doctor.running.version.clone(), self.chosen_agent()) else { return };
+        if self.doctor.session.is_none() || !tileception_acp::local::older(&running, &agent.version) {
+            return;
+        }
+        if !self.doctor.offered.insert((agent.agent_id.clone(), agent.version.clone())) {
+            return;
+        }
+        self.doctor.messages.push(Message::Update {
+            name: agent.name,
+            running,
+            latest: agent.version,
+            outside: self.doctor.running.outside.clone(),
+            done: false,
+        });
+        self.doctor_changed();
+    }
+
+    /// Starts the agent again on the registry's version, which Tileception
+    /// downloads or fetches as it would for a first start.
+    fn update_agent(&mut self, index: usize) {
+        let Some(Message::Update { name, latest, outside: None, done, .. }) = self.doctor.messages.get_mut(index)
+        else {
+            return;
+        };
+        if *done {
+            return;
+        }
+        *done = true;
+        let note = format!("Updating {name} to {latest}. This starts a new conversation.");
+        self.doctor.messages.push(Message::Note(note));
+        self.doctor.discard_session();
+        self.doctor.busy = false;
+        self.ensure_session();
+        self.doctor.scroll = 0.0;
+        self.doctor_changed();
+    }
+
     /// Where the agent comes from, for the picker, when not the registry.
     fn agent_source(&self, agent: &Agent) -> Option<String> {
-        if let Some(command) = self.config.file.doctor.agents.get(&agent.agent_id) {
-            return Some(format!("From your config: {}", command.join(" ")));
-        }
-        let installed = agent.installed.as_ref()?;
-        let path = tilde(&installed.command);
-        Some(match &installed.version {
-            Some(version) if tileception_acp::local::older(version, &agent.version) => {
-                format!("Installed {version} (the registry has {}): {path}", agent.version)
+        let installed = |path: &Path| {
+            let found = agent.installed.as_ref().filter(|installed| installed.command == path);
+            let reported = self.doctor.versions.get(path.to_string_lossy().as_ref());
+            (tilde(path), found.and_then(|installed| installed.version.as_ref()).or(reported))
+        };
+        let newer = |version: &String| tileception_acp::local::older(version, &agent.version);
+        Some(match self.effective_installation(agent) {
+            Effective::Configured(program) => {
+                format!(
+                    "From your config: {}",
+                    std::iter::once(program.command.display().to_string())
+                        .chain(program.args)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
             }
-            Some(version) => format!("Installed {version}: {path}"),
-            None if self.doctor.skip_installed.get(&agent.agent_id) == Some(&installed.command) => {
-                return None;
-            }
-            None => format!("Installed: {path}"),
+            Effective::Ask(path) => format!("Installed: {}", tilde(&path)),
+            Effective::Use(Installation::Custom(path)) => format!("Your program: {}", tilde(&path)),
+            Effective::Use(Installation::Own(path)) => match installed(&path) {
+                (path, Some(version)) if newer(version) => {
+                    format!("Installed {version} (the registry has {}): {path}", agent.version)
+                }
+                (path, Some(version)) => format!("Installed {version}: {path}"),
+                (path, None) => format!("Installed: {path}"),
+            },
+            Effective::Use(Installation::Wizard) => match self.doctor.kept.get(&agent.agent_id) {
+                Some(version) if newer(version) => {
+                    format!("Wizard's copy {version} (the registry has {})", agent.version)
+                }
+                Some(version) => format!("Wizard's copy {version}"),
+                None => return None,
+            },
         })
+    }
+
+    /// An agent the user has set up: in the config, chosen or given a copy.
+    fn agent_set_up(&self, agent: &Agent) -> bool {
+        self.doctor.agent.as_ref() == Some(&agent.agent_id)
+            || self.config.file.doctor.agents.contains_key(&agent.agent_id)
+            || self.doctor.installations.contains_key(&agent.agent_id)
+    }
+
+    /// How an agent is doing, for its row: the chosen one's state, or a
+    /// newer version for another installed one.
+    fn agent_status(&self, agent: &Agent) -> Option<(String, Tone)> {
+        if self.doctor.agent.as_ref() == Some(&agent.agent_id) {
+            let (text, tone) = if self.doctor.unconfirmed.is_some() {
+                ("Choose a copy", Tone::Warning)
+            } else {
+                match &self.doctor.status {
+                    _ if self.doctor.session.is_none() => ("Stopped", Tone::Warning),
+                    Status::Ready => ("In use", Tone::Good),
+                    Status::Starting(_) => ("Starting", Tone::Quiet),
+                    Status::NeedsLogin(_) | Status::LoggingIn { .. } => ("Needs login", Tone::Warning),
+                    Status::Failed(_) => ("Stopped", Tone::Warning),
+                }
+            };
+            return Some((text.into(), tone));
+        }
+        let version = match self.effective_installation(agent) {
+            Effective::Use(Installation::Wizard) => self.doctor.kept.get(&agent.agent_id),
+            Effective::Use(Installation::Own(path)) => agent
+                .installed
+                .as_ref()
+                .filter(|installed| installed.command == path)
+                .and_then(|installed| installed.version.as_ref())
+                .or_else(|| self.doctor.versions.get(path.to_string_lossy().as_ref())),
+            _ => None,
+        }?;
+        tileception_acp::local::older(version, &agent.version).then(|| ("Update available".into(), Tone::Quiet))
+    }
+
+    /// Under the chosen agent in the picker: which copy of it runs, from
+    /// `area`'s top. Returns the top of what follows.
+    fn layout_installations(&self, blocks: &mut Vec<Block>, agent: &Agent, area: Rect) -> f64 {
+        let (left, width, mut top) = (area.x + 20.0, area.w - 20.0, area.y);
+        let effective = self.effective_installation(agent);
+        if let Effective::Configured(_) = effective {
+            let text = "Configured under [wizard.agents]. Remove that entry to choose a copy here.";
+            let height = self.measure_text(text, self.note_style(), width - 24.0).1;
+            blocks.push(Block::Note {
+                rect: Rect::new(left + 12.0, top, width - 24.0, height + 12.0),
+                text: text.into(),
+            });
+            return top + height + 12.0 + GAP;
+        }
+        let wizard = match (&agent.launch, self.doctor.kept.get(&agent.agent_id)) {
+            (tileception_acp::Launch::Binary { .. }, Some(version)) if *version == agent.version => {
+                format!("Downloaded {version}, kept up to date by Wizard")
+            }
+            (tileception_acp::Launch::Binary { .. }, Some(version)) => {
+                format!("Downloaded {version}; updates to {} on next start", agent.version)
+            }
+            (tileception_acp::Launch::Binary { .. }, None) => {
+                format!("Downloads {} from the ACP Registry", agent.version)
+            }
+            (tileception_acp::Launch::Npx { package, .. }, _) => format!("Runs {package} with npx"),
+            (tileception_acp::Launch::Uvx { package, .. }, _) => format!("Runs {package} with uvx"),
+        };
+        let own = match &effective {
+            Effective::Use(Installation::Own(path)) | Effective::Ask(path) => Some(path.clone()),
+            _ => agent.installed.as_ref().map(|installed| installed.command.clone()),
+        };
+        let custom = match self.doctor.installations.get(&agent.agent_id) {
+            Some(Installation::Custom(path)) => tilde(path),
+            _ => "Type the path of the program to run".into(),
+        };
+        let mut rows = vec![(
+            "Wizard's copy".to_string(),
+            wizard,
+            self.doctor.missing_download.get(&agent.agent_id).cloned(),
+            Hit::Install(Installation::Wizard),
+            effective == Effective::Use(Installation::Wizard),
+        )];
+        if let Some(path) = own {
+            let version = agent
+                .installed
+                .as_ref()
+                .filter(|installed| installed.command == path)
+                .and_then(|installed| installed.version.clone())
+                .or_else(|| self.doctor.versions.get(path.to_string_lossy().as_ref()).cloned());
+            let detail = match version {
+                Some(version) => format!("{version}: {}", tilde(&path)),
+                None => tilde(&path),
+            };
+            let current = effective == Effective::Use(Installation::Own(path.clone()));
+            rows.push(("Installed copy".into(), detail, None, Hit::Install(Installation::Own(path)), current));
+        }
+        let custom_current = matches!(effective, Effective::Use(Installation::Custom(_)));
+        rows.push(("Another program".into(), custom, None, Hit::ChoosePath, custom_current));
+        for (title, detail, missing, hit, current) in rows {
+            blocks.push(Block::Row {
+                rect: Rect::new(left, top, width, ROW_H),
+                title,
+                detail,
+                hit: missing.is_none().then_some(hit),
+                note: missing,
+                status: None,
+                current,
+            });
+            top += ROW_H + 4.0;
+        }
+        top + 4.0
+    }
+
+    /// How an agent starts: the config's command, else the copy the user
+    /// chose, else an installed copy (asking first about one found only by
+    /// name), else the registry's.
+    fn effective_installation(&self, agent: &Agent) -> Effective {
+        let env = match &agent.launch {
+            tileception_acp::Launch::Npx { env, .. }
+            | tileception_acp::Launch::Uvx { env, .. }
+            | tileception_acp::Launch::Binary { env, .. } => env,
+        };
+        if let Some(program) = self.config.file.doctor.program(&agent.agent_id, env) {
+            return Effective::Configured(program);
+        }
+        match self.doctor.installations.get(&agent.agent_id) {
+            // A copy that is gone, or a desktop app chosen before Wizard
+            // knew them, is chosen again.
+            Some(Installation::Own(path)) if !runnable_agent(path) => {}
+            Some(installation) => return Effective::Use(installation.clone()),
+            None => {}
+        }
+        match &agent.installed {
+            Some(installed) if installed.matched == tileception_acp::local::Match::Package => {
+                Effective::Use(Installation::Own(installed.command.clone()))
+            }
+            Some(installed) => Effective::Ask(installed.command.clone()),
+            None => Effective::Use(Installation::Wizard),
+        }
     }
 
     fn chosen_agent(&self) -> Option<Agent> {
@@ -798,31 +1693,32 @@ impl Tileception {
         if agent.is_none() && test_agent.is_none() {
             return;
         }
-        let configured = agent.as_ref().and_then(|agent| {
-            let env = match &agent.launch {
-                tileception_acp::Launch::Npx { env, .. }
-                | tileception_acp::Launch::Uvx { env, .. }
-                | tileception_acp::Launch::Binary { env, .. } => env,
-            };
-            self.config.file.doctor.program(&agent.agent_id, env)
-        });
-        // A program found only by name may be another one: the user says once.
+        let mut configured = None;
         if test_agent.is_none()
-            && configured.is_none()
             && let Some(agent) = &mut agent
-            && let Some(installed) = &agent.installed
-            && installed.matched == tileception_acp::local::Match::Name
         {
-            let path = installed.command.clone();
-            if self.doctor.skip_installed.get(&agent.agent_id) == Some(&path) {
-                agent.installed = None;
-            } else if self.doctor.use_installed.get(&agent.agent_id) != Some(&path) {
-                self.doctor.unconfirmed = Some(Unconfirmed { agent_id: agent.agent_id.clone(), path });
-                return;
+            match self.effective_installation(agent) {
+                Effective::Configured(program) => configured = Some(program),
+                // A program found only by name may be another one: the user says once.
+                Effective::Ask(path) => {
+                    self.doctor.unconfirmed = Some(Unconfirmed { agent_id: agent.agent_id.clone(), path });
+                    return;
+                }
+                Effective::Use(Installation::Wizard) => agent.installed = None,
+                Effective::Use(Installation::Own(path) | Installation::Custom(path)) => {
+                    if agent.installed.as_ref().is_none_or(|installed| installed.command != path) {
+                        agent.installed = Some(tileception_acp::local::Installed {
+                            command: path,
+                            prefix: Vec::new(),
+                            version: None,
+                            matched: tileception_acp::local::Match::Name,
+                        });
+                    }
+                }
             }
         }
         self.doctor.unconfirmed = None;
-        let Some(emit) = self.doctor_emitter() else { return };
+        let Some(emit) = self.doctor_emitter(Some(self.doctor.session_generation)) else { return };
         // The documented defaults, for the agent to read.
         let defaults = state_dir().join("default-config.toml");
         if let Err(error) =
@@ -859,6 +1755,16 @@ impl Tileception {
                 Err(error) => self.doctor.mode_env_warning = Some(error),
             }
         }
+        if is_codex(self.doctor.agent.as_deref()) {
+            match codex_config(std::env::var("CODEX_CONFIG").ok().as_deref()) {
+                Ok(config) => {
+                    env.insert("CODEX_CONFIG".into(), config);
+                }
+                Err(error) => tracing::warn!("Codex keeps its config as it is: {error}"),
+            }
+        }
+        self.doctor.tool_token = crate::doctor_mcp::new_token();
+        let servers = self.doctor_mcp_servers();
         self.doctor.session = Some(match (test_agent, agent) {
             (Some(line), _) => {
                 let mut words = line.split_whitespace().map(str::to_string);
@@ -866,13 +1772,18 @@ impl Tileception {
                 let program =
                     tileception_acp::install::Program { command, args: words.collect(), env: Default::default() };
                 self.doctor.agent.get_or_insert_with(|| "test agent".into());
-                Session::start_program("Test agent".into(), program, cwd, context, env, emit)
+                Session::start_program("Test agent".into(), program, cwd, context, env, servers, emit)
             }
             (None, Some(agent)) => {
                 self.doctor.status = Status::Starting(format!("Starting {}\u{2026}", agent.name));
+                self.doctor.running.outside = if configured.is_some() {
+                    Some(Outside::Configured)
+                } else {
+                    agent.installed.as_ref().map(|installed| Outside::Installed(installed.command.clone()))
+                };
                 match configured {
-                    Some(program) => Session::start_program(agent.name, program, cwd, context, env, emit),
-                    None => Session::start(agent, cwd, context, env, emit),
+                    Some(program) => Session::start_program(agent.name, program, cwd, context, env, servers, emit),
+                    None => Session::start(agent, cwd, context, env, servers, emit),
                 }
             }
             (None, None) => return,
@@ -890,15 +1801,61 @@ impl Tileception {
 
     fn pick_agent(&mut self, agent_id: String) {
         if self.doctor.agent.as_ref() != Some(&agent_id) {
-            self.doctor.session = None;
+            // A path being typed was for the agent before.
+            self.doctor.end_path_entry();
+            self.doctor.discard_session();
             self.doctor.unconfirmed = None;
             self.doctor.busy = false;
             self.doctor.agent = Some(agent_id);
             self.save_doctor();
         }
-        self.doctor.view = View::Conversation;
-        self.doctor.scroll = 0.0;
+        self.doctor.show(View::Conversation);
         self.ensure_session();
+    }
+
+    /// Runs another copy of the chosen agent, starting it again.
+    fn choose_installation(&mut self, installation: Installation) {
+        let Some(agent_id) = self.doctor.agent.clone() else { return };
+        self.doctor.unconfirmed = None;
+        let changed = self.doctor.installations.get(&agent_id) != Some(&installation);
+        if changed {
+            self.doctor.installations.insert(agent_id, installation);
+            self.save_doctor();
+            self.doctor.discard_session();
+            self.doctor.busy = false;
+        }
+        self.doctor.show(View::Conversation);
+        self.doctor.end_path_entry();
+        self.ensure_session();
+    }
+
+    /// The path typed in the message field: the program to run as the
+    /// chosen agent, when it can run.
+    fn path_entered(&mut self) {
+        let typed = self.doctor.input.text.trim().to_string();
+        if typed.is_empty() {
+            return;
+        }
+        let path = expand_home(&typed);
+        let error = if !path.is_absolute() {
+            Some(format!("Type the whole path, starting with / or ~/, not {typed}."))
+        } else if !path.is_file() {
+            Some(format!("There is no program at {typed}."))
+        } else if tileception_acp::local::desktop_app(&path) {
+            Some(format!("{typed} is a desktop app, not an agent for the terminal."))
+        } else if !runnable_agent(&path) {
+            Some(format!("{typed} is not executable."))
+        } else {
+            None
+        };
+        match error {
+            Some(error) => {
+                if let Some(entry) = &mut self.doctor.path_entry {
+                    entry.error = Some(error);
+                }
+            }
+            None => self.choose_installation(Installation::Custom(path)),
+        }
     }
 
     fn send_to_doctor(&mut self, text: String) {
@@ -919,10 +1876,10 @@ impl Tileception {
         (rgba, width, height): (Vec<u8>, u32, u32),
     ) -> Result<usize, &'static str> {
         if self.doctor.busy {
-            return Err("I'm still thinking about the last one. It's in the doctor.");
+            return Err("I'm still thinking about the last one. It's with the Wizard.");
         }
         if self.doctor.agent.is_none() && test_agent().is_none() {
-            return Err("Pick an agent in the doctor first, then ask me again.");
+            return Err("Pick an agent in the Wizard first, then ask me again.");
         }
         // The agent list loads when the panel first opens; the duck may come first.
         if self.doctor.registry.is_none() && !self.doctor.loading {
@@ -932,7 +1889,7 @@ impl Tileception {
         let mark = self.doctor.messages.len();
         if !self.submit_to_doctor(question, prompt) {
             self.doctor.attachments.pop();
-            return Err("The doctor's agent is not available yet. Have a look in the doctor.");
+            return Err("The Wizard's agent is not available yet. Have a look in the Wizard.");
         }
         Ok(mark)
     }
@@ -944,7 +1901,7 @@ impl Tileception {
             return false;
         }
         if self.doctor.agent.is_none() && test_agent().is_none() {
-            self.doctor.view = View::Picker;
+            self.doctor.show(View::Picker);
             self.doctor.messages.push(Message::Note("Choose an agent first.".into()));
             return false;
         }
@@ -956,6 +1913,14 @@ impl Tileception {
             self.doctor.messages.push(Message::Note("The agent is not available yet.".into()));
             return false;
         }
+        let attachments = self.show_sent(shown);
+        self.start_turn(prompt, attachments);
+        true
+    }
+
+    /// Puts a message and the pictures waiting to go with it into the
+    /// conversation; returns the pictures.
+    fn show_sent(&mut self, shown: String) -> Vec<Attachment> {
         let attachments = std::mem::take(&mut self.doctor.attachments);
         if !attachments.is_empty() {
             self.doctor
@@ -965,8 +1930,16 @@ impl Tileception {
         if !shown.is_empty() {
             self.doctor.messages.push(Message::User(shown));
         }
-        self.doctor.view = View::Conversation;
+        self.doctor.show(View::Conversation);
         self.doctor.scroll = 0.0;
+        attachments
+    }
+
+    /// Prompts the agent, now or once it is ready for it.
+    fn start_turn(&mut self, prompt: String, attachments: Vec<Attachment>) {
+        // Right after login the agent list may still be loading: keep the
+        // question until the agent has started.
+        let starting = self.doctor.session.is_none() && (self.doctor.loading || self.doctor.unconfirmed.is_some());
         self.doctor.busy = true;
         self.doctor.stopping = None;
         self.doctor.approved.clear();
@@ -976,7 +1949,6 @@ impl Tileception {
         } else {
             self.prompt_doctor(prompt, attachments);
         }
-        true
     }
 
     fn prompt_doctor(&mut self, text: String, attachments: Vec<Attachment>) {
@@ -1043,7 +2015,7 @@ impl Tileception {
             }
             Loaded::Attachment(Err(error)) => self.doctor.messages.push(Message::Note(error)),
         }
-        self.schedule_render();
+        self.doctor_changed();
     }
 
     /// Starts loading the pictures in the newest answer that are not loaded yet.
@@ -1068,7 +2040,7 @@ impl Tileception {
     /// A pasted or opened picture, made ready to send on another thread.
     pub fn doctor_attach(&mut self, bytes: Arc<[u8]>) {
         if self.doctor.attachments.len() >= MAX_ATTACHMENTS {
-            let note = format!("At most {MAX_ATTACHMENTS} pictures go with one message.");
+            let note = format!("You can attach up to {MAX_ATTACHMENTS} pictures per message.");
             self.doctor.messages.push(Message::Note(note));
             return;
         }
@@ -1091,12 +2063,17 @@ impl Tileception {
         let event = match event {
             Event::Permission { id: request_id, title, choices, action } => {
                 self.doctor_permission(request_id, title, choices, action);
-                self.schedule_render();
+                self.doctor_changed();
                 return;
             }
             Event::File { id: request_id, op: file_op } => {
                 self.doctor_file(request_id, file_op);
-                self.schedule_render();
+                self.doctor_changed();
+                return;
+            }
+            Event::Form { id: request_id, message, fields } => {
+                self.doctor_form(request_id, message, fields);
+                self.doctor_changed();
                 return;
             }
             other => other,
@@ -1105,11 +2082,12 @@ impl Tileception {
         match event {
             Event::Registry(result) => {
                 doctor.loading = false;
+                doctor.loaded = Some(Instant::now());
                 // A saved agent that left the registry: choose again.
                 if let (Ok(agents), Some(agent_id), None) = (&result, &doctor.agent, &doctor.session)
                     && !agents.iter().any(|agent| &agent.agent_id == agent_id)
                 {
-                    doctor.view = View::Picker;
+                    doctor.show(View::Picker);
                 }
                 doctor.missing = match &result {
                     Ok(agents) => {
@@ -1117,10 +2095,29 @@ impl Tileception {
                     }
                     Err(_) => Default::default(),
                 };
+                // The registry's own copy, whatever else is installed.
+                let download = |agent: &Agent| Agent { installed: None, ..agent.clone() };
+                doctor.missing_download = match &result {
+                    Ok(agents) => agents
+                        .iter()
+                        .filter_map(|agent| Some((agent.agent_id.clone(), download(agent).missing()?)))
+                        .collect(),
+                    Err(_) => Default::default(),
+                };
+                doctor.kept = match &result {
+                    Ok(agents) => agents
+                        .iter()
+                        .filter_map(|agent| {
+                            Some((agent.agent_id.clone(), tileception_acp::install::kept_version(agent)?))
+                        })
+                        .collect(),
+                    Err(_) => Default::default(),
+                };
                 doctor.registry = Some(result);
                 if doctor.view == View::Conversation && (doctor.open || doctor.waiting.is_some()) {
                     self.ensure_session();
                 }
+                self.offer_update();
                 // A question asked while the list loaded, for an agent that did not start.
                 let doctor = &mut self.doctor;
                 if doctor.session.is_none() && doctor.waiting.take().is_some() {
@@ -1131,6 +2128,8 @@ impl Tileception {
             Event::Status(status) => {
                 match &status {
                     Status::Starting(_) => {
+                        doctor.running.version = None;
+                        doctor.retire_questions();
                         doctor.options_ready = false;
                         doctor.agent_mode = None;
                         doctor.restate_mode = true;
@@ -1138,18 +2137,40 @@ impl Tileception {
                     Status::Failed(error) => {
                         doctor.messages.push(Message::Note(error.clone()));
                         doctor.waiting = None;
-                        doctor.session = None;
+                        doctor.discard_session();
                         doctor.busy = false;
                         doctor.options.clear();
                         doctor.menu = None;
                     }
                     Status::NeedsLogin(logins) => {
+                        doctor.retire_questions();
                         doctor.busy = false;
                         doctor.logins.clone_from(logins);
                     }
                     _ => {}
                 }
+                let ready = matches!(status, Status::Ready);
                 doctor.status = status;
+                // Wizard's copy may have just been downloaded or updated.
+                if ready && let Some(agent) = self.chosen_agent() {
+                    match tileception_acp::install::kept_version(&agent) {
+                        Some(version) => self.doctor.kept.insert(agent.agent_id, version),
+                        None => self.doctor.kept.remove(&agent.agent_id),
+                    };
+                }
+            }
+            // Late text from a turn stopped for a typed message belongs
+            // before that message.
+            Event::Text(text) if doctor.follow_up.is_some() && doctor.follow_up_at <= doctor.messages.len() => {
+                let place = doctor.follow_up_at;
+                match place.checked_sub(1).and_then(|before| doctor.messages.get_mut(before)) {
+                    Some(Message::Agent(last)) => last.push_str(&text),
+                    _ => {
+                        doctor.messages.insert(place, Message::Agent(text));
+                        doctor.follow_up_at += 1;
+                    }
+                }
+                self.load_pictures();
             }
             Event::Text(text) => {
                 match doctor.messages.last_mut() {
@@ -1182,20 +2203,26 @@ impl Tileception {
                     }),
                 }
             }
-            Event::Permission { .. } | Event::File { .. } => {}
+            Event::Permission { .. } | Event::File { .. } | Event::Form { .. } => {}
             Event::TurnEnded(reason) => {
                 doctor.busy = false;
                 doctor.stopping = None;
                 doctor.approved.clear();
+                // Stopped for a message typed instead of an answer, which
+                // goes now; that says enough.
+                let redirected = doctor.follow_up.is_some();
                 let note = match reason.as_str() {
                     "refusal" => Some("The agent declined to answer."),
                     "max_tokens" | "max_turn_requests" => Some("The agent stopped: its answer got too long."),
-                    "cancelled" => Some("Stopped."),
+                    "cancelled" if !redirected => Some("Stopped."),
                     _ => None,
                 };
                 // Not after /clear: the conversation it ended is gone.
                 if let Some(note) = note.filter(|_| !doctor.messages.is_empty()) {
                     doctor.messages.push(Message::Note(note.into()));
+                }
+                if let Some((prompt, attachments)) = self.doctor.follow_up.take() {
+                    self.start_turn(prompt, attachments);
                 }
             }
             Event::Note(text) => doctor.messages.push(Message::Note(text)),
@@ -1230,6 +2257,19 @@ impl Tileception {
                 }
             }
             Event::Commands(commands) => doctor.commands = commands,
+            Event::Version(version) => {
+                // Remembered for the agent list, where an installed
+                // program's version cannot be read without running it.
+                if let Some(Outside::Installed(path)) = &doctor.running.outside {
+                    let path = path.to_string_lossy().into_owned();
+                    if doctor.versions.get(&path) != Some(&version) {
+                        doctor.versions.insert(path, version.clone());
+                        self.save_doctor();
+                    }
+                }
+                self.doctor.running.version = Some(version);
+                self.offer_update();
+            }
             Event::Images(takes) => {
                 doctor.takes_images = Some(takes);
                 if doctor.options_ready
@@ -1239,7 +2279,7 @@ impl Tileception {
                 }
             }
         }
-        self.schedule_render();
+        self.doctor_changed();
     }
 
     fn doctor_reply(&self, request_id: serde_json::Value, result: Result<serde_json::Value, String>) {
@@ -1279,6 +2319,118 @@ impl Tileception {
             answer: None,
         });
         self.doctor.scroll = 0.0;
+        self.focus_new_question();
+    }
+
+    /// The plugins' tool servers for an agent session, with this session's
+    /// token: one per plugin offering Doctor tools.
+    fn doctor_mcp_servers(&self) -> Vec<tileception_acp::McpServer> {
+        let (Some(plugins), Some(token)) = (&self.plugins, &self.doctor.tool_token) else { return Vec::new() };
+        let exe = match crate::bundled::exe() {
+            Ok(exe) => PathBuf::from(exe),
+            Err(error) => {
+                tracing::warn!("Doctor gets no plugin tools: {error}");
+                return Vec::new();
+            }
+        };
+        let mut env: tileception_acp::Env = [(crate::doctor_mcp::TOKEN.to_string(), token.clone())].into();
+        if let Some(socket) = &self.ipc_socket {
+            env.insert("TILECEPTION_SOCKET".into(), socket.to_string_lossy().into_owned());
+        }
+        crate::doctor_mcp::servers(&exe, &plugins.doctor_plugins(), &env)
+    }
+
+    /// Whether a plugin tool server's token is this agent session's.
+    fn doctor_token(&self, token: &str) -> Result<(), String> {
+        match &self.doctor.tool_token {
+            Some(current) if self.doctor.session.is_some() && current == token => Ok(()),
+            _ => Err("this is not the token of Doctor's agent; restart the agent".into()),
+        }
+    }
+
+    /// `doctor tools <token> <plugin>`: the tools a plugin offers Doctor's
+    /// agent and what to tell it about them, as JSON.
+    pub(crate) fn doctor_tools_command(&mut self, token: &str, plugin: &str) -> Result<String, String> {
+        self.doctor_token(token)?;
+        let plugins = self.plugins.as_ref().ok_or("plugins are not running")?;
+        let (tools, instructions) =
+            plugins.doctor_offer(plugin).ok_or_else(|| format!("plugin {plugin} offers Doctor no tools now"))?;
+        Ok(format!("{}\n", serde_json::json!({ "tools": tools, "instructions": instructions })))
+    }
+
+    /// `doctor call <token> <plugin> <tool> <json>`: one of the plugin's
+    /// Doctor tools, called when the permission mode allows it and asked
+    /// in the panel otherwise. Answered once the plugin is.
+    pub(crate) fn doctor_call_command(
+        &mut self,
+        token: &str,
+        plugin: String,
+        tool: String,
+        arguments: serde_json::Value,
+    ) -> Result<String, String> {
+        self.doctor_token(token)?;
+        let plugins = self.plugins.as_ref().ok_or("plugins are not running")?;
+        let (tools, _) =
+            plugins.doctor_offer(&plugin).ok_or_else(|| format!("plugin {plugin} offers Doctor no tools now"))?;
+        let entry = tools
+            .iter()
+            .find(|entry| entry["name"] == tool.as_str())
+            .ok_or_else(|| format!("plugin {plugin} offers Doctor no tool {tool}"))?;
+        let call = doctor_policy::PluginCall {
+            plugin: &plugin,
+            bundled: plugins.bundled(&plugin),
+            read_only: crate::plugins::read_only(entry),
+        };
+        let allowed = doctor_policy::may_call(self.doctor.mode, call);
+        let request = plugins.call_number();
+        let title = tool_title(&plugin, &tool, &arguments);
+        if allowed {
+            plugins.tool_as(crate::plugins::Place::Doctor, request, plugin, tool, arguments);
+            self.defer_reply(request);
+            self.doctor.messages.push(Message::Note(format!("Went ahead ({}): {title}", self.doctor.mode.label())));
+        } else {
+            self.defer_reply_for(request, TOOL_ASK_WAIT, "nobody allowed this in time; nothing was done");
+            let choices = vec![
+                Choice { choice_id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
+                Choice { choice_id: "deny".into(), name: "Deny".into(), kind: "reject_once".into() },
+            ];
+            let reply = AskReply::Tool { request, plugin, tool, arguments };
+            self.doctor.messages.push(Message::Ask { reply, title, choices, diff: Vec::new(), answer: None });
+            self.doctor.scroll = 0.0;
+        }
+        self.schedule_render();
+        Ok(String::new())
+    }
+
+    /// The user allowed or denied a plugin tool call.
+    fn doctor_tool_decided(
+        &mut self,
+        request: u64,
+        plugin: String,
+        tool: String,
+        arguments: serde_json::Value,
+        allowed: bool,
+    ) {
+        if !allowed {
+            self.reply_later(request, Err("The user declined; nothing was done.".into()));
+            return;
+        }
+        // Allowing after the agent gave up must not do it anyway.
+        if !self.reply_awaited(request) {
+            self.doctor
+                .messages
+                .push(Message::Note("The agent is no longer waiting for this; nothing was done.".into()));
+            return;
+        }
+        match &self.plugins {
+            Some(plugins) => plugins.tool_as(crate::plugins::Place::Doctor, request, plugin, tool, arguments),
+            None => self.reply_later(request, Err("plugins are not running".into())),
+        }
+    }
+
+    /// A plugin answered a call of Doctor's agent.
+    pub(crate) fn doctor_tool_answered(&mut self, request: u64, result: Result<serde_json::Value, String>) {
+        self.reply_later(request, result.map(|value| format!("{value}\n")));
     }
 
     /// A file the agent reads or writes through Tileception.
@@ -1301,6 +2453,7 @@ impl Tileception {
                     let choices = yes_no("Allow", "Deny");
                     self.doctor.messages.push(Message::Ask { reply, title, choices, diff: Vec::new(), answer: None });
                     self.doctor.scroll = 0.0;
+                    self.focus_new_question();
                 }
             }
             tileception_acp::FileOp::Write { path, content } => {
@@ -1324,8 +2477,141 @@ impl Tileception {
                     let choices = yes_no("Apply", "Reject");
                     self.doctor.messages.push(Message::Ask { reply, title, choices, diff, answer: None });
                     self.doctor.scroll = 0.0;
+                    self.focus_new_question();
                 }
             }
+        }
+    }
+
+    /// The agent asks the user to fill in a form: its questions come one by
+    /// one, as questions with buttons, or answered by typing.
+    fn doctor_form(&mut self, request_id: serde_json::Value, message: String, fields: Vec<tileception_acp::FormField>) {
+        use tileception_acp::FieldKind;
+        if self.doctor.form.is_some() || fields.iter().any(|field| field.required && field.kind == FieldKind::Other) {
+            if let Some(session) = &self.doctor.session {
+                session.send(Request::Form { id: request_id, answers: None });
+            }
+            self.doctor.messages.push(Message::Note("The agent asked something the Wizard cannot show yet.".into()));
+            return;
+        }
+        if !message.trim().is_empty() {
+            self.doctor.messages.push(Message::Info(message));
+        }
+        self.doctor.form = Some(Form { request_id, fields, answers: Vec::new(), error: None });
+        self.ask_form_field(None);
+    }
+
+    /// Asks the form's next question: `note`'s field when given, else the
+    /// first one not answered yet. With none left, the answers go back.
+    fn ask_form_field(&mut self, note: Option<usize>) {
+        use tileception_acp::FieldKind;
+        let Some(form) = &self.doctor.form else { return };
+        let answered = |key: &str| form.answers.iter().any(|(answered, _)| answered == key);
+        let next = note.or_else(|| {
+            form.fields
+                .iter()
+                .position(|field| field.note_for.is_none() && field.kind != FieldKind::Other && !answered(&field.key))
+        });
+        let Some(index) = next else {
+            let form = self.doctor.form.take();
+            if let (Some(form), Some(session)) = (form, &self.doctor.session) {
+                session.send(Request::Form { id: form.request_id, answers: Some(form.answers) });
+            }
+            return;
+        };
+        let field = &form.fields[index];
+        let choice =
+            |value: &str, name: &str| Choice { choice_id: value.into(), name: name.into(), kind: "allow_once".into() };
+        let choices = match &field.kind {
+            FieldKind::Choice(options) => options.iter().map(|option| choice(&option.value, &option.label)).collect(),
+            FieldKind::Bool => vec![choice("true", "Yes"), choice("false", "No")],
+            _ => Vec::new(),
+        };
+        let mut title = if field.note_for.is_some() { "Your answer".to_string() } else { field.title.clone() };
+        if let Some(description) = field.description.as_deref().map(str::trim)
+            && !description.is_empty()
+            && description != title
+        {
+            title.push('\n');
+            title.push_str(description);
+        }
+        let reply = AskReply::Form { request_id: form.request_id.clone(), field: index };
+        self.doctor.messages.push(Message::Ask { reply, title, choices, diff: Vec::new(), answer: None });
+        self.doctor.scroll = 0.0;
+        self.focus_new_question();
+    }
+
+    /// Validates and answers the form's question, or declines it with `None`.
+    fn answer_form(&mut self, index: usize, value: Option<String>, typed: bool) {
+        use tileception_acp::FieldKind;
+        let Some(form) = self.doctor.form.as_mut() else { return };
+        let Some(Message::Ask { reply: AskReply::Form { request_id, field }, choices, answer: answer @ None, .. }) =
+            self.doctor.messages.get_mut(index)
+        else {
+            return;
+        };
+        if *request_id != form.request_id {
+            return;
+        }
+        let Some(asked) = form.fields.get(*field) else { return };
+        let Some(value) = value else {
+            *answer = Some("Declined".into());
+            self.doctor.form = None;
+            if let Some(session) = &self.doctor.session {
+                session.send(Request::Form { id: request_id.clone(), answers: None });
+            }
+            return self.focus_pending_question();
+        };
+        let key = asked.key.clone();
+        let other = match &asked.kind {
+            FieldKind::Choice(options) => options.iter().find(|option| option.label.eq_ignore_ascii_case("other")),
+            _ => None,
+        };
+        let note = other
+            .and_then(|_| form.fields.iter().position(|candidate| candidate.note_for.as_deref() == Some(key.as_str())));
+        let parsed = form_value(&asked.kind, &value).map(|parsed| (parsed, None)).or_else(|error| {
+            let Some((other, note)) = other.zip(note).filter(|_| typed) else { return Err(error) };
+            let field = &form.fields[note];
+            if field.kind != FieldKind::Text {
+                return Err(error);
+            }
+            Ok((
+                serde_json::Value::String(other.value.clone()),
+                Some((field.key.clone(), serde_json::Value::String(value.clone()))),
+            ))
+        });
+        let (parsed, note_answer) = match parsed {
+            Ok(answer) => answer,
+            Err(error) => {
+                form.error = Some(error);
+                self.doctor.focus = None;
+                self.doctor.scroll = 0.0;
+                return;
+            }
+        };
+        let label = if typed {
+            self.doctor.input.clear();
+            value.clone()
+        } else {
+            choices
+                .iter()
+                .find(|choice| choice.choice_id == value)
+                .map_or_else(|| value.clone(), |choice| choice.name.clone())
+        };
+        *answer = Some(label);
+        form.error = None;
+        // Choosing "Other" asks for the words that go with it, unless they were typed already.
+        let next = if let Some(answer) = note_answer {
+            form.answers.push(answer);
+            None
+        } else {
+            note.filter(|_| other.is_some_and(|option| option.value == value))
+        };
+        form.answers.retain(|(answered, _)| *answered != key);
+        form.answers.push((key, parsed));
+        self.ask_form_field(next);
+        if self.doctor.form.is_none() {
+            self.focus_pending_question();
         }
     }
 
@@ -1376,7 +2662,7 @@ impl Tileception {
             // Selecting the same mode retries an agent's rejected setting.
             self.doctor.agent_mode = None;
             self.sync_agent_mode();
-            self.schedule_render();
+            self.doctor_changed();
             return;
         }
         self.doctor.mode = mode;
@@ -1405,13 +2691,13 @@ impl Tileception {
                 session.send(Request::RestartEnv(env));
             }
             self.doctor.messages.push(Message::Note(
-                "OpenCode restarted for the new permission mode; a new conversation starts with your next message."
+                "OpenCode restarted for the new permission mode. Your next message will start a new conversation."
                     .into(),
             ));
         } else {
             self.sync_agent_mode();
         }
-        self.schedule_render();
+        self.doctor_changed();
     }
 
     /// Select a verified agent mode for every Tileception permission mode.
@@ -1431,8 +2717,12 @@ impl Tileception {
             agent: self.doctor.agent.clone(),
             mode: self.doctor.mode,
             models: self.doctor.models.clone(),
-            use_installed: self.doctor.use_installed.clone(),
-            skip_installed: self.doctor.skip_installed.clone(),
+            installations: self.doctor.installations.clone(),
+            use_installed: Default::default(),
+            skip_installed: Default::default(),
+            versions: self.doctor.versions.clone(),
+            window: self.doctor.windowed,
+            float: self.doctor.float.map(|rect| [rect.x, rect.y, rect.w, rect.h]),
         };
         let path = saved_path();
         let written = path
@@ -1474,7 +2764,7 @@ impl Tileception {
         for arg in &program.args {
             line += &format!(" {}", quote(arg));
         }
-        line += "; echo; echo 'Done: go back to the doctor panel.'; read -r _";
+        line += "; echo; echo 'Done: go back to the Wizard.'; read -r _";
         self.open_terminal(&line);
         self.doctor
             .messages
@@ -1489,29 +2779,47 @@ impl Tileception {
         if self.doctor.menu.is_some() {
             return self.menu_key(sym, mods);
         }
-        // Copies what is selected in the field (unless it is a key being
-        // entered), or else in the conversation.
-        if mods.ctrl && matches!(sym, keysyms::KEY_c | keysyms::KEY_C) {
-            let range = self.doctor.input.selection();
-            let field = (!range.is_empty() && self.doctor.secret.is_none())
-                .then(|| self.doctor.input.text.get(range).map(str::to_string))
-                .flatten();
-            if let Some(text) = field.or_else(|| self.doctor_selected_text()) {
-                self.copy_text(text);
-                return;
+        // A key being entered is masked, and so not copied or cut.
+        self.doctor.input.hidden = self.doctor.secret.is_some();
+        // On a button or row, the keys move between them and press them;
+        // anything else goes back to the field.
+        let focusables = self.doctor_focusables();
+        let focused = self.doctor.focus.as_ref().and_then(|hit| focusables.iter().position(|place| place == hit));
+        if let Some(current) = focused {
+            let question = matches!(focusables[current], Hit::Answer(..));
+            match focus_key(sym, mods, current, focusables.len(), question) {
+                FocusKey::Move(place) => {
+                    self.doctor.focus = Some(focusables[place].clone());
+                    self.reveal_doctor_focus();
+                    return self.doctor_changed();
+                }
+                FocusKey::Choose(place) => {
+                    self.doctor.focus = None;
+                    self.doctor.selected = None;
+                    self.doctor_hit(focusables[place].clone());
+                    return self.doctor_changed();
+                }
+                FocusKey::Leave => {
+                    self.doctor.focus = None;
+                    return self.doctor_changed();
+                }
+                FocusKey::Scroll(notches) => return self.doctor_scroll(notches),
+                FocusKey::Keep => return,
+                FocusKey::Pass => self.doctor.focus = None,
             }
+        } else {
+            self.doctor.focus = None;
         }
-        // Cuts what is selected in the field (never a key being entered).
-        if mods.ctrl && matches!(sym, keysyms::KEY_x | keysyms::KEY_X) {
-            let range = self.doctor.input.selection();
-            if !range.is_empty() && self.doctor.secret.is_none() {
-                let text = self.doctor.input.text[range].to_owned();
-                self.doctor.input.insert("");
-                self.copy_text(text);
-            }
+        // With nothing to copy in the field, Ctrl+C copies what is selected
+        // in the conversation.
+        if mods.ctrl
+            && matches!(sym, keysyms::KEY_c | keysyms::KEY_C)
+            && (self.doctor.input.hidden || self.doctor.input.selection().is_empty())
+            && let Some(text) = self.doctor_selected_text()
+        {
+            self.copy_text(text);
             return;
         }
-        let word = mods.ctrl || mods.alt;
         // Slash command suggestions take the arrows, Enter and Tab.
         let rows = self.suggestions().len();
         if rows > 0 {
@@ -1530,15 +2838,27 @@ impl Tileception {
                 _ => {}
             }
         }
+        // Over to the question's buttons, or a view's rows, above the field.
+        let question = focusables.iter().any(|hit| matches!(hit, Hit::Answer(..)));
+        // The picker's list belongs to its search, so the arrows always reach it.
+        let picker = self.doctor.view == View::Picker;
+        let field_empty = picker || self.doctor.input.text.is_empty();
+        if let Some(place) = focus_entry(sym, mods, field_empty, focusables.len(), question) {
+            self.doctor.focus = Some(focusables[place].clone());
+            self.reveal_doctor_focus();
+            return self.doctor_changed();
+        }
+        let redirects = self.doctor_redirects();
+        let searched = picker.then(|| self.doctor.input.text.clone());
         let input = &mut self.doctor.input;
         match sym {
             keysyms::KEY_Escape if self.doctor.secret.is_some() => {
                 self.doctor.secret = None;
                 input.clear();
             }
-            keysyms::KEY_Escape if self.doctor.view == View::Picker && self.doctor.agent.is_some() => {
-                self.doctor.view = View::Conversation;
-            }
+            keysyms::KEY_Escape if self.doctor.path_entry.is_some() && !picker => self.doctor_hit(Hit::CancelPath),
+            keysyms::KEY_Escape if picker && !input.text.is_empty() => input.clear(),
+            keysyms::KEY_Escape if picker && self.doctor.agent.is_some() => self.doctor.show(View::Conversation),
             keysyms::KEY_Escape => self.close_doctor(),
             _ if mods.ctrl
                 && matches!(sym, keysyms::KEY_c | keysyms::KEY_C)
@@ -1547,6 +2867,13 @@ impl Tileception {
             {
                 self.doctor_hit(Hit::Stop);
             }
+            // The first agent the search found.
+            keysyms::KEY_Return | keysyms::KEY_KP_Enter if picker => {
+                if let Some(hit) = focusables.first().cloned() {
+                    self.doctor_hit(hit);
+                }
+            }
+            keysyms::KEY_Return | keysyms::KEY_KP_Enter if self.doctor.path_entry.is_some() => self.path_entered(),
             keysyms::KEY_Return | keysyms::KEY_KP_Enter if self.doctor.secret.is_some() => {
                 let value = input.text.trim().to_string();
                 input.clear();
@@ -1557,31 +2884,172 @@ impl Tileception {
             keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
                 let text = input.text.trim().to_string();
                 let attached = !self.doctor.attachments.is_empty();
-                // Commands also work while an answer comes in (/clear, /mode).
-                if (!text.is_empty() || attached) && (!self.doctor.busy || text.starts_with('/')) {
+                if redirects {
+                    // A message instead of an answer turns the question
+                    // down and goes to the agent after it.
+                    self.doctor_redirect(text);
+                } else if (!text.is_empty() || attached) && (!self.doctor.busy || text.starts_with('/')) {
+                    // Commands also work while an answer comes in (/clear, /mode).
                     input.clear();
                     self.send_to_doctor(text);
                 }
             }
             keysyms::KEY_Page_Up => self.doctor_scroll(-4.0),
             keysyms::KEY_Page_Down => self.doctor_scroll(4.0),
-            keysyms::KEY_Left => input.move_horizontal(false, word, mods.shift),
-            keysyms::KEY_Right => input.move_horizontal(true, word, mods.shift),
-            keysyms::KEY_Home => input.move_to(0, mods.shift),
-            keysyms::KEY_End => input.move_to(input.text.len(), mods.shift),
-            keysyms::KEY_BackSpace => input.delete(false, word),
-            keysyms::KEY_Delete => input.delete(true, word),
-            _ if mods.ctrl && matches!(sym, keysyms::KEY_a | keysyms::KEY_A) => input.select_all(),
-            _ if mods.ctrl && matches!(sym, keysyms::KEY_u | keysyms::KEY_U) => input.clear(),
-            _ if mods.ctrl && matches!(sym, keysyms::KEY_v | keysyms::KEY_V) => self.paste(Paste::Doctor),
-            _ if !mods.ctrl && !mods.logo && !mods.alt => {
-                if let Some(text) = crate::ui::compose_text(&mut self.doctor.compose, sym) {
-                    self.doctor.input.insert(&text);
-                }
+            // Everything else is the message field's.
+            _ => {
+                let key = input.key(&mut self.doctor.compose, sym, mods);
+                self.field_clipboard(key.clipboard, Paste::Doctor);
             }
-            _ => {}
+        }
+        // A new search starts at the top of the list.
+        if searched.is_some_and(|before| self.doctor.view == View::Picker && before != self.doctor.input.text) {
+            self.doctor.scroll = 0.0;
         }
         self.doctor.menu_selected = 0;
+        self.doctor_changed();
+    }
+
+    /// Whether the open question is one of the agent's form's.
+    fn pending_form_question(&self) -> bool {
+        self.pending_ask().is_some_and(|index| {
+            matches!(self.doctor.messages.get(index), Some(Message::Ask { reply: AskReply::Form { .. }, .. }))
+        })
+    }
+
+    /// The newest question still waiting for an answer, by its place in
+    /// the conversation.
+    fn pending_ask(&self) -> Option<usize> {
+        self.doctor.messages.iter().rposition(|message| matches!(message, Message::Ask { answer: None, .. }))
+    }
+
+    /// What the keyboard can move across instead of typing, in order: the
+    /// open question's answers, or else the rows and buttons of what is
+    /// shown (agents, logins, the installed agent, example questions).
+    fn doctor_focusables(&self) -> Vec<Hit> {
+        let pending = self.pending_ask();
+        self.doctor_content(self.doctor_frame().messages)
+            .into_iter()
+            .filter_map(|block| match block {
+                Block::Row { hit: Some(hit), .. } | Block::Button { hit: Some(hit), .. } => Some(hit),
+                _ => None,
+            })
+            .filter(|hit| match hit {
+                Hit::Answer(index, _) => Some(*index) == pending,
+                // Changes are undone with the pointer.
+                Hit::Undo(_) => false,
+                _ => pending.is_none(),
+            })
+            .collect()
+    }
+
+    /// The button or row the keyboard is on, while it is still shown.
+    fn doctor_focus(&self) -> Option<Hit> {
+        let focus = self.doctor.focus.as_ref()?;
+        self.doctor_focusables().into_iter().find(|hit| hit == focus)
+    }
+
+    /// A question just came in: the keyboard goes to its first answer,
+    /// unless a message is being typed, where a space or Enter meant for
+    /// the message would answer it.
+    fn focus_new_question(&mut self) {
+        let typing =
+            !self.doctor.input.text.is_empty() && self.doctor.edited.elapsed() < std::time::Duration::from_millis(1500);
+        if !typing {
+            self.focus_pending_question();
+        }
+    }
+
+    fn focus_pending_question(&mut self) {
+        let typed = self.pending_ask().is_some_and(|index| {
+            matches!(&self.doctor.messages[index],
+                Message::Ask { reply: AskReply::Form { .. }, choices, .. } if choices.is_empty())
+        });
+        self.doctor.focus =
+            if typed { None } else { self.doctor_focusables().into_iter().find(|hit| matches!(hit, Hit::Answer(..))) };
+    }
+
+    /// Scrolls so the focused button or row shows whole.
+    fn reveal_doctor_focus(&mut self) {
+        let Some(focus) = self.doctor.focus.clone() else { return };
+        let area = self.doctor_frame().messages;
+        let blocks = self.doctor_content(area);
+        let Some(rect) = blocks.iter().find_map(|block| match block {
+            Block::Row { rect, hit: Some(hit), .. } | Block::Button { rect, hit: Some(hit), .. } if *hit == focus => {
+                Some(*rect)
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        let height = blocks.iter().map(|block| block.rect().bottom()).fold(area.y, f64::max) - area.y;
+        let most = (height - area.h).max(0.0);
+        // A little of what is around it shows too.
+        let (top, bottom) = (rect.y - GAP, rect.bottom() + GAP);
+        self.doctor.scroll = match self.doctor.view {
+            // Scrolled down from the top.
+            View::Picker => {
+                let scroll = self.doctor.scroll;
+                let scroll = if top - scroll < area.y { top - area.y } else { scroll };
+                let scroll = if bottom - scroll > area.bottom() { bottom - area.bottom() } else { scroll };
+                scroll.clamp(0.0, most)
+            }
+            View::Conversation if self.doctor.messages.is_empty() => 0.0,
+            // Scrolled up from the newest message at the bottom.
+            View::Conversation => {
+                let shift = (area.h - height).min(0.0);
+                let scroll = self.doctor.scroll;
+                let scroll =
+                    if bottom + shift + scroll > area.bottom() { area.bottom() - bottom - shift } else { scroll };
+                let scroll = if top + shift + scroll < area.y { area.y - top - shift } else { scroll };
+                scroll.clamp(0.0, most)
+            }
+        };
+    }
+
+    /// A message typed while a question is open goes instead of an answer.
+    fn doctor_redirects(&self) -> bool {
+        let text = self.doctor.input.text.trim();
+        if self.doctor.secret.is_some() || self.doctor.path_entry.is_some() || self.doctor.view == View::Picker {
+            return false;
+        }
+        if self.pending_form_question() {
+            let command = text.trim_start_matches('/').split_whitespace().next();
+            return !text.is_empty()
+                && !(text.starts_with('/') && COMMANDS.iter().any(|(name, ..)| Some(*name) == command));
+        }
+        self.pending_ask().is_some()
+            && !text.starts_with('/')
+            && (!text.is_empty() || !self.doctor.attachments.is_empty())
+    }
+
+    /// Sends `text` instead of answering the open questions, as Claude Code
+    /// does: each is turned down first, then the turn they were in is
+    /// stopped, and the message goes as the next prompt once it has ended.
+    /// The answers go before the prompt, which the agent would not take
+    /// while a turn is still running.
+    fn doctor_redirect(&mut self, text: String) {
+        // Typed words answer the agent's form question instead.
+        if let Some(index) = self.pending_ask()
+            && matches!(&self.doctor.messages[index], Message::Ask { reply: AskReply::Form { .. }, .. })
+        {
+            return self.answer_form(index, Some(text), true);
+        }
+        self.doctor.input.clear();
+        while let Some(index) = self.pending_ask() {
+            let Some(Message::Ask { choices, .. }) = self.doctor.messages.get(index) else { break };
+            let choice = reject_choice(choices);
+            self.doctor_hit(Hit::Answer(index, choice));
+        }
+        self.doctor.focus = None;
+        self.doctor.follow_up_at = self.doctor.messages.len();
+        let attachments = self.show_sent(text.clone());
+        if self.doctor.busy {
+            self.doctor.follow_up = Some((text, attachments));
+            self.doctor_hit(Hit::Stop);
+        } else {
+            self.start_turn(text, attachments);
+        }
     }
 
     /// Keys while a setting's menu is open: arrows and pages choose, typing
@@ -1590,7 +3058,6 @@ impl Tileception {
         let rows = self.menu_values().len();
         let selected = self.doctor.menu_selected.min(rows.saturating_sub(1));
         let page = self.menu_layout(&self.doctor_frame()).map_or(1, |(_, rows)| rows.len().max(1));
-        let word = mods.ctrl || mods.alt;
         let before = self.doctor.menu_filter.text.clone();
         let filter = &mut self.doctor.menu_filter;
         match sym {
@@ -1602,41 +3069,20 @@ impl Tileception {
             keysyms::KEY_Escape if !filter.text.is_empty() => filter.clear(),
             keysyms::KEY_Escape => {
                 self.doctor.menu = None;
-                return self.schedule_render();
+                return self.doctor_changed();
             }
             // The filter edits like every other field.
-            keysyms::KEY_Left => filter.move_horizontal(false, word, mods.shift),
-            keysyms::KEY_Right => filter.move_horizontal(true, word, mods.shift),
-            keysyms::KEY_Home => filter.move_to(0, mods.shift),
-            keysyms::KEY_End => filter.move_to(filter.text.len(), mods.shift),
-            keysyms::KEY_BackSpace => filter.delete(false, word),
-            keysyms::KEY_Delete => filter.delete(true, word),
-            _ if mods.ctrl && matches!(sym, keysyms::KEY_a | keysyms::KEY_A) => filter.select_all(),
-            _ if mods.ctrl && matches!(sym, keysyms::KEY_c | keysyms::KEY_C | keysyms::KEY_x | keysyms::KEY_X) => {
-                let range = filter.selection();
-                if !range.is_empty() {
-                    let text = filter.text[range].to_owned();
-                    if matches!(sym, keysyms::KEY_x | keysyms::KEY_X) {
-                        filter.insert("");
-                    }
-                    self.copy_text(text);
-                }
+            _ => {
+                let key = filter.key(&mut self.doctor.compose, sym, mods);
+                self.field_clipboard(key.clipboard, Paste::Doctor);
             }
-            _ if mods.ctrl && matches!(sym, keysyms::KEY_v | keysyms::KEY_V) => self.paste(Paste::Doctor),
-            _ if mods.ctrl && matches!(sym, keysyms::KEY_u | keysyms::KEY_U) => filter.clear(),
-            _ if !mods.ctrl && !mods.logo && !mods.alt => {
-                if let Some(text) = crate::ui::compose_text(&mut self.doctor.compose, sym) {
-                    self.doctor.menu_filter.insert(&text);
-                }
-            }
-            _ => {}
         }
         self.doctor.edited = Instant::now();
         if self.doctor.menu_filter.text != before {
             self.menu_filter_changed();
         }
         self.reveal_menu_selected();
-        self.schedule_render();
+        self.doctor_changed();
     }
 
     /// Whether a setting's menu (with its filter field) is open.
@@ -1668,20 +3114,15 @@ impl Tileception {
     pub fn doctor_insert_paste(&mut self, text: &str) {
         // Into the open menu's filter, as a single line.
         if self.doctor.menu.is_some() {
-            let line: String =
-                text.chars().map(|character| if character.is_control() { ' ' } else { character }).collect();
-            self.doctor.menu_filter.insert(line.trim());
+            self.doctor.menu_filter.paste(text.trim());
             self.doctor.edited = Instant::now();
             self.menu_filter_changed();
-            return self.schedule_render();
+            return self.doctor_changed();
         }
-        let text: String = if self.doctor.secret.is_some() {
-            text.trim().chars().filter(|character| !character.is_control()).collect()
-        } else {
-            text.chars().map(|character| if character.is_control() { ' ' } else { character }).collect()
-        };
-        self.doctor.input.insert(&text);
+        // A key being entered comes without the space around it.
+        self.doctor.input.paste(if self.doctor.secret.is_some() { text.trim() } else { text });
         self.doctor.edited = Instant::now();
+        self.doctor_changed();
     }
 
     /// Scrolls; positive goes towards newer messages (or down the picker).
@@ -1690,12 +3131,12 @@ impl Tileception {
         // Over an open setting's menu, the wheel scrolls its values.
         if self.doctor.menu.is_some()
             && let Some((outline, rows)) = self.menu_layout(&frame)
-            && outline.contains(Point::new(self.pointer.x, self.pointer.y))
+            && outline.contains(self.doctor_pointer())
         {
             let most = self.menu_values().len().saturating_sub(rows.len());
             let first = self.doctor.menu_first.min(most) as f64 + notches;
             self.doctor.menu_first = first.clamp(0.0, most as f64) as usize;
-            return self.schedule_render();
+            return self.doctor_changed();
         }
         let content = self.doctor_content_height(frame.messages);
         let max = (content - frame.messages.h).max(0.0);
@@ -1725,9 +3166,11 @@ impl Tileception {
         };
     }
 
-    /// The panel is open on the output being drawn or handled.
+    /// The panel is open on the output being drawn or handled (never when
+    /// the doctor is in its own window).
     pub fn doctor_here(&self) -> bool {
         self.doctor.open
+            && !self.doctor.windowed
             && match &self.doctor.home {
                 Some(home) => self.output.as_ref() == Some(home),
                 None => self.is_active_output(),
@@ -1741,57 +3184,68 @@ impl Tileception {
     /// A press anywhere: inside, the panel takes the keyboard and acts on
     /// what was clicked; outside, the desktop gets the keyboard back.
     pub fn doctor_press(&mut self, point: Point) -> bool {
-        if !self.doctor.open || self.overlay_under(point) {
+        if !self.doctor.open || self.doctor.windowed || self.overlay_under(point) {
             return false;
         }
-        let frame = self.doctor_frame();
-        if !self.doctor_here() || !frame.panel.contains(point) {
+        if !self.doctor_here() || !self.doctor_frame().panel.contains(point) {
             if self.doctor.focused {
                 self.doctor.focused = false;
                 self.force_keyboard_focus_sync();
             }
             return false;
         }
-        if !self.doctor.focused {
-            self.doctor.focused = true;
-            self.force_keyboard_focus_sync();
-        }
+        self.doctor_take_keys();
+        self.doctor_press_at(point);
+        true
+    }
+
+    /// A press at `point` in the panel or the window, which has the keyboard.
+    fn doctor_press_at(&mut self, point: Point) {
+        let frame = self.doctor_frame();
         let target = self.doctor_pointer_target(point);
         if self.doctor.menu.is_some() && target.is_none() {
-            // Clicking the filter row or the menu's edges keeps it open.
+            // Clicking the menu's edges keeps it open.
             if self.menu_layout(&frame).is_some_and(|(outline, _)| outline.contains(point)) {
-                return true;
+                return;
             }
             self.doctor.menu = None;
-            self.schedule_render();
-            return true;
+            return self.doctor_changed();
         }
         if let Some(target) = target {
             target.activate(self, point);
         } else {
             self.doctor_select_from(point);
         }
-        true
+        self.doctor_changed();
     }
 
     pub(crate) fn doctor_pointer_target(&self, point: Point) -> Option<crate::ui::PointerTarget> {
         use crate::ui::PointerTarget;
         use smithay::input::pointer::CursorIcon;
         let frame = self.doctor_frame();
-        if let Some((_, rows)) = self.menu_layout(&frame) {
+        if let Some((outline, rows)) = self.menu_layout(&frame) {
+            // A setting's menu has its filter at the foot.
+            let filter = self.menu_filter_layout(outline).0;
+            if self.doctor.menu.is_some() && filter.contains(point) {
+                return Some(PointerTarget::new(filter, PointerAction::Filter, CursorIcon::Text));
+            }
             return rows.iter().find_map(|row| {
                 row.rect.contains(point).then(|| PointerTarget::button(row.rect, PointerAction::Hit(row.hit.clone())))
             });
         }
+        // The send button lies inside the field, so it is found first.
+        if frame.send.contains(point) {
+            return Some(PointerTarget::button(frame.send, PointerAction::Send));
+        }
         if frame.field.contains(point) {
-            return Some(PointerTarget::new(frame.field, PointerAction::Text, CursorIcon::Text));
+            return Some(PointerTarget::new(frame.field, PointerAction::Field, CursorIcon::Text));
         }
         let mut buttons = vec![
-            (frame.send, PointerAction::Send),
             (
-                frame.agent,
+                self.agent_button(&frame),
                 PointerAction::Hit(if self.doctor.view == View::Picker { Hit::ClosePicker } else { Hit::OpenPicker }),
             ),
+            (frame.pop, PointerAction::Hit(Hit::PopOut(!self.doctor.windowed))),
         ];
         if let Some((option, rect)) = self.model_button(&frame) {
             buttons.push((rect, PointerAction::Hit(Hit::OpenMenu(option.option_id.clone()))));
@@ -1807,9 +3261,16 @@ impl Tileception {
                 return Some(PointerTarget::button(rect, action));
             }
         }
+        // The rest of a window's header picks it up, as a title bar would.
+        let header = Rect::new(frame.panel.x, frame.panel.y, frame.panel.w, HEADER_H);
+        if self.doctor.windowed && header.contains(point) {
+            return Some(PointerTarget::new(header, PointerAction::Move, CursorIcon::Grab));
+        }
         for block in self.doctor_blocks(frame.messages) {
             match block {
-                Block::Row { rect, hit: Some(hit), .. } | Block::Button { rect, hit, .. } if rect.contains(point) => {
+                Block::Row { rect, hit: Some(hit), .. } | Block::Button { rect, hit: Some(hit), .. }
+                    if rect.contains(point) =>
+                {
                     return Some(PointerTarget::button(rect, PointerAction::Hit(hit)));
                 }
                 Block::Picture { rect, open, .. } if rect.contains(point) => {
@@ -1910,12 +3371,57 @@ impl Tileception {
             let text = self.content_text(place.block)?;
             Some(Selected { anchor: place, head: place, dragging: true, ends: (text.clone(), text) })
         });
-        self.schedule_render();
+        self.doctor_changed();
     }
 
-    /// Pointer motion while selecting text. True when it took it.
+    /// The pointer pressed in the message field, or with `filter` in the
+    /// open menu's: it places the caret there, and a drag on from it selects.
+    fn doctor_field_press(&mut self, point: Point, filter: bool) {
+        self.doctor.selected = None;
+        self.doctor.focus = None;
+        self.doctor.field_drag = Some(filter);
+        let extend = self.seat.get_keyboard().is_some_and(|keyboard| keyboard.modifier_state().shift);
+        self.doctor_field_caret(point, filter, extend);
+    }
+
+    fn doctor_field_caret(&mut self, point: Point, filter: bool, extend: bool) {
+        let frame = self.doctor_frame();
+        // As each is drawn, in `draw_menu_filter` and `doctor_elements`.
+        let area = if filter {
+            let Some((outline, _)) = self.menu_layout(&frame) else { return };
+            self.menu_filter_layout(outline).1
+        } else {
+            frame.text
+        };
+        let (font, size) = (&self.theme.font, self.theme.font_size);
+        let (width, x_pos) = (area.w as f32, (point.x - area.x).max(0.0) as f32);
+        let mut text = self.text.borrow_mut();
+        if filter {
+            self.doctor.menu_filter.click(&mut text, font, size, width, x_pos, extend);
+        } else {
+            // A key being entered is masked, a star for each byte.
+            let input = &mut self.doctor.input;
+            input.hidden = self.doctor.secret.is_some();
+            input.click_masked(&mut text, "*", font, size * 1.08, width, x_pos, extend);
+        }
+        drop(text);
+        self.doctor.edited = Instant::now();
+        self.doctor_changed();
+    }
+
+    /// Pointer motion over the desktop while selecting text in the panel.
+    /// True when it took it.
     pub fn doctor_drag(&mut self, point: Point) -> bool {
-        if !self.doctor_here() || !self.doctor.selected.as_ref().is_some_and(|selected| selected.dragging) {
+        !self.doctor.windowed && self.doctor_drag_at(point)
+    }
+
+    /// Pointer motion in the panel's or the window's coordinates.
+    fn doctor_drag_at(&mut self, point: Point) -> bool {
+        if let Some(filter) = self.doctor.field_drag {
+            self.doctor_field_caret(point, filter, true);
+            return true;
+        }
+        if !self.doctor.open || !self.doctor.selected.as_ref().is_some_and(|selected| selected.dragging) {
             return false;
         }
         if let Some(head) = self.doctor_text_at(point)
@@ -1925,12 +3431,22 @@ impl Tileception {
             selected.head = head;
             selected.ends.1 = text;
         }
-        self.schedule_render();
+        self.doctor_changed();
         true
     }
 
-    /// The button coming up after selecting text. True when it was selecting.
+    /// The button coming up over the desktop after selecting text in the
+    /// panel. True when it was selecting.
     pub fn doctor_release(&mut self) -> bool {
+        !self.doctor.windowed && self.doctor_release_at()
+    }
+
+    fn doctor_release_at(&mut self) -> bool {
+        if let Some(filter) = self.doctor.field_drag.take() {
+            let input = if filter { &self.doctor.menu_filter } else { &self.doctor.input };
+            self.offer_primary(input.selected_text());
+            return true;
+        }
         let Some(selected) = self.doctor.selected.as_mut().filter(|selected| selected.dragging) else { return false };
         selected.dragging = false;
         if selected.anchor == selected.head {
@@ -2017,29 +3533,34 @@ impl Tileception {
     fn doctor_hit(&mut self, hit: Hit) {
         match hit {
             Hit::Pick(agent_id) => self.pick_agent(agent_id),
-            Hit::UseInstalled(choice) => {
-                if let Some(Unconfirmed { agent_id, path }) = self.doctor.unconfirmed.take() {
-                    let (chosen, other) = if choice {
-                        (&mut self.doctor.use_installed, &mut self.doctor.skip_installed)
-                    } else {
-                        (&mut self.doctor.skip_installed, &mut self.doctor.use_installed)
-                    };
-                    other.remove(&agent_id);
-                    chosen.insert(agent_id, path);
-                    self.save_doctor();
-                    self.ensure_session();
+            Hit::Install(installation) => self.choose_installation(installation),
+            Hit::ChoosePath => {
+                let custom = self.doctor.agent.as_ref().and_then(|agent_id| self.doctor.installations.get(agent_id));
+                let typed = match custom {
+                    Some(Installation::Custom(path)) => Some(tilde(path)),
+                    _ => None,
+                };
+                self.doctor.show(View::Conversation);
+                if self.doctor.path_entry.is_none() {
+                    let draft = std::mem::take(&mut self.doctor.input);
+                    self.doctor.path_entry = Some(PathEntry { error: None, draft });
+                }
+                self.doctor.input.clear();
+                if let Some(path) = typed {
+                    self.doctor.input.insert(&path);
                 }
             }
+            Hit::CancelPath => self.doctor.end_path_entry(),
             Hit::OpenPicker => {
-                self.doctor.view = View::Picker;
-                self.doctor.scroll = 0.0;
+                self.doctor.show(View::Picker);
                 if self.doctor.registry.as_ref().is_none_or(|registry| registry.is_err()) && !self.doctor.loading {
                     self.load_registry(false);
                 }
             }
-            Hit::ClosePicker if self.doctor.agent.is_some() => self.doctor.view = View::Conversation,
+            Hit::ClosePicker if self.doctor.agent.is_some() => self.doctor.show(View::Conversation),
             Hit::ClosePicker => {}
             Hit::ReloadRegistry => self.load_registry(true),
+            Hit::Update(index) => self.update_agent(index),
             Hit::Login(method) => {
                 let asks = self
                     .doctor
@@ -2055,8 +3576,9 @@ impl Tileception {
                 } else {
                     self.doctor.input.clear();
                     self.doctor.secret = Some(SecretEntry { method, labels: asks, values: Vec::new() });
-                    self.doctor.focused = true;
-                    self.force_keyboard_focus_sync();
+                    // The key is typed into the message field.
+                    self.doctor.focus = None;
+                    self.doctor_take_keys();
                 }
             }
             Hit::LoggedIn => {
@@ -2069,6 +3591,10 @@ impl Tileception {
                 self.doctor.status = Status::NeedsLogin(self.doctor.logins.clone());
             }
             Hit::Answer(index, choice) => {
+                if matches!(self.doctor.messages.get(index), Some(Message::Ask { reply: AskReply::Form { .. }, .. })) {
+                    self.answer_form(index, choice, false);
+                    return self.doctor_changed();
+                }
                 let Some(Message::Ask { reply, answer: answer @ None, choices, .. }) =
                     self.doctor.messages.get_mut(index)
                 else {
@@ -2103,7 +3629,13 @@ impl Tileception {
                             );
                         }
                     }
+                    AskReply::Form { .. } => unreachable!(),
+                    AskReply::Tool { request, plugin, tool, arguments } => {
+                        self.doctor_tool_decided(request, plugin, tool, arguments, allowed);
+                    }
                 }
+                // On to the next question still open, if any.
+                self.focus_pending_question();
             }
             Hit::Undo(index) => self.undo_change(index),
             Hit::SetMode(mode) => self.set_doctor_mode(mode),
@@ -2142,11 +3674,12 @@ impl Tileception {
                 // Back from the check to the copy button.
                 let timer = smithay::reexports::calloop::timer::Timer::from_duration(COPIED_FOR);
                 let _ = self.loop_handle.insert_source(timer, |_, _, state| {
-                    state.schedule_render();
+                    state.doctor_changed();
                     smithay::reexports::calloop::timer::TimeoutAction::Drop
                 });
             }
             Hit::Run(command) => self.run_code(&command),
+            Hit::PopOut(windowed) => self.set_doctor_windowed(windowed),
             Hit::Example(index) => self.send_to_doctor(EXAMPLES[index].to_string()),
             Hit::Stop if self.doctor.busy && self.doctor.stopping.is_some() => self.restart_stuck_agent(),
             Hit::Stop => {
@@ -2170,30 +3703,48 @@ impl Tileception {
                         });
                     }
                 }
-                // The agent's own questions are cancelled with the turn; its
-                // file requests still need an answer, or it waits for ever.
+                // The agent's own questions and forms are cancelled with the
+                // turn; its file requests still need an answer, or it waits
+                // for ever.
+                self.doctor.form = None;
                 let mut unanswered = Vec::new();
+                let mut tools = Vec::new();
                 for message in &mut self.doctor.messages {
                     if let Message::Ask { answer: answer @ None, reply, .. } = message {
                         *answer = Some("Stopped".into());
-                        if let AskReply::Read { request_id, .. } | AskReply::Write { request_id, .. } = reply {
-                            unanswered.push(request_id.clone());
+                        match reply {
+                            AskReply::Read { request_id, .. } | AskReply::Write { request_id, .. } => {
+                                unanswered.push(request_id.clone());
+                            }
+                            AskReply::Tool { request, .. } => tools.push(*request),
+                            AskReply::Agent { .. } | AskReply::Form { .. } => {}
                         }
                     }
                 }
                 for request_id in unanswered {
                     self.doctor_reply(request_id, Err("The user stopped the agent.".into()));
                 }
+                for request in tools {
+                    self.reply_later(request, Err("The user stopped the agent.".into()));
+                }
             }
         }
-        self.schedule_render();
+        self.doctor_changed();
     }
 
     /// Ends a turn the agent did not stop when asked, by restarting it.
     fn restart_stuck_agent(&mut self) {
+        self.doctor.retire_questions();
         self.doctor.stopping = None;
         self.doctor.busy = false;
         self.doctor.approved.clear();
+        // A message waiting for the stopped turn goes to the restarted agent
+        // once it is ready.
+        if let Some(follow_up) = self.doctor.follow_up.take() {
+            self.doctor.waiting = Some(follow_up);
+            self.doctor.options_ready = false;
+            self.doctor.busy = true;
+        }
         self.doctor.messages.push(Message::Note(
             "The agent did not stop, so it was restarted. It no longer remembers this conversation.".into(),
         ));
@@ -2201,7 +3752,7 @@ impl Tileception {
             session.send(Request::Retry);
         }
         self.doctor.scroll = 0.0;
-        self.schedule_render();
+        self.doctor_changed();
     }
 
     /// Runs one of the panel's slash commands. False for the agent's own,
@@ -2223,7 +3774,7 @@ impl Tileception {
                         text += &format!("\n/{}  {}", command.name, command.description);
                     }
                 }
-                text += "\n\nTab fills in a command, Enter runs it. Ctrl+V pastes text or a picture.";
+                text += "\n\nTab to complete a command, Enter to run it. Ctrl+V to paste text or a picture.";
                 self.doctor.messages.push(Message::Info(text));
             }
             "clear" => self.clear_doctor(),
@@ -2258,7 +3809,7 @@ impl Tileception {
                     });
                 match found {
                     Some(agent_id) => self.pick_agent(agent_id),
-                    None => note(self, format!("There is no agent {arg} in the ACP Registry. /agent lists them.")),
+                    None => note(self, format!("No agent named {arg} in the ACP Registry. Use /agent to list them.")),
                 }
             }
             "image" if arg.is_empty() => note(self, "Which picture? /image ~/Pictures/screenshot.png".into()),
@@ -2276,15 +3827,18 @@ impl Tileception {
                 let conversation = last_exchange(&self.doctor.messages);
                 self.open_feedback(arg, conversation);
             }
-            "restart" => match &self.doctor.session {
-                Some(session) => session.send(Request::Retry),
-                None => self.ensure_session(),
-            },
+            "restart" => {
+                self.doctor.retire_questions();
+                match &self.doctor.session {
+                    Some(session) => session.send(Request::Retry),
+                    None => self.ensure_session(),
+                }
+            }
             _ if self.doctor.commands.iter().any(|command| command.name == name) => return false,
-            _ => note(self, format!("There is no command /{name}. /help lists them.")),
+            _ => note(self, format!("Unknown command /{name}. Use /help to list commands.")),
         }
         self.doctor.scroll = 0.0;
-        self.schedule_render();
+        self.doctor_changed();
         true
     }
 
@@ -2296,8 +3850,14 @@ impl Tileception {
         self.doctor.messages.clear();
         self.doctor.approved.clear();
         self.doctor.waiting = None;
+        self.doctor.follow_up = None;
+        self.doctor.form = None;
+        self.doctor.focus = None;
         self.doctor.busy = false;
+        let servers = self.doctor_mcp_servers();
         if let Some(session) = &self.doctor.session {
+            // Plugins installed since get into the new conversation.
+            session.send(Request::McpServers(servers));
             session.send(Request::NewSession);
             self.doctor.restore_model = true;
             self.doctor.options_ready = false;
@@ -2310,7 +3870,7 @@ impl Tileception {
     fn model_command(&mut self, arg: &str) {
         let Some(option) = self.doctor.options.iter().find(|option| option.is_model()).cloned() else {
             let text = if self.doctor.session.is_some() {
-                "This agent offers no choice of model here."
+                "This agent doesn't let you choose a model."
             } else {
                 "The agent is not running yet: ask it something first."
             };
@@ -2396,7 +3956,13 @@ impl Tileception {
     /// Slash commands starting with what is typed: the panel's, then the agent's.
     fn suggestions(&self) -> Vec<Suggestion> {
         let text = &self.doctor.input.text;
-        if self.doctor.secret.is_some() || !text.starts_with('/') || text.contains(char::is_whitespace) {
+        if self.doctor.secret.is_some()
+            || self.doctor.path_entry.is_some()
+            || self.doctor.view == View::Picker
+            || self.pending_form_question()
+            || !text.starts_with('/')
+            || text.contains(char::is_whitespace)
+        {
             return Vec::new();
         }
         let typed = text[1..].to_lowercase();
@@ -2428,7 +3994,7 @@ impl Tileception {
         } else {
             self.doctor.input.insert(&format!("{line} "));
         }
-        self.schedule_render();
+        self.doctor_changed();
     }
 
     /// The open menu (a setting's values, or slash commands while typing
@@ -2503,14 +4069,23 @@ impl Tileception {
     /// A login, a key being typed or a login in progress is on screen.
     fn login_showing(&self) -> bool {
         self.doctor.unconfirmed.is_some()
+            || self.doctor.path_entry.is_some()
             || self.doctor.secret.is_some()
             || matches!(self.doctor.status, Status::NeedsLogin(_) | Status::LoggingIn { .. })
     }
 
-    fn doctor_frame(&self) -> Frame {
+    /// Where the doctor is drawn: the panel along the screen's left edge,
+    /// or its whole window, in the window's own coordinates.
+    fn doctor_area(&self) -> Rect {
+        if self.doctor.windowed {
+            return Rect::new(0.0, 0.0, self.doctor.size.0.max(1.0), self.doctor.size.1.max(1.0));
+        }
         let screen = self.output_rect();
-        let width = screen.w.clamp(1.0, PANEL_W);
-        let panel = Rect::new(screen.x, screen.y, width, screen.h.max(1.0));
+        Rect::new(screen.x, screen.y, screen.w.clamp(1.0, PANEL_W), screen.h.max(1.0))
+    }
+
+    fn doctor_frame(&self) -> Frame {
+        let panel = self.doctor_area();
         let hints = Rect::new(panel.x, panel.bottom() - HINTS_H, panel.w, HINTS_H);
         let toolbar = Rect::new(panel.x + PAD, hints.y - TOOLBAR_H, panel.w - 2.0 * PAD, TOOLBAR_H);
         let field = Rect::new(panel.x + PAD, toolbar.y - INPUT_H, panel.w - 2.0 * PAD, INPUT_H);
@@ -2535,7 +4110,8 @@ impl Tileception {
         Frame {
             panel,
             title: Rect::new(panel.x + 18.0, panel.y + 12.0, 90.0, 32.0),
-            agent: Rect::new(panel.x + 110.0, panel.y + 10.0, panel.w - 122.0, 36.0),
+            agent: Rect::new(panel.x + 110.0, panel.y + 10.0, panel.w - 162.0, 36.0),
+            pop: Rect::new(panel.right() - 48.0, panel.y + 10.0, 36.0, 36.0),
             messages: Rect::new(panel.x + PAD, top, panel.w - 2.0 * PAD, bottom - 12.0 - top),
             field,
             text,
@@ -2547,12 +4123,19 @@ impl Tileception {
         }
     }
 
+    /// The agent's button in the header, as wide as its label: only it opens
+    /// the picker, so the rest of the header is free (a window moves by it).
+    fn agent_button(&self, frame: &Frame) -> Rect {
+        let style = Style::new(self.theme.font_size, self.theme.text);
+        let (label_width, _) = self.measure_text(&self.status_line().0, style, frame.agent.w - 48.0);
+        Rect::new(frame.agent.right() - label_width - 46.0, frame.agent.y, label_width + 46.0, frame.agent.h)
+    }
+
     pub(crate) fn measure_text(&self, text: &str, style: Style, width: f64) -> (f64, f64) {
         let theme = &self.theme;
         self.text
             .borrow_mut()
-            .styled(text, &theme.font, style.size, style.colour, width.max(1.0) as f32, style.weight, style.lines)
-            .map(|layout| (layout.width, layout.height))
+            .styled_size(text, &theme.font, style.size, style.colour, width.max(1.0) as f32, style.weight, style.lines)
             .unwrap_or((0.0, 0.0))
     }
 
@@ -2593,9 +4176,6 @@ impl Tileception {
             *top += height + 12.0 + GAP;
         };
         if self.doctor.view == View::Picker {
-            blocks
-                .push(Block::Heading { rect: Rect::new(left + 4.0, top, width, 24.0), text: "CHOOSE AN AGENT".into() });
-            top += 28.0;
             match &self.doctor.registry {
                 None => push_note(&mut blocks, &mut top, "Loading the ACP Registry\u{2026}"),
                 Some(Err(error)) => {
@@ -2603,29 +4183,50 @@ impl Tileception {
                     blocks.push(Block::Button {
                         rect: Rect::new(left + width / 2.0 - 60.0, top, 120.0, BUTTON_H),
                         label: "Try again".into(),
-                        hit: Hit::ReloadRegistry,
+                        hit: Some(Hit::ReloadRegistry),
                         primary: true,
                     });
                 }
                 Some(Ok(agents)) => {
-                    for agent in agents {
-                        let missing = self.doctor.missing.get(&agent.agent_id).cloned();
-                        let detail = self.agent_source(agent).unwrap_or_else(|| {
-                            if agent.description.is_empty() {
-                                agent.kind().to_string()
-                            } else {
-                                agent.description.clone()
+                    let search = self.doctor.input.text.trim();
+                    let groups = picker_groups(
+                        agents,
+                        search,
+                        |agent| self.agent_set_up(agent),
+                        |agent| agent.installed.is_some() || self.doctor.kept.contains_key(&agent.agent_id),
+                    );
+                    if groups.iter().all(|(_, agents)| agents.is_empty()) {
+                        push_note(&mut blocks, &mut top, &format!("No agent matches \u{201c}{search}\u{201d}."));
+                    }
+                    for (group, agents) in groups.into_iter().filter(|(_, agents)| !agents.is_empty()) {
+                        blocks
+                            .push(Block::Heading { rect: Rect::new(left + 4.0, top, width, 24.0), text: group.into() });
+                        top += 28.0;
+                        for agent in agents {
+                            let missing = self.doctor.missing.get(&agent.agent_id).cloned();
+                            let detail = self.agent_source(agent).unwrap_or_else(|| {
+                                if agent.description.is_empty() {
+                                    agent.kind().to_string()
+                                } else {
+                                    agent.description.clone()
+                                }
+                            });
+                            let current = self.doctor.agent.as_ref() == Some(&agent.agent_id);
+                            blocks.push(Block::Row {
+                                rect: Rect::new(left, top, width, ROW_H),
+                                title: agent.name.clone(),
+                                detail,
+                                note: missing.clone(),
+                                status: self.agent_status(agent),
+                                hit: missing.is_none().then(|| Hit::Pick(agent.agent_id.clone())),
+                                current,
+                            });
+                            top += ROW_H + 4.0;
+                            if current {
+                                top = self.layout_installations(&mut blocks, agent, Rect::new(left, top, width, 0.0));
                             }
-                        });
-                        blocks.push(Block::Row {
-                            rect: Rect::new(left, top, width, ROW_H),
-                            title: agent.name.clone(),
-                            detail,
-                            note: missing.clone(),
-                            hit: missing.is_none().then(|| Hit::Pick(agent.agent_id.clone())),
-                            current: self.doctor.agent.as_ref() == Some(&agent.agent_id),
-                        });
-                        top += ROW_H + 4.0;
+                        }
+                        top += GAP;
                     }
                     push_note(&mut blocks, &mut top, "From the official ACP Registry. Agents bring their own login.");
                 }
@@ -2639,7 +4240,7 @@ impl Tileception {
                 blocks.push(Block::Button {
                     rect: Rect::new(button_x, *top, 160.0, BUTTON_H),
                     label: "I've logged in".into(),
-                    hit: Hit::LoggedIn,
+                    hit: Some(Hit::LoggedIn),
                     primary: true,
                 });
                 button_x += 168.0;
@@ -2647,12 +4248,36 @@ impl Tileception {
             blocks.push(Block::Button {
                 rect: Rect::new(button_x, *top, 112.0, BUTTON_H),
                 label: "Back".into(),
-                hit: Hit::BackToLogins,
+                hit: Some(Hit::BackToLogins),
                 primary: false,
             });
             *top += BUTTON_H + 2.0 * GAP;
         };
-        if let Some(Unconfirmed { agent_id, path }) = &self.doctor.unconfirmed {
+        if let Some(entry) = &self.doctor.path_entry {
+            let agent = self.chosen_agent();
+            let name = agent.as_ref().map_or("the agent", |agent| agent.name.as_str());
+            blocks
+                .push(Block::Heading { rect: Rect::new(left + 4.0, top, width, 24.0), text: "ANOTHER PROGRAM".into() });
+            top += 28.0;
+            let args = agent.as_ref().map(launch_args).unwrap_or_default();
+            let with =
+                if args.is_empty() { String::new() } else { format!(" Wizard starts it with: {}.", args.join(" ")) };
+            push_note(
+                &mut blocks,
+                &mut top,
+                &format!("Type the path of the program that runs {name} into the field below and press Enter.{with}"),
+            );
+            if let Some(error) = &entry.error {
+                push_note(&mut blocks, &mut top, error);
+            }
+            blocks.push(Block::Button {
+                rect: Rect::new(left + width / 2.0 - 56.0, top, 112.0, BUTTON_H),
+                label: "Cancel".into(),
+                hit: Some(Hit::CancelPath),
+                primary: false,
+            });
+            top += BUTTON_H + 2.0 * GAP;
+        } else if let Some(Unconfirmed { agent_id, path }) = &self.doctor.unconfirmed {
             let name = self.chosen_agent().map_or_else(|| agent_id.clone(), |agent| agent.name);
             blocks
                 .push(Block::Heading { rect: Rect::new(left + 4.0, top, width, 24.0), text: "INSTALLED AGENT".into() });
@@ -2661,16 +4286,22 @@ impl Tileception {
                 format!("{} is on this computer. Is it {name}? Another program can have the same name.", tilde(path));
             push_note(&mut blocks, &mut top, &text);
             let version = self.chosen_agent().map(|agent| agent.version).unwrap_or_default();
-            for (title, detail, choice) in [
-                ("Use the installed one".to_string(), tilde(path), true),
-                (format!("Download {name} {version}"), "From the ACP Registry, kept by Tileception".into(), false),
+            for (title, detail, hit) in [
+                ("Use the installed one".to_string(), tilde(path), Hit::Install(Installation::Own(path.clone()))),
+                (
+                    format!("Download {name} {version}"),
+                    "From the ACP Registry, kept by Tileception".into(),
+                    Hit::Install(Installation::Wizard),
+                ),
+                ("Another program".to_string(), "Type the path of the program to run".into(), Hit::ChoosePath),
             ] {
                 blocks.push(Block::Row {
                     rect: Rect::new(left, top, width, ROW_H),
                     title,
                     detail,
                     note: None,
-                    hit: Some(Hit::UseInstalled(choice)),
+                    status: None,
+                    hit: Some(hit),
                     current: false,
                 });
                 top += ROW_H + 4.0;
@@ -2711,6 +4342,7 @@ impl Tileception {
                     title: name.clone(),
                     detail,
                     note: None,
+                    status: None,
                     hit: Some(Hit::Login(method_id.clone())),
                     current: false,
                 });
@@ -2720,7 +4352,7 @@ impl Tileception {
                 blocks.push(Block::Button {
                     rect: Rect::new(left + width / 2.0 - 80.0, top + 4.0, 160.0, BUTTON_H),
                     label: "I've logged in".into(),
-                    hit: Hit::LoggedIn,
+                    hit: Some(Hit::LoggedIn),
                     primary: false,
                 });
                 top += BUTTON_H + 4.0 + GAP;
@@ -2735,6 +4367,7 @@ impl Tileception {
                     title: (*example).into(),
                     detail: String::new(),
                     note: None,
+                    status: None,
                     hit: Some(Hit::Example(index)),
                     current: false,
                 });
@@ -2767,6 +4400,34 @@ impl Tileception {
                     top = self.layout_answer(&mut blocks, text, Rect::new(left, top, width, 0.0)) + GAP
                 }
                 Message::Note(text) => push_note(&mut blocks, &mut top, text),
+                Message::Update { name, running, latest, outside, done } => {
+                    let text = match outside {
+                        None if *done => format!("{name} {latest} is available; this was {running}."),
+                        None => format!(
+                            "{name} {latest} is available (currently {running}). Updates on next start, or click \
+                             Update now."
+                        ),
+                        Some(Outside::Installed(path)) => format!(
+                            "{name} {latest} is available; this is {running}, from {}. You installed that copy \
+                             yourself, so update it the way you installed it.",
+                            tilde(path)
+                        ),
+                        Some(Outside::Configured) => format!(
+                            "{name} {latest} is available; this is {running}, started by the command in your \
+                             config. Update it the way you installed it."
+                        ),
+                    };
+                    push_note(&mut blocks, &mut top, &text);
+                    if !*done {
+                        blocks.push(Block::Button {
+                            rect: Rect::new(left + width / 2.0 - 70.0, top, 140.0, BUTTON_H),
+                            label: "Update now".into(),
+                            hit: outside.is_none().then_some(Hit::Update(index)),
+                            primary: outside.is_none(),
+                        });
+                        top += BUTTON_H + GAP;
+                    }
+                }
                 Message::Info(text) => {
                     let (_, text_height) = self.measure_text(text, self.body_style(), width - 28.0);
                     blocks.push(Block::Bubble {
@@ -2803,13 +4464,13 @@ impl Tileception {
                         blocks.push(Block::Button {
                             rect: Rect::new(left + width - 78.0, top, 78.0, 30.0),
                             label: "Undo".into(),
-                            hit: Hit::Undo(index),
+                            hit: Some(Hit::Undo(index)),
                             primary: false,
                         });
                     }
                     top += 30.0 + 4.0;
                 }
-                Message::Ask { title, choices, diff, answer, .. } => {
+                Message::Ask { reply, title, choices, diff, answer } => {
                     let style = self.body_style();
                     let (_, text_height) = self.measure_text(title, style, width - 28.0);
                     blocks.push(Block::Bubble {
@@ -2840,7 +4501,7 @@ impl Tileception {
                                         BUTTON_H,
                                     ),
                                     label: choice.name.clone(),
-                                    hit: Hit::Answer(index, Some(choice.choice_id.clone())),
+                                    hit: Some(Hit::Answer(index, Some(choice.choice_id.clone()))),
                                     primary: choice.kind.starts_with("allow") && choice_index == 0,
                                 });
                             }
@@ -2848,11 +4509,29 @@ impl Tileception {
                                 blocks.push(Block::Button {
                                     rect: Rect::new(left, top, width, BUTTON_H),
                                     label: "Decline".into(),
-                                    hit: Hit::Answer(index, None),
+                                    hit: Some(Hit::Answer(index, None)),
                                     primary: false,
                                 });
                             }
                             top += BUTTON_H + GAP;
+                            // How to answer it from the keyboard.
+                            if self.pending_ask() == Some(index) {
+                                let focused =
+                                    matches!(&self.doctor.focus, Some(Hit::Answer(asked, _)) if *asked == index);
+                                let form = matches!(reply, AskReply::Form { .. });
+                                if form && !focused {
+                                    push_note(
+                                        &mut blocks,
+                                        &mut top,
+                                        "Enter to submit, Shift+Tab or Up to move to the buttons",
+                                    );
+                                } else {
+                                    push_note(&mut blocks, &mut top, &ask_hint(choices.len().max(1), focused));
+                                }
+                                if form && let Some(error) = self.doctor.form.as_ref().and_then(|form| form.error) {
+                                    push_note(&mut blocks, &mut top, error);
+                                }
+                            }
                         }
                     }
                 }
@@ -2882,6 +4561,12 @@ impl Tileception {
 
     fn rich_image(&self, spans: &[Span], style: RichStyle, width: f64) -> Option<RichImage> {
         self.text.borrow_mut().rich(spans, &self.theme.font, style, width as f32)
+    }
+
+    /// The size `rich_image` would have, without drawing it: laying out the
+    /// whole conversation measures every answer, but draws only those shown.
+    fn rich_size(&self, spans: &[Span], style: RichStyle, width: f64) -> Option<(f64, f64)> {
+        self.text.borrow_mut().rich_size(spans, &self.theme.font, style, width as f32)
     }
 
     /// An answer's markdown, laid out from the top of `area` across its
@@ -2919,8 +4604,7 @@ impl Tileception {
                     };
                     let gutter = if marker.is_some() { 20.0 } else { 0.0 };
                     let rect = Rect::new(left + 2.0 + indent + gutter, top, width - 2.0 - indent - gutter, 0.0);
-                    let Some(image) = self.rich_image(spans, style, rect.w) else { continue };
-                    let height = image.image.height;
+                    let Some((_, height)) = self.rich_size(spans, style, rect.w) else { continue };
                     let line = f64::from((style.size * 1.4).ceil());
                     let marker = marker
                         .filter(|bullet| !bullet.is_empty())
@@ -2937,8 +4621,8 @@ impl Tileception {
                 Piece::Code { lang, text } => {
                     let style = RichStyle { size: body.size * 0.9, mono: true, ..body };
                     let spans = vec![Span::plain(text.clone())];
-                    let Some(image) = self.rich_image(&spans, style, width - 24.0) else { continue };
-                    let height = CODE_BAR + image.image.height + 18.0;
+                    let Some((_, text_height)) = self.rich_size(&spans, style, width - 24.0) else { continue };
+                    let height = CODE_BAR + text_height + 18.0;
                     let run = markdown::shell_command(lang, text);
                     let copy = run.clone().unwrap_or_else(|| text.clone());
                     let rect = Rect::new(left, top, width, height);
@@ -2951,8 +4635,7 @@ impl Tileception {
                         Some(Picture::Failed) => {
                             let name = if alt.trim().is_empty() { url.clone() } else { alt.clone() };
                             let spans = vec![Span::plain("Picture: "), Span { link: Some(open), ..Span::plain(name) }];
-                            let Some(image) = self.rich_image(&spans, body, width - 2.0) else { continue };
-                            let height = image.image.height;
+                            let Some((_, height)) = self.rich_size(&spans, body, width - 2.0) else { continue };
                             let rect = Rect::new(left + 2.0, top, width - 2.0, height);
                             blocks.push(Block::Rich { rect, spans, style: body, marker: None, quote: false });
                             top += height + PIECE_GAP;
@@ -3031,27 +4714,40 @@ impl Tileception {
         }
     }
 
+    /// The panel along the left edge, on the screen it is open on.
     pub fn doctor_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
         if !self.doctor_here() {
             return Vec::new();
         }
+        self.doctor_view_elements(renderer)
+    }
+
+    /// The doctor as the panel or as its window: the same drawing in the
+    /// area of either.
+    fn doctor_view_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
         let theme = &self.theme;
         let frame = self.doctor_frame();
-        let pointer = Point::new(self.pointer.x, self.pointer.y);
+        let pointer = self.doctor_pointer();
         let mut painter = Painter::new(self, renderer);
-        // Slides in from the left edge.
-        let shown = ease_out(self.doctor.opened.elapsed().as_secs_f64() / 0.2);
-        painter.alpha = shown as f32;
-        painter.offset = ((shown - 1.0) * 24.0, 0.0);
-        painter.edge_panel(frame.panel, true);
+        if self.doctor.windowed {
+            painter.fill(frame.panel, theme.popup(), 0.0);
+        } else {
+            // Slides in from the left edge.
+            let shown = ease_out(self.doctor.opened.elapsed().as_secs_f64() / 0.2);
+            painter.alpha = shown as f32;
+            painter.offset = ((shown - 1.0) * 24.0, 0.0);
+            painter.edge_panel(frame.panel, true);
+        }
+        // Into a window of its own, or back to the edge.
+        let pop = if self.doctor.windowed { glyph::ARROW_LEFT } else { glyph::ARROW_UP_RIGHT };
+        painter.button(frame.pop, Button::glyph(pop, Look::Quiet).round(), frame.pop.contains(pointer));
 
-        painter.text("Doctor", frame.title, Style::new(theme.font_size * 1.3, theme.text).bold());
+        painter.text("Wizard", frame.title, Style::new(theme.font_size * 1.3, theme.text).bold());
         // The agent, as a button that opens the picker.
         let (label, dot) = self.status_line();
         let style = Style::new(theme.font_size, theme.text);
-        let (label_width, _) = painter.measure(&label, frame.agent.w - 48.0, style);
-        let button =
-            Rect::new(frame.agent.right() - label_width - 46.0, frame.agent.y, label_width + 46.0, frame.agent.h);
+        let button = self.agent_button(&frame);
+        let label_width = button.w - 46.0;
         if button.contains(pointer) {
             painter.fill(button, theme.surface_raised, theme.radius);
         }
@@ -3078,9 +4774,11 @@ impl Tileception {
             );
         }
         let selection = self.doctor_selection();
+        // The keyboard's place, shown while the doctor has the keyboard.
+        let focus = self.doctor_focus().filter(|_| self.doctor_has_keys());
         for (index, block) in self.doctor_blocks_indexed(area) {
             let selected = |len| Self::selected_in(selection, index, len);
-            self.draw_block(&mut painter, &block, pointer, selected);
+            self.draw_block(&mut painter, &block, pointer, selected, focus.as_ref());
         }
         self.draw_toolbar(&mut painter, &frame, pointer);
         // Pictures waiting to go with the next message; a click takes one off.
@@ -3096,8 +4794,9 @@ impl Tileception {
             }
         }
 
-        // Where typing goes, glowing while it has the keyboard.
-        let focused = self.doctor.focused;
+        // Where typing goes, glowing while it has the keyboard (not while
+        // the keyboard is on a button or row).
+        let focused = self.doctor_has_keys() && focus.is_none();
         painter.shape(
             frame.field,
             Shape {
@@ -3114,6 +4813,10 @@ impl Tileception {
         if input.text.is_empty() {
             let hint = match secret {
                 Some(label) => format!("Paste the {label}"),
+                None if self.doctor.view == View::Picker => "Search agents".into(),
+                None if self.doctor.path_entry.is_some() => "Path to the program, such as ~/.local/bin/agent".into(),
+                None if self.pending_form_question() => "Or type your answer".into(),
+                None if self.pending_ask().is_some() => "Or say what to do instead".into(),
                 None if self.doctor.busy => "Answering...".into(),
                 None => "Ask about your setup, or / for commands".into(),
             };
@@ -3130,36 +4833,25 @@ impl Tileception {
             crate::text::Field {
                 cursor: input.cursor,
                 anchor: input.anchor,
-                visible: focused && self.doctor.edited.elapsed().as_millis() % 1000 < 600,
+                // The window is drawn when it changes rather than to blink.
+                visible: focused && (self.doctor.windowed || self.doctor.edited.elapsed().as_millis() % 1000 < 600),
                 accent: theme.accent.straight_rgba8(),
             },
         );
         if let Some(image) = field {
             painter.image(&image.buffer, (frame.text.x, frame.text.y + (frame.text.h - image.height) / 2.0));
         }
-        if self.doctor.busy {
+        if self.doctor.busy && !self.doctor_redirects() {
             // While answering, the button stops it.
             // Once asked, pressing it again restarts the agent.
-            let (fill, colour) = if self.doctor.stopping.is_some() {
-                (theme.warning.alpha(0.25), theme.warning)
-            } else {
-                (theme.surface_raised, theme.text)
-            };
-            painter.fill(frame.send, fill, theme.radius);
-            painter.glyph(glyph::STOP, frame.send, 14, colour);
+            let look = if self.doctor.stopping.is_some() { Look::Warning } else { Look::Plain };
+            painter.button(frame.send, Button::glyph(glyph::STOP, look), frame.send.contains(pointer));
         } else {
             let can_send = !input.text.trim().is_empty() || !self.doctor.attachments.is_empty();
-            if can_send {
-                painter.shape(
-                    frame.send,
-                    Shape { radius: theme.radius, fill: (theme.accent, theme.accent_end), ..Default::default() },
-                );
-            }
-            painter.glyph(
-                glyph::ARROW_RIGHT,
+            painter.button(
                 frame.send,
-                16,
-                if can_send { theme.on_accent } else { theme.muted.alpha(0.6) },
+                Button::glyph(glyph::ARROW_RIGHT, Look::Primary).enabled(can_send),
+                frame.send.contains(pointer),
             );
         }
 
@@ -3175,6 +4867,18 @@ impl Tileception {
         } else {
             let keys: &[(&str, &str)] = if self.doctor.menu.is_some() {
                 &[("Type", "Filter"), ("\u{2191}\u{2193}", "Choose"), ("Enter", "Pick"), ("Esc", "Close")]
+            } else if focus.as_ref().is_some_and(|hit| matches!(hit, Hit::Answer(..))) {
+                &[("Enter", "Choose"), ("\u{2190}\u{2192}", "Move"), ("Type", "Instead"), ("Esc", "Message")]
+            } else if focus.is_some() && self.doctor.view == View::Picker {
+                &[("Enter", "Choose"), ("\u{2191}\u{2193}", "Move"), ("Esc", "Search")]
+            } else if focus.is_some() {
+                &[("Enter", "Choose"), ("\u{2191}\u{2193}", "Move"), ("Esc", "Message")]
+            } else if self.doctor.view == View::Picker {
+                &[("Type", "Search"), ("\u{2191}\u{2193}", "Choose"), ("Enter", "Pick"), ("Esc", "Back")]
+            } else if self.doctor.path_entry.is_some() {
+                &[("Enter", "Use"), ("Esc", "Cancel")]
+            } else if self.doctor_redirects() {
+                &[("Enter", "Decline and send"), ("Shift+Tab", "Answer"), ("Esc", "Close")]
             } else if !self.suggestions().is_empty() {
                 &[("\u{2191}\u{2193}", "Choose"), ("Tab", "Fill in"), ("Enter", "Run")]
             } else if self.doctor.secret.is_some() {
@@ -3191,8 +4895,8 @@ impl Tileception {
         // Menus lie over everything else.
         if let Some((outline, rows)) = self.menu_layout(&frame) {
             painter.popup(outline);
-            if let Some(option_id) = &self.doctor.menu {
-                self.draw_menu_filter(&mut painter, outline, option_id);
+            if self.doctor.menu.is_some() {
+                self.draw_menu_filter(&mut painter, outline);
             }
             for row in rows {
                 let hover = row.rect.contains(pointer);
@@ -3226,26 +4930,46 @@ impl Tileception {
         painter.finish()
     }
 
-    /// The foot of a setting's menu: what is typed to filter it, and how
-    /// many values match.
-    fn draw_menu_filter(&self, painter: &mut Painter, outline: Rect, option_id: &str) {
-        let theme = &self.theme;
+    /// The foot of a setting's menu, the part of it the filter is typed in,
+    /// and how many values match.
+    fn menu_filter_layout(&self, outline: Rect) -> (Rect, Rect, String) {
         let row = Rect::new(outline.x + 4.0, outline.bottom() - 4.0 - MENU_ROW_H, outline.w - 8.0, MENU_ROW_H);
-        painter.fill(Rect::new(row.x + 6.0, row.y, row.w - 12.0, 1.0), theme.border, 0.0);
-        painter.glyph(glyph::SEARCH, Rect::new(row.x + 4.0, row.y, 20.0, row.h), 12, theme.muted);
         let all = self
             .doctor
             .options
             .iter()
-            .find(|option| option.option_id == option_id)
+            .find(|option| Some(&option.option_id) == self.doctor.menu.as_ref())
             .map_or(0, |option| option.values.len());
         let matching = self.menu_values().len();
-        let filter = &self.doctor.menu_filter;
-        let count = if filter.text.is_empty() { format!("{all}") } else { format!("{matching} of {all}") };
+        let count =
+            if self.doctor.menu_filter.text.is_empty() { format!("{all}") } else { format!("{matching} of {all}") };
+        let count_w = self
+            .text
+            .borrow_mut()
+            .styled(
+                &count,
+                &self.theme.font,
+                self.theme.font_size * 0.88,
+                self.theme.muted,
+                (row.w / 3.0).max(1.0) as f32,
+                400,
+                0,
+            )
+            .map_or(0.0, |rendered| rendered.width);
+        (row, Rect::new(row.x + 30.0, row.y, row.w - 50.0 - count_w, row.h), count)
+    }
+
+    /// The foot of a setting's menu: what is typed to filter it, and how
+    /// many values match.
+    fn draw_menu_filter(&self, painter: &mut Painter, outline: Rect) {
+        let theme = &self.theme;
+        let (row, text, count) = self.menu_filter_layout(outline);
+        painter.fill(Rect::new(row.x + 6.0, row.y, row.w - 12.0, 1.0), theme.border, 0.0);
+        painter.glyph(glyph::SEARCH, Rect::new(row.x + 4.0, row.y, 20.0, row.h), 12, theme.muted);
         let count_style = Style::new(theme.font_size * 0.88, theme.muted);
-        let count_w = painter.measure(&count, row.w / 3.0, count_style).0;
-        painter.text(&count, Rect::new(row.right() - 10.0 - count_w, row.y, count_w + 1.0, row.h), count_style);
-        let text = Rect::new(row.x + 30.0, row.y, row.w - 50.0 - count_w, row.h);
+        let count_x = text.right() + 10.0;
+        painter.text(&count, Rect::new(count_x, row.y, row.right() - 9.0 - count_x, row.h), count_style);
+        let filter = &self.doctor.menu_filter;
         if filter.text.is_empty() {
             painter.text("Type to filter", text, Style::new(theme.font_size, theme.muted).lines(1));
         }
@@ -3329,6 +5053,7 @@ impl Tileception {
         block: &Block,
         pointer: Point,
         selected: impl Fn(usize) -> Option<(usize, usize)>,
+        focus: Option<&Hit>,
     ) {
         let theme = &self.theme;
         // Over a block's fill, under its text.
@@ -3342,7 +5067,7 @@ impl Tileception {
                 let shape = if *user {
                     Shape {
                         radius: theme.popup_radius,
-                        fill: (theme.accent.alpha(0.22), theme.accent_end.alpha(0.16)),
+                        fill: (theme.accent.alpha(0.18), theme.accent.alpha(0.18)),
                         ..Default::default()
                     }
                 } else {
@@ -3381,8 +5106,9 @@ impl Tileception {
             Block::Heading { rect, text } => {
                 painter.text(text, *rect, Style::new(theme.font_size * 0.85, theme.muted).bold());
             }
-            Block::Row { rect, title, detail, note, hit, current } => {
+            Block::Row { rect, title, detail, note, status, hit, current } => {
                 let hover = hit.is_some() && rect.contains(pointer);
+                let focused = hit.is_some() && hit.as_ref() == focus;
                 let fill = if *current {
                     theme.accent.alpha(0.14)
                 } else if hover {
@@ -3390,26 +5116,38 @@ impl Tileception {
                 } else {
                     theme.surface
                 };
-                painter.shape(
-                    *rect,
-                    Shape {
-                        border_width: 1.0,
-                        border: if *current { theme.accent.alpha(0.4) } else { theme.border },
-                        ..Shape::filled(fill, theme.radius)
-                    },
-                );
+                // The keyboard's ring, as on a focused button.
+                let (border_width, border) = if focused {
+                    (2.0, theme.accent)
+                } else if *current {
+                    (1.0, theme.accent.alpha(0.4))
+                } else {
+                    (1.0, theme.border)
+                };
+                painter.shape(*rect, Shape { border_width, border, ..Shape::filled(fill, theme.radius) });
                 let enabled = hit.is_some();
                 let colour = if enabled { theme.text } else { theme.muted };
                 if detail.is_empty() {
                     painter.text(
                         title,
                         Rect::new(rect.x + 12.0, rect.y, rect.w - 24.0, rect.h),
-                        Style::new(theme.font_size, if hover { theme.text } else { theme.text.alpha(0.7) }),
+                        Style::new(theme.font_size, if hover || focused { theme.text } else { theme.text.alpha(0.7) }),
                     );
                     return;
                 }
-                let note_w = note.as_ref().map_or(0.0, |note_text| {
-                    painter.measure(note_text, 200.0, Style::new(theme.font_size * 0.78, theme.warning)).0 + 12.0
+                // A status where there is no note, in its colour.
+                let badge = note.as_ref().map(|text| (text, theme.warning)).or_else(|| {
+                    status.as_ref().map(|(text, tone)| {
+                        let colour = match tone {
+                            Tone::Good => theme.accent,
+                            Tone::Quiet => theme.muted,
+                            Tone::Warning => theme.warning,
+                        };
+                        (text, colour)
+                    })
+                });
+                let note_w = badge.map_or(0.0, |(text, colour)| {
+                    painter.measure(text, 200.0, Style::new(theme.font_size * 0.78, colour)).0 + 12.0
                 });
                 painter.text(
                     title,
@@ -3421,27 +5159,16 @@ impl Tileception {
                     Rect::new(rect.x + 14.0, rect.y + 29.0, rect.w - 28.0, 18.0),
                     Style::new(theme.font_size * 0.9, theme.text.alpha(0.65)).lines(1),
                 );
-                if let Some(note) = note {
-                    let style = Style::new(theme.font_size * 0.78, theme.warning);
-                    painter.text(note, Rect::new(rect.right() - note_w - 2.0, rect.y + 8.0, note_w, 22.0), style);
+                if let Some((text, colour)) = badge {
+                    let style = Style::new(theme.font_size * 0.78, colour);
+                    painter.text(text, Rect::new(rect.right() - note_w - 2.0, rect.y + 8.0, note_w, 22.0), style);
                 }
             }
-            Block::Button { rect, label, primary, .. } => {
-                let hover = rect.contains(pointer);
-                if *primary {
-                    painter.shape(
-                        *rect,
-                        Shape { radius: theme.radius, fill: (theme.accent, theme.accent_end), ..Default::default() },
-                    );
-                } else {
-                    let fill = if hover { theme.surface_raised } else { theme.surface };
-                    painter.shape(
-                        *rect,
-                        Shape { border_width: 1.0, border: theme.border, ..Shape::filled(fill, theme.radius) },
-                    );
-                }
-                let colour = if *primary { theme.on_accent } else { theme.text };
-                painter.text(label, *rect, Style::new(theme.font_size * 0.9, colour).bold().align(Align::Centre));
+            Block::Button { rect, label, primary, hit } => {
+                let look = if *primary { Look::Primary } else { Look::Plain };
+                let focused = hit.is_some() && focus == hit.as_ref();
+                let button = Button::new(label, look).focused(focused).enabled(hit.is_some());
+                painter.button(*rect, button, hit.is_some() && rect.contains(pointer));
             }
             Block::Diff { rect, lines } => {
                 painter.shape(
@@ -3636,19 +5363,26 @@ fn state_dir() -> PathBuf {
 
 /// Refresh the version-matched guides without adding their contents to prompts.
 fn export_doctor_docs() -> std::io::Result<()> {
-    let root = state_dir();
+    export_docs_to(&state_dir())
+}
+
+/// The README, changelog and guides under `root`, laid out as in the source
+/// tree so their links between each other keep working.
+fn export_docs_to(root: &std::path::Path) -> std::io::Result<()> {
     let docs = root.join("docs");
     std::fs::create_dir_all(&docs)?;
     let readme = include_str!("../../../README.md")
         .replace("(crates/tileception/src/default-config.toml)", "(default-config.toml)");
     write_if_changed(&root.join("README.md"), &readme)?;
+    write_if_changed(&root.join("CHANGELOG.md"), include_str!("../../../CHANGELOG.md"))?;
     for (name, content) in [
         ("usage.md", include_str!("../../../docs/usage.md")),
         ("configuration.md", include_str!("../../../docs/configuration.md")),
         ("plugins.md", include_str!("../../../docs/plugins.md")),
         ("installation.md", include_str!("../../../docs/installation.md")),
+        ("iso.md", include_str!("../../../docs/iso.md")),
         ("greeter.md", include_str!("../../../docs/greeter.md")),
-        ("doctor.md", include_str!("../../../docs/doctor.md")),
+        ("wizard.md", include_str!("../../../docs/wizard.md")),
         ("troubleshooting.md", include_str!("../../../docs/troubleshooting.md")),
         ("development.md", include_str!("../../../docs/development.md")),
         ("index.md", include_str!("../../../docs/index.md")),
@@ -3656,7 +5390,11 @@ fn export_doctor_docs() -> std::io::Result<()> {
         let content = content.replace("(../crates/tileception/src/default-config.toml)", "(../default-config.toml)");
         write_if_changed(&docs.join(name), &content)?;
     }
-    Ok(())
+    // The old bundled guide was renamed to wizard.md.
+    match std::fs::remove_file(docs.join("doctor.md")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 /// Keep exported guides' timestamps stable when the bundled contents match.
@@ -3672,6 +5410,22 @@ fn write_if_changed(path: &std::path::Path, content: &str) -> std::io::Result<()
 fn doctor_scope() -> Scope {
     let config = crate::config::path().parent().map(PathBuf::from).unwrap_or_default();
     Scope { config, state: state_dir() }
+}
+
+/// What a plugin tool call shows in the panel: the plugin, the tool and
+/// its arguments, cut short.
+fn tool_title(plugin: &str, tool: &str, arguments: &serde_json::Value) -> String {
+    let mut title = format!("{plugin}: {tool}");
+    if arguments.as_object().is_some_and(|arguments| !arguments.is_empty()) {
+        let shown = arguments.to_string();
+        let cut: String = shown.chars().take(TOOL_TITLE_CHARS).collect();
+        title.push(' ');
+        title.push_str(&cut);
+        if cut.len() < shown.len() {
+            title.push('\u{2026}');
+        }
+    }
+    title
 }
 
 /// Copies of files from before the agent changed them.
@@ -3705,6 +5459,28 @@ fn opencode_permission(mode: Mode) -> &'static str {
 
 /// V1 reads OPENCODE_PERMISSION; V2 migrates the same keys from inline config.
 /// Merge only this child process's rules without changing the user's files.
+/// Codex through codex-acp, by any registry id.
+fn is_codex(agent: Option<&str>) -> bool {
+    agent.is_some_and(|agent_id| agent_id == "codex" || agent_id.starts_with("codex-"))
+}
+
+/// The config codex-acp hands Codex (`CODEX_CONFIG`, JSON), from `inherited`
+/// with Codex's ask tool switched on outside its Plan mode too, so the agent
+/// can ask questions with choices. A setting of the user's own is kept.
+fn codex_config(inherited: Option<&str>) -> Result<String, String> {
+    let mut config: serde_json::Value =
+        serde_json::from_str(inherited.unwrap_or("{}")).map_err(|_| "CODEX_CONFIG is not valid JSON".to_string())?;
+    let features = config
+        .as_object_mut()
+        .ok_or("CODEX_CONFIG is not an object")?
+        .entry("features")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or("CODEX_CONFIG's features are not an object")?;
+    features.entry("default_mode_request_user_input").or_insert(serde_json::Value::Bool(true));
+    Ok(config.to_string())
+}
+
 fn opencode_env(mode: Mode) -> Result<tileception_acp::Env, String> {
     let inherited = std::env::var("OPENCODE_CONFIG_CONTENT").unwrap_or_else(|_| "{}".into());
     let mut content: serde_json::Value = serde_json::from_str(&inherited)
@@ -3765,9 +5541,9 @@ fn doctor_mode_warning(doctor: &Doctor) -> Option<&str> {
         Some((option, target)) if option.current != target => Some("Agent permission mode is not confirmed yet"),
         Some(_) => None,
         None if doctor.mode == Mode::Yolo => {
-            Some("Agent offers no known full-access mode; its restrictions may remain")
+            Some("No known full-access mode for this agent; restrictions may still apply")
         }
-        None => Some("Agent offers no known ask-first mode; its own tools may act without asking"),
+        None => Some("No known ask-first mode for this agent; its tools may run without asking"),
     }
 }
 
@@ -3778,7 +5554,7 @@ fn doctor_context(mode: &str) -> String {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
     format!(
-        "You are the doctor inside Tileception, a zoomable, nesting tiling Wayland compositor. You help the user \
+        "You are the Wizard inside Tileception, a zoomable, nesting tiling Wayland compositor. You help the user \
          with Tileception's settings, shortcuts and default apps, in plain language.\n\
          - The configuration is {config} (TOML). Tileception reloads it as soon as it is saved. Its comments \
          document every option; `tileception msg reload` reports errors.\n\
@@ -3787,26 +5563,44 @@ fn doctor_context(mode: &str) -> String {
          configured, such as the rubber duck (`duck`), are only there.\n\
          - Plugins: `tileception msg plugins reload` rescans installed plugin manifests and restarts plugins \
          without restarting Tileception or changing config.toml. Use it after installing or changing a manifest. \
-         The launcher query `plugins` shows discovery results and errors.\n\
+         The launcher query `plugins` shows discovery results and errors. To set up a plugin the user asks \
+         for, run `tileception msg plugin add [--id <id>] [--bar] <command> [args...]`, which writes its \
+         `[plugins.<id>]` entry to config.toml and so starts it; plugins.md explains the id and refusals.\n\
          - Smart home devices (Tuya lights, plugs, air conditioners, sensors): `tileception msg home` lists them \
          with their state, and `tileception msg home why <name>` explains why one is unreachable and what to check. \
          `tileception msg home on|off|toggle <name>`, `home brightness <name> <percent>`, `home target <name> <degrees>`, \
          `home mode <name> cool|heat|dry|fan|auto` control them; `tileception home status` connects for a few seconds \
          and lists what answers. The panel's Home block is switched on with `[home] enabled = true` in the config, \
          `tileception config set home.enabled true` or `tileception msg home enable`. To set up devices or fetch their \
-         local keys again, the user runs `tileception home import` in a terminal: it asks for the Tuya IoT Platform \
-         project's Access ID, data center and Access Secret (`--client-id`, `--region`, `--secret-file` make it \
+         local keys again, the user opens Settings > Smart home (`tileception msg settings` opens Settings), which \
+         walks through the Tuya project, imports and lists the devices, and has Refresh devices and switches for \
+         reading cloud sensors and refreshing at startup. In a terminal, `tileception home import` does the same \
+         import: it asks for the Tuya IoT Platform project's Access ID, data center and Access Secret (`--client-id`, `--region`, `--secret-file` make it \
          unattended; `--cloud-sensors`/`--no-cloud-sensors` choose whether battery sensors are read from the cloud \
          every 10 minutes). Devices behind a Zigbee or Bluetooth gateway are not \
          supported yet and show as unavailable.\n\
+         - Plugins may also give you tools as MCP servers named after them, such as `home` for the smart \
+         home. Prefer those tools to the matching commands. Tileception asks the user before each call as the \
+         permission mode says; a declined call did nothing.\n\
          - Bluetooth: `tileception msg bluetooth` lists adapters and paired devices with their state, and says \
          what is wrong when Bluetooth cannot be used (bluetooth.service not running, no adapter, blocked by \
          rfkill, switched off). `bluetooth on|off`, `connect|disconnect|forget <name>`, `search` and \
          `pair <name>` act on it. Failed connections show a notification with the reason; sound output follows \
          the sound server (PipeWire/WirePlumber).\n\
+         - Updates: `tileception msg updates` lists what waits (APT, Flatpak, Snap, firmware, uvenv). \
+         `tileception msg updates history since YYYY-MM-DD` lists what apt updated, installed and removed from \
+         that day on, with versions, newest first; use it for questions such as \"what changed since Tuesday?\", \
+         working out the date with `date` first. `updates history` alone shows the latest ten transactions.\n\
+         - The login screen (greeter) has its own settings in /etc/tileception/greeter.toml, which belongs to \
+         root: never edit it with the file tools. `tileception greeter show` prints it with comments that \
+         explain every key, `tileception greeter get <key>` reads one, and `tileception greeter set <key> \
+         <value>` changes one (keys such as `users_as` or `per_user.wallpaper_fallback`). A change asks the \
+         user for an administrator's password and is refused if the greeter could not read it; it shows at the \
+         next login screen. greeter.md explains the settings.\n\
          - Every option with its default and an explanation is in {defaults}.\n\
          - Tileception's documentation index is {docs}. Read it to find relevant guides when needed. \
          These guides match this binary and are available without a source checkout.\n\
+         - {version} What changed in each version, and when, is in {changelog}, newest first.\n\
          - The log is {log}.\n\
          - Read and write files with the file tools the client offers, so the user sees diffs and gets backups. \
          The user's permission mode is \"{mode}\".\n\
@@ -3815,8 +5609,23 @@ fn doctor_context(mode: &str) -> String {
         log = state.join("tileception/tileception.log").display(),
         defaults = state.join("tileception/default-config.toml").display(),
         docs = state.join("tileception/docs/index.md").display(),
+        changelog = state.join("tileception/CHANGELOG.md").display(),
+        version = running_version(env!("CARGO_PKG_VERSION")),
         mode = mode,
     )
+}
+
+/// Which Tileception this is, for the agent. A prerelease such as `1.2.0-rc.1`
+/// has no entry in the changelog, which leaves prereleases out until the
+/// release itself.
+fn running_version(version: &str) -> String {
+    match version.split_once('-') {
+        Some((release, _)) => format!(
+            "This is Tileception {version}, a test release of {release}; its changes may not be in the \
+             changelog yet."
+        ),
+        None => format!("This is Tileception {version}."),
+    }
 }
 
 /// Premultiplied, as the renderer wants pictures.
@@ -3910,8 +5719,110 @@ fn with_saved_pictures(text: String, attachments: &[Attachment]) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
     use super::*;
+
+    const PLAIN: Mods = Mods { logo: false, alt: false, ctrl: false, shift: false };
+    const SHIFT: Mods = Mods { logo: false, alt: false, ctrl: false, shift: true };
+    const CTRL: Mods = Mods { logo: false, alt: false, ctrl: true, shift: false };
+
+    #[test]
+    fn keys_move_between_and_press_a_questions_answers() {
+        let key = |sym, mods, current| focus_key(sym, mods, current, 3, true);
+        // Around the three answers, both ways, wrapping at the ends.
+        assert_eq!(key(keysyms::KEY_Right, PLAIN, 0), FocusKey::Move(1));
+        assert_eq!(key(keysyms::KEY_Tab, PLAIN, 2), FocusKey::Move(0));
+        assert_eq!(key(keysyms::KEY_Left, PLAIN, 0), FocusKey::Move(2));
+        assert_eq!(key(keysyms::KEY_Tab, SHIFT, 1), FocusKey::Move(0));
+        assert_eq!(key(keysyms::KEY_ISO_Left_Tab, SHIFT, 1), FocusKey::Move(0));
+        assert_eq!(key(keysyms::KEY_Down, PLAIN, 1), FocusKey::Move(2));
+        // Enter and Space press the focused one; digits pick by number.
+        assert_eq!(key(keysyms::KEY_Return, PLAIN, 1), FocusKey::Choose(1));
+        assert_eq!(key(keysyms::KEY_KP_Enter, PLAIN, 2), FocusKey::Choose(2));
+        assert_eq!(key(keysyms::KEY_space, PLAIN, 0), FocusKey::Choose(0));
+        assert_eq!(key(keysyms::KEY_2, PLAIN, 0), FocusKey::Choose(1));
+        assert_eq!(key(keysyms::KEY_KP_3, PLAIN, 0), FocusKey::Choose(2));
+        assert_eq!(key(keysyms::KEY_4, PLAIN, 0), FocusKey::Keep);
+        // Esc goes back to the message field without answering.
+        assert_eq!(key(keysyms::KEY_Escape, PLAIN, 1), FocusKey::Leave);
+        // Typing goes on in the field; the shift held for it changes nothing.
+        assert_eq!(key(keysyms::KEY_a, PLAIN, 0), FocusKey::Pass);
+        assert_eq!(key(keysyms::KEY_Shift_L, PLAIN, 0), FocusKey::Keep);
+        assert_eq!(key(keysyms::KEY_c, CTRL, 0), FocusKey::Pass);
+        assert_eq!(key(keysyms::KEY_Page_Up, PLAIN, 0), FocusKey::Scroll(-4.0));
+    }
+
+    #[test]
+    fn digits_are_typed_on_a_list_but_pick_a_questions_answer() {
+        assert_eq!(focus_key(keysyms::KEY_1, PLAIN, 2, 5, false), FocusKey::Pass);
+        assert_eq!(focus_key(keysyms::KEY_1, PLAIN, 2, 5, true), FocusKey::Choose(0));
+        assert_eq!(focus_key(keysyms::KEY_Up, PLAIN, 0, 5, false), FocusKey::Move(4));
+        assert_eq!(focus_key(keysyms::KEY_End, PLAIN, 0, 5, false), FocusKey::Move(4));
+    }
+
+    #[test]
+    fn the_field_hands_the_keyboard_to_what_is_above_it() {
+        // A question: to its first, main answer.
+        assert_eq!(focus_entry(keysyms::KEY_ISO_Left_Tab, SHIFT, false, 2, true), Some(0));
+        assert_eq!(focus_entry(keysyms::KEY_Up, PLAIN, true, 2, true), Some(0));
+        // Up only while nothing is typed, so the caret still moves in text.
+        assert_eq!(focus_entry(keysyms::KEY_Up, PLAIN, false, 2, true), None);
+        assert_eq!(focus_entry(keysyms::KEY_Down, PLAIN, true, 2, true), None);
+        // A list: up to its end nearest the field, or down from its top.
+        assert_eq!(focus_entry(keysyms::KEY_Up, PLAIN, true, 4, false), Some(3));
+        assert_eq!(focus_entry(keysyms::KEY_Tab, PLAIN, true, 4, false), Some(0));
+        assert_eq!(focus_entry(keysyms::KEY_Down, PLAIN, true, 4, false), Some(0));
+        assert_eq!(focus_entry(keysyms::KEY_Tab, PLAIN, false, 4, false), None);
+        // Nothing to go to, or a key the field keeps.
+        assert_eq!(focus_entry(keysyms::KEY_Up, PLAIN, true, 0, false), None);
+        assert_eq!(focus_entry(keysyms::KEY_a, PLAIN, true, 3, false), None);
+        assert_eq!(focus_entry(keysyms::KEY_Up, CTRL, true, 3, false), None);
+    }
+
+    #[test]
+    fn a_message_instead_of_an_answer_rejects_once() {
+        let choice = |choice_id: &str, kind: &str| Choice {
+            choice_id: choice_id.into(),
+            name: choice_id.into(),
+            kind: kind.into(),
+        };
+        let choices = [
+            choice("yes", "allow_once"),
+            choice("always", "allow_always"),
+            choice("never", "reject_always"),
+            choice("no", "reject_once"),
+        ];
+        assert_eq!(reject_choice(&choices), Some("no".into()));
+        assert_eq!(reject_choice(&choices[..3]), None);
+        // No way to say no: declined.
+        assert_eq!(reject_choice(&choices[..2]), None);
+        assert_eq!(reject_choice(&[]), None);
+    }
+
+    #[test]
+    fn the_question_says_how_to_answer_it() {
+        for (buttons, focused) in [(1, true), (2, true), (12, true), (2, false)] {
+            let hint = ask_hint(buttons, focused);
+            assert!(hint.is_ascii(), "{hint}");
+        }
+        assert!(ask_hint(3, true).contains("Enter or 1-3 to select"));
+        assert!(ask_hint(12, true).contains("Enter or 1-9 to select"));
+        assert!(ask_hint(1, true).contains("Enter or 1 to select"));
+        assert!(ask_hint(2, false).contains("Shift+Tab"));
+    }
+
+    #[test]
+    fn tool_calls_show_their_arguments_cut_short() {
+        assert_eq!(tool_title("home", "all_off", &serde_json::json!({})), "home: all_off");
+        assert_eq!(
+            tool_title("home", "toggle", &serde_json::json!({ "device": "Floor lamp" })),
+            r#"home: toggle {"device":"Floor lamp"}"#
+        );
+        let long = tool_title("notes", "add", &serde_json::json!({ "text": "é".repeat(400) }));
+        assert!(long.ends_with('\u{2026}'));
+        assert_eq!(long.chars().count(), "notes: add ".len() + TOOL_TITLE_CHARS + 1);
+    }
 
     #[test]
     fn reports_the_last_question_and_answer() {
@@ -3926,7 +5837,7 @@ mod tests {
         ];
         assert_eq!(
             last_exchange(&messages).expect("a question was asked"),
-            "Last Doctor question:\nWhy is Wi-Fi off?\n\nDoctor's answer:\nChecking.\n\nAirplane mode is on.\n"
+            "Last Wizard question:\nWhy is Wi-Fi off?\n\nWizard's answer:\nChecking.\n\nAirplane mode is on.\n"
         );
         let long = [Message::User("é".repeat(REPORT_QUESTION + 5))];
         let text = last_exchange(&long).expect("a question was asked");
@@ -3935,11 +5846,155 @@ mod tests {
     }
 
     #[test]
+    fn exports_the_changelog_beside_the_guides() {
+        let root = std::env::temp_dir().join(format!("tileception-doctor-docs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        export_docs_to(&root).unwrap();
+        let changelog = std::fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+        assert_eq!(changelog, include_str!("../../../CHANGELOG.md"));
+        // A prerelease (1.2.0-rc.1) gets no entry of its own: vommit leaves
+        // prereleases out of the changelog.
+        let version = env!("CARGO_PKG_VERSION");
+        if !version.contains('-') {
+            assert!(changelog.contains(&format!("## v{version}")));
+        }
+        // Every guide the index and README point to was exported with them.
+        for (file, text) in [
+            (root.join("docs/index.md"), std::fs::read_to_string(root.join("docs/index.md")).unwrap()),
+            (root.join("README.md"), std::fs::read_to_string(root.join("README.md")).unwrap()),
+        ] {
+            let folder = file.parent().unwrap();
+            for link in text.split("](").skip(1).filter_map(|rest| rest.split(')').next()) {
+                let target = link.split('#').next().unwrap();
+                if target.ends_with(".md") && target != "PLAN.md" {
+                    assert!(folder.join(target).is_file(), "{} links to missing {target}", file.display());
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn exports_only_missing_or_changed_files() {
+        let root = std::env::temp_dir().join(format!("tileception-doctor-unchanged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        export_docs_to(&root).unwrap();
+        let (kept, edited, removed) = (root.join("docs/usage.md"), root.join("README.md"), root.join("CHANGELOG.md"));
+        let bundled = std::fs::read_to_string(&edited).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options().write(true).open(&kept).unwrap().set_modified(old).unwrap();
+        std::fs::write(&edited, "changed by hand").unwrap();
+        std::fs::remove_file(&removed).unwrap();
+        export_docs_to(&root).unwrap();
+        assert_eq!(std::fs::metadata(&kept).unwrap().modified().unwrap(), old, "an unchanged file was rewritten");
+        assert_eq!(std::fs::read_to_string(&edited).unwrap(), bundled);
+        assert_eq!(std::fs::read_to_string(&removed).unwrap(), include_str!("../../../CHANGELOG.md"));
+        // A guide no longer shipped goes; other files are left alone.
+        let (stale, other) = (root.join("docs/doctor.md"), root.join("docs/notes.txt"));
+        std::fs::write(&stale, "the old name").unwrap();
+        std::fs::write(&other, "mine").unwrap();
+        export_docs_to(&root).unwrap();
+        assert!(!stale.exists());
+        assert!(other.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn tells_the_agent_about_the_changelog() {
+        let context = doctor_context("Ask");
+        assert!(context.contains("tileception/CHANGELOG.md"));
+        assert!(context.contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn says_when_this_is_a_test_release() {
+        assert_eq!(running_version("1.2.0"), "This is Tileception 1.2.0.");
+        assert_eq!(
+            running_version("1.2.0-rc.1"),
+            "This is Tileception 1.2.0-rc.1, a test release of 1.2.0; its changes may not be in the changelog yet."
+        );
+    }
+
+    #[test]
     fn knows_opencode_by_any_registry_id() {
         assert!(is_opencode(Some("opencode")));
         assert!(is_opencode(Some("opencode-v2")));
         assert!(!is_opencode(Some("opencoder")));
+        assert!(is_codex(Some("codex-acp")));
+        assert!(!is_codex(Some("codexy")));
+        assert_eq!(codex_config(None).unwrap(), r#"{"features":{"default_mode_request_user_input":true}}"#);
+        // The user's own choice and other settings stay.
+        let own = r#"{"features":{"default_mode_request_user_input":false},"model":"x"}"#;
+        assert_eq!(codex_config(Some(own)).unwrap(), own);
+        assert!(codex_config(Some("[]")).is_err());
         assert!(!is_opencode(Some("claude-acp")));
         assert!(!is_opencode(None));
+    }
+
+    fn registry_agent(agent_id: &str, name: &str) -> Agent {
+        Agent {
+            agent_id: agent_id.into(),
+            name: name.into(),
+            version: "1.0".into(),
+            description: String::new(),
+            icon: None,
+            launch: tileception_acp::Launch::Npx {
+                package: agent_id.into(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+            installed: None,
+        }
+    }
+
+    #[test]
+    fn picker_puts_set_up_and_installed_agents_first_and_searches_names() {
+        let agents = [
+            registry_agent("amp-acp", "Amp"),
+            registry_agent("claude-acp", "Claude Agent"),
+            registry_agent("opencode", "OpenCode"),
+            registry_agent("opencode-v2", "OpenCode V2"),
+        ];
+        let ids = |groups: [(&str, Vec<&Agent>); 3]| {
+            groups.map(|(_, agents)| agents.iter().map(|agent| agent.agent_id.as_str()).collect::<Vec<_>>().join(" "))
+        };
+        let set_up = |agent: &Agent| agent.agent_id == "opencode-v2";
+        let installed = |agent: &Agent| agent.agent_id.starts_with("opencode") || agent.agent_id == "claude-acp";
+        assert_eq!(
+            ids(picker_groups(&agents, "", set_up, installed)),
+            ["opencode-v2", "claude-acp opencode", "amp-acp"]
+        );
+        // By name or id, whatever the case.
+        assert_eq!(ids(picker_groups(&agents, " openCODE ", set_up, installed)), ["opencode-v2", "opencode", ""]);
+        assert_eq!(ids(picker_groups(&agents, "claude-acp", set_up, installed)), ["", "claude-acp", ""]);
+        assert_eq!(ids(picker_groups(&agents, "nothing", set_up, installed)), ["", "", ""]);
+    }
+
+    #[test]
+    fn earlier_answers_about_installed_copies_become_choices() {
+        let mut saved: Saved = toml::from_str(
+            "agent = \"opencode-v2\"\n\
+             [use_installed]\nopencode-v2 = \"/usr/bin/opencode\"\ngoose = \"/bin/goose\"\n\
+             [skip_installed]\ncline = \"/bin/cline\"\n\
+             [installations]\ngoose = \"wizard\"\n",
+        )
+        .unwrap();
+        let installations = saved.installations();
+        assert_eq!(installations["opencode-v2"], Installation::Own("/usr/bin/opencode".into()));
+        assert_eq!(installations["cline"], Installation::Wizard);
+        // A choice made since wins.
+        assert_eq!(installations["goose"], Installation::Wizard);
+        // Saved again, only the choices remain, and read back the same.
+        let mut again = Saved { installations: installations.clone(), ..Saved::default() };
+        let text = toml::to_string(&again).unwrap();
+        assert!(!text.contains("use_installed") && !text.contains("skip_installed"), "{text}");
+        again = toml::from_str(&text).unwrap();
+        assert_eq!(again.installations(), installations);
+        let custom = Saved {
+            installations: [("x".to_string(), Installation::Custom("/opt/x/agent".into()))].into(),
+            ..Saved::default()
+        };
+        let text = toml::to_string(&custom).unwrap();
+        assert_eq!(toml::from_str::<Saved>(&text).unwrap().installations, custom.installations);
     }
 }

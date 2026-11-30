@@ -1,4 +1,21 @@
-# Building and checking Tileception
+# Tileception contributor instructions
+
+## Commit types and releases
+
+- Use `feat` and `fix` only for changes users experience in an installed
+  Tileception release. Both types appear in the changelog and can trigger a
+  version bump.
+- Use `build` for changes to how Tileception is built or packaged, including
+  build dependencies and the CI steps that run those builds. A broken build
+  step still takes `build`, for example `build(ci): install build dependencies`.
+- Use `chore` for internal maintenance, including website tooling, generated
+  website pages, website CI and release automation. For example,
+  `chore(website): render changelog entries with Markdown`.
+- Use `docs` for user documentation such as `docs/` and the README. Vommit
+  includes `docs` in the changelog. Use `chore(plan)` for `PLAN.md` and
+  `chore(agents)` for `AGENTS.md`.
+
+## Building and checking Tileception
 
 Use [cargo-plane](https://github.com/robinvandernoord/cargo-plane) for Cargo
 development commands so the same workflow works locally and on a remote builder.
@@ -16,9 +33,12 @@ make tools
 This installs cargo-binstall with its upstream binary install script if needed,
 then installs cargo-plane with `cargo binstall --no-confirm --disable-strategies
 compile 'cargo-plane@>=0.2'`. Existing cargo-plane installations are upgraded
-if they lack unattended setup support. Source compilation is
-disabled to keep installation usable on small machines. If no binary is
-available, report the failure and wait for the release to become available.
+if they lack unattended setup support. When binstall fails, for example
+because a proxy or rate limit refuses its GitHub API lookups,
+`scripts/install-cargo-plane.sh` downloads the same release archive directly,
+taking the version from the crates.io index. Source compilation is disabled to
+keep installation usable on small machines. If no binary is available, report
+the failure and wait for the release to become available.
 `make deps` also runs this tool installation before checking system packages.
 It installs rustfmt and Clippy through rustup too; for a Rust installation
 without rustup, both tools must already be available.
@@ -76,14 +96,14 @@ compute and storage allowances; choose an idle timeout longer than a full build.
 
 Prefer the Make targets, which use the selected cargo-plane builder:
 
-| Task | Make target | Cargo equivalent |
-| --- | --- | --- |
-| Release compositor | `make build` | `cargo plane build --release -p tileception` |
-| All tests, including independent crates | `make test` | `cargo plane test --workspace`, plus independent crate tests |
-| Formatting and Clippy, including independent crates | `make lint` | `cargo plane fmt --all --check` and `cargo plane clippy --workspace --all-targets -- -D warnings`, plus independent crate checks |
-| Nested compositor | `make nested` | `cargo plane run --profile dev-install -p tileception -- --nested` |
-| Quick check | | `cargo plane check --workspace` |
-| One crate's tests | | `cargo plane test -p tileception-core` |
+| Task                                                | Make target   | Cargo equivalent                                                                                                                 |
+| --------------------------------------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Release compositor                                  | `make build`  | `cargo plane build --release -p tileception`                                                                                     |
+| All tests, including independent crates             | `make test`   | `cargo plane test --workspace`, plus independent crate tests                                                                     |
+| Formatting and Clippy, including independent crates | `make lint`   | `cargo plane fmt --all --check` and `cargo plane clippy --workspace --all-targets -- -D warnings`, plus independent crate checks |
+| Nested compositor                                   | `make nested` | `cargo plane run --profile dev-install -p tileception -- --nested`                                                               |
+| Quick check                                         |               | `cargo plane check --workspace`                                                                                                  |
+| One crate's tests                                   |               | `cargo plane test -p tileception-core`                                                                                           |
 
 Replace `cargo build`, `check`, `test`, `clippy`, `run` and `fmt` with
 `cargo plane build`, `check`, `test`, `clippy`, `run` and `fmt` respectively,
@@ -134,27 +154,58 @@ on what was or was not tried. Report those in the conversation, commit or pull
 request. When you finish a roadmap item, remove it from PLAN.md, keeping only
 any part still to come; the code and documentation describe what exists.
 
-Commit changes to PLAN.md (and to this file) as `chore(plan): ...` or
-`chore(agents): ...`, never `docs(...)`. Vommit puts `docs` commits in the
-changelog, and these files mean nothing to users; `chore` is left out. Keep
-`docs` for user-facing documentation such as `docs/` and the README.
+## Buttons
+
+Every button Tileception draws itself goes through `Painter::button` with a
+`ui::Button`, which says what the button is: its label or glyph, its `Look`
+(primary, plain, warning or quiet) and whether it is enabled, focused or round.
+The painter decides the fill, border, radius, text, hover and focus ring, so a
+change of style is made there and reaches every button. Do not assemble a
+button from `Shape` and `painter.text` at the call site, and do not write the
+accent gradient out by hand: a test in `ui.rs` lists the few marks that keep
+it. If a button needs something `Button` cannot say, extend `Button`.
 
 ## Text fields
 
 Every field Tileception draws itself must edit the same way, so users can rely
 on their habits everywhere: the launcher, Doctor's message field and its model
 filter, the rubber duck's question, and any new field. Keep its text in
-`text_input::TextInput`, draw it with `text::field` (caret, selection and
-scrolling), and handle at least:
+`text_input::TextInput` (or `text_input::SecretField` for a secret) and draw
+it with `text::field` (caret, selection and scrolling).
 
-- Left and Right, by word with Ctrl or Alt, selecting with Shift; Home and End
-  (with Shift);
-- Backspace and Delete, by word with Ctrl or Alt;
-- Ctrl+A to select all, Ctrl+C and Ctrl+X to copy and cut the selection,
-  Ctrl+V to paste (text only, as one line), Ctrl+U to clear;
-- typing through `ui::compose_text`, so dead keys and compose sequences work.
+Give the field its keys through its `key` method and do what the returned
+`text_input::Key` says: pass `clipboard` to `Tileception::field_clipboard`,
+and use `changed` to refresh what depends on the text. A paste arrives through
+the field's `paste`, which makes it one line for a single-line field. Never
+match an editing key (arrows, Home, End, Backspace, Delete, Insert, Ctrl+A, C,
+X, V, Z, Y, U, K or W, typed characters) in a field's own handler, and never copy another field's
+handler: what a key means is decided once, in `Buffer::edit` in
+`text_input.rs`, and its tests list every key. A key that should work in
+fields is added there, with a test, so that every field gets it.
 
-A list attached to a field, such as a menu's values, takes Up, Down, Page Up
-and Page Down; it leaves the editing keys to the field. Copy the key handling
-of an existing field rather than writing a smaller one, and try the keys
-in a headless instance.
+A field handles only what is its own: Enter, Escape, Tab, and the keys of a
+list attached to it, such as a menu's values, which takes Up, Down, Page Up
+and Page Down. Handle those first and pass every other key to the field.
+Variants are settings of the same types, not separate code: `multiline`,
+`code` and `read_only` on `TextInput`, its `hidden` flag while a password is
+masked, and `SecretField::appending` for a row of dots without a caret.
+
+The pointer is as uniform as the keys. A field's text is a `ui::PointerTarget`
+with the text cursor, and every field takes:
+
+- a press, which places the caret, selects the word on a double click and
+  the line (or everything) on a triple click: `TextInput::click` for a single
+  line, or `press` with the byte offset where the field lays out its own rows
+  (`SecretField::press` for a mask). Pass `extend` for a press with Shift;
+- a drag on from the press, with `extend`, which selects;
+- the release, where `Tileception::offer_primary` gets the field's
+  `selected_text`, so a middle click pastes it elsewhere;
+- a middle click, through `PointerAction::middle_click` (in Settings,
+  `settings_middle_click`), which places the caret and calls
+  `Tileception::paste_primary`.
+
+A press must reach the field once: a second call for the same press counts as
+a double click. A press in a field that is being edited must keep its
+`TextInput`, which holds what Ctrl+Z undoes, instead of starting the edit
+again. Use `move_to` only for keys the field handles itself, such as moving
+between its rows. Try the keys and the pointer in a headless instance.

@@ -5,6 +5,8 @@
 //! visited folders, from the bundled folders plugin), and `>` to run a
 //! command and see its output.
 
+mod prompt;
+
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -23,7 +25,10 @@ use smithay::wayland::selection::{
     SelectionTarget,
     data_device::{
         SelectionRequestError, current_data_device_selection_userdata, request_data_device_client_selection,
-        set_data_device_selection,
+    },
+    primary_selection::{
+        SelectionRequestError as PrimaryRequestError, current_primary_selection_userdata,
+        request_primary_client_selection, set_primary_selection,
     },
 };
 
@@ -38,37 +43,116 @@ use crate::{
 };
 
 /// Clipboard contents the compositor owns itself: launcher text, a
-/// screenshot from `tileception msg copy-image`, or what another machine
-/// offers (fetched when pasted).
+/// screenshot from `tileception msg copy-image`, what another machine
+/// offers (fetched when pasted), or what a program had copied, given back
+/// after the clipboard was lent (see `clipboard`).
 #[derive(Debug, Clone)]
 pub enum Clip {
     Text(String),
     Png(std::sync::Arc<[u8]>),
     Remote(crate::handoff::RemoteClip),
+    /// Each offered type with its data, in the order offered.
+    Saved(std::sync::Arc<[(String, Vec<u8>)]>),
 }
+
+/// What a text field pastes, in order of preference.
+const TEXT_TYPES: [&str; 4] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING"];
 
 impl Clip {
     pub fn text(&self) -> Option<&str> {
         match self {
             Clip::Text(text) => Some(text),
+            Clip::Saved(_) => TEXT_TYPES
+                .iter()
+                .find_map(|mime_type| self.bytes(mime_type))
+                .and_then(|bytes| std::str::from_utf8(bytes).ok()),
             Clip::Png(_) | Clip::Remote(_) => None,
         }
     }
 
-    /// Serves the contents without starting a Wayland client. Another
-    /// machine's selection goes through `Tileception::handoff_fetch` instead.
-    pub fn send(&self, pipe: std::os::fd::OwnedFd) {
+    /// What a paste as `mime_type` gets.
+    pub(crate) fn bytes(&self, mime_type: &str) -> Option<&[u8]> {
+        match self {
+            Clip::Text(text) => Some(text.as_bytes()),
+            Clip::Png(png) => Some(png),
+            Clip::Saved(saved) => saved.iter().find(|(offered, _)| offered == mime_type).map(|(_, bytes)| &bytes[..]),
+            Clip::Remote(_) => None,
+        }
+    }
+
+    /// The text, or the picture where `pictures` are welcome, that one of
+    /// Tileception's own fields pastes from this.
+    fn pasted(&self, pictures: bool) -> Option<Clip> {
+        match self {
+            Clip::Text(_) => Some(self.clone()),
+            // As before: a picture goes nowhere but the doctor's message.
+            Clip::Png(_) => Some(self.clone()),
+            Clip::Saved(_) => pictures
+                .then(|| self.bytes("image/png"))
+                .flatten()
+                .map(|png| Clip::Png(png.into()))
+                .or_else(|| self.text().map(|text| Clip::Text(text.into()))),
+            Clip::Remote(_) => None,
+        }
+    }
+
+    /// Serves the contents as `mime_type` without starting a Wayland client.
+    /// Another machine's selection goes through `Tileception::handoff_fetch`
+    /// instead.
+    pub fn send(&self, mime_type: &str, pipe: std::os::fd::OwnedFd) {
+        self.send_then(mime_type, pipe, || {});
+    }
+
+    /// [`Clip::send`], calling `written` once all of it was written.
+    pub(crate) fn send_then(
+        &self,
+        mime_type: &str,
+        pipe: std::os::fd::OwnedFd,
+        written: impl FnOnce() + Send + 'static,
+    ) {
         use std::io::Write;
+        let hint = mime_type == PASSWORD_HINT && !matches!(self, Clip::Remote(_));
+        if !hint && self.bytes(mime_type).is_none() {
+            return;
+        }
         let clip = self.clone();
+        let mime_type = mime_type.to_owned();
         std::thread::spawn(move || {
-            let bytes = match &clip {
-                Clip::Text(text) => text.as_bytes(),
-                Clip::Png(png) => png,
-                Clip::Remote(_) => return,
+            let bytes = match clip.bytes(&mime_type) {
+                // What clipboard managers read to know they should skip it.
+                _ if hint => b"secret".as_slice(),
+                Some(bytes) => bytes,
+                None => return,
             };
-            let _ = std::fs::File::from(pipe).write_all(bytes);
+            if paste_pipe(pipe).write_all(bytes).is_ok() {
+                written();
+            }
         });
     }
+}
+
+/// Offered with a sensitive copy, saying `secret`, so clipboard managers and
+/// clipboard persistence leave it alone (a KDE convention others follow).
+pub(crate) const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+
+/// Opens the pipe a pasting program gave us for writing, in blocking mode.
+/// Some programs (Chromium and Electron among them) create the pipe
+/// nonblocking, and its file status flags come along with the descriptor.
+/// Writing more than the pipe buffer (64 KiB) then fails with `WouldBlock`
+/// and the paste arrives cut off. Writers run on their own threads, so
+/// blocking until the reader catches up is what they should do.
+pub(crate) fn paste_pipe(pipe: std::os::fd::OwnedFd) -> std::fs::File {
+    use std::os::fd::AsRawFd;
+    let descriptor = pipe.as_raw_fd();
+    #[allow(unsafe_code, reason = "fcntl clears nonblocking mode on an owned paste pipe")]
+    // SAFETY: the descriptor belongs to `pipe`, which is alive for both calls.
+    unsafe {
+        let flags = libc::fcntl(descriptor, libc::F_GETFL);
+        if flags >= 0 && flags & libc::O_NONBLOCK != 0 {
+            libc::fcntl(descriptor, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+    std::fs::File::from(pipe)
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -88,6 +172,15 @@ pub enum Paste {
     Feedback(u64, bool),
     /// The rubber duck's question.
     Duck,
+    /// A field of a launcher prompt: the prompt step's serial and the
+    /// field, so a late paste never lands anywhere else.
+    Prompt(u64, usize),
+    /// The network card's password field.
+    Network,
+    /// Text being typed onto an area screenshot.
+    Shot,
+    /// The time typed in the notification mode menu.
+    NotificationMode,
 }
 
 /// One row of results.
@@ -102,6 +195,9 @@ enum Entry {
     },
     /// An open or minimized window: Enter flies there.
     Window(WindowId),
+    /// A screen or window a program asks to share, by its index among the
+    /// portal's choices.
+    Source(usize),
     /// One of [`COMMANDS`].
     Command(usize),
     /// Something Enter copies.
@@ -110,7 +206,7 @@ enum Entry {
     Place(Place),
     /// `>`: the command line to run.
     Run(String),
-    /// "Ask Tileception", with the question.
+    /// "Ask the Wizard", with the question.
     Ask(String),
     /// One row of an app's details (Alt+Enter), by app id.
     Detail {
@@ -122,6 +218,40 @@ enum Entry {
         row: crate::plugins::Row,
     },
     PluginStatus(String),
+    /// Installing and managing plugins, under `plugins`.
+    Manage(Manage),
+    /// Something the update manager can do, under `up`.
+    Update(UpdateRow),
+}
+
+/// What `plugins` and its words offer for installed plugins.
+#[derive(Debug, Clone, PartialEq)]
+enum Manage {
+    /// Enter types `plugins add `.
+    Add,
+    /// A repository typed after `plugins add`: looked up, then installed.
+    Source(String),
+    Configure(String),
+    /// One installed plugin, or all of them.
+    Update(Option<String>),
+    Remove(String),
+    /// A plugin under `plugins list`: where it came from, and Enter
+    /// configures it.
+    Installed(String),
+    /// Why there is nothing to act on: a title and what to do instead.
+    Note(String, String),
+}
+
+/// The update manager's rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum UpdateRow {
+    Install,
+    Security,
+    Choose,
+    Clean,
+    Release,
+    Restart,
+    Check,
 }
 
 /// What an app's details show: where its desktop entry is and what it runs.
@@ -145,6 +275,11 @@ enum PointerAction {
     Search,
     Settings,
     Entry(Entry),
+    Prompt(prompt::Target),
+    /// A control on a plugin's card under the launcher.
+    Card(String, crate::plugins::ActionKind),
+    /// Something on the dashboard beside the welcome screen.
+    Dashboard(crate::dashboard::Click),
 }
 
 impl crate::ui::PointerAction for PointerAction {
@@ -163,7 +298,24 @@ impl crate::ui::PointerAction for PointerAction {
                     state.launch_selected(crate::config::Mods::default());
                 }
             }
+            Self::Prompt(target) => state.prompt_activate(*target, point),
+            Self::Card(plugin, action) => state.launcher_card_action(plugin, action.clone()),
+            Self::Dashboard(click) => state.dashboard_click(click.clone()),
         }
+    }
+
+    fn middle_click(&self, state: &mut Tileception, _rect: Rect, point: Point) -> bool {
+        let target = match self {
+            Self::Search => Paste::Launcher(state.launcher.epoch),
+            Self::Prompt(prompt::Target::Field(index)) => {
+                let Some(target) = state.prompt_focus(*index) else { return false };
+                target
+            }
+            _ => return false,
+        };
+        state.launcher_cursor_at(point, false);
+        state.paste_primary(target);
+        true
     }
 }
 
@@ -200,6 +352,7 @@ const COMMANDS: &[Builtin] = &[
     ),
     builtin("Overview", "show everything all windows zoom out", glyph::OVERVIEW, Does::Line("overview")),
     builtin("Minimap", "map tree where camera outline", glyph::MINIMAP, Does::Line("minimap")),
+    builtin("Network", "wifi wi-fi wireless internet ethernet wired join", glyph::WIFI, Does::Line("network")),
     builtin("Lock screen", "lock", glyph::LOCK, Does::Line("lock")),
     builtin("Suspend", "sleep", glyph::MOON, Does::Suspend),
     builtin("Log out", "sign out exit quit leave", glyph::LOG_OUT, Does::Power(PowerAction::LogOut)),
@@ -209,6 +362,12 @@ const COMMANDS: &[Builtin] = &[
     builtin("Do not disturb", "dnd quiet silence notifications", glyph::BELL, Does::Line("do-not-disturb")),
     builtin("Notifications", "history messages", glyph::BELL, Does::Line("notifications")),
     builtin("Take a screenshot", "print screen capture", glyph::CAMERA, Does::Line("spawn tileception-screenshot")),
+    builtin(
+        "Screenshot an area",
+        "print screen capture region select draw annotate record video gif",
+        glyph::CAMERA,
+        Does::Line("snip"),
+    ),
     builtin(
         "Screenshot of a region",
         "print screen capture area select",
@@ -229,7 +388,8 @@ const COMMANDS: &[Builtin] = &[
         Does::Line("colour-scheme light"),
     ),
     builtin("Reload configuration", "config settings refresh", glyph::RESTART, Does::Line("reload")),
-    builtin("Ask Tileception", "doctor help settings", glyph::CHAT, Does::Line("doctor")),
+    builtin("Next wallpaper", "background picture shuffle", glyph::NEXT, Does::Line("next-wallpaper")),
+    builtin("Wizard", "ask tileception doctor help settings", glyph::CHAT, Does::Line("wizard")),
     builtin("Rubber duck", "quack pet debugging", glyph::DUCK, Does::Line("duck")),
     builtin(
         "Send feedback",
@@ -237,19 +397,20 @@ const COMMANDS: &[Builtin] = &[
         glyph::CHAT,
         Does::Line("feedback"),
     ),
+    builtin("Updates", "upgrade packages apt kernel software release", glyph::ARROW_RIGHT, Does::Line("updates open")),
     builtin("Default terminal", "terminal shell console", glyph::TERMINAL, Does::Line("terminal")),
     builtin("Maximize window", "frame alone", glyph::WINDOW, Does::Line("maximize")),
     builtin("Minimize window", "hide", glyph::WINDOW, Does::Line("minimize")),
     builtin("Restore minimized window", "unminimize bring back", glyph::WINDOW, Does::Line("restore")),
-    builtin("Float or dock window", "floating tile", glyph::WINDOW, Does::Line("float")),
+    builtin("Float or tile window", "floating dock", glyph::WINDOW, Does::Line("float")),
     builtin("Fullscreen", "full screen", glyph::WINDOW, Does::Line("fullscreen")),
     builtin("Close window", "quit", glyph::CLOSE, Does::Line("close")),
     builtin("Toggle split", "stack side by side rotate", glyph::OVERVIEW, Does::Line("toggle-split")),
-    builtin("Step in", "zoom in", glyph::ZOOM_IN, Does::Line("step-in")),
-    builtin("Step out", "zoom out", glyph::ZOOM_OUT, Does::Line("step-out")),
+    builtin("Zoom in a level", "zoom in step", glyph::ZOOM_IN, Does::Line("step-in")),
+    builtin("Zoom out a level", "zoom out step", glyph::ZOOM_OUT, Does::Line("step-out")),
     builtin("Back", "previous view history", glyph::ARROW_LEFT, Does::Line("back")),
     builtin("Forward", "next view history", glyph::ARROW_RIGHT, Does::Line("forward")),
-    builtin("Show desktop", "desktop tile", glyph::OVERVIEW, Does::Line("desktop")),
+    builtin("Show desktop", "clear desk minimize all hide windows", glyph::OVERVIEW, Does::Line("desktop")),
 ];
 
 /// A command started with `>` and what it printed.
@@ -296,6 +457,8 @@ pub struct Launcher {
     entries: Vec<Entry>,
     /// What Enter last copied, and when, to say so on its row.
     copied: Option<(String, Instant)>,
+    /// The result whose prompt ended in a copy, and when, to say so on it.
+    copied_row: Option<(crate::plugins::Row, Instant)>,
     run: Option<Run>,
     /// Lines the output is scrolled back from its end.
     output_scroll: usize,
@@ -311,6 +474,15 @@ pub struct Launcher {
     plugin_pending: bool,
     plugin_rows: Vec<Entry>,
     plugin_actions: Option<(String, crate::plugins::Row)>,
+    /// A plugin's prompt, shown instead of the results.
+    prompt: Option<prompt::PromptView>,
+    /// Counts prompt steps entered, to tell pastes for them apart.
+    prompt_serial: u64,
+    /// Plugins changed while a prompt was open: the results behind it are
+    /// searched again once it is left.
+    routes_changed: bool,
+    /// A program asks what to share: the launcher lists only that.
+    pick: Option<crate::share_pick::Pick>,
 }
 
 impl Default for Launcher {
@@ -333,6 +505,7 @@ impl Default for Launcher {
             first: 0,
             entries: Vec::new(),
             copied: None,
+            copied_row: None,
             run: None,
             output_scroll: 0,
             index: AppIndex::scan_default(),
@@ -344,6 +517,10 @@ impl Default for Launcher {
             plugin_pending: false,
             plugin_rows: Vec::new(),
             plugin_actions: None,
+            prompt: None,
+            prompt_serial: 0,
+            routes_changed: false,
+            pick: None,
             usage: usage
                 .into_iter()
                 .map(|(app_id, value)| {
@@ -413,27 +590,65 @@ impl Tileception {
         if png.len() as u64 > MAX_IMAGE || !png.starts_with(b"\x89PNG") {
             return Err(format!("{} is not a PNG of at most 64 MB", path.display()));
         }
-        let mime_types = vec!["image/png".to_string()];
-        set_data_device_selection(&self.display_handle, &self.seat, mime_types.clone(), Some(Clip::Png(png.into())));
-        self.selection_offered(SelectionTarget::Clipboard, Some(mime_types.clone()));
-        if let Some(xwm) = self.xwm.as_mut()
-            && let Err(error) = xwm.new_selection(SelectionTarget::Clipboard, Some(mime_types))
-        {
-            tracing::warn!("could not offer the image to X11: {error:?}");
-        }
+        self.copy_png(png.into());
         Ok(())
+    }
+
+    /// Puts PNG data on the clipboard, owned by the compositor, for Wayland and X11.
+    pub(crate) fn copy_png(&mut self, png: std::sync::Arc<[u8]>) {
+        self.offer_clipboard(vec!["image/png".to_string()], Clip::Png(png));
+    }
+
+    /// Does what a key in a text field asked of the clipboard: copies what
+    /// it cut or copied, fetches a paste for `target`, and offers what it
+    /// selected to a middle click.
+    pub(crate) fn field_clipboard(&mut self, clipboard: crate::text_input::Clipboard, target: Paste) {
+        if let Some(text) = clipboard.copy {
+            self.copy_text(text);
+        }
+        if clipboard.paste {
+            self.paste(target);
+        }
+        self.offer_primary(clipboard.selected);
+    }
+
+    /// Makes text selected in a field the primary selection, which a middle
+    /// click pastes, here and in programs. `None` (nothing selected, or
+    /// nothing that may leave its field) keeps what was offered before.
+    pub(crate) fn offer_primary(&mut self, text: Option<String>) {
+        let Some(text) = text else { return };
+        let mime_types = vec!["text/plain;charset=utf-8".to_string(), "text/plain".to_string()];
+        // While a field's text is the selection already, only what it holds
+        // changes: programs and linked machines fetch it when they paste, so
+        // a growing selection is not announced again at every step.
+        let ours =
+            current_primary_selection_userdata(&self.seat).is_some_and(|data| matches!(*data, Some(Clip::Text(_))));
+        set_primary_selection(&self.display_handle, &self.seat, mime_types.clone(), Some(Clip::Text(text)));
+        if ours {
+            return;
+        }
+        self.selection_offered(SelectionTarget::Primary, Some(mime_types.clone()));
+        if let Some(xwm) = self.xwm.as_mut()
+            && let Err(error) = xwm.new_selection(SelectionTarget::Primary, Some(mime_types))
+        {
+            tracing::warn!("could not offer the selected text to X11: {error:?}");
+        }
     }
 
     /// Puts text on the clipboard, owned by the compositor, for Wayland and X11.
     pub(crate) fn copy_text(&mut self, text: String) {
-        let mime_types = vec!["text/plain;charset=utf-8".into(), "text/plain".into()];
-        set_data_device_selection(&self.display_handle, &self.seat, mime_types.clone(), Some(Clip::Text(text)));
-        self.selection_offered(SelectionTarget::Clipboard, Some(mime_types.clone()));
-        if let Some(xwm) = self.xwm.as_mut()
-            && let Err(error) = xwm.new_selection(SelectionTarget::Clipboard, Some(mime_types))
-        {
-            tracing::warn!("could not offer the text to X11: {error:?}");
+        self.copy_text_with(text, false);
+    }
+
+    /// Puts text on the clipboard; sensitive text, such as a password or a
+    /// one-time code, says so to clipboard managers and is not offered to
+    /// other machines through handoff.
+    pub(crate) fn copy_text_with(&mut self, text: String, sensitive: bool) {
+        let mut mime_types = vec!["text/plain;charset=utf-8".to_string(), "text/plain".to_string()];
+        if sensitive {
+            mime_types.push(PASSWORD_HINT.into());
         }
+        self.offer_clipboard(mime_types, Clip::Text(text));
     }
 
     pub fn init_launcher(&mut self) {
@@ -460,8 +675,13 @@ impl Tileception {
 
     /// Plugins came, went or changed their prefixes.
     pub(crate) fn launcher_routes_changed(&mut self) {
-        if self.launcher.open {
+        // An open prompt stays: refreshing would close it, and a setup prompt
+        // opens just as the plugins it belongs to are being discovered.
+        // Leaving it searches again.
+        if self.launcher.open && self.launcher.prompt.is_none() {
             self.refresh_launcher();
+        } else if self.launcher.open {
+            self.launcher.routes_changed = true;
         }
     }
 
@@ -489,6 +709,7 @@ impl Tileception {
                     || self.launcher.plugin_pending
                     || self.launcher.plugin_query.as_ref() != Some(&(generation, plugin.clone()))
                     || self.launcher.plugin_actions.is_some()
+                    || self.launcher.prompt.is_some()
                 {
                     return;
                 }
@@ -514,6 +735,11 @@ impl Tileception {
                 }
                 self.launcher.entries = self.launcher_entries();
             }
+            Event::Action { place: crate::plugins::Place::Launcher, generation, result }
+                if self.launcher.open && self.launcher.prompt.as_ref().is_some_and(|view| view.awaits(generation)) =>
+            {
+                self.prompt_result(result);
+            }
             Event::Action { place: crate::plugins::Place::Launcher, generation, result } => {
                 if !self.launcher.open
                     || self.launcher.plugin_query.as_ref().map(|(current, _)| *current) != Some(generation)
@@ -534,6 +760,19 @@ impl Tileception {
 
     /// A paste arriving, if what it was meant for is still there.
     fn insert_paste(&mut self, target: Paste, clip: Clip) {
+        // A prompt's paste may be a passphrase: wiped once inserted, and
+        // also when it arrives too late or is refused.
+        let (target, clip) = match (target, clip) {
+            (Paste::Prompt(serial, field), Clip::Text(mut text)) => {
+                if self.launcher.open {
+                    self.prompt_paste(serial, field, &text);
+                }
+                zeroize::Zeroize::zeroize(&mut text);
+                self.schedule_render();
+                return;
+            }
+            other => other,
+        };
         match (target, clip) {
             (Paste::Launcher(epoch), Clip::Text(text)) if self.launcher.open && self.launcher.epoch == epoch => {
                 self.launcher_insert_paste(&text);
@@ -544,10 +783,59 @@ impl Tileception {
             }
             (Paste::Doctor, Clip::Png(png)) if self.doctor.open => self.doctor_attach(png),
             (Paste::Duck, Clip::Text(text)) if self.duck.typing() => self.duck_insert_paste(&text),
+            (Paste::Shot, Clip::Text(text)) if self.shot_typing() => self.shot_insert_paste(&text),
+            (Paste::Network, Clip::Text(text)) if self.network_typing() => self.network_insert_paste(&text),
+            (Paste::NotificationMode, Clip::Text(text)) if self.mode_field_typing() => {
+                self.mode_field_insert_paste(&text)
+            }
             (Paste::Feedback(epoch, title), Clip::Text(text)) => self.feedback_insert_paste(epoch, title, &text),
             _ => return,
         }
         self.schedule_render();
+    }
+
+    /// Lists what a program may share, for the portal's chooser.
+    pub(crate) fn open_source_pick(&mut self, pick: crate::share_pick::Pick) {
+        // An earlier question nobody answered is answered with nothing.
+        if let Some(earlier) = self.launcher.pick.take() {
+            self.source_picked(earlier, None);
+        }
+        self.launcher.pick = Some(pick);
+        self.open_launcher(false);
+        self.schedule_render();
+    }
+
+    /// A share choice's title and detail in the launcher.
+    fn source_row(&self, choice: &crate::share_pick::Choice) -> (String, Option<String>) {
+        use crate::share_pick::Shared;
+        match &choice.what {
+            Shared::Screen { name, description } => {
+                let size = self
+                    .output_named(name)
+                    .and_then(|output| output.current_mode())
+                    .map(|mode| format!("{} \u{d7} {}", mode.size.w, mode.size.h));
+                let title = if description.is_empty() { name.clone() } else { description.clone() };
+                let detail = ["Screen", name].into_iter().map(str::to_string).chain(size).collect::<Vec<_>>();
+                (title, Some(detail.join(" \u{b7} ")))
+            }
+            Shared::Window { window: Some(window_id), .. } if let Some(window) = self.windows.get(window_id) => {
+                let app = crate::state::app_id(window);
+                let name = self
+                    .launcher
+                    .index
+                    .get(&format!("{app}.desktop"))
+                    .map_or(app.clone(), |desktop| desktop.name.clone());
+                let state = if self.minimized_anywhere(*window_id) { "Minimized window" } else { "Window" };
+                (crate::state::window_title(window), Some(format!("{name} \u{b7} {state}")))
+            }
+            Shared::Window { title, .. } => (title.clone(), Some("Window".into())),
+        }
+    }
+
+    /// What typing filters a share choice by.
+    fn source_text(&self, choice: &crate::share_pick::Choice) -> String {
+        let (title, detail) = self.source_row(choice);
+        format!("{title} {}", detail.unwrap_or_default())
     }
 
     pub fn toggle_launcher(&mut self) {
@@ -559,6 +847,13 @@ impl Tileception {
                 self.launcher.home_dismissed = true;
             }
             self.close_launcher();
+            return;
+        }
+        // Super put the welcome screen away and the desktop is still empty
+        // (a window showing ends that): Super again brings it back as it
+        // was, with the dashboard, instead of the plain launcher.
+        if std::mem::take(&mut self.launcher.home_dismissed) {
+            self.open_launcher(true);
             return;
         }
         self.open_launcher(false);
@@ -609,9 +904,11 @@ impl Tileception {
         self.launcher.edited = Instant::now();
         self.launcher.opened = Instant::now();
         self.launcher.copied = None;
+        self.launcher.copied_row = None;
         self.launcher.run = None;
         self.launcher.details = None;
         self.launcher.plugin_actions = None;
+        self.launcher.prompt = None;
         if let Some(compose) = &mut self.launcher.compose {
             compose.reset();
         }
@@ -623,23 +920,41 @@ impl Tileception {
         pointer.frame(self);
     }
 
+    #[track_caller]
     pub fn close_launcher(&mut self) {
+        // Closed without a choice: the program shares nothing.
+        if let Some(pick) = self.launcher.pick.take() {
+            tracing::debug!("share: launcher closed by {}", std::panic::Location::caller());
+            self.source_picked(pick, None);
+        }
         if let Some(plugins) = &self.plugins {
             plugins.cancel(crate::plugins::Place::Launcher);
         }
+        // Wipes what was typed into it.
+        self.launcher.prompt = None;
         self.launcher.plugin_query = None;
         self.launcher.plugin_pending = false;
         self.launcher.open = false;
         self.launcher.home = false;
         self.launcher.selecting = false;
         self.force_keyboard_focus_sync();
+        // The pointer is over whatever the launcher covered again, so a
+        // click there without moving first reaches it (such as a browser's
+        // Share button after choosing what to share).
+        self.on_motion(self.pointer, (self.now() * 1000.0) as u32);
     }
 
     /// Works out the rows for what is typed now.
     fn refresh_launcher(&mut self) {
         self.launcher.plugin_actions = None;
+        self.launcher.prompt = None;
+        self.launcher.routes_changed = false;
         let previous = self.launcher.plugin_query.take();
-        let query = self.plugins.as_ref().and_then(|plugins| plugins.search(self.launcher.input.text.trim_start()));
+        let query = self
+            .plugins
+            .as_ref()
+            .filter(|_| self.launcher.pick.is_none())
+            .and_then(|plugins| plugins.search(self.launcher.input.text.trim_start()));
         let retain =
             previous.as_ref().zip(query.as_ref()).is_some_and(|((_, previous), (_, current))| previous == current)
                 && self.launcher.plugin_rows.iter().any(|entry| matches!(entry, Entry::Plugin { .. }));
@@ -661,6 +976,9 @@ impl Tileception {
     /// The list's caption for plugin results: the plugin's name, or the
     /// result whose actions are listed.
     fn plugin_caption(&self) -> Option<String> {
+        if self.launcher.pick.is_some() {
+            return Some("SHARE".into());
+        }
         if let Some((_, row)) = &self.launcher.plugin_actions {
             return Some(format!("ACTIONS FOR {}", row.title.to_uppercase()));
         }
@@ -672,6 +990,16 @@ impl Tileception {
     fn launcher_entries(&self) -> Vec<Entry> {
         let text = self.launcher.input.text.trim();
         let launcher = &self.launcher;
+        if let Some(pick) = &launcher.pick {
+            let query = text.to_lowercase();
+            return pick
+                .choices
+                .iter()
+                .enumerate()
+                .filter(|(_, choice)| query.is_empty() || self.source_text(choice).to_lowercase().contains(&query))
+                .map(|(index, _)| Entry::Source(index))
+                .collect();
+        }
         if let Some((plugin, row)) = &launcher.plugin_actions {
             return row
                 .actions
@@ -690,22 +1018,41 @@ impl Tileception {
         if launcher.plugin_query.is_some() {
             return launcher.plugin_rows.clone();
         }
+        if let Some(rows) = self.manage_rows(text) {
+            return rows;
+        }
         if text == "plugins" {
             let Some(plugins) = &self.plugins else {
                 return Vec::new();
             };
-            return plugins
-                .routes
-                .iter()
-                .map(|route| {
-                    Entry::PluginStatus(format!(
-                        "{}: {} ({})",
-                        route.info.name,
-                        route.info.description,
-                        route.prefixes.join(", ")
-                    ))
-                })
-                .chain(plugins.diagnostics.iter().cloned().map(Entry::PluginStatus))
+            let installed = &self.installer.record.plugins;
+            // What the installer does now, so a long install is not a mystery.
+            let busy = self.installer.busy.as_ref().map(|busy| {
+                Entry::Manage(Manage::Note(
+                    format!("{busy}\u{2026}"),
+                    "Wait for it to finish; you'll get a notification when it's done".into(),
+                ))
+            });
+            let manage = std::iter::once(Manage::Add)
+                .chain(installed.keys().map(|plugin_id| Manage::Configure(plugin_id.clone())))
+                .chain((!installed.is_empty()).then_some(Manage::Update(None)));
+            return busy
+                .into_iter()
+                .chain(manage.map(Entry::Manage))
+                .chain(
+                    plugins
+                        .routes
+                        .iter()
+                        .map(|route| {
+                            Entry::PluginStatus(format!(
+                                "{}: {} ({})",
+                                route.info.name,
+                                route.info.description,
+                                route.prefixes.join(", ")
+                            ))
+                        })
+                        .chain(plugins.diagnostics.iter().cloned().map(Entry::PluginStatus)),
+                )
                 .collect();
         }
         if let Some(app) = launcher.details.as_ref().and_then(|app_id| launcher.index.get(app_id)) {
@@ -724,6 +1071,9 @@ impl Tileception {
                 .iter()
                 .map(|app| Entry::App(app.id.clone()))
                 .collect();
+        }
+        if let Some(rows) = self.update_rows(text) {
+            return rows;
         }
         if let Some(line) = answers::command(text) {
             return if line.is_empty() { Vec::new() } else { vec![Entry::Run(line.to_string())] };
@@ -775,7 +1125,8 @@ impl Tileception {
                 .filter(|(_, command)| {
                     !matches!(command.does, Does::Suspend) || self.config.file.general.suspend_enabled
                 })
-                .filter(|(_, command)| !matches!(command.does, Does::Line("doctor")) || self.shell().doctor())
+                .filter(|(_, command)| !matches!(command.does, Does::Line("wizard")) || self.shell().doctor())
+                .filter(|(_, command)| !matches!(command.does, Does::Line("updates open")) || self.updates_available())
                 .filter_map(|(index, command)| {
                     let by_name = quality(&query, &command.name.to_lowercase());
                     let by_words = query
@@ -795,11 +1146,19 @@ impl Tileception {
         // A stable sort keeps each kind's own order among equals.
         ranked.sort_by_key(|(quality, kind, _)| (*quality, *kind));
 
-        let mut entries: Vec<Entry> = found.into_iter().map(Entry::Answer).collect();
+        // A sentence such as "set a timer for 10 minutes" is the timers
+        // plugin's to carry out; plugins themselves only get their prefix.
+        let timer = self
+            .plugins
+            .as_ref()
+            .filter(|plugins| plugins.running(TIMERS))
+            .and_then(|_| crate::bundled::timers::understood(text, unix_now()))
+            .map(|row| Entry::Plugin { plugin: TIMERS.into(), row });
+        let mut entries: Vec<Entry> = timer.into_iter().chain(found.into_iter().map(Entry::Answer)).collect();
         let room = MAX_ROWS.saturating_sub(entries.len()).max(2);
         entries.extend(ranked.into_iter().take(room).map(|(_, _, entry)| entry));
         // Sums and conversions are answers, not questions for the doctor.
-        let answered = entries.iter().any(|entry| matches!(entry, Entry::Answer(_)));
+        let answered = entries.iter().any(|entry| matches!(entry, Entry::Answer(_) | Entry::Plugin { .. }));
         if !answered
             && !crate::calc::looks_like_conversion(text)
             && let Some(question) = question_in(text)
@@ -821,7 +1180,9 @@ impl Tileception {
     }
 
     fn launcher_key_inner(&mut self, sym: u32, mods: crate::config::Mods) {
-        let word = mods.ctrl || mods.alt;
+        if self.launcher.prompt.is_some() {
+            return self.prompt_key(sym, mods);
+        }
         // Alt+Enter shows an app's desktop entry; Esc goes back to the results.
         let enter = matches!(sym, keysyms::KEY_Return | keysyms::KEY_KP_Enter);
         if enter && mods.alt {
@@ -867,45 +1228,23 @@ impl Tileception {
         match sym {
             // The welcome screen is the desktop, not something to close:
             // Esc only clears the search there. Super still hides it.
+            keysyms::KEY_Escape if self.launcher.home && self.dashboard_close_adding() => {}
             keysyms::KEY_Escape if self.launcher.home => self.launcher.input.clear(),
             keysyms::KEY_Escape => self.close_launcher(),
             keysyms::KEY_Return | keysyms::KEY_KP_Enter => self.launch_selected(mods),
             // Tab completes a path; otherwise it moves like the arrows.
             keysyms::KEY_Tab if !mods.shift && self.selected_completion().is_some() => {
                 if let Some(completion) = self.selected_completion() {
-                    self.launcher.input.clear();
-                    self.launcher.input.insert(&completion);
+                    self.launcher.input.set(&completion);
                 }
             }
             keysyms::KEY_Up | keysyms::KEY_ISO_Left_Tab => self.launcher_step(-1),
             keysyms::KEY_Down | keysyms::KEY_Tab => self.launcher_step(1),
-            keysyms::KEY_Left => self.launcher.input.move_horizontal(false, word, mods.shift),
-            keysyms::KEY_Right => self.launcher.input.move_horizontal(true, word, mods.shift),
-            keysyms::KEY_Home => self.launcher.input.move_to(0, mods.shift),
-            keysyms::KEY_End => self.launcher.input.move_to(self.launcher.input.text.len(), mods.shift),
-            keysyms::KEY_BackSpace => self.launcher.input.delete(false, word),
-            keysyms::KEY_Delete => self.launcher.input.delete(true, word),
-            _ if mods.ctrl && matches!(sym, keysyms::KEY_a | keysyms::KEY_A) => self.launcher.input.select_all(),
-            _ if mods.ctrl && matches!(sym, keysyms::KEY_c | keysyms::KEY_C | keysyms::KEY_x | keysyms::KEY_X) => {
-                let range = self.launcher.input.selection();
-                if !range.is_empty() {
-                    let text = self.launcher.input.text[range].to_owned();
-                    self.copy_text(text);
-                    if matches!(sym, keysyms::KEY_x | keysyms::KEY_X) {
-                        self.launcher.input.insert("");
-                    }
-                }
+            // Everything else is the search field's.
+            _ => {
+                let key = self.launcher.input.key(&mut self.launcher.compose, sym, mods);
+                self.field_clipboard(key.clipboard, Paste::Launcher(self.launcher.epoch));
             }
-            _ if mods.ctrl && matches!(sym, keysyms::KEY_v | keysyms::KEY_V) => {
-                self.paste(Paste::Launcher(self.launcher.epoch));
-            }
-            _ if mods.ctrl && matches!(sym, keysyms::KEY_u | keysyms::KEY_U) => self.launcher.input.clear(),
-            _ if !mods.ctrl && !mods.logo && !mods.alt => {
-                if let Some(text) = crate::ui::compose_text(&mut self.launcher.compose, sym) {
-                    self.launcher.input.insert(&text);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -913,6 +1252,7 @@ impl Tileception {
         match self.launcher.entries.get(self.launcher.selected) {
             Some(Entry::Place(place)) => place.completion.clone(),
             Some(Entry::Plugin { row, .. }) if !self.launcher.plugin_pending => row.completion.clone(),
+            Some(Entry::Manage(Manage::Add)) => Some("plugins add ".into()),
             _ => None,
         }
     }
@@ -920,10 +1260,39 @@ impl Tileception {
     /// Pastes the clipboard's text into the launcher's or the doctor's
     /// field, or a picture into the doctor's next message.
     pub fn paste(&mut self, target: Paste) {
+        self.paste_from(target, SelectionTarget::Clipboard);
+    }
+
+    /// Pastes the primary selection, what was last selected anywhere, as a
+    /// middle click does.
+    pub(crate) fn paste_primary(&mut self, target: Paste) {
+        self.paste_from(target, SelectionTarget::Primary);
+    }
+
+    fn paste_from(&mut self, target: Paste, selection: SelectionTarget) {
         use std::os::unix::net::UnixStream;
-        let owned = current_data_device_selection_userdata(&self.seat).and_then(|data| data.clone());
+        let owned = match selection {
+            SelectionTarget::Clipboard => current_data_device_selection_userdata(&self.seat),
+            SelectionTarget::Primary => current_primary_selection_userdata(&self.seat),
+        }
+        .and_then(|data| data.clone());
+        // Pictures first where they are welcome (not in a menu's filter): a
+        // copied image often also offers its address as text.
+        let pictures = match target {
+            Paste::Doctor => !self.doctor_menu_open(),
+            Paste::Launcher(_)
+            | Paste::Settings(_)
+            | Paste::Feedback(..)
+            | Paste::Duck
+            | Paste::Prompt(..)
+            | Paste::Network
+            | Paste::NotificationMode
+            | Paste::Shot => false,
+        };
         if let Some(clip) = owned.as_ref().filter(|clip| !matches!(clip, Clip::Remote(_))) {
-            self.insert_paste(target, clip.clone());
+            if let Some(clip) = clip.pasted(pictures) {
+                self.insert_paste(target, clip);
+            }
             return;
         }
         let Some(sender) = self.launcher.clipboard.clone() else { return };
@@ -933,15 +1302,7 @@ impl Tileception {
             return;
         }
         let mut requested = false;
-        let text = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING"];
-        // Pictures first where they are welcome (not in a menu's filter): a
-        // copied image often also offers its address as text.
-        let mime_types = match target {
-            Paste::Doctor if !self.doctor_menu_open() => [&["image/png"][..], &text].concat(),
-            Paste::Doctor | Paste::Launcher(_) | Paste::Settings(_) | Paste::Feedback(..) | Paste::Duck => {
-                text.to_vec()
-            }
-        };
+        let mime_types = if pictures { [&["image/png"][..], &TEXT_TYPES].concat() } else { TEXT_TYPES.to_vec() };
         if let Some(Clip::Remote(remote)) = owned {
             let Some(wanted) =
                 mime_types.into_iter().find(|mime_type| remote.mime_types.iter().any(|offered| offered == mime_type))
@@ -956,28 +1317,33 @@ impl Tileception {
         for mime_type in mime_types {
             wanted = mime_type;
             let Ok(pipe) = writer.try_clone() else { return };
-            match request_data_device_client_selection(&self.seat, mime_type.into(), pipe.into()) {
+            let request = match selection {
+                SelectionTarget::Clipboard => {
+                    request_data_device_client_selection(&self.seat, mime_type.into(), pipe.into())
+                }
+                SelectionTarget::Primary => request_primary_client_selection(&self.seat, mime_type.into(), pipe.into())
+                    .map_err(|error| match error {
+                        PrimaryRequestError::InvalidMimetype => SelectionRequestError::InvalidMimetype,
+                        PrimaryRequestError::ServerSideSelection => SelectionRequestError::ServerSideSelection,
+                        PrimaryRequestError::NoSelection => SelectionRequestError::NoSelection,
+                    }),
+            };
+            match request {
                 Ok(()) => {
                     requested = true;
                     break;
                 }
                 Err(SelectionRequestError::InvalidMimetype) => continue,
-                // From X11, where offered types are not known: text only.
-                Err(SelectionRequestError::ServerSideSelection) if mime_type.starts_with("image/") => continue,
+                // From X11: a picture only when the program that copied offers one.
+                Err(SelectionRequestError::ServerSideSelection)
+                    if mime_type.starts_with("image/") && !self.selection_offers(selection, mime_type) =>
+                {
+                    continue;
+                }
                 Err(SelectionRequestError::ServerSideSelection) => {
-                    if let Some(xwm) = self.xwm.as_mut() {
-                        requested = xwm
-                            .send_selection(
-                                SelectionTarget::Clipboard,
-                                mime_type.into(),
-                                writer.into(),
-                                self.loop_handle.clone(),
-                            )
-                            .is_ok();
-                    }
-                    // This writer is transferred to Xwayland or dropped here.
-                    if requested {
-                        self.launcher_read_paste(reader, sender, target, false);
+                    // This writer is transferred to the X11 paste or dropped here.
+                    if self.send_x11_selection(selection, mime_type.into(), writer.into()) {
+                        self.launcher_read_paste(reader, sender, target, mime_type.starts_with("image/"));
                     }
                     return;
                 }
@@ -1006,16 +1372,23 @@ impl Tileception {
                 }
                 return;
             }
-            let mut text = String::new();
+            // Sized up front so reading leaves no reallocated copies of a
+            // pasted passphrase behind; a refused one is wiped.
+            let mut text = String::with_capacity(4097);
             if reader.take(4097).read_to_string(&mut text).is_ok() && text.len() <= 4096 {
                 let _ = sender.send((target, Clip::Text(text)));
+            } else {
+                zeroize::Zeroize::zeroize(&mut text);
             }
         });
     }
 
     fn launcher_insert_paste(&mut self, text: &str) {
-        let text: String = text.chars().map(|character| if character.is_control() { ' ' } else { character }).collect();
-        self.launcher.input.insert(&text);
+        // Search text never arrives while a prompt shows.
+        if self.launcher.prompt.is_some() {
+            return;
+        }
+        self.launcher.input.paste(text);
         self.launcher.edited = Instant::now();
         self.refresh_launcher();
     }
@@ -1034,6 +1407,9 @@ impl Tileception {
     }
 
     pub fn launcher_scroll(&mut self, delta: isize) {
+        if self.launcher.prompt.is_some() {
+            return;
+        }
         if let Some(lines) =
             self.launcher.shown_run().and_then(|run| run.output.as_ref()).map(|output| output.text.lines().count())
         {
@@ -1087,12 +1463,18 @@ impl Tileception {
                 self.close_launcher();
                 self.fly_to_window(window_id);
             }
+            Entry::Source(index) => {
+                if let Some(pick) = self.launcher.pick.take() {
+                    self.close_launcher();
+                    self.source_picked(pick, Some(index));
+                }
+            }
             Entry::Command(index) => {
                 self.close_launcher();
                 self.run_builtin(COMMANDS[index].does);
             }
             Entry::Answer(answer) => {
-                self.launcher_action(None, crate::plugins::ActionKind::Copy { text: answer.copy });
+                self.launcher_action(None, crate::plugins::ActionKind::Copy { text: answer.copy, sensitive: false });
             }
             // A folder opens in the terminal with Ctrl.
             Entry::Place(place) if place.folder && mods.ctrl => {
@@ -1119,29 +1501,433 @@ impl Tileception {
                 if self.launcher.plugin_pending {
                     return;
                 }
-                if mods.ctrl
-                    && let Some(alternate) = row.alternate
+                let kind = if mods.ctrl
+                    && let Some(alternate) = &row.alternate
                 {
-                    self.launcher_action(Some(plugin), alternate.kind);
+                    alternate.kind.clone()
                 } else if row.actions.len() > 1 && self.launcher.plugin_actions.is_none() {
                     self.launcher.plugin_actions = Some((plugin, row));
                     self.launcher.entries = self.launcher_entries();
                     self.launcher.selected = 0;
                     self.launcher.first = 0;
+                    return;
                 } else if let Some(action) = row.actions.first() {
-                    self.launcher_action(Some(plugin), action.kind.clone());
+                    action.kind.clone()
+                } else {
+                    return;
+                };
+                if let crate::plugins::ActionKind::Prompt { prompt } = kind {
+                    // In a result's actions, the row stands for one action.
+                    let origin = self.launcher.plugin_actions.as_ref().map_or(row, |(_, listed)| listed.clone());
+                    self.open_prompt(plugin, *prompt, Some(origin));
+                } else {
+                    self.launcher_action(Some(plugin), kind);
                 }
             }
             Entry::PluginStatus(_) => {}
+            Entry::Manage(manage) => self.run_manage(manage),
+            Entry::Update(row) => {
+                self.close_launcher();
+                self.run_update_row(row);
+            }
         }
+    }
+
+    /// `plugins add`, `plugins configure`, `plugins update` and `plugins
+    /// remove`, each with what follows it.
+    fn manage_rows(&self, text: &str) -> Option<Vec<Entry>> {
+        let rest = text.strip_prefix("plugins ")?.trim_start();
+        let (verb, argument) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let argument = argument.trim();
+        let installed = |make: fn(String) -> Manage| -> Vec<Entry> {
+            self.installer
+                .record
+                .plugins
+                .keys()
+                .filter(|plugin_id| plugin_id.starts_with(argument))
+                .map(|plugin_id| Entry::Manage(make(plugin_id.clone())))
+                .collect()
+        };
+        let rows = match verb {
+            "add" if argument.is_empty() => vec![Entry::Manage(Manage::Add)],
+            "add" => vec![Entry::Manage(Manage::Source(argument.to_string()))],
+            "list" => self.installed_rows(),
+            "configure" => installed(Manage::Configure),
+            "update" => {
+                let all = (argument.is_empty() && !self.installer.record.plugins.is_empty())
+                    .then_some(Entry::Manage(Manage::Update(None)));
+                all.into_iter().chain(installed(|plugin_id| Manage::Update(Some(plugin_id)))).collect()
+            }
+            "remove" => installed(Manage::Remove),
+            _ => return None,
+        };
+        if !rows.is_empty() {
+            return Some(rows);
+        }
+        // Only configure, update and remove come here: they act on installed
+        // plugins, and say so rather than show nothing.
+        Some(vec![if self.installer.record.plugins.is_empty() {
+            self.nothing_installed()
+        } else {
+            let ids: Vec<&str> = self.installer.record.plugins.keys().map(String::as_str).collect();
+            Entry::Manage(Manage::Note(
+                format!("No installed plugin starts with {argument}"),
+                format!("Installed: {}", ids.join(", ")),
+            ))
+        }])
+    }
+
+    /// `plugins list`: a row for each plugin installed from a repository.
+    fn installed_rows(&self) -> Vec<Entry> {
+        let installed = &self.installer.record.plugins;
+        if installed.is_empty() {
+            return vec![self.nothing_installed()];
+        }
+        installed.keys().map(|plugin_id| Entry::Manage(Manage::Installed(plugin_id.clone()))).collect()
+    }
+
+    /// Why there is nothing to configure, update or remove.
+    fn nothing_installed(&self) -> Entry {
+        let (title, detail) = match &self.installer.busy {
+            Some(busy) => (
+                "No plugin is installed yet".into(),
+                format!("{busy}\u{2026} You'll get a notification when it finishes"),
+            ),
+            None => (
+                "No plugins were installed from a repository".into(),
+                "Type plugins add owner/repo to install one".into(),
+            ),
+        };
+        Entry::Manage(Manage::Note(title, detail))
+    }
+
+    /// Enter on a row of [`Self::manage_rows`].
+    fn run_manage(&mut self, manage: Manage) {
+        use crate::plugin_install::Source;
+        let result = match manage {
+            Manage::Add => {
+                self.launcher.input.set("plugins add ");
+                self.refresh_launcher();
+                return;
+            }
+            Manage::Source(text) => {
+                let Ok(source) = Source::parse(&text) else { return };
+                match self.installer.looked.clone() {
+                    Some((looked, Ok(lookup))) if looked == source => {
+                        self.close_launcher();
+                        self.plugin_install(source, lookup).map(drop)
+                    }
+                    _ => {
+                        let result = self.plugin_look_up(source);
+                        self.installer_changed();
+                        result
+                    }
+                }
+            }
+            Manage::Note(..) => {
+                self.close_launcher();
+                return;
+            }
+            Manage::Configure(plugin_id) | Manage::Installed(plugin_id) => {
+                self.close_launcher();
+                self.plugin_configure(&plugin_id).map(drop)
+            }
+            Manage::Update(plugin_id) => {
+                self.close_launcher();
+                self.plugin_update(plugin_id.as_deref()).map(drop)
+            }
+            Manage::Remove(plugin_id) => {
+                self.close_launcher();
+                self.plugin_remove(&plugin_id).map(drop)
+            }
+        };
+        if let Err(error) = result {
+            self.notify_locally("Plugins", &error, tileception_notify::Urgency::Normal);
+        }
+    }
+
+    /// The installer looked something up or finished: the rows show it.
+    pub(crate) fn installer_changed(&mut self) {
+        if !self.launcher.open || self.launcher.plugin_query.is_some() || self.launcher.prompt.is_some() {
+            return;
+        }
+        self.launcher.entries = self.launcher_entries();
+        self.launcher.selected = self.launcher.selected.min(self.launcher.entries.len().saturating_sub(1));
+        self.schedule_render();
+    }
+
+    /// A plugin's name, else its ID.
+    fn plugin_name(&self, plugin_id: &str) -> String {
+        self.plugins
+            .as_ref()
+            .and_then(|plugins| plugins.routes.iter().find(|route| route.plugin_id == plugin_id))
+            .map(|route| route.info.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| plugin_id.to_string())
+    }
+
+    /// A [`Manage`] row's glyph, title and detail.
+    fn manage_text(&self, manage: &Manage) -> (&'static str, String, String) {
+        use crate::plugin_install::Source;
+        let installer = &self.installer;
+        let source_of =
+            |plugin_id: &str| installer.record.plugins.get(plugin_id).map(|installed| installed.source.clone());
+        match manage {
+            Manage::Add => (
+                glyph::PLUS,
+                "Add a plugin from GitHub".into(),
+                "Type plugins add owner/repo, such as robinvandernoord/tileception-2fas".into(),
+            ),
+            Manage::Source(text) => match Source::parse(text) {
+                Err(error) => (glyph::ALERT, "Not a GitHub repository".into(), error),
+                Ok(_) if installer.busy.is_some() => (
+                    glyph::CLOCK,
+                    format!("{}\u{2026}", installer.busy.as_deref().unwrap_or_default()),
+                    "Wait for it to finish; you'll get a notification when it's done".into(),
+                ),
+                Ok(source) if installer.looking.as_ref() == Some(&source) => (
+                    glyph::GLOBE,
+                    format!("Reading {source}\u{2026}"),
+                    "Finding its commit and reading its pyproject.toml from GitHub".into(),
+                ),
+                Ok(source) => match &installer.looked {
+                    Some((looked, Ok(lookup))) if *looked == source => {
+                        let package = &lookup.package;
+                        let mut detail = Vec::new();
+                        if !package.description.is_empty() {
+                            detail.push(package.description.clone());
+                        }
+                        if !package.needs.is_empty() {
+                            detail.push(format!("needs {}", package.needs.join(", ")));
+                        }
+                        detail.push("runs its code as you".into());
+                        let version =
+                            if package.version.is_empty() { String::new() } else { format!(" {}", package.version) };
+                        let commit = crate::plugin_install::short(&lookup.commit);
+                        (glyph::PLUS, format!("Install {}{version} at {commit}", package.name), detail.join(" \u{b7} "))
+                    }
+                    Some((looked, Err(error))) if *looked == source => {
+                        (glyph::ALERT, format!("Cannot add {source}"), error.clone())
+                    }
+                    _ => (
+                        glyph::GLOBE,
+                        format!("Look up {source}"),
+                        "Reads its pyproject.toml from GitHub; nothing is installed yet".into(),
+                    ),
+                },
+            },
+            Manage::Configure(plugin_id) => (
+                glyph::SETTINGS,
+                format!("Configure {}", self.plugin_name(plugin_id)),
+                format!("Runs its setup \u{b7} {}", source_of(plugin_id).unwrap_or_default()),
+            ),
+            Manage::Update(None) => (
+                glyph::RESTART,
+                "Update installed plugins".into(),
+                installer.record.plugins.keys().cloned().collect::<Vec<_>>().join(", "),
+            ),
+            Manage::Update(Some(plugin_id)) => (
+                glyph::RESTART,
+                format!("Update {}", self.plugin_name(plugin_id)),
+                format!("From {}", source_of(plugin_id).unwrap_or_default()),
+            ),
+            Manage::Installed(plugin_id) => {
+                let installed = installer.record.plugins.get(plugin_id);
+                let commit = installed
+                    .and_then(|installed| installed.commit.as_deref())
+                    .map_or_else(String::new, |commit| format!(" at {}", crate::plugin_install::short(commit)));
+                let name = self.plugin_name(plugin_id);
+                (
+                    glyph::PLUG,
+                    if name == *plugin_id { name } else { format!("{name} ({plugin_id})") },
+                    format!("{}{commit} \u{b7} Enter to configure", source_of(plugin_id).unwrap_or_default()),
+                )
+            }
+            Manage::Note(title, detail) => (glyph::PLUG, title.clone(), detail.clone()),
+            Manage::Remove(plugin_id) => (
+                glyph::CLOSE,
+                format!("Remove {}", self.plugin_name(plugin_id)),
+                "Runs the plugin's uninstall script, then removes the package and manifest".into(),
+            ),
+        }
+    }
+
+    /// The update manager's rows for `up` (or the start of "updates"), while
+    /// it runs here.
+    fn update_rows(&self, text: &str) -> Option<Vec<Entry>> {
+        let query = text.to_lowercase();
+        let asked = query == "up" || query.starts_with("up ") || (query.len() >= 3 && "updates".starts_with(&query));
+        if !asked || !self.updates_available() {
+            return None;
+        }
+        let updates = &self.updates;
+        let totals = updates.snapshot.totals();
+        // The manager leads whatever is waiting, so Enter does the same
+        // thing for "updates" as it does when nothing is.
+        let mut rows = vec![UpdateRow::Choose];
+        if !updates.busy() {
+            if totals.count > 0 {
+                rows.push(UpdateRow::Install);
+            }
+            if totals.security > 0 && totals.security < totals.count {
+                rows.push(UpdateRow::Security);
+            }
+        }
+        if updates.cleanup_summary().is_some() {
+            rows.push(UpdateRow::Clean);
+        }
+        if updates.release().is_some() {
+            rows.push(UpdateRow::Release);
+        }
+        if updates.snapshot.restart {
+            rows.push(UpdateRow::Restart);
+        }
+        if !updates.busy() {
+            rows.push(UpdateRow::Check);
+        }
+        Some(rows.into_iter().map(Entry::Update).collect())
+    }
+
+    /// The update rows follow the update manager while they show.
+    pub(crate) fn refresh_updates_rows(&mut self) {
+        if !self.launcher.entries.iter().any(|entry| matches!(entry, Entry::Update(_))) {
+            return;
+        }
+        self.launcher.entries = self.launcher_entries();
+        self.launcher.selected = self.launcher.selected.min(self.launcher.entries.len().saturating_sub(1));
+    }
+
+    fn run_update_row(&mut self, row: UpdateRow) {
+        use crate::updates::{Page, Task};
+        let result = match row {
+            UpdateRow::Install => self.updates_install_reviewed(),
+            UpdateRow::Security => self.updates_install(true),
+            UpdateRow::Check => self.updates_start(Task::Refresh),
+            UpdateRow::Choose => {
+                self.open_updates(Page::Available);
+                Ok(())
+            }
+            UpdateRow::Clean => {
+                self.open_updates(Page::Kernels);
+                self.updates_queue_suggested();
+                Ok(())
+            }
+            UpdateRow::Release => {
+                self.open_updates(Page::Release);
+                Ok(())
+            }
+            UpdateRow::Restart => {
+                self.run_builtin(Does::Power(PowerAction::Restart));
+                Ok(())
+            }
+        };
+        if let Err(error) = result {
+            self.notify_locally("Updates", &error, tileception_notify::Urgency::Normal);
+        }
+    }
+
+    /// What Enter does on a [`Manage`] row, for the footer.
+    fn manage_enter(&self, manage: &Manage) -> &'static str {
+        match manage {
+            Manage::Add => "Choose",
+            Manage::Source(text) => {
+                let source = crate::plugin_install::Source::parse(text).ok();
+                match (&self.installer.looked, source) {
+                    _ if self.installer.busy.is_some() => "Wait",
+                    (Some((looked, Ok(_))), Some(source)) if *looked == source => "Install",
+                    (Some((looked, Err(_))), Some(source)) if *looked == source => "Try again",
+                    _ => "Look up",
+                }
+            }
+            Manage::Configure(_) | Manage::Installed(_) => "Configure",
+            Manage::Note(..) => "Close",
+            Manage::Update(_) => "Update",
+            Manage::Remove(_) => "Remove",
+        }
+    }
+
+    fn update_row_text(&self, row: UpdateRow) -> (&'static str, String, String) {
+        let updates = &self.updates;
+        let totals = updates.snapshot.totals();
+        let size = tileception_updates::human_size(totals.bytes);
+        match row {
+            UpdateRow::Install => {
+                let title = if totals.count == 1 {
+                    "Install 1 update".into()
+                } else {
+                    format!("Install all {} updates", totals.count)
+                };
+                let detail = match totals.security {
+                    0 => format!("{size} to download"),
+                    count => format!("{size} to download \u{b7} {count} for security"),
+                };
+                (glyph::ARROW_RIGHT, title, detail)
+            }
+            UpdateRow::Security => {
+                let names: Vec<&str> = updates
+                    .snapshot
+                    .updates
+                    .iter()
+                    .filter(|update| update.security)
+                    .take(3)
+                    .map(|update| update.name.as_str())
+                    .collect();
+                let title = if totals.security == 1 {
+                    "Install the security update".into()
+                } else {
+                    format!("Install the {} security updates", totals.security)
+                };
+                (glyph::ALERT, title, names.join(", "))
+            }
+            UpdateRow::Choose => {
+                let detail = match updates.progress() {
+                    Some((title, label, _)) => format!("{title} \u{b7} {label}"),
+                    None if totals.count == 0 => format!("Up to date \u{b7} {}", updates.checked()),
+                    None => "Pick packages in the Updates window".into(),
+                };
+                (glyph::WINDOW, "Open Updates".into(), detail)
+            }
+            UpdateRow::Clean => (
+                glyph::CLEAR,
+                "Clean up old kernels".into(),
+                format!("{} \u{b7} review the queue first", updates.cleanup_summary().unwrap_or_default()),
+            ),
+            UpdateRow::Release => (
+                glyph::GLOBE,
+                format!(
+                    "Upgrade to {} {}",
+                    updates.snapshot.system.pretty.split_whitespace().next().unwrap_or_default(),
+                    updates.release().unwrap_or_default()
+                ),
+                "Review upgrade notes first".into(),
+            ),
+            UpdateRow::Restart => {
+                (glyph::RESTART, "Restart to finish updates".into(), "Opens the power menu to confirm".into())
+            }
+            UpdateRow::Check => (glyph::RESTART, "Check for updates now".into(), format!("Last {}", updates.checked())),
+        }
+    }
+
+    /// Does what a card under the launcher asks. A tool runs like the
+    /// panel's, so the typed search and its results stay as they are.
+    pub(crate) fn launcher_card_action(&mut self, plugin: &str, action: crate::plugins::ActionKind) {
+        match action {
+            crate::plugins::ActionKind::Tool { name, arguments } => {
+                if let Some(plugins) = &self.plugins {
+                    plugins.tool(crate::plugins::Place::Panel, plugin.into(), name, arguments);
+                }
+            }
+            action => self.launcher_action(None, action),
+        }
+        self.schedule_render();
     }
 
     /// Built-in answers and places share clipboard/open dispatch with plugins.
     fn launcher_action(&mut self, plugin: Option<String>, action: crate::plugins::ActionKind) {
         use crate::plugins::ActionKind;
         match action {
-            ActionKind::Copy { text } => {
-                self.copy_text(text.clone());
+            ActionKind::Copy { text, sensitive } => {
+                self.copy_text_with(text.clone(), sensitive);
                 self.launcher.copied = Some((text, Instant::now()));
             }
             ActionKind::Open { target } => {
@@ -1171,6 +1957,11 @@ impl Tileception {
                     self.launcher.plugin_rows = vec![Entry::PluginStatus("Running plugin action".into())];
                     self.launcher.entries = self.launcher_entries();
                     self.launcher.selected = 0;
+                }
+            }
+            ActionKind::Prompt { prompt } => {
+                if let Some(plugin) = plugin {
+                    self.open_prompt(plugin, *prompt, None);
                 }
             }
         }
@@ -1271,7 +2062,7 @@ impl Tileception {
 
     /// Brings a window into view: restored when minimized, else focused,
     /// with the camera moving to it when it is outside the framed space.
-    fn fly_to_window(&mut self, window_id: WindowId) {
+    pub(crate) fn fly_to_window(&mut self, window_id: WindowId) {
         if let Some(area) = self.area_for_window(window_id) {
             self.activate_area(&area);
         }
@@ -1365,6 +2156,9 @@ impl Tileception {
         let columns = if grid { self.home_columns() } else { 1 };
         let row_h = if grid { TILE_H } else { ROW_H };
         let available = (screen.h - 32.0 - PAD * 2.0 - FIELD_H - CAPTION_H - FOOTER_H).max(row_h);
+        // A plugin's prompt takes the results' place.
+        let prompt_h = self.prompt_height(width - 2.0 * PAD).map(|height| height.min(available));
+        let results = if prompt_h.is_some() { 0 } else { results };
         let output_h = self
             .launcher
             .shown_run()
@@ -1380,7 +2174,7 @@ impl Tileception {
             .max(selected_row.saturating_sub(visible_rows - 1));
         let first = first_row * columns;
         let visible = results.saturating_sub(first).min(visible_rows * columns);
-        let list_h = row_count.min(visible_rows) as f64 * row_h + reserved;
+        let list_h = prompt_h.unwrap_or(row_count.min(visible_rows) as f64 * row_h + reserved);
         let height = PAD + FIELD_H + CAPTION_H + list_h + PAD + FOOTER_H;
         // A fixed top edge, so the field stays put while results come and go.
         // The welcome screen sits lower, under its clock.
@@ -1413,16 +2207,58 @@ impl Tileception {
             Rect::new(panel.x + PAD, output_top, panel.w - 2.0 * PAD, output_height)
         });
         let footer = Rect::new(panel.x, panel.bottom() - FOOTER_H, panel.w, FOOTER_H);
+        let prompt = prompt_h.map(|height| Rect::new(panel.x + PAD, caption.bottom(), panel.w - 2.0 * PAD, height));
         let text = Rect::new(field.x + 44.0, field.y, field.w - 58.0, field.h);
-        let media = self
-            .media
-            .snapshot
-            .media
-            .active()
-            .is_some()
+        // Under the panel: what is playing, then the plugins' cards, as far
+        // as the screen has room for them.
+        let lowest = screen.bottom() - 8.0;
+        let playing = self.media.snapshot.media.active().is_some();
+        let media = playing
             .then(|| crate::controls::media_card_layout(panel.x, panel.bottom() + 12.0, panel.w))
-            .filter(|card| card.rect.bottom() <= screen.bottom() - 8.0);
-        LauncherLayout { panel, field, text, caption, rows, first, output, footer, media }
+            .filter(|card| card.rect.bottom() <= lowest);
+        let mut cards = Vec::new();
+        if media.is_some() || !playing {
+            let mut top = media.as_ref().map_or(panel.bottom() + 12.0, |card| card.rect.bottom() + CARD_GAP);
+            let offered = self.plugins.as_ref().map(crate::plugins::Host::launcher_cards).unwrap_or_default();
+            for (plugin, card) in offered {
+                let laid = crate::panel::card_layout(card, panel.x, top, panel.w);
+                if laid.rect.bottom() > lowest {
+                    break;
+                }
+                top = laid.rect.bottom() + CARD_GAP;
+                cards.push((plugin.to_string(), card.clone(), laid));
+            }
+        }
+        let dashboard = if self.launcher.home { self.dashboard_slots(panel) } else { Vec::new() };
+        let adding = if self.launcher.home { self.dashboard_adding(footer) } else { None };
+        LauncherLayout {
+            panel,
+            field,
+            text,
+            caption,
+            rows,
+            first,
+            output,
+            prompt,
+            footer,
+            media,
+            cards,
+            dashboard,
+            adding,
+        }
+    }
+
+    /// Where the welcome screen's panel stands, across its width, for the
+    /// dashboard beside it when the welcome screen is not open.
+    pub(crate) fn home_centre(&self) -> Rect {
+        let screen = self.output_rect();
+        let width = (screen.w - 32.0).clamp(1.0, PANEL_W);
+        Rect::new(screen.x + (screen.w - width) / 2.0, screen.y, width, screen.h)
+    }
+
+    /// The launcher's panel as laid out now.
+    pub(crate) fn launcher_panel(&self) -> Rect {
+        self.launcher_layout().panel
     }
 
     /// The welcome screen with nothing typed: apps as a grid of tiles.
@@ -1433,8 +2269,7 @@ impl Tileception {
     /// Whether the welcome screen takes the pointer here. Elsewhere the
     /// desktop (bars, the notification panel) gets it as usual.
     pub fn home_contains(&self, point: Point) -> bool {
-        let layout = self.launcher_layout();
-        layout.panel.contains(point) || layout.media.is_some_and(|card| card.rect.contains(point))
+        self.launcher_layout().covers(point)
     }
 
     pub fn launcher_at(&self, point: Point) -> Option<usize> {
@@ -1444,6 +2279,24 @@ impl Tileception {
 
     pub(crate) fn launcher_pointer_target(&self, point: Point) -> Option<crate::ui::PointerTarget> {
         let layout = self.launcher_layout();
+        // The dashboard's list of what can be added lies over the panel.
+        if let Some(adding) = &layout.adding {
+            if let Some((rect, click)) = adding.target_at(point) {
+                return Some(crate::ui::PointerTarget::button(rect, PointerAction::Dashboard(click)));
+            }
+            if adding.covers(point) {
+                return None;
+            }
+        }
+        if let Some(area) = layout.prompt {
+            if launcher_settings_button(layout.footer).contains(point) {
+                return Some(crate::ui::PointerTarget::button(
+                    launcher_settings_button(layout.footer),
+                    PointerAction::Settings,
+                ));
+            }
+            return self.prompt_pointer_target(area, point);
+        }
         if layout.field.contains(point) {
             return Some(crate::ui::PointerTarget::new(
                 layout.field,
@@ -1459,6 +2312,21 @@ impl Tileception {
             && let Some(target) = self.media_pointer_target(card, point)
         {
             return Some(target);
+        }
+        for (plugin, card, laid) in &layout.cards {
+            if laid.rect.contains(point) {
+                let (rect, action) = crate::panel::card_action_at(card, laid, point)?;
+                return Some(crate::ui::PointerTarget::button(rect, PointerAction::Card(plugin.clone(), action)));
+            }
+        }
+        if let Some((rect, click)) = Tileception::dashboard_remove_at(&layout.dashboard, point) {
+            return Some(crate::ui::PointerTarget::button(rect, PointerAction::Dashboard(click)));
+        }
+        if layout.dashboard.iter().any(|slot| slot.rect.contains(point)) {
+            // Only a card's controls (and the button removing an item) are buttons; the items themselves are
+            // held to drag them, and clicked when let go where they were.
+            let (rect, click) = Tileception::dashboard_control_at(&layout.dashboard, point)?;
+            return Some(crate::ui::PointerTarget::button(rect, PointerAction::Dashboard(click)));
         }
         if self.launcher.plugin_pending {
             return None;
@@ -1481,29 +2349,41 @@ impl Tileception {
 
     pub fn launcher_click(&mut self, point: Point) {
         let layout = self.launcher_layout();
+        if self.dashboard_press(&layout.dashboard, layout.adding.as_ref(), point) {
+            self.schedule_render();
+            return;
+        }
         if let Some(target) = self.launcher_pointer_target(point) {
             target.activate(self, point);
-        } else if !layout.panel.contains(point) && !self.launcher.home {
+        } else if !layout.covers(point) && !self.launcher.home {
+            // A click beside a card's button is a miss, not a way out.
             self.close_launcher();
         }
     }
 
     pub fn launcher_release(&mut self) {
-        self.launcher.selecting = false;
+        if std::mem::take(&mut self.launcher.selecting) {
+            let selected = match &self.launcher.prompt {
+                Some(_) => self.prompt_selected_text(),
+                None => self.launcher.input.selected_text(),
+            };
+            self.offer_primary(selected);
+        }
     }
 
     fn launcher_cursor_at(&mut self, point: Point, extend: bool) {
+        if self.launcher.prompt.is_some() {
+            return self.prompt_caret(point, extend);
+        }
         let text = self.launcher_layout().text;
-        let input = &self.launcher.input;
-        let position = self.text.borrow_mut().field_hit(
-            &input.text,
+        self.launcher.input.click(
+            &mut self.text.borrow_mut(),
             &self.theme.font,
             self.theme.font_size * SEARCH_SCALE,
             text.w as f32,
-            input.cursor,
             (point.x - text.x) as f32,
+            extend,
         );
-        self.launcher.input.move_to(position, extend);
         self.launcher.edited = Instant::now();
     }
 
@@ -1575,7 +2455,12 @@ impl Tileception {
         let size = theme.font_size * SEARCH_SCALE;
         if !typing {
             let hint = Rect::new(layout.text.x + 4.0, layout.text.y, layout.text.w - 4.0, layout.text.h);
-            painter.text("Search, calculate, or > run a command", hint, Style::new(size, theme.muted));
+            let hint_text = if self.launcher.pick.is_some() {
+                "Choose a screen or window to share"
+            } else {
+                "Search, calculate, or > run a command"
+            };
+            painter.text(hint_text, hint, Style::new(size, theme.muted));
         }
         let field = self.text.borrow_mut().field(
             &input.text,
@@ -1586,7 +2471,8 @@ impl Tileception {
             crate::text::Field {
                 cursor: input.cursor,
                 anchor: input.anchor,
-                visible: self.launcher.edited.elapsed().as_millis() % 1000 < 600,
+                // A prompt's fields have the caret then.
+                visible: self.launcher.prompt.is_none() && self.launcher.edited.elapsed().as_millis() % 1000 < 600,
                 accent: theme.accent.straight_rgba8(),
             },
         );
@@ -1632,7 +2518,7 @@ impl Tileception {
         } else {
             "FREQUENTLY USED"
         };
-        let caption = if layout.rows.len() < entries.len() {
+        let caption = if layout.prompt.is_none() && layout.rows.len() < entries.len() {
             format!(
                 "{caption} · {} to {} of {} · Scroll for more",
                 layout.first + 1,
@@ -1644,7 +2530,9 @@ impl Tileception {
         };
         painter.text(&caption, layout.caption, Style::new(theme.font_size * 0.85, theme.muted).bold());
 
-        if entries.is_empty() {
+        if let Some(area) = layout.prompt {
+            painter.clipped(area, |painter| self.draw_prompt(painter, area));
+        } else if entries.is_empty() {
             let area = Rect::new(
                 layout.panel.x,
                 layout.caption.bottom(),
@@ -1689,7 +2577,9 @@ impl Tileception {
             Some(Entry::Answer(_)) => "Copy",
             Some(Entry::Run(_)) => "Run",
             Some(Entry::Place(_) | Entry::Window(_)) => "Open",
+            Some(Entry::Source(_)) => "Share",
             Some(Entry::Command(_)) => "Do it",
+            Some(Entry::Manage(manage)) => self.manage_enter(manage),
             Some(Entry::Ask(_)) => "Ask",
             Some(Entry::Detail { row: Detail::Command | Detail::File, .. }) => "Copy",
             Some(Entry::Detail { .. }) => "Open",
@@ -1702,7 +2592,9 @@ impl Tileception {
             _ => "Launch",
         };
         let close = if self.launcher.home { ("Esc", "Clear") } else { ("Esc", "Close") };
-        let hints: Vec<(&str, &str)> = if self.launcher.home && !typing {
+        let hints: Vec<(&str, &str)> = if self.launcher.prompt.is_some() {
+            self.prompt_hints()
+        } else if self.launcher.home && !typing {
             vec![("Type", "Search"), ("\u{2190}\u{2192}", "Choose"), ("Enter", "Launch")]
         } else if matches!(selected, Some(Entry::Run(_))) {
             vec![("Enter", "Run here"), ("Ctrl+Enter", "In a terminal"), close]
@@ -1737,7 +2629,9 @@ impl Tileception {
         } else {
             vec![("\u{2191}\u{2193}", "Choose"), ("Enter", enter), close]
         };
-        painter.clipped(Rect::new(footer.x, footer.y, (footer.w - 52.).max(1.), footer.h), |painter| {
+        // Room for the settings button, and the dashboard's "+" beside it.
+        let buttons = if layout.adding.is_some() { 88. } else { 52. };
+        painter.clipped(Rect::new(footer.x, footer.y, (footer.w - buttons).max(1.), footer.h), |painter| {
             painter.key_hints(&hints, footer.x + 16.0, footer.y + footer.h / 2.0, false);
         });
         let settings = launcher_settings_button(footer);
@@ -1751,13 +2645,28 @@ impl Tileception {
             18,
             if hovered { theme.accent } else { theme.muted },
         );
+        // With the footer, so it slides in with the panel; its list goes
+        // over the panel's rows.
+        if let Some(adding) = &layout.adding {
+            self.draw_adding(&mut painter, adding);
+        }
 
         if let (Some(card), Some(player)) = (&layout.media, self.media.snapshot.media.active()) {
             painter.popup(card.rect);
             let pointer = Point::new(self.pointer.x, self.pointer.y);
             self.draw_media_card(&mut painter, card, player, pointer);
         }
-        painter.finish()
+        for (_, card, laid) in &layout.cards {
+            painter.popup(laid.rect);
+            let pointer = Point::new(self.pointer.x, self.pointer.y);
+            self.draw_plugin_card(&mut painter, card, laid, pointer, theme.surface);
+        }
+        painter.offset = (0.0, 0.0);
+        self.draw_dashboard(&mut painter, &layout.dashboard);
+        let mut elements = painter.finish();
+        // Plugins' own surfaces, inside the frames drawn for them.
+        elements.splice(0..0, self.dashboard_surface_elements(renderer, &layout.dashboard));
+        elements
     }
 
     /// One row of results: an icon, a title over a detail line, and on the
@@ -1765,14 +2674,7 @@ impl Tileception {
     fn draw_entry(&self, painter: &mut Painter, entry: &Entry, row: Rect, selected: bool) {
         let theme = &self.theme;
         if selected {
-            painter.shape(
-                row,
-                Shape {
-                    radius: theme.radius,
-                    fill: (theme.accent.alpha(0.20), theme.accent_end.alpha(0.06)),
-                    ..Default::default()
-                },
-            );
+            painter.shape(row, Shape { radius: theme.radius, fill: theme.selected(), ..Default::default() });
             painter.shape(Rect::new(row.x, row.y + 12.0, 3.0, row.h - 24.0), Shape::filled(theme.accent, 1.5));
         }
         let icon = Rect::new(row.x + 14.0, row.y + (row.h - 32.0) / 2.0, 32.0, 32.0);
@@ -1811,6 +2713,32 @@ impl Tileception {
                     .get(&format!("{app}.desktop"))
                     .map_or(app.clone(), |desktop| desktop.name.clone());
                 (crate::state::window_title(window), Some(format!("{name} \u{b7} {state}")))
+            }
+            Entry::Source(index) => {
+                let Some(choice) = self.launcher.pick.as_ref().and_then(|pick| pick.choices.get(*index)) else {
+                    return;
+                };
+                match &choice.what {
+                    crate::share_pick::Shared::Screen { .. } => glyph_box(painter, glyph::MONITOR, theme.accent),
+                    crate::share_pick::Shared::Window { window: Some(window_id), .. }
+                        if let Some(window) = self.windows.get(window_id) =>
+                    {
+                        let app = crate::state::app_id(window);
+                        self.draw_app_icon(painter, icon, &app, None, &app);
+                    }
+                    crate::share_pick::Shared::Window { .. } => glyph_box(painter, glyph::WINDOW, theme.accent),
+                }
+                self.source_row(choice)
+            }
+            Entry::Manage(manage) => {
+                let (glyph, title, detail) = self.manage_text(manage);
+                glyph_box(painter, glyph, if glyph == glyph::ALERT { theme.warning } else { theme.accent });
+                (title, Some(detail))
+            }
+            Entry::Update(row) => {
+                let (icon, title, detail) = self.update_row_text(*row);
+                glyph_box(painter, icon, if *row == UpdateRow::Security { theme.warning } else { theme.accent });
+                (title, Some(detail))
             }
             Entry::Command(index) => {
                 let command = &COMMANDS[*index];
@@ -1869,7 +2797,7 @@ impl Tileception {
             }
             Entry::Run(line) => {
                 glyph_box(painter, glyph::TERMINAL, theme.accent);
-                (format!("Run {line}"), Some("Shows the output here; Ctrl+Enter runs it in a terminal".into()))
+                (format!("Run {line}"), Some("Shows output here; Ctrl+Enter to run in a terminal".into()))
             }
             Entry::Plugin { row, .. } => {
                 let fallback = self
@@ -1893,7 +2821,8 @@ impl Tileception {
                 } else {
                     glyph_box(painter, glyph::PLUG, theme.accent);
                 }
-                copied = row.actions.iter().any(|action| matches!(&action.kind, crate::plugins::ActionKind::Copy { text } if self.launcher.just_copied(text)));
+                copied = row.actions.iter().any(|action| matches!(&action.kind, crate::plugins::ActionKind::Copy { text, .. } if self.launcher.just_copied(text)))
+                    || self.launcher.copied_row.as_ref().is_some_and(|(copied, when)| copied == row && when.elapsed() < COPIED_FOR);
                 (row.title.clone(), Some(row.detail.clone()))
             }
             Entry::PluginStatus(message) => {
@@ -1903,7 +2832,7 @@ impl Tileception {
             Entry::Ask(question) => {
                 glyph_box(painter, glyph::CHAT, theme.accent);
                 title_style = Style::new(theme.font_size * 1.05, theme.text).bold();
-                ("Ask Tileception".into(), Some(question.clone()))
+                ("Ask the Wizard".into(), Some(question.clone()))
             }
             Entry::Detail { app, row } => {
                 let Some(app) = self.launcher.index.get(app) else { return };
@@ -1913,18 +2842,18 @@ impl Tileception {
                     Detail::Command => {
                         let command = self.app_command(app);
                         copied = self.launcher.just_copied(&command);
-                        (glyph::TERMINAL, command, "The command it runs; Enter copies it".to_string())
+                        (glyph::TERMINAL, command, "Command \u{b7} Enter to copy".to_string())
                     }
                     Detail::File => {
                         copied = self.launcher.just_copied(&app.source.to_string_lossy());
-                        (glyph::FILE, source, format!("{}; Enter copies the path", entry_origin(&app.source)))
+                        (glyph::FILE, source, format!("{} \u{b7} Enter to copy path", entry_origin(&app.source)))
                     }
                     Detail::Open => (glyph::FILE, "Open the desktop file".into(), "In the text editor".into()),
                     Detail::EditCopy => {
                         let copy = tileception_apps::user_applications_dir()
                             .map(|dir| tilde(&dir.join(&app.id), &home))
                             .unwrap_or_default();
-                        (glyph::COPY, "Edit a copy".into(), format!("As {copy}, which takes precedence"))
+                        (glyph::COPY, "Edit a copy".into(), format!("Saves to {copy} (overrides the system entry)"))
                     }
                     Detail::Folder => (glyph::FOLDER, "Show in folder".into(), source),
                 };
@@ -2047,7 +2976,7 @@ impl Tileception {
                 tile,
                 Shape {
                     radius: theme.radius,
-                    fill: (theme.accent.alpha(0.20), theme.accent_end.alpha(0.08)),
+                    fill: theme.selected(),
                     border_width: 1.0,
                     border: theme.accent.alpha(0.35),
                     ..Default::default()
@@ -2337,7 +3266,11 @@ const FIELD_H: f64 = 52.0;
 const CAPTION_H: f64 = 32.0;
 const ROW_H: f64 = 54.0;
 const FOOTER_H: f64 = 44.0;
-/// Rows of results at most, besides "Ask Tileception".
+/// The bundled plugin that plain sentences about timers go to.
+const TIMERS: &str = "timers";
+/// Between the cards under the launcher.
+const CARD_GAP: f64 = 8.0;
+/// Rows of results at most, besides "Ask the Wizard".
 const MAX_ROWS: usize = 8;
 /// Tiles per row on the welcome screen.
 const HOME_COLUMNS: usize = 4;
@@ -2360,6 +3293,8 @@ struct LauncherLayout {
     panel: Rect,
     /// What is playing, under the launcher.
     media: Option<crate::controls::MediaCard>,
+    /// The plugins' cards under that: whose, the card and where it goes.
+    cards: Vec<(String, crate::panel::block::Card, crate::panel::CardLayout)>,
     field: Rect,
     /// Where the typed text goes inside the field.
     text: Rect,
@@ -2369,7 +3304,27 @@ struct LauncherLayout {
     first: usize,
     /// A `>` command's output, under its row.
     output: Option<Rect>,
+    /// A plugin's prompt, instead of the rows.
+    prompt: Option<Rect>,
     footer: Rect,
+    /// The dashboard beside the welcome screen.
+    dashboard: Vec<crate::dashboard::Slot>,
+    /// Its "+" button and, while open, the list of what can be added.
+    adding: Option<crate::dashboard::Adding>,
+}
+
+impl LauncherLayout {
+    /// Whether the point is on the panel or on a card under it.
+    fn covers(&self, point: Point) -> bool {
+        self.panel.contains(point)
+            || self.media.as_ref().is_some_and(|card| card.rect.contains(point))
+            || self.cards.iter().any(|(_, _, laid)| laid.rect.contains(point))
+            || self
+                .dashboard
+                .iter()
+                .any(|slot| slot.rect.contains(point) || crate::dashboard::remove_button(slot.rect).contains(point))
+            || self.adding.as_ref().is_some_and(|adding| adding.covers(point))
+    }
 }
 
 fn launcher_settings_button(footer: Rect) -> Rect {
@@ -2387,13 +3342,15 @@ fn usage_path() -> PathBuf {
 fn plugin_action_detail(kind: &crate::plugins::ActionKind) -> String {
     use crate::plugins::ActionKind;
     match kind {
-        ActionKind::Copy { text } => format!("Copies \"{text}\""),
+        ActionKind::Copy { sensitive: true, .. } => "Copies secretly (hidden from clipboard managers)".into(),
+        ActionKind::Copy { text, .. } => format!("Copies \"{text}\""),
         ActionKind::Open { target } => format!("Opens {target}"),
         ActionKind::Run { command, args } if args.is_empty() => format!("Runs {command}"),
         ActionKind::Run { command, args } => format!("Runs {command} {}", args.join(" ")),
-        ActionKind::Tool { .. } => "Asks the plugin to do it".into(),
+        ActionKind::Tool { .. } => "Runs in the plugin".into(),
         ActionKind::Terminal { directory } => format!("Opens a terminal in {directory}"),
         ActionKind::Settings { page } => format!("Opens {page} in Settings"),
+        ActionKind::Prompt { prompt } => prompt.title.clone(),
     }
 }
 
@@ -2405,14 +3362,29 @@ fn plugin_action_glyph(kind: &crate::plugins::ActionKind) -> &'static str {
         ActionKind::Run { .. } | ActionKind::Terminal { .. } => glyph::TERMINAL,
         ActionKind::Tool { .. } => glyph::PLUG,
         ActionKind::Settings { .. } => glyph::SETTINGS,
+        ActionKind::Prompt { .. } => glyph::LOCK,
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
-    use super::{RunStatus, capture, clean_output, combo_label, completion, quality, question_in};
+    use super::{Clip, RunStatus, capture, clean_output, combo_label, completion, quality, question_in};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn saved_contents_paste_as_they_were_offered() {
+        let saved = Clip::Saved(
+            vec![("text/html".to_string(), b"<b>hi</b>".to_vec()), ("text/plain".to_string(), b"hi".to_vec())].into(),
+        );
+        assert_eq!(saved.bytes("text/html"), Some(&b"<b>hi</b>"[..]));
+        assert_eq!(saved.bytes("image/png"), None);
+        assert_eq!(saved.text(), Some("hi"));
+        assert!(matches!(saved.pasted(true), Some(Clip::Text(text)) if text == "hi"));
+        let picture = Clip::Saved(vec![("image/png".to_string(), b"png".to_vec())].into());
+        assert!(matches!(picture.pasted(true), Some(Clip::Png(png)) if &png[..] == b"png"));
+        assert!(picture.pasted(false).is_none());
+    }
 
     #[test]
     fn questions_go_to_the_doctor() {

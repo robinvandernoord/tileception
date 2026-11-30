@@ -25,6 +25,7 @@ use crate::{
 
 pub(crate) const BTN_LEFT: u32 = 0x110;
 pub(crate) const BTN_RIGHT: u32 = 0x111;
+pub(crate) const BTN_MIDDLE: u32 = 0x112;
 /// Pixels the pointer must travel before a press becomes a drag.
 pub(crate) const DRAG_THRESHOLD: f64 = 6.0;
 /// Largest share of the screen a dragged window's picture takes.
@@ -47,7 +48,7 @@ pub enum Action {
     Back,
     Forward,
     Maximize,
-    ToggleDesktop,
+    ToggleDesk,
     ToggleFloat,
     NextTab,
     PrevTab,
@@ -77,6 +78,8 @@ pub enum Action {
     ClearNotifications,
     /// Toggle Do not disturb (None), or switch it on or off.
     DoNotDisturb(Option<bool>),
+    /// Switch to a notification mode (the next one for None) until then.
+    NotificationMode(Option<crate::notification_mode::Mode>, crate::notification_mode::Until),
     /// Open or close the bar's minimap of the whole tree.
     Minimap,
     Group,
@@ -110,12 +113,26 @@ impl Tileception {
         {
             self.touch.devices.push(name.clone());
         }
+        // A touchscreen on a mirror touches what the mirror shows.
+        let mut via_mirror = None;
         if let Some(mapping) = touchscreen.as_ref().and_then(|name| self.config.file.touchscreens.get(name)) {
             // An explicitly mapped touchscreen never falls through to another
             // screen when its display is disconnected.
-            let Some(output) = self.output_named(&mapping.output) else { return };
+            let output = match self.output_named(&mapping.output) {
+                Some(output) => output,
+                None => {
+                    let Some(mirror) = self.outputs.connected_named(&mapping.output) else { return };
+                    let Some(source) = self.mirror_source(&mirror).cloned() else { return };
+                    via_mirror = Some(mirror);
+                    source
+                }
+            };
             self.activate_output(&output);
         }
+        let touch_position = |state: &Self, position| match &via_mirror {
+            Some(mirror) => state.mirror_touch_position(mirror, position),
+            None => state.absolute_output_position(position),
+        };
         // The pointer, hover states and whatever the input changes.
         self.schedule_render();
         if matches!(
@@ -174,21 +191,24 @@ impl Tileception {
                 } else {
                     pos + Point::from((screen.x, screen.y)) - origin
                 };
+                let pos = self.zoom_absolute(pos);
                 if self.handoff_cross(Source::Local, pos) {
                     return;
                 }
                 let pos = self.desktop_motion(pos);
+                self.shake_motion(pos);
                 self.on_motion(pos, event.time_msec());
                 self.activate_constraint_under();
             }
             InputEvent::PointerMotion { event } => {
-                let pos = self.pointer + event.delta();
+                let pos = self.zoom_relative(event.delta());
                 // A locked or confined pointer may not move; raw motion is reported either way.
                 if let Some(pos) = self.constrained_motion(event.delta(), event.delta_unaccel(), event.time(), pos) {
                     if self.handoff_cross(Source::Local, pos) {
                         return;
                     }
                     let pos = self.desktop_motion(pos);
+                    self.shake_motion(pos);
                     self.on_motion(pos, event.time_msec());
                     self.activate_constraint_under();
                 }
@@ -221,26 +241,26 @@ impl Tileception {
                 if self.output.is_none() {
                     return;
                 }
-                let pos = self.absolute_output_position(event.position_transformed((1, 1).into()));
+                let pos = self.zoom_absolute(touch_position(self, event.position_transformed((1, 1).into())));
                 self.touch_down(event.slot(), pos, event.time_msec());
             }
             InputEvent::TouchMotion { event } => {
                 if self.output.is_none() {
                     return;
                 }
-                let pos = self.absolute_output_position(event.position_transformed((1, 1).into()));
+                let pos = self.zoom_absolute(touch_position(self, event.position_transformed((1, 1).into())));
                 self.touch_motion(event.slot(), pos, event.time_msec());
             }
             InputEvent::TouchUp { event } => self.touch_up(event.slot(), event.time_msec()),
             InputEvent::TouchCancel { event } => self.touch_cancel(event.time_msec()),
             InputEvent::TouchFrame { .. } => self.touch_frame(),
             InputEvent::TabletToolAxis { event } if self.output.is_some() => {
-                let pos = self.absolute_output_position(event.position_transformed((1, 1).into()));
+                let pos = self.zoom_absolute(self.absolute_output_position(event.position_transformed((1, 1).into())));
                 self.on_motion(pos, event.time_msec());
                 self.activate_constraint_under();
             }
             InputEvent::TabletToolProximity { event } if self.output.is_some() => {
-                let pos = self.absolute_output_position(event.position_transformed((1, 1).into()));
+                let pos = self.zoom_absolute(self.absolute_output_position(event.position_transformed((1, 1).into())));
                 self.on_motion(pos, event.time_msec());
                 self.activate_constraint_under();
             }
@@ -255,9 +275,15 @@ impl Tileception {
     /// A key, from a keyboard or from `tileception msg key` in tests.
     pub(crate) fn handle_key(&mut self, code: smithay::input::keyboard::Keycode, key_state: KeyState, time: u32) {
         self.ui_pressed = None;
+        // This machine's own keys are typed with its own layout.
+        self.type_with(Source::Local);
         let visible =
             self.handoff.held.key(Source::Local, code.raw().saturating_sub(8), key_state == KeyState::Pressed);
         if let Some(peer) = self.handoff.forwarding {
+            // A desk key held as the keyboard moved away ends here.
+            if key_state == KeyState::Released {
+                self.desk_key_lost(code.raw());
+            }
             self.forward_key(peer, code, key_state, time);
         } else if visible {
             self.deliver_key(code, key_state, time);
@@ -266,11 +292,27 @@ impl Tileception {
 
     /// A key for this machine, from here or from another machine.
     pub(crate) fn deliver_key(&mut self, code: smithay::input::keyboard::Keycode, key_state: KeyState, time: u32) {
+        // Focus may have moved to a game in this same batch of events.
+        self.game_mode_refresh();
+        // Super+Caps Lock for game mode, before the keyboard state sees it.
+        if self.game_mode_chord(code, key_state == KeyState::Pressed) {
+            return;
+        }
+        // The owner of another machine's window with the keyboard here learns
+        // what the keys it may get are typed with, before this one changes it.
+        if let Some(owner) = self.remote_keyboard_owner() {
+            self.tell_keymap(owner);
+        }
         let serial = SERIAL_COUNTER.next_serial();
         let keyboard = self.seat.get_keyboard().expect("seat has a keyboard");
         let pressed = key_state == KeyState::Pressed;
         let keycode = code.raw();
         let mut modifier = false;
+        let inhibited = self.shortcuts_inhibited();
+        let game = self.game_has_keys() && !self.panel_has_keys();
+        // The release of a key whose press Tileception kept: the program
+        // never saw it go down.
+        let kept_release = !pressed && self.kept_keys.remove(&keycode);
         let commands = keyboard.input::<Vec<Command>, _>(self, code, key_state, serial, time, |state, mods, handle| {
             let sym = handle.modified_sym().raw();
             let raw_sym = handle.raw_syms().first().map(|keysym| keysym.raw()).unwrap_or(sym);
@@ -306,6 +348,10 @@ impl Tileception {
                     }
                     return FilterResult::Intercept(Vec::new());
                 }
+                // A locker never saw the press of a key kept before it came.
+                if kept_release {
+                    return FilterResult::Intercept(Vec::new());
+                }
                 return FilterResult::Forward;
             }
             // Applications' global shortcuts, and the question for their keys,
@@ -322,6 +368,69 @@ impl Tileception {
                 state.shortcut_keys_pressed(trigger, types(sym), taken);
                 return FilterResult::Intercept(Vec::new());
             }
+            // An application's shortcut that went off before keeps its key
+            // until let go.
+            if (game || inhibited) && !pressed && state.holds_portal_key(keycode) {
+                state.portal_shortcut_key(keycode, trigger, false);
+                return FilterResult::Intercept(Vec::new());
+            }
+            if game {
+                // The game takes every key, Super ones included, except
+                // switching consoles, quitting and leaving game mode. Super
+                // on its own, or switching windows (Alt+Tab), shows how to
+                // leave.
+                let held = Mods::from_state(mods);
+                if let Some(command @ Command::Action(Action::Vt(_) | Action::Quit)) =
+                    builtin(held, sym, raw_sym, false)
+                    && pressed
+                {
+                    return FilterResult::Intercept(vec![command]);
+                }
+                let mut bound = held;
+                if state.nested && bound.alt && !bound.logo {
+                    bound.alt = false;
+                    bound.logo = true;
+                }
+                let commands = state.config.lookup(bound, raw_sym).or_else(|| state.config.lookup(bound, sym));
+                if pressed
+                    && let Some(commands) = commands
+                    && commands.iter().any(|command| matches!(command, Command::GameMode(_)))
+                {
+                    state.tap_armed = None;
+                    return FilterResult::Intercept(commands.to_vec());
+                }
+                let cycles = |commands: &[Command]| {
+                    commands.iter().any(|command| matches!(command, Command::Action(Action::Cycle(_))))
+                };
+                if pressed
+                    && (commands.is_some_and(cycles)
+                        || matches!(sym, keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab) && held.alt)
+                {
+                    state.show_game_toast();
+                }
+                if state.track_tap(pressed, raw_sym, held).is_some_and(|tap| tap.logo || (state.nested && tap.alt)) {
+                    state.show_game_toast();
+                }
+                if kept_release {
+                    return FilterResult::Intercept(Vec::new());
+                }
+                return FilterResult::Forward;
+            }
+            if inhibited {
+                // The focused window takes every key (a virtual machine or a
+                // remote desktop), except switching consoles and quitting.
+                state.tap_armed = None;
+                if let Some(command @ Command::Action(Action::Vt(_) | Action::Quit)) =
+                    builtin(Mods::from_state(mods), sym, raw_sym, false)
+                    && pressed
+                {
+                    return FilterResult::Intercept(vec![command]);
+                }
+                if kept_release {
+                    return FilterResult::Intercept(Vec::new());
+                }
+                return FilterResult::Forward;
+            }
             if state.portal_shortcut_key(keycode, trigger, pressed) {
                 return FilterResult::Intercept(Vec::new());
             }
@@ -336,7 +445,7 @@ impl Tileception {
                 state.tap_fired = state.config.lookup(tap, TAP).map(<[Command]>::to_vec).unwrap_or_default();
             }
             if !pressed {
-                return FilterResult::Forward;
+                return if kept_release { FilterResult::Intercept(Vec::new()) } else { FilterResult::Forward };
             }
             let mut held = Mods::from_state(mods);
             // Unmodified, so Super+Shift+1 is "1" and not "!".
@@ -349,12 +458,22 @@ impl Tileception {
             if state.feedback.is_some() {
                 return FilterResult::Intercept(vec![Command::FeedbackKey(sym, held)]);
             }
+            if state.password_prompt.is_some() {
+                return FilterResult::Intercept(vec![Command::UpdatesKey(sym, held)]);
+            }
             if state.power_menu.is_some() {
                 // The menu takes every key while it is open.
                 return FilterResult::Intercept(vec![Command::PowerMenuKey(sym)]);
             }
             if state.colour_pick.is_some() {
                 return FilterResult::Intercept(vec![Command::ColourPickKey(sym, held)]);
+            }
+            if state.shot.is_some() {
+                return FilterResult::Intercept(vec![Command::ShotKey(sym, held)]);
+            }
+            // Escape ends a presented area instead of reaching the program in it.
+            if sym == keysyms::KEY_Escape && held == Mods::default() && state.end_zoom() {
+                return FilterResult::Intercept(Vec::new());
             }
             // A popup given the keyboard with Super+Enter keeps it until a
             // button is chosen or Esc; other Super shortcuts give it back first.
@@ -388,11 +507,53 @@ impl Tileception {
                 }
                 return FilterResult::Intercept(vec![Command::DuckKey(sym, Mods::from_state(mods))]);
             }
+            // Before the welcome screen, which is the launcher too.
+            if panels && state.network.zoom.open && (!state.launcher.open || state.launcher.home) {
+                // The network card has the keyboard while it is open; Super
+                // shortcuts and keys that do not type still work.
+                let mut bound = held;
+                if state.nested && bound.alt && !bound.logo {
+                    bound.alt = false;
+                    bound.logo = true;
+                }
+                let commands = state.config.lookup(bound, raw).or_else(|| state.config.lookup(bound, sym));
+                if bound.logo {
+                    return FilterResult::Intercept(commands.map(<[Command]>::to_vec).unwrap_or_default());
+                }
+                if let Some(commands) = commands.filter(|matched| !matched.is_empty() && !types(sym)) {
+                    return FilterResult::Intercept(commands.to_vec());
+                }
+                return FilterResult::Intercept(vec![Command::NetworkKey(sym, Mods::from_state(mods))]);
+            }
+            if panels && state.updates_popover_key(sym, held) {
+                return FilterResult::Intercept(Vec::new());
+            }
+            if panels
+                && state.notifications_keyboard()
+                && (!state.launcher.open || state.launcher.home)
+                && !(state.doctor.open && state.doctor.focused)
+            {
+                // The open panel has the keyboard; Super shortcuts and keys
+                // that do not type still work.
+                let mut bound = held;
+                if state.nested && bound.alt && !bound.logo {
+                    bound.alt = false;
+                    bound.logo = true;
+                }
+                let commands = state.config.lookup(bound, raw).or_else(|| state.config.lookup(bound, sym));
+                if bound.logo {
+                    return FilterResult::Intercept(commands.map(<[Command]>::to_vec).unwrap_or_default());
+                }
+                if let Some(commands) = commands.filter(|matched| !matched.is_empty() && !types(sym)) {
+                    return FilterResult::Intercept(commands.to_vec());
+                }
+                return FilterResult::Intercept(vec![Command::NotificationPanelKey(sym, Mods::from_state(mods))]);
+            }
             if panels && state.launcher.open && state.launcher.home {
                 // The welcome screen is the desktop: shortcuts still work,
                 // and Esc closes the notification panel first.
                 if sym == keysyms::KEY_Escape && held == Mods::default() && state.notifications.open {
-                    state.notifications.open = false;
+                    state.close_notifications();
                     return FilterResult::Intercept(Vec::new());
                 }
                 let mut bound = held;
@@ -434,7 +595,7 @@ impl Tileception {
             }
             if sym == keysyms::KEY_Escape
                 && held == Mods::default()
-                && (state.close_calendar() || state.close_minimap())
+                && (state.close_calendar() || state.close_minimap() || state.close_updates_popover())
             {
                 return FilterResult::Intercept(Vec::new());
             }
@@ -442,7 +603,7 @@ impl Tileception {
                 && held == Mods::default()
                 && (state.notifications.open || !state.selection.windows.is_empty())
             {
-                state.notifications.open = false;
+                state.close_notifications();
                 state.selection.windows.clear();
                 return FilterResult::Intercept(Vec::new());
             }
@@ -458,12 +619,20 @@ impl Tileception {
         });
         if commands.is_none() {
             self.key_to_owner(code, key_state);
+        } else if pressed {
+            self.kept_keys.insert(keycode);
         }
         let tapped = std::mem::take(&mut self.tap_fired);
-        let commands = commands.unwrap_or_default();
+        let mut commands = commands.unwrap_or_default();
+        if pressed && matches!(commands.as_slice(), [Command::Action(Action::ToggleDesk)]) {
+            // A tap acts when let go; a hold peeks.
+            self.desk_key_pressed(keycode);
+            commands.clear();
+        }
         let greeter_repeat = self.greeter_repeat.take();
         if !pressed {
             self.key_released(keycode, modifier);
+            self.desk_key_released(keycode);
         } else if let Some(repeat) = greeter_repeat.or_else(|| Repeat::for_commands(&commands)) {
             self.start_key_repeat(keycode, repeat);
         } else {
@@ -532,6 +701,7 @@ impl Tileception {
                 | Action::Notifications
                 | Action::ClearNotifications
                 | Action::DoNotDisturb(_)
+                | Action::NotificationMode(..)
         );
         if let (Some(window_id), false) = (self.fullscreen, keeps_fullscreen) {
             self.set_fullscreen(window_id, false);
@@ -571,7 +741,7 @@ impl Tileception {
             Action::Back => self.world.back(now),
             Action::Forward => self.world.forward(now),
             Action::Maximize => self.world.maximize(now),
-            Action::ToggleDesktop => self.world.toggle_desktop(now),
+            Action::ToggleDesk => self.toggle_desk(),
             Action::ToggleFloat => {
                 if let Some(focused) = self.world.focus() {
                     self.world.toggle_float(focused, now);
@@ -594,6 +764,8 @@ impl Tileception {
             Action::ClearNotifications => self.clear_notifications(),
             Action::DoNotDisturb(None) => self.toggle_dnd(),
             Action::DoNotDisturb(Some(enabled)) => self.set_dnd(enabled),
+            Action::NotificationMode(Some(mode), until) => self.set_notification_mode(mode, until),
+            Action::NotificationMode(None, _) => self.next_notification_mode(),
             Action::Minimap => self.toggle_minimap(),
             Action::Group => {}
             Action::Minimize => {
@@ -625,7 +797,7 @@ impl Tileception {
                 | Action::RecallView(_)
                 | Action::NextTab
                 | Action::PrevTab
-                | Action::ToggleDesktop
+                | Action::ToggleDesk
                 | Action::Minimize
                 | Action::Restore(_)
         ) {
@@ -647,12 +819,27 @@ impl Tileception {
             pointer.frame(self);
             return;
         }
+        // The area picker takes the pointer while it is open.
+        if self.shot.is_some() {
+            let pointer = self.seat.get_pointer().expect("seat has a pointer");
+            pointer.motion(self, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
+            pointer.frame(self);
+            self.shot_motion();
+            return;
+        }
         // The colour picker's magnifier follows the pointer; nothing else sees it.
         if self.colour_pick.is_some() {
             let pointer = self.seat.get_pointer().expect("seat has a pointer");
             pointer.motion(self, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
             pointer.frame(self);
             self.colour_pick_moved();
+            return;
+        }
+        if !self.is_locked() && self.password_prompt.is_some() {
+            let pointer = self.seat.get_pointer().expect("seat has a pointer");
+            pointer.motion(self, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
+            pointer.frame(self);
+            self.schedule_render();
             return;
         }
         if !self.is_locked() && self.power_menu.is_none() && self.handoff_prompt_motion(pos) {
@@ -662,6 +849,16 @@ impl Tileception {
             return;
         }
         if !self.is_locked() && self.power_menu.is_none() && self.tray.open && self.bar_motion(pos, time) {
+            return;
+        }
+        // A held dashboard item follows the pointer; the plugins' surfaces
+        // are left out until it is let go.
+        if !self.is_locked() && self.dashboard_drag_motion(point) {
+            self.dashboard_pointer_motion(point, time);
+            return;
+        }
+        // A plugin's own surface on the dashboard takes the pointer there.
+        if !self.is_locked() && self.dashboard_pointer_motion(point, time) {
             return;
         }
         if !self.is_locked() && self.launcher.open && self.launcher_takes(point) {
@@ -693,7 +890,14 @@ impl Tileception {
             self.panel_drag(pos.x);
             return;
         }
-        if self.duck_motion(point) || self.doctor_drag(point) {
+        if self.panel.reorder.is_some() {
+            // A held block header: dragged once past the threshold.
+            self.panel_reorder_motion(point);
+            if self.panel_reordering() {
+                return;
+            }
+        }
+        if self.duck_motion(point) || self.doctor_drag(point) || self.mode_field_drag(point) {
             let pointer = self.seat.get_pointer().expect("seat has a pointer");
             pointer.motion(self, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
             pointer.frame(self);
@@ -835,9 +1039,58 @@ impl Tileception {
         self.move_drag = Some(MoveDrag { window, grab, size, target: None, free, last: position });
     }
 
+    /// Whether a release belongs to a program that saw the press: the
+    /// pointer's grab began with this button over one of its surfaces, and
+    /// no drag of ours took the press over.
+    fn release_owed_to_program(&self, button: u32) -> bool {
+        let Some(pointer) = self.seat.get_pointer() else { return false };
+        let program_press =
+            pointer.grab_start_data().is_some_and(|start| start.button == button && start.focus.is_some());
+        program_press
+            && self.move_drag.is_none()
+            && self.resize_drag.is_none()
+            && self.gap_drag.is_none()
+            && self.outputs.boundary_drag.is_none()
+            && self.selection.anchor.is_none()
+            && self.pending_press.is_none()
+    }
+
     pub(crate) fn on_button(&mut self, button: u32, state: ButtonState, time: u32) {
         self.tap_armed = None;
-        if state == ButtonState::Released && !self.is_locked() && self.drag_reel_release(button, time) {
+        // A chosen file action must redirect the drop before the program
+        // receives the release.
+        if state == ButtonState::Released
+            && !self.is_locked()
+            && !self.game_has_pointer()
+            && self.drag_reel_release(button, time)
+        {
+            return;
+        }
+        // A program that saw the press sees the release, even when something
+        // of ours opened over it in between. The screen share picker opens
+        // while a browser's "Entire Screen" tab is still held down; without
+        // the release the browser keeps the button down, and the next click
+        // only lets go of it.
+        if state == ButtonState::Released && !self.draws_lock_screen() && self.release_owed_to_program(button) {
+            let pointer = self.seat.get_pointer().expect("seat has a pointer");
+            pointer.button(self, &ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time });
+            pointer.frame(self);
+            return;
+        }
+        // A game's clicks are its own, with Super or the drag modifier held
+        // too: none of Tileception's window gestures.
+        if self.game_has_pointer() {
+            let pointer = self.seat.get_pointer().expect("seat has a pointer");
+            pointer.button(self, &ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time });
+            pointer.frame(self);
+            return;
+        }
+        // Before the shell's buttons capture the press, so a click on one in
+        // the panel gives the panel the keyboard too.
+        if state == ButtonState::Pressed && button == BTN_LEFT {
+            self.notifications_press(tileception_core::Point::new(self.pointer.x, self.pointer.y));
+        }
+        if !self.is_locked() && button == BTN_MIDDLE && self.shell_middle_button(state == ButtonState::Pressed) {
             return;
         }
         if !self.is_locked() && button == BTN_LEFT && self.shell_pointer_button(state == ButtonState::Pressed) {
@@ -858,6 +1111,10 @@ impl Tileception {
             }
             return;
         }
+        // The password prompt is modal: clicks beside its buttons do nothing.
+        if !self.is_locked() && self.password_prompt.is_some() {
+            return;
+        }
         // A held slider lets go wherever the button comes up.
         if state == ButtonState::Released && button == BTN_LEFT && (self.controls_release() || self.panel_release()) {
             return;
@@ -873,6 +1130,10 @@ impl Tileception {
         if self.is_locked() {
             pointer.button(self, &ButtonEvent { button, state, serial, time });
             pointer.frame(self);
+            return;
+        }
+        if self.shot.is_some() {
+            self.shot_button(button, state == ButtonState::Pressed);
             return;
         }
         if self.colour_pick.is_some() {
@@ -894,13 +1155,32 @@ impl Tileception {
             return;
         }
         if self.power_menu.is_none()
-            && (self.tray.open || state == ButtonState::Released)
+            && (self.tray.open || self.network.zoom.open || state == ButtonState::Released)
             && self.bar_button(button, state == ButtonState::Pressed)
+        {
+            return;
+        }
+        if state == ButtonState::Released && button == BTN_LEFT && self.dashboard_release() {
+            return;
+        }
+        if !self.is_locked()
+            && self.dashboard_has_pointer()
+            && self.dashboard_pointer_button(button, state == ButtonState::Pressed, time)
         {
             return;
         }
         if self.launcher.open && state == ButtonState::Released && button == BTN_LEFT {
             self.launcher_release();
+        }
+        // A press beside the welcome screen closes the dashboard's list of
+        // what can be added, and does nothing more.
+        if self.launcher.open
+            && self.launcher.home
+            && state == ButtonState::Pressed
+            && !self.launcher_takes(pointer_at)
+            && self.dashboard_close_adding()
+        {
+            return;
         }
         if self.launcher.open && self.launcher_takes(pointer_at) {
             if state == ButtonState::Pressed && button == BTN_LEFT {
@@ -927,20 +1207,33 @@ impl Tileception {
         if state == ButtonState::Released && self.duck_pressed() && self.duck_button(button == BTN_LEFT, false, point) {
             return;
         }
-        if state == ButtonState::Released && button == BTN_LEFT && self.doctor_release() {
+        if state == ButtonState::Released && button == BTN_LEFT && (self.doctor_release() || self.mode_field_release())
+        {
             return;
         }
         if state == ButtonState::Pressed && button == BTN_LEFT && self.doctor_press(point) {
             return;
         }
-        if self.doctor_contains(point) {
-            return;
-        }
-        if self.notifications_contain(point) {
-            if state == ButtonState::Pressed && button == BTN_LEFT {
-                self.notification_click(point);
+        // A release over a panel still ends what began elsewhere: a drag of
+        // ours, or a press a program is waiting to see let go.
+        let ends_elsewhere = state == ButtonState::Released
+            && (self.selection.anchor.is_some()
+                || self.outputs.boundary_drag.is_some()
+                || self.gap_drag.is_some()
+                || self.resize_drag.is_some()
+                || self.move_drag.is_some()
+                || self.pending_press.is_some()
+                || pointer.is_grabbed());
+        if !ends_elsewhere {
+            if self.doctor_contains(point) {
+                return;
             }
-            return;
+            if self.notifications_contain(point) {
+                if state == ButtonState::Pressed && button == BTN_LEFT {
+                    self.notification_click(point);
+                }
+                return;
+            }
         }
         if self.move_drag.is_none() && self.duck_button(button == BTN_LEFT, state == ButtonState::Pressed, point) {
             return;
@@ -1105,6 +1398,9 @@ impl Tileception {
 
     /// The window whose tab is under a point.
     pub(crate) fn tab_at(&self, point: tileception_core::Point, now: f64) -> Option<WindowId> {
+        if self.float_covers(point) {
+            return None;
+        }
         let strip =
             self.world.tab_strips(self.world.view(now)).into_iter().find(|tab_strip| tab_strip.rect.contains(point))?;
         let index = ((point.x - strip.rect.x) / strip.rect.w * strip.views.len() as f64) as usize;
@@ -1126,7 +1422,15 @@ impl Tileception {
             }
             return;
         }
-        if !self.is_locked() && self.power_menu.is_none() && self.tray.open {
+        // The password prompt and the area picker take the wheel from what is under them.
+        if !self.is_locked() && (self.password_prompt.is_some() || self.shot.is_some()) {
+            return;
+        }
+        let point = tileception_core::Point::new(self.pointer.x, self.pointer.y);
+        let card = !(self.launcher.open && !self.launcher.home && self.launcher_takes(point))
+            && self.bar_card_at(point)
+            && self.bar_takes(point);
+        if !self.is_locked() && self.power_menu.is_none() && (self.tray.open || card) {
             let notches = event
                 .amount_v120(Axis::Vertical)
                 .map(|v120| v120 / 120.0)
@@ -1148,10 +1452,7 @@ impl Tileception {
                 return;
             }
         }
-        if self.launcher.open
-            && !self.is_locked()
-            && self.launcher_takes(tileception_core::Point::new(self.pointer.x, self.pointer.y))
-        {
+        if self.launcher.open && !self.is_locked() && !self.dashboard_has_pointer() && self.launcher_takes(point) {
             if let Some(value) = event.amount(Axis::Vertical).or_else(|| event.amount_v120(Axis::Vertical))
                 && value != 0.0
             {
@@ -1159,18 +1460,14 @@ impl Tileception {
             }
             return;
         }
-        if !self.is_locked() && self.doctor_contains(tileception_core::Point::new(self.pointer.x, self.pointer.y)) {
+        if !self.is_locked() && self.doctor_contains(point) {
             let amount = event.amount(Axis::Vertical).or_else(|| event.amount_v120(Axis::Vertical)).unwrap_or(0.0);
             if amount != 0.0 {
                 self.doctor_scroll(if amount > 0.0 { 1.0 } else { -1.0 });
             }
             return;
         }
-        if !self.is_locked()
-            && self.notifications.open
-            && self.notifications_contain(tileception_core::Point::new(self.pointer.x, self.pointer.y))
-        {
-            let point = tileception_core::Point::new(self.pointer.x, self.pointer.y);
+        if !self.is_locked() && self.notifications.open && self.notifications_contain(point) {
             let discrete = event.amount_v120(Axis::Vertical).is_some() && event.source() == AxisSource::Wheel;
             let amount = event.amount(Axis::Vertical).or_else(|| event.amount_v120(Axis::Vertical)).unwrap_or(0.0);
             if amount != 0.0 && self.controls_scroll(point, amount, discrete) {
@@ -1181,7 +1478,7 @@ impl Tileception {
             }
             return;
         }
-        if !self.is_locked() && self.bar_takes(tileception_core::Point::new(self.pointer.x, self.pointer.y)) {
+        if !self.is_locked() && self.bar_takes(point) {
             // In notches: a wheel step is one, smooth scrolling adds up to one.
             let notches = event
                 .amount_v120(Axis::Vertical)
@@ -1234,13 +1531,23 @@ impl Tileception {
                 frame = frame.stop(Axis::Vertical);
             }
         }
+        if !self.is_locked() && self.dashboard_has_pointer() {
+            self.dashboard_pointer_axis(frame);
+            return;
+        }
         pointer.axis(self, frame);
         pointer.frame(self);
     }
 
     /// Runs a binding like `Super+WheelUp`. Returns whether the scroll was
-    /// taken: scrolling with a bound modifier never reaches the client.
+    /// taken: scrolling along an axis with a binding for the held modifiers
+    /// never reaches the client, but the other axis still does, so binding
+    /// `Shift+WheelDown` leaves a tilt wheel's Shift scrolling alone.
     fn wheel_binding(&mut self, event: &AxisInput) -> bool {
+        // A game's scrolling is its own, with Super held too.
+        if self.game_has_pointer() {
+            return false;
+        }
         let keyboard = self.seat.get_keyboard().expect("seat has a keyboard");
         let mut held = Mods::from_state(&keyboard.modifier_state());
         if held == Mods::default() {
@@ -1251,8 +1558,26 @@ impl Tileception {
             held.logo = true;
         }
         let bound = |keysym| self.config.lookup(held, keysym).is_some();
-        if ![WHEEL_UP, WHEEL_DOWN, WHEEL_LEFT, WHEEL_RIGHT].into_iter().any(bound) {
+        let vertical = bound(WHEEL_UP) || bound(WHEEL_DOWN);
+        let horizontal = bound(WHEEL_LEFT) || bound(WHEEL_RIGHT);
+        if !vertical && !horizontal {
             return false;
+        }
+        let moves = |axis| event.amount(axis).or_else(|| event.amount_v120(axis)).is_some_and(|value| value != 0.0);
+        let (taken_horizontal, taken_vertical) =
+            (horizontal && moves(Axis::Horizontal), vertical && moves(Axis::Vertical));
+        if !taken_horizontal && !taken_vertical {
+            return false;
+        }
+        // The axis without a binding scrolls the client as usual.
+        if moves(Axis::Horizontal) != taken_horizontal || moves(Axis::Vertical) != taken_vertical {
+            self.deliver_axis(&AxisInput {
+                horizontal: event.horizontal.filter(|_| !taken_horizontal),
+                horizontal_v120: event.horizontal_v120.filter(|_| !taken_horizontal),
+                vertical: event.vertical.filter(|_| !taken_vertical),
+                vertical_v120: event.vertical_v120.filter(|_| !taken_vertical),
+                ..*event
+            });
         }
         // A binding acts where the pointer is, as a click there would.
         self.activate_area_under_pointer();
@@ -1267,8 +1592,12 @@ impl Tileception {
                 .map(|v120| v120 / 120.0)
                 .unwrap_or_else(|| event.amount(axis).unwrap_or(0.0) / 50.0)
         };
-        self.wheel_accum.0 += notch(Axis::Horizontal);
-        self.wheel_accum.1 += notch(Axis::Vertical);
+        if taken_horizontal {
+            self.wheel_accum.0 += notch(Axis::Horizontal);
+        }
+        if taken_vertical {
+            self.wheel_accum.1 += notch(Axis::Vertical);
+        }
         let mut keys = Vec::new();
         while self.wheel_accum.1 <= -1.0 {
             self.wheel_accum.1 += 1.0;
@@ -1386,8 +1715,21 @@ impl Tileception {
             .map(|(hit_surface, loc)| (hit_surface, pos - (local - loc.to_f64())))
     }
 
+    /// Whether a floating window is drawn over this point. Dividers and tab
+    /// strips under it are out of reach: the click belongs to the window.
+    pub(crate) fn float_covers(&self, point: tileception_core::Point) -> bool {
+        self.drawn_windows(self.now())
+            .iter()
+            .any(|drawn| drawn.role == tileception_core::WindowRole::Floating && drawn.content.contains(point))
+    }
+
     /// The split boundary under a point, if any, for dragging gaps.
     pub(crate) fn gap_at(&self, pos: Point<f64, Logical>) -> Option<GapDrag> {
+        let point = tileception_core::Point::new(pos.x, pos.y);
+        // A floating window of the area beside may reach over this one.
+        if self.float_covers(point) || self.float_area_at(point).is_some() {
+            return None;
+        }
         let view = self.world.target_view();
         let tree = self.world.tree();
         let reach = self.world.settings.gap / 2.0 + 4.0;
@@ -1427,6 +1769,7 @@ pub(crate) struct ClientMotion {
 }
 
 /// One scroll step, from a local pointer or from another machine.
+#[derive(Clone, Copy)]
 pub(crate) struct AxisInput {
     pub source: AxisSource,
     pub time: u32,

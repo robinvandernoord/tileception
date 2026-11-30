@@ -3,24 +3,27 @@
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
     backend::{allocator::dmabuf::Dmabuf, renderer::ImportDma},
-    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_drm_syncobj, delegate_primary_selection,
-    delegate_seat, delegate_shm, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_data_device, delegate_dmabuf, delegate_drm_syncobj, delegate_primary_selection, delegate_seat,
+    delegate_xdg_decoration, delegate_xdg_dialog, delegate_xdg_foreign, delegate_xdg_shell,
     desktop::{PopupKind, find_popup_root_surface, get_popup_toplevel_coords},
     input::{Seat, SeatHandler, SeatState, pointer::CursorImageStatus},
     reexports::{
         calloop::Interest,
         wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
         wayland_server::{
-            Client, Resource,
-            protocol::{wl_buffer, wl_seat, wl_surface::WlSurface},
+            Client, Resource, delegate_dispatch, delegate_global_dispatch,
+            protocol::{
+                wl_buffer, wl_callback, wl_compositor, wl_seat, wl_subcompositor, wl_subsurface, wl_surface::WlSurface,
+            },
         },
     },
     utils::{Rectangle, Serial},
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
-            add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SubsurfaceUserData,
+            SurfaceAttributes, SurfaceUserData, add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface,
+            with_states,
         },
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
         drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState},
@@ -34,9 +37,10 @@ use smithay::{
         },
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            decoration::XdgDecorationHandler,
+            decoration::XdgDecorationHandler, dialog::XdgDialogHandler,
         },
         shm::{ShmHandler, ShmState},
+        xdg_foreign::{XdgForeignHandler, XdgForeignState},
     },
 };
 
@@ -63,6 +67,7 @@ impl CompositorHandler for Tileception {
         let scale = self.scale;
         with_states(surface, |states| crate::scale::send_scale_state(surface, states, scale));
         add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+            crate::frame_timing::note_superseding_commit(surface);
             let mut acquire = None;
             let dmabuf = with_states(surface, |data| {
                 acquire.clone_from(&data.cached_state.get::<DrmSyncobjCachedState>().pending().acquire_point);
@@ -110,6 +115,8 @@ impl CompositorHandler for Tileception {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        crate::frame_timing::apply_superseded_feedback(surface);
+        self.track_fifo_barrier(surface);
         if let Some(area) = self.area_for_surface(surface)
             && self.context_area().as_ref() != Some(&area)
         {
@@ -117,6 +124,9 @@ impl CompositorHandler for Tileception {
             return;
         }
         on_commit_buffer_handler::<Self>(surface);
+        if self.dashboard_commit(surface) {
+            return;
+        }
         // Shown in the next frame, not whenever the screen is next polled.
         self.schedule_render();
         // Not before the surface has drawn: foot crashes on an enter before
@@ -151,7 +161,7 @@ impl CompositorHandler for Tileception {
                     // Placed where its parent is shown, once it has drawn.
                 } else if self.world.float_needs_size(window_id) && geo.size.w > 0 && geo.size.h > 0 {
                     // A new floating window has drawn at the size it wants.
-                    self.world.size_float(window_id, geo.size.w as f64, geo.size.h as f64);
+                    self.size_float(window_id, geo.size.w as f64, geo.size.h as f64);
                     self.apply_layout();
                 } else if let Some(rect) = self.world.float_rect(window_id) {
                     // A floating window that grew past its rectangle (a dialog
@@ -161,7 +171,10 @@ impl CompositorHandler for Tileception {
                     let resizing = self.resize_drag.is_some_and(|drag| drag.window == window_id);
                     // Fullscreen is the screen's size, not the window's own.
                     let fullscreen = self.fullscreen == Some(window_id);
-                    if !resizing && !fullscreen && (width > rect.w + 0.5 || height > rect.h + 0.5) {
+                    // Settings draws at the size it is given; a frame drawn
+                    // before a refit must not undo it.
+                    let settings = self.is_settings_window(window_id);
+                    if !resizing && !fullscreen && !settings && (width > rect.w + 0.5 || height > rect.h + 0.5) {
                         self.world.grow_float(window_id, width, height);
                         self.apply_layout();
                     }
@@ -180,7 +193,9 @@ impl CompositorHandler for Tileception {
 }
 
 impl BufferHandler for Tileception {
-    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+    fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
+        self.dashboard_buffer_destroyed(buffer);
+    }
 }
 
 impl ShmHandler for Tileception {
@@ -189,8 +204,15 @@ impl ShmHandler for Tileception {
     }
 }
 
-delegate_compositor!(Tileception);
-delegate_shm!(Tileception);
+// Blur tracks the number of wl_region operations before Smithay copies a region.
+delegate_global_dispatch!(Tileception: [wl_compositor::WlCompositor: ()] => CompositorState);
+delegate_global_dispatch!(Tileception: [wl_subcompositor::WlSubcompositor: ()] => CompositorState);
+delegate_dispatch!(Tileception: [wl_compositor::WlCompositor: ()] => CompositorState);
+delegate_dispatch!(Tileception: [WlSurface: SurfaceUserData] => CompositorState);
+delegate_dispatch!(Tileception: [wl_callback::WlCallback: ()] => CompositorState);
+delegate_dispatch!(Tileception: [wl_subcompositor::WlSubcompositor: ()] => CompositorState);
+delegate_dispatch!(Tileception: [wl_subsurface::WlSubsurface: SubsurfaceUserData] => CompositorState);
+// wl_shm is dispatched in dashboard_shm, which limits the dashboard's clients.
 
 /// Programs name a pointer shape (cursor-shape-v1) and Tileception draws it
 /// from its own theme; tablets have no pointer images of their own here.
@@ -206,7 +228,11 @@ impl SeatHandler for Tileception {
         &mut self.seat_state
     }
 
-    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+    fn cursor_image(&mut self, seat: &Seat<Self>, image: CursorImageStatus) {
+        // Dashboard plugins draw inside their frames, not the pointer.
+        if self.is_dashboard_seat(seat) {
+            return;
+        }
         self.cursor_status = image;
     }
 
@@ -218,6 +244,12 @@ impl SeatHandler for Tileception {
             .and_then(|surface| display_handle.get_client(surface.id()).ok());
         set_data_device_focus(display_handle, seat, client.clone());
         set_primary_focus(display_handle, seat, client);
+    }
+
+    fn led_state_changed(&mut self, seat: &Seat<Self>, led_state: smithay::input::keyboard::LedState) {
+        if *seat == self.seat {
+            self.update_lock_lights(led_state);
+        }
     }
 }
 
@@ -252,14 +284,10 @@ impl SelectionHandler for Tileception {
             return;
         }
         if let Some(clip) = clip {
-            clip.send(fd);
+            self.serve_clip(clip, &mime_type, fd);
             return;
         }
-        if let Some(xwm) = self.xwm.as_mut()
-            && let Err(err) = xwm.send_selection(ty, mime_type, fd, self.loop_handle.clone())
-        {
-            tracing::warn!("could not paste from X11: {err:?}");
-        }
+        self.send_x11_selection(ty, mime_type, fd);
     }
 }
 
@@ -390,6 +418,12 @@ impl XdgShellHandler for Tileception {
         self.remove_window(surface.wl_surface());
     }
 
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(window_id) = self.window_id(surface.wl_surface()) {
+            self.window_parent_changed(window_id);
+        }
+    }
+
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
         self.unconstrain_popup(&surface);
         if let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(surface.clone()))
@@ -418,13 +452,20 @@ impl XdgShellHandler for Tileception {
         }
     }
 
-    /// Tiles already fill their space, so maximizing changes nothing. Not
-    /// before the first commit: smithay's default configures right away, and
-    /// a window configured early is never placed (KeePassXC asks this way).
+    /// The maximize button frames the window on its own; pressing it again
+    /// goes back. The window is never told it is maximized, so the button
+    /// keeps asking to maximize and works as a toggle. Not before the first
+    /// commit: smithay's default configures right away, and a window
+    /// configured early is never placed (KeePassXC asks this way).
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        if surface.is_initial_configure_sent() {
-            surface.send_configure();
+        if !surface.is_initial_configure_sent() {
+            return;
         }
+        if let Some(window_id) = self.window_id(surface.wl_surface()) {
+            self.maximize_window(window_id);
+        }
+        // The protocol wants an answer even when the size stays the same.
+        surface.send_configure();
     }
 
     /// A menu takes the keyboard and pointer until it is dismissed, so a click
@@ -522,6 +563,31 @@ impl XdgShellHandler for Tileception {
 
 delegate_xdg_shell!(Tileception);
 
+// A program hands another one a handle to its window, so that the other's
+// window can be a dialog of it: the desktop portal's file chooser, for one.
+impl XdgForeignHandler for Tileception {
+    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
+        &mut self.xdg_foreign_state
+    }
+}
+
+delegate_xdg_foreign!(Tileception);
+
+impl XdgDialogHandler for Tileception {
+    fn modal_changed(&mut self, toplevel: ToplevelSurface, _is_modal: bool) {
+        // The dialog takes the focus from its parent, or gives it up.
+        if let Some(area) = self.area_for_surface(toplevel.wl_surface())
+            && self.context_area().as_ref() != Some(&area)
+        {
+            self.with_area(&area, Self::apply_layout);
+            return;
+        }
+        self.apply_layout();
+    }
+}
+
+delegate_xdg_dialog!(Tileception);
+
 impl Tileception {
     /// Keeps popups inside the screen, relative to their window's place on it.
     fn unconstrain_popup(&mut self, popup: &PopupSurface) {
@@ -546,7 +612,8 @@ impl Tileception {
         else {
             return;
         };
-        let screen = self.world.screen();
+        // A floating window's menus may reach over the areas beside its own.
+        let screen = self.world.room_for(drawn.role);
         let mut target = Rectangle::new(
             (
                 ((screen.x - drawn.origin.x) / drawn.scale.0).floor() as i32,
@@ -588,16 +655,41 @@ impl DmabufHandler for Tileception {
     }
 
     fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        // A dashboard plugin's buffers are limited in size and number
+        // before anything is imported for them, as its shm buffers are.
+        let dashboard = notifier.client().and_then(|client| crate::dashboard_shm::shared_of(&client));
+        if let Some(shared) = &dashboard {
+            let size = smithay::backend::allocator::Buffer::size(&dmabuf);
+            let largest = crate::dashboard_surface::LARGEST_BUFFER;
+            if size.w > largest || size.h > largest {
+                return notifier.invalid_dimensions();
+            }
+            if !shared.lock().is_ok_and(|mut counted| counted.shared.buffer().is_ok()) {
+                tracing::warn!("a dashboard plugin has too many buffers; its dmabuf is refused");
+                return notifier.failed();
+            }
+        }
         let renderer = match (self.udev.as_mut(), self.headless.as_mut()) {
             (Some(udev), _) => Some(&mut udev.renderer),
             (None, Some(headless)) => Some(&mut headless.renderer),
             _ => None,
         };
         let imported = renderer.is_some_and(|gles| gles.import_dmabuf(&dmabuf, None).is_ok());
-        if imported {
-            let _ = notifier.successful::<Tileception>();
+        let buffer = if imported {
+            notifier.successful::<Tileception>().ok()
         } else {
             notifier.failed();
+            None
+        };
+        match (dashboard, buffer) {
+            (Some(shared), Some(buffer)) => self.dashboard_dmabuf(&buffer, shared),
+            // Counted above, and never made.
+            (Some(shared), None) => {
+                if let Ok(mut counted) = shared.lock() {
+                    counted.shared.buffer_destroyed();
+                }
+            }
+            _ => {}
         }
     }
 }

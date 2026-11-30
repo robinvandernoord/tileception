@@ -71,13 +71,15 @@ if [ -n "$cargo_target" ]; then
     export "CARGO_TARGET_${target_env}_LINKER=$DEB_HOST_GNU_TYPE-gcc"
     export PKG_CONFIG_ALLOW_CROSS=1
     export PKG_CONFIG_LIBDIR="/usr/lib/$DEB_HOST_MULTIARCH/pkgconfig:/usr/share/pkgconfig"
-    cargo build --locked --profile dist -p tileception --target "$cargo_target"
+    cargo build --locked --profile dist -p tileception -p tileception-updates --target "$cargo_target"
     scripts/build-clipboard-helper.sh --package --target "$cargo_target"
     built="$target_dir/$cargo_target/dist/tileception"
+    built_updates_helper="$target_dir/$cargo_target/dist/tileception-updates-helper"
 else
-    cargo build --locked --profile dist -p tileception
+    cargo build --locked --profile dist -p tileception -p tileception-updates
     scripts/build-clipboard-helper.sh --package
     built="$target_dir/dist/tileception"
+    built_updates_helper="$target_dir/dist/tileception-updates-helper"
 fi
 
 out="${DEB_OUT:-$target_dir/deb}"
@@ -101,20 +103,38 @@ sed "s|@BINDIR@|/usr/bin|g" resources/tileception.desktop.in \
     > "$root/usr/share/wayland-sessions/tileception.desktop"
 chmod 644 "$root/usr/share/wayland-sessions/tileception.desktop"
 # The badge slick-greeter (Mint's login screen) shows for the session.
-mkdir -p "$root/usr/share/slick-greeter/badges"
-scripts/session-badge.sh > "$root/usr/share/slick-greeter/badges/tileception.svg"
-chmod 644 "$root/usr/share/slick-greeter/badges/tileception.svg"
+install -D -m 644 resources/session-badge.svg "$root/usr/share/slick-greeter/badges/tileception.svg"
+# Fastfetch's logo, and its config for Tileception sessions (tileception-session
+# adds that directory to XDG_CONFIG_DIRS).
+install -D -m 644 resources/fastfetch/logo "$root/usr/share/fastfetch/logos/tileception"
+install -D -m 644 resources/fastfetch/config.jsonc \
+    "$root/usr/share/tileception/xdg/fastfetch/config.jsonc"
 install -D -m 644 resources/tileception-portals.conf \
     "$root/usr/share/xdg-desktop-portal/tileception-portals.conf"
 install -D -m 644 resources/tileception.portal \
     "$root/usr/share/xdg-desktop-portal/portals/tileception.portal"
+# xdg-desktop-portal-wlr reads settings named after the desktop only from
+# /etc/xdg (and ~/.config), not from XDG_CONFIG_DIRS.
+install -D -m 644 resources/xdg-desktop-portal-wlr.conf "$root/etc/xdg/xdg-desktop-portal-wlr/Tileception"
 install -D -m 644 crates/tileception-auth/pam/tileception "$root/etc/pam.d/tileception"
 install -D -m 644 resources/greeter.toml "$root/etc/tileception/greeter.toml"
 # Suspending until a set time: the unit sets the wake-up alarm, polkit lets
 # the person at the computer start it.
 install -D -m 644 "resources/tileception-wake@.service" "$root/usr/lib/systemd/system/tileception-wake@.service"
 install -D -m 644 resources/tileception-wake.rules "$root/usr/share/polkit-1/rules.d/40-tileception-wake.rules"
+# The update manager's helper, which pkexec runs as root, and the polkit
+# policy that names its path.
+install -D -m 755 "$built_updates_helper" "$root/usr/libexec/tileception-updates-helper"
+"${binutils_prefix}strip" --strip-unneeded "$root/usr/libexec/tileception-updates-helper"
+install -D -m 644 resources/org.tileception.updates.policy \
+    "$root/usr/share/polkit-1/actions/org.tileception.updates.policy"
+# `tileception greeter set` writes the login screen's settings through
+# pkexec; this policy gives its password prompt a message of its own.
+install -D -m 644 resources/org.tileception.greeter.policy \
+    "$root/usr/share/polkit-1/actions/org.tileception.greeter.policy"
 install -D -m 644 resources/org.tileception.Greeter.xml "$root/usr/share/dbus-1/interfaces/org.tileception.Greeter.xml"
+install -D -m 644 resources/protocols/tileception-dashboard-v1.xml \
+    "$root/usr/share/tileception/protocols/tileception-dashboard-v1.xml"
 mkdir -p "$root/usr/share/accountsservice/interfaces"
 ln -s ../../dbus-1/interfaces/org.tileception.Greeter.xml \
     "$root/usr/share/accountsservice/interfaces/org.tileception.Greeter.xml"
@@ -151,7 +171,9 @@ mkdir "$shlibs_dir/debian"
 printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "$package" "$package" > "$shlibs_dir/debian/control"
 abs_bin=$(realpath "$bin")
 abs_helper=$(realpath "$root/usr/bin/tileception-clip-persist")
-shlibs=$(cd "$shlibs_dir" && dpkg-shlibdeps -O "$abs_bin" "$abs_helper" | sed -n 's/^shlibs:Depends=//p')
+abs_updates_helper=$(realpath "$root/usr/libexec/tileception-updates-helper")
+shlibs=$(cd "$shlibs_dir" && dpkg-shlibdeps -O "$abs_bin" "$abs_helper" "$abs_updates_helper" \
+    | sed -n 's/^shlibs:Depends=//p')
 
 # Companion programs, from deps/debian.txt: Xwayland is required, the rest of
 # the runtime group is recommended (apt installs it by default) and the
@@ -191,7 +213,8 @@ Description: zoomable, nesting tiling Wayland compositor
  session on DRM/KMS, arranges X11 programs through Xwayland, and has a
  built-in launcher, notification centre, lock screen and power menu.
 EOF
-printf '%s\n' /etc/pam.d/tileception /etc/tileception/greeter.toml > "$root/DEBIAN/conffiles"
+printf '%s\n' /etc/pam.d/tileception /etc/tileception/greeter.toml /etc/xdg/xdg-desktop-portal-wlr/Tileception \
+    > "$root/DEBIAN/conffiles"
 
 # The greeter remembers the last login in a directory greetd's user owns, made
 # when greetd is there (install-greeter.sh's step, for a later greetd).

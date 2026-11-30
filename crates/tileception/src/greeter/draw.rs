@@ -4,13 +4,13 @@
 use smithay::backend::renderer::{element::memory::MemoryRenderBuffer, gles::GlesRenderer};
 use tileception_core::{Point, Rect};
 
-use super::{Action, Auth, Greeter, settings::Panel, settings::WallpaperFallback};
+use super::{Action, Auth, Greeter, access::Aid, rain, settings::Panel, settings::WallpaperFallback};
 use crate::{
     Tileception,
     render::OutputElement,
     shapes::Shape,
     theme::Colour,
-    ui::{Align, Painter, Style, ease_out, glyph},
+    ui::{Align, Painter, Style, ago, ease_out, glyph},
 };
 
 /// The bar along the top.
@@ -20,16 +20,36 @@ const TAB_H: f64 = 30.0;
 const TAB_MIN: f64 = 120.0;
 const TAB_ARROW: f64 = 24.0;
 const ROW_H: f64 = 38.0;
+/// A notification on the lock screen: two lines.
+const AWAY_ROW_H: f64 = 52.0;
 const PILL_H: f64 = 26.0;
 const AVATAR: f64 = 92.0;
 const FIELD_H: f64 = 48.0;
 const PALETTE_ROWS: usize = 8;
+/// Locked with rain: the login card's margins and its smaller avatar, which
+/// sits beside the name.
+const CARD_PAD: f64 = 32.0;
+const CARD_AVATAR: f64 = 64.0;
+/// Locked with rain: the away strip's margin, and how many notifications it
+/// lists at most under their count.
+const STRIP_PAD: f64 = 8.0;
+const STRIP_ROWS: usize = 3;
+/// The play or pause button in the away strip.
+const PLAYER_W: f64 = 116.0;
+/// With people as tiles: the selected person's share of the login panel,
+/// and how short the others' tiles in the stack beside it may get before
+/// fewer of them are shown.
+const CARD_MAIN: f64 = 0.62;
+const CARD_MIN: f64 = 110.0;
 /// How long the field shakes after a wrong password, in seconds.
 const SHAKE: f64 = 0.45;
 /// How long a change of person takes to crossfade, in seconds.
 const CROSSFADE: f64 = 0.3;
-/// Tileception's logo, made by `scripts/session-badge.sh`; shown for its
-/// sessions when no other login screen's badge is installed.
+/// How long the rain stays the danger colour after a wrong password, in seconds.
+const RAIN_ALARM: f64 = 0.9;
+/// Tileception's logo, the website's favicon at twice the size with rounded
+/// corners; shown for its sessions when no other login screen's badge is
+/// installed.
 const TILECEPTION_BADGE: &[u8] = include_bytes!("../../../../resources/session-badge.svg");
 
 /// What a click on a rectangle does.
@@ -39,6 +59,8 @@ pub enum Target {
     Session(usize),
     Submit,
     Run(Action),
+    /// A switch of the accessibility panel, by its row.
+    Aid(usize),
     Launcher,
     /// The keyboard layout in the bar, when there are several.
     Layout,
@@ -56,6 +78,9 @@ struct LoginLayout {
     field: Rect,
     submit: Rect,
     hint: Rect,
+    /// Locked with rain: the card's avatar beside the name, which reads from
+    /// the left, and a lock in the corner where the locked tab would be.
+    compact: Option<Rect>,
 }
 
 struct PaletteLayout {
@@ -76,14 +101,20 @@ struct Scene {
     /// Arrows at the ends of a tab strip too long to show at once, each
     /// with the person it moves to (none at the end) and whether it points left.
     tab_arrows: Vec<(Rect, Option<usize>, bool)>,
+    /// With people as tiles: each shown person's tile, by person.
+    cards: Vec<(usize, Rect)>,
     login: Option<LoginLayout>,
     /// Session rows, by session.
     rows: Vec<(usize, Rect)>,
     power: Vec<(Action, Rect)>,
+    /// The accessibility panel's switches, by row.
+    aids: Vec<(usize, Rect)>,
     /// Locked: the one tab, saying whose session it is.
     locked_tab: Option<Rect>,
-    /// Locked: what happened while away, and play or pause.
+    /// Locked: what happened while away, the notifications it may show
+    /// (newest first), and play or pause.
     away: Option<Rect>,
+    away_rows: Vec<Rect>,
     media: Option<Rect>,
     palette: Option<PaletteLayout>,
 }
@@ -127,22 +158,39 @@ impl Tileception {
             panels: panels.clone(),
             tabs: Vec::new(),
             tab_arrows: Vec::new(),
+            cards: Vec::new(),
             login: None,
             rows: Vec::new(),
             power: Vec::new(),
+            aids: Vec::new(),
             locked_tab: None,
             away: None,
+            away_rows: Vec::new(),
             media: None,
             palette: None,
         };
         let Some(greeter) = self.greeter.as_deref() else { return scene };
 
-        if let Some(login) = panel_rect(&panels, Panel::Login) {
+        if let Some(login) = panel_rect(&panels, Panel::Login)
+            && greeter.rain_clock()
+        {
+            scene.login = Some(self.card_login(login));
+        } else if let Some(login) = panel_rect(&panels, Panel::Login) {
             // One person needs no tabs; someone not listed is in the launcher then.
             let mut top = login.y + 14.0;
+            // Where the name and field go: the panel, or the selected person's tile.
+            let mut area = login;
             if greeter.locked() {
                 scene.locked_tab = Some(Rect::new(login.x + 6.0, login.y + 6.0, (login.w - 12.0).min(260.0), TAB_H));
                 top = login.y + 6.0 + TAB_H + 10.0;
+            } else if greeter.cards() {
+                let gap = self.config.file.general.gap.clamp(4.0, 32.0);
+                for (person, card) in card_tiles(login, gap, greeter.people(), greeter.user) {
+                    if person == greeter.user {
+                        area = card;
+                    }
+                    scene.cards.push((person, card));
+                }
             } else if greeter.accounts.len() > 1 {
                 let strip = Rect::new(login.x + 6.0, login.y + 6.0, login.w - 12.0, TAB_H);
                 let plus = 34.0;
@@ -176,30 +224,62 @@ impl Tileception {
                 scene.tabs.push((account_count, Rect::new(strip.right() - plus, strip.y, plus, strip.h)));
                 top = strip.bottom() + 10.0;
             }
-            let column_h = AVATAR + 14.0 + 30.0 + 22.0 + 22.0 + FIELD_H + 12.0 + 24.0;
-            let room = login.bottom() - top;
+            // Larger text needs taller lines.
+            let font_size = f64::from(self.theme.font_size);
+            let (name_h, sub_h) = ((font_size * 1.7 * 1.35).max(30.0), (font_size * 1.7).max(22.0));
+            let column_h = AVATAR + 14.0 + name_h + sub_h + 22.0 + FIELD_H + 12.0 + 24.0;
+            let room = area.bottom() - top;
             let avatar_top = top + ((room - column_h) / 2.0).max(0.0);
-            let center_x = login.x + login.w / 2.0;
+            let center_x = area.x + area.w / 2.0;
             let avatar = Rect::new(center_x - AVATAR / 2.0, avatar_top, AVATAR, AVATAR);
-            let name = Rect::new(login.x + 16.0, avatar.bottom() + 14.0, login.w - 32.0, 30.0);
-            let sub = Rect::new(name.x, name.bottom(), name.w, 22.0);
-            let field_width = (login.w - 48.0).clamp(1.0, 360.0);
+            let name = Rect::new(area.x + 16.0, avatar.bottom() + 14.0, area.w - 32.0, name_h);
+            let sub = Rect::new(name.x, name.bottom(), name.w, sub_h);
+            let field_width = (area.w - 48.0).clamp(1.0, 360.0);
             let field = Rect::new(center_x - field_width / 2.0, sub.bottom() + 22.0, field_width, FIELD_H);
             let submit = Rect::new(field.right() - 40.0, field.y + 8.0, 32.0, 32.0);
-            let hint = Rect::new(login.x + 16.0, field.bottom() + 12.0, login.w - 32.0, 24.0);
-            scene.login = Some(LoginLayout { avatar, name, sub, field, submit, hint });
+            let hint = Rect::new(area.x + 16.0, field.bottom() + 12.0, area.w - 32.0, 24.0);
+            scene.login = Some(LoginLayout { avatar, name, sub, field, submit, hint, compact: None });
         }
 
         if let Some(session) = panel_rect(&panels, Panel::Session)
+            && greeter.rain_clock()
+        {
+            let (count, rows, media) = self.away_strip(greeter);
+            let summary = strip_summary(session, rows);
+            if count > 0 {
+                scene.away = Some(summary);
+            }
+            for row in 0..rows {
+                let top = summary.bottom() + 6.0 + row as f64 * (AWAY_ROW_H + 6.0);
+                scene.away_rows.push(Rect::new(summary.x, top, summary.w, AWAY_ROW_H));
+            }
+            if media {
+                let width = PLAYER_W.min(summary.w);
+                scene.media = Some(Rect::new(summary.right() - width, summary.y + 4.0, width, ROW_H - 8.0));
+            }
+        } else if let Some(session) = panel_rect(&panels, Panel::Session)
             && greeter.locked()
         {
             let inner = body(session);
             let mut top = inner.y;
+            let media = greeter.file.lock.show_media && self.media.snapshot.media.active().is_some();
             if greeter.file.lock.show_notification_count {
                 scene.away = Some(Rect::new(inner.x, inner.y, inner.w, ROW_H + 8.0));
                 top += ROW_H + 20.0;
+                // As many as fit above the player.
+                let bottom = inner.bottom() - if media { 64.0 + 12.0 } else { 0.0 };
+                for _ in self.lock_screen_notifications().1 {
+                    if top + AWAY_ROW_H > bottom {
+                        break;
+                    }
+                    scene.away_rows.push(Rect::new(inner.x, top, inner.w, AWAY_ROW_H));
+                    top += AWAY_ROW_H + 6.0;
+                }
+                if !scene.away_rows.is_empty() {
+                    top += 6.0;
+                }
             }
-            if greeter.file.lock.show_media && self.media.snapshot.media.active().is_some() {
+            if media {
                 let player = Rect::new(inner.x, top, inner.w, 64.0);
                 scene.media = Some(Rect::new(player.right() - 48.0, player.y + 14.0, 36.0, 36.0));
             }
@@ -216,6 +296,14 @@ impl Tileception {
             let first = (chosen + 1).saturating_sub(fits);
             for (row, index) in (first..greeter.sessions.len()).take(fits).enumerate() {
                 scene.rows.push((index, Rect::new(inner.x, inner.y + row as f64 * (ROW_H + 4.0), inner.w, ROW_H)));
+            }
+        }
+
+        if let Some(panel) = panel_rect(&panels, Panel::Accessibility) {
+            let inner = body(panel);
+            let fits = ((inner.h + 4.0) / (ROW_H + 4.0)).floor().max(0.0) as usize;
+            for row in 0..Aid::ALL.len().min(fits) {
+                scene.aids.push((row, Rect::new(inner.x, inner.y + row as f64 * (ROW_H + 4.0), inner.w, ROW_H)));
             }
         }
 
@@ -260,6 +348,8 @@ impl Tileception {
         if let Some(login) = &scene.login {
             out.push((login.submit, Target::Submit));
         }
+        out.extend(scene.cards.iter().map(|(person, rect)| (*rect, Target::Person(*person))));
+        out.extend(scene.aids.iter().map(|(row, rect)| (*rect, Target::Aid(*row))));
         out.extend(scene.rows.iter().map(|(session, rect)| (*rect, Target::Session(*session))));
         out.extend(scene.power.iter().map(|(action, rect)| (*rect, Target::Run(*action))));
         out.extend(scene.media.map(|rect| (rect, Target::Run(Action::Media))));
@@ -293,17 +383,28 @@ impl Tileception {
         self.greeter_draw_bar(&mut painter, greeter, &scene);
         for (panel, rect) in &scene.panels {
             let focused = greeter.focus == *panel && greeter.palette.is_none();
-            draw_frame(&mut painter, *rect, focused, accent);
+            // People as tiles stand on their own, without the panel around them.
+            if *panel != Panel::Login || scene.cards.is_empty() {
+                // Over rain, a little of it shows through.
+                let fill = if greeter.rain_clock() { 0.9 } else { 0.985 };
+                frame(&mut painter, *rect, focused, accent, fill);
+            }
             match panel {
                 Panel::Login => self.greeter_draw_login(&mut painter, greeter, &scene, accent),
                 Panel::Clock => self.greeter_draw_clock(&mut painter, greeter, *rect, focused, accent),
                 Panel::Motd => {
                     greeter_draw_motd(&mut painter, &self.theme, greeter, *rect, focused.then_some(accent.0))
                 }
+                Panel::Session if greeter.rain_clock() => {
+                    self.greeter_draw_away_strip(&mut painter, &scene, *rect, accent)
+                }
                 Panel::Session if greeter.locked() => {
                     self.greeter_draw_away(&mut painter, greeter, &scene, *rect, focused, accent)
                 }
                 Panel::Session => self.greeter_draw_sessions(&mut painter, greeter, &scene, *rect, focused, accent),
+                Panel::Accessibility => {
+                    self.greeter_draw_accessibility(&mut painter, greeter, &scene, *rect, focused, accent)
+                }
             }
         }
         if let Some(palette) = &scene.palette {
@@ -317,11 +418,11 @@ impl Tileception {
     /// per-user looks off, the `[theme]` wallpaper.
     fn greeter_draw_backdrop(&self, painter: &mut Painter, greeter: &Greeter, screen: Rect, accent: (Colour, Colour)) {
         let theme = &self.theme;
-        let fallback = match greeter.file.per_user.wallpaper_fallback {
-            WallpaperFallback::Generated if !greeter.file.per_user.wallpaper => WallpaperFallback::System,
-            other => other,
-        };
+        let fallback = wallpaper_fallback(greeter);
         painter.fill(screen, theme.background, 0.0);
+        if greeter.aid_on(Aid::HighContrast) {
+            return;
+        }
         match fallback {
             WallpaperFallback::Generated => {
                 // A soft wash of the person's accent, brightest in two corners.
@@ -341,21 +442,23 @@ impl Tileception {
                 painter.shape(corner(screen.right() - screen.w * 0.1, screen.y + screen.h * 0.18), glow(accent.1));
             }
             WallpaperFallback::System => {
-                if let Some(wallpaper) = &self.wallpaper {
+                if let Some(wallpaper) = &self.wallpaper.picture {
                     painter.image(&wallpaper.buffer, (screen.x, screen.y));
                     painter.fill(screen, Colour([0.0, 0.0, 0.0, 0.35]), 0.0);
                 }
             }
             WallpaperFallback::Flat => {}
+            WallpaperFallback::Rain => self.greeter_draw_rain(painter, greeter, screen, accent),
         }
         // Shared wallpapers over that: the newly selected person's fades in,
-        // over the one before when the person changed.
-        if greeter.file.per_user.wallpaper {
+        // over the one before when the person changed. People shown as
+        // tiles carry their own.
+        if greeter.file.per_user.wallpaper && !greeter.cards() {
             let fade = ease_out(greeter.switched_at.elapsed().as_secs_f64() / CROSSFADE) as f32;
             let mut layer = |person: usize, alpha: f32| {
-                if let Some(wallpaper) = greeter.wallpapers.get(&person).filter(|_| alpha > 0.0) {
+                if let Some((wallpaper, size)) = greeter.wallpapers.get(&person).filter(|_| alpha > 0.0) {
                     painter.alpha = alpha;
-                    painter.image(wallpaper, (screen.x, screen.y));
+                    painter.image(wallpaper, centred(screen, self.scale, *size));
                     painter.fill(screen, Colour([0.0, 0.0, 0.0, 0.3]), 0.0);
                 }
             };
@@ -364,6 +467,57 @@ impl Tileception {
             }
             layer(greeter.user, fade);
             painter.alpha = 1.0;
+        }
+    }
+
+    /// Streams of tile glyphs, from the accent at the head to its end colour
+    /// in the tail, briefly the danger colour after a wrong password. Locked,
+    /// the clock is drawn in it above the tiles, as tiles of its own.
+    fn greeter_draw_rain(&self, painter: &mut Painter, greeter: &Greeter, screen: Rect, accent: (Colour, Colour)) {
+        let theme = &self.theme;
+        let grid = rain::Grid::new(screen);
+        let moment = rain::moment(self.start.elapsed().as_secs_f64(), greeter.file.reduce_motion);
+        let alarm = greeter
+            .failed_at
+            .map_or(0.0, |failed_at| 1.0 - failed_at.elapsed().as_secs_f64() / RAIN_ALARM)
+            .clamp(0.0, 1.0) as f32;
+        let (head, tail) = (accent.0.mix(theme.danger, alarm), accent.1.mix(theme.danger, alarm));
+        let white = Colour([1.0; 4]);
+        let clock = if greeter.rain_clock() {
+            let area = self.greeter_rain_lock(greeter).clock;
+            rain::carve(&local_time(&greeter.file.clock_format), &grid, area)
+                .or_else(|| rain::carve(&local_time("%H:%M"), &grid, area))
+        } else {
+            None
+        };
+        // Quieter behind the clock, so it stands out.
+        let strength: f32 = if clock.is_some() { 0.55 } else { 1.0 };
+        for col in 0..grid.cols {
+            let cells = rain::column(col, grid.rows, moment);
+            for (row, lit) in cells.into_iter().enumerate() {
+                let cell = grid.rect(col, row);
+                if clock.as_ref().is_some_and(|carved| carved[row * grid.cols + col]) {
+                    // The clock's tiles, with the rain passing over them.
+                    let inset = (grid.cell * 0.05).max(1.0);
+                    let tile = Rect::new(cell.x + inset, cell.y + inset, cell.w - 2.0 * inset, cell.h - 2.0 * inset);
+                    painter.solid(tile, head.mix(white, 0.1).alpha(0.82));
+                    if let Some(lit) = lit.filter(|lit| lit.bright > 0.4) {
+                        for part in rain::quadrants(lit.glyph, cell) {
+                            painter.solid(part, head.mix(white, 0.75).alpha(lit.bright));
+                        }
+                    }
+                    continue;
+                }
+                let Some(lit) = lit else { continue };
+                let colour = if lit.head {
+                    head.mix(white, 0.7).alpha(strength.max(0.8))
+                } else {
+                    tail.mix(head, lit.bright).alpha((0.12 + 0.8 * lit.bright) * strength)
+                };
+                for part in rain::quadrants(lit.glyph, cell) {
+                    painter.solid(part, colour);
+                }
+            }
         }
     }
 
@@ -405,6 +559,7 @@ impl Tileception {
 
     fn greeter_draw_login(&self, painter: &mut Painter, greeter: &Greeter, scene: &Scene, accent: (Colour, Colour)) {
         let theme = &self.theme;
+        self.greeter_draw_cards(painter, greeter, scene, accent);
         let strip =
             scene.tabs.iter().map(|(_, rect)| *rect).chain(scene.tab_arrows.iter().map(|(rect, _, _)| *rect)).reduce(
                 |merged, tab| {
@@ -488,7 +643,11 @@ impl Tileception {
             None if greeter.named => typed_name.trim().to_string(),
             None => "Someone not listed".to_string(),
         };
-        painter.text(&name, layout.name, Style::new(theme.font_size * 1.7, theme.text).bold().align(Align::Centre));
+        let (name_size, align) = if layout.compact.is_some() { (1.5, Align::Left) } else { (1.7, Align::Centre) };
+        painter.text(&name, layout.name, Style::new(theme.font_size * name_size, theme.text).bold().align(align));
+        if let Some(mark) = layout.compact {
+            painter.glyph(glyph::LOCK, mark, 16, accent.0);
+        }
         let session = greeter
             .sessions
             .get(greeter.session_of_selected())
@@ -519,14 +678,12 @@ impl Tileception {
             (_, None) => "Log in with an account that is not listed".to_string(),
         };
         let sub_colour = if greeter.notice.is_some() { theme.danger } else { theme.muted };
-        painter.text(&sub, layout.sub, Style::new(theme.font_size * 0.95, sub_colour).align(Align::Centre));
+        painter.text(&sub, layout.sub, Style::new(theme.font_size * 0.95, sub_colour).align(align));
 
         // The field, shaking briefly after a wrong answer.
         let failed_for = greeter.failed_at.map(|failed_at| failed_at.elapsed().as_secs_f64());
-        let shake = failed_for
-            .filter(|elapsed| *elapsed < SHAKE)
-            .map(|elapsed| (elapsed * 46.0).sin() * 10.0 * (1.0 - elapsed / SHAKE))
-            .unwrap_or(0.0);
+        let still = greeter.file.reduce_motion;
+        let shake = failed_for.map_or(0.0, |elapsed| shake_offset(elapsed, still));
         let failed = failed_for.is_some_and(|elapsed| elapsed < 3.0);
         let field = Rect::new(layout.field.x + shake, layout.field.y, layout.field.w, layout.field.h);
         let focused = greeter.focus == Panel::Login && greeter.palette.is_none();
@@ -609,8 +766,7 @@ impl Tileception {
                     painter.fill(Rect::new(inner.x, field.y + 12.0, width, field.h - 24.0), selection, 4.0);
                 }
                 for index in 0..shown {
-                    let alpha =
-                        if busy { 0.3 + 0.7 * (0.5 + 0.5 * (since * 7.0 - index as f64 * 0.7).sin()) } else { 1.0 };
+                    let alpha = if busy { waiting_dot_alpha(since, index, still) } else { 1.0 };
                     let dot = Rect::new(inner.x + index as f64 * pitch + 3.5, field.y + field.h / 2.0 - 4.0, 8.0, 8.0);
                     painter.fill(dot, theme.text.alpha(alpha as f32), 4.0);
                 }
@@ -665,6 +821,127 @@ impl Tileception {
             layout.hint.y + layout.hint.h / 2.0,
             false,
         );
+    }
+
+    /// People as tiles, framed like the other tiles with a title of their
+    /// own: each over the wallpaper they shared, or else what
+    /// `wallpaper_fallback` gives (their accent by default),
+    /// darkened so text reads on it. The selected one, in the main tile, gets
+    /// the login form from [`Self::greeter_draw_login`]; the others their
+    /// picture and name.
+    fn greeter_draw_cards(&self, painter: &mut Painter, greeter: &Greeter, scene: &Scene, accent: (Colour, Colour)) {
+        let theme = &self.theme;
+        let focused = greeter.focus == Panel::Login && greeter.palette.is_none();
+        let contrast = greeter.aid_on(Aid::HighContrast);
+        for (person, rect) in &scene.cards {
+            let active = *person == greeter.user;
+            let own = greeter.accent_of(theme, *person);
+            let lit = active && focused;
+            draw_frame(painter, *rect, lit, own);
+            if !contrast {
+                let shared = greeter
+                    .wallpapers
+                    .get(person)
+                    .filter(|_| greeter.file.per_user.wallpaper)
+                    .map(|(wallpaper, size)| (wallpaper, centred(scene.screen, self.scale, *size)));
+                let system = self
+                    .wallpaper
+                    .picture
+                    .as_ref()
+                    .map(|wallpaper| (&wallpaper.buffer, (scene.screen.x, scene.screen.y)));
+                let fallback = wallpaper_fallback(greeter);
+                let picture = match (shared, fallback) {
+                    (Some(wallpaper), _) => Some(wallpaper),
+                    (None, WallpaperFallback::System) => system,
+                    (None, WallpaperFallback::Generated | WallpaperFallback::Flat | WallpaperFallback::Rain) => None,
+                };
+                match picture {
+                    Some((picture, position)) => {
+                        painter.clipped(*rect, |clipped| clipped.image(picture, position));
+                        let shade = if active { 0.55 } else { 0.65 };
+                        painter.fill(*rect, Colour([0.0, 0.0, 0.0, shade]), theme.radius);
+                    }
+                    None if fallback == WallpaperFallback::Generated => {
+                        // Their accent, fading from one colour to the other.
+                        let strength = if active { 0.24 } else { 0.14 };
+                        let fill = (own.0.alpha(strength), own.1.alpha(strength * 0.6));
+                        painter.shape(*rect, Shape { fill, radius: theme.radius, ..Default::default() });
+                    }
+                    None => {}
+                }
+            }
+            // The frame again over the picture, so its edge stays crisp.
+            painter.shape(
+                *rect,
+                Shape {
+                    border_width: 1.0,
+                    border: if lit { accent.0.mix(theme.border, 0.35) } else { theme.border },
+                    radius: theme.radius,
+                    ..Default::default()
+                },
+            );
+            let title = greeter.accounts.get(*person).map_or("Not listed", |account| account.login.as_str());
+            draw_title(painter, theme, *rect, title, lit.then_some(accent.0));
+            if active {
+                continue;
+            }
+            let font_size = f64::from(theme.font_size);
+            // Picture and name centred under the title, smaller in a short tile.
+            let name_h = (font_size * 1.6).max(22.0);
+            let (below, room) = (rect.y + 32.0, rect.h - 32.0);
+            let size = (rect.w * 0.5).min(room - name_h - 22.0).clamp(32.0, 64.0);
+            let top = below + ((room - size - 10.0 - name_h) / 2.0).max(0.0);
+            let picture = Rect::new(rect.x + (rect.w - size) / 2.0, top, size, size);
+            self.greeter_draw_avatar(painter, greeter, *person, picture, own, 0.42);
+            let name = greeter.accounts.get(*person).map_or("Someone else", |account| account.name.as_str());
+            painter.text(
+                name,
+                Rect::new(rect.x + 8.0, picture.bottom() + 10.0, rect.w - 16.0, name_h),
+                Style::new(theme.font_size, theme.text).align(Align::Centre),
+            );
+        }
+    }
+
+    /// Switches for larger text and high contrast.
+    fn greeter_draw_accessibility(
+        &self,
+        painter: &mut Painter,
+        greeter: &Greeter,
+        scene: &Scene,
+        rect: Rect,
+        focused: bool,
+        accent: (Colour, Colour),
+    ) {
+        let theme = &self.theme;
+        draw_title(painter, theme, rect, "Accessibility", focused.then_some(accent.0));
+        for (row, line) in &scene.aids {
+            let Some(aid) = Aid::ALL.get(*row).copied() else { continue };
+            let enabled = greeter.aid_on(aid);
+            if focused && *row == greeter.aid_cursor {
+                painter.shape(
+                    *line,
+                    Shape {
+                        border_width: 1.0,
+                        border: accent.0.alpha(0.7),
+                        radius: theme.radius,
+                        ..Default::default()
+                    },
+                );
+            }
+            painter.glyph(
+                aid.glyph(),
+                Rect::new(line.x + 6.0, line.y, 28.0, line.h),
+                16,
+                if enabled { accent.0 } else { theme.muted },
+            );
+            painter.text(
+                aid.label(),
+                Rect::new(line.x + 42.0, line.y, (line.w - 42.0 - 60.0).max(0.0), line.h),
+                Style::new(theme.font_size, theme.text),
+            );
+            let track = Rect::new(line.right() - 48.0, line.y + (line.h - 22.0) / 2.0, 38.0, 22.0);
+            crate::panel::draw_switch(painter, track, enabled, false, true);
+        }
     }
 
     /// An avatar picture, or the initial on the accent gradient.
@@ -737,20 +1014,28 @@ impl Tileception {
         let font_size = f64::from(theme.font_size);
         let min_time = font_size * 1.6 * 1.25 + 24.0;
         let pill_style = Style::new(theme.font_size * 0.85, theme.muted);
-        let mut pills = self.battery.reading.as_ref().map(|reading| reading.describe()).into_iter().collect::<Vec<_>>();
-        pills.extend(machine(&greeter.hostname, &greeter.kernel));
+        // Plugins' readings first, while locked; then the machine.
+        let mut pills: Vec<(Option<&'static str>, String)> =
+            self.lock_readings(greeter).into_iter().map(|(symbol, label)| (Some(symbol), label)).collect();
+        pills.extend(self.battery.reading.as_ref().map(|reading| (None, reading.describe())));
+        pills.extend(machine(&greeter.hostname, &greeter.kernel).into_iter().map(|label| (None, label)));
         let mut room = inner.h;
         if !pills.is_empty() && room >= PILL_H + 12.0 + min_time {
             room -= PILL_H + 12.0;
             let mut left = inner.x;
-            for label in &pills {
-                let width = painter.measure(label, 400.0, pill_style).0 + 20.0;
+            for (symbol, label) in &pills {
+                let icon = if symbol.is_some() { 18.0 } else { 0.0 };
+                let width = painter.measure(label, 400.0, pill_style).0 + 20.0 + icon;
                 if left + width > inner.right() {
                     break;
                 }
                 let pill = Rect::new(left, inner.bottom() - PILL_H, width, PILL_H);
                 painter.fill(pill, theme.surface_raised, (PILL_H / 2.0) as f32);
-                painter.text(label, pill, pill_style.align(Align::Centre));
+                if let Some(symbol) = symbol {
+                    painter.glyph(symbol, Rect::new(pill.x + 8.0, pill.y, 16.0, pill.h), 13, theme.muted);
+                }
+                let text = Rect::new(pill.x + icon, pill.y, pill.w - icon, pill.h);
+                painter.text(label, text, pill_style.align(Align::Centre));
                 left += width + 6.0;
             }
         }
@@ -782,6 +1067,135 @@ impl Tileception {
         }
     }
 
+    /// Locked with rain: where the clock, the login card and the away strip go.
+    pub(super) fn greeter_rain_lock(&self, greeter: &Greeter) -> super::layout::RainLock {
+        let screen = self.output_rect();
+        let area = Rect::new(screen.x, screen.y + BAR_H, screen.w, (screen.h - BAR_H).max(0.0));
+        let grid = rain::Grid::new(screen);
+        let text = local_time(&greeter.file.clock_format);
+        let clock_height = |area: Rect| {
+            let height = rain::clock_height(&text, &grid, area);
+            if height > 0.0 { height } else { rain::clock_height(&local_time("%H:%M"), &grid, area) }
+        };
+        let (count, rows, media) = self.away_strip(greeter);
+        let away = (count > 0 || media).then_some(2.0 * STRIP_PAD + ROW_H + rows as f64 * (AWAY_ROW_H + 6.0));
+        super::layout::rain_lock(area, (grid.left, grid.top), grid.cell, self.card_size(), away, clock_height)
+    }
+
+    /// Larger text needs taller lines: the name's and the line under it.
+    fn login_lines(&self) -> (f64, f64) {
+        let font_size = f64::from(self.theme.font_size);
+        ((font_size * 1.7 * 1.35).max(30.0), (font_size * 1.7).max(22.0))
+    }
+
+    /// The login card's size, from what it holds.
+    fn card_size(&self) -> (f64, f64) {
+        let (name_h, sub_h) = self.login_lines();
+        let top = CARD_AVATAR.max(name_h + sub_h);
+        let width = (f64::from(self.theme.font_size) * 37.0).max(480.0);
+        (width, CARD_PAD + top + 24.0 + FIELD_H + 12.0 + 24.0 + CARD_PAD * 0.75)
+    }
+
+    /// The login card: the avatar beside the name, the field and hints
+    /// under them, a lock in the corner.
+    fn card_login(&self, card: Rect) -> LoginLayout {
+        let (name_h, sub_h) = self.login_lines();
+        let top = CARD_AVATAR.max(name_h + sub_h);
+        // The card is whole cells of the rain tall: what it holds goes in
+        // the middle of it.
+        let content = top + 24.0 + FIELD_H + 12.0 + 24.0;
+        let first = card.y + ((card.h - content) / 2.0).max(0.0);
+        let avatar = Rect::new(card.x + CARD_PAD, first + (top - CARD_AVATAR) / 2.0, CARD_AVATAR, CARD_AVATAR);
+        let mark = Rect::new(card.right() - CARD_PAD - 20.0, first, 20.0, 20.0);
+        let text_x = avatar.right() + 18.0;
+        let text_w = (mark.x - 8.0 - text_x).max(1.0);
+        let name = Rect::new(text_x, first + (top - name_h - sub_h) / 2.0, text_w, name_h);
+        let sub = Rect::new(text_x, name.bottom(), text_w, sub_h);
+        let field = Rect::new(card.x + CARD_PAD, first + top + 24.0, (card.w - 2.0 * CARD_PAD).max(1.0), FIELD_H);
+        let submit = Rect::new(field.right() - 40.0, field.y + 8.0, 32.0, 32.0);
+        let hint = Rect::new(card.x + 16.0, field.bottom() + 12.0, card.w - 32.0, 24.0);
+        LoginLayout { avatar, name, sub, field, submit, hint, compact: Some(mark) }
+    }
+
+    /// What the away strip shows: how many notifications came in (when the
+    /// count is shown), how many it lists, and whether there is a player.
+    fn away_strip(&self, greeter: &Greeter) -> (usize, usize, bool) {
+        let lock = &greeter.file.lock;
+        let (count, listed) = if lock.show_notification_count && self.notification_status().is_some() {
+            let (count, listed) = self.lock_screen_notifications();
+            (count, listed.len())
+        } else {
+            (0, 0)
+        };
+        let media = lock.show_media && self.media.snapshot.media.active().is_some();
+        // As many as fit under the card on this screen, with a cell to
+        // spare above and below; the count says how many more there are.
+        let screen = self.output_rect();
+        let cell = rain::Grid::new(screen).cell.max(1.0);
+        let card = (self.card_size().1 / cell).ceil() * cell;
+        let room = screen.h - BAR_H - card - 3.0 * cell - 2.0 * STRIP_PAD - ROW_H;
+        let fit = (room / (AWAY_ROW_H + 6.0)).floor().max(0.0) as usize;
+        let rows = if count > 0 { listed.min(STRIP_ROWS).min(fit) } else { 0 };
+        (count, rows, media)
+    }
+
+    /// Locked with rain: a strip under the card with what came in and the
+    /// player, there only with something in it.
+    fn greeter_draw_away_strip(&self, painter: &mut Painter, scene: &Scene, rect: Rect, accent: (Colour, Colour)) {
+        let theme = &self.theme;
+        let summary = strip_summary(rect, scene.away_rows.len());
+        let right = scene.media.map_or(summary.right(), |button| button.x - 12.0);
+        if let Some(row) = scene.away {
+            let (count, listed) = self.lock_screen_notifications();
+            painter.glyph(glyph::BELL, Rect::new(row.x + 4.0, row.y, 28.0, row.h), 16, accent.0);
+            let label = if count == 1 { "1 notification".to_string() } else { format!("{count} notifications") };
+            let style = Style::new(theme.font_size, theme.text).bold();
+            let (width, _) =
+                painter.text(&label, Rect::new(row.x + 38.0, row.y, (right - row.x - 38.0).max(0.0), row.h), style);
+            let hidden = count.saturating_sub(scene.away_rows.len());
+            if hidden > 0 {
+                let note = if hidden == count {
+                    "hidden until unlock".to_string()
+                } else {
+                    format!("{hidden} more after unlock")
+                };
+                let left = row.x + 38.0 + width + 10.0;
+                painter.text(
+                    &note,
+                    Rect::new(left, row.y, (right - left).max(0.0), row.h),
+                    Style::new(theme.font_size * 0.9, theme.muted),
+                );
+            }
+            for (row, (notification, shown)) in scene.away_rows.iter().zip(&listed) {
+                self.greeter_draw_away_row(painter, *row, notification, *shown, accent);
+            }
+        } else if scene.media.is_some() {
+            painter.glyph(glyph::MUSIC, Rect::new(summary.x + 4.0, summary.y, 28.0, summary.h), 16, accent.0);
+            painter.text(
+                "Title hidden until unlock",
+                Rect::new(summary.x + 38.0, summary.y, (right - summary.x - 38.0).max(0.0), summary.h),
+                Style::new(theme.font_size * 0.9, theme.muted),
+            );
+        }
+        let (Some(button), Some(player)) = (scene.media, self.media.snapshot.media.active()) else { return };
+        let playing = player.status == tileception_media::Status::Playing;
+        painter.shape(
+            button,
+            Shape { border_width: 1.0, border: theme.border, ..Shape::filled(theme.surface_raised, theme.radius) },
+        );
+        painter.glyph(
+            if playing { glyph::PAUSE } else { glyph::PLAY },
+            Rect::new(button.x + 8.0, button.y, 24.0, button.h),
+            14,
+            theme.text,
+        );
+        painter.text(
+            if playing { "Playing" } else { "Paused" },
+            Rect::new(button.x + 36.0, button.y, button.w - 44.0, button.h),
+            Style::new(theme.font_size * 0.9, theme.text).bold(),
+        );
+    }
+
     /// Locked: counts of what came in, and the player without its title.
     fn greeter_draw_away(
         &self,
@@ -802,12 +1216,8 @@ impl Tileception {
             );
             return;
         }
-        if let (Some(row), Some((total, _))) = (scene.away, self.notification_status()) {
-            let before = match &greeter.mode {
-                super::Mode::Lock { notifications, .. } => *notifications,
-                super::Mode::Login => total,
-            };
-            let count = total.saturating_sub(before);
+        if let (Some(row), Some(_)) = (scene.away, self.notification_status()) {
+            let (count, listed) = self.lock_screen_notifications();
             painter.fill(row, theme.surface_raised.alpha(0.6), theme.radius);
             painter.glyph(
                 glyph::BELL,
@@ -825,14 +1235,20 @@ impl Tileception {
                 Rect::new(row.x + 42.0, row.y, row.w - 180.0, row.h),
                 Style::new(theme.font_size, theme.text),
             );
-            if count > 0 {
+            // Those counted but not shown, or not all of them.
+            let hidden = count.saturating_sub(scene.away_rows.len());
+            if hidden > 0 {
+                let label = if hidden == count {
+                    "hidden until unlock".to_string()
+                } else {
+                    format!("{hidden} more after unlock")
+                };
                 let style = Style::new(theme.font_size * 0.8, theme.muted);
-                let (width, _) = painter.measure("hidden until unlock", 300.0, style);
-                painter.text(
-                    "hidden until unlock",
-                    Rect::new(row.right() - width - 12.0, row.y, width + 2.0, row.h),
-                    style,
-                );
+                let (width, _) = painter.measure(&label, 300.0, style);
+                painter.text(&label, Rect::new(row.right() - width - 12.0, row.y, width + 2.0, row.h), style);
+            }
+            for (row, (notification, shown)) in scene.away_rows.iter().zip(&listed) {
+                self.greeter_draw_away_row(painter, *row, notification, *shown, accent);
             }
         }
         let (Some(button), Some(player)) = (scene.media, self.media.snapshot.media.active()) else { return };
@@ -854,6 +1270,50 @@ impl Tileception {
             Shape { border_width: 1.0, border: theme.border, ..Shape::filled(theme.surface_raised, theme.radius) },
         );
         painter.glyph(if playing { glyph::PAUSE } else { glyph::PLAY }, button, 16, theme.text);
+    }
+
+    /// One notification on the lock screen: which app, and in full what it
+    /// says. Never its buttons.
+    fn greeter_draw_away_row(
+        &self,
+        painter: &mut Painter,
+        row: Rect,
+        notification: &tileception_notify::Notification,
+        shown: crate::lock::Shown,
+        accent: (Colour, Colour),
+    ) {
+        let theme = &self.theme;
+        painter.fill(row, theme.surface_raised.alpha(0.6), theme.radius);
+        let icon = Rect::new(row.x + 8.0, row.y + (row.h - 24.0) / 2.0, 24.0, 24.0);
+        match self.notification_icon(notification, 24) {
+            Some(image) => painter.image(&image, (icon.x, icon.y)),
+            None => painter.glyph(glyph::BELL, icon, 16, accent.0),
+        }
+        let app = if notification.app_name.is_empty() { "Notification" } else { &notification.app_name };
+        let full = shown >= crate::lock::Shown::Full;
+        let body = crate::notifications::plain_body(&notification.body);
+        let (title, detail) = if full {
+            let first = body.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or(app);
+            (notification.summary.as_str(), first.to_string())
+        } else {
+            (app, "Hidden until unlock".to_string())
+        };
+        let when = ago(notification.created);
+        let small = Style::new(theme.font_size * 0.8, theme.muted);
+        let (when_w, _) = painter.measure(&when, 200.0, small);
+        let text_x = icon.right() + 10.0;
+        let text_w = (row.right() - 12.0 - when_w - 8.0 - text_x).max(0.0);
+        painter.text(
+            title,
+            Rect::new(text_x, row.y + 6.0, text_w, 20.0),
+            Style::new(theme.font_size * 0.95, theme.text).bold().lines(1),
+        );
+        painter.text(
+            &detail,
+            Rect::new(text_x, row.y + 26.0, text_w, 20.0),
+            Style::new(theme.font_size * 0.85, theme.muted).lines(1),
+        );
+        painter.text(&when, Rect::new(row.right() - 12.0 - when_w, row.y + 6.0, when_w + 2.0, 20.0), small);
     }
 
     fn greeter_draw_sessions(
@@ -967,7 +1427,8 @@ impl Tileception {
         let opened = state.opened.map_or(1.0, |opened_at| ease_out(opened_at.elapsed().as_secs_f64() / 0.16));
         painter.alpha = opened as f32;
         painter.fill(self.output_rect(), Colour([0.0, 0.0, 0.0, 0.32]), 0.0);
-        painter.offset = (0.0, (opened - 1.0) * 12.0);
+        // Sliding down into place, or with reduced motion only fading in.
+        painter.offset = (0.0, if greeter.file.reduce_motion { 0.0 } else { (opened - 1.0) * 12.0 });
         painter.popup(palette.panel);
         painter.shape(
             palette.field,
@@ -1035,6 +1496,7 @@ impl Tileception {
                 Action::Session(_) => glyph::OVERVIEW,
                 Action::Person(_) => USER,
                 Action::Layout(_) | Action::Keymap(_) => glyph::KEYBOARD,
+                Action::Aid(aid) => aid.glyph(),
             };
             painter.glyph(
                 icon,
@@ -1064,8 +1526,37 @@ fn palette_first(greeter: &Greeter) -> usize {
     (selected + 1).saturating_sub(PALETTE_ROWS)
 }
 
+/// Where a picture of `size` pixels goes to show its middle on `screen`, at
+/// `scale` pixels per point.
+fn centred(screen: Rect, scale: f64, (width, height): (i32, i32)) -> (f64, f64) {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    (screen.x + (screen.w - f64::from(width) / scale) / 2.0, screen.y + (screen.h - f64::from(height) / scale) / 2.0)
+}
+
+/// What shows where nobody's shared wallpaper does: with per-user looks
+/// off, the `[theme]` wallpaper in place of a wash of someone's accent.
+fn wallpaper_fallback(greeter: &Greeter) -> WallpaperFallback {
+    match greeter.file.per_user.wallpaper_fallback {
+        WallpaperFallback::Generated if !greeter.file.per_user.wallpaper => WallpaperFallback::System,
+        other => other,
+    }
+}
+
 /// A tile, as windows are framed on the desktop.
 fn draw_frame(painter: &mut Painter, rect: Rect, focused: bool, accent: (Colour, Colour)) {
+    frame(painter, rect, focused, accent, 0.985);
+}
+
+/// The away strip's first row: in the middle of the strip, which is whole
+/// cells of the rain tall, with the `rows` notifications under it.
+fn strip_summary(strip: Rect, rows: usize) -> Rect {
+    let content = ROW_H + rows as f64 * (AWAY_ROW_H + 6.0);
+    let top = strip.y + ((strip.h - content) / 2.0).max(STRIP_PAD.min(strip.h / 2.0));
+    Rect::new(strip.x + STRIP_PAD, top, (strip.w - 2.0 * STRIP_PAD).max(0.0), ROW_H)
+}
+
+/// A tile's frame, filled at `fill` opacity.
+fn frame(painter: &mut Painter, rect: Rect, focused: bool, accent: (Colour, Colour), fill: f32) {
     let theme = painter.theme();
     // Frosted, the shadow cannot be offset: it would show through.
     let drop = if theme.frost { 0.0 } else { 4.0 };
@@ -1080,7 +1571,7 @@ fn draw_frame(painter: &mut Painter, rect: Rect, focused: bool, accent: (Colour,
             border: if focused { accent.0.mix(theme.border, 0.35) } else { theme.border },
             glow_radius: if focused { theme.glow * 0.7 } else { 0.0 },
             glow: accent.0.alpha(0.12),
-            ..Shape::filled(theme.surface.alpha(0.985), theme.radius)
+            ..Shape::filled(theme.surface.alpha(fill), theme.radius)
         },
     );
 }
@@ -1123,6 +1614,53 @@ const PLUS: &str = r#"<path d="M12 5v14M5 12h14"/>"#;
 const CHEVRON_LEFT: &str = r#"<path d="M15 6l-6 6 6 6"/>"#;
 const CHEVRON_RIGHT: &str = r#"<path d="M9 6l6 6-6 6"/>"#;
 
+/// People as tiles in `area`, laid out as windows are: the selected person
+/// in the main tile, the others stacked beside it, `gap` apart, or below it
+/// on a tall panel. Which of `count` people (someone not listed last, always
+/// shown) get a tile, and where. When the stack would get too crowded, it
+/// shows fewer people, those nearest the selected one.
+fn card_tiles(area: Rect, gap: f64, count: usize, selected: usize) -> Vec<(usize, Rect)> {
+    let listed = count.saturating_sub(1);
+    let tall = area.h > area.w;
+    let (main, stack) = if tall {
+        let main_h = ((area.h - gap) * CARD_MAIN).round();
+        (
+            Rect::new(area.x, area.y, area.w, main_h),
+            Rect::new(area.x, area.y + main_h + gap, area.w, area.h - main_h - gap),
+        )
+    } else {
+        let main_w = ((area.w - gap) * CARD_MAIN).round();
+        (
+            Rect::new(area.x, area.y, main_w, area.h),
+            Rect::new(area.x + main_w + gap, area.y, area.w - main_w - gap, area.h),
+        )
+    };
+    // Along the stack: down it beside the main tile, across it below.
+    let length = if tall { stack.w } else { stack.h };
+    let fits = (((length + gap) / (CARD_MIN + gap)).floor() as usize).max(1);
+    let others: Vec<usize> = (0..listed).filter(|person| *person != selected).collect();
+    let unlisted = selected != listed;
+    let room = fits.saturating_sub(usize::from(unlisted)).max(1);
+    let around = others.partition_point(|person| *person < selected);
+    let mut stacked: Vec<usize> = others[tab_window(others.len(), around, room)].to_vec();
+    if unlisted {
+        stacked.push(listed);
+    }
+    let shown = stacked.len() as f64;
+    let each = ((length - gap * (shown - 1.0)) / shown).max(1.0);
+    let mut tiles = vec![(selected, main)];
+    tiles.extend(stacked.into_iter().enumerate().map(|(index, person)| {
+        let start = index as f64 * (each + gap);
+        let tile = if tall {
+            Rect::new(stack.x + start, stack.y, each, stack.h)
+        } else {
+            Rect::new(stack.x, stack.y + start, stack.w, each)
+        };
+        (person, tile)
+    }));
+    tiles
+}
+
 /// Which of `count` people's tabs show when only `fits` do: a run around the
 /// selected one, or the last ones while someone not listed is selected.
 fn tab_window(count: usize, selected: usize, fits: usize) -> std::ops::Range<usize> {
@@ -1138,6 +1676,26 @@ fn tab_window(count: usize, selected: usize, fits: usize) -> std::ops::Range<usi
 fn local_tm() -> Option<libc::tm> {
     // SAFETY: time accepts a null pointer and only returns the current time.
     local_tm_at(unsafe { libc::time(std::ptr::null_mut()) })
+}
+
+/// How far the password field is moved sideways `elapsed` seconds after a
+/// wrong answer: a shake that dies down, or with reduced motion none (the
+/// red edge says it alone).
+fn shake_offset(elapsed: f64, still: bool) -> f64 {
+    if still || elapsed >= SHAKE {
+        return 0.0;
+    }
+    (elapsed * 46.0).sin() * 10.0 * (1.0 - elapsed / SHAKE)
+}
+
+/// How bright the `index`th dot is while the password is checked, `since`
+/// seconds into the greeter: a wave along the dots, or with reduced motion a
+/// steady dimmed row.
+fn waiting_dot_alpha(since: f64, index: usize, still: bool) -> f64 {
+    if still {
+        return 0.5;
+    }
+    0.3 + 0.7 * (0.5 + 0.5 * (since * 7.0 - index as f64 * 0.7).sin())
 }
 
 /// `timestamp` (seconds since 1970), broken down in the local time zone.
@@ -1308,11 +1866,28 @@ mod tests {
         datetime
     }
 
+    /// The filled rectangles of an SVG made of plain `<rect>`s, scaled by
+    /// `scale`, ignoring the clip path's rectangle.
+    fn svg_tiles(svg: &str, scale: f64) -> Vec<(String, [f64; 4])> {
+        let attr = |tag: &str, name: &str| {
+            let start = tag.find(&format!(" {name}=\"")).map(|found| found + name.len() + 3)?;
+            tag[start..].split('"').next().map(str::to_owned)
+        };
+        svg.split("<rect")
+            .skip(1)
+            .filter_map(|tag| {
+                let fill = attr(tag, "fill")?;
+                let num = |name| attr(tag, name).map_or(0.0, |value| value.parse::<f64>().expect("a number") * scale);
+                Some((fill, [num("x"), num("y"), num("width"), num("height")]))
+            })
+            .collect()
+    }
+
     #[test]
-    fn the_built_in_badge_is_the_generated_one() {
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/session-badge.sh");
-        let output = std::process::Command::new("sh").arg(script).output().expect("runs the badge script");
-        assert_eq!(output.stdout, TILECEPTION_BADGE, "regenerate resources/session-badge.svg with the script");
+    fn the_built_in_badge_is_the_favicon() {
+        let favicon = include_str!("../../../../website/public/favicon.svg");
+        let badge = std::str::from_utf8(TILECEPTION_BADGE).expect("the badge is text");
+        assert_eq!(svg_tiles(badge, 1.0), svg_tiles(favicon, 2.0), "the badge has the favicon's tiles");
     }
 
     #[test]
@@ -1336,6 +1911,48 @@ mod tests {
     }
 
     #[test]
+    fn people_as_tiles_put_the_selected_one_in_the_main_tile() {
+        let area = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        // Three listed and someone not listed: the selected one first and
+        // widest, the others stacked beside it in order.
+        let tiles = card_tiles(area, 10.0, 4, 1);
+        assert_eq!(tiles.iter().map(|(person, _)| *person).collect::<Vec<_>>(), [1, 0, 2, 3]);
+        let (_, main) = tiles[0];
+        assert_eq!((main.x, main.y, main.h), (0.0, 0.0, 800.0));
+        assert!(main.w > 600.0);
+        for (_, tile) in &tiles[1..] {
+            assert!((tile.x - (main.right() + 10.0)).abs() < 1e-9);
+            assert!((tile.right() - 1000.0).abs() < 1e-9);
+        }
+        assert!((tiles[3].1.bottom() - 800.0).abs() < 1e-9);
+        assert!((tiles[2].1.y - (tiles[1].1.bottom() + 10.0)).abs() < 1e-9);
+        // Someone not listed selected: everyone else in the stack.
+        let tiles = card_tiles(area, 10.0, 4, 3);
+        assert_eq!(tiles.iter().map(|(person, _)| *person).collect::<Vec<_>>(), [3, 0, 1, 2]);
+    }
+
+    #[test]
+    fn a_crowded_stack_shows_those_nearest_the_selected_one() {
+        let area = Rect::new(0.0, 0.0, 1000.0, 500.0);
+        let tiles = card_tiles(area, 10.0, 21, 12);
+        let people: Vec<usize> = tiles.iter().map(|(person, _)| *person).collect();
+        assert_eq!(people[0], 12);
+        assert_eq!(people.last(), Some(&20));
+        assert!(people.len() < 21);
+        assert!(tiles[1..].iter().all(|(_, tile)| tile.h >= CARD_MIN));
+        assert!(people[1..people.len() - 1].iter().all(|person| person.abs_diff(12) <= 3));
+    }
+
+    #[test]
+    fn on_a_tall_panel_the_stack_goes_below() {
+        let tiles = card_tiles(Rect::new(0.0, 0.0, 600.0, 1000.0), 10.0, 3, 0);
+        let (_, main) = tiles[0];
+        assert_eq!((main.w, main.y), (600.0, 0.0));
+        assert!(tiles[1..].iter().all(|(_, tile)| tile.y > main.bottom() && (tile.h - tiles[1].1.h).abs() < 1e-9));
+        assert!((tiles[2].1.right() - 600.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn logins_are_said_relative_to_today() {
         let say = |days| describe_login(days, "18:02", "12 October", "12 October 2025");
         assert_eq!(say(0).as_deref(), Some("today at 18:02"));
@@ -1354,5 +1971,18 @@ mod tests {
         assert_eq!(days_in_month(2026, 1), 28);
         assert_eq!(days_in_month(1900, 1), 28);
         assert_eq!(days_in_month(2000, 1), 29);
+    }
+
+    #[test]
+    fn reduced_motion_holds_the_field_and_dots_still() {
+        let moved = (1..20).map(|step| shake_offset(f64::from(step) * 0.02, false));
+        assert!(moved.into_iter().any(|offset| offset.abs() > 1.0));
+        assert!((1..20).all(|step| shake_offset(f64::from(step) * 0.02, true) == 0.0));
+        assert_eq!(shake_offset(SHAKE, false), 0.0);
+
+        let wave: Vec<f64> = (0..6).map(|index| waiting_dot_alpha(0.4, index, false)).collect();
+        assert!(wave.iter().any(|alpha| (alpha - wave[0]).abs() > 0.1));
+        let held = waiting_dot_alpha(0.4, 3, true);
+        assert!((0..10u8).all(|step| waiting_dot_alpha(f64::from(step) * 0.1, usize::from(step), true) == held));
     }
 }
