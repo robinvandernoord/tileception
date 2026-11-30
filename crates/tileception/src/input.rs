@@ -325,6 +325,11 @@ impl Tileception {
             if state.portal_shortcut_key(keycode, trigger, pressed) {
                 return FilterResult::Intercept(Vec::new());
             }
+            // While dragging files: modifier taps, Up, Down and Esc for
+            // the file-action reel.
+            if state.drag_reel_key(raw_sym, pressed, Mods::from_state(mods)) {
+                return FilterResult::Intercept(Vec::new());
+            }
             if let Some(tap) = state.track_tap(pressed, raw_sym, Mods::from_state(mods)) {
                 // The release still goes to the client, so it does not
                 // think the modifier is stuck; the binding runs after.
@@ -832,6 +837,9 @@ impl Tileception {
 
     pub(crate) fn on_button(&mut self, button: u32, state: ButtonState, time: u32) {
         self.tap_armed = None;
+        if state == ButtonState::Released && !self.is_locked() && self.drag_reel_release(button, time) {
+            return;
+        }
         if !self.is_locked() && button == BTN_LEFT && self.shell_pointer_button(state == ButtonState::Pressed) {
             self.schedule_render();
             return;
@@ -1106,6 +1114,9 @@ impl Tileception {
     pub(crate) fn on_axis(&mut self, event: &AxisInput) {
         self.ui_pressed = None;
         if self.draws_lock_screen() {
+            return;
+        }
+        if !self.is_locked() && self.drag_reel_scroll(event) {
             return;
         }
         if !self.is_locked() && self.feedback.is_some() {

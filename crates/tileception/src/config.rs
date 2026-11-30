@@ -105,6 +105,9 @@ pub struct General {
     pub welcome: bool,
     /// Map the full edge proportionally when crossing to an adjacent screen.
     pub stretch_screen_edges: bool,
+    /// Offer conversions, tools and file actions beside dragged files,
+    /// opened by tapping Shift, Ctrl or Alt. Off unless opted into.
+    pub file_actions: bool,
 }
 
 impl Default for General {
@@ -125,6 +128,7 @@ impl Default for General {
             default_binds: true,
             welcome: true,
             stretch_screen_edges: false,
+            file_actions: false,
         }
     }
 }
