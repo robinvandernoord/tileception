@@ -4,6 +4,22 @@ The release notes with screenshots are on [tileception.space/changelog](https://
 
 <!-- next-version-placeholder -->
 
+## v0.28.0 (2026-11-30)
+
+### Features
+* **doctor:** export architecture documentation
+* **dashboard:** add media cards and align items to the home grid
+* **dashboard:** add resizable items and improve layout
+
+### Fixes
+* **portals:** start each backend independently
+* **greeter:** install and remove the settings polkit policy
+* **portals:** recover portal backends at session startup
+
+### Documentation
+* **architecture:** move design decisions out of the roadmap
+* **troubleshooting:** explain dialogs that fail to open
+
 ## v0.27.0 (2026-11-29)
 
 ### Features
