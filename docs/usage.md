@@ -215,11 +215,21 @@ dashboard behind them. The dashboard needs room beside the welcome screen; on a 
 show. Tap **Super** to put the welcome screen and dashboard away for a plain
 desktop, and tap it again to bring them back.
 
-Drag a dashboard item to place it anywhere beside the welcome screen or above
-the clock. A grid appears while you drag so items snap neatly into alignment.
-If you drop an item on top of another, it moves to the nearest free spot while
-the rest stay put. Drag a picture or plugin surface by its title, and other
-items from anywhere except their buttons.
+Drag a dashboard item to place it anywhere beside or below the welcome screen,
+or above the clock. A grid appears while you drag so items snap neatly into
+alignment. If you drop an item on top of another, it moves to the nearest free
+spot while the rest stay put. Drag a picture or plugin surface by its title,
+and other items from anywhere except their buttons.
+
+The dashboard keeps clear only the welcome screen's panel as it is with nothing
+typed, so items can go directly below it. When typing makes the list of results
+longer, the panel grows down over any items there. They hide until the list is
+short again, for example when you clear the field.
+
+By default, the media player card and plugins' cards for the launcher (such as
+timers) go directly under the panel, as wide as it is, until you move them.
+Other items fill beside the panel first. You can still drag those cards
+elsewhere and resize them like other items, and where you put them is saved.
 
 To resize an item, hover over it and drag the resize handle in its bottom-right
 corner. It resizes one grid cell at a time, keeping its top-left corner fixed.
