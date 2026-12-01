@@ -447,8 +447,8 @@ off** keeps it across restarts. You can also choose **1 hour**, the next
 evening or morning, or **Until restart**. Choose **Other time...** to type a
 time such as `45m`, `1h30`, `18:00`, `6pm`, `tomorrow 9`, `evening` or
 `restart`. When a temporary mode ends, the last mode chosen without an end
-time comes back. Below the switch, the panel describes the current mode and
-shows its end, such as **until 18:00**. Click the **x** to keep the mode and
+time comes back. The switch sits in a **Notifications** card whose header
+describes the current mode and shows its end, such as **until 18:00**. Click the **x** to keep the mode and
 remove its end.
 
 The bar shows a bell for Sound, a crossed-out bell for Silent or a moon for
