@@ -183,8 +183,8 @@ Floating windows can be moved and resized with the same Alt-drag controls.
 ### Pinning windows
 
 **Super+P** pins the focused window, or the selected windows, to the nearer
-side of the screen; press it again to unpin. A pinned window fills a strip
-along that edge, and the layout fills the rest of the screen, so the window
+side of the screen; press it again to unpin. A pinned window keeps its width
+and fills a strip along that edge, and the layout fills the rest of the screen, so the window
 stays in view while you zoom, pan or open the overview. A pin badge shows in
 its top right corner. You can also type **Pin** in the launcher, or run
 `tileception msg pin`.
@@ -196,8 +196,8 @@ between it and the layout, Alt+right-drag the window, or press
 the layout at least a third of the screen. Windows pinned to the same edge
 share its strip.
 
-Unpinning puts a window that was tiled back into the layout, and a window
-that was floating back where it floated. **Super+V** unpins a window and
+Unpinning puts a window back where it was: in its place in the layout, or
+where it floated. **Super+V** unpins a window and
 leaves it floating. A pin lasts while its window is minimized and in a
 restored layout.
 

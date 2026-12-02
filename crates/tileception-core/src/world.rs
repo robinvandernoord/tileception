@@ -226,6 +226,8 @@ pub struct World {
     /// Windows pinned to the screen's edges, in order along each edge.
     /// Kept while minimized.
     pins: Vec<Pin>,
+    /// Where pinned windows sat in the layout, to unpin them back there.
+    pin_homes: HashMap<WindowId, Home>,
     /// The output area the framed space fills, in pixels.
     screen: Rect,
     /// Where floating windows may hang, when wider than `screen`: the whole
@@ -341,6 +343,7 @@ impl World {
             minimized: Vec::new(),
             cleared: None,
             pins: Vec::new(),
+            pin_homes: HashMap::new(),
             screen,
             float_room: None,
         }
@@ -518,6 +521,8 @@ impl World {
         self.pins.retain(|pin| {
             tree.is_floating(pin.window) || minimized.iter().any(|minimized| minimized.window == pin.window)
         });
+        let pins = &self.pins;
+        self.pin_homes.retain(|window, _| pins.iter().any(|pin| pin.window == *window));
         for pin in self.pins.clone() {
             if let Some(rect) = self.pin_rect(&pin)
                 && let Some(float) = self.floats.get_mut(&pin.window)
@@ -540,7 +545,11 @@ impl World {
                     None => {
                         self.tree.detach(win);
                         self.floats.remove(&win);
-                        self.dock_new(win);
+                        // Back where it sat, as a minimized window comes back.
+                        match self.pin_homes.remove(&win) {
+                            Some(home) => self.place_home(win, home),
+                            None => self.dock_new(win),
+                        }
                     }
                 }
             }
@@ -557,7 +566,9 @@ impl World {
         });
         let rect = shown.unwrap_or(self.screen);
         let side = if rect.center().x < self.screen.center().x { Side::Left } else { Side::Right };
-        let size = self.strip_size(side).unwrap_or(rect.w.min(self.screen.w / 3.0));
+        // As wide as it is: the strip adds the gap to the screen's edge.
+        let size = self.strip_size(side).unwrap_or(rect.w + self.settings.gap);
+        let home = if float.is_none() { self.home_of(win) } else { None };
         if float.is_none() {
             self.tree.detach(win);
             self.relayout();
@@ -566,6 +577,9 @@ impl World {
         }
         let size = self.clamp_pin_size(side, size);
         self.pins.push(Pin { window: win, side, size, float });
+        if let Some(home) = home {
+            self.pin_homes.insert(win, home);
+        }
         self.after_pin_change(win, now);
         true
     }
@@ -3208,10 +3222,9 @@ mod tests {
         let world = pinned_right();
         assert!(world.tree().is_floating(WindowId(2)));
         assert_eq!(world.pin_of(WindowId(2)).map(|pin| pin.side), Some(Side::Right));
-        // A third of the screen at most, from the 800 pixels it had.
-        let strip = 1600.0 / 3.0;
-        assert!(rect_of(&world, WindowId(2)).approx_eq(&Rect::new(1600.0 - strip, 0.0, strip, 900.0), 1e-6));
-        assert!(rect_of(&world, WindowId(1)).approx_eq(&Rect::new(0.0, 0.0, 1600.0 - strip, 900.0), 1e-6));
+        // As wide as it was.
+        assert!(rect_of(&world, WindowId(2)).approx_eq(&Rect::new(800.0, 0.0, 800.0, 900.0), 1e-6));
+        assert!(rect_of(&world, WindowId(1)).approx_eq(&Rect::new(0.0, 0.0, 800.0, 900.0), 1e-6));
     }
 
     #[test]
@@ -3243,6 +3256,26 @@ mod tests {
         assert!(world.move_pin(WindowId(2), Side::Bottom, 0.0));
         assert!((rect_of(&world, WindowId(2)).w - 1600.0).abs() < 1e-6);
         assert!((rect_of(&world, WindowId(2)).h - 300.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn unpinning_puts_a_tiled_window_back_in_its_place() {
+        let mut world = world();
+        for window in 1..=3 {
+            world.add_window(WindowId(window), Placement::Dock, 0.0);
+        }
+        world.move_window(WindowId(3), world.tree().tile_of(WindowId(2)).unwrap(), Side::Right, 0.0);
+        let before: Vec<_> = (1..=3).map(|window| rect_of(&world, WindowId(window))).collect();
+        world.toggle_pin(WindowId(2), 0.0);
+        world.focus_window(WindowId(3), 0.0);
+        world.toggle_pin(WindowId(2), 0.0);
+        for (window, rect) in (1..=3).zip(before) {
+            assert!(
+                rect_of(&world, WindowId(window)).approx_eq(&rect, 1e-6),
+                "window {window}: {:?} was {rect:?}",
+                rect_of(&world, WindowId(window))
+            );
+        }
     }
 
     #[test]
