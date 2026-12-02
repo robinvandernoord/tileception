@@ -48,6 +48,18 @@ impl Tileception {
         self.selection.windows = self.selection.additive.iter().copied().chain(selected).collect();
     }
 
+    /// Switches windows to desktop size, or all back when all are at it.
+    pub fn toggle_desktop_size(&mut self, windows: &[WindowId]) {
+        let enable = windows.iter().any(|window| !self.desktop_size.contains(window));
+        for window in windows {
+            if enable {
+                self.desktop_size.insert(*window);
+            } else {
+                self.desktop_size.remove(window);
+            }
+        }
+    }
+
     pub fn selection_action(&mut self, action: Action) -> bool {
         if self.selection.windows.is_empty() {
             return false;
@@ -78,6 +90,7 @@ impl Tileception {
                     }
                 }
             }
+            Action::DesktopSize => self.toggle_desktop_size(&windows),
             Action::Move(dir) => {
                 self.world.move_windows(&windows, dir, now);
             }

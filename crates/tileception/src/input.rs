@@ -52,6 +52,8 @@ pub enum Action {
     ToggleFloat,
     /// Pin the focused window to its place in the layout, or unpin it.
     TogglePin,
+    /// Show the focused window at desktop size, or at the size of its tile.
+    DesktopSize,
     NextTab,
     PrevTab,
     SaveView(usize),
@@ -747,6 +749,11 @@ impl Tileception {
             Action::TogglePin => {
                 if let Some(focused) = self.world.focus() {
                     self.world.toggle_pin(focused, now);
+                }
+            }
+            Action::DesktopSize => {
+                if let Some(focused) = self.world.focus() {
+                    self.toggle_desktop_size(&[focused]);
                 }
             }
             Action::NextTab => self.world.cycle_tab(1),

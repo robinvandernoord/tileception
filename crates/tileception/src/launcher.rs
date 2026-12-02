@@ -404,6 +404,12 @@ const COMMANDS: &[Builtin] = &[
     builtin("Restore minimized window", "unminimize bring back", glyph::WINDOW, Does::Line("restore")),
     builtin("Float or tile window", "floating dock", glyph::WINDOW, Does::Line("float")),
     builtin("Pin or unpin window", "pin fix lock place keep sticky", glyph::PIN, Does::Line("pin")),
+    builtin(
+        "Desktop size for window",
+        "mobile responsive narrow wide layout zoom out scale",
+        glyph::WINDOW,
+        Does::Line("desktop-size"),
+    ),
     builtin("Fullscreen", "full screen", glyph::WINDOW, Does::Line("fullscreen")),
     builtin("Close window", "quit", glyph::CLOSE, Does::Line("close")),
     builtin("Toggle split", "stack side by side rotate", glyph::OVERVIEW, Does::Line("toggle-split")),

@@ -164,6 +164,9 @@ pub struct Tileception {
     pub notification_bus: Option<String>,
     pub media_bus: Option<String>,
     pub gap_drag: Option<GapDrag>,
+    /// Windows shown at desktop size: told they are at least
+    /// `DESKTOP_WIDTH` wide and drawn scaled down into narrower slots.
+    pub desktop_size: std::collections::HashSet<WindowId>,
     pub move_drag: Option<MoveDrag>,
     pub resize_drag: Option<ResizeDrag>,
     /// A program's drag and drop in progress here.
@@ -413,6 +416,7 @@ impl Tileception {
             config,
             nested,
             gap_drag: None,
+            desktop_size: std::collections::HashSet::new(),
             move_drag: None,
             drag: None,
             resize_drag: None,
@@ -712,6 +716,9 @@ impl Tileception {
                 || wants_float(window)
         });
         let placement = if float { Placement::Float } else { Placement::Dock };
+        if rule.desktop_size {
+            self.desktop_size.insert(window_id);
+        }
         tracing::info!(window = window_id.0, app = app_id(window), ?placement, "new window");
         // The new window takes the keyboard. Behind a fullscreen window it
         // would do so unseen, so that one returns to the layout first.
@@ -868,6 +875,7 @@ impl Tileception {
         }
         self.selection.windows.remove(&window_id);
         self.settled_dialogs.remove(&window_id);
+        self.desktop_size.remove(&window_id);
         if self.windows.remove(&window_id).is_none() {
             return;
         }
@@ -918,7 +926,11 @@ impl Tileception {
                 if Some(placement.window) == self.fullscreen || self.world.float_needs_size(placement.window) {
                     continue;
                 }
-                let size = slot_size(&placement.rect);
+                let size = if self.desktop_size.contains(&placement.window) {
+                    desktop_size(&placement.rect, self.config.file.general.min_live_scale)
+                } else {
+                    slot_size(&placement.rect)
+                };
                 let Some(window) = self.windows.get(&placement.window) else {
                     // Another machine's window: its owner sizes it, and keeps
                     // its menus on this screen.
@@ -1202,6 +1214,21 @@ pub(crate) fn wants_float(window: &Window) -> bool {
 /// The size to ask of a window laid out in `slot`: the whole pixels it holds.
 /// Rounding up would make the window half a pixel too big, so it would be
 /// drawn a hair smaller than it is, resampled and blurry.
+/// The width a window at desktop size is told it has at least, wide
+/// enough for most programs to keep their desktop layout.
+pub(crate) const DESKTOP_WIDTH: f64 = 1280.0;
+
+/// The size to tell a window at desktop size: its slot enlarged to
+/// `DESKTOP_WIDTH` wide, keeping its shape, so drawing it into the slot
+/// scales it down. Never by more than to `min_scale`, below which the
+/// window would stop taking input; a slot that is wide enough stays as it is.
+pub(crate) fn desktop_size(slot: &Rect, min_scale: f64) -> Size<i32, Logical> {
+    let scale = (slot.w / DESKTOP_WIDTH).clamp(min_scale, 1.0);
+    // Rounded down, so the window drawn into the slot is at least `scale`.
+    let whole = |length: f64| (length / scale + 1e-6).floor().max(1.0) as i32;
+    (whole(slot.w), whole(slot.h)).into()
+}
+
 pub(crate) fn slot_size(slot: &Rect) -> Size<i32, Logical> {
     // A slot a rounding error short of a whole pixel still gets that pixel.
     let whole = |length: f64| (length + 1e-6).floor().max(1.0) as i32;
@@ -1397,6 +1424,20 @@ impl ClientData for ClientState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_size_widens_narrow_slots_within_the_live_scale() {
+        // 640 wide is half of 1280: twice as large, keeping the shape.
+        assert_eq!(desktop_size(&Rect::new(0.0, 0.0, 640.0, 400.0), 0.5), (1280, 800).into());
+        // Narrower slots stop at the smallest scale that still takes input.
+        assert_eq!(desktop_size(&Rect::new(0.0, 0.0, 400.0, 300.0), 0.5), (800, 600).into());
+        // Wide enough already: the slot's own size.
+        assert_eq!(desktop_size(&Rect::new(0.0, 0.0, 1600.0, 900.0), 0.5), (1600, 900).into());
+        // Drawn back into the slot, it is never below the live scale.
+        let slot = Rect::new(0.0, 0.0, 333.3, 517.7);
+        let size = desktop_size(&slot, 0.5);
+        assert!(slot.w / f64::from(size.w) >= 0.5 && slot.h / f64::from(size.h) >= 0.5);
+    }
 
     #[test]
     fn a_modal_dialog_takes_its_parents_focus() {
