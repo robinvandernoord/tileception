@@ -150,6 +150,7 @@ group where the first selected window was. Use **Super+U** to zoom back out, or
 | Super+G                     | Combine selected windows into tabs                             |
 | Super+Tab / Super+Shift+Tab | Switch to the next / previous tab                              |
 | Super+V / Super+Shift+F     | Switch windows between floating and tiled                      |
+| Super+P                     | Pin windows in place, or unpin them                            |
 | Super+D                     | Clear the desk, or restore the cleared windows                 |
 | Super+H                     | Minimize windows                                               |
 | Super+Shift+H               | Restore the most recently minimized window                     |
@@ -178,6 +179,22 @@ in a tile. Drag a tab to another tile's edge to separate it into its own tile.
 
 **Super+V** switches a window between floating above the layout and being tiled.
 Floating windows can be moved and resized with the same Alt-drag controls.
+
+### Pinning windows
+
+**Super+P** pins the focused window, or the selected windows, to their place
+in the layout; press it again to unpin. A pin badge shows in the window's top
+right corner. You can also type **Pin** in the launcher, or run `tileception
+msg pin`.
+
+A pinned window is not moved: dragging it, **Super+Shift+Arrow keys**,
+**Super+V** and **Super+J** on its split leave it where it is, and `move-output`
+does not take it to another screen. Other windows do not move into or past it
+either: a drop on it shows no preview, and a window opened while the pinned
+one has focus goes beside the window you used before it. The pinned window
+still grows or shrinks when windows around it close, move away or are
+resized, and you can still resize, minimize and close it. The pin lasts while
+the window is minimized and in a restored layout.
 
 Dialogs float by themselves. A dialog opens centred over the window it belongs
 to, in that window's area on a split screen; this includes the file chooser
