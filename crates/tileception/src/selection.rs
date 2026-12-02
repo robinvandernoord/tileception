@@ -11,6 +11,7 @@ use crate::{
     render::{OutputElement, push_image, push_shape},
     shapes::Shape,
     theme::Colour,
+    ui::{Button, Look, Painter, PointerAction, PointerTarget, glyph},
 };
 
 #[derive(Default)]
@@ -123,41 +124,37 @@ impl Tileception {
         true
     }
 
-    /// A pin badge in the top right corner of each pinned window, which
-    /// the selection's check mark (top left) leaves free.
-    pub fn pin_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
-        let pinned: Vec<_> = self
-            .drawn_windows(self.now())
+    /// Where each pinned window's pin button is: in its top right corner,
+    /// which the selection's check mark (top left) leaves free.
+    fn pin_buttons(&self) -> Vec<(WindowId, Rect)> {
+        if !self.is_active_output() {
+            return Vec::new();
+        }
+        self.drawn_windows(self.now())
             .into_iter()
             .filter(|drawn| self.world.is_pinned(drawn.window_id) && self.fullscreen != Some(drawn.window_id))
-            .collect();
-        let mut out = Vec::new();
-        if pinned.is_empty() {
-            return out;
+            .map(|drawn| (drawn.window_id, Rect::new(drawn.slot.right() - 30.0, drawn.slot.y + 8.0, 22.0, 22.0)))
+            .collect()
+    }
+
+    /// The pin buttons, which unpin their windows.
+    pub fn pin_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
+        let buttons = self.pin_buttons();
+        if buttons.is_empty() {
+            return Vec::new();
         }
-        let shapes = self.shapes(renderer);
-        let theme = &self.theme;
-        for drawn in pinned {
-            let badge = Rect::new(drawn.slot.right() - 30.0, drawn.slot.y + 8.0, 22.0, 22.0);
-            if let Some(pin) = self.glyphs.image(crate::ui::glyph::PIN, 14, theme.text) {
-                push_image(&mut out, renderer, &pin, (badge.x + 4.0, badge.y + 4.0), self.scale);
-            }
-            push_shape(
-                &mut out,
-                shapes.as_ref(),
-                &badge,
-                Shape {
-                    radius: 11.0,
-                    fill: (theme.surface_raised, theme.surface_raised),
-                    border_width: 1.0,
-                    border: theme.accent.alpha(0.6),
-                    glow_radius: 10.0,
-                    glow: Colour([0.0, 0.0, 0.0, 0.4]),
-                    ..Default::default()
-                },
-            );
+        let pointer = Point::new(self.pointer.x, self.pointer.y);
+        let mut painter = Painter::new(self, renderer);
+        for (_, rect) in buttons {
+            painter.button(rect, Button::glyph(glyph::PIN, Look::Plain).round().raised(), rect.contains(pointer));
         }
-        out
+        painter.finish()
+    }
+
+    /// The pin button under a point, if any.
+    pub(crate) fn pin_pointer_target(&self, point: Point) -> Option<PointerTarget> {
+        let (window, rect) = self.pin_buttons().into_iter().find(|(_, rect)| rect.contains(point))?;
+        Some(PointerTarget::button(rect, Unpin(window)))
     }
 
     pub fn selection_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
@@ -218,5 +215,18 @@ impl Tileception {
             );
         }
         out
+    }
+}
+
+/// A pinned window's pin button, which unpins it.
+#[derive(PartialEq)]
+struct Unpin(WindowId);
+
+impl PointerAction for Unpin {
+    fn activate(&self, state: &mut Tileception, _rect: Rect, _point: Point) {
+        let now = state.now();
+        state.world.toggle_pin(self.0, now);
+        state.apply_layout();
+        state.persist_layout();
     }
 }

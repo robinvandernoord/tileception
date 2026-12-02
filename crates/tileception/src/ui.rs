@@ -185,7 +185,7 @@ impl Tileception {
         if self.strip_takes(point) {
             return self.strip_pointer_target(point);
         }
-        None
+        self.pin_pointer_target(point)
     }
 
     pub(crate) fn shell_pointer_button(&mut self, pressed: bool) -> bool {
@@ -756,6 +756,9 @@ pub struct Button<'a> {
     enabled: bool,
     focused: bool,
     round: bool,
+    /// Over a window's content rather than one of Tileception's surfaces:
+    /// an accent edge and a shadow, so it shows on any background.
+    raised: bool,
 }
 
 /// The arrow part of a split button: a button and, joined to its right
@@ -785,6 +788,7 @@ impl<'a> Button<'a> {
             enabled: true,
             focused: false,
             round: false,
+            raised: false,
         }
     }
     pub fn primary(label: &'a str) -> Button<'a> {
@@ -827,6 +831,10 @@ impl<'a> Button<'a> {
     /// Fully rounded ends, for icon buttons.
     pub fn round(self) -> Button<'a> {
         Button { round: true, ..self }
+    }
+    /// Drawn over a window's content, such as a pinned window's pin.
+    pub fn raised(self) -> Button<'a> {
+        Button { raised: true, ..self }
     }
 }
 
@@ -1174,7 +1182,7 @@ impl<'a> Painter<'a> {
 
     pub fn button(&mut self, rect: Rect, button: Button<'_>, hover: bool) {
         let theme = self.theme();
-        let Button { label, glyph, swatch, split, detail, look, enabled, focused, round } = button;
+        let Button { label, glyph, swatch, split, detail, look, enabled, focused, round, raised } = button;
         let hover = hover && enabled;
         let radius = if round { rect.h as f32 / 2.0 } else { theme.radius };
         let outlined = |fill: Colour| Shape { border_width: 1.0, border: theme.border, ..Shape::filled(fill, radius) };
@@ -1211,6 +1219,16 @@ impl<'a> Painter<'a> {
             }),
             (shape, false) => shape,
         };
+        // Over a window, any background: an accent edge and a shadow.
+        let shape = shape.map(|shape| match raised {
+            true => Shape {
+                border: theme.accent.alpha(0.6),
+                glow_radius: 10.0,
+                glow: Colour([0.0, 0.0, 0.0, 0.4]),
+                ..shape
+            },
+            false => shape,
+        });
         if let Some(shape) = shape {
             self.shape(rect, shape);
         }
@@ -1234,7 +1252,7 @@ impl<'a> Painter<'a> {
                 self.glyph(glyph, Rect::new(left, main.y, icon, main.h), 15, ink);
                 self.text(label, Rect::new(left + icon + space, main.y, text_w + 2.0, main.h), style);
             }
-            (Some(glyph), None) => self.glyph(glyph, rect, if primary { 14 } else { 15 }, ink),
+            (Some(glyph), None) => self.glyph(glyph, rect, if primary || raised { 14 } else { 15 }, ink),
             (None, None) => {
                 let main = Rect::new(rect.x, rect.y, rect.w - split.map_or(0.0, |split| split.width), rect.h);
                 let style = Style::new(theme.font_size * 0.88, colour).weight(if primary { 600 } else { 500 });
