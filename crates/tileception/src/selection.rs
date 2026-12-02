@@ -74,7 +74,7 @@ impl Tileception {
                 let pin = windows.iter().any(|window| !self.world.is_pinned(*window));
                 for window in windows {
                     if self.world.is_pinned(window) != pin {
-                        self.world.toggle_pin(window);
+                        self.world.toggle_pin(window, now);
                     }
                 }
             }

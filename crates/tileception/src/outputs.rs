@@ -1692,7 +1692,7 @@ impl Tileception {
             .with_area(&source, |state| {
                 let float = state.world.floating_geometry(window);
                 let minimized = state.world.is_minimized(window);
-                let pinned = state.world.is_pinned(window);
+                let pinned = state.world.pin_of(window).map(|pin| pin.side);
                 if !same_screen && state.fullscreen == Some(window) {
                     state.set_fullscreen(window, false);
                 }
@@ -1723,8 +1723,9 @@ impl Tileception {
                 state.world.set_float_rect(window, rect);
             }
             // Pinned where it lands, as it was where it left.
-            if pinned {
-                state.world.toggle_pin(window);
+            if let Some(side) = pinned {
+                state.world.toggle_pin(window, now);
+                state.world.move_pin(window, side, now);
             }
             if minimized {
                 state.world.minimize(window, now);

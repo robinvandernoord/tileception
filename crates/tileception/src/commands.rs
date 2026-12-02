@@ -209,8 +209,8 @@ Windows:
   toggle-split              stack the focused row, or lay the column side by side
   cycle [next|prev]         focus the next or previous window
   float                     float the focused window above the layout, or dock it
-  pin                       pin the focused or selected windows in place, or
-                            unpin them
+  pin                       pin the focused or selected windows to the
+                            screen's edge, or unpin them
   fullscreen                cover the screen with the focused window
   game-mode [on|off|status] let Super keys reach the focused window (no
                             argument toggles)
@@ -716,12 +716,6 @@ impl Tileception {
                 } else {
                     self.selection.windows.iter().copied().collect()
                 };
-                // Pinned windows stay where they are.
-                let (pinned, windows): (Vec<_>, Vec<_>) =
-                    windows.into_iter().partition(|window| self.world.is_pinned(*window));
-                if windows.is_empty() && !pinned.is_empty() {
-                    return Err("the window is pinned; unpin it with `pin` to move it".into());
-                }
                 for window in windows {
                     self.move_window_to_area(window, &area, false)?;
                 }

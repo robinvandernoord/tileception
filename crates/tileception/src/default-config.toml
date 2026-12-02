@@ -526,7 +526,7 @@ repeat_rate = 30
 #   save <n>, go <n>      save the current view in slot 1-9, or go to it
 #   next-tab, prev-tab    in the focused tile
 #   float                 float the focused window above the layout, or dock it
-#   pin                   keep the focused window in its place (again: unpin)
+#   pin                   pin the focused window to the screen's edge (again: unpin)
 #   fullscreen            cover the whole screen with the focused window
 #   game-mode [on|off]    let Super keys reach the focused game (alone: toggle)
 #   lock                  lock the screen (see lock_command)

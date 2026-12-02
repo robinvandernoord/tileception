@@ -746,7 +746,7 @@ impl Tileception {
             }
             Action::TogglePin => {
                 if let Some(focused) = self.world.focus() {
-                    self.world.toggle_pin(focused);
+                    self.world.toggle_pin(focused, now);
                 }
             }
             Action::NextTab => self.world.cycle_tab(1),
@@ -968,7 +968,14 @@ impl Tileception {
             return;
         }
         if let Some(mut drag) = self.move_drag {
-            if drag.free {
+            if drag.free && self.world.is_pinned(drag.window) {
+                // A pinned window goes to the screen edge nearest the pointer.
+                let side = self.world.nearest_side(tileception_core::Point::new(pos.x, pos.y));
+                if self.world.move_pin(drag.window, side, now) {
+                    self.apply_layout();
+                }
+                drag.last = pos;
+            } else if drag.free {
                 // Floating windows move freely, as themselves.
                 if let Some(rect) = self.world.float_rect(drag.window) {
                     let moved = tileception_core::Rect::new(
@@ -1022,10 +1029,6 @@ impl Tileception {
 
     /// Picks a window up so it follows the pointer as a picture.
     pub(crate) fn start_move_drag(&mut self, window: WindowId, position: Point<f64, Logical>) {
-        // A pinned window stays where it is; a minimized one is not in place.
-        if self.world.is_pinned(window) && self.world.contains_window(window) {
-            return;
-        }
         let now = self.now();
         let screen = self.world.screen();
         let shown =
@@ -1358,6 +1361,12 @@ impl Tileception {
             // A click during an animation ends it.
             if self.world.is_animating(now) {
                 self.world.finish_animation();
+            }
+            // The gap beside a pinned window resizes its strip.
+            if let Some(window) = self.world.pin_border_at(point) {
+                self.resize_drag =
+                    Some(ResizeDrag { window, side_x: Side::Right, side_y: Side::Bottom, last: self.pointer });
+                return;
             }
             if let Some(drag) = self.gap_at(self.pointer) {
                 self.gap_drag = Some(drag);
