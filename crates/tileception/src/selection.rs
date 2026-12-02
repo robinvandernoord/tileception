@@ -70,6 +70,14 @@ impl Tileception {
                     }
                 }
             }
+            Action::TogglePin => {
+                let pin = windows.iter().any(|window| !self.world.is_pinned(*window));
+                for window in windows {
+                    if self.world.is_pinned(window) != pin {
+                        self.world.toggle_pin(window);
+                    }
+                }
+            }
             Action::Move(dir) => {
                 self.world.move_windows(&windows, dir, now);
             }
@@ -100,6 +108,43 @@ impl Tileception {
         }
         self.apply_layout();
         true
+    }
+
+    /// A pin badge in the top right corner of each pinned window, which
+    /// the selection's check mark (top left) leaves free.
+    pub fn pin_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
+        let pinned: Vec<_> = self
+            .drawn_windows(self.now())
+            .into_iter()
+            .filter(|drawn| self.world.is_pinned(drawn.window_id) && self.fullscreen != Some(drawn.window_id))
+            .collect();
+        let mut out = Vec::new();
+        if pinned.is_empty() {
+            return out;
+        }
+        let shapes = self.shapes(renderer);
+        let theme = &self.theme;
+        for drawn in pinned {
+            let badge = Rect::new(drawn.slot.right() - 30.0, drawn.slot.y + 8.0, 22.0, 22.0);
+            if let Some(pin) = self.glyphs.image(crate::ui::glyph::PIN, 14, theme.text) {
+                push_image(&mut out, renderer, &pin, (badge.x + 4.0, badge.y + 4.0), self.scale);
+            }
+            push_shape(
+                &mut out,
+                shapes.as_ref(),
+                &badge,
+                Shape {
+                    radius: 11.0,
+                    fill: (theme.surface_raised, theme.surface_raised),
+                    border_width: 1.0,
+                    border: theme.accent.alpha(0.6),
+                    glow_radius: 10.0,
+                    glow: Colour([0.0, 0.0, 0.0, 0.4]),
+                    ..Default::default()
+                },
+            );
+        }
+        out
     }
 
     pub fn selection_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {

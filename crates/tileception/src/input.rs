@@ -50,6 +50,8 @@ pub enum Action {
     Maximize,
     ToggleDesk,
     ToggleFloat,
+    /// Pin the focused window to its place in the layout, or unpin it.
+    TogglePin,
     NextTab,
     PrevTab,
     SaveView(usize),
@@ -742,6 +744,11 @@ impl Tileception {
                     self.world.toggle_float(focused, now);
                 }
             }
+            Action::TogglePin => {
+                if let Some(focused) = self.world.focus() {
+                    self.world.toggle_pin(focused);
+                }
+            }
             Action::NextTab => self.world.cycle_tab(1),
             Action::PrevTab => self.world.cycle_tab(-1),
             // On a split screen, a saved view holds every area's view.
@@ -787,6 +794,7 @@ impl Tileception {
             Action::Move(_)
                 | Action::Resize(..)
                 | Action::ToggleFloat
+                | Action::TogglePin
                 | Action::ToggleSplit
                 | Action::SaveView(_)
                 | Action::RecallView(_)
@@ -1014,6 +1022,10 @@ impl Tileception {
 
     /// Picks a window up so it follows the pointer as a picture.
     pub(crate) fn start_move_drag(&mut self, window: WindowId, position: Point<f64, Logical>) {
+        // A pinned window stays where it is; a minimized one is not in place.
+        if self.world.is_pinned(window) && self.world.contains_window(window) {
+            return;
+        }
         let now = self.now();
         let screen = self.world.screen();
         let shown =

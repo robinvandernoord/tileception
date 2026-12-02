@@ -1688,10 +1688,11 @@ impl Tileception {
             return Err("unknown destination output".into());
         }
         let same_screen = source.output == target.output;
-        let (float, minimized) = self
+        let (float, minimized, pinned) = self
             .with_area(&source, |state| {
                 let float = state.world.floating_geometry(window);
                 let minimized = state.world.is_minimized(window);
+                let pinned = state.world.is_pinned(window);
                 if !same_screen && state.fullscreen == Some(window) {
                     state.set_fullscreen(window, false);
                 }
@@ -1701,7 +1702,7 @@ impl Tileception {
                     window.with_surfaces(|surface, _| source.output.leave(surface));
                 }
                 state.apply_layout();
-                (float, minimized)
+                (float, minimized, pinned)
             })
             .ok_or("source output disappeared")?;
         self.with_area(target, |state| {
@@ -1720,6 +1721,10 @@ impl Tileception {
                     )
                 };
                 state.world.set_float_rect(window, rect);
+            }
+            // Pinned where it lands, as it was where it left.
+            if pinned {
+                state.world.toggle_pin(window);
             }
             if minimized {
                 state.world.minimize(window, now);

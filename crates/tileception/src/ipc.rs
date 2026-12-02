@@ -177,7 +177,8 @@ pub fn describe(state: &Tileception) -> String {
                             .map(crate::state::app_id)
                             .or_else(|| state.handoff.windows.remote_app(*window_id))
                             .unwrap_or_default();
-                        format!("{}:{}", window_id.0, app)
+                        let pin = if world.is_pinned(*window_id) { " pinned" } else { "" };
+                        format!("{}:{}{pin}", window_id.0, app)
                     })
                     .collect();
                 format!("tile {} [{}] selected {}", node_id.0, titles.join(", "), selected)

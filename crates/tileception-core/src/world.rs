@@ -1,7 +1,7 @@
 //! One world per display: the tree plus the camera, focus, history and saved
 //! views. Everything here is deterministic; the caller passes the time in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::geom::{Point, Rect, Xform};
 use crate::layout::Layout;
@@ -204,6 +204,9 @@ pub struct World {
     minimized: Vec<Minimized>,
     /// Set while Super+D has cleared the desk.
     cleared: Option<ClearedDesk>,
+    /// Pinned windows keep their place: they are not moved, and no window
+    /// is docked or tabbed into their tile. Kept while minimized.
+    pinned: HashSet<WindowId>,
     /// The output area the framed space fills, in pixels.
     screen: Rect,
     /// Where floating windows may hang, when wider than `screen`: the whole
@@ -218,6 +221,9 @@ pub struct LayoutSnapshot {
     pub floats: Vec<(WindowId, Rect)>,
     pub framed: Vec<WindowId>,
     pub saved: Vec<Vec<WindowId>>,
+    /// Absent in layouts saved before windows could be pinned.
+    #[serde(default)]
+    pub pinned: Vec<WindowId>,
 }
 
 impl World {
@@ -231,6 +237,7 @@ impl World {
                 .iter()
                 .map(|slot| slot.as_ref().map(|saved| saved.windows.clone()).unwrap_or_default())
                 .collect(),
+            pinned: self.pinned.iter().copied().collect(),
         }
     }
 
@@ -276,6 +283,16 @@ impl World {
                 (!windows.is_empty()).then(|| SavedView { node: common(&windows), windows })
             })
         });
+        // Minimized windows are not in the snapshot and keep their pins.
+        let minimized: HashSet<WindowId> = self.minimized().collect();
+        self.pinned.retain(|window_id| minimized.contains(window_id));
+        self.pinned.extend(
+            snapshot
+                .pinned
+                .iter()
+                .filter_map(|window_id| remap.get(window_id).copied())
+                .filter(|window_id| self.tree.leaf_of(*window_id).is_some()),
+        );
         self.focus = None;
         self.mru.clear();
         self.history = vec![self.framed];
@@ -307,6 +324,7 @@ impl World {
             last_float: HashMap::new(),
             minimized: Vec::new(),
             cleared: None,
+            pinned: HashSet::new(),
             screen,
             float_room: None,
         }
@@ -374,6 +392,31 @@ impl World {
         for float in self.floats.values_mut() {
             float.rect = fit_on(float.rect, room);
         }
+    }
+
+    pub fn is_pinned(&self, win: WindowId) -> bool {
+        self.pinned.contains(&win)
+    }
+
+    /// Pins a window in the layout to its place, or unpins it. Returns
+    /// whether it is pinned now.
+    pub fn toggle_pin(&mut self, win: WindowId) -> bool {
+        if !self.pinned.remove(&win) && self.contains_window(win) {
+            self.pinned.insert(win);
+        }
+        self.is_pinned(win)
+    }
+
+    /// Whether a node holds a pinned window, so that moving the node, or
+    /// splitting or tabbing into it, would move that window.
+    fn holds_pinned(&self, node: NodeId) -> bool {
+        !self.pinned.is_empty() && self.tree.windows_in(node).iter().any(|window| self.pinned.contains(window))
+    }
+
+    /// Whether a window may be docked or tabbed at `target`: not into a
+    /// pinned window's tile.
+    fn may_join(&self, target: NodeId) -> bool {
+        !(self.tree.is_leaf(target) && self.holds_pinned(target))
     }
 
     pub fn contains_window(&self, win: WindowId) -> bool {
@@ -637,6 +680,9 @@ impl World {
         if leaf == self.tree.desktop() {
             return Some(DropTarget::Float);
         }
+        if !self.may_join(leaf) {
+            return None;
+        }
         let rect = transform.apply(&self.layout.rect(leaf)?);
         let fraction_x = (point.x - rect.x) / rect.w;
         let fraction_y = (point.y - rect.y) / rect.h;
@@ -684,6 +730,14 @@ impl World {
     /// Lets go of a dragged window: a window in the layout moves, a minimized
     /// one is restored at the target instead of where it was.
     pub fn apply_drop(&mut self, win: WindowId, target: DropTarget, now: f64) {
+        if self.is_pinned(win) && self.contains_window(win) {
+            return;
+        }
+        if let DropTarget::Edge(node, _) | DropTarget::Tab(node) = target
+            && !self.may_join(self.tree.resolve(node))
+        {
+            return;
+        }
         self.minimized.retain(|minimized| minimized.window != win);
         match target {
             DropTarget::Edge(node, side) => self.move_window(win, node, side, now),
@@ -715,6 +769,9 @@ impl World {
     /// edge of the whole layout when there is no neighbour.
     pub fn move_focused(&mut self, dir: Dir, now: f64) {
         let Some(win) = self.focus else { return };
+        if self.is_pinned(win) {
+            return;
+        }
         let Some(leaf) = self.tree.tile_of(win) else { return };
         let Some(cur) = self.layout.rect(leaf) else { return };
         let side = match dir {
@@ -748,6 +805,10 @@ impl World {
             .min_by(|first, second| first.1.total_cmp(&second.1).then(first.2.total_cmp(&second.2)))
             .map(|(candidate, _, _)| candidate);
         let target = best.unwrap_or(self.tree.root());
+        // Moving past a pinned window would move it; the window stays put.
+        if !self.may_join(target) {
+            return;
+        }
         self.move_window(win, target, side, now);
     }
 
@@ -759,6 +820,9 @@ impl World {
             Dir::Up => Side::Top,
             Dir::Down => Side::Bottom,
         };
+        if windows.iter().any(|window_id| self.is_pinned(*window_id)) {
+            return;
+        }
         let mut tiled = Vec::new();
         for window_id in windows {
             if let Some(mut rect) = self.float_rect(*window_id) {
@@ -793,6 +857,9 @@ impl World {
                 (gap >= -1e-9 && overlaps).then_some((node, gap))
             }).min_by(|first, second| first.1.total_cmp(&second.1)).map(|(node, _)| node);
         let Some(target) = target else { return };
+        if self.holds_pinned(target) {
+            return;
+        }
         let target = self.tree.windows_in(target).into_iter().find(|window_id| !windows.contains(window_id));
         let moved: Vec<_> = tiled.into_iter().map(|(window_id, _)| window_id).collect();
         if let Some(target) = target
@@ -890,15 +957,29 @@ impl World {
     }
 
     /// The leaf a new window docks beside: the focused one when it is in view,
-    /// otherwise the framed space as a whole.
+    /// otherwise the framed space as a whole. A pinned focused window is
+    /// left as it is: the last window used before it takes the new one.
     fn dock_target(&self) -> NodeId {
+        let in_view = |leaf: &NodeId| *leaf != self.tree.desktop() && self.tree.is_ancestor_or_self(self.framed, *leaf);
         if let Some(leaf) = self.focus.and_then(|focused| self.tree.leaf_of(focused))
-            && leaf != self.tree.desktop()
-            && self.tree.is_ancestor_or_self(self.framed, leaf)
+            && in_view(&leaf)
         {
-            return leaf;
+            if self.may_join(leaf) {
+                return leaf;
+            }
+            let recent = self.mru.iter().rev().filter_map(|window| self.tree.leaf_of(*window));
+            if let Some(leaf) = recent.filter(in_view).find(|leaf| self.may_join(*leaf)) {
+                return leaf;
+            }
         }
-        self.framed
+        // Beside the space around a framed pinned tile, not inside it.
+        let mut target = self.framed;
+        while !self.may_join(target)
+            && let Some(parent) = self.tree.parent(target)
+        {
+            target = parent;
+        }
+        target
     }
 
     /// Splits along the longer side of the target as it would be on screen.
@@ -913,6 +994,7 @@ impl World {
 
     pub fn remove_window(&mut self, win: WindowId, now: f64) {
         self.minimized.retain(|minimized| minimized.window != win);
+        self.pinned.remove(&win);
         if !self.tree.detach(win) {
             return;
         }
@@ -1063,6 +1145,9 @@ impl World {
         if self.tree.leaf_of(win) == Some(target) && self.tree.windows_in(target).len() == 1 {
             return;
         }
+        if (self.is_pinned(win) && self.contains_window(win)) || !self.may_join(target) {
+            return;
+        }
         self.tree.detach(win);
         self.floats.remove(&win);
         // Detaching may collapse the target's split; resolve finds what replaced it.
@@ -1086,6 +1171,9 @@ impl World {
     }
 
     pub fn toggle_float(&mut self, win: WindowId, now: f64) {
+        if self.is_pinned(win) {
+            return;
+        }
         if self.tree.is_floating(win) {
             self.tree.detach(win);
             if let Some(float) = self.floats.remove(&win) {
@@ -1359,6 +1447,9 @@ impl World {
     pub fn toggle_split(&mut self, now: f64) {
         let Some(tile) = self.focus.and_then(|focused| self.tree.tile_of(focused)) else { return };
         let Some(parent) = self.tree.parent(tile) else { return };
+        if self.holds_pinned(parent) {
+            return;
+        }
         self.tree.toggle_axis(parent);
         self.relayout();
         self.retarget(now);
@@ -1366,6 +1457,9 @@ impl World {
 
     /// Change only the selected windows' split, creating their subgroup if needed.
     pub fn toggle_split_windows(&mut self, windows: &[WindowId], now: f64) {
+        if windows.iter().any(|window| self.is_pinned(*window)) {
+            return;
+        }
         let Some(group) = self.tree.group_windows(windows) else { return };
         self.tree.toggle_axis(group);
         self.relayout();
@@ -1756,6 +1850,7 @@ impl World {
             root,
             floats: mine.floats.iter().chain(&theirs_snapshot.floats).copied().collect(),
             framed: Vec::new(),
+            pinned: mine.pinned.iter().chain(&theirs_snapshot.pinned).copied().collect(),
             saved: (0..self.saved.len())
                 .map(|index| {
                     let own = mine.saved.get(index).filter(|windows| !windows.is_empty());
@@ -1779,6 +1874,8 @@ impl World {
                 self.add_window(window, placement, now);
             }
         }
+        // Minimized windows are out of the tree, so the snapshot left them out.
+        self.pinned.extend(other.pinned.iter().filter(|window| other.is_minimized(**window)));
         self.last_float.extend(other.last_float);
         self.minimized.extend(other.minimized);
         self.mru = mru.into_iter().filter(|window| self.tree.leaf_of(*window).is_some()).collect();
@@ -2830,5 +2927,97 @@ mod tests {
         let remap = [WindowId(4), WindowId(5)].into_iter().map(|window| (window, window)).collect();
         assert!(again.restore_layout(&theirs, &remap, 0.0));
         assert_eq!(format!("{:?}", again.tree().snapshot()), format!("{:?}", theirs.root));
+    }
+
+    /// Three windows side by side, the middle one pinned and focused.
+    fn pinned_middle() -> World {
+        let mut world = world();
+        world.add_window(WindowId(1), Placement::Dock, 0.0);
+        world.add_window(WindowId(2), Placement::Dock, 0.0);
+        world.add_window(WindowId(3), Placement::Dock, 0.0);
+        // 1 | 2 over 3; put 3 beside 2 so the three share one row.
+        world.move_window(WindowId(3), world.tree().tile_of(WindowId(2)).unwrap(), Side::Right, 0.0);
+        world.focus_window(WindowId(2), 0.0);
+        assert!(world.toggle_pin(WindowId(2)));
+        world
+    }
+
+    #[test]
+    fn a_pinned_window_is_not_moved() {
+        let mut world = pinned_middle();
+        let before = rect_of(&world, WindowId(2));
+        world.move_focused(Dir::Left, 0.0);
+        world.move_windows(&[WindowId(2)], Dir::Right, 0.0);
+        let tile = world.tree().tile_of(WindowId(3)).unwrap();
+        world.apply_drop(WindowId(2), DropTarget::Tab(tile), 0.0);
+        world.toggle_float(WindowId(2), 0.0);
+        assert!(!world.tree().is_floating(WindowId(2)));
+        assert!(rect_of(&world, WindowId(2)).approx_eq(&before, 1e-6));
+    }
+
+    #[test]
+    fn other_windows_do_not_move_past_or_into_a_pinned_window() {
+        let mut world = pinned_middle();
+        let before = rect_of(&world, WindowId(2));
+        world.focus_window(WindowId(1), 0.0);
+        world.move_focused(Dir::Right, 0.0);
+        world.move_windows(&[WindowId(3)], Dir::Left, 0.0);
+        let pinned = world.tree().tile_of(WindowId(2)).unwrap();
+        world.apply_drop(WindowId(1), DropTarget::Tab(pinned), 0.0);
+        world.apply_drop(WindowId(3), DropTarget::Edge(pinned, Side::Bottom), 0.0);
+        assert_eq!(world.tree().windows_in(pinned), vec![WindowId(2)]);
+        assert!(rect_of(&world, WindowId(2)).approx_eq(&before, 1e-6));
+        let centre = before.center();
+        assert_eq!(world.drop_target(centre, WindowId(1), world.view(1e9)), None);
+    }
+
+    #[test]
+    fn a_new_window_docks_beside_the_last_window_used_before_a_focused_pin() {
+        let mut world = pinned_middle();
+        world.focus_window(WindowId(3), 0.0);
+        world.focus_window(WindowId(2), 0.0);
+        let before = rect_of(&world, WindowId(2));
+        world.add_window(WindowId(4), Placement::Dock, 0.0);
+        let pinned = world.tree().tile_of(WindowId(2)).unwrap();
+        assert_eq!(world.tree().windows_in(pinned), vec![WindowId(2)]);
+        assert!(rect_of(&world, WindowId(2)).approx_eq(&before, 1e-6));
+        let beside = world.tree().parent(world.tree().tile_of(WindowId(4)).unwrap());
+        assert_eq!(beside, world.tree().parent(world.tree().tile_of(WindowId(3)).unwrap()));
+    }
+
+    #[test]
+    fn a_new_window_docks_beside_a_framed_pinned_tile() {
+        let mut world = pinned_middle();
+        let pinned = world.tree().tile_of(WindowId(2)).unwrap();
+        world.frame(pinned, 0.0);
+        world.add_window(WindowId(4), Placement::Dock, 0.0);
+        assert_eq!(world.tree().windows_in(world.tree().tile_of(WindowId(2)).unwrap()), vec![WindowId(2)]);
+        assert!(world.tree().leaf_of(WindowId(4)).is_some());
+    }
+
+    #[test]
+    fn a_pin_survives_minimizing_and_a_saved_layout_but_not_closing() {
+        let mut world = pinned_middle();
+        world.minimize(WindowId(2), 0.0);
+        assert!(world.is_pinned(WindowId(2)));
+        world.restore(WindowId(2), 0.0);
+        let snapshot = world.snapshot();
+        let remap = [1, 2, 3].into_iter().map(|window| (WindowId(window), WindowId(window + 10))).collect();
+        let mut again = World::new(world.settings.clone(), world.screen());
+        assert!(again.restore_layout(&snapshot, &remap, 0.0));
+        assert!(again.is_pinned(WindowId(12)));
+        assert!(!again.is_pinned(WindowId(11)));
+        again.remove_window(WindowId(12), 0.0);
+        assert!(!again.is_pinned(WindowId(12)));
+        assert!(!again.toggle_pin(WindowId(12)), "a closed window cannot be pinned");
+    }
+
+    #[test]
+    fn unpinning_lets_the_window_move_again() {
+        let mut world = pinned_middle();
+        assert!(!world.toggle_pin(WindowId(2)));
+        let before = rect_of(&world, WindowId(2));
+        world.move_focused(Dir::Left, 0.0);
+        assert!(!rect_of(&world, WindowId(2)).approx_eq(&before, 1e-6));
     }
 }
