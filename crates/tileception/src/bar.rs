@@ -1307,7 +1307,7 @@ impl Tileception {
         if level > 0.001 {
             painter.tooltip(|painter| self.draw_updates_popover(painter, level));
         }
-        let level = ease_out(self.bar.minimap.zoom.level(duration));
+        let level = ease_out(self.minimap_level());
         if level > 0.001 {
             let chip = layout.as_ref().and_then(|placed| placed.minimap).unwrap_or_else(|| {
                 let out = self.output_rect();

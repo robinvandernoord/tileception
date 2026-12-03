@@ -23,6 +23,10 @@ const DRAG: f64 = 4.0;
 /// Space between the areas of a split screen on the card, and on the chip.
 const PART_GAP: f64 = 6.0;
 const CHIP_PART_GAP: f64 = 2.0;
+/// Seconds the card takes to zoom open from a hover, and closed again when
+/// the pointer leaves: it answers the pointer like a tooltip, so it is
+/// quicker than the animation a click or the command starts.
+const HOVER_ZOOM: f64 = 0.12;
 
 #[derive(Default)]
 pub struct Minimap {
@@ -34,6 +38,8 @@ pub struct Minimap {
     /// Closed while the pointer may still be on the chip: hovering opens it
     /// again only after the pointer has left.
     rearm: bool,
+    /// Seconds the zoom under way takes.
+    speed: f64,
 }
 
 /// What the pointer does on the open card, in which area of the screen.
@@ -126,19 +132,40 @@ impl Tileception {
         self.close_calendar();
         self.close_tray();
         self.close_network();
-        let duration = self.world.settings.animation;
-        self.bar.minimap.zoom.set(true, duration);
+        self.zoom_minimap(true, self.world.settings.animation);
         self.bar.minimap.pinned = true;
     }
 
     /// Zooms the card back into the chip. Returns whether it was open.
     pub fn close_minimap(&mut self) -> bool {
+        // A card the pointer opened goes as quickly when it leaves.
+        let duration = if self.bar.minimap.pinned { self.world.settings.animation } else { self.hover_zoom() };
         let minimap = &mut self.bar.minimap;
         minimap.press = None;
         minimap.pinned = false;
         minimap.rearm = true;
-        let duration = self.world.settings.animation;
-        self.bar.minimap.zoom.set(false, duration)
+        self.zoom_minimap(false, duration)
+    }
+
+    /// How far the card is open, from 0 to 1, before easing.
+    pub(crate) fn minimap_level(&self) -> f64 {
+        self.bar.minimap.zoom.level(self.bar.minimap.speed)
+    }
+
+    fn hover_zoom(&self) -> f64 {
+        self.world.settings.animation.min(HOVER_ZOOM)
+    }
+
+    /// Starts the card zooming open or closed over `duration` seconds.
+    /// Returns whether that changed anything.
+    fn zoom_minimap(&mut self, open: bool, duration: f64) -> bool {
+        let minimap = &mut self.bar.minimap;
+        // Where a zoom already under way has got to follows its own speed.
+        let changed = minimap.zoom.set(open, minimap.speed);
+        if changed {
+            minimap.speed = duration;
+        }
+        changed
     }
 
     /// Hovering the chip opens the card; it closes again when the pointer
@@ -158,8 +185,7 @@ impl Tileception {
         let minimap = &self.bar.minimap;
         if !minimap.zoom.open {
             if over_chip && !blocked && !minimap.rearm {
-                let duration = self.world.settings.animation;
-                self.bar.minimap.zoom.set(true, duration);
+                self.zoom_minimap(true, self.hover_zoom());
             }
             return;
         }
@@ -261,29 +287,38 @@ impl Tileception {
         }
     }
 
+    /// Where the chip draws its map.
+    fn minimap_chip_area(chip: Rect) -> Rect {
+        Rect::new(chip.x + 6.0, chip.y + 4.0, chip.w - 12.0, chip.h - 8.0)
+    }
+
     pub(crate) fn draw_minimap_chip(&self, painter: &mut Painter, chip: Rect) {
-        let area = Rect::new(chip.x + 6.0, chip.y + 4.0, chip.w - 12.0, chip.h - 8.0);
+        let area = Self::minimap_chip_area(chip);
         painter.fill(area, self.theme.background, 2.0);
         self.draw_minimap(painter, area, false, None);
     }
 
     /// The chip grown into the card, along the same curve the camera uses.
+    /// The map grows with it from the chip's map, so the card is never
+    /// empty; only the line under it fades in once the card is nearly there.
     pub(crate) fn draw_minimap_card(&self, painter: &mut Painter, chip: Rect, level: f64) {
         let theme = &self.theme;
         let card = self.minimap_card_for(Some(chip));
         let rect = chip.zoom_lerp(&card, level);
         let (alpha, offset) = (painter.alpha, painter.offset);
         painter.popup(rect);
-        // The map fades in once the card is nearly there, and moves with it.
+        let full_area = Self::minimap_area(card);
+        let area = Self::minimap_chip_area(chip).zoom_lerp(&full_area, level);
+        painter.fill(area.inset(-2.0), theme.background, 4.0);
+        let pointer = Point::new(self.pointer.x, self.pointer.y);
+        let gesture = self.minimap_gesture(pointer, card);
+        self.draw_minimap(painter, area, true, gesture);
+        // The label moves with the card.
         painter.alpha = alpha * crate::bar::card_contents(level);
         let (from, target) = (card.center(), rect.center());
         painter.offset = (offset.0 + target.x - from.x, offset.1 + target.y - from.y);
         if painter.alpha > 0.0 {
-            let area = Self::minimap_area(card);
-            painter.fill(area.inset(-2.0), theme.background, 4.0);
-            let pointer = Point::new(self.pointer.x, self.pointer.y);
-            let gesture = self.minimap_gesture(pointer, card);
-            self.draw_minimap(painter, area, true, gesture);
+            let area = full_area;
             let label = Rect::new(area.x + 2.0, area.bottom() + 4.0, area.w - 4.0, LABEL_H - 4.0);
             let style = Style::new(theme.font_size * 0.8, theme.muted);
             painter.text(&self.minimap_label(gesture), label, style);
