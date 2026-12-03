@@ -69,6 +69,16 @@ Wizard remembers the choice for that agent. A command set under
 `[wizard.agents]` in the config (see [Configuration](configuration.md#wizard))
 takes precedence; remove it there to choose in the list.
 
+### Uninstalling
+
+An agent Wizard downloaded itself shows **Managed installation** and its
+version in the list, with an **Uninstall** button beside it, for example to
+remove one installed by accident. Wizard asks first; choose **Uninstall** again
+to remove it, or **Cancel** to keep it. Only Wizard's own download is removed:
+agents you installed yourself, or that run with `bunx`, `npx` or `uvx`, have
+no such button. Uninstalling the agent in use stops it, and you choose an
+agent again.
+
 ### Updates
 
 Wizard keeps agents it downloaded or starts with `bunx`, `npx` or `uvx` at the

@@ -59,6 +59,8 @@ const MAX_LINES: u8 = 200;
 const SCROLL_STEP: f64 = 48.0;
 const ROW_H: f64 = 56.0;
 const BUTTON_H: f64 = 34.0;
+/// The width of the buttons that uninstall an agent from its row.
+const UNINSTALL_W: f64 = 96.0;
 const GAP: f64 = 10.0;
 /// Lines of a diff shown in a question; the rest are counted.
 const DIFF_LINES: usize = 24;
@@ -469,6 +471,11 @@ pub struct Doctor {
     unconfirmed: Option<Unconfirmed>,
     /// The path of a program to run instead is being typed.
     path_entry: Option<PathEntry>,
+    /// The agent, by registry id, whose downloaded copy the picker asks
+    /// whether to uninstall.
+    uninstalling: Option<String>,
+    /// The agent whose copy could not be uninstalled, shown on its row.
+    uninstall_failed: Option<String>,
     /// The field's other text: the message while the picker shows, which
     /// searches it instead, and the search otherwise.
     stashed: TextInput,
@@ -602,6 +609,8 @@ impl Default for Doctor {
             versions: saved.versions,
             unconfirmed: None,
             path_entry: None,
+            uninstalling: None,
+            uninstall_failed: None,
             stashed: TextInput::default(),
             session: None,
             running: Running::default(),
@@ -685,6 +694,15 @@ fn picker_groups<'a>(
     groups
 }
 
+/// Whether an agent's row offers to uninstall it, given whether Wizard keeps
+/// a downloaded copy of it and whether that agent is starting: only a copy
+/// Wizard downloaded, never one installed some other way or run with npx or
+/// uvx. `Some(false)` while it starts (and perhaps downloads an update).
+fn uninstall_offer(agent: &Agent, kept: bool, starting: bool) -> Option<bool> {
+    let downloaded = matches!(agent.launch, tileception_acp::Launch::Binary { .. });
+    (kept && downloaded).then_some(!starting)
+}
+
 /// Session events carry their owner; registry events have no owner.
 type DoctorEvent = (Option<u64>, Event);
 
@@ -702,6 +720,7 @@ impl Doctor {
         self.view = view;
         self.focus = None;
         self.scroll = 0.0;
+        self.uninstalling = None;
     }
 
     /// Leaves typing a path, giving the field back the message it held.
@@ -781,6 +800,11 @@ enum Hit {
     PopOut(bool),
     /// Restart the agent on the registry's newer version, by its message.
     Update(usize),
+    /// Ask whether to remove the copy Wizard downloaded of an agent, by its
+    /// registry id; then remove it, or keep it after all.
+    Uninstall(String),
+    ConfirmUninstall(String),
+    CancelUninstall(String),
 }
 
 /// A row of a menu over the conversation.
@@ -905,7 +929,7 @@ enum Block {
         rect: Rect,
         label: String,
         hit: Option<Hit>,
-        primary: bool,
+        look: Look,
     },
     Diff {
         rect: Rect,
@@ -1532,12 +1556,67 @@ impl Tileception {
             },
             Effective::Use(Installation::Wizard) => match self.doctor.kept.get(&agent.agent_id) {
                 Some(version) if newer(version) => {
-                    format!("Wizard's copy {version} (the registry has {})", agent.version)
+                    format!("Managed installation {version} (the registry has {})", agent.version)
                 }
-                Some(version) => format!("Wizard's copy {version}"),
+                Some(version) => format!("Managed installation {version}"),
                 None => return None,
             },
         })
+    }
+
+    /// Whether an agent's row offers to uninstall it: only where Wizard
+    /// downloaded and keeps a copy. `Some(false)` while that copy is being
+    /// started, and perhaps updated, so the button waits.
+    fn uninstall_offer(&self, agent: &Agent) -> Option<bool> {
+        let starting = self.doctor.agent.as_ref() == Some(&agent.agent_id)
+            && self.doctor.session.is_some()
+            && matches!(self.doctor.status, Status::Starting(_));
+        uninstall_offer(agent, self.doctor.kept.contains_key(&agent.agent_id), starting)
+    }
+
+    /// Removes the copy of an agent that Wizard downloaded, once the user
+    /// confirmed. When that copy is the chosen agent's, the agent stops and
+    /// is no longer chosen, rather than downloading it again; a choice of
+    /// Wizard's copy is forgotten.
+    fn uninstall_agent(&mut self, agent_id: &str) {
+        self.doctor.uninstalling = None;
+        let Some(agent) = self
+            .doctor
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.as_ref().ok())
+            .and_then(|agents| agents.iter().find(|agent| agent.agent_id == agent_id))
+            .cloned()
+        else {
+            return;
+        };
+        if self.uninstall_offer(&agent) != Some(true) {
+            return;
+        }
+        let uses_it = self.effective_installation(&agent) == Effective::Use(Installation::Wizard);
+        if uses_it && self.doctor.agent.as_deref() == Some(agent_id) {
+            self.doctor.discard_session();
+            self.doctor.busy = false;
+            self.doctor.unconfirmed = None;
+            self.doctor.end_path_entry();
+            self.doctor.agent = None;
+            self.doctor.running = Running::default();
+            self.doctor.status = Status::Starting(String::new());
+        }
+        if self.doctor.installations.get(agent_id) == Some(&Installation::Wizard) {
+            self.doctor.installations.remove(agent_id);
+        }
+        self.save_doctor();
+        if let Err(error) = tileception_acp::install::uninstall(&agent) {
+            tracing::warn!("could not uninstall {}: {error}", agent.name);
+            self.doctor.uninstall_failed = Some(agent_id.to_string());
+        }
+        // What is left, if removing stopped partway.
+        match tileception_acp::install::kept_version(&agent) {
+            Some(version) => self.doctor.kept.insert(agent.agent_id, version),
+            None => self.doctor.kept.remove(agent_id),
+        };
+        self.doctor_changed();
     }
 
     /// An agent the user has set up: in the config, chosen or given a copy.
@@ -2796,7 +2875,16 @@ impl Tileception {
                 FocusKey::Choose(place) => {
                     self.doctor.focus = None;
                     self.doctor.selected = None;
-                    self.doctor_hit(focusables[place].clone());
+                    let hit = focusables[place].clone();
+                    self.doctor_hit(hit.clone());
+                    // Asking whether to uninstall, the keyboard stays on the
+                    // row: on Cancel, and back on Uninstall from there.
+                    self.doctor.focus = match hit {
+                        Hit::Uninstall(agent_id) => Some(Hit::CancelUninstall(agent_id)),
+                        Hit::CancelUninstall(agent_id) => Some(Hit::Uninstall(agent_id)),
+                        _ => None,
+                    };
+                    self.reveal_doctor_focus();
                     return self.doctor_changed();
                 }
                 FocusKey::Leave => {
@@ -2857,6 +2945,7 @@ impl Tileception {
                 input.clear();
             }
             keysyms::KEY_Escape if self.doctor.path_entry.is_some() && !picker => self.doctor_hit(Hit::CancelPath),
+            keysyms::KEY_Escape if picker && self.doctor.uninstalling.is_some() => self.doctor.uninstalling = None,
             keysyms::KEY_Escape if picker && !input.text.is_empty() => input.clear(),
             keysyms::KEY_Escape if picker && self.doctor.agent.is_some() => self.doctor.show(View::Conversation),
             keysyms::KEY_Escape => self.close_doctor(),
@@ -3561,6 +3650,12 @@ impl Tileception {
             Hit::ClosePicker => {}
             Hit::ReloadRegistry => self.load_registry(true),
             Hit::Update(index) => self.update_agent(index),
+            Hit::Uninstall(agent_id) => {
+                self.doctor.uninstall_failed = None;
+                self.doctor.uninstalling = Some(agent_id);
+            }
+            Hit::CancelUninstall(_) => self.doctor.uninstalling = None,
+            Hit::ConfirmUninstall(agent_id) => self.uninstall_agent(&agent_id),
             Hit::Login(method) => {
                 let asks = self
                     .doctor
@@ -4184,7 +4279,7 @@ impl Tileception {
                         rect: Rect::new(left + width / 2.0 - 60.0, top, 120.0, BUTTON_H),
                         label: "Try again".into(),
                         hit: Some(Hit::ReloadRegistry),
-                        primary: true,
+                        look: Look::Primary,
                     });
                 }
                 Some(Ok(agents)) => {
@@ -4212,15 +4307,65 @@ impl Tileception {
                                 }
                             });
                             let current = self.doctor.agent.as_ref() == Some(&agent.agent_id);
-                            blocks.push(Block::Row {
-                                rect: Rect::new(left, top, width, ROW_H),
-                                title: agent.name.clone(),
-                                detail,
-                                note: missing.clone(),
-                                status: self.agent_status(agent),
-                                hit: missing.is_none().then(|| Hit::Pick(agent.agent_id.clone())),
-                                current,
-                            });
+                            let uninstall = self.uninstall_offer(agent);
+                            let confirming =
+                                uninstall.is_some() && self.doctor.uninstalling.as_ref() == Some(&agent.agent_id);
+                            // Room at the end of the row for its buttons.
+                            let buttons = match (uninstall, confirming) {
+                                (None, _) => 0.0,
+                                (Some(_), false) => UNINSTALL_W + 6.0,
+                                (Some(_), true) => 2.0 * (UNINSTALL_W + 6.0),
+                            };
+                            let rect = Rect::new(left, top, width - buttons, ROW_H);
+                            if confirming {
+                                let version = self.doctor.kept.get(&agent.agent_id).cloned().unwrap_or_default();
+                                blocks.push(Block::Row {
+                                    rect,
+                                    title: format!("Uninstall {}?", agent.name),
+                                    detail: format!("Managed installation {version}"),
+                                    note: None,
+                                    status: None,
+                                    hit: None,
+                                    current: false,
+                                });
+                            } else {
+                                let failed = self.doctor.uninstall_failed.as_ref() == Some(&agent.agent_id);
+                                blocks.push(Block::Row {
+                                    rect,
+                                    title: agent.name.clone(),
+                                    detail,
+                                    note: missing.clone().or_else(|| failed.then(|| "Could not uninstall".into())),
+                                    status: self.agent_status(agent),
+                                    hit: missing.is_none().then(|| Hit::Pick(agent.agent_id.clone())),
+                                    current,
+                                });
+                            }
+                            let mut button_x = left + width - buttons + 6.0;
+                            let button_y = top + (ROW_H - BUTTON_H) / 2.0;
+                            let mut button = |label: &str, hit: Option<Hit>, look: Look| {
+                                blocks.push(Block::Button {
+                                    rect: Rect::new(button_x, button_y, UNINSTALL_W, BUTTON_H),
+                                    label: label.into(),
+                                    hit,
+                                    look,
+                                });
+                                button_x += UNINSTALL_W + 6.0;
+                            };
+                            match uninstall {
+                                None => {}
+                                Some(_) if confirming => {
+                                    button(
+                                        "Uninstall",
+                                        Some(Hit::ConfirmUninstall(agent.agent_id.clone())),
+                                        Look::Warning,
+                                    );
+                                    button("Cancel", Some(Hit::CancelUninstall(agent.agent_id.clone())), Look::Plain);
+                                }
+                                Some(ready) => {
+                                    let hit = ready.then(|| Hit::Uninstall(agent.agent_id.clone()));
+                                    button("Uninstall", hit, Look::Plain);
+                                }
+                            }
                             top += ROW_H + 4.0;
                             if current {
                                 top = self.layout_installations(&mut blocks, agent, Rect::new(left, top, width, 0.0));
@@ -4241,7 +4386,7 @@ impl Tileception {
                     rect: Rect::new(button_x, *top, 160.0, BUTTON_H),
                     label: "I've logged in".into(),
                     hit: Some(Hit::LoggedIn),
-                    primary: true,
+                    look: Look::Primary,
                 });
                 button_x += 168.0;
             }
@@ -4249,7 +4394,7 @@ impl Tileception {
                 rect: Rect::new(button_x, *top, 112.0, BUTTON_H),
                 label: "Back".into(),
                 hit: Some(Hit::BackToLogins),
-                primary: false,
+                look: Look::Plain,
             });
             *top += BUTTON_H + 2.0 * GAP;
         };
@@ -4274,7 +4419,7 @@ impl Tileception {
                 rect: Rect::new(left + width / 2.0 - 56.0, top, 112.0, BUTTON_H),
                 label: "Cancel".into(),
                 hit: Some(Hit::CancelPath),
-                primary: false,
+                look: Look::Plain,
             });
             top += BUTTON_H + 2.0 * GAP;
         } else if let Some(Unconfirmed { agent_id, path }) = &self.doctor.unconfirmed {
@@ -4353,7 +4498,7 @@ impl Tileception {
                     rect: Rect::new(left + width / 2.0 - 80.0, top + 4.0, 160.0, BUTTON_H),
                     label: "I've logged in".into(),
                     hit: Some(Hit::LoggedIn),
-                    primary: false,
+                    look: Look::Plain,
                 });
                 top += BUTTON_H + 4.0 + GAP;
             }
@@ -4423,7 +4568,7 @@ impl Tileception {
                             rect: Rect::new(left + width / 2.0 - 70.0, top, 140.0, BUTTON_H),
                             label: "Update now".into(),
                             hit: outside.is_none().then_some(Hit::Update(index)),
-                            primary: outside.is_none(),
+                            look: if outside.is_none() { Look::Primary } else { Look::Plain },
                         });
                         top += BUTTON_H + GAP;
                     }
@@ -4465,7 +4610,7 @@ impl Tileception {
                             rect: Rect::new(left + width - 78.0, top, 78.0, 30.0),
                             label: "Undo".into(),
                             hit: Some(Hit::Undo(index)),
-                            primary: false,
+                            look: Look::Plain,
                         });
                     }
                     top += 30.0 + 4.0;
@@ -4502,7 +4647,11 @@ impl Tileception {
                                     ),
                                     label: choice.name.clone(),
                                     hit: Some(Hit::Answer(index, Some(choice.choice_id.clone()))),
-                                    primary: choice.kind.starts_with("allow") && choice_index == 0,
+                                    look: if choice.kind.starts_with("allow") && choice_index == 0 {
+                                        Look::Primary
+                                    } else {
+                                        Look::Plain
+                                    },
                                 });
                             }
                             if choices.is_empty() {
@@ -4510,7 +4659,7 @@ impl Tileception {
                                     rect: Rect::new(left, top, width, BUTTON_H),
                                     label: "Decline".into(),
                                     hit: Some(Hit::Answer(index, None)),
-                                    primary: false,
+                                    look: Look::Plain,
                                 });
                             }
                             top += BUTTON_H + GAP;
@@ -5164,10 +5313,9 @@ impl Tileception {
                     painter.text(text, Rect::new(rect.right() - note_w - 2.0, rect.y + 8.0, note_w, 22.0), style);
                 }
             }
-            Block::Button { rect, label, primary, hit } => {
-                let look = if *primary { Look::Primary } else { Look::Plain };
+            Block::Button { rect, label, look, hit } => {
                 let focused = hit.is_some() && focus == hit.as_ref();
-                let button = Button::new(label, look).focused(focused).enabled(hit.is_some());
+                let button = Button::new(label, *look).focused(focused).enabled(hit.is_some());
                 painter.button(*rect, button, hit.is_some() && rect.contains(pointer));
             }
             Block::Diff { rect, lines } => {
@@ -5952,6 +6100,38 @@ mod tests {
             },
             installed: None,
         }
+    }
+
+    #[test]
+    fn only_agents_wizard_downloaded_offer_uninstall() {
+        let packaged = registry_agent("cline", "Cline");
+        let downloaded = Agent {
+            launch: tileception_acp::Launch::Binary {
+                archive: "https://example.com/goose.tar.gz".into(),
+                sha256: String::new(),
+                cmd: "./goose".into(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+            ..registry_agent("goose", "Goose")
+        };
+        assert_eq!(uninstall_offer(&downloaded, true, false), Some(true));
+        // While it starts, the button waits.
+        assert_eq!(uninstall_offer(&downloaded, true, true), Some(false));
+        // Not downloaded yet, or only installed on the computer some other way.
+        assert_eq!(uninstall_offer(&downloaded, false, false), None);
+        let on_path = Agent {
+            installed: Some(tileception_acp::local::Installed {
+                command: "/usr/bin/goose".into(),
+                prefix: Vec::new(),
+                version: Some("1.0".into()),
+                matched: tileception_acp::local::Match::Name,
+            }),
+            ..downloaded.clone()
+        };
+        assert_eq!(uninstall_offer(&on_path, false, false), None);
+        // Run with npx or uvx: nothing of Wizard's to remove.
+        assert_eq!(uninstall_offer(&packaged, true, false), None);
     }
 
     #[test]
