@@ -149,6 +149,10 @@ Use the `TILECEPTION_SOCKET` path printed at startup to target that instance
 with `tileception msg`, especially if your desktop is also running Tileception.
 The command interface supports screenshots and input injection in headless and
 nested instances. `tileception msg --help` lists the commands.
+`tileception msg lid close` and `lid open` stand in for the laptop lid; in a
+headless instance the first screen, `headless`, counts as the built-in panel,
+so start it with `TILECEPTION_HEADLESS_OUTPUTS=1280x800,1920x1080` to try a
+docked laptop.
 
 A nested or headless instance leaves updates to the desktop it runs in. Set
 `TILECEPTION_UPDATES=1` to start the update manager there too. It runs

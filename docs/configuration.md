@@ -222,6 +222,34 @@ of the other. Only the part of an edge that no other screen of the same
 machine lies beyond is shared. It applies
 when you save and does not require a special build.
 
+### Laptop lid
+
+When the lid of a laptop closes while another screen is on, the laptop's own
+panel (a connector whose name starts with `eDP`, `LVDS` or `DSI`) turns off as
+if it were unplugged: its windows move to the other screens, and programs no
+longer see it. When the lid opens, the panel comes back as a reconnected
+screen does, with its windows where they were. A screen that mirrors the
+panel shows a desktop of its own while the panel is off. Plugging a screen in
+while the lid is closed turns the panel off then; unplugging the last one
+turns it back on. To leave the panel on with the lid closed:
+
+```toml
+[general]
+lid = "ignore"   # "panel-off" | "ignore"
+```
+
+The default is `"panel-off"`. A panel that `[outputs]` disables stays off
+when the lid opens, and a screen that `[outputs]` disables does not count as
+another screen. `tileception msg outputs` lists a panel the lid has turned off.
+
+When the lid closes with no other screen on, the panel stays on and the
+session locks at once, as `tileception msg lock` does, whatever `lid` is set
+to. This also happens when the last other screen is unplugged while the lid
+is closed. Tileception never suspends on its own when the lid closes; that is
+logind's `HandleLidSwitch` and `HandleLidSwitchDocked` (in
+`/etc/systemd/logind.conf`), which by default suspend only when no other
+screen is connected.
+
 ### Touchscreen mapping
 
 Map an exact touchscreen device name from **Settings > Displays** to an output

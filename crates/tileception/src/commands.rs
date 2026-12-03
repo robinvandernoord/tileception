@@ -360,6 +360,8 @@ Simulated input (headless or nested only):
   type <text>               type text
   gesture <name>            such as Swipe3Left, Super+Pinch2In or TouchEdgeTop
   touch <x> <y> [x2 y2]     tap, or drag to the second point
+  lid close|open            close or open the laptop lid; headless, the first
+                            screen stands in for the built-in panel
 
 While the screen is locked only tree, screenshot, reload, unlock, vt,
 battery and the sound, light and media commands work.
@@ -521,7 +523,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
             };
         }
         "pointer" | "motion" | "click" | "press" | "release" | "scroll" | "key" | "keydown" | "keyup" | "type"
-        | "gesture" | "touch" => {
+        | "gesture" | "touch" | "lid" => {
             return crate::inject::parse(verb, rest).map(Command::Inject);
         }
         "colour-scheme" | "color-scheme" => {
