@@ -7,6 +7,8 @@
 //! where it makes render elements, and rasterises its own text and icons at
 //! the physical size. Xwayland clients draw at scale 1 and are enlarged.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize, Serializer};
 use smithay::{
     backend::renderer::utils::RendererSurfaceStateUserData,
@@ -22,7 +24,8 @@ use smithay::{
 
 use crate::Tileception;
 
-/// One screen's settings, under `[outputs."<connector>"]`.
+/// One screen's settings, under `[outputs."<connector>"]` or
+/// `[outputs."<monitor identity>"]`.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OutputConfig {
@@ -183,7 +186,7 @@ const MIN_SCALE: f64 = 0.5;
 const MAX_SCALE: f64 = 4.0;
 
 /// Checks `[outputs]`: scales must be numbers in range, splits sensible.
-pub fn validate(outputs: &std::collections::BTreeMap<String, OutputConfig>) -> Result<(), String> {
+pub fn validate(outputs: &BTreeMap<String, OutputConfig>) -> Result<(), String> {
     for (name, output) in outputs {
         output.mode.parse().map_err(|error| format!("[outputs.{name:?}] {error}"))?;
         match &output.split {
@@ -229,6 +232,45 @@ pub fn validate(outputs: &std::collections::BTreeMap<String, OutputConfig>) -> R
     Ok(())
 }
 
+/// The key of a screen's own `[outputs]` entry, given which keys there are:
+/// its monitor identity's, else its connector's. The most specific entry
+/// replaces the others whole; `"*"` (`entry`) applies only without one.
+pub fn own_key<'a>(has: impl Fn(&str) -> bool, connector: &'a str, identity: Option<&'a str>) -> Option<&'a str> {
+    identity.filter(|key| has(key)).or_else(|| has(connector).then_some(connector))
+}
+
+/// A screen's own `[outputs]` entry: for its monitor, else its connector.
+pub fn own_entry<'a>(
+    outputs: &'a BTreeMap<String, OutputConfig>,
+    connector: &str,
+    identity: Option<&str>,
+) -> Option<&'a OutputConfig> {
+    own_key(|key| outputs.contains_key(key), connector, identity).and_then(|key| outputs.get(key))
+}
+
+/// The `[outputs]` entry that applies to a screen: its own, else `"*"`.
+pub fn entry<'a>(
+    outputs: &'a BTreeMap<String, OutputConfig>,
+    connector: &str,
+    identity: Option<&str>,
+) -> Option<&'a OutputConfig> {
+    own_entry(outputs, connector, identity).or_else(|| outputs.get("*"))
+}
+
+/// A monitor identity, unless another connected screen has the same one:
+/// identical monitors without serial numbers cannot be told apart, so their
+/// connectors decide.
+pub fn unique_identity(identity: Option<&str>, others: impl IntoIterator<Item = Option<String>>) -> Option<&str> {
+    let identity = identity?;
+    others.into_iter().all(|other| other.as_deref() != Some(identity)).then_some(identity)
+}
+
+/// Whether a reference to a screen in the config, such as `mirror`, names
+/// this one: by connector, or by monitor identity.
+pub fn names(reference: &str, connector: &str, identity: Option<&str>) -> bool {
+    reference == connector || identity == Some(reference)
+}
+
 /// A scale the fractional-scale protocol can say exactly (it counts in
 /// 120ths), within range.
 pub fn tidy(scale: f64) -> f64 {
@@ -265,15 +307,15 @@ pub fn guess(size_mm: (i32, i32), mode: (i32, i32)) -> f64 {
 
 impl Tileception {
     /// The scale an output should have: `TILECEPTION_SCALE`, else its
-    /// `[outputs]` entry, else `[outputs."*"]`, else a guess from its size.
+    /// monitor's or connector's `[outputs]` entry, else `[outputs."*"]`,
+    /// else a guess from its size.
     pub fn wanted_scale(&self, output: &Output) -> f64 {
         if let Some(scale) = std::env::var("TILECEPTION_SCALE").ok().and_then(|value| value.trim().parse::<f64>().ok())
         {
             return tidy(scale);
         }
-        let outputs = &self.config.file.outputs;
         let setting =
-            outputs.get(&output.name()).or_else(|| outputs.get("*")).map(|output| output.scale).unwrap_or_default();
+            self.output_setting(&self.config.file.outputs, output).map(|output| output.scale).unwrap_or_default();
         match setting {
             ScaleSetting::Fixed(scale) => tidy(scale),
             ScaleSetting::Auto => {
@@ -465,6 +507,76 @@ mod tests {
         assert!(parse("[HDMI-A-1]\nmirror = \"DP-1\"\n[DP-1]\nmirror = \"eDP-1\"").is_err());
         assert!(parse("[HDMI-A-1]\nmirror = \"DP-1\"\n[DP-1]\nmirror = \"HDMI-A-1\"").is_err());
         assert!(parse("[HDMI-A-1]\nmirror = 3").is_err());
+    }
+
+    #[test]
+    fn monitor_entries_win_over_connectors_and_wildcards() {
+        let outputs: BTreeMap<String, OutputConfig> = toml::from_str(
+            "[\"*\"]\nscale = 1.25\n\
+             [DP-1]\nscale = 1.5\n\
+             [\"DEL DELL U2720Q 8XYZ123\"]\nscale = 2\nposition = [0, 0]\n",
+        )
+        .unwrap();
+        let scale =
+            |connector: &str, identity: Option<&str>| entry(&outputs, connector, identity).map(|entry| entry.scale);
+        let dell = Some("DEL DELL U2720Q 8XYZ123");
+        // The monitor's entry wins, on its usual port or another.
+        assert_eq!(scale("DP-1", dell), Some(ScaleSetting::Fixed(2.0)));
+        assert_eq!(scale("HDMI-A-1", dell), Some(ScaleSetting::Fixed(2.0)));
+        // Another monitor on the same port gets the port's settings.
+        assert_eq!(scale("DP-1", Some("GSM LG HDR 4K 0x0001")), Some(ScaleSetting::Fixed(1.5)));
+        // A screen without an EDID, as before.
+        assert_eq!(scale("DP-1", None), Some(ScaleSetting::Fixed(1.5)));
+        // Neither: the wildcard.
+        assert_eq!(scale("DP-2", Some("GSM LG HDR 4K")), Some(ScaleSetting::Fixed(1.25)));
+        assert_eq!(scale("DP-2", None), Some(ScaleSetting::Fixed(1.25)));
+        // The most specific entry replaces the others whole: nothing of the
+        // port's or the wildcard's is merged in.
+        let own = own_entry(&outputs, "DP-1", dell).unwrap();
+        assert_eq!(own.position, Some([0, 0]));
+        assert_eq!(own_entry(&outputs, "DP-2", None), None);
+        assert_eq!(own_key(|key| outputs.contains_key(key), "DP-1", dell), dell);
+        assert_eq!(own_key(|key| outputs.contains_key(key), "DP-1", Some("GSM LG HDR 4K")), Some("DP-1"));
+        assert_eq!(own_key(|key| outputs.contains_key(key), "DP-3", None), None);
+    }
+
+    #[test]
+    fn monitor_keys_that_look_like_connectors() {
+        let outputs: BTreeMap<String, OutputConfig> =
+            toml::from_str("[DP-1]\nscale = 1.5\n[DP-2]\nscale = 2\n").unwrap();
+        // The identity is checked first, whatever it looks like.
+        assert_eq!(own_entry(&outputs, "DP-2", Some("DP-1")).map(|entry| entry.scale), Some(ScaleSetting::Fixed(1.5)));
+        assert_eq!(own_entry(&outputs, "DP-1", Some("DP-1")).map(|entry| entry.scale), Some(ScaleSetting::Fixed(1.5)));
+        assert!(names("DP-1", "DP-2", Some("DP-1")));
+    }
+
+    #[test]
+    fn identical_monitors_fall_back_to_connectors() {
+        let lone = unique_identity(Some("GSM LG HDR 4K"), [None, Some("DEL DELL U2720Q 8XYZ123".to_string())]);
+        assert_eq!(lone, Some("GSM LG HDR 4K"));
+        // Two of the same monitor without serial numbers.
+        let twin = unique_identity(Some("GSM LG HDR 4K"), [Some("GSM LG HDR 4K".to_string())]);
+        assert_eq!(twin, None);
+        assert_eq!(unique_identity(None, []), None);
+        let outputs: BTreeMap<String, OutputConfig> =
+            toml::from_str("[DP-1]\nscale = 1.5\n[\"GSM LG HDR 4K\"]\nscale = 2\n").unwrap();
+        assert_eq!(entry(&outputs, "DP-1", twin).map(|entry| entry.scale), Some(ScaleSetting::Fixed(1.5)));
+        assert_eq!(entry(&outputs, "DP-2", twin), None);
+    }
+
+    #[test]
+    fn mirrors_may_name_a_monitor() {
+        assert!(names("eDP-1", "eDP-1", Some("BOE 0x0BCA")));
+        assert!(names("BOE 0x0BCA", "eDP-1", Some("BOE 0x0BCA")));
+        assert!(!names("BOE 0x0BCA", "eDP-1", None));
+        assert!(!names("DP-1", "eDP-1", Some("BOE 0x0BCA")));
+        let parse = |text: &str| -> Result<(), String> {
+            let outputs: BTreeMap<String, OutputConfig> = toml::from_str(text).map_err(|err| err.to_string())?;
+            validate(&outputs)
+        };
+        assert!(parse("[HDMI-A-1]\nmirror = \"BOE 0x0BCA\"").is_ok());
+        assert!(parse("[\"DEL DELL U2720Q 8XYZ123\"]\nmirror = \"eDP-1\"\nsplit = 2").is_ok());
+        assert!(parse("[\"DEL DELL U2720Q 8XYZ123\"]\nmirror = \"DEL DELL U2720Q 8XYZ123\"").is_err());
     }
 
     #[test]

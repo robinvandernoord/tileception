@@ -381,6 +381,13 @@ tray_max_icons = 3
 # position = [1280, 0]          # right of a 1920-wide panel at scale 1.5
 # Without positions, screens form a row in connector-name order.
 #
+# A monitor can have settings of its own, on any port, under the identity
+# `tileception msg outputs` shows for it (make code, model, serial). They
+# replace the port's settings for that monitor only.
+#
+# [outputs."DEL DELL U2720Q 8XYZ123"]
+# scale = 2
+#
 # A wide screen can be split into side-by-side areas, each with its own
 # windows, camera and Overview, as if they were screens of their own
 # (DP-2.1, DP-2.2 from the left in `tileception msg outputs`). Clicking into
