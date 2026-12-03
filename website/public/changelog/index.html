@@ -16,13 +16,13 @@
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Tileception" />
     <meta property="og:url" content="https://tileception.space/changelog/" />
-    <meta property="og:title" content="What&#x27;s new in Tileception 0.28.1" />
-    <meta property="og:description" content="What changed in each Tileception release, with screenshots of the changes." />
-    <meta property="og:image" content="https://tileception.space/og.png" />
+    <meta property="og:title" content="What&#x27;s new in Tileception 0.29.0" />
+    <meta property="og:description" content="Windows can be pinned to an edge of the screen, where they stay in view while you zoom and pan. A window can also be shown 1280 pixels wide, scaled down to fit a narrower tile." />
+    <meta property="og:image" content="https://tileception.space/changelog/v0.29.0/pin-after.gif" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="What&#x27;s new in Tileception 0.28.1" />
-    <meta name="twitter:description" content="What changed in each Tileception release, with screenshots of the changes." />
-    <meta name="twitter:image" content="https://tileception.space/og.png" />
+    <meta name="twitter:title" content="What&#x27;s new in Tileception 0.29.0" />
+    <meta name="twitter:description" content="Windows can be pinned to an edge of the screen, where they stay in view while you zoom and pan. A window can also be shown 1280 pixels wide, scaled down to fit a narrower tile." />
+    <meta name="twitter:image" content="https://tileception.space/changelog/v0.29.0/pin-after.gif" />
     <meta name="theme-color" content="#121212" />
     <meta name="color-scheme" content="light" />
     <link rel="icon" href="../favicon.ico" sizes="32x32" />
@@ -40,6 +40,12 @@
           <span>Want the short version? <a href="https://github.com/robinvandernoord/tileception/blob/master/CHANGELOG.md" target="_blank" rel="noopener">CHANGELOG.md</a></span>
         </div>
       </header>
+<section class="cl-release" id="v0.29.0">
+<div class="blk cl-version"><div><h2 class="display">0.29.0</h2><time datetime="2026-12-03">2026-12-03</time></div><p>Windows can be pinned to an edge of the screen, where they stay in view while you zoom and pan. A window can also be shown 1280 pixels wide, scaled down to fit a narrower tile.</p></div>
+<article class="blk cl-hero wide"><div class="media"><img src="v0.29.0/pin-after.gif" alt="A website pinned to the right half of the screen while the window on the left fills the rest of the screen and then shrinks back to its tile" loading="lazy" /></div><div class="text"><div class="labels"><span class="area" style="--c: var(--canvas)">Pinning</span> <a class="issue" href="https://github.com/robinvandernoord/tileception/issues/151" target="_blank" rel="noopener">#151</a></div><h3 class="display">Windows can be pinned to an edge of the screen</h3><p>Press Super+P to pin the focused window, or the selected windows, to the nearest edge of the screen. The window fills a strip along that edge and the layout fills the rest of the screen, so the pinned window stays in view while you zoom, pan or open the overview. To unpin it, press Super+P again or click the pin button in its top right corner. Unpinning leaves the window where it is on screen.</p><p class="caption">A window pinned to the right edge, with its pin button in the top right corner. The layout on the left zooms in on one window and back out, and the pinned window stays where it is.</p></div></article>
+<div class="blk cl-grid"><article class="blk cl-tile "><div class="text"><div class="labels"><span class="area" style="--c: var(--canvas)">Pinning</span></div><h3>Pinned windows can be moved and resized</h3><p>Alt-drag a pinned window to another edge to pin it there. To pin a second window beside it, Alt-drag that window onto it. To make a pinned window's strip wider or narrower, drag the gap between it and the layout or press Super+Alt+Arrow keys.</p></div></article><article class="blk cl-tile y"><div class="text"><div class="labels"><span class="area" style="--c: var(--red)">Windows</span></div><h3>Windows can be shown at desktop size</h3><p><code>tileception msg desktop-size</code> shows the focused or selected windows 1280 pixels wide, scaled down to fit their narrower tiles. Run it again to turn it off.</p></div></article></div>
+<div class="blk k cl-fixes"><h3>Fixed</h3><ul><li><span class="area" style="--c: var(--red)">Windows</span> A program that opens maximized because it remembers being maximized, such as Xviewer, now opens as a tile. Its own maximize button still does what Super+M does.</li><li><span class="area" style="--c: var(--red)">Windows</span> When you close a window you zoomed to on its own, you go back to the view you had before, instead of zooming to the window that takes its place.</li><li><span class="area" style="--c: var(--yellow)">Notifications</span> In the notification panel, the switch for Sound, Silent and Do not disturb now sits in a <strong>Notifications</strong> card. The card's header describes the current mode and shows when it ends.</li></ul></div>
+</section>
 <section class="cl-release" id="v0.28.1"><div class="blk cl-compact"><div><h2 class="display">0.28.1</h2><time datetime="2026-11-30">2026-11-30</time></div><div><ul><li><span class="area" style="--c: var(--canvas)">Dashboard</span> <b>Fixed:</b> The media player card and the launcher cards that plugins add, such as timers, appear directly under the welcome screen's panel again, as wide as the panel, until you drag them elsewhere. You can now drag other dashboard items below the panel too. When typing makes the list of results longer, the panel grows down over those items, and they hide until the list is short again.</li></ul></div></div></section>
 <section class="cl-release" id="v0.28.0">
 <div class="blk cl-version"><div><h2 class="display">0.28.0</h2><time datetime="2026-11-30">2026-11-30</time></div><p>Dashboard items can be resized, and a grid shows where they will snap.</p></div>
