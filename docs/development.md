@@ -147,6 +147,18 @@ TILECEPTION_HEADLESS_SIZE=1280x800 cargo plane run -p tileception -- --headless
 
 Use the `TILECEPTION_SOCKET` path printed at startup to target that instance
 with `tileception msg`, especially if your desktop is also running Tileception.
+
+`TILECEPTION_HEADLESS_OUTPUTS=1280x800,1920x1080` starts several headless
+screens, named `headless`, `headless-2` and so on. Headless screens have no
+EDID; to try `[outputs]` entries for a monitor, give them identities with
+`TILECEPTION_HEADLESS_MONITORS`, one `MAKE/MODEL/SERIAL` per screen in the
+same order, separated by `;`. The serial may be empty and a screen left out:
+
+```sh
+TILECEPTION_HEADLESS_OUTPUTS=1280x800,1920x1080 \
+TILECEPTION_HEADLESS_MONITORS='DEL/DELL U2720Q/8XYZ123;GSM/LG HDR 4K/' \
+cargo plane run -p tileception -- --headless
+```
 The command interface supports screenshots and input injection in headless and
 nested instances. `tileception msg --help` lists the commands.
 

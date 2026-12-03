@@ -318,12 +318,16 @@ impl Tileception {
                             "Custom"
                         }
                     } else if screen.kind == Kind::Displays {
-                        if screen.monitors.iter().any(|monitor| monitor.name == row.name) {
-                            if row.value.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
+                        if let Some(monitor) = screen.row_monitor(index) {
+                            let state = if row.value.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
                                 "Disabled"
                             } else {
                                 "Connected"
-                            }
+                            };
+                            // A monitor's own row says where it is now.
+                            if monitor.name == row.name { state } else { &format!("{state} to {}", monitor.name) }
+                        } else if screen.row_for_other_monitors(index) {
+                            "For other monitors"
                         } else if row.name == "*" {
                             "Display defaults"
                         } else {
@@ -675,9 +679,7 @@ impl Tileception {
                 Action::Add => "Add",
                 Action::Remove => {
                     if screen.kind == Kind::Displays
-                        && screen
-                            .row()
-                            .is_some_and(|row| screen.monitors.iter().any(|monitor| monitor.name == row.name))
+                        && screen.selected.is_some_and(|index| screen.row_monitor(index).is_some())
                     {
                         "Reset display"
                     } else if screen.kind == Kind::Shortcuts {
@@ -932,15 +934,15 @@ impl Tileception {
                         ..Shape::filled(if selected { theme.accent.alpha(0.14) } else { theme.background }, 5.)
                     },
                 );
+                // A monitor's own row is shown by its connector, which fits.
+                let monitor = screen.row_monitor(index);
                 painter.text(
-                    &screen.rows[index].name,
+                    monitor.map_or(&screen.rows[index].name, |monitor| &monitor.name),
                     Rect::new(rect.x + 4., rect.y, rect.w - 8., rect.h / 2.),
                     Style::new(13., theme.text).align(Align::Centre),
                 );
-                let number = screen
-                    .monitors
-                    .iter()
-                    .position(|monitor| monitor.name == screen.rows[index].name)
+                let number = monitor
+                    .and_then(|monitor| screen.monitors.iter().position(|candidate| candidate.name == monitor.name))
                     .map_or_else(|| "Offline".into(), |number| (number + 1).to_string());
                 painter.text(
                     &number,
