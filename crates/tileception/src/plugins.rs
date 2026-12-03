@@ -1224,8 +1224,13 @@ impl Host {
                 .and_then(|launcher| launcher.prefixes.clone())
                 .unwrap_or_else(|| info.prefixes.clone());
             prefixes.retain(|prefix| {
-                if prefix.is_empty() || prefix == "plugins" || prefix.chars().any(char::is_whitespace) {
-                    diagnostics.push(format!("Plugin {plugin_id}: prefix must be a nonempty word other than plugins"));
+                if prefix.is_empty()
+                    || matches!(prefix.as_str(), "plugin" | "plugins")
+                    || prefix.chars().any(char::is_whitespace)
+                {
+                    diagnostics.push(format!(
+                        "Plugin {plugin_id}: prefix must be a nonempty word other than plugin and plugins"
+                    ));
                     return false;
                 }
                 if let Some(winner) = claimed.get(prefix) {
@@ -1359,8 +1364,45 @@ pub struct Add {
     pub args: Vec<String>,
 }
 
-/// Plugin ids that commands or the launcher use for something else.
-const RESERVED: [&str; 2] = ["add", "plugins"];
+/// What `plugin` and `plugins` do to plugins themselves, rather than call
+/// one of their tools: in `tileception msg` and in the launcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    Add,
+    Remove,
+    Update,
+    List,
+    Configure,
+    Reload,
+}
+
+/// Each word for a [`Verb`]; hints and docs show only the first of each.
+const VERBS: [(&str, Verb); 10] = [
+    ("add", Verb::Add),
+    ("install", Verb::Add),
+    ("remove", Verb::Remove),
+    ("uninstall", Verb::Remove),
+    ("delete", Verb::Remove),
+    ("update", Verb::Update),
+    ("upgrade", Verb::Update),
+    ("list", Verb::List),
+    ("configure", Verb::Configure),
+    ("reload", Verb::Reload),
+];
+
+impl Verb {
+    /// The verb a word after `plugin` or `plugins` asks for.
+    pub fn parse(word: &str) -> Option<Self> {
+        VERBS.iter().find(|(name, _)| *name == word).map(|(_, verb)| *verb)
+    }
+}
+
+/// Plugin ids that commands or the launcher use for something else: the
+/// nouns and every word for a [`Verb`], so `plugin <id> <tool>` cannot be
+/// read as managing plugins.
+pub fn reserved(plugin_id: &str) -> bool {
+    matches!(plugin_id, "plugin" | "plugins") || Verb::parse(plugin_id).is_some()
+}
 
 /// Commands that run a script or package: its name is the plugin's.
 const RUNNERS: [&str; 12] =
@@ -1564,7 +1606,7 @@ impl Tileception {
         if !valid_id(&plugin_id) {
             return Err(format!("{plugin_id:?} is not a plugin id: use lowercase letters, digits, - and _"));
         }
-        if crate::bundled::IDS.contains(&plugin_id.as_str()) || RESERVED.contains(&plugin_id.as_str()) {
+        if crate::bundled::IDS.contains(&plugin_id.as_str()) || reserved(&plugin_id) {
             return Err(format!("{plugin_id} is a built-in name; choose another id with --id"));
         }
         let (installed, _) = discover(self.plugin_settings());
@@ -2636,6 +2678,19 @@ mod tests {
         assert!(Add::parse(&["--bar"]).is_err());
         assert!(Add::parse(&["--id"]).is_err());
         assert!(valid_id("my-plugin_2"));
+        // Every word `plugin` and `plugins` take is reserved, so no plugin
+        // id makes `plugin <id> <tool>` mean something else.
+        for (word, verb) in VERBS {
+            assert_eq!(Verb::parse(word), Some(verb));
+            assert!(reserved(word), "{word}");
+        }
+        for word in ["install", "uninstall", "delete", "upgrade", "plugin", "plugins"] {
+            assert!(reserved(word), "{word}");
+        }
+        assert_eq!(Verb::parse("delete"), Some(Verb::Remove));
+        assert_eq!(Verb::parse("upgrade"), Some(Verb::Update));
+        assert_eq!(Verb::parse("home"), None);
+        assert!(!reserved("home") && !reserved("odoo"));
         assert!(!valid_id("My plugin"));
         assert!(!valid_id(""));
     }

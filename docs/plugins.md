@@ -177,7 +177,7 @@ Each block switches on a place:
 
 Without `prefixes`, the plugin's own from `launcher_info` apply. An empty list
 switches its launcher source off. A prefix is a nonempty word other than
-`plugins`, matched case-sensitively at the start of the query and followed by
+`plugin` and `plugins`, matched case-sensitively at the start of the query and followed by
 whitespace: `echo` alone still searches apps, while `echo hello` asks the
 plugin. Plugins never see queries without their prefix.
 
@@ -232,7 +232,8 @@ Options go before the command:
 Adding is refused when:
 
 - the ID is already in `config.toml`, used by a manifest or a bundled plugin,
-  or reserved (`add`, `plugins`);
+  or reserved: `plugin`, `plugins` and the words they take, such as `add`,
+  `install`, `remove`, `update` and `list`;
 - the same command and arguments are already set up under another ID;
 - the command is not on the compositor's `PATH` and not an absolute path;
 - a relative script path does not exist (the shell expands `~/`, so use that
