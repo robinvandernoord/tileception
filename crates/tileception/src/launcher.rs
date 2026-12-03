@@ -181,6 +181,9 @@ pub enum Paste {
     Shot,
     /// The time typed in the notification mode menu.
     NotificationMode,
+    /// The greeter's or lock screen's field: the name of someone not
+    /// listed (true) or the password.
+    Greeter(bool),
 }
 
 /// One row of results.
@@ -778,6 +781,12 @@ impl Tileception {
                 self.schedule_render();
                 return;
             }
+            (Paste::Greeter(name), Clip::Text(mut text)) => {
+                self.greeter_insert_paste(name, &text);
+                zeroize::Zeroize::zeroize(&mut text);
+                self.schedule_render();
+                return;
+            }
             other => other,
         };
         match (target, clip) {
@@ -1294,6 +1303,7 @@ impl Tileception {
             | Paste::Prompt(..)
             | Paste::Network
             | Paste::NotificationMode
+            | Paste::Greeter(_)
             | Paste::Shot => false,
         };
         if let Some(clip) = owned.as_ref().filter(|clip| !matches!(clip, Clip::Remote(_))) {

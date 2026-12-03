@@ -222,6 +222,9 @@ impl Tileception {
             return Some(cursor);
         }
         let point = tileception_core::Point::new(self.pointer.x, self.pointer.y);
+        if self.draws_lock_screen() {
+            return self.greeter_pointer_target(point).map(|target| target.cursor);
+        }
         if self.is_locked() || (self.feedback.is_none() && self.overlay_under(point)) {
             return None;
         }
