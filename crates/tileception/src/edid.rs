@@ -51,7 +51,7 @@ impl Identity {
         let number = u32::from_le_bytes([edid[12], edid[13], edid[14], edid[15]]);
         let mut name = None;
         let mut serial = None;
-        for block in edid[54..126].chunks_exact(18) {
+        for block in edid[54..126].as_chunks::<18>().0 {
             // Display descriptors start with three zero bytes, then a tag.
             if block[..3] != [0, 0, 0] {
                 continue;
