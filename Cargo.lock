@@ -3678,6 +3678,7 @@ dependencies = [
  "async-lock",
  "cosmic-text",
  "getrandom 0.3.4",
+ "hashbrown",
  "html-escape",
  "image",
  "libc",

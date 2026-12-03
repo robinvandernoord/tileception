@@ -35,7 +35,7 @@ use crate::{
     render::OutputElement,
     settings::client::{self, Client},
     shapes::Shape,
-    text::{RichImage, RichStyle, TextImage},
+    text::{Detail, RichImage, RichStyle, TextImage},
     text_input::TextInput,
     theme::Colour,
     ui::{Align, Button, Look, Painter, Style, ease_out, glyph},
@@ -3333,7 +3333,7 @@ impl Tileception {
 
     /// Text as [`Painter::text`] draws it in `rect`.
     fn placed_text(&self, text: &str, rect: Rect, style: Style) -> Option<(Point, TextImage)> {
-        let image = self.text.borrow_mut().styled(
+        let image = self.text.borrow_mut().styled_with(
             text,
             &self.theme.font,
             style.size,
@@ -3341,6 +3341,7 @@ impl Tileception {
             rect.w.max(1.0) as f32,
             style.weight,
             style.lines,
+            Detail::GLYPHS,
         )?;
         let left = match style.align {
             Align::Left => rect.x,

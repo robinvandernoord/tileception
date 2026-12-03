@@ -1,7 +1,7 @@
 //! Text for the compositor's own interface (tab titles, menus), rasterised
 //! with cosmic-text into images that are cached and drawn as textures.
 
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc};
 
 use cosmic_text::{
     Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, UnderlineStyle, Weight, Wrap,
@@ -11,9 +11,10 @@ use smithay::{
     utils::Transform,
 };
 
-use crate::{markdown::Span, theme::Colour};
+use crate::{generations::TwoGen, markdown::Span, theme::Colour};
 
-/// Cached images beyond this count are all dropped and redrawn on demand.
+/// Cached images per generation (see [`TwoGen`]): those unused for two
+/// generations are dropped and redrawn on demand.
 const CACHE_LIMIT: usize = 512;
 /// Sizes measured without drawing are small: many more are kept.
 const SIZES_LIMIT: usize = 8192;
@@ -26,10 +27,12 @@ pub struct Field {
     pub accent: [u8; 4],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Key {
-    text: String,
-    font: String,
+/// What plain text is drawn from: stored with `String`s, looked up with
+/// `&str`s, which hash the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Key<Str> {
+    text: Str,
+    font: Str,
     size_tenths: u32,
     colour: [u8; 4],
     max_width: i32,
@@ -39,6 +42,46 @@ struct Key {
     field: Option<Field>,
 }
 
+impl Key<&str> {
+    fn owned(&self) -> Key<String> {
+        let Key { text, font, size_tenths, colour, max_width, weight, lines, field } = *self;
+        Key { text: text.to_owned(), font: font.to_owned(), size_tenths, colour, max_width, weight, lines, field }
+    }
+}
+
+impl PartialEq<Key<String>> for Key<&str> {
+    fn eq(&self, other: &Key<String>) -> bool {
+        let Key { ref text, ref font, size_tenths, colour, max_width, weight, lines, field } = *other;
+        *self == Key { text: text.as_str(), font: font.as_str(), size_tenths, colour, max_width, weight, lines, field }
+    }
+}
+
+/// What a [`TextImage`] holds besides its pixels and size. Each costs
+/// another pass over the text or its pixels, so it is found only for
+/// callers that ask for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Detail {
+    /// [`TextImage::ink`].
+    pub ink: bool,
+    /// [`TextImage::text`] and [`TextImage::glyphs`].
+    pub glyphs: bool,
+}
+
+impl Detail {
+    pub const NONE: Detail = Detail { ink: false, glyphs: false };
+    pub const INK: Detail = Detail { ink: true, glyphs: false };
+    pub const GLYPHS: Detail = Detail { ink: false, glyphs: true };
+
+    /// Whether an image with this detail has all of `need`.
+    fn covers(self, need: Detail) -> bool {
+        (self.ink || !need.ink) && (self.glyphs || !need.glyphs)
+    }
+
+    fn and(self, other: Detail) -> Detail {
+        Detail { ink: self.ink || other.ink, glyphs: self.glyphs || other.glyphs }
+    }
+}
+
 /// Text as an image. The buffer has physical pixels (see [`Text::set_scale`]);
 /// `width` and `height` are its size in logical pixels.
 #[derive(Debug, Clone)]
@@ -46,12 +89,17 @@ pub struct TextImage {
     pub buffer: MemoryRenderBuffer,
     pub width: f64,
     pub height: f64,
-    /// The text as drawn, shortened or not.
+    /// The text as drawn, shortened or not. Empty unless asked for with
+    /// [`Detail::glyphs`].
     pub text: Arc<str>,
-    /// Where each character is, for selecting text.
+    /// Where each character is, for selecting text. Empty unless asked for
+    /// with [`Detail::glyphs`].
     pub glyphs: Arc<[GlyphBox]>,
-    /// What the text covers within the image, if it drew anything.
+    /// What the text covers within the image, if it drew anything. `None`
+    /// unless asked for with [`Detail::ink`].
     pub ink: Option<Ink>,
+    /// Which of the above were found.
+    detail: Detail,
 }
 
 /// The part of a [`TextImage`] its glyphs cover, in logical pixels from the
@@ -150,10 +198,12 @@ pub struct RichStyle {
     pub mono: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RichKey {
-    spans: Vec<Span>,
-    font: String,
+/// What rich text is drawn from: stored owned, looked up borrowed, as
+/// [`Key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RichKey<Spans, Font> {
+    spans: Spans,
+    font: Font,
     size_tenths: u32,
     colour: [u8; 4],
     accent: [u8; 4],
@@ -161,6 +211,43 @@ struct RichKey {
     weight: u16,
     lines: u8,
     mono: bool,
+}
+
+type OwnedRichKey = RichKey<Vec<Span>, String>;
+
+impl RichKey<&[Span], &str> {
+    fn owned(&self) -> OwnedRichKey {
+        let RichKey { spans, font, size_tenths, colour, accent, max_width, weight, lines, mono } = *self;
+        RichKey {
+            spans: spans.to_vec(),
+            font: font.to_owned(),
+            size_tenths,
+            colour,
+            accent,
+            max_width,
+            weight,
+            lines,
+            mono,
+        }
+    }
+}
+
+impl PartialEq<OwnedRichKey> for RichKey<&[Span], &str> {
+    fn eq(&self, other: &OwnedRichKey) -> bool {
+        let RichKey { ref spans, ref font, size_tenths, colour, accent, max_width, weight, lines, mono } = *other;
+        *self
+            == RichKey {
+                spans: spans.as_slice(),
+                font: font.as_str(),
+                size_tenths,
+                colour,
+                accent,
+                max_width,
+                weight,
+                lines,
+                mono,
+            }
+    }
 }
 
 /// Styled text as an image, with where its links are in it.
@@ -171,24 +258,32 @@ pub struct RichImage {
     pub links: Vec<([f32; 4], String)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RowsKey {
-    text: String,
-    font: String,
+/// What [`Text::rows`] wraps: stored owned, looked up borrowed, as [`Key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RowsKey<Str> {
+    text: Str,
+    font: Str,
     size_tenths: u32,
     width: i32,
+}
+
+impl PartialEq<RowsKey<String>> for RowsKey<&str> {
+    fn eq(&self, other: &RowsKey<String>) -> bool {
+        let RowsKey { ref text, ref font, size_tenths, width } = *other;
+        *self == RowsKey { text: text.as_str(), font: font.as_str(), size_tenths, width }
+    }
 }
 
 pub struct Text {
     fonts: Option<FontSystem>,
     swash: SwashCache,
-    cache: HashMap<Key, TextImage>,
-    rich: HashMap<RichKey, RichImage>,
+    cache: TwoGen<Key<String>, TextImage>,
+    rich: TwoGen<OwnedRichKey, RichImage>,
     /// Wrapped rows of multi-line fields, see [`Text::rows`].
-    rows: HashMap<RowsKey, Vec<Range<usize>>>,
+    rows: TwoGen<RowsKey<String>, Vec<Range<usize>>>,
     /// Sizes measured without drawing, see [`Text::styled_size`].
-    sizes: HashMap<Key, (f64, f64)>,
-    rich_sizes: HashMap<RichKey, (f64, f64)>,
+    sizes: TwoGen<Key<String>, (f64, f64)>,
+    rich_sizes: TwoGen<OwnedRichKey, (f64, f64)>,
     /// Physical pixels per logical pixel: text is laid out in logical
     /// pixels and rasterised this much larger, so it stays sharp.
     scale: f32,
@@ -199,11 +294,11 @@ impl Default for Text {
         Text {
             fonts: None,
             swash: SwashCache::new(),
-            cache: HashMap::new(),
-            rich: HashMap::new(),
-            rows: HashMap::new(),
-            sizes: HashMap::new(),
-            rich_sizes: HashMap::new(),
+            cache: TwoGen::new(CACHE_LIMIT),
+            rich: TwoGen::new(CACHE_LIMIT),
+            rows: TwoGen::new(CACHE_LIMIT),
+            sizes: TwoGen::new(SIZES_LIMIT),
+            rich_sizes: TwoGen::new(SIZES_LIMIT),
             scale: 1.0,
         }
     }
@@ -222,12 +317,12 @@ struct PlainShaped {
 }
 
 /// Lays out plain text as [`Text::styled`] draws it, without drawing it.
-fn shape_plain(fonts: &mut FontSystem, key: &Key, scale: f32) -> PlainShaped {
+fn shape_plain(fonts: &mut FontSystem, key: &Key<&str>, scale: f32) -> PlainShaped {
     let size = key.size_tenths as f32 / 10.0 * scale;
     let max_width = (key.max_width as f32 * scale).floor() as i32;
     let metrics = Metrics::new(size, (size * 1.3).ceil());
     let attrs = Attrs::new()
-        .family(if key.font == "monospace" { Family::Monospace } else { Family::Name(&key.font) })
+        .family(if key.font == "monospace" { Family::Monospace } else { Family::Name(key.font) })
         .weight(Weight(key.weight));
 
     // Measure; if too wide (or too many lines), drop characters until it fits with "...".
@@ -249,7 +344,7 @@ fn shape_plain(fonts: &mut FontSystem, key: &Key, scale: f32) -> PlainShaped {
     let exceeds = |buffer: &Buffer, width: f32| {
         if wrapped { buffer.layout_runs().count() > max_lines } else { width > max_width as f32 }
     };
-    let mut width = width_of(&mut buffer, fonts, &key.text);
+    let mut width = width_of(&mut buffer, fonts, key.text);
     if key.field.is_none() && exceeds(&buffer, width) {
         let chars: Vec<char> = key.text.chars().collect();
         let (mut low, mut high) = (0usize, chars.len());
@@ -286,13 +381,18 @@ struct RichShaped {
 }
 
 /// The cache key for rich text, or `None` for nothing to show.
-fn rich_key(spans: &[Span], font: &str, style: RichStyle, max_width: f32) -> Option<RichKey> {
+fn rich_key<'key>(
+    spans: &'key [Span],
+    font: &'key str,
+    style: RichStyle,
+    max_width: f32,
+) -> Option<RichKey<&'key [Span], &'key str>> {
     if spans.iter().all(|span| span.text.is_empty()) || max_width < 4.0 {
         return None;
     }
     Some(RichKey {
-        spans: spans.to_vec(),
-        font: font.to_string(),
+        spans,
+        font,
         size_tenths: (style.size * 10.0).round() as u32,
         colour: style.colour.straight_rgba8(),
         accent: style.accent.straight_rgba8(),
@@ -304,11 +404,11 @@ fn rich_key(spans: &[Span], font: &str, style: RichStyle, max_width: f32) -> Opt
 }
 
 /// Lays out rich text as [`Text::rich`] draws it, without drawing it.
-fn shape_rich(fonts: &mut FontSystem, key: &RichKey, scale: f32) -> RichShaped {
+fn shape_rich(fonts: &mut FontSystem, key: &RichKey<&[Span], &str>, scale: f32) -> RichShaped {
     let size = key.size_tenths as f32 / 10.0 * scale;
     let max_width = key.max_width as f32 * scale;
     let metrics = Metrics::new(size, (size * 1.4).ceil());
-    let family = if key.mono || key.font == "monospace" { Family::Monospace } else { Family::Name(&key.font) };
+    let family = if key.mono || key.font == "monospace" { Family::Monospace } else { Family::Name(key.font) };
     let base = Attrs::new().family(family).weight(Weight(key.weight));
     let [accent_red, accent_green, accent_blue, accent_alpha] = key.accent;
     let accent = Color::rgba(accent_red, accent_green, accent_blue, accent_alpha);
@@ -348,19 +448,19 @@ fn shape_rich(fonts: &mut FontSystem, key: &RichKey, scale: f32) -> RichShaped {
         buffer.shape_until_scroll(fonts, false);
         buffer.layout_runs().count()
     };
-    let mut spans = key.spans.clone();
+    let mut spans = key.spans.to_vec();
     if layout(&mut buffer, fonts, &spans) > key.lines as usize {
         let total: usize = key.spans.iter().map(|span| span.text.chars().count()).sum();
         let (mut low, mut high) = (0usize, total);
         while low < high {
             let mid = (low + high).div_ceil(2);
-            if layout(&mut buffer, fonts, &cut_spans(&key.spans, mid)) <= key.lines as usize {
+            if layout(&mut buffer, fonts, &cut_spans(key.spans, mid)) <= key.lines as usize {
                 low = mid;
             } else {
                 high = mid - 1;
             }
         }
-        spans = cut_spans(&key.spans, low);
+        spans = cut_spans(key.spans, low);
         layout(&mut buffer, fonts, &spans);
     }
     let width = buffer.layout_runs().map(|run| run.line_w).fold(0.0f32, f32::max);
@@ -461,27 +561,23 @@ impl Text {
         let shaped = shape_rich(fonts, &key, scale);
         let size =
             (f64::from(shaped.pixel_width) / f64::from(scale), f64::from(shaped.pixel_height) / f64::from(scale));
-        if self.rich_sizes.len() >= SIZES_LIMIT {
-            self.rich_sizes.clear();
-        }
-        self.rich_sizes.insert(key, size);
+        self.rich_sizes.insert(key.owned(), size);
         Some(size)
     }
 
+    /// Styled spans as an image, with its text and glyphs for selecting
+    /// them ([`Detail::GLYPHS`]).
     pub fn rich(&mut self, spans: &[Span], font: &str, style: RichStyle, max_width: f32) -> Option<RichImage> {
         let key = rich_key(spans, font, style, max_width)?;
         if let Some(hit) = self.rich.get(&key) {
             return Some(hit.clone());
         }
-        if self.rich.len() >= CACHE_LIMIT {
-            self.rich.clear();
-        }
         let image = self.render_rich(&key)?;
-        self.rich.insert(key, image.clone());
+        self.rich.insert(key.owned(), image.clone());
         Some(image)
     }
 
-    fn render_rich(&mut self, key: &RichKey) -> Option<RichImage> {
+    fn render_rich(&mut self, key: &RichKey<&[Span], &str>) -> Option<RichImage> {
         let scale = self.scale;
         let fonts = self.fonts.get_or_insert_with(FontSystem::new);
         let RichShaped { buffer, spans, pixel_width, pixel_height } = shape_rich(fonts, key, scale);
@@ -550,7 +646,6 @@ impl Text {
             .filter_map(|(rect, span)| Some((rect.map(|coord| coord / scale), span.link.clone()?)))
             .collect();
         let (text, glyphs) = glyph_boxes(&buffer, scale, 0.0);
-        let ink = ink(&pixels, pixel_width, scale);
         let buffer = MemoryRenderBuffer::from_slice(
             &pixels,
             Fourcc::Abgr8888,
@@ -560,7 +655,8 @@ impl Text {
             None,
         );
         let (width, height) = (f64::from(pixel_width) / f64::from(scale), f64::from(pixel_height) / f64::from(scale));
-        Some(RichImage { image: TextImage { buffer, width, height, text, glyphs, ink }, links })
+        let image = TextImage { buffer, width, height, text, glyphs, ink: None, detail: Detail::GLYPHS };
+        Some(RichImage { image, links })
     }
 
     /// One line of text, shortened with "..." to fit `max_width` pixels.
@@ -590,12 +686,28 @@ impl Text {
         weight: u16,
         lines: u8,
     ) -> Option<TextImage> {
+        self.styled_with(text, font, size, colour, max_width, weight, lines, Detail::NONE)
+    }
+
+    /// [`Text::styled`], with the `detail` the caller needs.
+    #[allow(clippy::too_many_arguments, reason = "the parameters of `styled`, and what to find besides")]
+    pub fn styled_with(
+        &mut self,
+        text: &str,
+        font: &str,
+        size: f32,
+        colour: Colour,
+        max_width: f32,
+        weight: u16,
+        lines: u8,
+        detail: Detail,
+    ) -> Option<TextImage> {
         if text.is_empty() || max_width < 4.0 {
             return None;
         }
         let key = Key {
-            text: text.to_string(),
-            font: font.to_string(),
+            text,
+            font,
             size_tenths: (size * 10.0).round() as u32,
             colour: colour.straight_rgba8(),
             // Up, not down: a width measured from this text must fit it again,
@@ -605,14 +717,19 @@ impl Text {
             lines,
             field: None,
         };
-        if let Some(hit) = self.cache.get(&key) {
-            return Some(hit.clone());
-        }
-        if self.cache.len() >= CACHE_LIMIT {
-            self.cache.clear();
-        }
-        let image = self.render(&key)?;
-        self.cache.insert(key, image.clone());
+        self.plain(&key, detail)
+    }
+
+    /// The cached image for `key` with at least `detail`. An image cached
+    /// with less is drawn again with what both callers need, and replaces it.
+    fn plain(&mut self, key: &Key<&str>, detail: Detail) -> Option<TextImage> {
+        let had = match self.cache.get(key) {
+            Some(hit) if hit.detail.covers(detail) => return Some(hit.clone()),
+            Some(hit) => hit.detail,
+            None => Detail::NONE,
+        };
+        let image = self.render(key, detail.and(had))?;
+        self.cache.insert(key.owned(), image.clone());
         Some(image)
     }
 
@@ -633,8 +750,8 @@ impl Text {
             return None;
         }
         let key = Key {
-            text: text.to_string(),
-            font: font.to_string(),
+            text,
+            font,
             size_tenths: (size * 10.0).round() as u32,
             colour: colour.straight_rgba8(),
             max_width: max_width.ceil() as i32,
@@ -652,10 +769,7 @@ impl Text {
         let fonts = self.fonts.get_or_insert_with(FontSystem::new);
         let (pixel_width, pixel_height) = plain_pixels(&shape_plain(fonts, &key, scale), false);
         let size = (f64::from(pixel_width) / f64::from(scale), f64::from(pixel_height) / f64::from(scale));
-        if self.sizes.len() >= SIZES_LIMIT {
-            self.sizes.clear();
-        }
-        self.sizes.insert(key, size);
+        self.sizes.insert(key.owned(), size);
         Some(size)
     }
 
@@ -668,9 +782,24 @@ impl Text {
         width: f32,
         field: Field,
     ) -> Option<TextImage> {
+        self.field_with(text, font, size, colour, width, field, Detail::NONE)
+    }
+
+    /// [`Text::field`], with the `detail` the caller needs.
+    #[allow(clippy::too_many_arguments, reason = "the parameters of `field`, and what to find besides")]
+    pub fn field_with(
+        &mut self,
+        text: &str,
+        font: &str,
+        size: f32,
+        colour: Colour,
+        width: f32,
+        field: Field,
+        detail: Detail,
+    ) -> Option<TextImage> {
         let key = Key {
-            text: text.into(),
-            font: font.into(),
+            text,
+            font,
             size_tenths: (size * 10.0).round() as u32,
             colour: colour.straight_rgba8(),
             max_width: width.floor().max(1.0) as i32,
@@ -678,15 +807,7 @@ impl Text {
             lines: 0,
             field: Some(field),
         };
-        if let Some(image) = self.cache.get(&key) {
-            return Some(image.clone());
-        }
-        if self.cache.len() >= CACHE_LIMIT {
-            self.cache.clear();
-        }
-        let image = self.render(&key)?;
-        self.cache.insert(key, image.clone());
-        Some(image)
+        self.plain(&key, detail)
     }
 
     /// Splits text into rows that fit `width`, wrapping between words, or
@@ -694,12 +815,8 @@ impl Text {
     /// starts a row. Rows are byte ranges that together cover the text apart
     /// from its newlines, so every caret position falls in a row.
     pub fn rows(&mut self, text: &str, font: &str, size: f32, width: f32) -> Vec<Range<usize>> {
-        let key = RowsKey {
-            text: text.to_owned(),
-            font: font.to_owned(),
-            size_tenths: (size * 10.0).round() as u32,
-            width: width.floor().max(1.0) as i32,
-        };
+        let key =
+            RowsKey { text, font, size_tenths: (size * 10.0).round() as u32, width: width.floor().max(1.0) as i32 };
         if let Some(rows) = self.rows.get(&key) {
             return rows.clone();
         }
@@ -732,10 +849,9 @@ impl Text {
             }
             start += line.len() + 1;
         }
-        if self.rows.len() >= CACHE_LIMIT {
-            self.rows.clear();
-        }
-        self.rows.insert(key, rows.clone());
+        let owned =
+            RowsKey { text: text.to_owned(), font: font.to_owned(), size_tenths: key.size_tenths, width: key.width };
+        self.rows.insert(owned, rows.clone());
         rows
     }
 
@@ -758,7 +874,7 @@ impl Text {
         buffer.hit(x_pos + scroll, size * 0.6).map(|hit| hit.index).unwrap_or(text.len())
     }
 
-    fn render(&mut self, key: &Key) -> Option<TextImage> {
+    fn render(&mut self, key: &Key<&str>, detail: Detail) -> Option<TextImage> {
         let scale = self.scale;
         // Loading the system fonts takes a moment, so it waits for the first text.
         let fonts = self.fonts.get_or_insert_with(FontSystem::new);
@@ -835,8 +951,9 @@ impl Text {
                 }
             }
         }
-        let (text, glyphs) = glyph_boxes(&buffer, scale, scroll);
-        let ink = ink(&pixels, pixel_width, scale);
+        let (text, glyphs) =
+            if detail.glyphs { glyph_boxes(&buffer, scale, scroll) } else { (Arc::default(), Arc::default()) };
+        let ink = if detail.ink { ink(&pixels, pixel_width, scale) } else { None };
         let buffer = MemoryRenderBuffer::from_slice(
             &pixels,
             Fourcc::Abgr8888,
@@ -846,7 +963,7 @@ impl Text {
             None,
         );
         let (width, height) = (f64::from(pixel_width) / f64::from(scale), f64::from(pixel_height) / f64::from(scale));
-        Some(TextImage { buffer, width, height, text, glyphs, ink })
+        Some(TextImage { buffer, width, height, text, glyphs, ink, detail })
     }
 
     /// One line of text as premultiplied RGBA pixels, `size` pixels high
@@ -926,6 +1043,79 @@ mod tests {
     #[test]
     fn nothing_drawn_has_no_ink() {
         assert_eq!(ink(&pixels(&[], &[]), 4, 1.0), None);
+    }
+
+    fn label(text: &str) -> Key<&str> {
+        Key {
+            text,
+            font: "sans-serif",
+            size_tenths: 110,
+            colour: [255; 4],
+            max_width: 200,
+            weight: 400,
+            lines: 0,
+            field: None,
+        }
+    }
+
+    #[test]
+    fn borrowed_keys_find_owned_ones() {
+        let mut cache = TwoGen::new(4);
+        cache.insert(label("Files").owned(), 1);
+        assert_eq!(cache.get(&label("Files")), Some(&1));
+        assert_eq!(cache.get(&Key { weight: 600, ..label("Files") }), None);
+        assert_eq!(cache.get(&label("File")), None);
+
+        let spans = [Span::plain("Some "), Span { link: Some("https://example.org".into()), ..Span::plain("link") }];
+        let style = RichStyle {
+            size: 11.0,
+            colour: Colour::TRANSPARENT,
+            accent: Colour::TRANSPARENT,
+            weight: 400,
+            lines: 3,
+            mono: false,
+        };
+        let rich = rich_key(&spans, "sans-serif", style, 300.0).expect("there is text");
+        let mut rich_cache = TwoGen::new(4);
+        rich_cache.insert(rich.owned(), 2);
+        assert_eq!(rich_cache.get(&rich), Some(&2));
+        assert_eq!(rich_cache.get(&RichKey { spans: &spans[..1], ..rich }), None);
+
+        let rows = RowsKey { text: "one\ntwo", font: "monospace", size_tenths: 110, width: 80 };
+        let mut rows_cache = TwoGen::new(4);
+        rows_cache
+            .insert(RowsKey { text: rows.text.to_owned(), font: rows.font.to_owned(), size_tenths: 110, width: 80 }, 3);
+        assert_eq!(rows_cache.get(&rows), Some(&3));
+        assert_eq!(rows_cache.get(&RowsKey { width: 81, ..rows }), None);
+    }
+
+    #[test]
+    fn detail_covers_what_it_has() {
+        assert!(Detail::NONE.covers(Detail::NONE));
+        assert!(Detail::INK.covers(Detail::NONE));
+        assert!(!Detail::INK.covers(Detail::GLYPHS));
+        assert!(!Detail::NONE.covers(Detail::INK));
+        let both = Detail::INK.and(Detail::GLYPHS);
+        assert!(both.covers(Detail::INK) && both.covers(Detail::GLYPHS));
+    }
+
+    #[test]
+    fn detail_is_found_only_when_asked_for_and_kept_once_found() {
+        let mut text = Text::default();
+        let white = Colour::TRANSPARENT;
+        let plain = text.styled("Files", "sans-serif", 11.0, white, 200.0, 400, 0).expect("there is text");
+        assert_eq!(plain.detail, Detail::NONE);
+        assert!(plain.ink.is_none() && plain.glyphs.is_empty() && plain.text.is_empty());
+        // Asked for more, it is drawn again with both.
+        let glyphs =
+            text.styled_with("Files", "sans-serif", 11.0, white, 200.0, 400, 0, Detail::GLYPHS).expect("there is text");
+        assert_eq!(&*glyphs.text, "Files");
+        let inked =
+            text.styled_with("Files", "sans-serif", 11.0, white, 200.0, 400, 0, Detail::INK).expect("there is text");
+        assert_eq!(inked.detail, Detail::INK.and(Detail::GLYPHS));
+        // And a plain caller is served the fuller image from the cache.
+        let again = text.styled("Files", "sans-serif", 11.0, white, 200.0, 400, 0).expect("there is text");
+        assert_eq!(again.detail, inked.detail);
     }
 
     #[test]
