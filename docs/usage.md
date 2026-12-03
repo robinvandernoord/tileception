@@ -72,6 +72,11 @@ error appears in Settings.
 
 Each zoom step moves one level through the tree.
 
+A program's own maximize button does what Super+M does. A program that opens
+maximized because it remembers being so (Xviewer, for one) opens as a tile
+instead. Closing a window you zoomed to on its own takes you back to the view
+before, rather than zooming to the window that takes its place.
+
 The overview shows the whole layout. Click a window to zoom to it, or press
 Escape to leave the overview and return to your previous view.
 
@@ -182,24 +187,36 @@ Floating windows can be moved and resized with the same Alt-drag controls.
 
 ### Pinning windows
 
-**Super+P** pins the focused window, or the selected windows, to the nearer
-side of the screen; press it again to unpin. A pinned window keeps its width
-and fills a strip along that edge, and the layout fills the rest of the screen, so the window
+**Super+P** pins the focused window, or the selected windows, to the edge of
+the screen nearest to it, so a window below another pins to the bottom; press
+it again to unpin. A pinned window keeps its width (at the top or bottom, its
+height) and fills a strip along that edge, and the layout fills the rest of the screen, so the window
 stays in view while you zoom, pan or open the overview. A pin button shows in
 its top right corner; click it to unpin the window. You can also type **Pin** in the launcher, or run
 `tileception msg pin`.
 
-To move a pinned window to another edge, drag it there (Alt-drag) or press
-**Super+Shift+Arrow keys**. To make its strip wider or narrower, drag the gap
-between it and the layout, Alt+right-drag the window, or press
-**Super+Alt+Arrow keys**. The strip is at least 160 pixels wide and leaves
-the layout at least a third of the screen. Windows pinned to the same edge
-share its strip.
+To move a pinned window to another edge, Alt-drag it there: it stays pinned,
+to the edge nearest where you let go, which is outlined while you drag.
+**Super+Shift+Arrow keys** move it past the window pinned beside it, or to
+the edge the arrow points to. A window keeps the width it had at the left or
+right and the height it had at the top or bottom, so moving it to the top and
+back leaves it as wide as it was.
 
-Unpinning puts a window back where it was: in its place in the layout, or
-where it floated. **Super+V** unpins a window and
-leaves it floating. A pin lasts while its window is minimized and in a
-restored layout.
+To make its strip wider or narrower, drag the gap between it and the layout,
+Alt+right-drag the window, or press **Super+Alt+Arrow keys**. The strip is at
+least 160 pixels wide and leaves the layout at least a third of the screen.
+Windows pinned to the same edge share its strip; drag the gap between them,
+or resize along the edge, to give one more of it. To pin another window
+beside a pinned one, Alt-drag it onto that window: onto its top or bottom
+half (at the top or bottom of the screen, its left or right half) to pin it
+above or below.
+
+Unpinning does not move the window. One that was tiled becomes a tile where
+it is, beside what the screen shows and as wide (or tall) as its strip, so
+the screen looks the same; one that floated floats where it floated before,
+keeping the width (or height) you gave it while pinned. **Super+V** unpins a
+window and leaves it floating. A pin lasts while its window is minimized and
+in a restored layout.
 
 Dialogs float by themselves. A dialog opens centred over the window it belongs
 to, in that window's area on a split screen; this includes the file chooser

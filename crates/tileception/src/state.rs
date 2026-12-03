@@ -66,6 +66,8 @@ pub struct ResizeDrag {
     pub window: WindowId,
     pub side_x: tileception_core::Side,
     pub side_y: tileception_core::Side,
+    /// Only this edge moves, as when a pinned window's edge is dragged.
+    pub edge: Option<tileception_core::Side>,
     pub last: Point<f64, Logical>,
 }
 
@@ -91,6 +93,9 @@ pub struct Tileception {
     /// Windows that have been put where a dialog of their parent goes. A
     /// parent named again later leaves them where the user has them.
     settled_dialogs: std::collections::HashSet<WindowId>,
+    /// When each window was placed, to tell a program that maximizes itself
+    /// as it opens from a click on its maximize button.
+    placed_at: HashMap<WindowId, f64>,
     _xdg_dialog_state: XdgDialogState,
     pub xdg_decoration_state: XdgDecorationState,
     pub shm_state: ShmState,
@@ -362,6 +367,7 @@ impl Tileception {
             xdg_shell_state,
             xdg_foreign_state,
             settled_dialogs: std::collections::HashSet::new(),
+            placed_at: HashMap::new(),
             _xdg_dialog_state: xdg_dialog_state,
             xdg_decoration_state,
             shm_state,
@@ -726,6 +732,7 @@ impl Tileception {
             self.set_fullscreen(full, false);
         }
         let now = self.now();
+        self.placed_at.insert(window_id, now);
         self.world.add_window(window_id, placement, now);
         self.restore_window_layout(window_id);
         if let Some([width, height]) = rule.size.filter(|_| float) {
@@ -875,6 +882,7 @@ impl Tileception {
         }
         self.selection.windows.remove(&window_id);
         self.settled_dialogs.remove(&window_id);
+        self.placed_at.remove(&window_id);
         self.desktop_size.remove(&window_id);
         if self.windows.remove(&window_id).is_none() {
             return;
@@ -1084,7 +1092,14 @@ impl Tileception {
     /// fullscreen first.
     /// The maximize button in a program's own title bar: frames the window
     /// on its own, like the Maximize action, and a second press goes back.
+    /// A program's request to maximize: framing its window on its own, as
+    /// the maximize button does. Programs that remember being maximized
+    /// (Xviewer, for one) ask as they open; then the window stays a tile.
     pub fn maximize_window(&mut self, window_id: WindowId) {
+        if self.placed_at.get(&window_id).is_some_and(|placed| self.now() - placed < MAXIMIZE_AFTER) {
+            tracing::info!(window = window_id.0, "ignored a maximize request as the window opened");
+            return;
+        }
         let Some(area) = self.area_for_window(window_id) else { return };
         self.activate_area(&area);
         self.world.focus_window(window_id, self.now());
@@ -1325,6 +1340,9 @@ fn label(cmd: &str, args: &[String]) -> String {
 /// Lines a started program may write to the log; the rest is dropped, so a
 /// chatty or broken program cannot fill the disk through our log.
 const CHILD_LOG_LINES: usize = 50;
+/// Seconds after a window is placed before a maximize request from its
+/// program counts as a click on its maximize button.
+const MAXIMIZE_AFTER: f64 = 2.0;
 
 /// Passes a started program's output to the log (up to a limit) and waits
 /// for it to exit, so it does not linger as a zombie.

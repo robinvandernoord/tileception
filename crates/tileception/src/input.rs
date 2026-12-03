@@ -959,7 +959,12 @@ impl Tileception {
             }
         }
         if let Some(mut drag) = self.resize_drag {
-            let (mut delta_x, delta_y) = (pos.x - drag.last.x, pos.y - drag.last.y);
+            let (mut delta_x, mut delta_y) = (pos.x - drag.last.x, pos.y - drag.last.y);
+            match drag.edge.map(|side| side.axis()) {
+                Some(LayoutAxis::Horizontal) => delta_y = 0.0,
+                Some(LayoutAxis::Vertical) => delta_x = 0.0,
+                None => {}
+            }
             // Against the gap between areas, the window moves that gap.
             if let Some(index) = self.area_boundary_beside(drag.window, drag.side_x) {
                 self.move_area_boundary(index, delta_x);
@@ -975,14 +980,7 @@ impl Tileception {
             return;
         }
         if let Some(mut drag) = self.move_drag {
-            if drag.free && self.world.is_pinned(drag.window) {
-                // A pinned window goes to the screen edge nearest the pointer.
-                let side = self.world.nearest_side(tileception_core::Point::new(pos.x, pos.y));
-                if self.world.move_pin(drag.window, side, now) {
-                    self.apply_layout();
-                }
-                drag.last = pos;
-            } else if drag.free {
+            if drag.free {
                 // Floating windows move freely, as themselves.
                 if let Some(rect) = self.world.float_rect(drag.window) {
                     let moved = tileception_core::Rect::new(
@@ -1052,7 +1050,8 @@ impl Tileception {
             // A tab that is not on show: a picture of a typical size.
             _ => ((0.5, 0.1), (DRAG_PICTURE * screen.w, DRAG_PICTURE * screen.h)),
         };
-        let free = self.world.tree().is_floating(window) && !self.world.in_overview();
+        // A pinned window moves as a picture, as a tiled one does, to drop it anywhere.
+        let free = self.world.tree().is_floating(window) && !self.world.in_overview() && !self.world.is_pinned(window);
         self.move_drag = Some(MoveDrag { window, grab, size, target: None, free, last: position });
     }
 
@@ -1324,7 +1323,8 @@ impl Tileception {
                 let centre = shown.content.center();
                 let side_x = if point.x < centre.x { Side::Left } else { Side::Right };
                 let side_y = if point.y < centre.y { Side::Top } else { Side::Bottom };
-                self.resize_drag = Some(ResizeDrag { window: shown.window_id, side_x, side_y, last: self.pointer });
+                self.resize_drag =
+                    Some(ResizeDrag { window: shown.window_id, side_x, side_y, edge: None, last: self.pointer });
                 return;
             }
         }
@@ -1369,10 +1369,11 @@ impl Tileception {
             if self.world.is_animating(now) {
                 self.world.finish_animation();
             }
-            // The gap beside a pinned window resizes its strip.
-            if let Some(window) = self.world.pin_border_at(point) {
+            // The gap beside a pinned window resizes its strip; the gap
+            // between two pinned along an edge moves their boundary.
+            if let Some((window, side)) = self.world.pin_edge_at(point) {
                 self.resize_drag =
-                    Some(ResizeDrag { window, side_x: Side::Right, side_y: Side::Bottom, last: self.pointer });
+                    Some(ResizeDrag { window, side_x: side, side_y: side, edge: Some(side), last: self.pointer });
                 return;
             }
             if let Some(drag) = self.gap_at(self.pointer) {

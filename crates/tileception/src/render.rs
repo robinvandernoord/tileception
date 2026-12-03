@@ -405,7 +405,7 @@ impl Tileception {
                 &rect,
                 Shape { glow_radius: 24.0, glow: Colour([0.0, 0.0, 0.0, 0.45]), ..Default::default() },
             );
-            if let Some(preview) = drag.target.and_then(|target| self.world.drop_preview(target, view)) {
+            if let Some(preview) = drag.target.and_then(|target| self.world.drop_preview(target, drag.window, view)) {
                 let shape = Shape {
                     radius: theme.radius,
                     fill: (theme.accent.alpha(0.16), theme.accent.alpha(0.16)),
@@ -492,6 +492,16 @@ impl Tileception {
         let mut float_popups = Vec::new();
         let mut floats = Vec::new();
         let area = self.area_clip();
+        // Beside pinned windows the layout fills only the room they leave:
+        // tiles stop there, as do the slots of tiles just outside it, so
+        // nothing of the layout shows behind a translucent pinned window.
+        // Menus keep the whole area, to reach over a pinned window.
+        let room = self.world.layout_room();
+        let tile_clip = if room == self.world.screen() {
+            area
+        } else {
+            Some(area.and_then(|area| intersection(&area, &room)).unwrap_or(room))
+        };
         for drawn in &drawn_windows {
             if !self.draw_capture_window(drawn.window_id, feedback) {
                 continue;
@@ -546,11 +556,11 @@ impl Tileception {
             let mask_corners =
                 round.is_none() || plain_touches_corners(&surfaces, &frame_rect, area, theme.radius, self.scale);
             push_shape(&mut elements, shapes.as_ref(), &frame_rect, self.frame(focused, mask_corners));
-            let surfaces = match &area {
+            let surfaces = match &tile_clip {
                 Some(clip) => clip_elements(surfaces, clip, self.scale),
                 None => surfaces,
             };
-            self.blur_window(window, drawn, area, &surfaces);
+            self.blur_window(window, drawn, tile_clip, &surfaces);
             elements.extend(surfaces);
         }
 
@@ -578,8 +588,8 @@ impl Tileception {
                 None => push_shape(&mut elements, shapes.as_ref(), &rect, fill),
                 Some(drawn) => {
                     for band in around(&rect, &drawn.content) {
-                        let band = match &area {
-                            Some(area) => intersection(&band, area),
+                        let band = match &tile_clip {
+                            Some(clip) => intersection(&band, clip),
                             None => Some(band),
                         };
                         let Some(band) = band else { continue };
@@ -596,7 +606,11 @@ impl Tileception {
             None => elements,
         };
         float_popups.extend(clip(popups));
-        AreaLayers { popups: float_popups, floats, tiles: clip(elements) }
+        let tiles = match &tile_clip {
+            Some(clip) => clip_elements(elements, clip, self.scale),
+            None => elements,
+        };
+        AreaLayers { popups: float_popups, floats, tiles }
     }
 
     /// A feedback still can exclude the Wizard's window and every preview of it.
