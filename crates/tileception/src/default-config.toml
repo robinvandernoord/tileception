@@ -63,6 +63,11 @@ autostart = []
 # it also maps this machine's shared edge onto the whole edge of the other;
 # off, the two edges meet centred, pixel for pixel.
 # stretch_screen_edges = false
+# Closing the laptop lid while another screen is on turns the built-in panel
+# off, and its windows move to the other screens until the lid opens.
+# "ignore" leaves the panel on. With no other screen on, closing the lid
+# locks the session either way; suspending is left to logind.
+# lid = "panel-off"
 
 [clipboard]
 # Keep the regular copy/paste clipboard after its source application closes.
