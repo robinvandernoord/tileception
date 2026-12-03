@@ -376,6 +376,21 @@ pub(crate) struct Layout {
 }
 
 impl Tileception {
+    /// When this screen's bar next changes by itself: as it slides in or
+    /// out, when the capture chip goes, and every moment while a card is
+    /// open from it (the calendar's clock shows seconds).
+    pub(crate) fn bar_due(&self, now: Instant, due: &mut crate::scene_due::Due) {
+        due.animating(now, self.bar.changed, Duration::from_secs_f64(SLIDE));
+        if let Some((captured, _)) = self.bar.capture {
+            due.ending(now, captured + CAPTURE_LINGER);
+        }
+        let duration = self.world.settings.animation;
+        let cards = [&self.bar.calendar.zoom, &self.updates.popover.zoom, &self.bar.minimap.zoom, &self.network.zoom];
+        if cards.iter().any(|zoom| zoom.open || zoom.level(duration) > 0.0) {
+            due.poll(now);
+        }
+    }
+
     fn bar_part(&self) -> Part {
         Part::parse(&self.shell().bar)
     }

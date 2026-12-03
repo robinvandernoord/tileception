@@ -114,6 +114,15 @@ struct Card {
 }
 
 impl Tileception {
+    /// When this screen's strip of minimized windows next changes by
+    /// itself: as it slides, and when a peek after a minimize ends.
+    pub(crate) fn strip_due(&self, now: Instant, due: &mut crate::scene_due::Due) {
+        due.animating(now, self.strip.changed, Duration::from_secs_f64(SLIDE));
+        if let Some(until) = self.strip.peek_until {
+            due.ending(now, until);
+        }
+    }
+
     /// Shows the strip for a moment, after a window was minimized.
     pub fn peek_minimized(&mut self) {
         self.strip.first = 0;

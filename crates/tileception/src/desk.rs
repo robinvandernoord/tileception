@@ -31,6 +31,13 @@ struct HeldKey {
 }
 
 impl Tileception {
+    /// Every frame while windows fade to outlines or back.
+    pub(crate) fn desk_due(&self, now: Instant, due: &mut crate::scene_due::Due) {
+        if let Some(changed) = self.desk.changed {
+            due.animating(now, changed, Duration::from_secs_f64(FADE));
+        }
+    }
+
     /// Clears the desk while any window is on it, or else brings back what
     /// clearing it took away. On a split screen this is every area's desk:
     /// while a window is on any of them, all are cleared; otherwise all

@@ -673,6 +673,8 @@ pub fn watch(handle: &LoopHandle<'static, Tileception>, path: PathBuf) {
             if let Err(err) = state.reload_config() {
                 tracing::error!("config: {err}");
             }
+        } else {
+            state.housekeeping_wake();
         }
         TimeoutAction::ToDuration(Duration::from_secs(1))
     });

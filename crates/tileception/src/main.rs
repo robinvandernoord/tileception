@@ -85,6 +85,7 @@ mod render;
 mod rounded;
 mod rules;
 mod scale;
+mod scene_due;
 mod screen_cast;
 mod screensaver;
 mod selection;
@@ -434,6 +435,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // not with the next frame.
     event_loop.run(None, &mut state, |state| {
         state.game_mode_refresh();
+        state.after_dispatch();
         let _ = state.display_handle.flush_clients();
         state.flush_dashboard_clients();
     })?;
@@ -511,6 +513,7 @@ fn run_greeter(nested: bool, headless: bool) -> Result<(), Box<dyn std::error::E
     event_loop.run(None, &mut state, |state| {
         // A screen that came up, or changed mode, scale or rotation since.
         state.greeter_refit_wallpapers();
+        state.after_dispatch();
         let _ = state.display_handle.flush_clients();
         state.flush_dashboard_clients();
     })?;

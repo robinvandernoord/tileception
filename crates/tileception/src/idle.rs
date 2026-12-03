@@ -61,7 +61,11 @@ impl Tileception {
         IdleInhibitManagerState::new::<Self>(&self.display_handle);
         self.loop_handle
             .insert_source(Timer::from_duration(Duration::from_secs(1)), |_, _, state| {
+                let before = (state.idle.off, state.idle.lock_requested, state.is_locked());
                 state.idle_tick();
+                if (state.idle.off, state.idle.lock_requested, state.is_locked()) == before {
+                    state.housekeeping_wake();
+                }
                 TimeoutAction::ToDuration(Duration::from_secs(1))
             })
             .expect("idle timer registration");

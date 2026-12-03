@@ -139,6 +139,9 @@ pub struct Tileception {
     pub cursor_status: CursorImageStatus,
     /// A frame is already asked for when the animated pointer's next picture is due.
     pub cursor_wake_pending: bool,
+    /// A frame was asked for while the hardware backend was making one,
+    /// which takes it out of reach: the next frame follows shortly.
+    pub redraw_asked: bool,
     /// Shaking the mouse to make the pointer grow.
     pub shake: crate::shake::Shake,
     /// Set when running as the session's compositor.
@@ -406,6 +409,7 @@ impl Tileception {
             syncobj_state: None,
             cursor_status: CursorImageStatus::default_named(),
             cursor_wake_pending: false,
+            redraw_asked: false,
             shake: Default::default(),
             udev: None,
             world: World::new(settings, Rect::new(0.0, 0.0, 1280.0, 800.0)),

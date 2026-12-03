@@ -582,6 +582,33 @@ impl Launcher {
 }
 
 impl Tileception {
+    /// When the launcher next changes by itself. The welcome screen, which
+    /// stays up on an empty desktop, gets exact times: its fade in and its
+    /// caret; it comes back when the quiet after a launch from it ends.
+    /// The search, with its results, prompts and `>` commands, is looked
+    /// at as often as before while it is open.
+    pub(crate) fn launcher_due(&self, now: Instant, due: &mut crate::scene_due::Due) {
+        let launcher = &self.launcher;
+        if let Some(until) = launcher.quiet_until {
+            due.ending(now, until);
+        }
+        if !launcher.open {
+            return;
+        }
+        let copied = |when: Instant| now.saturating_duration_since(when) < COPIED_FOR;
+        if !launcher.home
+            || launcher.run.is_some()
+            || launcher.prompt.is_some()
+            || launcher.pick.is_some()
+            || launcher.copied.as_ref().is_some_and(|(_, when)| copied(*when))
+            || launcher.copied_row.as_ref().is_some_and(|(_, when)| copied(*when))
+        {
+            due.poll(now);
+        }
+        due.animating(now, launcher.opened, Duration::from_millis(160));
+        due.caret(now, launcher.edited);
+    }
+
     pub(crate) fn settings_applications(&self) -> Vec<tileception_apps::App> {
         self.launcher.index.search("", &self.launcher.usage, usize::MAX).into_iter().cloned().collect()
     }

@@ -10,7 +10,12 @@ use std::{
 };
 
 use crate::frame_timing::FrameDone;
-use crate::{Tileception, cursor::Cursor, mirror::Mirror};
+use crate::{
+    Tileception,
+    cursor::Cursor,
+    mirror::Mirror,
+    scene_due::{Due, FRAME, STILL_POLL, still_wait},
+};
 use smithay::{
     backend::{
         allocator::{
@@ -82,18 +87,14 @@ const COLOR_FORMATS: &[Fourcc] = &[Fourcc::Argb8888, Fourcc::Abgr8888];
 /// How long before the next refresh a frame is drawn: time enough to build
 /// it and for the GPU to finish it.
 const RENDER_BUDGET: Duration = Duration::from_millis(6);
-/// About one frame at 60 Hz.
-const FRAME: Duration = Duration::from_millis(16);
-/// Empty frames in a row, about a quarter of a second, before polling slows
-/// down after an animation: it may have a still frame now and then.
+/// Empty frames in a row, about a quarter of a second, looked at every
+/// frame after an animation, which may have a still frame now and then.
+/// After that the screen is drawn again only when something is due
+/// ([`Tileception::scene_due`]) or something happens.
 const QUIET_FRAMES: u32 = 15;
 /// The same after a frame that was asked for (a commit, input): what it
 /// starts mostly asks again or shows at once, so it is looked after briefly.
 const ASKED_FRAMES: u32 = 3;
-/// The shortest wait for an animation's next change.
-const DUE_FLOOR: Duration = Duration::from_millis(4);
-/// How often a still screen is looked at for changes nothing asked to draw.
-const STILL_POLL: Duration = Duration::from_millis(100);
 
 pub struct Udev {
     pub session: LibSeatSession,
@@ -101,15 +102,38 @@ pub struct Udev {
     pub cursor: Cursor,
     gpus: Vec<Gpu>,
     render_pending: bool,
-    /// The timer that looks again for changes while frames come out empty.
+    /// The timer that looks again for changes while frames come out empty,
+    /// and when it goes off.
     poll: Option<RegistrationToken>,
+    poll_at: Option<Instant>,
     /// Empty frames in a row, for backing the poll off on a still screen.
     quiet: u32,
     /// Something asked for the frame being made, rather than the poll.
     asked: bool,
+    /// A frame was made (or tried) since the event loop last went round.
+    rendered: bool,
+    /// The event loop went round for a timer that changed nothing on
+    /// screen, such as the config file's watch.
+    housekeeping: bool,
 }
 
 impl Udev {
+    /// A screen is waiting for neither a page flip nor its next frame's
+    /// timer: only the poll draws it again.
+    fn has_idle_screen(&self) -> bool {
+        self.gpus
+            .iter()
+            .flat_map(|gpu| &gpu.surfaces)
+            .any(|lit| lit.enabled && !lit.frame_pending && lit.render_timer.is_none())
+    }
+
+    fn cancel_poll(&mut self, handle: &LoopHandle<'static, Tileception>) {
+        if let Some(poll) = self.poll.take() {
+            handle.remove(poll);
+        }
+        self.poll_at = None;
+    }
+
     fn lit_mut(&mut self, node: DrmNode, crtc: crtc::Handle) -> Option<&mut Lit> {
         self.gpus
             .iter_mut()
@@ -479,8 +503,11 @@ pub fn init(
         gpus,
         render_pending: false,
         poll: None,
+        poll_at: None,
         quiet: 0,
         asked: false,
+        rendered: false,
+        housekeeping: false,
     }));
 
     // Input.
@@ -509,9 +536,7 @@ pub fn init(
             tracing::info!("session paused");
             libinput.suspend();
             if let Some(udev) = state.udev.as_mut() {
-                if let Some(poll) = udev.poll.take() {
-                    state.loop_handle.remove(poll);
-                }
+                udev.cancel_poll(&state.loop_handle);
                 for gpu in &mut udev.gpus {
                     gpu.manager.pause();
                     for lit in &mut gpu.surfaces {
@@ -527,9 +552,7 @@ pub fn init(
                 tracing::error!("libinput could not resume");
             }
             if let Some(udev) = state.udev.as_mut() {
-                if let Some(poll) = udev.poll.take() {
-                    state.loop_handle.remove(poll);
-                }
+                udev.cancel_poll(&state.loop_handle);
                 for gpu in &mut udev.gpus {
                     if let Err(err) = gpu.manager.activate(false) {
                         tracing::error!("drm could not resume: {err}");
@@ -603,9 +626,7 @@ impl Tileception {
         if !udev.session.is_active() {
             return;
         }
-        if let Some(poll) = udev.poll.take() {
-            self.loop_handle.remove(poll);
-        }
+        udev.cancel_poll(&self.loop_handle);
         for gpu in &mut udev.gpus {
             for lit in &mut gpu.surfaces {
                 lit.reset_scanout(&self.loop_handle, "after wake");
@@ -911,10 +932,89 @@ impl Tileception {
 
     /// Asks for a frame soon, unless one is already on its way.
     pub fn schedule_render(&mut self) {
-        if let Some(udev) = self.udev.as_mut() {
-            udev.asked = true;
+        match self.udev.as_mut() {
+            Some(udev) => udev.asked = true,
+            // On the hardware, while a frame is being made: the next one
+            // follows shortly (see `arm_still_poll`).
+            None => self.redraw_asked = true,
         }
         self.request_render();
+    }
+
+    /// Called each time the event loop has gone round. Whatever ran may
+    /// have changed what is shown without asking for a frame (a channel
+    /// from a thread, a client's request without a commit), so a frame
+    /// follows within [`STILL_POLL`]. A loop that went round only for a
+    /// frame, or for housekeeping, leaves the screen alone.
+    pub fn after_dispatch(&mut self) {
+        let off = self.idle.off;
+        let Some(udev) = self.udev.as_mut() else { return };
+        let rendered = std::mem::take(&mut udev.rendered);
+        let housekeeping = std::mem::take(&mut udev.housekeeping);
+        if !udev.session.is_active() || off || !udev.has_idle_screen() {
+            return;
+        }
+        if udev.render_pending {
+            // Asked for from outside an event source (this callback, or an
+            // idle such as the frame itself): the loop sleeps on until
+            // something wakes it, so a timer does.
+            self.poll_in(FRAME);
+        } else if !rendered && !housekeeping {
+            self.poll_in(STILL_POLL);
+        }
+    }
+
+    /// The loop went round for a timer that changed nothing on screen; a
+    /// change it makes asks for its frame. Should another event come in the
+    /// same round, the frame for it may wait for the safety net.
+    pub fn housekeeping_wake(&mut self) {
+        if let Some(udev) = self.udev.as_mut() {
+            udev.housekeeping = true;
+        }
+    }
+
+    /// Draws again within `wait`, unless that is already coming.
+    fn poll_in(&mut self, wait: Duration) {
+        let Some(udev) = self.udev.as_mut() else { return };
+        let deadline = Instant::now() + wait;
+        if udev.poll.is_some() && udev.poll_at.is_some_and(|due| due <= deadline) {
+            return;
+        }
+        udev.cancel_poll(&self.loop_handle);
+        udev.poll = self
+            .loop_handle
+            .insert_source(Timer::from_duration(wait), |_, _, state| {
+                if let Some(udev) = state.udev.as_mut() {
+                    udev.poll = None;
+                    udev.poll_at = None;
+                }
+                state.request_render();
+                TimeoutAction::Drop
+            })
+            .ok();
+        if udev.poll.is_some() {
+            udev.poll_at = Some(deadline);
+        }
+    }
+
+    /// After a frame: while a screen waits for nothing, looks again in
+    /// about a frame for a while, then when something on it is `due`.
+    /// Input and client commits ask for a frame themselves.
+    fn arm_still_poll(&mut self, mut due: Due, started: Instant) {
+        let asked = std::mem::take(&mut self.redraw_asked);
+        // The active screen as the frame left it, including what started
+        // after it was drawn.
+        due.merge(self.scene_due(started));
+        let Some(udev) = self.udev.as_ref() else { return };
+        if !udev.has_idle_screen() {
+            return;
+        }
+        let wait = if udev.quiet <= QUIET_FRAMES || udev.render_pending || asked {
+            FRAME
+        } else {
+            still_wait(Instant::now(), due.get())
+        };
+        self.poll_in(wait);
     }
 
     fn request_render(&mut self) {
@@ -1096,9 +1196,11 @@ impl Tileception {
     fn render_udev(&mut self) {
         let Some(mut udev) = self.udev.take() else { return };
         udev.render_pending = false;
-        if let Some(poll) = udev.poll.take() {
-            self.loop_handle.remove(poll);
-        }
+        udev.rendered = true;
+        udev.cancel_poll(&self.loop_handle);
+        // What the frame shows is as of now: changes due after it are due.
+        let started = Instant::now();
+        let mut due = Due::default();
         if !udev.session.is_active() || self.idle.off {
             self.udev = Some(udev);
             // No frame is coming to let them through.
@@ -1278,6 +1380,7 @@ impl Tileception {
                             });
                         }
                         state.send_layer_frames(elapsed);
+                        due.merge(state.scene_due(started));
                     });
                 }
             }
@@ -1293,36 +1396,6 @@ impl Tileception {
             (true, true) => QUIET_FRAMES - ASKED_FRAMES,
             (false, _) => udev.quiet.saturating_add(1),
         };
-        if udev
-            .gpus
-            .iter()
-            .flat_map(|gpu| &gpu.surfaces)
-            .any(|lit| lit.enabled && !lit.frame_pending && lit.render_timer.is_none())
-        {
-            // Nothing changed on screen: look again in about a frame, and
-            // less often once it has been still for a while. Input and
-            // client commits ask for a frame themselves.
-            let wait = if udev.quiet <= QUIET_FRAMES { FRAME } else { STILL_POLL };
-            let wait = match self.duck_due(Instant::now()) {
-                crate::duck::DuckDue::Never => wait,
-                crate::duck::DuckDue::Every => FRAME,
-                // Not sooner than a few milliseconds, should a due time
-                // stay in the past.
-                crate::duck::DuckDue::Due(due) => {
-                    wait.min(due.saturating_duration_since(Instant::now()).max(DUE_FLOOR))
-                }
-            };
-            udev.poll = self
-                .loop_handle
-                .insert_source(Timer::from_duration(wait), |_, _, state| {
-                    if let Some(udev) = state.udev.as_mut() {
-                        udev.poll = None;
-                    }
-                    state.request_render();
-                    TimeoutAction::Drop
-                })
-                .ok();
-        }
         let all_locked_shown = self.is_locked()
             && udev.gpus.iter().flat_map(|gpu| &gpu.surfaces).filter(|lit| lit.enabled).all(|lit| lit.lock_shown);
         self.udev = Some(udev);
@@ -1333,6 +1406,7 @@ impl Tileception {
         }
         self.sleep_frame_queued(queued || !all_locked_shown);
         self.after_frame();
+        self.arm_still_poll(due, started);
     }
 
     /// Draws a mirroring screen: its source's last frame, scaled to fit.

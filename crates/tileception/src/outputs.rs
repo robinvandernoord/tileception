@@ -199,6 +199,11 @@ struct Desktop {
 }
 
 impl Outputs {
+    /// A display change is on trial, counting down to going back.
+    pub(crate) fn previewing(&self) -> bool {
+        self.preview.is_some()
+    }
+
     /// Keeps the captures waiting with screens not in use that `keep`
     /// says to; returns how many it removed.
     pub(crate) fn retain_parked_captures(&mut self, keep: impl Fn(&PendingCapture) -> bool) -> usize {

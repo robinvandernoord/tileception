@@ -348,6 +348,8 @@ impl Watch {
 pub fn watch(handle: &LoopHandle<'static, crate::state::Tileception>) {
     let mut watch = Watch::default();
     let _ = handle.insert_source(Timer::from_duration(Duration::from_secs(1)), move |_, _, state| {
+        // A new picture asks for its frame.
+        state.housekeeping_wake();
         state.rotate_wallpaper(false);
         let path = state.wallpaper_path();
         if watch.look(path.as_deref(), path.as_deref().and_then(stamp)) {

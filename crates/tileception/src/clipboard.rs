@@ -190,6 +190,7 @@ impl Tileception {
         self.loop_handle
             .insert_source(Timer::from_duration(Duration::from_secs(1)), |_, _, state| {
                 state.clipboard.check();
+                state.housekeeping_wake();
                 TimeoutAction::ToDuration(Duration::from_secs(1))
             })
             .expect("clipboard helper watcher");

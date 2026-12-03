@@ -450,6 +450,11 @@ impl Tileception {
         }
     }
 
+    /// The toast saying game mode is on or off is on screen.
+    pub(crate) fn game_toast_shown(&self) -> bool {
+        self.game.toast.is_some_and(|(shown, _)| Instant::now() < shown + TOAST + Duration::from_secs_f64(FADE_OUT))
+    }
+
     /// The toast at the top centre saying game mode is on and how to leave
     /// it, or that it is off: a struck-through, quiet gamepad then, so the
     /// two are told apart at a glance.

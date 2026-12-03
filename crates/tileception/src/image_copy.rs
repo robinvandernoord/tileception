@@ -95,6 +95,13 @@ pub struct ImageCopy {
 /// drop a stream's first frames, and a still window sends no others.
 const REFRESH: Duration = Duration::from_secs(1);
 
+impl ImageCopy {
+    /// A shared window's copy waits for it to change.
+    pub(crate) fn copying_windows(&self) -> bool {
+        !self.windows.is_empty()
+    }
+}
+
 struct WindowCopy {
     frame: CopyFrame,
     buffer: ClientBuffer,

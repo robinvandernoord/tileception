@@ -161,6 +161,28 @@ impl crate::ui::PointerAction for PointerAction {
 }
 
 impl Tileception {
+    /// When notifications on screen next change by themselves. The panel,
+    /// and a popup with a timeout (its bar shrinks as the time runs out),
+    /// are looked at as often as before; a popup that stays slides in, and
+    /// its age turns at whole minutes.
+    pub(crate) fn notifications_due(&self, now: Instant, due: &mut crate::scene_due::Due) {
+        if self.notifications.open {
+            due.poll(now);
+            return;
+        }
+        for notification in self.notifications.active.values().filter(|notification| notification.show_popup) {
+            if notification.expires.is_some() {
+                due.poll(now);
+                return;
+            }
+            let age = notification.created.elapsed().unwrap_or_default();
+            if age < std::time::Duration::from_millis(240) {
+                due.frame(now);
+            }
+            due.change_at(now + crate::scene_due::until_tick(age, std::time::Duration::from_secs(60)));
+        }
+    }
+
     pub fn start_notifications(&mut self, address: Option<String>) {
         let result = (|| {
             let (ping, source) = make_ping().map_err(|err| err.to_string())?;
