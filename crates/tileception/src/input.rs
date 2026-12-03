@@ -50,6 +50,10 @@ pub enum Action {
     Maximize,
     ToggleDesk,
     ToggleFloat,
+    /// Pin the focused window to its place in the layout, or unpin it.
+    TogglePin,
+    /// Show the focused window at desktop size, or at the size of its tile.
+    DesktopSize,
     NextTab,
     PrevTab,
     SaveView(usize),
@@ -742,6 +746,16 @@ impl Tileception {
                     self.world.toggle_float(focused, now);
                 }
             }
+            Action::TogglePin => {
+                if let Some(focused) = self.world.focus() {
+                    self.world.toggle_pin(focused, now);
+                }
+            }
+            Action::DesktopSize => {
+                if let Some(focused) = self.world.focus() {
+                    self.toggle_desktop_size(&[focused]);
+                }
+            }
             Action::NextTab => self.world.cycle_tab(1),
             Action::PrevTab => self.world.cycle_tab(-1),
             // On a split screen, a saved view holds every area's view.
@@ -787,6 +801,7 @@ impl Tileception {
             Action::Move(_)
                 | Action::Resize(..)
                 | Action::ToggleFloat
+                | Action::TogglePin
                 | Action::ToggleSplit
                 | Action::SaveView(_)
                 | Action::RecallView(_)
@@ -960,7 +975,14 @@ impl Tileception {
             return;
         }
         if let Some(mut drag) = self.move_drag {
-            if drag.free {
+            if drag.free && self.world.is_pinned(drag.window) {
+                // A pinned window goes to the screen edge nearest the pointer.
+                let side = self.world.nearest_side(tileception_core::Point::new(pos.x, pos.y));
+                if self.world.move_pin(drag.window, side, now) {
+                    self.apply_layout();
+                }
+                drag.last = pos;
+            } else if drag.free {
                 // Floating windows move freely, as themselves.
                 if let Some(rect) = self.world.float_rect(drag.window) {
                     let moved = tileception_core::Rect::new(
@@ -1346,6 +1368,12 @@ impl Tileception {
             // A click during an animation ends it.
             if self.world.is_animating(now) {
                 self.world.finish_animation();
+            }
+            // The gap beside a pinned window resizes its strip.
+            if let Some(window) = self.world.pin_border_at(point) {
+                self.resize_drag =
+                    Some(ResizeDrag { window, side_x: Side::Right, side_y: Side::Bottom, last: self.pointer });
+                return;
             }
             if let Some(drag) = self.gap_at(self.pointer) {
                 self.gap_drag = Some(drag);

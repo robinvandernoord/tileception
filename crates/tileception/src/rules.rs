@@ -20,6 +20,9 @@ pub struct WindowRule {
     /// Whether the window is a game, for game mode coming on by itself:
     /// true for one Tileception does not recognise, false to keep it off.
     pub game: Option<bool>,
+    /// Tell the window it is at least `DESKTOP_WIDTH` wide and draw it
+    /// scaled down into a narrower tile, so it keeps its desktop layout.
+    pub desktop_size: Option<bool>,
 }
 
 /// What the matching rules decide together.
@@ -30,6 +33,7 @@ pub struct Decision {
     pub fullscreen: bool,
     pub minimized: bool,
     pub game: Option<bool>,
+    pub desktop_size: bool,
 }
 
 impl WindowRule {
@@ -51,6 +55,7 @@ pub fn decide(rules: &[WindowRule], app_id: &str, title: &str) -> Decision {
         decision.fullscreen = rule.fullscreen.unwrap_or(decision.fullscreen);
         decision.minimized = rule.minimized.unwrap_or(decision.minimized);
         decision.game = rule.game.or(decision.game);
+        decision.desktop_size = rule.desktop_size.unwrap_or(decision.desktop_size);
     }
     decision
 }

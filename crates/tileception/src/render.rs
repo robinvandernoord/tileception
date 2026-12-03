@@ -351,6 +351,7 @@ impl Tileception {
         if active {
             elements.extend(self.strip_elements(renderer, feedback));
             elements.extend(self.selection_elements(renderer));
+            elements.extend(self.pin_elements(renderer));
         }
         elements.extend(bar);
         // Under the bar, so the calendar and the map open over it.

@@ -603,6 +603,8 @@ impl Screen {
                     ("Close window", "close"),
                     ("Toggle fullscreen", "fullscreen"),
                     ("Float or tile", "float"),
+                    ("Pin or unpin", "pin"),
+                    ("Desktop size", "desktop-size"),
                     ("Overview", "overview"),
                     ("Lock", "lock"),
                     ("Power menu", "power-menu"),
@@ -638,7 +640,12 @@ impl Screen {
                     "Optional pattern. When both patterns are set, both must match.",
                     Form::Text,
                 ));
-                for (key, label) in [("float", "Floating"), ("fullscreen", "Fullscreen"), ("minimized", "Minimized")] {
+                for (key, label) in [
+                    ("float", "Floating"),
+                    ("fullscreen", "Fullscreen"),
+                    ("minimized", "Minimized"),
+                    ("desktop_size", "Desktop size"),
+                ] {
                     fields.push(Spec::key(
                         key,
                         label,
@@ -1264,6 +1271,8 @@ fn describe_command(command: &str) -> String {
         ("cycle", "prev" | "previous") => "Previous window",
         ("cycle", _) => "Next window",
         ("float", _) => "Float or tile the window",
+        ("pin", _) => "Pin or unpin the window",
+        ("desktop-size", _) => "Desktop size for the window",
         ("fullscreen", _) => "Fullscreen",
         ("minimize", _) => "Minimize",
         ("restore", _) => "Restore a minimized window",

@@ -185,7 +185,7 @@ impl Tileception {
         if self.strip_takes(point) {
             return self.strip_pointer_target(point);
         }
-        None
+        self.pin_pointer_target(point)
     }
 
     pub(crate) fn shell_pointer_button(&mut self, pressed: bool) -> bool {
@@ -318,6 +318,7 @@ pub mod glyph {
     pub const DOWNLOAD: &str = r#"<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>"#;
     pub const COPY: &str = r#"<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/>"#;
     pub const CHECK: &str = r#"<path d="M5 12.5l4.5 4.5L19 7.5"/>"#;
+    pub const PIN: &str = r#"<path d="M9 3h6M10 3v6l-3 4h10l-3-4V3M12 13v8"/>"#;
     pub const ARROW_RIGHT: &str = r#"<path d="M5 12h14M13 6l6 6-6 6"/>"#;
     pub const CAPS: &str = r#"<path d="M12 4l8 8h-4v5H8v-5H4z"/><path d="M8 21h8"/>"#;
     pub const CLEAR: &str = r#"<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>"#;
@@ -755,6 +756,9 @@ pub struct Button<'a> {
     enabled: bool,
     focused: bool,
     round: bool,
+    /// Over a window's content rather than one of Tileception's surfaces:
+    /// an accent edge and a shadow, so it shows on any background.
+    raised: bool,
 }
 
 /// The arrow part of a split button: a button and, joined to its right
@@ -784,6 +788,7 @@ impl<'a> Button<'a> {
             enabled: true,
             focused: false,
             round: false,
+            raised: false,
         }
     }
     pub fn primary(label: &'a str) -> Button<'a> {
@@ -826,6 +831,10 @@ impl<'a> Button<'a> {
     /// Fully rounded ends, for icon buttons.
     pub fn round(self) -> Button<'a> {
         Button { round: true, ..self }
+    }
+    /// Drawn over a window's content, such as a pinned window's pin.
+    pub fn raised(self) -> Button<'a> {
+        Button { raised: true, ..self }
     }
 }
 
@@ -1173,7 +1182,7 @@ impl<'a> Painter<'a> {
 
     pub fn button(&mut self, rect: Rect, button: Button<'_>, hover: bool) {
         let theme = self.theme();
-        let Button { label, glyph, swatch, split, detail, look, enabled, focused, round } = button;
+        let Button { label, glyph, swatch, split, detail, look, enabled, focused, round, raised } = button;
         let hover = hover && enabled;
         let radius = if round { rect.h as f32 / 2.0 } else { theme.radius };
         let outlined = |fill: Colour| Shape { border_width: 1.0, border: theme.border, ..Shape::filled(fill, radius) };
@@ -1210,6 +1219,16 @@ impl<'a> Painter<'a> {
             }),
             (shape, false) => shape,
         };
+        // Over a window, any background: an accent edge and a shadow.
+        let shape = shape.map(|shape| match raised {
+            true => Shape {
+                border: theme.accent.alpha(0.6),
+                glow_radius: 10.0,
+                glow: Colour([0.0, 0.0, 0.0, 0.4]),
+                ..shape
+            },
+            false => shape,
+        });
         if let Some(shape) = shape {
             self.shape(rect, shape);
         }
@@ -1233,7 +1252,7 @@ impl<'a> Painter<'a> {
                 self.glyph(glyph, Rect::new(left, main.y, icon, main.h), 15, ink);
                 self.text(label, Rect::new(left + icon + space, main.y, text_w + 2.0, main.h), style);
             }
-            (Some(glyph), None) => self.glyph(glyph, rect, if primary { 14 } else { 15 }, ink),
+            (Some(glyph), None) => self.glyph(glyph, rect, if primary || raised { 14 } else { 15 }, ink),
             (None, None) => {
                 let main = Rect::new(rect.x, rect.y, rect.w - split.map_or(0.0, |split| split.width), rect.h);
                 let style = Style::new(theme.font_size * 0.88, colour).weight(if primary { 600 } else { 500 });

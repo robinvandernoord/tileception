@@ -150,6 +150,7 @@ group where the first selected window was. Use **Super+U** to zoom back out, or
 | Super+G                     | Combine selected windows into tabs                             |
 | Super+Tab / Super+Shift+Tab | Switch to the next / previous tab                              |
 | Super+V / Super+Shift+F     | Switch windows between floating and tiled                      |
+| Super+P                     | Pin windows to the screen's edge, or unpin them                |
 | Super+D                     | Clear the desk, or restore the cleared windows                 |
 | Super+H                     | Minimize windows                                               |
 | Super+Shift+H               | Restore the most recently minimized window                     |
@@ -178,6 +179,27 @@ in a tile. Drag a tab to another tile's edge to separate it into its own tile.
 
 **Super+V** switches a window between floating above the layout and being tiled.
 Floating windows can be moved and resized with the same Alt-drag controls.
+
+### Pinning windows
+
+**Super+P** pins the focused window, or the selected windows, to the nearer
+side of the screen; press it again to unpin. A pinned window keeps its width
+and fills a strip along that edge, and the layout fills the rest of the screen, so the window
+stays in view while you zoom, pan or open the overview. A pin button shows in
+its top right corner; click it to unpin the window. You can also type **Pin** in the launcher, or run
+`tileception msg pin`.
+
+To move a pinned window to another edge, drag it there (Alt-drag) or press
+**Super+Shift+Arrow keys**. To make its strip wider or narrower, drag the gap
+between it and the layout, Alt+right-drag the window, or press
+**Super+Alt+Arrow keys**. The strip is at least 160 pixels wide and leaves
+the layout at least a third of the screen. Windows pinned to the same edge
+share its strip.
+
+Unpinning puts a window back where it was: in its place in the layout, or
+where it floated. **Super+V** unpins a window and
+leaves it floating. A pin lasts while its window is minimized and in a
+restored layout.
 
 Dialogs float by themselves. A dialog opens centred over the window it belongs
 to, in that window's area on a split screen; this includes the file chooser

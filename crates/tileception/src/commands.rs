@@ -209,6 +209,10 @@ Windows:
   toggle-split              stack the focused row, or lay the column side by side
   cycle [next|prev]         focus the next or previous window
   float                     float the focused window above the layout, or dock it
+  pin                       pin the focused or selected windows to the
+                            screen's edge, or unpin them
+  desktop-size              show the focused or selected windows 1280 pixels
+                            wide, scaled down into narrower tiles (again: off)
   fullscreen                cover the screen with the focused window
   game-mode [on|off|status] let Super keys reach the focused window (no
                             argument toggles)
@@ -615,6 +619,8 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "maximize" => Action::Maximize,
         "desktop" => Action::ToggleDesk,
         "float" => Action::ToggleFloat,
+        "pin" => Action::TogglePin,
+        "desktop-size" => Action::DesktopSize,
         "fullscreen" => Action::Fullscreen,
         "lock" => Action::Lock,
         "power-menu" => Action::PowerMenu,

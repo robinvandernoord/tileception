@@ -526,6 +526,9 @@ repeat_rate = 30
 #   save <n>, go <n>      save the current view in slot 1-9, or go to it
 #   next-tab, prev-tab    in the focused tile
 #   float                 float the focused window above the layout, or dock it
+#   pin                   pin the focused window to the screen's edge (again: unpin)
+#   desktop-size          show the focused window 1280 pixels wide, scaled down
+#                         into a narrower tile, for its desktop layout (again: off)
 #   fullscreen            cover the whole screen with the focused window
 #   game-mode [on|off]    let Super keys reach the focused game (alone: toggle)
 #   lock                  lock the screen (see lock_command)
@@ -608,6 +611,8 @@ repeat_rate = 30
 "Super+F" = "fullscreen"
 "Super+V" = "float"
 "Super+Shift+F" = "float"
+"Super+P" = "pin"
+"Super+Shift+M" = "desktop-size"
 "Super+D" = "desktop"
 
 # Touchpad gestures, named by finger count and the way the fingers move.
