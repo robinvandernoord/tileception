@@ -4,6 +4,15 @@ The release notes with screenshots are on [tileception.space/changelog](https://
 
 <!-- next-version-placeholder -->
 
+## v0.29.0 (2026-12-03)
+
+### Features
+* **pinning:** support edge moves, adjacent pins, and resizing
+* allow pinning windows in place during zoom (#151)
+
+### Fix
+* **notifications:** style mode switch as a card
+
 ## v0.28.1 (2026-11-30)
 
 ### Fix
