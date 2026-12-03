@@ -22,7 +22,7 @@ text = "Alt-drag a pinned window to another edge to pin it there. To pin a secon
 [[features]]
 area = "windows"
 title = "Windows can be shown at desktop size"
-text = "`tileception msg desktop-size` shows the focused or selected windows 1280 pixels wide, scaled down to fit their narrower tiles. Run it again to turn it off."
+text = "Press Super+Shift+M to show the focused window, or the selected windows, 1280 pixels wide. The window is scaled down to fit a narrower tile, so programs and websites keep their desktop layout instead of switching to a narrow one. Press Super+Shift+M again to turn it off. You can also run `tileception msg desktop-size` or choose \"Desktop size for window\" in the launcher."
 
 [[fixes]]
 area = "windows"
