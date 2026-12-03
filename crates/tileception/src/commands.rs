@@ -881,7 +881,7 @@ mod tests {
 
     #[test]
     fn plugin_and_plugins_take_every_word_for_a_verb() {
-        let id = || "odoo".to_string();
+        let odoo = || "odoo".to_string();
         for noun in ["plugin", "plugins"] {
             for word in ["add", "install"] {
                 assert_eq!(parse(&format!("{noun} {word} a/b")), Ok(Command::AddPlugin("a/b".into())));
@@ -897,15 +897,15 @@ mod tests {
                 assert!(parse(&format!("{noun} {word}")).is_err());
             }
             for word in ["remove", "uninstall", "delete"] {
-                assert_eq!(parse(&format!("{noun} {word} odoo")), Ok(Command::RemovePlugin(id())));
+                assert_eq!(parse(&format!("{noun} {word} odoo")), Ok(Command::RemovePlugin(odoo())));
                 assert!(parse(&format!("{noun} {word}")).is_err());
             }
             for word in ["update", "upgrade"] {
                 assert_eq!(parse(&format!("{noun} {word}")), Ok(Command::UpdatePlugins(None)));
-                assert_eq!(parse(&format!("{noun} {word} odoo")), Ok(Command::UpdatePlugins(Some(id()))));
+                assert_eq!(parse(&format!("{noun} {word} odoo")), Ok(Command::UpdatePlugins(Some(odoo()))));
             }
             assert_eq!(parse(&format!("{noun} list")), Ok(Command::InstalledPlugins));
-            assert_eq!(parse(&format!("{noun} configure odoo")), Ok(Command::ConfigurePlugin(id())));
+            assert_eq!(parse(&format!("{noun} configure odoo")), Ok(Command::ConfigurePlugin(odoo())));
             assert_eq!(parse(&format!("{noun} reload")), Ok(Command::ReloadPlugins));
             // A verb with the wrong arguments is not a plugin's tool.
             assert_eq!(parse(&format!("{noun} list odoo")).map(drop), Err(PLUGINS_USAGE.into()));
