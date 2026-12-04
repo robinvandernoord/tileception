@@ -253,7 +253,7 @@ pub fn package(text: &str) -> Result<Package, String> {
         let name = project.name.to_lowercase();
         name.strip_prefix("tileception-").unwrap_or(&name).to_string()
     });
-    if !word(&plugin_id) || plugin_id == "plugins" || plugin_id.contains('.') {
+    if !word(&plugin_id) || crate::plugins::reserved(&plugin_id) || plugin_id.contains('.') {
         return Err(format!("{plugin_id} cannot be a plugin ID"));
     }
     if let Some(extra) = metadata.extras.iter().find(|extra| !word(extra)) {
@@ -651,7 +651,7 @@ pub struct Installer {
 pub fn listing() -> String {
     let record = Record::load();
     if record.plugins.is_empty() {
-        return "No plugins were installed from a repository\n".into();
+        return "No plugins installed from GitHub\n".into();
     }
     record
         .plugins
@@ -1455,7 +1455,7 @@ impl Tileception {
         let ids: Vec<String> = match plugin_id {
             Some(plugin_id) if record.plugins.contains_key(plugin_id) => vec![plugin_id.to_string()],
             Some(plugin_id) => return Err(format!("{plugin_id} was not installed from a repository")),
-            None if record.plugins.is_empty() => return Err("No plugins were installed from a repository".into()),
+            None if record.plugins.is_empty() => return Err("No plugins installed from GitHub".into()),
             None => record.plugins.keys().cloned().collect(),
         };
         let busy = format!("Updating {}", ids.join(", "));
@@ -1619,6 +1619,11 @@ tileception-odoo = "tileception_odoo.cli:main"
         .expect("a plain pyproject");
         assert_eq!(plain.plugin_id, "odoo");
         assert_eq!(plain.script, "tileception-odoo");
+        // A word that manages plugins cannot name one, whatever its alias.
+        for name in ["tileception-plugins", "tileception-uninstall", "upgrade"] {
+            let text = format!("[project]\nname = \"{name}\"\n[project.scripts]\n{name} = \"m:main\"\n");
+            assert!(package(&text).is_err_and(|error| error.contains("cannot be a plugin ID")), "{name}");
+        }
         assert_eq!(plain.python.as_deref(), Some(">=3.14"));
         let source = Source::parse("robinvandernoord/tileception-odoo").expect("a plain source");
         let commit = "0123456789abcdef0123456789abcdef01234567".to_string();
