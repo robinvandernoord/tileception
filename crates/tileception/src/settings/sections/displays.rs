@@ -3,6 +3,9 @@ use super::*;
 #[derive(PartialEq)]
 pub(super) struct Monitor {
     pub name: String,
+    /// The monitor identity from its EDID, unless another connected screen
+    /// shares it.
+    pub identity: Option<String>,
     pub width: f64,
     pub height: f64,
     pub scale: Option<f64>,
@@ -27,7 +30,30 @@ pub(super) struct Drag {
 
 impl Screen {
     fn is_connected(&self, index: usize) -> bool {
-        self.monitors.iter().any(|monitor| monitor.name == self.rows[index].name)
+        self.row_monitor(index).is_some()
+    }
+
+    /// The name of the row whose settings a connected monitor uses: its
+    /// identity's, else its connector's, as the compositor chooses.
+    pub(super) fn monitor_row_name<'a>(&self, monitor: &'a Monitor) -> Option<&'a str> {
+        crate::scale::own_key(
+            |key| self.rows.iter().any(|row| row.name == key),
+            &monitor.name,
+            monitor.identity.as_deref(),
+        )
+    }
+
+    /// The connected monitor that uses a row's settings.
+    pub(super) fn row_monitor(&self, index: usize) -> Option<&Monitor> {
+        let name = &self.rows.get(index)?.name;
+        self.monitors.iter().find(|monitor| self.monitor_row_name(monitor) == Some(name.as_str()))
+    }
+
+    /// Whether a row is a connector's whose monitor uses its own identity
+    /// row instead: it still applies to other monitors plugged in there.
+    pub(super) fn row_for_other_monitors(&self, index: usize) -> bool {
+        self.row_monitor(index).is_none()
+            && self.rows.get(index).is_some_and(|row| self.monitors.iter().any(|monitor| monitor.name == row.name))
     }
 
     pub(super) fn validate_displays(&self) -> Result<(), String> {
@@ -64,7 +90,8 @@ impl Screen {
         let mut indices: Vec<_> = (0..self.rows.len())
             .filter(|index| {
                 let row = &self.rows[*index];
-                row.name != "*" && enabled(row) && !mirroring(row)
+                // A port whose monitor has a row of its own is drawn as that.
+                row.name != "*" && enabled(row) && !mirroring(row) && !self.row_for_other_monitors(*index)
             })
             .collect();
         indices.sort_by_key(|index| (!self.is_connected(*index), self.rows[*index].name.clone()));
@@ -79,7 +106,7 @@ impl Screen {
             .into_iter()
             .map(|index| {
                 let row = &self.rows[index];
-                let monitor = self.monitors.iter().find(|monitor| monitor.name == row.name);
+                let monitor = self.row_monitor(index);
                 let setting = if row.inherited && !row.changed() {
                     self.rows
                         .iter()
@@ -294,6 +321,7 @@ impl Tileception {
             modes.dedup();
             screen.monitors.push(Monitor {
                 name: monitor.name.clone(),
+                identity: monitor.identity.clone(),
                 width: mode.size.w as f64,
                 height: mode.size.h as f64,
                 scale: output.as_ref().map(|output| output.current_scale().fractional_scale()),
@@ -301,7 +329,8 @@ impl Tileception {
                     .map_or(1., |physical| crate::scale::guess((physical.w, physical.h), (mode.size.w, mode.size.h))),
                 modes,
             });
-            if !screen.rows.iter().any(|row| row.name == monitor.name) {
+            let known = screen.monitors.last().is_some_and(|added| screen.monitor_row_name(added).is_some());
+            if !known {
                 let inherited = screen
                     .rows
                     .iter()

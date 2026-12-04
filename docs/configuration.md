@@ -170,7 +170,8 @@ This overrides the output settings for that instance.
 
 ## Display modes, rotation and arrangement
 
-Configure each monitor by its connector name from `tileception msg outputs`:
+Configure each monitor by its connector name from `tileception msg outputs`,
+or by the monitor itself (see [below](#settings-for-a-monitor-on-any-port)):
 
 ```toml
 [outputs."DP-2"]
@@ -203,6 +204,60 @@ restores the previous runtime state. Reloading configuration or changing the
 connected monitor set invalidates a pending preview. Nested mode explicitly
 rejects mode, rotation and enable/disable changes it cannot support.
 
+### Settings for a monitor on any port
+
+Settings under a connector name apply to whatever is plugged into that port.
+To give a monitor settings of its own, which follow it from port to port and
+leave other monitors on the same port alone, name it by the identity
+`tileception msg outputs` shows at the end of its line:
+
+```text
+DP-1 active 3840x2160 at 0,0 scale 2 monitor "DEL DELL U2720Q 8XYZ123"
+eDP-1 1920x1200 at 1920,0 scale 1.25 monitor "BOE 0x0BCA"
+```
+
+```toml
+# The office monitor, on whichever port it is plugged into.
+[outputs."DEL DELL U2720Q 8XYZ123"]
+scale = 2
+position = [0, 0]
+
+# Anything else plugged into the left USB-C port, such as a projector.
+[outputs."DP-1"]
+scale = 1
+```
+
+The identity is the monitor's make, model and serial number from its EDID,
+separated by spaces. The make is the three-letter manufacturer code (`DEL`
+for Dell, `GSM` for LG, `SAM` for Samsung), not the company name sway and
+niri show, so copy the identity from `tileception msg outputs` rather than
+from another compositor's config. A monitor that does not report a model
+name shows its product code, such as `0x0BCA`, and one that reports no
+serial text shows its numeric serial, such as `0x0000ABCD`. A monitor that
+reports no serial number at all has only its make and model.
+
+The most specific entry applies, whole: a monitor's own entry, else its
+connector's, else `[outputs."*"]`. Settings are not combined, so a monitor's
+entry without `scale` uses an automatic scale even if the connector's entry
+or `"*"` sets one, as a connector's entry already did with `"*"`.
+
+Two connected monitors with the same identity, such as two identical
+monitors that report no serial number, cannot be told apart. Their
+identity is then ignored and both use their connectors' entries, until one is
+unplugged. Laptop panels have an identity too, but their connector, such as
+`eDP-1`, never changes, so it serves as well.
+
+In **Settings > Displays**, a connected monitor with an identity has
+**Settings apply to**: choose **This monitor** to move its settings from the
+port to the monitor, or **Any monitor on** its port to move them back. A
+port whose monitor has settings of its own is listed as **For other
+monitors**. Other screens are still listed by connector, as before.
+
+`mirror` and a touchscreen's `output` also accept a monitor identity. When a
+monitor is unplugged while another screen stays, its windows go back to it
+when the same monitor returns, on any port, rather than to another monitor
+plugged into its old port.
+
 ### Full-edge pointer crossing
 
 To map the whole edge proportionally when the pointer crosses to an adjacent
@@ -225,7 +280,7 @@ when you save and does not require a special build.
 ### Touchscreen mapping
 
 Map an exact touchscreen device name from **Settings > Displays** to an output
-connector from `tileception msg outputs`:
+connector, or a monitor identity, from `tileception msg outputs`:
 
 ```toml
 [touchscreens."Example touchscreen"]
@@ -250,8 +305,8 @@ split = 2
 ```
 
 `split` takes a number of equal areas, from 1 to 8, or their relative widths,
-such as `split = [0.6, 0.4]` or `split = [2, 1]`. Use the connector name from
-`tileception msg outputs`; `"*"` cannot be split. Areas are named from the
+such as `split = [0.6, 0.4]` or `split = [2, 1]`. Use the connector name or
+monitor identity from `tileception msg outputs`; `"*"` cannot be split. Areas are named from the
 left, such as `DP-2.1` and `DP-2.2`, in `tileception msg outputs`,
 `focus-output` and `move-output`.
 
