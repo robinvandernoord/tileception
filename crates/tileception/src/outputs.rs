@@ -536,6 +536,7 @@ impl Tileception {
     }
 
     fn restore_preview_desktops(&mut self, desktops: Vec<PreviewDesktop>, active: Option<AreaId>) {
+        self.mark_toplevels_dirty();
         for saved in desktops {
             self.with_area(&saved.area, |state| {
                 let now = state.now();
@@ -653,6 +654,8 @@ impl Tileception {
 
     /// Adds a fresh desktop, retaining the current desktop on first connection.
     pub fn add_output(&mut self, output: Output) {
+        // The first screen puts the windows back on one.
+        self.mark_toplevels_dirty();
         self.outputs.connected.insert(output.name(), output.clone());
         if self.output.is_none() {
             // A picture still loading for the screen that went is dropped
@@ -1288,6 +1291,7 @@ impl Tileception {
     /// trees side by side, and its camera shows the result. The caller lays
     /// the screen out again (`apply_output_scale`).
     fn apply_split(&mut self) {
+        self.mark_toplevels_dirty();
         let Some(name) = self.output.as_ref().map(Output::name) else { return };
         let shares = self
             .config
@@ -1340,6 +1344,7 @@ impl Tileception {
     /// are taken in by the last one kept, their trees side by side from the
     /// left, and its camera shows the result.
     fn combine_areas(&mut self, shares: Vec<f64>) {
+        self.mark_toplevels_dirty();
         let Some(name) = self.output.as_ref().map(Output::name) else { return };
         let Some((old_shares, active)) = self.split().map(|areas| (areas.shares.clone(), areas.active)) else {
             return;
@@ -1680,6 +1685,7 @@ impl Tileception {
     /// when it stays on the same screen; minimized windows stay minimized.
     /// Fullscreen is left on moving to another screen.
     pub fn move_window_to_area(&mut self, window: WindowId, target: &AreaId, keep_float: bool) -> Result<(), String> {
+        self.mark_toplevels_dirty();
         let source = self.area_for_window(window).ok_or("window has no output")?;
         if source == *target {
             return Ok(());
@@ -1746,6 +1752,8 @@ impl Tileception {
     }
 
     pub fn remove_output(&mut self, output: &Output) {
+        // Windows move to another screen, or are on none while the last is gone.
+        self.mark_toplevels_dirty();
         // A mirror has no desktop to take apart.
         if self.output_named(&output.name()).is_none() {
             self.outputs.mirroring.sources.remove(&output.name());
