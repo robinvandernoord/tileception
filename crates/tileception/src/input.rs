@@ -1127,8 +1127,11 @@ impl Tileception {
             return;
         }
         if self.draws_lock_screen() {
-            if button == BTN_LEFT && state == ButtonState::Pressed {
-                self.greeter_click(self.pointer.x, self.pointer.y);
+            match (button, state) {
+                (BTN_LEFT, ButtonState::Pressed) => self.greeter_click(self.pointer.x, self.pointer.y),
+                (BTN_LEFT, ButtonState::Released) => self.greeter_release(),
+                (BTN_MIDDLE, ButtonState::Pressed) => self.greeter_middle_click(),
+                _ => {}
             }
             return;
         }

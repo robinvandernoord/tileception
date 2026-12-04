@@ -78,8 +78,8 @@ impl Buffer for SecretField {
 }
 
 impl SecretField {
-    /// A field drawn as a row of dots without a caret, as the greeter's:
-    /// its keys add and delete at the end only.
+    /// A field drawn as a row of dots without a caret, as the password
+    /// prompt's: its keys add and delete at the end only.
     pub fn appending() -> SecretField {
         SecretField { appending: true, ..Default::default() }
     }

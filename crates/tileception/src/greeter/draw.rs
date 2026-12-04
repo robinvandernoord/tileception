@@ -10,7 +10,7 @@ use crate::{
     render::OutputElement,
     shapes::Shape,
     theme::Colour,
-    ui::{Align, Painter, Style, ago, ease_out, glyph},
+    ui::{Align, Button, Look, Painter, Style, ago, ease_out, glyph},
 };
 
 /// The bar along the top.
@@ -57,7 +57,6 @@ const TILECEPTION_BADGE: &[u8] = include_bytes!("../../../../resources/session-b
 pub enum Target {
     Person(usize),
     Session(usize),
-    Submit,
     Run(Action),
     /// A switch of the accessibility panel, by its row.
     Aid(usize),
@@ -117,6 +116,11 @@ struct Scene {
     away_rows: Vec<Rect>,
     media: Option<Rect>,
     palette: Option<PaletteLayout>,
+}
+
+/// Where the login field's text goes, left of its button.
+pub(super) fn field_text(field: Rect, submit: Rect) -> Rect {
+    Rect::new(field.x + 16.0, field.y, submit.x - field.x - 24.0, field.h)
 }
 
 fn panel_rect(panels: &[(Panel, Rect)], panel: Panel) -> Option<Rect> {
@@ -327,7 +331,15 @@ impl Tileception {
         scene
     }
 
-    /// What can be clicked, the first match winning.
+    /// The login field and its button, unless the launcher is open over them.
+    pub(super) fn greeter_field_place(&self) -> Option<(Rect, Rect)> {
+        let scene = self.greeter_scene();
+        let login = scene.login.filter(|_| scene.palette.is_none())?;
+        Some((login.field, login.submit))
+    }
+
+    /// What can be clicked, the first match winning. The login field and
+    /// its button are `greeter_pointer_target`'s.
     pub(super) fn greeter_targets(&self) -> Vec<(Rect, Target)> {
         let scene = self.greeter_scene();
         let mut out = Vec::new();
@@ -345,9 +357,6 @@ impl Tileception {
         out.extend(
             scene.tab_arrows.iter().filter_map(|(rect, next, _)| next.map(|person| (*rect, Target::Person(person)))),
         );
-        if let Some(login) = &scene.login {
-            out.push((login.submit, Target::Submit));
-        }
         out.extend(scene.cards.iter().map(|(person, rect)| (*rect, Target::Person(*person))));
         out.extend(scene.aids.iter().map(|(row, rect)| (*rect, Target::Aid(*row))));
         out.extend(scene.rows.iter().map(|(session, rect)| (*rect, Target::Session(*session))));
@@ -666,7 +675,7 @@ impl Tileception {
         );
         self.greeter_draw_avatar(painter, greeter, greeter.user, layout.avatar, accent, 0.42);
 
-        let typed_name = greeter.name.as_str();
+        let typed_name = greeter.name.text.as_str();
         let name = match account {
             Some(account) => account.name.clone(),
             None if greeter.named => typed_name.trim().to_string(),
@@ -733,76 +742,45 @@ impl Tileception {
                 ..Shape::filled(theme.background.alpha(0.9), theme.radius)
             },
         );
-        let naming = greeter.other() && !greeter.named;
+        let naming = greeter.naming();
         let busy = greeter.busy();
         let submit = Rect::new(layout.submit.x + shake, layout.submit.y, layout.submit.w, layout.submit.h);
-        let ready = !busy && (if naming { !greeter.name.is_empty() } else { !greeter.field.is_empty() });
-        if ready {
-            painter.shape(
-                submit,
-                Shape { radius: theme.radius, fill: (accent.0.alpha(0.9), accent.1.alpha(0.9)), ..Default::default() },
-            );
-        } else {
-            painter.fill(submit, theme.surface_raised, theme.radius);
-        }
-        painter.glyph(glyph::ARROW_RIGHT, submit, 16, if ready { theme.on_accent } else { theme.muted });
+        let ready = !busy && !greeter.typed_nothing();
+        let hover = submit.contains(Point::new(self.pointer.x, self.pointer.y));
+        painter.button(submit, Button::glyph(glyph::ARROW_RIGHT, Look::Primary).enabled(ready), hover);
 
-        let inner = Rect::new(field.x + 16.0, field.y, submit.x - field.x - 24.0, field.h);
+        let inner = field_text(field, submit);
         let caret_on = focused && !busy && greeter.typed_at.elapsed().as_millis() % 1000 < 600;
-        let selection = accent.0.alpha(0.35);
-        let since = self.start.elapsed().as_secs_f64();
-        if naming {
-            let style = Style::new(theme.font_size * 1.1, theme.text);
-            if typed_name.is_empty() {
-                painter.text("Username", inner, Style { colour: theme.muted, ..style });
-            }
-            if greeter.name.is_selected() {
-                let (width, _) = painter.measure(typed_name, inner.w, style);
-                painter.fill(Rect::new(inner.x - 2.0, field.y + 12.0, width + 4.0, field.h - 24.0), selection, 4.0);
-            }
-            let (width, _) = painter.text(typed_name, inner, style);
-            if caret_on {
-                painter.fill(Rect::new(inner.x + width + 1.0, field.y + 14.0, 2.0, field.h - 28.0), accent.0, 1.0);
+        if busy && !naming {
+            // Waiting for an answer: dots that pulse in turn.
+            let (pitch, since) = (15.0, self.start.elapsed().as_secs_f64());
+            let shown = ((inner.w - 8.0) / pitch).floor().clamp(1.0, 6.0) as usize;
+            for index in 0..shown {
+                let alpha = waiting_dot_alpha(since, index, still);
+                let dot = Rect::new(inner.x + index as f64 * pitch + 3.5, field.y + field.h / 2.0 - 4.0, 8.0, 8.0);
+                painter.fill(dot, theme.text.alpha(alpha as f32), 4.0);
             }
         } else {
-            let pitch = 15.0;
-            let room = ((inner.w - 8.0) / pitch).floor().max(1.0) as usize;
-            let count = greeter.field.chars().min(room);
-            let shown = if busy { room.min(6) } else { count };
-            if shown == 0 {
+            if greeter.typed_nothing() {
                 let placeholder = match &greeter.auth {
+                    _ if naming => "Username".to_string(),
                     Auth::Asking { text, .. } if !text.is_empty() => text.trim_end_matches(':').to_string(),
                     _ => "Password".to_string(),
                 };
-                painter.text(&placeholder, inner, Style::new(theme.font_size * 1.1, theme.muted));
+                painter.text(&placeholder, inner, Style::new(theme.font_size * super::field::TEXT_SCALE, theme.muted));
             }
-            let visible = matches!(greeter.auth, Auth::Asking { prompt: super::greetd::Prompt::Visible, .. });
-            let selected = greeter.field.is_selected() && !busy;
-            if visible && !busy {
-                // A question whose answer may be shown, such as a one-time code.
-                let style = Style::new(theme.font_size * 1.1, theme.text);
-                if selected {
-                    let (width, _) = painter.measure(greeter.field.as_str(), inner.w, style);
-                    painter.fill(Rect::new(inner.x - 2.0, field.y + 12.0, width + 4.0, field.h - 24.0), selection, 4.0);
-                }
-                let (width, _) = painter.text(greeter.field.as_str(), inner, style);
-                if caret_on {
-                    painter.fill(Rect::new(inner.x + width + 1.0, field.y + 14.0, 2.0, field.h - 28.0), accent.0, 1.0);
-                }
-            } else {
-                if selected {
-                    let width = shown as f64 * pitch + 4.0;
-                    painter.fill(Rect::new(inner.x, field.y + 12.0, width, field.h - 24.0), selection, 4.0);
-                }
-                for index in 0..shown {
-                    let alpha = if busy { waiting_dot_alpha(since, index, still) } else { 1.0 };
-                    let dot = Rect::new(inner.x + index as f64 * pitch + 3.5, field.y + field.h / 2.0 - 4.0, 8.0, 8.0);
-                    painter.fill(dot, theme.text.alpha(alpha as f32), 4.0);
-                }
-                if caret_on {
-                    let caret_x = inner.x + shown as f64 * pitch + 2.0;
-                    painter.fill(Rect::new(caret_x, field.y + 14.0, 2.0, field.h - 28.0), accent.0, 1.0);
-                }
+            let shown = greeter.shown(theme.font_size);
+            let look = crate::text::Field {
+                cursor: shown.cursor,
+                anchor: shown.anchor.filter(|_| focused && !busy),
+                visible: caret_on,
+                accent: accent.0.straight_rgba8(),
+            };
+            let colour = if busy { theme.muted } else { theme.text };
+            let image =
+                self.text.borrow_mut().field(&shown.text, &theme.font, shown.size, colour, inner.w as f32, look);
+            if let Some(image) = image {
+                painter.image(&image.buffer, (inner.x, field.y + (field.h - image.height) / 2.0));
             }
         }
 
