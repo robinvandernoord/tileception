@@ -1853,7 +1853,7 @@ impl Tileception {
         {
             let colour = opaque(shot.colour());
             let size = self.shot_text_size();
-            let image = self.text.borrow_mut().field(
+            let image = self.text.borrow_mut().field_with(
                 &typing.input.text,
                 &theme.font,
                 size,
@@ -1865,6 +1865,7 @@ impl Tileception {
                     visible: typing.edited.elapsed().as_millis() % 1000 < 600,
                     accent: theme.accent.straight_rgba8(),
                 },
+                crate::text::Detail::INK,
             );
             let width = image.as_ref().and_then(|image| image.ink.map(|ink| ink.right)).unwrap_or(0.0) + 12.0;
             let outline =

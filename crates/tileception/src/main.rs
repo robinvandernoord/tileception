@@ -42,6 +42,7 @@ mod focus;
 mod frame_timing;
 mod frost;
 mod game;
+mod generations;
 mod gestures;
 mod global_shortcuts;
 mod greeter;
