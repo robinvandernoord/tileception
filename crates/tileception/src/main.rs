@@ -62,6 +62,7 @@ mod layers;
 mod lock;
 mod markdown;
 mod media;
+mod memory;
 mod minimap;
 mod minimized;
 mod mirror;
@@ -342,6 +343,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         udev::init(&mut event_loop, &mut state)?;
     }
     config::watch(&event_loop.handle(), config_path);
+    memory::watch(&event_loop.handle());
     wallpaper::watch(&event_loop.handle());
     let socket = ipc::socket_path(&state.socket_name.to_string_lossy());
     ipc::listen(&mut event_loop, &socket)?;
