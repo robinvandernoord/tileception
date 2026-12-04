@@ -225,6 +225,9 @@ pub struct Tileception {
     pub shapes: std::cell::OnceCell<crate::shapes::Shapes>,
     /// The rounded corner shader for tiled windows; `None` if it did not compile.
     pub rounded: std::cell::OnceCell<Option<smithay::backend::renderer::gles::GlesTexProgram>>,
+    /// The averaging shader for window pictures drawn much smaller than the
+    /// window; `None` if it did not compile.
+    pub shrink: std::cell::OnceCell<Option<smithay::backend::renderer::gles::GlesTexProgram>>,
     /// Blurred backdrops for frosted panels.
     pub frost: std::cell::RefCell<crate::frost::Frost>,
     /// The greeter's rain texture and shader.
@@ -466,6 +469,7 @@ impl Tileception {
             text: Default::default(),
             shapes: Default::default(),
             rounded: Default::default(),
+            shrink: Default::default(),
             frost: Default::default(),
             rain: Default::default(),
             blur_managers: Default::default(),

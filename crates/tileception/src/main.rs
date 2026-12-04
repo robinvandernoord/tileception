@@ -97,6 +97,7 @@ mod share_pick;
 mod shell;
 mod shortcuts_inhibit;
 mod shot;
+mod shrink;
 mod sleep;
 mod sound;
 mod state;
