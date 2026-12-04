@@ -59,6 +59,7 @@ mod jumps;
 mod key_repeat;
 mod launcher;
 mod layers;
+mod lid;
 mod lock;
 mod markdown;
 mod media;
