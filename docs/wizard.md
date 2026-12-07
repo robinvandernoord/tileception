@@ -71,13 +71,13 @@ takes precedence; remove it there to choose in the list.
 
 ### Uninstalling
 
-An agent Wizard downloaded itself shows **Managed installation** and its
-version in the list, with an **Uninstall** button beside it, for example to
-remove one installed by accident. Wizard asks first; choose **Uninstall** again
-to remove it, or **Cancel** to keep it. Only Wizard's own download is removed:
-agents you installed yourself, or that run with `bunx`, `npx` or `uvx`, have
-no such button. Uninstalling the agent in use stops it, and you choose an
-agent again.
+Agents downloaded by Wizard show **Managed installation** and their version in
+the list, along with an **Uninstall** button. Clicking it prompts for
+confirmation—click **Uninstall** again to remove the downloaded copy, or
+**Cancel** to keep it. Only Wizard-managed downloads can be uninstalled here;
+agents installed externally or run via `bunx`, `npx`, or `uvx` do not show this
+button. Uninstalling the active agent stops it and returns you to the agent
+picker.
 
 ### Updates
 

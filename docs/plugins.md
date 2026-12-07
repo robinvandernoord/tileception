@@ -232,8 +232,8 @@ Options go before the command:
 Adding is refused when:
 
 - the ID is already in `config.toml`, used by a manifest or a bundled plugin,
-  or reserved: `plugin`, `plugins` and the words they take, such as `add`,
-  `install`, `remove`, `update` and `list`;
+  or reserved (`plugin`, `plugins`, and their management subcommands such as
+  `add`, `install`, `remove`, `update`, and `list`);
 - the same command and arguments are already set up under another ID;
 - the command is not on the compositor's `PATH` and not an absolute path;
 - a relative script path does not exist (the shell expands `~/`, so use that
