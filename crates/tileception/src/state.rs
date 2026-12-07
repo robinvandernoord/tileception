@@ -694,11 +694,13 @@ impl Tileception {
         self.updates_client_window(&toplevel, window_id);
         self.doctor_client_window(&toplevel, window_id);
         self.windows.insert(window_id, Window::new_wayland_window(toplevel));
+        self.mark_toplevels_dirty();
     }
 
     pub fn new_x11_window(&mut self, surface: X11Surface) {
         let window_id = self.next_id();
         self.windows.insert(window_id, Window::new_x11_window(surface));
+        self.mark_toplevels_dirty();
         self.place_window(window_id);
     }
 
@@ -706,6 +708,8 @@ impl Tileception {
     /// float, everything else docks. Wayland windows call this on their first
     /// commit, once they have said what they are.
     pub fn place_window(&mut self, window_id: WindowId) {
+        // Listed from here on, once it is on a screen.
+        self.mark_toplevels_dirty();
         if self.send_child_away(window_id) {
             return;
         }
@@ -915,6 +919,7 @@ impl Tileception {
         if self.windows.remove(&window_id).is_none() {
             return;
         }
+        self.mark_toplevels_dirty();
         self.window_forgotten(window_id);
         if self.move_drag.is_some_and(|drag| drag.window == window_id) {
             self.move_drag = None;

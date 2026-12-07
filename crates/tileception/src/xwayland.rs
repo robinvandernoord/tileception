@@ -22,7 +22,7 @@ use smithay::{
     },
     xwayland::{
         X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler,
-        xwm::{Reorder, ResizeEdge, XwmId},
+        xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId},
     },
 };
 
@@ -288,6 +288,14 @@ impl XwmHandler for Tileception {
         self.handoff.windows.overlay_gone(&window);
         if let Some(window_id) = self.x11_window_id(&window) {
             self.forget_window(window_id);
+        }
+    }
+
+    /// A new WM_NAME, _NET_WM_NAME or WM_CLASS reaches other programs'
+    /// window lists.
+    fn property_notify(&mut self, _xwm: XwmId, _window: X11Surface, property: WmWindowProperty) {
+        if matches!(property, WmWindowProperty::Title | WmWindowProperty::Class) {
+            self.mark_toplevels_dirty();
         }
     }
 
