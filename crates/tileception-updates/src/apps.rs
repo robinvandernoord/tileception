@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::Runner;
-use crate::apt::{Dependency, Kind, Source, Update};
+use crate::apt::{Dependency, Key, Kind, Source, Update};
 
 /// A size as Flatpak and Snap print it: `52.1 MB`, `91MB`, `312 bytes`.
 pub fn parse_size(text: &str) -> u64 {
@@ -85,6 +85,20 @@ pub struct Found {
     /// The sources that could not be asked, such as during an outage:
     /// what they listed before still stands.
     pub failed: Vec<Source>,
+    /// Individual tools that could not be checked even though their source
+    /// responded (such as a uvenv tool whose packages failed to resolve).
+    /// Their previous updates and skips are preserved.
+    pub unchecked: Vec<Key>,
+}
+
+/// Parsed output of `uvenv outdated --json`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UvenvReport {
+    pub updates: Vec<Update>,
+    /// True if checking uvenv itself or any tool failed.
+    pub failed: bool,
+    /// Names of tools (or `"uvenv"` itself) that could not be checked.
+    pub unchecked: Vec<String>,
 }
 
 /// The pending Flatpak updates, of the system installation and the
@@ -204,9 +218,9 @@ pub fn uvenv_program() -> Option<String> {
 /// Where uvenv's updates come from.
 const PACKAGE_INDEX: &str = "PyPI";
 
-/// `uvenv outdated --json`: the tools with a newer version, and uvenv
-/// itself when a newer one is out. Also whether looking any up failed.
-pub fn parse_uvenv(text: &str) -> Result<(Vec<Update>, bool), String> {
+/// Parse `uvenv outdated --json` into available updates for tools (and uvenv
+/// itself) along with any entries that could not be checked.
+pub fn parse_uvenv(text: &str) -> Result<UvenvReport, String> {
     let report: serde_json::Value = serde_json::from_str(text).map_err(|error| format!("uvenv: {error}"))?;
     let text_of = |value: &serde_json::Value, key: &str| {
         value.get(key).and_then(serde_json::Value::as_str).unwrap_or_default().to_string()
@@ -268,8 +282,20 @@ pub fn parse_uvenv(text: &str) -> Result<(Vec<Update>, bool), String> {
         }
         updates.push(found);
     }
+    let mut unchecked: Vec<String> = report
+        .get("failed")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|package| text_of(package, "name"))
+        .filter(|name| valid_python_package(name))
+        .collect();
+    // If checking uvenv itself failed, keep its previous entry just like an unchecked tool.
+    if failed {
+        unchecked.insert(0, "uvenv".into());
+    }
     failed |= report.get("failed").and_then(serde_json::Value::as_array).is_some_and(|failed| !failed.is_empty());
-    Ok((updates, failed))
+    Ok(UvenvReport { updates, failed, unchecked })
 }
 
 /// The pending updates of the user's uvenv tools. Nothing where uvenv is
@@ -277,13 +303,14 @@ pub fn parse_uvenv(text: &str) -> Result<(Vec<Update>, bool), String> {
 pub fn uvenv(runner: &dyn Runner, program: Option<&str>, found: &mut Found) {
     let Some(program) = program else { return };
     match runner.run(program, &["outdated", "--json"]).and_then(|text| parse_uvenv(&text)) {
-        // What could be looked up is shown. With nothing to show and lookups
-        // that failed, as without a network, what was listed before stands.
-        Ok((updates, failed)) => {
-            if failed && updates.is_empty() {
+        // Replace the previous list except for tools uvenv could not check
+        // (all of them when offline), which keep their previous updates.
+        Ok(report) => {
+            if report.failed && report.unchecked.is_empty() {
                 found.failed.push(Source::Uvenv);
             }
-            found.updates.extend(updates);
+            found.unchecked.extend(report.unchecked.into_iter().map(|name| (Source::Uvenv, name)));
+            found.updates.extend(report.updates);
         }
         Err(_) => {
             let supported = runner.run(program, &["--help"]).is_ok_and(|help| help.contains("outdated"));
@@ -352,17 +379,21 @@ pub fn uvenv_notes(runner: &dyn Runner, update: &Update) -> Result<String, Strin
     {
         return runner.run(&program, &["self", "changelog"]);
     }
-    let url = format!("https://pypi.org/pypi/{}/json", update.name);
     let along = describe_dependencies(update);
+    // Skip fetching PyPI metadata when only dependencies are updating.
+    if update.only_dependencies() {
+        return Ok(format!("{along}{}", describe_pypi("", &update.name, &update.new)));
+    }
+    let url = format!("https://pypi.org/pypi/{}/json", update.name);
     match runner.run("curl", &["-fsSL", "--max-time", "20", &url]) {
         Ok(text) => Ok(format!("{along}{}", describe_pypi(&text, &update.name, &update.new))),
-        // What comes along is known without the index.
+        // Fall back to the dependency list if PyPI cannot be reached.
         Err(_) if !along.is_empty() => Ok(along.trim_end().to_string()),
         Err(error) => Err(error),
     }
 }
 
-/// Dependency updates formatted as a block of lines.
+/// Format dependency updates as a multi-line summary block.
 pub fn describe_dependencies(update: &Update) -> String {
     if update.dependencies.is_empty() {
         return String::new();
@@ -515,7 +546,7 @@ my-tool  2.0       12    4kB    Jane Doe      -
             "failed": [],
             "skipped": [{"name": "tileception-odoo", "reason": "installed from git"}]
         }"#;
-        let (updates, failed) = parse_uvenv(report).expect("a report");
+        let UvenvReport { updates, failed, .. } = parse_uvenv(report).expect("a report");
         assert!(!failed);
         let names: Vec<&str> = updates.iter().map(|update| update.name.as_str()).collect();
         assert_eq!(names, ["uvenv", "ruff"]);
@@ -524,11 +555,14 @@ my-tool  2.0       12    4kB    Jane Doe      -
 
         let offline = r#"{"self": {"installed_version": "3.12.0", "available_version": "", "outdated": false,
             "error": "offline"}, "outdated": [], "failed": [{"name": "ruff", "error": "offline"}], "skipped": []}"#;
-        assert_eq!(parse_uvenv(offline), Ok((Vec::new(), true)));
+        assert_eq!(
+            parse_uvenv(offline),
+            Ok(UvenvReport { updates: Vec::new(), failed: true, unchecked: vec!["uvenv".into(), "ruff".into()] })
+        );
         // A snap of uvenv updates itself: no `self`.
         assert_eq!(
             parse_uvenv(r#"{"self": null, "outdated": [], "failed": [], "skipped": []}"#),
-            Ok((Vec::new(), false))
+            Ok(UvenvReport::default())
         );
         assert!(parse_uvenv("error: unrecognized subcommand").is_err());
     }
@@ -552,7 +586,7 @@ my-tool  2.0       12    4kB    Jane Doe      -
             "failed": [],
             "skipped": []
         }"#;
-        let (updates, failed) = parse_uvenv(report).expect("a report");
+        let UvenvReport { updates, failed, .. } = parse_uvenv(report).expect("a report");
         assert!(!failed);
         let names: Vec<&str> = updates.iter().map(|update| update.name.as_str()).collect();
         assert_eq!(names, ["edwh", "ruff"]);
@@ -561,7 +595,8 @@ my-tool  2.0       12    4kB    Jane Doe      -
         assert!(edwh.only_dependencies());
         assert_eq!(edwh.dependencies.len(), 2);
         assert_eq!(edwh.dependencies[1].old, None);
-        assert_eq!(edwh.versions(), "1.26.3 (+2 dependencies)");
+        assert_eq!(edwh.versions(), "1.26.3");
+        assert_eq!(edwh.along().as_deref(), Some("+2 dependencies"));
         assert_eq!(edwh.skip_identity(), "1.26.3+edwh-b2-plugin=0.2.8,tzdata=2026.6");
         assert_eq!(
             describe_dependencies(edwh),
@@ -570,18 +605,43 @@ my-tool  2.0       12    4kB    Jane Doe      -
 
         let ruff = &updates[1];
         assert!(!ruff.only_dependencies());
-        assert_eq!(ruff.versions(), "0.16.10 \u{2192} 0.17.5 (+1 dependency)");
+        assert_eq!(ruff.versions(), "0.16.10 \u{2192} 0.17.5");
+        assert_eq!(ruff.along().as_deref(), Some("+1 dependency"));
         assert!(describe_dependencies(ruff).starts_with("Also updated in its environment:\n"));
+    }
+
+    /// A runner that records whether `run` was called.
+    struct Watching(std::cell::Cell<bool>);
+
+    impl Runner for Watching {
+        fn run(&self, _program: &str, _args: &[&str]) -> Result<String, String> {
+            self.0.set(true);
+            Err("offline".into())
+        }
+    }
+
+    #[test]
+    fn dependency_only_notes_need_no_network() {
+        let report = r#"{"self": null, "outdated": [{"name": "edwh", "installed_version": "1.26.3",
+            "available_version": "1.26.3", "dependencies": [{"name": "b2", "installed_version": "4.8.0",
+            "available_version": "4.9.0"}]}], "failed": [], "skipped": []}"#;
+        let updates = parse_uvenv(report).expect("a report").updates;
+        let runner = Watching(std::cell::Cell::new(false));
+        let notes = uvenv_notes(&runner, &updates[0]).expect("notes");
+        assert!(!runner.0.get());
+        assert!(notes.contains("b2 4.8.0 \u{2192} 4.9.0"), "{notes}");
+        assert!(notes.ends_with("PyPI: https://pypi.org/project/edwh/1.26.3/"), "{notes}");
     }
 
     #[test]
     fn uvenv_without_dependencies_is_shown_as_before() {
         let report = r#"{"self": null, "outdated": [{"name": "ruff", "installed_version": "1", "available_version": "2"}], "failed": [], "skipped": []}"#;
-        let (updates, _) = parse_uvenv(report).expect("a report");
+        let updates = parse_uvenv(report).expect("a report").updates;
         assert_eq!(updates.len(), 1);
         assert!(updates[0].dependencies.is_empty());
         assert_eq!(updates[0].identity, "");
         assert_eq!(updates[0].versions(), "1 \u{2192} 2");
+        assert_eq!(updates[0].along(), None);
         assert_eq!(describe_dependencies(&updates[0]), "");
     }
 
@@ -620,6 +680,12 @@ my-tool  2.0       12    4kB    Jane Doe      -
         // A uvenv that has `outdated` but could not run it failed.
         let found = lookup(&Uvenv { new: true, report: Err("uvenv: broken") }, Some("uvenv"));
         assert_eq!(found.failed, [Source::Uvenv]);
+        // A single unchecked tool does not fail the whole uvenv source; other tools are still treated as current.
+        let partial =
+            r#"{"self": null, "outdated": [], "failed": [{"name": "edwh", "error": "no resolution"}], "skipped": []}"#;
+        let found = lookup(&Uvenv { new: true, report: Ok(partial) }, Some("uvenv"));
+        assert!(found.failed.is_empty());
+        assert_eq!(found.unchecked, [(Source::Uvenv, "edwh".to_string())]);
     }
 
     #[test]

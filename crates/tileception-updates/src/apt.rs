@@ -104,29 +104,34 @@ pub struct Update {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Dependency {
     pub name: String,
-    /// None for a newly installed package.
+    /// Installed version, or `None` if newly installed.
     pub old: Option<String>,
     pub new: String,
 }
 
 impl Update {
-    /// Whether only `dependencies` have updates, not the package itself.
+    /// True when only `dependencies` have updates, not the package itself.
     pub fn only_dependencies(&self) -> bool {
         !self.dependencies.is_empty() && self.old.as_deref() == Some(self.new.as_str())
     }
 
-    /// Version string to display, e.g. `1.0 → 1.1 (+2 dependencies)`.
+    /// Version string to display: `1.0 → 1.1`, or `1.0` when only dependencies
+    /// change.
     pub fn versions(&self) -> String {
-        let count = self.dependencies.len();
-        let along = match count {
-            0 => String::new(),
-            1 => " (+1 dependency)".to_string(),
-            _ => format!(" (+{count} dependencies)"),
-        };
         if self.only_dependencies() {
-            format!("{}{along}", self.new)
+            self.new.clone()
         } else {
-            format!("{} \u{2192} {}{along}", self.old.as_deref().unwrap_or("new"), self.new)
+            format!("{} \u{2192} {}", self.old.as_deref().unwrap_or("new"), self.new)
+        }
+    }
+
+    /// Summary of additional dependency updates (e.g. `+2 dependencies`), or
+    /// `None` if there are none.
+    pub fn along(&self) -> Option<String> {
+        match self.dependencies.len() {
+            0 => None,
+            1 => Some("+1 dependency".to_string()),
+            count => Some(format!("+{count} dependencies")),
         }
     }
 

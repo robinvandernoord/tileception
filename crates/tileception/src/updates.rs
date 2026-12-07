@@ -200,6 +200,9 @@ pub struct Updates {
     /// The app sources the last look could not ask: `apps` keeps what
     /// they listed before, and their skips stand.
     apps_failed: Vec<apt::Source>,
+    /// Individual apps the last scan could not check even though their source
+    /// succeeded: `apps` keeps their previous updates and skips.
+    apps_unchecked: Vec<apt::Key>,
     /// Updates whose version was skipped: they show muted and wait for the
     /// next version.
     pub(crate) skipped: Vec<apt::Update>,
@@ -558,6 +561,7 @@ impl Updates {
         let mut skip = std::mem::take(&mut self.skip);
         skip.retain(|(source, name), version| {
             !self.listed(*source)
+                || self.apps_unchecked.iter().any(|(unchecked, tool)| unchecked == source && tool == name)
                 || all
                     .iter()
                     .any(|update| update.source == *source && update.name == *name && update.skip_identity() == version)
@@ -753,10 +757,15 @@ impl Tileception {
         }
         self.updates.snapshot = scan.snapshot;
         if let Some(found) = self.updates.snapshot.apps.take() {
-            // A source that could not be asked keeps what it listed before.
-            self.updates.apps.retain(|update| found.failed.contains(&update.source));
+            // Preserve previous updates for any source or app that could not be checked.
+            self.updates.apps.retain(|update| {
+                found.failed.contains(&update.source)
+                    || (found.unchecked.contains(&update.key())
+                        && !found.updates.iter().any(|new| new.key() == update.key()))
+            });
             self.updates.apps.extend(found.updates);
             self.updates.apps_failed = found.failed;
+            self.updates.apps_unchecked = found.unchecked;
             self.updates.apps_scanned = true;
         }
         // The new look lists the skipped versions again among the rest.
@@ -2249,6 +2258,15 @@ mod tests {
         updates.merge();
         assert!(updates.skip.contains_key(&snap));
         updates.apps_failed.clear();
+        updates.merge();
+        assert!(updates.skip.is_empty());
+        // Nor when uvenv could not check a specific tool.
+        let tool = (apt::Source::Uvenv, "edwh".to_string());
+        updates.skip.insert(tool.clone(), "1.0+edwh-b2-plugin=0.2.8".into());
+        updates.apps_unchecked = vec![tool.clone()];
+        updates.merge();
+        assert!(updates.skip.contains_key(&tool));
+        updates.apps_unchecked.clear();
         updates.merge();
         assert!(updates.skip.is_empty());
     }

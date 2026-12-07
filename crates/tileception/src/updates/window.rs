@@ -2014,8 +2014,9 @@ impl Tileception {
                             _ => "cached".into(),
                         };
                         text_right(painter, &bytes, Rect::new(rect.right() - 80.0, rect.y, 72.0, 30.0), muted);
-                        // What it is, and the packages it brings.
-                        let mut about = Vec::new();
+                        // Secondary line: dependency count, package names, and summary.
+                        // Put the dependency count first since narrow widths truncate from the end.
+                        let mut about: Vec<String> = update.along().into_iter().collect();
                         if members.len() > 1 || update.name != title {
                             about
                                 .push(members.iter().map(|update| update.name.as_str()).collect::<Vec<_>>().join(", "));
