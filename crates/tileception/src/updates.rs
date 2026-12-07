@@ -1404,7 +1404,15 @@ impl Tileception {
                 apt::Source::Apt => String::new(),
                 source => format!(" ({})", source.label().to_lowercase()),
             };
-            format!("  {} {old} -> {}{source}{mark}\n", update.name, update.new)
+            let along = match update.dependencies.len() {
+                0 => String::new(),
+                count => format!(" +{count} dependencies"),
+            };
+            if update.only_dependencies() {
+                format!("  {} {}{along}{source}{mark}\n", update.name, update.new)
+            } else {
+                format!("  {} {old} -> {}{along}{source}{mark}\n", update.name, update.new)
+            }
         };
         for update in &updates.snapshot.updates {
             text.push_str(&line(update, if update.security { " [security]" } else { "" }));

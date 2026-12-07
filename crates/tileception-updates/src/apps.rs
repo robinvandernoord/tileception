@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::Runner;
-use crate::apt::{Kind, Source, Update};
+use crate::apt::{Dependency, Kind, Source, Update};
 
 /// A size as Flatpak and Snap print it: `52.1 MB`, `91MB`, `312 bytes`.
 pub fn parse_size(text: &str) -> u64 {
@@ -235,9 +235,38 @@ pub fn parse_uvenv(text: &str) -> Result<(Vec<Update>, bool), String> {
     for package in report.get("outdated").and_then(serde_json::Value::as_array).into_iter().flatten() {
         let name = text_of(package, "name");
         let new = text_of(package, "available_version");
-        if valid_python_package(&name) && !new.is_empty() {
-            updates.push(update(name, text_of(package, "installed_version"), new));
+        if !valid_python_package(&name) || new.is_empty() {
+            continue;
         }
+        let mut found = update(name, text_of(package, "installed_version"), new);
+        // Deep-upgrade updates in the tool's environment (omitted by older uvenv).
+        found.dependencies = package
+            .get("dependencies")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|dependency| {
+                let name = text_of(dependency, "name");
+                let old = text_of(dependency, "installed_version");
+                let new = text_of(dependency, "available_version");
+                (valid_python_package(&name) && !new.is_empty()).then(|| Dependency {
+                    name,
+                    old: (!old.is_empty()).then_some(old),
+                    new,
+                })
+            })
+            .collect();
+        // Same version with no dependency updates is not an update.
+        if found.old.as_deref() == Some(found.new.as_str()) && found.dependencies.is_empty() {
+            continue;
+        }
+        if !found.dependencies.is_empty() {
+            // Include dependency versions so a newer dependency is not suppressed by an earlier skip.
+            let along: Vec<String> =
+                found.dependencies.iter().map(|dependency| format!("{}={}", dependency.name, dependency.new)).collect();
+            found.identity = format!("{}+{}", found.new, along.join(","));
+        }
+        updates.push(found);
     }
     failed |= report.get("failed").and_then(serde_json::Value::as_array).is_some_and(|failed| !failed.is_empty());
     Ok((updates, failed))
@@ -324,8 +353,31 @@ pub fn uvenv_notes(runner: &dyn Runner, update: &Update) -> Result<String, Strin
         return runner.run(&program, &["self", "changelog"]);
     }
     let url = format!("https://pypi.org/pypi/{}/json", update.name);
-    let text = runner.run("curl", &["-fsSL", "--max-time", "20", &url])?;
-    Ok(describe_pypi(&text, &update.name, &update.new))
+    let along = describe_dependencies(update);
+    match runner.run("curl", &["-fsSL", "--max-time", "20", &url]) {
+        Ok(text) => Ok(format!("{along}{}", describe_pypi(&text, &update.name, &update.new))),
+        // What comes along is known without the index.
+        Err(_) if !along.is_empty() => Ok(along.trim_end().to_string()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Dependency updates formatted as a block of lines.
+pub fn describe_dependencies(update: &Update) -> String {
+    if update.dependencies.is_empty() {
+        return String::new();
+    }
+    let mut text = if update.only_dependencies() {
+        format!("{} {} is up to date; updates in its environment:\n", update.name, update.new)
+    } else {
+        "Also updated in its environment:\n".to_string()
+    };
+    for dependency in &update.dependencies {
+        let old = dependency.old.as_deref().unwrap_or("new");
+        text.push_str(&format!("  {} {old} \u{2192} {}\n", dependency.name, dependency.new));
+    }
+    text.push('\n');
+    text
 }
 
 /// The summary and links PyPI has for a package.
@@ -479,6 +531,58 @@ my-tool  2.0       12    4kB    Jane Doe      -
             Ok((Vec::new(), false))
         );
         assert!(parse_uvenv("error: unrecognized subcommand").is_err());
+    }
+
+    #[test]
+    fn uvenv_reports_what_comes_along() {
+        let report = r#"{
+            "self": null,
+            "outdated": [
+                {"name": "edwh", "installed_version": "1.26.3", "available_version": "1.26.3", "install_spec": "edwh",
+                 "dependencies": [
+                    {"name": "edwh-b2-plugin", "installed_version": "0.2.7", "available_version": "0.2.8"},
+                    {"name": "--bad", "installed_version": "1", "available_version": "2"},
+                    {"name": "tzdata", "installed_version": "", "available_version": "2026.6"}
+                 ]},
+                {"name": "ruff", "installed_version": "0.16.10", "available_version": "0.17.5", "install_spec": "ruff",
+                 "dependencies": [{"name": "click", "installed_version": "8.1.3", "available_version": "8.5.1"}]},
+                {"name": "black", "installed_version": "24.1.1", "available_version": "24.1.1", "install_spec": "black",
+                 "dependencies": []}
+            ],
+            "failed": [],
+            "skipped": []
+        }"#;
+        let (updates, failed) = parse_uvenv(report).expect("a report");
+        assert!(!failed);
+        let names: Vec<&str> = updates.iter().map(|update| update.name.as_str()).collect();
+        assert_eq!(names, ["edwh", "ruff"]);
+
+        let edwh = &updates[0];
+        assert!(edwh.only_dependencies());
+        assert_eq!(edwh.dependencies.len(), 2);
+        assert_eq!(edwh.dependencies[1].old, None);
+        assert_eq!(edwh.versions(), "1.26.3 (+2 dependencies)");
+        assert_eq!(edwh.skip_identity(), "1.26.3+edwh-b2-plugin=0.2.8,tzdata=2026.6");
+        assert_eq!(
+            describe_dependencies(edwh),
+            "edwh 1.26.3 is up to date; updates in its environment:\n  edwh-b2-plugin 0.2.7 \u{2192} 0.2.8\n  tzdata new \u{2192} 2026.6\n\n"
+        );
+
+        let ruff = &updates[1];
+        assert!(!ruff.only_dependencies());
+        assert_eq!(ruff.versions(), "0.16.10 \u{2192} 0.17.5 (+1 dependency)");
+        assert!(describe_dependencies(ruff).starts_with("Also updated in its environment:\n"));
+    }
+
+    #[test]
+    fn uvenv_without_dependencies_is_shown_as_before() {
+        let report = r#"{"self": null, "outdated": [{"name": "ruff", "installed_version": "1", "available_version": "2"}], "failed": [], "skipped": []}"#;
+        let (updates, _) = parse_uvenv(report).expect("a report");
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].dependencies.is_empty());
+        assert_eq!(updates[0].identity, "");
+        assert_eq!(updates[0].versions(), "1 \u{2192} 2");
+        assert_eq!(describe_dependencies(&updates[0]), "");
     }
 
     /// uvenv as it answers: `outdated` only when `new`, else too old for it.
