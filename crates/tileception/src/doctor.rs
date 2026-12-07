@@ -61,6 +61,9 @@ const ROW_H: f64 = 56.0;
 const BUTTON_H: f64 = 34.0;
 /// The width of the buttons that uninstall an agent from its row.
 const UNINSTALL_W: f64 = 96.0;
+/// The gap between a row's edge and a button inside it, and between two
+/// such buttons: the same as above and below a button in a row.
+const ROW_INSET: f64 = (ROW_H - BUTTON_H) / 2.0;
 const GAP: f64 = 10.0;
 /// Lines of a diff shown in a question; the rest are counted.
 const DIFF_LINES: usize = 24;
@@ -694,6 +697,12 @@ fn picker_groups<'a>(
     groups
 }
 
+/// The part of a row that picks it: all of it but the `trailing` room kept
+/// for the buttons inside its right end.
+fn row_part(rect: Rect, trailing: f64) -> Rect {
+    Rect::new(rect.x, rect.y, rect.w - trailing, rect.h)
+}
+
 /// Whether an agent's row offers to uninstall it, given whether Wizard keeps
 /// a downloaded copy of it and whether that agent is starting: only a copy
 /// Wizard downloaded, never one installed some other way or run with npx or
@@ -923,6 +932,9 @@ enum Block {
         status: Option<(String, Tone)>,
         hit: Option<Hit>,
         current: bool,
+        /// Room kept at the row's right end for buttons drawn inside it,
+        /// which the row's text, hover and click leave alone.
+        trailing: f64,
     },
     /// A button; greyed out without a `hit`.
     Button {
@@ -1723,6 +1735,7 @@ impl Tileception {
                 note: missing,
                 status: None,
                 current,
+                trailing: 0.0,
             });
             top += ROW_H + 4.0;
         }
@@ -3357,9 +3370,10 @@ impl Tileception {
         }
         for block in self.doctor_blocks(frame.messages) {
             match block {
-                Block::Row { rect, hit: Some(hit), .. } | Block::Button { rect, hit: Some(hit), .. }
-                    if rect.contains(point) =>
-                {
+                Block::Row { rect, hit: Some(hit), trailing, .. } if row_part(rect, trailing).contains(point) => {
+                    return Some(PointerTarget::button(rect, PointerAction::Hit(hit)));
+                }
+                Block::Button { rect, hit: Some(hit), .. } if rect.contains(point) => {
                     return Some(PointerTarget::button(rect, PointerAction::Hit(hit)));
                 }
                 Block::Picture { rect, open, .. } if rect.contains(point) => {
@@ -4311,13 +4325,15 @@ impl Tileception {
                             let uninstall = self.uninstall_offer(agent);
                             let confirming =
                                 uninstall.is_some() && self.doctor.uninstalling.as_ref() == Some(&agent.agent_id);
-                            // Room at the end of the row for its buttons.
-                            let buttons = match (uninstall, confirming) {
+                            // Its buttons sit inside the row's right end, so
+                            // every row is as wide as the others.
+                            let count = match (uninstall, confirming) {
                                 (None, _) => 0.0,
-                                (Some(_), false) => UNINSTALL_W + 6.0,
-                                (Some(_), true) => 2.0 * (UNINSTALL_W + 6.0),
+                                (Some(_), false) => 1.0,
+                                (Some(_), true) => 2.0,
                             };
-                            let rect = Rect::new(left, top, width - buttons, ROW_H);
+                            let trailing = count * (UNINSTALL_W + ROW_INSET);
+                            let rect = Rect::new(left, top, width, ROW_H);
                             if confirming {
                                 let version = self.doctor.kept.get(&agent.agent_id).cloned().unwrap_or_default();
                                 blocks.push(Block::Row {
@@ -4328,6 +4344,7 @@ impl Tileception {
                                     status: None,
                                     hit: None,
                                     current: false,
+                                    trailing,
                                 });
                             } else {
                                 let failed = self.doctor.uninstall_failed.as_ref() == Some(&agent.agent_id);
@@ -4339,9 +4356,10 @@ impl Tileception {
                                     status: self.agent_status(agent),
                                     hit: missing.is_none().then(|| Hit::Pick(agent.agent_id.clone())),
                                     current,
+                                    trailing,
                                 });
                             }
-                            let mut button_x = left + width - buttons + 6.0;
+                            let mut button_x = rect.right() - trailing;
                             let button_y = top + (ROW_H - BUTTON_H) / 2.0;
                             let mut button = |label: &str, hit: Option<Hit>, look: Look| {
                                 blocks.push(Block::Button {
@@ -4350,7 +4368,7 @@ impl Tileception {
                                     hit,
                                     look,
                                 });
-                                button_x += UNINSTALL_W + 6.0;
+                                button_x += UNINSTALL_W + ROW_INSET;
                             };
                             match uninstall {
                                 None => {}
@@ -4449,6 +4467,7 @@ impl Tileception {
                     status: None,
                     hit: Some(hit),
                     current: false,
+                    trailing: 0.0,
                 });
                 top += ROW_H + 4.0;
             }
@@ -4491,6 +4510,7 @@ impl Tileception {
                     status: None,
                     hit: Some(Hit::Login(method_id.clone())),
                     current: false,
+                    trailing: 0.0,
                 });
                 top += ROW_H + 4.0;
             }
@@ -4516,6 +4536,7 @@ impl Tileception {
                     status: None,
                     hit: Some(Hit::Example(index)),
                     current: false,
+                    trailing: 0.0,
                 });
             }
             return blocks;
@@ -5256,8 +5277,10 @@ impl Tileception {
             Block::Heading { rect, text } => {
                 painter.text(text, *rect, Style::new(theme.font_size * 0.85, theme.muted).bold());
             }
-            Block::Row { rect, title, detail, note, status, hit, current } => {
-                let hover = hit.is_some() && rect.contains(pointer);
+            Block::Row { rect, title, detail, note, status, hit, current, trailing } => {
+                let hover = hit.is_some() && row_part(*rect, *trailing).contains(pointer);
+                // The text stops short of the buttons inside the row.
+                let text_w = rect.w - trailing;
                 let focused = hit.is_some() && hit.as_ref() == focus;
                 let fill = if *current {
                     theme.accent.alpha(0.14)
@@ -5280,7 +5303,7 @@ impl Tileception {
                 if detail.is_empty() {
                     painter.text(
                         title,
-                        Rect::new(rect.x + 12.0, rect.y, rect.w - 24.0, rect.h),
+                        Rect::new(rect.x + 12.0, rect.y, text_w - 24.0, rect.h),
                         Style::new(theme.font_size, if hover || focused { theme.text } else { theme.text.alpha(0.7) }),
                     );
                     return;
@@ -5301,17 +5324,18 @@ impl Tileception {
                 });
                 painter.text(
                     title,
-                    Rect::new(rect.x + 14.0, rect.y + 8.0, rect.w - 28.0 - note_w, 22.0),
+                    Rect::new(rect.x + 14.0, rect.y + 8.0, text_w - 28.0 - note_w, 22.0),
                     Style::new(theme.font_size, colour).bold(),
                 );
                 painter.text(
                     detail,
-                    Rect::new(rect.x + 14.0, rect.y + 29.0, rect.w - 28.0, 18.0),
+                    Rect::new(rect.x + 14.0, rect.y + 29.0, text_w - 28.0, 18.0),
                     Style::new(theme.font_size * 0.9, theme.text.alpha(0.65)).lines(1),
                 );
                 if let Some((text, colour)) = badge {
                     let style = Style::new(theme.font_size * 0.78, colour);
-                    painter.text(text, Rect::new(rect.right() - note_w - 2.0, rect.y + 8.0, note_w, 22.0), style);
+                    let badge_x = rect.x + text_w - note_w - 2.0;
+                    painter.text(text, Rect::new(badge_x, rect.y + 8.0, note_w, 22.0), style);
                 }
             }
             Block::Button { rect, label, look, hit } => {
