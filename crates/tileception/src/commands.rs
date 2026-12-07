@@ -380,6 +380,42 @@ fn tool_call(rest: &str) -> Result<(String, String, serde_json::Value), String> 
     Ok((plugin.into(), tool.into(), arguments))
 }
 
+/// `plugin` and `plugins`, which mean the same: a [`Verb`] word manages
+/// plugins, and after `plugin` anything else names a plugin and its tool.
+///
+/// [`Verb`]: crate::plugins::Verb
+fn plugins_command(noun: &str, rest: &str, args: &[&str]) -> Result<Command, String> {
+    use crate::plugins::Verb;
+    let Some((word, tail)) = args.split_first() else {
+        return Err(if noun == "plugin" { "plugin needs a plugin id and a tool".into() } else { PLUGINS_USAGE.into() });
+    };
+    match (Verb::parse(word), tail) {
+        (Some(Verb::Reload), []) => Ok(Command::ReloadPlugins),
+        (Some(Verb::List), []) => Ok(Command::InstalledPlugins),
+        (Some(Verb::Update), []) => Ok(Command::UpdatePlugins(None)),
+        (Some(Verb::Update), [plugin_id]) => Ok(Command::UpdatePlugins(Some((*plugin_id).into()))),
+        (Some(Verb::Remove), [plugin_id]) => Ok(Command::RemovePlugin((*plugin_id).into())),
+        (Some(Verb::Configure), [plugin_id]) => Ok(Command::ConfigurePlugin((*plugin_id).into())),
+        (Some(Verb::Add), []) => Err(format!("{noun} {word} needs owner/repo, or a command to set up")),
+        // A repository installs from GitHub. A relative path is no command
+        // to set up (that needs an absolute one), so `owner/repo` is free.
+        (Some(Verb::Add), [source])
+            if !source.starts_with('/') && crate::plugin_install::Source::parse(source).is_ok() =>
+        {
+            Ok(Command::AddPlugin((*source).into()))
+        }
+        (Some(Verb::Add), command) => crate::plugins::Add::parse(command).map(Command::PluginAdd),
+        (Some(_), _) => Err(PLUGINS_USAGE.into()),
+        (None, _) if noun == "plugin" => {
+            let (plugin, tool, arguments) = tool_call(rest)?;
+            Ok(Command::Plugin { plugin, tool, arguments })
+        }
+        (None, _) => Err(PLUGINS_USAGE.into()),
+    }
+}
+
+const PLUGINS_USAGE: &str = "plugins needs reload, list, add <owner/repo>, update [id], remove <id> or configure <id>";
+
 pub fn parse(line: &str) -> Result<Command, String> {
     let line = line.trim();
     let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
@@ -418,21 +454,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "handoff" => return crate::handoff::parse(&args).map(Command::Handoff),
         "reload" => return Ok(Command::ReloadConfig),
         "next-wallpaper" => return Ok(Command::NextWallpaper),
-        "plugins" => {
-            return match args.as_slice() {
-                ["reload"] => Ok(Command::ReloadPlugins),
-                ["add", source] => Ok(Command::AddPlugin((*source).into())),
-                ["update"] => Ok(Command::UpdatePlugins(None)),
-                ["update", plugin_id] => Ok(Command::UpdatePlugins(Some((*plugin_id).into()))),
-                ["remove", plugin_id] => Ok(Command::RemovePlugin((*plugin_id).into())),
-                ["configure", plugin_id] => Ok(Command::ConfigurePlugin((*plugin_id).into())),
-                ["list"] => Ok(Command::InstalledPlugins),
-                _ => {
-                    Err("plugins needs reload, list, add <owner/repo>, update [plugin_id], remove <plugin_id> or configure <plugin_id>"
-                        .into())
-                }
-            };
-        }
+        "plugin" | "plugins" => return plugins_command(verb, rest, &args),
         "unlock" => return Ok(Command::Unlock),
         "battery" => return Ok(Command::Battery),
         "updates" => return crate::updates::parse(&args).map(Command::Updates),
@@ -477,13 +499,6 @@ pub fn parse(line: &str) -> Result<Command, String> {
         }
         "volume" | "mic" | "brightness" | "media" => return crate::media::parse(verb, &args).map(Command::Media),
         "home" => return crate::home::parse(rest).map(|command| Command::Home(command, rest.trim().to_string())),
-        "plugin" if args.first() == Some(&"add") => {
-            return crate::plugins::Add::parse(&args[1..]).map(Command::PluginAdd);
-        }
-        "plugin" => {
-            let (plugin, tool, arguments) = tool_call(rest)?;
-            return Ok(Command::Plugin { plugin, tool, arguments });
-        }
         "settings" if rest.is_empty() => return Ok(Command::Settings),
         // The Wizard was called the Doctor; its old name still works.
         "wizard" | "doctor" => {
@@ -856,11 +871,51 @@ mod tests {
         assert_eq!(parse("plugins configure odoo"), Ok(Command::ConfigurePlugin("odoo".into())));
         assert_eq!(parse("plugins list"), Ok(Command::InstalledPlugins));
         assert!(parse("plugins add").is_err());
+        assert_eq!(parse("plugins frobnicate").map(drop), Err(PLUGINS_USAGE.into()));
         // Errors speak of ids in words, not of variable names.
         assert_eq!(parse("plugin"), Err("plugin needs a plugin id and a tool".into()));
         assert_eq!(parse("plugin home"), Err("plugin needs a tool after the plugin id".into()));
         assert_eq!(parse("wizard use"), Err("wizard use needs an agent id from the ACP Registry".into()));
         assert_eq!(parse("restore x"), Err("restore takes no arguments or a window id".into()));
+    }
+
+    #[test]
+    fn plugin_and_plugins_take_every_word_for_a_verb() {
+        let odoo = || "odoo".to_string();
+        for noun in ["plugin", "plugins"] {
+            for word in ["add", "install"] {
+                assert_eq!(parse(&format!("{noun} {word} a/b")), Ok(Command::AddPlugin("a/b".into())));
+                assert_eq!(
+                    parse(&format!("{noun} {word} https://github.com/a/b")),
+                    Ok(Command::AddPlugin("https://github.com/a/b".into()))
+                );
+                // A command with its arguments, or an absolute path, is set
+                // up from config.toml rather than installed from GitHub.
+                assert!(matches!(parse(&format!("{noun} {word} /usr/bin/weather")), Ok(Command::PluginAdd(_))));
+                assert!(matches!(parse(&format!("{noun} {word} --bar a/b")), Ok(Command::PluginAdd(_))));
+                assert!(matches!(parse(&format!("{noun} {word} python3 /tmp/w.py")), Ok(Command::PluginAdd(_))));
+                assert!(parse(&format!("{noun} {word}")).is_err());
+            }
+            for word in ["remove", "uninstall", "delete"] {
+                assert_eq!(parse(&format!("{noun} {word} odoo")), Ok(Command::RemovePlugin(odoo())));
+                assert!(parse(&format!("{noun} {word}")).is_err());
+            }
+            for word in ["update", "upgrade"] {
+                assert_eq!(parse(&format!("{noun} {word}")), Ok(Command::UpdatePlugins(None)));
+                assert_eq!(parse(&format!("{noun} {word} odoo")), Ok(Command::UpdatePlugins(Some(odoo()))));
+            }
+            assert_eq!(parse(&format!("{noun} list")), Ok(Command::InstalledPlugins));
+            assert_eq!(parse(&format!("{noun} configure odoo")), Ok(Command::ConfigurePlugin(odoo())));
+            assert_eq!(parse(&format!("{noun} reload")), Ok(Command::ReloadPlugins));
+            // A verb with the wrong arguments is not a plugin's tool.
+            assert_eq!(parse(&format!("{noun} list odoo")).map(drop), Err(PLUGINS_USAGE.into()));
+        }
+        // Any other word after `plugin` is a plugin, with its tool.
+        assert_eq!(
+            parse("plugin home toggle"),
+            Ok(Command::Plugin { plugin: "home".into(), tool: "toggle".into(), arguments: serde_json::json!({}) })
+        );
+        assert_eq!(parse("plugins home toggle").map(drop), Err(PLUGINS_USAGE.into()));
     }
 
     #[test]
