@@ -857,7 +857,7 @@ impl Tileception {
         self.picture_faded(renderer, window_id, content, 1.0)
     }
 
-    /// A window picture at some opacity.
+    /// Renders a window preview at the given opacity.
     pub fn picture_faded(
         &self,
         renderer: &mut GlesRenderer,
@@ -868,7 +868,7 @@ impl Tileception {
         self.picture_rounded(renderer, window_id, content, alpha, None)
     }
 
-    /// A window picture, its surfaces cut to `round` when given.
+    /// Renders a window preview, optionally masked to `round` or downscaled with the shrink shader.
     fn picture_rounded(
         &self,
         renderer: &mut GlesRenderer,
@@ -965,8 +965,7 @@ fn popup_elements(
         .collect()
 }
 
-/// A live window without its popups, uniformly fitted into its slot.
-/// How a tiled window's surfaces are cut to its rounded rectangle.
+/// Parameters for masking a tiled window's surfaces to a rounded rectangle.
 #[derive(Debug, Clone)]
 pub(crate) struct Round {
     program: smithay::backend::renderer::gles::GlesTexProgram,
@@ -976,7 +975,7 @@ pub(crate) struct Round {
 }
 
 impl Tileception {
-    /// The averaging shader for shrunk window pictures, if it compiled.
+    /// Returns the downscaling shader, compiling it on first use.
     fn shrink_program(&self, renderer: &mut GlesRenderer) -> Option<smithay::backend::renderer::gles::GlesTexProgram> {
         self.shrink
             .get_or_init(|| {
@@ -985,7 +984,7 @@ impl Tileception {
             .clone()
     }
 
-    /// The rounding for a window drawn at `content`, if the shader compiled.
+    /// Returns rounded-corner shader parameters for `content`, compiling the shader on first use.
     fn round_corners(&self, renderer: &mut GlesRenderer, content: &Rect) -> Option<Round> {
         let program = self
             .rounded
@@ -999,7 +998,7 @@ impl Tileception {
     }
 }
 
-/// A live window at some opacity, its surfaces cut to `round` when given.
+/// Renders a live window at the given opacity, optionally masked to `round`.
 fn live_faded(
     renderer: &mut GlesRenderer,
     window: &smithay::desktop::Window,

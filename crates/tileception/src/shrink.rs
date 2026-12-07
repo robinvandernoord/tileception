@@ -1,12 +1,10 @@
-//! Window pictures drawn much smaller than the window, such as the previews
-//! of minimized windows and of views in the bar.
+//! Box-filter downscaling shader for heavily scaled-down window previews
+//! (such as minimized window thumbnails and saved-view previews in the bar).
 //!
-//! The GPU shrinks a texture by reading the 2×2 buffer pixels nearest each
-//! screen pixel, so a window drawn at a fourteenth of its size leaves out
-//! nearly all of its pixels, and thin strokes such as text come and go.
-//! These surfaces are drawn through a texture shader that instead averages
-//! a grid of samples spread over the part of the buffer each screen pixel
-//! covers, as an image editor does when it makes a thumbnail.
+//! Standard bilinear filtering only samples a 2×2 texel neighborhood per output
+//! pixel, which causes severe aliasing and flickering text at high shrink ratios.
+//! This shader averages a grid of bilinear samples across each output pixel's
+//! source footprint instead.
 
 use smithay::{
     backend::renderer::{
@@ -22,12 +20,11 @@ use smithay::{
     utils::{Buffer as BufferCoords, Physical, Point, Rectangle, Scale, Transform},
 };
 
-/// The most samples taken along each side of a screen pixel. Each sample
-/// already blends two buffer pixels, so a picture shrunk up to twice this
-/// is fully covered; one shrunk further still averages most of its pixels.
+/// Maximum bilinear taps per axis. Because each bilinear tap covers 2 texels,
+/// up to 2× `MAX_TAPS` downscaling is fully covered without gaps.
 const MAX_TAPS: u32 = 8;
 
-/// smithay's texture shader, reading the average of a grid of samples.
+/// Custom Smithay texture shader that averages a `u_taps.x × u_taps.y` grid of samples.
 const SHADER: &str = r#"#version 100
 
 //_DEFINES_
@@ -54,9 +51,9 @@ varying vec2 v_coords;
 uniform float tint;
 #endif
 
-// Texture coordinates between neighbouring samples.
+// UV step between adjacent samples.
 uniform vec2 u_step;
-// Samples along each side, at most 8.
+// Sample count per axis (1..=8).
 uniform vec2 u_taps;
 
 void main() {
@@ -86,7 +83,7 @@ void main() {
 }
 "#;
 
-/// Compiles the shader for `renderer`.
+/// Compiles the downscaling shader for `renderer`.
 pub fn compile(renderer: &mut GlesRenderer) -> Result<GlesTexProgram, GlesError> {
     renderer.compile_custom_texture_shader(
         SHADER,
@@ -96,7 +93,7 @@ pub fn compile(renderer: &mut GlesRenderer) -> Result<GlesTexProgram, GlesError>
 
 type Surface = RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>;
 
-/// One surface of a window, shrunk by averaging.
+/// Render element wrapper that draws `E` with the downscaling shader.
 #[derive(Debug)]
 pub struct Shrunk<E> {
     inner: E,
@@ -104,18 +101,18 @@ pub struct Shrunk<E> {
     uniforms: Vec<Uniform<'static>>,
 }
 
-/// A shrunk surface cut to a window's picture, as `Tileception::picture` cuts.
+/// Downscaled surface cropped to a window's preview rect.
 pub type CroppedShrunk = CropRenderElement<Shrunk<Surface>>;
 
-/// A surface after [`shrink`]: averaged, or as it was when it is not made
-/// smaller enough to need it or the shader cannot place it.
+/// Result of [`shrink`]: either wrapped in the downscaling shader or left as a plain rescaled
+/// surface when the shrink factor is small or the shader is unavailable.
 pub enum Cut {
     Shrunk(Shrunk<Surface>),
     Plain(Surface),
 }
 
-/// Scales a client surface about `origin` by `scale`, averaging its pixels
-/// when that makes it smaller.
+/// Rescales `surface` around `origin` by `scale`, applying the downscaling shader
+/// when the surface is shrunk past 2× on either axis.
 pub fn shrink(
     program: Option<&GlesTexProgram>,
     surface: WaylandSurfaceRenderElement<GlesRenderer>,
@@ -134,7 +131,7 @@ pub fn shrink(
     if !normal || src.size.is_empty() || geometry.is_empty() || texture_size.w <= 0 || texture_size.h <= 0 {
         return Cut::Plain(scaled);
     }
-    // Buffer pixels under one screen pixel.
+    // Source texels covered by a single output pixel.
     let footprint = (src.size.w / f64::from(geometry.size.w), src.size.h / f64::from(geometry.size.h));
     let taps = (taps(footprint.0), taps(footprint.1));
     if taps == (1, 1) {
@@ -151,8 +148,8 @@ pub fn shrink(
     Cut::Shrunk(Shrunk { inner: scaled, program: program.clone(), uniforms })
 }
 
-/// Samples along one side of a screen pixel covering `footprint` buffer
-/// pixels: one per two buffer pixels, since each sample blends two.
+/// Returns the number of bilinear taps needed along one axis for `footprint` texels per pixel.
+/// Each bilinear tap covers 2 texels.
 fn taps(footprint: f64) -> u32 {
     if !footprint.is_finite() {
         return 1;
@@ -217,7 +214,7 @@ impl<E: RenderElement<GlesRenderer>> RenderElement<GlesRenderer> for Shrunk<E> {
         drawn
     }
 
-    // Scanning the buffer out directly would skip the shader.
+    // Direct scanout would bypass the custom shader.
     fn underlying_storage(&self, _renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
         None
     }

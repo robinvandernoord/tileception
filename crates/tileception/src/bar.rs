@@ -200,7 +200,7 @@ impl Bar {
     }
 }
 
-/// A card that zooms out of a bar element and back into it.
+/// Tracks the open/close animation of a bar popup card.
 pub(crate) struct Zoom {
     pub(crate) open: bool,
     changed: Instant,
@@ -214,7 +214,7 @@ impl Default for Zoom {
 }
 
 impl Zoom {
-    /// How far open, from 0 to 1, for a zoom taking `duration` seconds.
+    /// Returns the linear open progress in `[0.0, 1.0]` for an animation of `duration` seconds.
     pub(crate) fn level(&self, duration: f64) -> f64 {
         let progress =
             if duration <= 0.0 { 1.0 } else { (self.changed.elapsed().as_secs_f64() / duration).clamp(0.0, 1.0) };
@@ -225,7 +225,7 @@ impl Zoom {
         }
     }
 
-    /// Starts zooming open or closed. Returns whether that changed anything.
+    /// Starts animating open or closed. Returns `true` if the target state changed.
     pub(crate) fn set(&mut self, open: bool, duration: f64) -> bool {
         if open == self.open {
             return false;

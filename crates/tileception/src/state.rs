@@ -223,10 +223,9 @@ pub struct Tileception {
     pub theme: crate::theme::Theme,
     pub text: std::cell::RefCell<crate::text::Text>,
     pub shapes: std::cell::OnceCell<crate::shapes::Shapes>,
-    /// The rounded corner shader for tiled windows; `None` if it did not compile.
+    /// Rounded-corner shader for tiled windows, or `None` if compilation failed.
     pub rounded: std::cell::OnceCell<Option<smithay::backend::renderer::gles::GlesTexProgram>>,
-    /// The averaging shader for window pictures drawn much smaller than the
-    /// window; `None` if it did not compile.
+    /// Box-filter downscaling shader for heavily scaled-down window previews, or `None` if compilation failed.
     pub shrink: std::cell::OnceCell<Option<smithay::backend::renderer::gles::GlesTexProgram>>,
     /// Blurred backdrops for frosted panels.
     pub frost: std::cell::RefCell<crate::frost::Frost>,

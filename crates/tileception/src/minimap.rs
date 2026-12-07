@@ -1,9 +1,9 @@
-//! The minimap: the whole tree drawn small, with the camera's frame on it.
-//! A chip in the bar shows it at bar height and zooms open into a larger
-//! card while the pointer is on it (a click keeps it open), where a click
-//! flies to a window and a drag pans to another space at the depth framed
-//! now. Tiles are flat rectangles, not window pictures, so it
-//! stays readable at any size.
+//! Minimap showing the full layout tree and the current viewport.
+//!
+//! A small chip in the bar expands into an interactive card on hover (or stays
+//! pinned on click). Clicking a tile zooms to that window; dragging pans to
+//! another area at the current zoom depth. Tiles are drawn as flat rectangles
+//! rather than live window previews so they remain readable at small sizes.
 
 use tileception_core::{Node, NodeId, Point, Rect, World};
 
@@ -16,40 +16,37 @@ use crate::{
 
 /// Padding around the map inside the card.
 const PAD: f64 = 10.0;
-/// The line under the map that says what a click would do.
+/// Height of the status label below the map.
 const LABEL_H: f64 = 26.0;
-/// Pixels the pointer moves before a press on the map becomes a drag.
+/// Pointer movement threshold (in pixels) before a press becomes a drag.
 const DRAG: f64 = 4.0;
-/// Space between the areas of a split screen on the card, and on the chip.
+/// Gap between split-screen areas on the card and on the chip.
 const PART_GAP: f64 = 6.0;
 const CHIP_PART_GAP: f64 = 2.0;
-/// Seconds the card takes to zoom open from a hover, and closed again when
-/// the pointer leaves: it answers the pointer like a tooltip, so it is
-/// quicker than the animation a click or the command starts.
+/// Hover open/close animation duration in seconds (faster than click/command animations).
 const HOVER_ZOOM: f64 = 0.12;
 
 #[derive(Default)]
 pub struct Minimap {
     pub(crate) zoom: Zoom,
-    /// Where the left button went down on the map.
+    /// Pointer position where a left-button press started on the map.
     press: Option<Point>,
-    /// Opened by a click or the command, so it stays when the pointer leaves.
+    /// Whether the card was pinned open by a click or command (ignores pointer leave).
     pinned: bool,
-    /// Closed while the pointer may still be on the chip: hovering opens it
-    /// again only after the pointer has left.
+    /// Prevents immediate hover reopen after closing until the pointer leaves the chip.
     rearm: bool,
-    /// Seconds the zoom under way takes.
+    /// Duration (in seconds) of the active zoom animation.
     speed: f64,
 }
 
-/// What the pointer does on the open card, in which area of the screen.
+/// Active pointer interaction on the open card, paired with the target area index.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Gesture {
-    /// Over a leaf, nothing pressed.
+    /// Hovering over a leaf with no button pressed.
     Hover(usize, NodeId),
-    /// Pressed on a leaf, not moved yet: letting go flies there.
+    /// Pressed on a leaf without dragging; releasing zooms to this leaf.
     Click(usize, NodeId),
-    /// Dragged: letting go frames this space.
+    /// Dragging across the map; releasing frames this node.
     Pan(usize, NodeId),
 }
 
@@ -61,17 +58,17 @@ impl Gesture {
     }
 }
 
-/// A rectangle in layout units, placed on `area`, which shows the unit square.
+/// Maps a rectangle from unit-square layout coordinates into `area`.
 fn to_area(area: Rect, unit: Rect) -> Rect {
     Rect::new(area.x + unit.x * area.w, area.y + unit.y * area.h, unit.w * area.w, unit.h * area.h)
 }
 
-/// A point on `area` in layout units.
+/// Maps a point in `area` back to unit-square layout coordinates.
 fn to_unit(area: Rect, point: Point) -> Point {
     Point::new((point.x - area.x) / area.w.max(1.0), (point.y - area.y) / area.h.max(1.0))
 }
 
-/// The part of `rect` inside `bounds`, if any.
+/// Returns the intersection of `rect` and `bounds`, if non-empty.
 fn clip(rect: Rect, bounds: Rect) -> Option<Rect> {
     let (left, top) = (rect.x.max(bounds.x), rect.y.max(bounds.y));
     let (right, bottom) = (rect.right().min(bounds.right()), rect.bottom().min(bounds.bottom()));
@@ -83,15 +80,13 @@ fn dragged(start: Point, end: Point) -> bool {
 }
 
 impl Tileception {
-    /// The shape of the layout on screen: the unit square stretched to it,
-    /// or on a split screen all areas side by side.
+    /// Aspect ratio of the usable screen area, clamped to `[0.5, 4.0]`.
     fn minimap_aspect(&self) -> f64 {
         let screen = self.usable_rect();
         (screen.w / screen.h.max(1.0)).clamp(0.5, 4.0)
     }
 
-    /// Each area's world and its part of `area`, left to right, as wide as
-    /// the area is on screen.
+    /// Splits `area` horizontally into one sub-rect per screen area, proportional to its width.
     fn minimap_parts(&self, area: Rect, gap: f64) -> Vec<(usize, &World, Rect)> {
         let worlds = self.area_worlds();
         let total: f64 = worlds.iter().map(|(_, world)| world.screen().w.max(1.0)).sum();
@@ -108,7 +103,7 @@ impl Tileception {
             .collect()
     }
 
-    /// The chip's place in the bar from `left`, if the bar shows one.
+    /// Returns the minimap chip rect in the bar starting at `left`, if enabled.
     pub(crate) fn minimap_chip(&self, left: f64, top: f64, height: f64) -> Option<Rect> {
         if !self.shell().bar_minimap {
             return None;
@@ -118,8 +113,7 @@ impl Tileception {
         Some(Rect::new(left, top, width + 12.0, height))
     }
 
-    /// The `minimap` command, and clicking the chip: opens the card and keeps
-    /// it open, or closes it once it was kept open.
+    /// Toggles the pinned minimap card (used by the `minimap` command and chip clicks).
     pub fn toggle_minimap(&mut self) {
         if self.bar.minimap.zoom.open && self.bar.minimap.pinned {
             self.close_minimap();
@@ -136,9 +130,9 @@ impl Tileception {
         self.bar.minimap.pinned = true;
     }
 
-    /// Zooms the card back into the chip. Returns whether it was open.
+    /// Closes the minimap card. Returns `true` if it was open.
     pub fn close_minimap(&mut self) -> bool {
-        // A card the pointer opened goes as quickly when it leaves.
+        // Unpinned (hover-opened) cards close at hover speed.
         let duration = if self.bar.minimap.pinned { self.world.settings.animation } else { self.hover_zoom() };
         let minimap = &mut self.bar.minimap;
         minimap.press = None;
@@ -147,7 +141,7 @@ impl Tileception {
         self.zoom_minimap(false, duration)
     }
 
-    /// How far the card is open, from 0 to 1, before easing.
+    /// Raw open progress in `[0.0, 1.0]` before easing.
     pub(crate) fn minimap_level(&self) -> f64 {
         self.bar.minimap.zoom.level(self.bar.minimap.speed)
     }
@@ -156,11 +150,11 @@ impl Tileception {
         self.world.settings.animation.min(HOVER_ZOOM)
     }
 
-    /// Starts the card zooming open or closed over `duration` seconds.
-    /// Returns whether that changed anything.
+    /// Starts animating the card open or closed over `duration` seconds.
+    /// Returns `true` if the target state changed.
     fn zoom_minimap(&mut self, open: bool, duration: f64) -> bool {
         let minimap = &mut self.bar.minimap;
-        // Where a zoom already under way has got to follows its own speed.
+        // Sample any in-progress animation using its previous duration before switching speeds.
         let changed = minimap.zoom.set(open, minimap.speed);
         if changed {
             minimap.speed = duration;
@@ -168,9 +162,10 @@ impl Tileception {
         changed
     }
 
-    /// Hovering the chip opens the card; it closes again when the pointer
-    /// leaves the chip and the card, unless a click kept it open. `blocked`
-    /// says something else has the pointer (a drag, another popover).
+    /// Updates hover open/close state for the minimap card.
+    ///
+    /// `blocked` is `true` while another interaction (such as a drag or another popover)
+    /// owns the pointer.
     pub(crate) fn update_minimap_hover(&mut self, blocked: bool) {
         let point = Point::new(self.pointer.x, self.pointer.y);
         if !self.bar.minimap.zoom.open && !self.bar_rect().is_some_and(|bar| bar.contains(point)) {
@@ -193,7 +188,7 @@ impl Tileception {
             return;
         }
         let card = self.minimap_card_for(chip);
-        // The chip's column down to the card, so the pointer can get there.
+        // Keep the hover region continuous across the gap between the chip and the card.
         let bridge = chip.map(|chip| {
             let top = chip.y.min(card.y);
             Rect::new(chip.x, top, chip.w, chip.bottom().max(card.bottom()) - top)
@@ -203,12 +198,12 @@ impl Tileception {
         }
     }
 
-    /// The card at its full size, below the chip (above it for a bottom bar).
+    /// Full-size bounds of the minimap card, anchored below (or above) the chip.
     pub(crate) fn minimap_card(&self) -> Rect {
         self.minimap_card_for(self.bar_layout().and_then(|layout| layout.minimap))
     }
 
-    /// `minimap_card` for a chip already placed, saving laying out the bar again.
+    /// Like [`Self::minimap_card`], reusing a precomputed chip rect to avoid re-laying out the bar.
     fn minimap_card_for(&self, chip: Option<Rect>) -> Rect {
         let out = self.output_rect();
         let width = (out.w * 0.36).clamp(280.0, 640.0).min(out.w - 16.0).max(1.0);
@@ -220,19 +215,20 @@ impl Tileception {
         Rect::new(left, self.bar_popup_y(Rect::new(out.x, edge, out.w, BAR_H), height), width, height)
     }
 
-    /// Whether the open card covers a point, so a press there is the map's.
+    /// Returns `true` if the minimap card is open and contains `point`.
     pub(crate) fn minimap_covers(&self, point: Point) -> bool {
         self.bar.minimap.zoom.open && self.minimap_card().contains(point)
     }
 
-    /// Where the unit square is drawn on the card.
+    /// Map content bounds inside `card`.
     fn minimap_area(card: Rect) -> Rect {
         Rect::new(card.x + PAD, card.y + PAD, card.w - 2.0 * PAD, card.h - 2.0 * PAD - LABEL_H)
     }
 
-    /// A press while the card is open: on the map it starts a click or drag;
-    /// on the chip it keeps a hovered card open or closes a kept one; outside
-    /// the card it zooms the card closed.
+    /// Handles a pointer press while the minimap card is open.
+    ///
+    /// Pressing the map begins a click or drag, pressing the chip toggles pinning,
+    /// and pressing outside closes the card.
     pub(crate) fn minimap_press(&mut self, point: Point) {
         let chip = self.bar_layout().and_then(|layout| layout.minimap);
         let card = self.minimap_card_for(chip);
@@ -245,7 +241,7 @@ impl Tileception {
         }
     }
 
-    /// Letting go after a press on the map: flies there and closes the card.
+    /// Completes a click or drag on the map, zooming to the target and closing the card.
     pub(crate) fn minimap_release(&mut self, point: Point) {
         let Some((index, target)) =
             self.minimap_gesture(point, self.minimap_card()).and_then(|gesture| match gesture {
@@ -257,7 +253,7 @@ impl Tileception {
             return;
         };
         self.bar.minimap.press = None;
-        // Another area of a split screen becomes the active one.
+        // Switch focus to the target area if the user picked a node in another split area.
         if index != self.area_index()
             && let Some(output) = self.output.clone()
             && !self.activate_area(&crate::outputs::AreaId { output, index })
@@ -270,13 +266,13 @@ impl Tileception {
         self.close_minimap();
     }
 
-    /// What the pointer at `point` does on the open card, placed at `card`.
+    /// Resolves the current pointer gesture on `card` at `point`.
     fn minimap_gesture(&self, point: Point, card: Rect) -> Option<Gesture> {
         if !self.bar.minimap.zoom.open {
             return None;
         }
         let parts = self.minimap_parts(Self::minimap_area(card), PART_GAP);
-        // A press stays with the area it started in, also while dragging out of it.
+        // Keep drags anchored to the area where the press started.
         let anchor = self.bar.minimap.press.unwrap_or(point);
         let (index, world, rect) = parts.into_iter().find(|(_, _, rect)| rect.contains(anchor))?;
         let unit = to_unit(rect, point);
@@ -287,7 +283,7 @@ impl Tileception {
         }
     }
 
-    /// Where the chip draws its map.
+    /// Map content bounds inside `chip`.
     fn minimap_chip_area(chip: Rect) -> Rect {
         Rect::new(chip.x + 6.0, chip.y + 4.0, chip.w - 12.0, chip.h - 8.0)
     }
@@ -298,9 +294,9 @@ impl Tileception {
         self.draw_minimap(painter, area, false, None);
     }
 
-    /// The chip grown into the card, along the same curve the camera uses.
-    /// The map grows with it from the chip's map, so the card is never
-    /// empty; only the line under it fades in once the card is nearly there.
+    /// Draws the minimap card interpolated from `chip` at progress `level`.
+    ///
+    /// The map scales continuously from the chip rect while the status label fades in near full size.
     pub(crate) fn draw_minimap_card(&self, painter: &mut Painter, chip: Rect, level: f64) {
         let theme = &self.theme;
         let card = self.minimap_card_for(Some(chip));
@@ -313,7 +309,7 @@ impl Tileception {
         let pointer = Point::new(self.pointer.x, self.pointer.y);
         let gesture = self.minimap_gesture(pointer, card);
         self.draw_minimap(painter, area, true, gesture);
-        // The label moves with the card.
+        // Translate the label along with the animated card.
         painter.alpha = alpha * crate::bar::card_contents(level);
         let (from, target) = (card.center(), rect.center());
         painter.offset = (offset.0 + target.x - from.x, offset.1 + target.y - from.y);
@@ -326,7 +322,7 @@ impl Tileception {
         (painter.alpha, painter.offset) = (alpha, offset);
     }
 
-    /// The line under the map: what letting go there would show.
+    /// Formats the status label below the map describing the target of `gesture`.
     fn minimap_label(&self, gesture: Option<Gesture>) -> String {
         let worlds = self.area_worlds();
         let world = gesture
@@ -336,14 +332,14 @@ impl Tileception {
         let describe = |node: NodeId| -> String {
             let windows = tree.shown_windows_in(node);
             match windows.as_slice() {
-                [] if node == tree.desktop() => "The Desktop".to_string(),
-                [] => "An empty space".to_string(),
+                [] if node == tree.desktop() => "Desktop".to_string(),
+                [] => "Empty space".to_string(),
                 [window_id] => self.windows.get(window_id).map_or_else(String::new, |window| {
                     let title = crate::state::window_title(window);
                     let app = crate::state::app_id(window);
                     if title.is_empty() { app } else { format!("{app} \u{b7} {title}") }
                 }),
-                many => format!("A space with {} windows", many.len()),
+                many => format!("{} windows", many.len()),
             }
         };
         match gesture {
@@ -353,13 +349,13 @@ impl Tileception {
                 let windows: usize =
                     worlds.iter().map(|(_, world)| world.tree().windows_in(world.tree().root()).len()).sum();
                 let plural = if windows == 1 { "" } else { "s" };
-                format!("{windows} window{plural} \u{b7} click one to fly there, drag to pan")
+                format!("{windows} window{plural} \u{b7} click to zoom, drag to pan")
             }
         }
     }
 
-    /// The tree on `area`, or on a split screen each area's tree in its
-    /// part. Only the active area shows its focus and a lit frame.
+    /// Draws the minimap for every screen area inside `area`.
+    /// Only the active area highlights its focused window and viewport frame.
     fn draw_minimap(&self, painter: &mut Painter, area: Rect, detail: bool, gesture: Option<Gesture>) {
         let active = self.area_index();
         let gap = if detail { PART_GAP } else { CHIP_PART_GAP };
@@ -372,9 +368,8 @@ impl Tileception {
         }
     }
 
-    /// One tree on `area`: tiles, the Desktop, floating windows over the
-    /// part on screen, and the camera's frame. `detail` adds app icons and
-    /// hover marks for the card; the chip draws only the shapes.
+    /// Draws a single area's layout tree, floating windows, and viewport frame inside `area`.
+    /// When `detail` is `true`, also draws app icons, tab indicators, and hover highlights.
     fn draw_world_map(
         &self,
         painter: &mut Painter,
@@ -409,7 +404,7 @@ impl Tileception {
                         continue;
                     }
                     if views.len() > 1 {
-                        // A tab group: a strip along the top, as on screen.
+                        // Tab bar indicator along the top of multi-window tiles.
                         let strip = Rect::new(rect.x, rect.y, rect.w, 3.0_f64.min(rect.h));
                         painter.fill(strip, theme.muted.alpha(0.7), radius);
                     }
@@ -430,8 +425,7 @@ impl Tileception {
             }
         }
 
-        // Floating windows hang over whatever is on screen, so they are drawn
-        // over the camera's part of the map.
+        // Floating windows are positioned relative to the viewport, so map them into the current view rect.
         let now = self.now();
         let view = world.view(now);
         let xform = world.xform(view);
@@ -461,7 +455,7 @@ impl Tileception {
         }
         if let Some(frame) = clip(to_area(area, view), area.inset(-1.0)) {
             let shape = if !active {
-                // Another area's camera: there, but not where input goes.
+                // Inactive area viewport frame.
                 Shape { border_width: 1.0, border: theme.muted, radius, ..Default::default() }
             } else if detail {
                 Shape {
