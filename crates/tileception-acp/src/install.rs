@@ -55,7 +55,7 @@ pub fn program(agent: &Agent, report: &dyn Fn(&str)) -> Result<Program, String> 
         }),
         Launch::Binary { archive, sha256, cmd, args, env } => {
             let dir = kept_dir(&agents_dir(), &agent.agent_id)
-                .ok_or_else(|| format!("the registry names an unsafe agent id: {}", agent.agent_id))?
+                .ok_or_else(|| format!("invalid agent ID from registry: {}", agent.agent_id))?
                 .join(safe(&agent.version));
             let command = inside(&dir, cmd)?;
             if !command.is_file() {
@@ -78,23 +78,24 @@ pub fn kept_version(agent: &Agent) -> Option<String> {
     kept_in(&kept_dir(&agents_dir(), &agent.agent_id)?, cmd)
 }
 
-/// Removes the copy of `agent` that Tileception downloaded and keeps, every
-/// version of it. Nothing outside that agent's own folder in Tileception's
-/// agents folder is touched; an agent installed some other way stays.
+/// Removes all Tileception-downloaded versions of `agent`.
+///
+/// Only removes the agent's own subdirectory under the managed agents directory;
+/// externally installed agents are left untouched.
 pub fn uninstall(agent: &Agent) -> Result<(), String> {
     if !matches!(agent.launch, Launch::Binary { .. }) {
-        return Err(format!("Tileception did not download {}", agent.name));
+        return Err(format!("{} is not a managed installation", agent.name));
     }
     remove_kept(&agents_dir(), &agent.agent_id)
 }
 
-/// Where Tileception keeps the agents it downloads, a folder for each.
+/// Root directory for Tileception-downloaded agents (one subdirectory per agent).
 fn agents_dir() -> PathBuf {
     crate::data_dir().join("agents")
 }
 
-/// The folder of an agent's downloaded versions: directly inside `agents`,
-/// never `agents` itself or anything above it.
+/// Returns the agent's managed subdirectory directly under `agents`, rejecting
+/// empty or traversal-only names.
 fn kept_dir(agents: &Path, agent_id: &str) -> Option<PathBuf> {
     let name = safe(agent_id);
     let mut components = Path::new(&name).components();
@@ -104,14 +105,13 @@ fn kept_dir(agents: &Path, agent_id: &str) -> Option<PathBuf> {
     }
 }
 
-/// Removes an agent's folder in `agents`. A link in its place is refused
-/// rather than followed.
+/// Removes an agent's directory under `agents`, refusing symlinks.
 fn remove_kept(agents: &Path, agent_id: &str) -> Result<(), String> {
-    let dir = kept_dir(agents, agent_id).ok_or_else(|| format!("refusing to remove the agent folder {agent_id:?}"))?;
+    let dir = kept_dir(agents, agent_id).ok_or_else(|| format!("invalid agent directory {agent_id:?}"))?;
     match std::fs::symlink_metadata(&dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("{}: {error}", dir.display())),
-        Ok(metadata) if !metadata.is_dir() => Err(format!("{} is not a folder Tileception made", dir.display())),
+        Ok(metadata) if !metadata.is_dir() => Err(format!("{} is not a managed agent directory", dir.display())),
         Ok(_) => std::fs::remove_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display())),
     }
 }

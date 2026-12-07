@@ -18,9 +18,8 @@ pub struct Toplevels {
     pub state: ForeignToplevelListState,
     /// Each listed window's handle, with the title and app id last sent.
     listed: HashMap<WindowId, (ForeignToplevelHandle, String, String)>,
-    /// Set when a window may have opened, closed, been placed on or left
-    /// every screen, or changed its title or app id, so the list is brought
-    /// up to date after the next frame rather than after every frame.
+    /// Set when windows open, close, move across outputs, or change title/app ID,
+    /// so the foreign toplevel list is refreshed only on frames after a change.
     dirty: bool,
 }
 
@@ -29,29 +28,26 @@ impl Toplevels {
         Self { state: ForeignToplevelListState::new::<Tileception>(display), listed: HashMap::new(), dirty: true }
     }
 
-    /// Asks for the list to be brought up to date after the next frame.
+    /// Schedules a foreign toplevel list refresh after the next frame.
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
 
-    /// Whether the list needs bringing up to date, clearing the request.
+    /// Returns and clears the dirty flag.
     fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
     }
 }
 
 impl Tileception {
-    /// Asks for the window list to be brought up to date after the next
-    /// frame. Call it wherever a window opens, closes, is placed on or taken
-    /// off a screen (which `output_for_window` sees) or changes its title or
-    /// app id.
+    /// Marks the foreign toplevel list dirty so it refreshes after the next frame.
+    /// Call whenever a window opens, closes, changes output visibility, or updates
+    /// its title or app ID.
     pub fn mark_toplevels_dirty(&mut self) {
         self.toplevels.mark_dirty();
     }
 
-    /// Brings the list in line with the windows after a frame in which they
-    /// may have changed: new windows appear, renamed ones update and closed
-    /// ones go.
+    /// Syncs the foreign toplevel list with current windows when marked dirty.
     pub fn update_toplevels(&mut self) {
         if !self.toplevels.take_dirty() {
             return;

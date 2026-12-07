@@ -1619,7 +1619,7 @@ tileception-odoo = "tileception_odoo.cli:main"
         .expect("a plain pyproject");
         assert_eq!(plain.plugin_id, "odoo");
         assert_eq!(plain.script, "tileception-odoo");
-        // A word that manages plugins cannot name one, whatever its alias.
+        // Management subcommands and their aliases cannot be used as plugin IDs.
         for name in ["tileception-plugins", "tileception-uninstall", "upgrade"] {
             let text = format!("[project]\nname = \"{name}\"\n[project.scripts]\n{name} = \"m:main\"\n");
             assert!(package(&text).is_err_and(|error| error.contains("cannot be a plugin ID")), "{name}");

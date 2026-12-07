@@ -181,8 +181,7 @@ pub enum Paste {
     Shot,
     /// The time typed in the notification mode menu.
     NotificationMode,
-    /// The greeter's or lock screen's field: the name of someone not
-    /// listed (true) or the password.
+    /// Active greeter/lock-screen input field (`true` for username, `false` for password).
     Greeter(bool),
 }
 
@@ -227,7 +226,7 @@ enum Entry {
     Update(UpdateRow),
 }
 
-/// What a plugin row says while the installer works.
+/// Subtitle shown on plugin rows while an install/update task is running.
 const FINISH_NOTIFICATION: &str = "You'll get a notification when it finishes";
 
 /// What `plugins` and its words offer for installed plugins.
@@ -1552,9 +1551,7 @@ impl Tileception {
         }
     }
 
-    /// `plugins add`, `plugins configure`, `plugins update` and `plugins
-    /// remove`, each with what follows it; `plugin` and the other words for
-    /// each verb work too.
+    /// Builds launcher rows for `plugins` / `plugin` management subcommands and their aliases.
     fn manage_rows(&self, text: &str) -> Option<Vec<Entry>> {
         use crate::plugins::Verb;
         let rest = text.strip_prefix("plugins ").or_else(|| text.strip_prefix("plugin "))?.trim_start();

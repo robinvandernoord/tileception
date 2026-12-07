@@ -59,10 +59,9 @@ const MAX_LINES: u8 = 200;
 const SCROLL_STEP: f64 = 48.0;
 const ROW_H: f64 = 56.0;
 const BUTTON_H: f64 = 34.0;
-/// The width of the buttons that uninstall an agent from its row.
+/// Width of inline uninstall/cancel buttons inside an agent row.
 const UNINSTALL_W: f64 = 96.0;
-/// The gap between a row's edge and a button inside it, and between two
-/// such buttons: the same as above and below a button in a row.
+/// Inset between an inline row button and the row edges (and between adjacent buttons).
 const ROW_INSET: f64 = (ROW_H - BUTTON_H) / 2.0;
 const GAP: f64 = 10.0;
 /// Lines of a diff shown in a question; the rest are counted.
@@ -474,10 +473,9 @@ pub struct Doctor {
     unconfirmed: Option<Unconfirmed>,
     /// The path of a program to run instead is being typed.
     path_entry: Option<PathEntry>,
-    /// The agent, by registry id, whose downloaded copy the picker asks
-    /// whether to uninstall.
+    /// Registry ID of the agent awaiting uninstall confirmation in the picker.
     uninstalling: Option<String>,
-    /// The agent whose copy could not be uninstalled, shown on its row.
+    /// Registry ID of the agent whose last uninstall attempt failed.
     uninstall_failed: Option<String>,
     /// The field's other text: the message while the picker shows, which
     /// searches it instead, and the search otherwise.
@@ -697,16 +695,13 @@ fn picker_groups<'a>(
     groups
 }
 
-/// The part of a row that picks it: all of it but the `trailing` room kept
-/// for the buttons inside its right end.
+/// Selectable portion of a row, excluding `trailing` width reserved for inline buttons.
 fn row_part(rect: Rect, trailing: f64) -> Rect {
     Rect::new(rect.x, rect.y, rect.w - trailing, rect.h)
 }
 
-/// Whether an agent's row offers to uninstall it, given whether Wizard keeps
-/// a downloaded copy of it and whether that agent is starting: only a copy
-/// Wizard downloaded, never one installed some other way or run with npx or
-/// uvx. `Some(false)` while it starts (and perhaps downloads an update).
+/// Returns whether an agent row should show an Uninstall button (`Some(true)` = enabled,
+/// `Some(false)` = disabled while starting/updating, `None` = not a managed download).
 fn uninstall_offer(agent: &Agent, kept: bool, starting: bool) -> Option<bool> {
     let downloaded = matches!(agent.launch, tileception_acp::Launch::Binary { .. });
     (kept && downloaded).then_some(!starting)
@@ -809,8 +804,7 @@ enum Hit {
     PopOut(bool),
     /// Restart the agent on the registry's newer version, by its message.
     Update(usize),
-    /// Ask whether to remove the copy Wizard downloaded of an agent, by its
-    /// registry id; then remove it, or keep it after all.
+    /// Uninstall flow for a managed agent (prompt, confirm, or cancel), by registry ID.
     Uninstall(String),
     ConfirmUninstall(String),
     CancelUninstall(String),
@@ -932,8 +926,7 @@ enum Block {
         status: Option<(String, Tone)>,
         hit: Option<Hit>,
         current: bool,
-        /// Room kept at the row's right end for buttons drawn inside it,
-        /// which the row's text, hover and click leave alone.
+        /// Width reserved on the right for inline buttons (excluded from row text, hover, and clicks).
         trailing: f64,
     },
     /// A button; greyed out without a `hit`.
@@ -1576,9 +1569,7 @@ impl Tileception {
         })
     }
 
-    /// Whether an agent's row offers to uninstall it: only where Wizard
-    /// downloaded and keeps a copy. `Some(false)` while that copy is being
-    /// started, and perhaps updated, so the button waits.
+    /// Returns whether this agent's row should offer an Uninstall button (`Some(false)` while starting).
     fn uninstall_offer(&self, agent: &Agent) -> Option<bool> {
         let starting = self.doctor.agent.as_ref() == Some(&agent.agent_id)
             && self.doctor.session.is_some()
@@ -1586,10 +1577,8 @@ impl Tileception {
         uninstall_offer(agent, self.doctor.kept.contains_key(&agent.agent_id), starting)
     }
 
-    /// Removes the copy of an agent that Wizard downloaded, once the user
-    /// confirmed. When that copy is the chosen agent's, the agent stops and
-    /// is no longer chosen, rather than downloading it again; a choice of
-    /// Wizard's copy is forgotten.
+    /// Uninstalls Wizard's managed copy of `agent_id` after confirmation.
+    /// If it is the active agent, stops the session and clears the saved selection.
     fn uninstall_agent(&mut self, agent_id: &str) {
         self.doctor.uninstalling = None;
         let Some(agent) = self
@@ -2890,8 +2879,7 @@ impl Tileception {
                     self.doctor.selected = None;
                     let hit = focusables[place].clone();
                     self.doctor_hit(hit.clone());
-                    // Asking whether to uninstall, the keyboard stays on the
-                    // row: on Cancel, and back on Uninstall from there.
+                    // Keep keyboard focus on the row when toggling uninstall confirmation.
                     self.doctor.focus = match hit {
                         Hit::Uninstall(agent_id) => Some(Hit::CancelUninstall(agent_id)),
                         Hit::CancelUninstall(agent_id) => Some(Hit::Uninstall(agent_id)),
@@ -4325,8 +4313,7 @@ impl Tileception {
                             let uninstall = self.uninstall_offer(agent);
                             let confirming =
                                 uninstall.is_some() && self.doctor.uninstalling.as_ref() == Some(&agent.agent_id);
-                            // Its buttons sit inside the row's right end, so
-                            // every row is as wide as the others.
+                            // Place action buttons inside the row's right edge so all rows stay the same width.
                             let count = match (uninstall, confirming) {
                                 (None, _) => 0.0,
                                 (Some(_), false) => 1.0,

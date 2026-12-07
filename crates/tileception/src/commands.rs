@@ -380,8 +380,10 @@ fn tool_call(rest: &str) -> Result<(String, String, serde_json::Value), String> 
     Ok((plugin.into(), tool.into(), arguments))
 }
 
-/// `plugin` and `plugins`, which mean the same: a [`Verb`] word manages
-/// plugins, and after `plugin` anything else names a plugin and its tool.
+/// Parses `plugin` and `plugins` subcommands.
+///
+/// Known [`Verb`] subcommands manage plugins; for `plugin`, any other first
+/// argument is parsed as `<plugin-id> <tool> [args]`.
 ///
 /// [`Verb`]: crate::plugins::Verb
 fn plugins_command(noun: &str, rest: &str, args: &[&str]) -> Result<Command, String> {
@@ -396,9 +398,9 @@ fn plugins_command(noun: &str, rest: &str, args: &[&str]) -> Result<Command, Str
         (Some(Verb::Update), [plugin_id]) => Ok(Command::UpdatePlugins(Some((*plugin_id).into()))),
         (Some(Verb::Remove), [plugin_id]) => Ok(Command::RemovePlugin((*plugin_id).into())),
         (Some(Verb::Configure), [plugin_id]) => Ok(Command::ConfigurePlugin((*plugin_id).into())),
-        (Some(Verb::Add), []) => Err(format!("{noun} {word} needs owner/repo, or a command to set up")),
-        // A repository installs from GitHub. A relative path is no command
-        // to set up (that needs an absolute one), so `owner/repo` is free.
+        (Some(Verb::Add), []) => Err(format!("{noun} {word} requires owner/repo or a command to register")),
+        // Treat non-absolute `owner/repo` arguments as GitHub repositories; local
+        // commands must use an absolute path or explicit flags.
         (Some(Verb::Add), [source])
             if !source.starts_with('/') && crate::plugin_install::Source::parse(source).is_ok() =>
         {
@@ -414,7 +416,8 @@ fn plugins_command(noun: &str, rest: &str, args: &[&str]) -> Result<Command, Str
     }
 }
 
-const PLUGINS_USAGE: &str = "plugins needs reload, list, add <owner/repo>, update [id], remove <id> or configure <id>";
+const PLUGINS_USAGE: &str =
+    "plugins expects reload, list, add <owner/repo>, update [id], remove <id>, or configure <id>";
 
 pub fn parse(line: &str) -> Result<Command, String> {
     let line = line.trim();

@@ -1376,7 +1376,7 @@ pub enum Verb {
     Reload,
 }
 
-/// Each word for a [`Verb`]; hints and docs show only the first of each.
+/// Subcommand aliases for each [`Verb`]; docs and hints show only the canonical name.
 const VERBS: [(&str, Verb); 10] = [
     ("add", Verb::Add),
     ("install", Verb::Add),
@@ -1391,15 +1391,14 @@ const VERBS: [(&str, Verb); 10] = [
 ];
 
 impl Verb {
-    /// The verb a word after `plugin` or `plugins` asks for.
+    /// Parses a plugin management subcommand or alias.
     pub fn parse(word: &str) -> Option<Self> {
         VERBS.iter().find(|(name, _)| *name == word).map(|(_, verb)| *verb)
     }
 }
 
-/// Plugin ids that commands or the launcher use for something else: the
-/// nouns and every word for a [`Verb`], so `plugin <id> <tool>` cannot be
-/// read as managing plugins.
+/// Returns `true` if `plugin_id` is reserved for plugin management commands
+/// so `plugin <id> <tool>` cannot collide with management subcommands.
 pub fn reserved(plugin_id: &str) -> bool {
     matches!(plugin_id, "plugin" | "plugins") || Verb::parse(plugin_id).is_some()
 }
@@ -2678,8 +2677,8 @@ mod tests {
         assert!(Add::parse(&["--bar"]).is_err());
         assert!(Add::parse(&["--id"]).is_err());
         assert!(valid_id("my-plugin_2"));
-        // Every word `plugin` and `plugins` take is reserved, so no plugin
-        // id makes `plugin <id> <tool>` mean something else.
+        // Every management subcommand and alias is reserved so plugin IDs
+        // cannot conflict with `plugin <id> <tool>`.
         for (word, verb) in VERBS {
             assert_eq!(Verb::parse(word), Some(verb));
             assert!(reserved(word), "{word}");

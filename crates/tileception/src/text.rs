@@ -13,10 +13,10 @@ use smithay::{
 
 use crate::{generations::TwoGen, markdown::Span, theme::Colour};
 
-/// Cached images per generation (see [`TwoGen`]): those unused for two
-/// generations are dropped and redrawn on demand.
+/// Maximum cached text images per generation (see [`TwoGen`]); entries unused
+/// for two generations are evicted and re-rendered on demand.
 const CACHE_LIMIT: usize = 512;
-/// Sizes measured without drawing are small: many more are kept.
+/// Maximum cached text measurements per generation (lightweight, so much larger than `CACHE_LIMIT`).
 const SIZES_LIMIT: usize = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,8 +27,7 @@ pub struct Field {
     pub accent: [u8; 4],
 }
 
-/// What plain text is drawn from: stored with `String`s, looked up with
-/// `&str`s, which hash the same.
+/// Cache key for plain text rendering: stored as `Key<String>` and queried as `Key<&str>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Key<Str> {
     text: Str,
@@ -56,14 +55,13 @@ impl PartialEq<Key<String>> for Key<&str> {
     }
 }
 
-/// What a [`TextImage`] holds besides its pixels and size. Each costs
-/// another pass over the text or its pixels, so it is found only for
-/// callers that ask for it.
+/// Optional metadata to compute alongside a rasterized [`TextImage`].
+/// Each flag requires an extra pass, so it is only computed when requested.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Detail {
-    /// [`TextImage::ink`].
+    /// Compute [`TextImage::ink`].
     pub ink: bool,
-    /// [`TextImage::text`] and [`TextImage::glyphs`].
+    /// Populate [`TextImage::text`] and [`TextImage::glyphs`].
     pub glyphs: bool,
 }
 
@@ -72,7 +70,7 @@ impl Detail {
     pub const INK: Detail = Detail { ink: true, glyphs: false };
     pub const GLYPHS: Detail = Detail { ink: false, glyphs: true };
 
-    /// Whether an image with this detail has all of `need`.
+    /// Returns `true` if `self` includes every flag requested by `need`.
     fn covers(self, need: Detail) -> bool {
         (self.ink || !need.ink) && (self.glyphs || !need.glyphs)
     }
@@ -82,23 +80,20 @@ impl Detail {
     }
 }
 
-/// Text as an image. The buffer has physical pixels (see [`Text::set_scale`]);
-/// `width` and `height` are its size in logical pixels.
+/// Rasterized text image. `buffer` is in physical pixels (see [`Text::set_scale`]);
+/// `width` and `height` are in logical pixels.
 #[derive(Debug, Clone)]
 pub struct TextImage {
     pub buffer: MemoryRenderBuffer,
     pub width: f64,
     pub height: f64,
-    /// The text as drawn, shortened or not. Empty unless asked for with
-    /// [`Detail::glyphs`].
+    /// Rendered text (including any ellipsis); empty unless [`Detail::glyphs`] was requested.
     pub text: Arc<str>,
-    /// Where each character is, for selecting text. Empty unless asked for
-    /// with [`Detail::glyphs`].
+    /// Per-character hit boxes for text selection; empty unless [`Detail::glyphs`] was requested.
     pub glyphs: Arc<[GlyphBox]>,
-    /// What the text covers within the image, if it drew anything. `None`
-    /// unless asked for with [`Detail::ink`].
+    /// Visible ink bounds within the image; `None` unless [`Detail::ink`] was requested.
     pub ink: Option<Ink>,
-    /// Which of the above were found.
+    /// Which optional metadata fields were computed for this image.
     detail: Detail,
 }
 
@@ -198,8 +193,7 @@ pub struct RichStyle {
     pub mono: bool,
 }
 
-/// What rich text is drawn from: stored owned, looked up borrowed, as
-/// [`Key`].
+/// Cache key for rich text rendering; stored owned and queried borrowed, like [`Key`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct RichKey<Spans, Font> {
     spans: Spans,
@@ -689,8 +683,8 @@ impl Text {
         self.styled_with(text, font, size, colour, max_width, weight, lines, Detail::NONE)
     }
 
-    /// [`Text::styled`], with the `detail` the caller needs.
-    #[allow(clippy::too_many_arguments, reason = "the parameters of `styled`, and what to find besides")]
+    /// Like [`Text::styled`], but also computes the extra metadata requested in `detail`.
+    #[allow(clippy::too_many_arguments, reason = "mirrors `styled` plus requested metadata flags")]
     pub fn styled_with(
         &mut self,
         text: &str,
@@ -720,8 +714,8 @@ impl Text {
         self.plain(&key, detail)
     }
 
-    /// The cached image for `key` with at least `detail`. An image cached
-    /// with less is drawn again with what both callers need, and replaces it.
+    /// Returns a cached image for `key` covering at least `detail`, re-rendering
+    /// with the union of old and requested flags if the cached entry lacks them.
     fn plain(&mut self, key: &Key<&str>, detail: Detail) -> Option<TextImage> {
         let had = match self.cache.get(key) {
             Some(hit) if hit.detail.covers(detail) => return Some(hit.clone()),
@@ -785,8 +779,8 @@ impl Text {
         self.field_with(text, font, size, colour, width, field, Detail::NONE)
     }
 
-    /// [`Text::field`], with the `detail` the caller needs.
-    #[allow(clippy::too_many_arguments, reason = "the parameters of `field`, and what to find besides")]
+    /// Like [`Text::field`], but also computes the extra metadata requested in `detail`.
+    #[allow(clippy::too_many_arguments, reason = "mirrors `field` plus requested metadata flags")]
     pub fn field_with(
         &mut self,
         text: &str,

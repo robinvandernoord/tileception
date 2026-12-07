@@ -1,14 +1,14 @@
-//! A cache bounded in two generations. New entries go into the current
-//! generation; once it holds `cap` entries it becomes the old generation and
-//! the previous old one is dropped. An entry found in the old generation
-//! moves back into the current one, so whatever is still in use survives a
-//! rollover, what is not goes after two, and reaching the cap never empties
-//! the whole cache at once (which would redraw everything on screen in one
-//! frame). It holds at most twice `cap` entries.
+//! Two-generation bounded cache.
 //!
-//! Lookups take any key that hashes like the stored one and compares equal
-//! to it with [`PartialEq`], such as a key of borrowed strings for one that
-//! owns them, so a hit allocates nothing.
+//! New entries are inserted into the current generation. When it reaches `cap`,
+//! it rotates to become the old generation and the previous old generation is
+//! dropped. Accessing an entry in the old generation promotes it back to the
+//! current generation, so active entries survive rollovers while unused entries
+//! are evicted after two generations. Holds at most `2 * cap` entries and avoids
+//! full-cache flushes on rollover.
+//!
+//! Lookups accept any borrowed query type that hashes identically to and compares
+//! equal with the stored key via [`PartialEq`], avoiding allocations on cache hits.
 
 use std::{
     hash::{BuildHasher, Hash, RandomState},
@@ -25,13 +25,12 @@ pub struct TwoGen<Key, Value> {
 }
 
 impl<Key: Hash + Eq, Value> TwoGen<Key, Value> {
-    /// A cache whose generations hold `cap` entries each.
+    /// Creates a cache holding up to `cap` entries per generation.
     pub fn new(cap: usize) -> Self {
         TwoGen { current: HashTable::new(), old: HashTable::new(), cap: cap.max(1), hasher: RandomState::new() }
     }
 
-    /// The value for `key`, moved into the current generation if it was in
-    /// the old one.
+    /// Returns the value for `key`, promoting it to the current generation on an old-generation hit.
     pub fn get<Query>(&mut self, key: &Query) -> Option<&Value>
     where
         Query: Hash + PartialEq<Key> + ?Sized,
@@ -46,8 +45,7 @@ impl<Key: Hash + Eq, Value> TwoGen<Key, Value> {
         Some(&push(current, &mut self.old, self.cap, &self.hasher, hash, found).1)
     }
 
-    /// Stores `value` for `key` in the current generation, replacing any
-    /// value it had.
+    /// Inserts or replaces `key` in the current generation.
     pub fn insert(&mut self, key: Key, value: Value) {
         let hash = self.hasher.hash_one(&key);
         if let Ok(entry) = self.current.find_entry(hash, |entry| entry.0 == key) {
@@ -60,27 +58,25 @@ impl<Key: Hash + Eq, Value> TwoGen<Key, Value> {
         push(&mut self.current, &mut self.old, self.cap, &self.hasher, hash, (key, value));
     }
 
-    /// Every value held, in no particular order.
+    /// Iterates over all cached values across both generations in arbitrary order.
     pub fn values(&self) -> impl Iterator<Item = &Value> {
         self.current.iter().chain(self.old.iter()).map(|(_, value)| value)
     }
 
-    /// Every entry held, in no particular order.
+    /// Iterates over all cached entries across both generations in arbitrary order.
     pub fn iter(&self) -> impl Iterator<Item = (&Key, &Value)> {
         self.current.iter().chain(self.old.iter()).map(|(key, value)| (key, value))
     }
 
-    /// Drops everything, for example when what the entries were drawn for
-    /// changed.
+    /// Clears both generations.
     pub fn clear(&mut self) {
         self.current.clear();
         self.old.clear();
     }
 }
 
-/// Adds `entry` to `current`, which first becomes the old generation if it
-/// is full. The emptied table keeps its room, so the next generation fills
-/// without growing again.
+/// Inserts `entry` into `current`, rotating `current` into `old` first if full.
+/// Reuses the cleared table's allocation for the next generation.
 fn push<'table, Key: Hash, Value>(
     current: &'table mut HashTable<(Key, Value)>,
     old: &mut HashTable<(Key, Value)>,

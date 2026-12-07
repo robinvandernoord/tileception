@@ -118,7 +118,7 @@ struct Scene {
     palette: Option<PaletteLayout>,
 }
 
-/// Where the login field's text goes, left of its button.
+/// Text rect inside the login field, to the left of the submit button.
 pub(super) fn field_text(field: Rect, submit: Rect) -> Rect {
     Rect::new(field.x + 16.0, field.y, submit.x - field.x - 24.0, field.h)
 }
@@ -331,15 +331,15 @@ impl Tileception {
         scene
     }
 
-    /// The login field and its button, unless the launcher is open over them.
+    /// Bounds of the login field and its submit button, unless covered by the launcher.
     pub(super) fn greeter_field_place(&self) -> Option<(Rect, Rect)> {
         let scene = self.greeter_scene();
         let login = scene.login.filter(|_| scene.palette.is_none())?;
         Some((login.field, login.submit))
     }
 
-    /// What can be clicked, the first match winning. The login field and
-    /// its button are `greeter_pointer_target`'s.
+    /// Clickable hit targets in priority order (the login field and submit button are handled
+    /// separately by [`Self::greeter_pointer_target`]).
     pub(super) fn greeter_targets(&self) -> Vec<(Rect, Target)> {
         let scene = self.greeter_scene();
         let mut out = Vec::new();
@@ -752,7 +752,7 @@ impl Tileception {
         let inner = field_text(field, submit);
         let caret_on = focused && !busy && greeter.typed_at.elapsed().as_millis() % 1000 < 600;
         if busy && !naming {
-            // Waiting for an answer: dots that pulse in turn.
+            // Show pulsing dots while waiting for authentication.
             let (pitch, since) = (15.0, self.start.elapsed().as_secs_f64());
             let shown = ((inner.w - 8.0) / pitch).floor().clamp(1.0, 6.0) as usize;
             for index in 0..shown {

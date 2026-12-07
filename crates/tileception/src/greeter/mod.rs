@@ -159,13 +159,13 @@ pub struct Greeter {
     user: usize,
     /// The typed username, for someone who is not listed.
     name: TextInput,
-    /// Dead keys and compose sequences typed into the name.
+    /// Compose state for dead keys and compose sequences in the username field.
     compose: Option<smithay::input::keyboard::xkb::compose::State>,
     /// Someone not listed has typed their name and now types the password.
     named: bool,
-    /// The password, or the answer to what PAM asked next.
+    /// Password or PAM prompt response input.
     field: SecretField,
-    /// The pointer was pressed in the field and is held: moving selects.
+    /// Whether the user is currently drag-selecting inside the login field.
     selecting: bool,
     /// Sessions chosen this boot, by login.
     chosen: HashMap<String, usize>,
@@ -869,8 +869,7 @@ impl Tileception {
         if let Some(dir) = dir
             && !choosing
         {
-            // Left and Right move the login field's caret while it has
-            // focus, and focus the panel beside it from either end.
+            // Left/Right move the caret inside the login field and switch panels at either end.
             let caret = matches!(dir, Dir::Left | Dir::Right) && greeter.focus == Panel::Login && !logo;
             if caret {
                 let before = greeter.field_position();
@@ -892,7 +891,7 @@ impl Tileception {
             }
             return;
         }
-        // Ctrl+Space is the greeter's; every other key with Ctrl the field's.
+        // Reserve Ctrl+Space for the greeter; pass all other Ctrl shortcuts to the active field.
         if mods.ctrl && matches!(sym, keysyms::KEY_space) {
             if greeter.layouts.len() > 1 && greeter.keymap.is_none() {
                 self.next_keyboard_layout();
@@ -945,7 +944,7 @@ impl Tileception {
                 self.greeter_submit();
             }
             keysyms::KEY_Escape => greeter.escape(),
-            // Everything else is the field's, wherever the focus is.
+            // Route all other keys to the login field regardless of panel focus.
             _ => {
                 self.greeter_field_key(sym, mods);
             }

@@ -309,7 +309,7 @@ mod tests {
         assert!(unsendable(&words(&["plugin", "add", "--id", "", "/bin/true"])).is_some());
         assert!(unsendable(&words(&["plugin", "add", "tool", "a\tb"])).is_some());
         assert_eq!(unsendable(&words(&["plugin", "add", "python3", "/tmp/weather.py"])), None);
-        // Every word for adding, after either noun.
+        // Works for every `add` alias under both `plugin` and `plugins`.
         let error = unsendable(&words(&["plugins", "install", "tool", "a b"])).unwrap();
         assert!(error.starts_with("plugins install cannot pass"), "{error}");
         assert_eq!(unsendable(&words(&["plugin", "list", "a b"])), None);

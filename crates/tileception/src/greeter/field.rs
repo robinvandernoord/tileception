@@ -1,8 +1,10 @@
-//! The login field: the name of someone not listed, as a [`TextInput`], and
-//! the password, as a [`SecretField`]. Both edit as every other field does
-//! (see the Text fields section of AGENTS.md): keys go to their `key`, a
-//! paste to `paste` or `insert`, and the pointer to `press`. The greeter's
-//! own keys are only Enter, Escape, Tab and its panels' lists.
+//! Login input field for the greeter and lock screen.
+//!
+//! Uses [`TextInput`] for manual username entry and [`SecretField`] for
+//! passwords/PAM prompts, following the shared text-field conventions in
+//! `AGENTS.md`: editing keys go through `key`, pastes through `paste`/`insert`,
+//! and pointer interactions through `press`. The greeter only intercepts Enter,
+//! Escape, Tab, and panel list navigation.
 
 use tileception_core::{Point, Rect};
 use zeroize::Zeroizing;
@@ -10,56 +12,56 @@ use zeroize::Zeroizing;
 use super::{Auth, Greeter, greetd::Prompt, settings::Panel};
 use crate::{Tileception, config::Mods, launcher::Paste, text_input::Key};
 
-/// What a masked password shows for each of its characters.
+/// Mask character displayed for each character of a hidden password.
 pub(super) const MASK: &str = "\u{2022}";
-/// The field's text is drawn this much larger than the theme's.
+/// Font scale for visible login field text relative to the theme font size.
 pub(super) const TEXT_SCALE: f32 = 1.1;
-/// A password's mask is drawn larger still, so its dots read at a glance.
+/// Font scale for password mask dots so they remain legible at a glance.
 const MASK_SCALE: f32 = 1.5;
 
-/// The field's text as drawn by `text::field`: a mask of one character for
-/// each of a password's, so a password never reaches the text cache.
+/// Rendered representation of the active login field passed to `text::field`.
+/// Hidden passwords are replaced with mask characters so plaintext never enters the text cache.
 pub(super) struct Shown {
     pub text: Zeroizing<String>,
     pub size: f32,
-    /// The caret and the selection's other end, as byte offsets in `text`.
+    /// Caret and selection anchor as byte offsets into `text`.
     pub cursor: usize,
     pub anchor: Option<usize>,
 }
 
 impl Greeter {
-    /// Keys type the name of someone not listed, rather than a password.
+    /// Returns `true` when the active field is collecting a manual username rather than a password.
     pub(super) fn naming(&self) -> bool {
         self.other() && !self.named
     }
 
-    /// The answer PAM asked for may be shown, such as a one-time code.
+    /// Returns `true` when PAM requested visible input (for example, a one-time code).
     pub(super) fn shows_answer(&self) -> bool {
         matches!(self.auth, Auth::Asking { prompt: Prompt::Visible, .. })
     }
 
-    /// Nothing is typed in the field keys go to.
+    /// Returns `true` if the active input field is empty.
     pub(super) fn typed_nothing(&self) -> bool {
         if self.naming() { self.name.text.is_empty() } else { self.field.is_empty() }
     }
 
-    /// Gives the field keys go to a key: see `text_input`.
+    /// Forwards a key event to the active input field (see `text_input`).
     pub(super) fn field_key(&mut self, sym: u32, mods: Mods) -> Key {
         if self.naming() { self.name.key(&mut self.compose, sym, mods) } else { self.field.key(sym, mods) }
     }
 
-    /// The caret and the selection's anchor of the field keys go to.
+    /// Returns `(cursor, anchor)` for the active input field.
     pub(super) fn field_position(&self) -> (usize, Option<usize>) {
         if self.naming() { (self.name.cursor, self.name.anchor) } else { self.field.caret() }
     }
 
-    /// Where a paste for the field keys go to is wanted: a late one goes
-    /// nowhere once the field has changed from name to password.
+    /// Returns the paste target for the active field, tagged with whether it is the username field
+    /// so delayed clipboard pastes are ignored if the field switches from username to password.
     pub(super) fn paste_target(&self) -> Paste {
         Paste::Greeter(self.naming())
     }
 
-    /// Pasted text for the name (`name`) or the password, as one line.
+    /// Inserts pasted single-line text into the username (`name == true`) or password field.
     fn field_paste(&mut self, name: bool, text: &str) {
         if self.busy() || self.naming() != name {
             return;
@@ -72,8 +74,7 @@ impl Greeter {
         }
     }
 
-    /// What the field shows and where its caret is, its text being drawn
-    /// at `font_size` times [`TEXT_SCALE`].
+    /// Builds the display text, font size, and caret offsets for the active field.
     pub(super) fn shown(&self, font_size: f32) -> Shown {
         let size = font_size * TEXT_SCALE;
         if self.naming() {
@@ -99,8 +100,8 @@ impl Greeter {
         }
     }
 
-    /// The pointer pressed `x_pos` from the left of the field's text, drawn
-    /// `width` wide. `extend` is for a drag, or a press with Shift.
+    /// Handles a pointer press at `x_pos` within a field of `width` pixels.
+    /// Set `extend` when dragging or Shift-clicking to extend the selection.
     fn field_press(
         &mut self,
         text: &mut crate::text::Text,
@@ -122,14 +123,13 @@ impl Greeter {
         }
     }
 
-    /// What is selected, to offer as the primary selection: never any of a
-    /// password.
+    /// Returns the currently selected text for the primary selection (never for passwords).
     fn field_selected_text(&self) -> Option<String> {
         self.naming().then(|| self.name.selected_text()).flatten()
     }
 }
 
-/// The login field and its button, for the pointer.
+/// Interactive pointer targets in the login panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pointer {
     Field,
@@ -140,7 +140,7 @@ impl crate::ui::PointerAction for Pointer {
     fn activate(&self, state: &mut Tileception, _rect: Rect, point: Point) {
         match self {
             Pointer::Field => {
-                // The press places the caret, and a drag on from it selects.
+                // Place the caret on press and begin drag-selection.
                 let extend = state.seat.get_keyboard().is_some_and(|keyboard| keyboard.modifier_state().shift);
                 if let Some(greeter) = state.greeter.as_deref_mut() {
                     greeter.focus = Panel::Login;
@@ -171,8 +171,7 @@ impl crate::ui::PointerAction for Pointer {
 }
 
 impl Tileception {
-    /// The login field or its button under the pointer, unless the launcher
-    /// is open over them.
+    /// Returns the login field or submit button target at `point`, unless covered by the launcher.
     pub(crate) fn greeter_pointer_target(&self, point: Point) -> Option<crate::ui::PointerTarget> {
         let (field, submit) = self.greeter_field_place()?;
         if submit.contains(point) {
@@ -183,7 +182,7 @@ impl Tileception {
             .then(|| crate::ui::PointerTarget::new(field, Pointer::Field, smithay::input::pointer::CursorIcon::Text))
     }
 
-    /// Places the caret where the field was pressed; `extend` selects.
+    /// Places the caret at `point` inside the login field, extending the selection when `extend` is `true`.
     fn greeter_caret(&mut self, point: Point, extend: bool) {
         let Some((field, submit)) = self.greeter_field_place() else { return };
         let text = super::draw::field_text(field, submit);
@@ -203,8 +202,7 @@ impl Tileception {
         greeter.typed_at = std::time::Instant::now();
     }
 
-    /// The pointer moved with the button held since a press in the field:
-    /// it selects.
+    /// Extends the login field selection while dragging with the primary button held.
     pub(super) fn greeter_drag(&mut self, point: Point) -> bool {
         if !self.greeter.as_deref().is_some_and(|greeter| greeter.selecting) {
             return false;
@@ -214,8 +212,8 @@ impl Tileception {
         true
     }
 
-    /// The main button came up: a button pressed before activates, and a
-    /// selection made in the field becomes the primary selection.
+    /// Handles primary button release on the greeter, activating pressed buttons and
+    /// publishing any field selection to the primary selection.
     pub fn greeter_release(&mut self) {
         let point = Point::new(self.pointer.x, self.pointer.y);
         let target = self.greeter_pointer_target(point);
@@ -232,8 +230,7 @@ impl Tileception {
         self.schedule_render();
     }
 
-    /// The middle button went down: in the field, it pastes the primary
-    /// selection at the pointer.
+    /// Handles middle-click on the greeter, pasting the primary selection into the login field.
     pub fn greeter_middle_click(&mut self) {
         let point = Point::new(self.pointer.x, self.pointer.y);
         if self.greeter_pointer_target(point).is_some_and(|target| target.middle_click(self, point)) {
@@ -241,15 +238,14 @@ impl Tileception {
         }
     }
 
-    /// Text pasted into the name (`name`) or the password.
+    /// Inserts pasted clipboard text into the username (`name == true`) or password field.
     pub(crate) fn greeter_insert_paste(&mut self, name: bool, text: &str) {
         if let Some(greeter) = self.greeter.as_deref_mut() {
             greeter.field_paste(name, text);
         }
     }
 
-    /// Gives the login field a key and does what it asks of the clipboard.
-    /// Returns what the key did.
+    /// Forwards a key event to the login field and applies any resulting clipboard action.
     pub(super) fn greeter_field_key(&mut self, sym: u32, mods: Mods) -> Key {
         let Some(greeter) = self.greeter.as_deref_mut() else { return Key::default() };
         if greeter.busy() {

@@ -434,13 +434,13 @@ pub mod glyph {
     }
 }
 
-/// Icons kept per generation (see [`TwoGen`]).
+/// Maximum cached icons per generation (see [`TwoGen`]).
 const ICONS_LIMIT: usize = 512;
-/// Line glyphs kept per generation.
+/// Maximum cached line glyphs per generation.
 const GLYPHS_LIMIT: usize = 256;
 
-/// App and file icons, rasterised at the output's scale and cached by path
-/// and size in physical pixels.
+/// App and file icons, rasterized at the output scale and cached by source
+/// and physical pixel size.
 pub struct Icons {
     cache: RefCell<TwoGen<IconKey<PathBuf>, Option<MemoryRenderBuffer>>>,
     scale: Cell<f64>,
@@ -452,12 +452,12 @@ impl Default for Icons {
     }
 }
 
-/// What an icon is drawn from and its size in physical pixels: stored with
-/// a `PathBuf`, looked up with a `&Path`, which hash the same.
+/// Cache key for icons (source and physical pixel size): stored as `IconKey<PathBuf>`
+/// and queried as `IconKey<&Path>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum IconKey<Source> {
     File(Source, u32),
-    /// An SVG built into the program, by name.
+    /// Built-in SVG icon, identified by name.
     Embedded(&'static str, u32),
 }
 
