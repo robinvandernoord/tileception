@@ -93,6 +93,9 @@ pub struct Tileception {
     /// Windows that have been put where a dialog of their parent goes. A
     /// parent named again later leaves them where the user has them.
     settled_dialogs: std::collections::HashSet<WindowId>,
+    /// A dialog that made its parent's area the one in use as it opened,
+    /// and the area that was in use before: closing it goes back there.
+    dialog_return: Option<(WindowId, crate::outputs::AreaId)>,
     /// When each window was placed, to tell a program that maximizes itself
     /// as it opens from a click on its maximize button.
     placed_at: HashMap<WindowId, f64>,
@@ -370,6 +373,7 @@ impl Tileception {
             xdg_shell_state,
             xdg_foreign_state,
             settled_dialogs: std::collections::HashSet::new(),
+            dialog_return: None,
             placed_at: HashMap::new(),
             _xdg_dialog_state: xdg_dialog_state,
             xdg_decoration_state,
@@ -714,7 +718,16 @@ impl Tileception {
         if let Some(area) = parent_area
             && self.context_area().as_ref() != Some(&area)
         {
-            self.with_area(&area, |state| state.place_window(window_id));
+            let shown = self.with_area(&area, |state| {
+                state.place_window(window_id);
+                state.world.contains_window(window_id)
+            });
+            // Like any new window it takes the keyboard, which only reaches
+            // the area in use: the dialog's area becomes that one.
+            let before = self.active_area();
+            if shown == Some(true) && self.activate_area(&area) {
+                self.dialog_return = before.filter(|before| *before != area).map(|before| (window_id, before));
+            }
             return;
         }
         let Some(window) = self.windows.get(&window_id) else { return };
@@ -878,6 +891,18 @@ impl Tileception {
     }
 
     pub fn forget_window(&mut self, window_id: WindowId) {
+        // A dialog that took the user to its parent's area, such as a
+        // password manager's unlock dialog: they go back to where they were,
+        // where what they asked for (typing a password) belongs. Unless they
+        // went to another area themselves in the meantime.
+        if let Some((_, before)) = self.dialog_return.take_if(|(dialog, _)| *dialog == window_id) {
+            let area = self.area_for_window(window_id);
+            self.forget_window(window_id);
+            if area.is_some() && area == self.active_area() {
+                self.activate_area(&before);
+            }
+            return;
+        }
         if let Some(area) = self.area_for_window(window_id)
             && self.context_area().as_ref() != Some(&area)
         {
