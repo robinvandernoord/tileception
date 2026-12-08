@@ -122,9 +122,8 @@ install -D -m 644 resources/greeter.toml "$root/etc/tileception/greeter.toml"
 # the person at the computer start it.
 install -D -m 644 "resources/tileception-wake@.service" "$root/usr/lib/systemd/system/tileception-wake@.service"
 install -D -m 644 resources/tileception-wake.rules "$root/usr/share/polkit-1/rules.d/40-tileception-wake.rules"
-# Keeps the login session's memory, and with it the compositor, out of swap
-# (see crates/tileception/src/app_scope.rs). postinst reloads systemd; the
-# protection starts with the next login.
+# Systemd MemoryLow drop-ins to keep the compositor out of swap (takes effect
+# on next login after postinst reloads systemd).
 for unit in user.slice user-.slice session-.scope; do
     install -D -m 644 "resources/systemd/$unit.d/50-tileception-memory.conf" \
         "$root/usr/lib/systemd/system/$unit.d/50-tileception-memory.conf"

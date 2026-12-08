@@ -53,7 +53,7 @@ for unit in user.slice user-.slice session-.scope; do
 done
 if $memory_removed; then
     sudo systemctl daemon-reload
-    echo "Removed the session memory protection"
+    echo "Removed session memory protection"
 fi
 
 portals="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal/tileception-portals.conf"

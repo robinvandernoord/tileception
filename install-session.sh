@@ -114,9 +114,8 @@ if ! cmp -s "resources/tileception-wake@.service" "$wake_unit" || ! sudo cmp -s 
     echo "Installed the wake-up alarm unit and its polkit rule (Suspend until in the power menu)"
 fi
 
-# Keeps the login session's memory, and with it the compositor, out of swap
-# when memory runs short (see crates/tileception/src/app_scope.rs). The
-# protection starts with the next login.
+# Install systemd MemoryLow drop-ins to keep the compositor out of swap
+# (see crates/tileception/src/app_scope.rs); takes effect on next login.
 memory_changed=false
 for unit in user.slice user-.slice session-.scope; do
     memory_dropin="$unit.d/50-tileception-memory.conf"
@@ -127,7 +126,7 @@ for unit in user.slice user-.slice session-.scope; do
 done
 if $memory_changed; then
     sudo systemctl daemon-reload
-    echo "Installed the session memory protection (from the next login)"
+    echo "Installed session memory protection (takes effect on next login)"
 fi
 
 # The update manager's helper runs as root through pkexec, under a polkit

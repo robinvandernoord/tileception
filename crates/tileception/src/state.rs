@@ -164,8 +164,7 @@ pub struct Tileception {
     /// Running as the desktop session (not nested or headless), so desktop
     /// services such as notifications may be started.
     pub session_services: bool,
-    /// Starts programs in systemd scopes of their own, outside the
-    /// session's memory protection ([`crate::app_scope`]); in a session only.
+    /// Spawns apps in systemd scopes outside the session cgroup (full sessions only).
     pub app_launcher: Option<crate::app_scope::Launcher>,
     pub fade_in: crate::render::FadeIn,
     /// XDG entries waiting for Xwayland startup to finish.
@@ -617,9 +616,7 @@ impl Tileception {
         self.spawn("sh", &["-c".into(), command]);
     }
 
-    /// Starts a program in a systemd scope of its own when the session gives
-    /// programs one ([`crate::app_scope`]), through the worker that waits for
-    /// systemd; directly otherwise.
+    /// Spawns a program in its own systemd scope when available, or directly otherwise.
     pub fn spawn(&self, cmd: &str, args: &[String]) {
         let mut launch = self.launch(cmd, args);
         launch.configure(|command| {
@@ -635,16 +632,13 @@ impl Tileception {
         });
     }
 
-    /// Like [`Self::spawn`], kept in the login session: for power and lock
-    /// commands, which polkit and logind judge by the session they run in.
+    /// Spawns directly in the login session (for power/lock commands that polkit and logind check by session).
     pub fn spawn_in_session(&self, cmd: &str, args: &[String]) {
         self.spawn_child(cmd, args, false);
     }
 
-    /// Starts a program in the login session, returning its process id
-    /// right away (an external bar, which is stopped by it). With `group`
-    /// the program leads a process group of its own, so it can be stopped
-    /// with everything it started.
+    /// Spawns a program directly in the login session and returns its PID.
+    /// With `group`, puts it in its own process group so the whole tree can be killed.
     pub fn spawn_child(&self, cmd: &str, args: &[String], group: bool) -> Option<u32> {
         let mut command = self.command(cmd, args);
         if group {
@@ -667,8 +661,7 @@ impl Tileception {
         }
     }
 
-    /// [`Self::command`], to start in a systemd scope of its own when the
-    /// session gives programs one ([`crate::app_scope`]).
+    /// Prepares a [`crate::app_scope::Launch`] from [`Self::command`], scoped when `app_launcher` is active.
     pub fn launch(&self, cmd: &str, args: &[String]) -> crate::app_scope::Launch {
         let direct = self.command(cmd, args);
         match &self.app_launcher {

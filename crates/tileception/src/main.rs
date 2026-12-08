@@ -360,8 +360,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.init_clipboard();
     state.start_handoff();
     state.session_services = !nested && !headless;
-    // Programs started from here on get scopes of their own, so the session's
-    // memory protection stays with the compositor (see app_scope).
+    // Isolate launched apps into app.slice scopes (see app_scope).
     if state.session_services {
         state.app_launcher = Some(app_scope::Launcher::start());
     }

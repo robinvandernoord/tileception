@@ -1,33 +1,12 @@
-//! Programs the session starts run in systemd scopes of their own, outside
-//! the login session's group.
+//! Spawns user apps in `app.slice` via `systemd-run --user --scope` so they do
+//! not consume the login session's 256 MB `MemoryLow` budget (see
+//! `resources/systemd`). The compositor, Xwayland, plugins, helpers, and
+//! power/lock commands stay in the login session.
 //!
-//! The system keeps up to 256 MB of that group out of swap (the drop-ins in
-//! `resources/systemd`), so the compositor stays quick when memory runs
-//! short. Everything in the group shares that protection: a browser left in
-//! it would use the protection up. So programs go to `app.slice` under the
-//! user's systemd, as on GNOME and KDE. The compositor, Xwayland, plugins,
-//! Doctor's agents, an external bar and Tileception's own helpers stay
-//! behind, and so do the power and lock commands, which polkit and logind
-//! judge by their session.
-//!
-//! `systemd-run --scope` registers its own process and then runs a small
-//! shell in its place, which becomes the program: the program keeps the
-//! process id, environment and folder it was started with, and whatever it
-//! starts follows it into the scope. systemd from 258 on would expand
-//! `${...}` in the arguments itself, which `--expand-environment=no` prevents.
-//!
-//! One worker thread starts these programs, in the order they were asked
-//! for, so the compositor never waits on systemd and an autostart program
-//! listed after another starts after it. The worker first checks that the
-//! user's systemd gives scopes at all.
-//!
-//! systemd may also stop giving them later, for example while the system's
-//! D-Bus restarts. So the shell first reports on its standard input, a
-//! socket, that it runs in its scope, and runs the program only once the
-//! worker answers. Without the report in time, the shell gets no answer and
-//! exits, and the program is started without a scope instead: it never runs
-//! twice. Programs then start without scopes for a while, until a new check
-//! succeeds.
+//! A single worker thread handles spawns in order so the compositor never blocks
+//! on systemd. Each wrapped command completes a readiness handshake over a Unix
+//! socketpair before `exec`ing the app; if systemd fails or times out, the shell
+//! exits without running the app and the worker falls back to a direct spawn.
 
 use std::{
     io::{Read, Write},
@@ -41,34 +20,28 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-/// How long the check that systemd gives scopes may take.
+/// Timeout for the startup `systemd-run` probe.
 const PROBE_LIMIT: Duration = Duration::from_millis(500);
-/// How long systemd may take to set up a program's scope before the program
-/// is started without one.
+/// Timeout waiting for systemd to enter the new scope.
 const SETUP_LIMIT: Duration = Duration::from_secs(5);
-/// How long programs start without scopes after systemd failed to give one,
-/// before it is checked again.
+/// Delay before re-probing after a scope failure.
 const COOLDOWN: Duration = Duration::from_secs(60);
-/// Set for the shell when the worker waits for its report; it is left out
-/// when the shell should simply run the program.
+/// Env var enabling the readiness handshake in [`READY_SCRIPT`].
 const GATE_VARIABLE: &str = "TILECEPTION_SCOPE_GATE";
-/// Reports on its standard input, waits for the answer, then gives the
-/// program an empty standard input and becomes it.
+/// Signals readiness on stdin (socket), waits for `"go"`, then `exec`s with `/dev/null` stdin.
 const READY_SCRIPT: &str = "if [ -n \"$TILECEPTION_SCOPE_GATE\" ]; then \
 unset TILECEPTION_SCOPE_GATE; printf x >&0 || exit 111; read -r answer || exit 111; \
 [ \"$answer\" = go ] || exit 111; exec </dev/null; fi; exec \"$@\"";
 
-/// Whether systemd gives scopes now.
 enum Scopes {
     Working,
-    /// No systemd-run: programs always start directly.
+    /// `systemd-run` not installed; always spawn directly.
     Missing,
-    /// Failed; checked again from this moment on.
+    /// Temporarily disabled until this instant.
     Broken(Instant),
 }
 
 impl Scopes {
-    /// Checks by starting an empty scope.
     fn probe() -> Self {
         let started = Command::new("systemd-run")
             .args(["--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "--", "true"])
@@ -79,11 +52,11 @@ impl Scopes {
         let mut child = match started {
             Ok(child) => child,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                tracing::info!("started programs share the session's memory protection: no systemd-run ({error})");
+                tracing::info!("systemd-run not found ({error}); launched apps will stay in the login session");
                 return Self::Missing;
             }
             Err(error) => {
-                tracing::warn!("started programs get no scopes for now: could not start systemd-run ({error})");
+                tracing::warn!("app scopes disabled temporarily: failed to spawn systemd-run ({error})");
                 return Self::broken();
             }
         };
@@ -92,14 +65,14 @@ impl Scopes {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => return Self::Working,
                 Ok(Some(status)) => {
-                    tracing::warn!("started programs get no scopes for now: the user's systemd refused one ({status})");
+                    tracing::warn!("app scopes disabled temporarily: systemd-run probe failed ({status})");
                     return Self::broken();
                 }
                 Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
                 Ok(None) | Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    tracing::warn!("started programs get no scopes for now: the user's systemd did not answer");
+                    tracing::warn!("app scopes disabled temporarily: systemd-run probe timed out");
                     return Self::broken();
                 }
             }
@@ -110,7 +83,7 @@ impl Scopes {
         Self::Broken(Instant::now() + COOLDOWN)
     }
 
-    /// Whether to try a scope now, checking again once a cooldown is over.
+    /// Returns whether scopes are usable, re-probing after cooldown.
     fn usable(&mut self) -> bool {
         if let Self::Broken(retry) = *self
             && Instant::now() >= retry
@@ -121,15 +94,13 @@ impl Scopes {
     }
 }
 
-/// A program waiting for the worker, and what to do once it started.
 struct Job {
     scoped: Command,
     direct: Command,
     done: Box<dyn FnOnce(std::io::Result<Child>) + Send>,
 }
 
-/// The worker that starts programs in scopes of their own, for a session
-/// that gives programs one.
+/// Background worker that spawns apps in systemd scopes.
 #[derive(Clone)]
 pub struct Launcher {
     jobs: Sender<Job>,
@@ -144,7 +115,7 @@ impl Launcher {
                 let child = if scopes.usable() {
                     in_scope(scoped).or_else(|reason| {
                         scopes = Scopes::broken();
-                        tracing::warn!("started programs get no scopes for now: {reason}");
+                        tracing::warn!("app scopes disabled temporarily: {reason}");
                         direct.spawn()
                     })
                 } else {
@@ -157,21 +128,19 @@ impl Launcher {
     }
 }
 
-/// A program to start in a scope of its own, or directly when the session
-/// gives none or systemd sets none up for it.
+/// Prepared command that spawns in a systemd scope, falling back to a direct spawn.
 pub struct Launch {
     scoped: Option<(Command, Launcher)>,
     direct: Command,
 }
 
 impl Launch {
-    /// Started as it is, in the login session.
+    /// Spawns directly in the login session.
     pub const fn direct(command: Command) -> Self {
         Self { scoped: None, direct: command }
     }
 
-    /// `direct` through `launcher`, in a scope of its own, made with `make`
-    /// from [`wrap`]'s command line.
+    /// Spawns in a systemd scope via `launcher`, falling back to `direct`.
     pub fn scoped(
         cmd: &str,
         args: &[String],
@@ -183,7 +152,7 @@ impl Launch {
         Self { scoped: Some((make(&wrapper, &wrapped), launcher.clone())), direct }
     }
 
-    /// Sets up both ways of starting the program alike.
+    /// Applies `setup` to both the scoped and direct commands.
     pub fn configure(&mut self, mut setup: impl FnMut(&mut Command)) {
         if let Some((scoped, ..)) = &mut self.scoped {
             setup(scoped);
@@ -191,8 +160,7 @@ impl Launch {
         setup(&mut self.direct);
     }
 
-    /// Starts the program and hands it to `done`: right away when it starts
-    /// directly, else from the worker once it is in its scope.
+    /// Spawns the command and passes the result to `done` (synchronously if direct, on the worker thread if scoped).
     pub fn spawn_then(self, done: impl FnOnce(std::io::Result<Child>) + Send + 'static) {
         let Self { scoped, mut direct } = self;
         let Some((scoped, launcher)) = scoped else { return done(direct.spawn()) };
@@ -203,56 +171,53 @@ impl Launch {
         }
     }
 
-    /// Starts the program and waits until it runs. Not on the compositor's
-    /// thread: systemd may take up to [`SETUP_LIMIT`].
+    /// Spawns and waits for the child. Do not call on the compositor thread (may block up to [`SETUP_LIMIT`]).
     pub fn spawn(self) -> std::io::Result<Child> {
         let (sender, receiver) = channel();
         self.spawn_then(move |child| {
             let _ = sender.send(child);
         });
-        receiver.recv().unwrap_or_else(|_| Err(std::io::Error::other("the program launcher stopped")))
+        receiver.recv().unwrap_or_else(|_| Err(std::io::Error::other("app scope launcher thread stopped")))
     }
 }
 
-/// Starts a command made by [`wrap`] and lets its program run once the shell
-/// reports from its scope. An error means the program did not run.
+/// Spawns a wrapped command and completes the readiness handshake. On `Err`, the target app was not started.
 fn in_scope(mut scoped: Command) -> Result<Child, String> {
-    let (mut ours, theirs) = UnixStream::pair().map_err(|error| format!("no socket: {error}"))?;
+    let (mut ours, theirs) = UnixStream::pair().map_err(|error| format!("socketpair failed: {error}"))?;
     scoped.env(GATE_VARIABLE, "1").stdin(Stdio::from(OwnedFd::from(theirs)));
     let spawned = scoped.spawn();
-    // The command holds the shell's end; without it the report can end.
+    // Drop the child's socket fd so reads hit EOF if systemd-run exits early.
     drop(scoped);
-    let mut child = spawned.map_err(|error| format!("could not start systemd-run: {error}"))?;
+    let mut child = spawned.map_err(|error| format!("failed to spawn systemd-run: {error}"))?;
     let _ = ours.set_read_timeout(Some(SETUP_LIMIT));
     let mut byte = [0];
     let reported = ours.read(&mut byte).is_ok_and(|read| read == 1);
     if reported && ours.write_all(b"go\n").is_ok() {
         return Ok(child);
     }
-    // Without an answer the shell exits before the program runs.
+    // Closing the socket makes the shell exit before execing the app.
     drop(ours);
     let _ = child.kill();
     let _ = child.wait();
     let mut said = String::new();
     if let Some(stderr) = child.stderr.take() {
-        // Only systemd-run and the shell held it, and both are gone.
+        // Child is reaped, so reading stderr to EOF won't block.
         let _ = stderr.take(4096).read_to_string(&mut said);
     }
     let said = said.trim();
     Err(if reported {
-        "the program's scope closed before it could run".into()
+        "scope closed before handshake completed".into()
     } else if said.is_empty() {
-        format!("systemd set up no scope within {} seconds", SETUP_LIMIT.as_secs())
+        format!("systemd-run timed out after {}s", SETUP_LIMIT.as_secs())
     } else {
-        format!("systemd set up no scope ({said})")
+        format!("systemd-run failed: {said}")
     })
 }
 
-/// `cmd` with `args`, as a command that starts it in a scope of its own.
+/// Wraps `cmd` and `args` in `systemd-run --user --scope` with the readiness gate.
 pub fn wrap(cmd: &str, args: &[String]) -> (String, Vec<String>) {
     static STARTED: AtomicU64 = AtomicU64::new(0);
-    // A restart in place keeps the process id and starts counting again,
-    // while programs from before it keep their scopes.
+    // In-place restarts reuse the PID, so mix in a timestamp to avoid colliding with pre-restart scopes.
     static INVOCATION: OnceLock<String> = OnceLock::new();
     let invocation = INVOCATION.get_or_init(|| {
         let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |since| since.as_nanos());
@@ -260,6 +225,7 @@ pub fn wrap(cmd: &str, args: &[String]) -> (String, Vec<String>) {
     });
     let serial = STARTED.fetch_add(1, Ordering::Relaxed);
     let unit = unit_name(cmd, args, invocation, serial);
+    // --expand-environment=no prevents systemd >= 258 from expanding ${...} in args.
     let mut wrapped: Vec<String> =
         ["--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "--expand-environment=no"]
             .into_iter()
@@ -271,9 +237,7 @@ pub fn wrap(cmd: &str, args: &[String]) -> (String, Vec<String>) {
     ("systemd-run".into(), wrapped)
 }
 
-/// A scope name in the form the XDG desktop's systemd integration describes
-/// (`app-<launcher>-<application>-<unique>.scope`), named after the program:
-/// the first word of a shell line, without its folder.
+/// Builds an XDG-style scope name (`app-tileception-<program>-<unique>.scope`).
 fn unit_name(cmd: &str, args: &[String], invocation: &str, serial: u64) -> String {
     let program = if cmd == "sh" && args.first().map(String::as_str) == Some("-c") {
         let line = args.get(1).map(String::as_str).unwrap_or_default();
@@ -282,7 +246,7 @@ fn unit_name(cmd: &str, args: &[String], invocation: &str, serial: u64) -> Strin
         cmd
     };
     let program = program.rsplit('/').next().unwrap_or(program);
-    // A dash separates the name's parts, so it may not appear in one.
+    // Hyphens delimit unit name segments.
     let mut name: String = program
         .chars()
         .map(|letter| if letter.is_ascii_alphanumeric() || matches!(letter, '_' | '.' | ':') { letter } else { '_' })
