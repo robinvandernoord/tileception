@@ -329,6 +329,11 @@ bar = "builtin"
 # The built-in bar's edge: top or bottom. The minimized-window strip stays at
 # the bottom, above a bottom bar. External bars choose their own position.
 bar_position = "top"
+# While one window fills the screen (Super+M, or zoomed in on a single
+# window), fold the built-in bar to a thin line along its edge and slide it
+# open when the pointer touches that edge. With false, the bar stays fully
+# shown and keeps its space. Fullscreen (Super+F) always covers it.
+bar_autohide = true
 # A small outline of the whole tree in the built-in bar, with the part on
 # screen marked. Click it to open a larger map: click a window there to fly
 # to it, drag to pan at the current zoom level. Also the `minimap` command.

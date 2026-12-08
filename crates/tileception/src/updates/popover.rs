@@ -99,8 +99,7 @@ impl Tileception {
         self.close_tray();
         self.close_minimap();
         self.close_network();
-        let duration = self.world.settings.animation;
-        self.updates.popover.zoom.set(true, duration);
+        self.updates.popover.zoom.set(true, self.card_zoom());
         self.updates.popover.focus = Focus::Default;
         self.schedule_render();
     }
@@ -179,8 +178,7 @@ impl Tileception {
 
     /// Zooms the card back into its chip. Returns whether it was open.
     pub(crate) fn close_updates_popover(&mut self) -> bool {
-        let duration = self.world.settings.animation;
-        let closed = self.updates.popover.zoom.set(false, duration);
+        let closed = self.updates.popover.zoom.set(false, self.card_zoom());
         if closed {
             self.schedule_render();
         }

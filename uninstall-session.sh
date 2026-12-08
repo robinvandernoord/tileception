@@ -42,6 +42,19 @@ if [ -e "$wake_unit" ]; then
     sudo systemctl daemon-reload
     echo "Removed the wake-up alarm unit and its polkit rule"
 fi
+memory_removed=false
+for unit in user.slice user-.slice session-.scope; do
+    memory_dropin="/etc/systemd/system/$unit.d/50-tileception-memory.conf"
+    if [ -e "$memory_dropin" ]; then
+        sudo rm -f "$memory_dropin"
+        sudo rmdir "/etc/systemd/system/$unit.d" 2>/dev/null || true
+        memory_removed=true
+    fi
+done
+if $memory_removed; then
+    sudo systemctl daemon-reload
+    echo "Removed session memory protection"
+fi
 
 portals="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal/tileception-portals.conf"
 wlr_portal="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal-wlr/Tileception"
