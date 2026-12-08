@@ -43,38 +43,42 @@ Use only these. Never add a fact they don't support; leave the claim out instead
 
 ## How to write
 
-- Get straight to the point. Use ordinary sentences that say what changed and
-  what the user can do. Vary their length. Keep words such as "if", "when" and
-  "because" when they make a condition or cause easier to understand.
-- Name the real thing. Give the actual key (Super+N, Backspace), setting
-  (`reduce_motion`, `[calendar]` in `config.toml`), command
-  (`tileception msg plugin add`) or Settings page, so readers can act on it.
-- Keep it short. Aim for one or two sentences and about 35 words per feature.
-  Use another sentence when a condition or exception needs explaining.
-  The `lede` is one or two sentences about the release's biggest changes.
-  Leave it out when the release has only one or two changes: the list says
-  it all, and a sentence about the release itself ("A small release with one
-  fix") is filler. A fix is
-  one sentence saying what works now, from the user's side.
-- Titles are plain statements of what changed. No slogans or catchy fragments
-  ("Every update in one window").
-- Describe behaviour directly. For a conflict, say which setting is used and
-  when. For focus, say where you can type. Avoid shorthand such as "wins",
-  "gets the keyboard" or "follows changes" when it leaves the reader to work
-  out what happens.
-- Prefer familiar wording to forced novelty. "If the app's desktop file already
-  sets an option, that value is used" is clearer than "An option the app's
-  desktop file already sets wins." "The wallpaper updates when its file changes"
-  is clearer than "The wallpaper follows changes to its file."
-- Leave out filler that only describes the page or release ("Every release,
-  newest first"), slogans, and repeated comparisons that add no information.
-- Plain ASCII punctuation only: no em or en dashes, no curly quotes, no ellipsis
-  character. The page generator refuses them.
-- Put file names, settings and commands in backticks; the page shows them as code.
-- Use inline Markdown for emphasis, such as `*game mode*`.
-- To point at a button by its icon, write its glyph as `:zoom-in:`; the page
-  draws the icon there. Only the glyphs in `GLYPHS` in
-  `website/tools/changelog.py` work; add one there to use another.
+Get straight to the point and write in ordinary sentences that say what
+changed and what the user can do. Vary sentence length, and keep words such
+as "if", "when" and "because" when they make a condition or cause easier to
+understand. Name the real thing so readers can act on it: give the actual key
+(Super+N, Backspace), setting (`reduce_motion`, `[calendar]` in
+`config.toml`), command (`tileception msg plugin add`) or Settings page.
+
+Keep entries short. Aim for one or two sentences and about 35 words per
+feature, adding another sentence when a condition or exception needs
+explaining. The `lede` is one or two sentences about the release's biggest
+changes, but leave it out when the release has only one or two changes: the
+list says it all, and a sentence about the release itself ("A small release
+with one fix") is filler. A fix is one sentence saying what works now, from
+the user's side.
+
+Write titles as plain statements of what changed, not slogans or catchy
+fragments ("Every update in one window"). Leave out filler that only describes
+the page or release ("Every release, newest first"), any other slogans, and
+repeated comparisons that add no information.
+
+Describe behaviour directly. For a conflict, say which setting is used and
+when; for focus, say where you can type. Avoid shorthand such as "wins",
+"gets the keyboard" or "follows changes" when it leaves the reader to work out
+what happens, and prefer familiar wording to forced novelty. "If the app's
+desktop file already sets an option, that value is used" is clearer than "An
+option the app's desktop file already sets wins." In the same way, "The
+wallpaper updates when its file changes" is clearer than "The wallpaper
+follows changes to its file."
+
+Use plain ASCII punctuation only: no em or en dashes, no curly quotes and no
+ellipsis character, as the page generator refuses them. Put file names,
+settings and commands in backticks so the page shows them as code, and use
+inline Markdown for emphasis, such as `*game mode*`. To point at a button by
+its icon, write its glyph as `:zoom-in:`; the page draws the icon there. Only
+the glyphs in `GLYPHS` in `website/tools/changelog.py` work, so add one there
+to use another.
 
 ## Clarity check
 

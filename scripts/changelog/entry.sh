@@ -12,6 +12,9 @@
 # page generator; everything else is refused without asking. Set
 # CHANGELOG_MODEL to choose its model, and FORCE=1 to rewrite an entry that
 # exists.
+#
+# Claude's wording then gets a rewrite by another model, through agy or opencode
+# (scripts/changelog/deslop.py; DESLOP_MODEL chooses it). DESLOP=0 skips it.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -64,6 +67,11 @@ claude -p "$prompt" "${model[@]}" \
     --permission-mode dontAsk \
     --allowedTools "${allowed[@]}" \
     --no-session-persistence
+
+if [ "${DESLOP:-1}" != 0 ]; then
+    uv run scripts/changelog/deslop.py "$version" ||
+        echo "WARNING: the entry is as Claude wrote it. Once the DESLOP_MODEL tool is installed and signed in, run make deslop VERSION=$version to rewrite it" >&2
+fi
 
 # Pictures of scenes that were dropped, or not used in the entry.
 for picture in website/public/changelog/v"$version"/*; do
