@@ -2123,15 +2123,17 @@ impl Tileception {
     /// launcher if it is still open for the same command.
     fn start_run(&mut self, line: String) {
         let Some(sender) = self.launcher.finished.clone() else { return };
-        let mut command = self.command("sh", &["-c".into(), line.clone()]);
+        let mut launch = self.launch("sh", &["-c".into(), line.clone()]);
         if let Some(home) = std::env::var_os("HOME") {
-            command.current_dir(home);
+            launch.configure(|command| {
+                command.current_dir(&home);
+            });
         }
         let epoch = self.launcher.epoch;
         self.launcher.run = Some(Run { line: line.clone(), started: Instant::now(), output: None });
         self.launcher.output_scroll = 0;
         std::thread::spawn(move || {
-            let output = capture(command, RUN_LIMIT, RUN_TIMEOUT);
+            let output = capture(launch, RUN_LIMIT, RUN_TIMEOUT);
             let _ = sender.send((epoch, line, output));
         });
     }
@@ -3109,7 +3111,7 @@ fn key_label(key: u32) -> String {
 
 /// Runs a command with its output piped back, at most `limit` bytes of it,
 /// and stops it (with everything it started) after `timeout`.
-fn capture(mut command: std::process::Command, limit: usize, timeout: Duration) -> RunOutput {
+fn capture(mut launch: crate::app_scope::Launch, limit: usize, timeout: Duration) -> RunOutput {
     use std::{
         io::Read,
         os::unix::process::{CommandExt, ExitStatusExt},
@@ -3117,8 +3119,10 @@ fn capture(mut command: std::process::Command, limit: usize, timeout: Duration) 
         sync::{Arc, Mutex},
     };
     // A process group of its own, so a timeout can stop what it started too.
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
-    let mut child = match command.spawn() {
+    launch.configure(|command| {
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    });
+    let mut child = match launch.spawn() {
         Ok(child) => child,
         Err(error) => {
             return RunOutput { text: String::new(), status: RunStatus::Failed(error.to_string()), truncated: false };
@@ -3483,7 +3487,7 @@ mod tests {
         let run = |line: &str, limit: usize, timeout: Duration| {
             let mut command = std::process::Command::new("sh");
             command.args(["-c", line]);
-            capture(command, limit, timeout)
+            capture(crate::app_scope::Launch::direct(command), limit, timeout)
         };
         let out = run("echo out; echo err >&2; exit 3", 1024, Duration::from_secs(5));
         assert!(matches!(out.status, RunStatus::Exited(3)), "{:?}", out.status);

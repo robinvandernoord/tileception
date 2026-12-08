@@ -164,6 +164,9 @@ pub struct Tileception {
     /// Running as the desktop session (not nested or headless), so desktop
     /// services such as notifications may be started.
     pub session_services: bool,
+    /// Starts programs in systemd scopes of their own, outside the
+    /// session's memory protection ([`crate::app_scope`]); in a session only.
+    pub app_launcher: Option<crate::app_scope::Launcher>,
     pub fade_in: crate::render::FadeIn,
     /// XDG entries waiting for Xwayland startup to finish.
     pub pending_autostart: Vec<tileception_apps::AutostartEntry>,
@@ -492,6 +495,7 @@ impl Tileception {
             doctor: Default::default(),
             duck: Default::default(),
             session_services: false,
+            app_launcher: None,
             fade_in: Default::default(),
             pending_autostart: Vec::new(),
             notification_bus: None,
@@ -613,13 +617,34 @@ impl Tileception {
         self.spawn("sh", &["-c".into(), command]);
     }
 
+    /// Starts a program in a systemd scope of its own when the session gives
+    /// programs one ([`crate::app_scope`]), through the worker that waits for
+    /// systemd; directly otherwise.
     pub fn spawn(&self, cmd: &str, args: &[String]) {
+        let mut launch = self.launch(cmd, args);
+        launch.configure(|command| {
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+        });
+        let name = label(cmd, args);
+        launch.spawn_then(move |child| match child {
+            Ok(child) => watch_child(child, name),
+            Err(err) => tracing::warn!("could not start {name}: {err}"),
+        });
+    }
+
+    /// Like [`Self::spawn`], kept in the login session: for power and lock
+    /// commands, which polkit and logind judge by the session they run in.
+    pub fn spawn_in_session(&self, cmd: &str, args: &[String]) {
         self.spawn_child(cmd, args, false);
     }
 
-    /// Like [`Self::spawn`], returning the process id. With `group` the
-    /// program leads a process group of its own, so it can be stopped with
-    /// everything it started.
+    /// Starts a program in the login session, returning its process id
+    /// right away (an external bar, which is stopped by it). With `group`
+    /// the program leads a process group of its own, so it can be stopped
+    /// with everything it started.
     pub fn spawn_child(&self, cmd: &str, args: &[String], group: bool) -> Option<u32> {
         let mut command = self.command(cmd, args);
         if group {
@@ -639,6 +664,18 @@ impl Tileception {
                 tracing::warn!("could not start {cmd}: {err}");
                 None
             }
+        }
+    }
+
+    /// [`Self::command`], to start in a systemd scope of its own when the
+    /// session gives programs one ([`crate::app_scope`]).
+    pub fn launch(&self, cmd: &str, args: &[String]) -> crate::app_scope::Launch {
+        let direct = self.command(cmd, args);
+        match &self.app_launcher {
+            Some(launcher) => crate::app_scope::Launch::scoped(cmd, args, direct, launcher, |wrapper, wrapped| {
+                self.command(wrapper, wrapped)
+            }),
+            None => crate::app_scope::Launch::direct(direct),
         }
     }
 
@@ -1342,7 +1379,7 @@ impl Tileception {
         if matches!(self.lock, crate::lock::LockState::BuiltIn)
             && std::mem::take(&mut self.builtin_locker.suspend_after_lock)
         {
-            self.spawn("systemctl", &["suspend".into()]);
+            self.spawn_in_session("systemctl", &["suspend".into()]);
         }
         for window in self.windows.values() {
             window.refresh();

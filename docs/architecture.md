@@ -17,6 +17,7 @@ reimplementation: it copies behaviour, not code or assets (icons, copy text).
 | Configuration    | One TOML file, `~/.config/tileception/config.toml`, reloaded on save; bindings are key combinations mapped to commands.                                                                                                                      |
 | Licensing        | Dropped. No trial or license code; updates use APT rather than an in-app updater.                                                                                                                                                            |
 | Distribution     | Native `.deb` packages through `apt.tileception.space`, with CI publishing to a separate APT host backed by object storage and a CDN. The website and `/install` script deploy separately to the small OVH host.                             |
+| Memory           | The login session's systemd scope keeps up to 256 MB out of swap (`MemoryLow`, drop-ins for `user.slice`, `user-.slice` and `session-.scope`), so the compositor stays quick under memory pressure. Programs Tileception starts run in `app-tileception-*.scope` units under the user's systemd (`systemd-run --user --scope`), so they do not share that protection; the compositor, Xwayland, plugins, Doctor's agents, an external bar, Tileception's helpers and the power and lock commands stay in the session. Every login session on the machine shares one 256 MB budget. The compositor itself stays in logind's session scope, which session tracking, polkit and backlight access rely on. |
 
 ## Workspace
 
