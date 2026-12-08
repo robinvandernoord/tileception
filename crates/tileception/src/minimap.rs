@@ -23,8 +23,6 @@ const DRAG: f64 = 4.0;
 /// Gap between split-screen areas on the card and on the chip.
 const PART_GAP: f64 = 6.0;
 const CHIP_PART_GAP: f64 = 2.0;
-/// Hover open/close animation duration in seconds (faster than click/command animations).
-const HOVER_ZOOM: f64 = 0.12;
 
 #[derive(Default)]
 pub struct Minimap {
@@ -133,7 +131,7 @@ impl Tileception {
     /// Closes the minimap card. Returns `true` if it was open.
     pub fn close_minimap(&mut self) -> bool {
         // Unpinned (hover-opened) cards close at hover speed.
-        let duration = if self.bar.minimap.pinned { self.world.settings.animation } else { self.hover_zoom() };
+        let duration = if self.bar.minimap.pinned { self.world.settings.animation } else { self.card_zoom() };
         let minimap = &mut self.bar.minimap;
         minimap.press = None;
         minimap.pinned = false;
@@ -144,10 +142,6 @@ impl Tileception {
     /// Raw open progress in `[0.0, 1.0]` before easing.
     pub(crate) fn minimap_level(&self) -> f64 {
         self.bar.minimap.zoom.level(self.bar.minimap.speed)
-    }
-
-    fn hover_zoom(&self) -> f64 {
-        self.world.settings.animation.min(HOVER_ZOOM)
     }
 
     /// Starts animating the card open or closed over `duration` seconds.
@@ -180,7 +174,7 @@ impl Tileception {
         let minimap = &self.bar.minimap;
         if !minimap.zoom.open {
             if over_chip && !blocked && !minimap.rearm {
-                self.zoom_minimap(true, self.hover_zoom());
+                self.zoom_minimap(true, self.card_zoom());
             }
             return;
         }
