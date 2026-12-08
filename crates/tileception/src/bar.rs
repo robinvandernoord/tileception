@@ -391,7 +391,7 @@ impl Tileception {
         if self.fullscreen.is_some() {
             return Mode::Covered;
         }
-        if self.single_framed() { Mode::Hairline } else { Mode::Full }
+        if self.shell().bar_autohide && self.single_framed() { Mode::Hairline } else { Mode::Full }
     }
 
     /// Whether the built-in bar is on screen or can slide out.
