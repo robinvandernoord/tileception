@@ -46,6 +46,7 @@ mod generations;
 mod gestures;
 mod global_shortcuts;
 mod greeter;
+mod gtk_theme;
 mod handlers;
 mod handoff;
 mod headless;
@@ -363,6 +364,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.fade_in = render::FadeIn::Waiting;
         state.publish_greeter_card();
         state.start_portal();
+        gtk_theme::follow(state.theme.colour_scheme);
         state.start_sleep_watch();
         state.start_screensaver();
         export_session_environment(&state);
@@ -450,6 +452,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.stop_plugins();
     if state.restart {
         return Err(restart_in_place().into());
+    }
+    if state.session_services {
+        gtk_theme::end_session();
     }
     Ok(())
 }

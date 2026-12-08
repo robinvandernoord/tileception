@@ -97,6 +97,13 @@ Set `theme.colour_scheme` to `"dark"` or `"light"` to tell applications which
 appearance you prefer, or `"default"` for no preference. The compositor's own
 colours are controlled by the other theme settings.
 
+In a Tileception session, GTK3 apps such as Thunar follow `theme.colour_scheme`
+through the GTK theme name. `"dark"` switches `Adwaita` to `Adwaita-dark` (from
+`gnome-themes-extra`) and themes such as `Yaru-blue` to `Yaru-blue-dark`, if
+the dark variant is installed. Themes without one stay as they are. Because the
+GTK theme is an account setting, Tileception restores the previous theme when
+you choose `"default"` or log out.
+
 Set `theme.frost = true` for frosted panels: the bar, launcher, notifications,
 power menu, cards and lock screen turn translucent and blur what is behind
 them. Windows stay solid. The login screen has its own `[theme]` in
