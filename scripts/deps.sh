@@ -5,15 +5,15 @@
 #   scripts/deps.sh install [group...]   install what is missing, after asking
 #   scripts/deps.sh list [group...]      print the package names (for CI)
 #
-# Groups are build, runtime and optional; without any, all three. video
-# (the promo video's tools) is only checked when asked for.
+# Groups are build, runtime, recommended and optional; without any, all four.
+# video (the promo video's tools) is only checked when asked for.
 set -eu
 cd "$(dirname "$0")/.."
 
 list=deps/debian.txt
 mode="${1:-check}"
 [ $# -gt 0 ] && shift
-groups="${*:-build runtime optional}"
+groups="${*:-build runtime recommended optional}"
 
 if ! command -v dpkg-query >/dev/null 2>&1; then
     echo "This checker knows Debian, Ubuntu and Mint (dpkg). On other systems, see $list for what to install." >&2
@@ -29,8 +29,22 @@ packages() {
     ' "$list"
 }
 
+# Of the names an entry gives (`new-name|old-name`), the first this release's
+# apt knows; the first one when it knows none.
+pick() {
+    for name in $(echo "$1" | tr '|' ' '); do
+        if apt-cache show "$name" >/dev/null 2>&1; then
+            echo "$name"
+            return
+        fi
+    done
+    echo "${1%%|*}"
+}
+
 if [ "$mode" = list ]; then
-    packages
+    for entry in $(packages); do
+        pick "$entry"
+    done
     exit 0
 fi
 
@@ -39,12 +53,20 @@ fi
 # package ("hold ok installed") is installed too: asking apt for it again
 # would try to upgrade it past the hold.
 native=$(dpkg --print-architecture)
+installed() {
+    dpkg-query -W -f='${Status} ${Architecture}\n' "$1" 2>/dev/null \
+        | grep -qxE "(install|hold) ok installed ($native|all)"
+}
 missing=""
-for p in $(packages); do
-    if ! dpkg-query -W -f='${Status} ${Architecture}\n' "$p" 2>/dev/null \
-        | grep -qxE "(install|hold) ok installed ($native|all)"; then
-        missing="$missing $p"
-    fi
+for entry in $(packages); do
+    found=""
+    for name in $(echo "$entry" | tr '|' ' '); do
+        if installed "$name"; then
+            found=1
+            break
+        fi
+    done
+    [ -n "$found" ] || missing="$missing $(pick "$entry")"
 done
 
 if ! command -v cargo >/dev/null 2>&1; then
@@ -73,7 +95,7 @@ case "$mode" in
         esac
         ;;
     *)
-        echo "usage: scripts/deps.sh check|install|list [build|runtime|optional|video ...]" >&2
+        echo "usage: scripts/deps.sh check|install|list [build|runtime|recommended|optional|video ...]" >&2
         exit 2
         ;;
 esac
