@@ -300,6 +300,7 @@ impl Tileception {
     pub(crate) fn deliver_key(&mut self, code: smithay::input::keyboard::Keycode, key_state: KeyState, time: u32) {
         // Focus may have moved to a game in this same batch of events.
         self.game_mode_refresh();
+        self.refresh_x11_grab();
         // Super+Caps Lock for game mode, before the keyboard state sees it.
         if self.game_mode_chord(code, key_state == KeyState::Pressed) {
             return;
@@ -314,7 +315,6 @@ impl Tileception {
         let pressed = key_state == KeyState::Pressed;
         let keycode = code.raw();
         let mut modifier = false;
-        self.forget_dead_x11_grab();
         let inhibited = self.shortcuts_inhibited();
         let grabbed = inhibited && self.x11_grab_has_keys();
         let game = self.game_has_keys() && !self.panel_has_keys();
@@ -427,7 +427,7 @@ impl Tileception {
             if inhibited {
                 // The focused window takes every key (a virtual machine or a
                 // remote desktop), except switching consoles and quitting.
-                // So does an X11 program that grabbed the keyboard; Super on
+                // So does an X11 game that grabbed the keyboard; Super on
                 // its own shows how to take the keys back from it.
                 let tapped = grabbed.then(|| state.track_tap(pressed, raw_sym, Mods::from_state(mods))).flatten();
                 if tapped.is_some_and(|tap| tap.logo || (state.nested && tap.alt)) {
