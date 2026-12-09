@@ -25,6 +25,9 @@ tileception-home = { path = "../tileception-home" }
 tileception-updates = { path = "../tileception-updates" }
 getrandom = "0.3"
 serde_json = "1"
+# Both are in the build already, through tileception-home and tileception-acp.
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+base64 = "0.22"
 html-escape = "0.2"
 libc = "0.2"
 zeroize = "1"

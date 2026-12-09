@@ -565,6 +565,26 @@ first occurrence. Times are UTC, local, or in a named zone (`TZID`) looked up
 in the system's time zone database; an unknown zone name, such as a Windows
 one, is taken as local time. Cancelled events are left out.
 
+### Feedback without a GitHub account
+
+"Send feedback" normally opens a prefilled issue in the browser, which needs
+a GitHub account. With the address of a feedback relay set, its review also
+offers **Send publicly**:
+
+```toml
+[feedback]
+relay = "https://feedback.example.org"
+```
+
+The title, the text, the system details and Wizard exchange you chose to
+include, and the screenshot then go to that relay, which files them as a
+GitHub issue. The issue and the screenshot are public as soon as they are
+sent. Nothing is sent before you choose **Send publicly**, and nothing but
+what the review shows. Without `relay` (the default) the button is not
+offered and nothing is ever sent from Tileception itself. See
+[Usage](usage.md#feedback) for the dialog, and the relay's
+[README](../crates/tileception-feedback-relay/README.md) to run one.
+
 ## Window rules
 
 Rules decide how newly opened windows are placed. Each `[[rules]]` entry adds

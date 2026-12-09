@@ -49,6 +49,8 @@ pub struct ConfigFile {
     pub updates: crate::updates::UpdatesConfig,
     /// Events in the bar from .ics files and URLs.
     pub calendar: crate::calendar::CalendarConfig,
+    /// Where "Send feedback" can send without a GitHub account.
+    pub feedback: crate::feedback::FeedbackConfig,
     pub bluetooth: crate::bundled::bluetooth::BluetoothConfig,
     pub shell: crate::shell::ShellConfig,
     pub duck: crate::duck::DuckConfig,
