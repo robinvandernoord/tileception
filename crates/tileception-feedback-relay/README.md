@@ -32,15 +32,37 @@ request must have `Content-Type: application/json`.
 The relay then:
 
 1. counts the attempt against the client's hour, and refuses it when that
-   client or everybody together sent too much (`429` with `Retry-After`);
+   client or everybody together sent too much (`429` with `Retry-After`).
+   This happens before the body is read, so a client that has used up its
+   hour cannot make the relay wait for an upload;
 2. checks the lengths of the title, text and details;
 3. runs the spam check: enough letters, not too many links, none of the
    phrases in the blocklist file, and not the same text as in the last day;
-4. decodes the screenshot and writes it again as a plain PNG, so that
+4. checks the decoded screenshot against the size cap, to the byte, then
+   decodes it and writes it again as a plain PNG, so that
    metadata is dropped and nothing but a picture is ever hosted, then stores
    it under a random 128-bit name;
 5. files the issue with the configured labels. `@name` mentions are defused
-   with an invisible space so that nobody can use the bot to notify people.
+   with an invisible space so that nobody can use the bot to notify people,
+   and a code block the text leaves open is closed so that it cannot swallow
+   the screenshot link. The issue ends with a hidden marker
+   (`<!-- tileception-relay:... -->`).
+
+If GitHub may have created the issue but its answer was lost (the connection
+broke, timed out or GitHub failed with a 5xx), the relay answers `502`, keeps
+the screenshot and remembers the submission as unconfirmed. When the same
+text arrives again, the relay looks for the marker among the latest issues
+with the relay's labels and answers with that issue instead of filing a
+second one; only when there is none does it file the issue, linking the same
+screenshot. A submission that GitHub certainly refused (a 4xx) leaves nothing
+behind and can be sent again. An unconfirmed submission is remembered for a
+day; its screenshot stays on the volume.
+
+Each connection is served on its own thread with deadlines: the request line
+and headers must arrive within `RELAY_HEAD_TIMEOUT_SECS` (10) and the whole
+body within `RELAY_UPLOAD_TIMEOUT_SECS` (60), however slowly it trickles in,
+or the client gets `408`. Slow uploads therefore cannot keep the health check
+or other clients waiting. At most 256 connections are served at once.
 
 The answer to a filed issue is `201`:
 
@@ -59,20 +81,29 @@ it is:
 | ------ | ---------------------------------------- | ----------------------------------------------- |
 | 400    | `bad_request`, `missing_title`           | Not the JSON above, or no title                 |
 | 409    | `duplicate`                              | The same text was filed in the last day         |
+| 408    | `timeout`                                | The request did not arrive in time              |
+| 411    | `bad_request`                            | A body without `Content-Length` or chunks       |
 | 413    | `too_long`, `screenshot_too_large`, `too_large` | Over a cap                               |
 | 415    | `unsupported`                            | Not `application/json`                          |
 | 422    | `spam`, `invalid_screenshot`             | Refused by the spam check, or not a PNG picture |
 | 429    | `rate_limited`, `busy`                   | This client's hour, or everybody's, is used up  |
-| 502    | `github`                                 | GitHub did not take the issue; see the log      |
+| 502    | `github`                                 | GitHub did not take the issue, or did not confirm it; try again, see the log |
 | 507    | `storage_full`                           | No room for more screenshots                    |
 
-`GET /s/<name>.png` serves a stored screenshot and `GET /healthz` answers
-`{"status":"ok"}`.
+`GET /s/<name>.png` serves a stored screenshot (cached for an hour) and
+`GET /healthz` answers `{"status":"ok"}`.
 
 Issues are public as soon as they are filed, and so are their screenshots.
 There is no moderation queue: close what is spam, and delete its screenshot
 from the volume (the file is named in the issue's link). The relay keeps no
 log of addresses; the rate limit's counters live in memory for an hour.
+
+The relay adds up the size of the screenshots when it starts, again every
+ten minutes, and again before it answers `507`, so room made by deleting
+files by hand is found without a restart. A deleted screenshot stops being
+served at once, but a copy someone has already fetched can stay in caches
+for up to an hour, and GitHub's image proxy may keep what it fetched
+longer: to take a picture down for good, edit or delete the issue too.
 
 ## Create the GitHub App
 
@@ -104,13 +135,23 @@ Docker with the Compose plugin is all the host needs.
 ```sh
 cd crates/tileception-feedback-relay
 cp .env.example .env            # then fill in the App ID, repository and public URL
-mkdir -p secrets
+mkdir -m 700 secrets
 mv ~/Downloads/your-app.private-key.pem secrets/github-app.pem
-chmod 644 secrets/github-app.pem  # the container's user must be able to read it
+# Only the relay's user (uid 10001 in the container) may read the key:
+sudo chown 10001:10001 secrets/github-app.pem
+sudo chmod 600 secrets/github-app.pem
 docker compose up -d --build
 docker compose ps               # shows "healthy" after a few seconds
 docker compose logs -f relay
 ```
+
+Never make the key readable by everybody (`chmod 644`): on a shared host
+every other user could then act as the App. Compose bind-mounts the file as
+it is on the host, so the file's owner and mode are what the container sees;
+the relay logs a warning at start when the key can be read by others. With
+rootless Docker or user namespaces, `chown` the file to the host user that
+uid 10001 is mapped to instead. A Docker secret
+works too, as long as only the relay's user can read it.
 
 The container runs as an unprivileged user with a read-only root file
 system and no capabilities. Screenshots live in the `screenshots` volume.
@@ -124,6 +165,15 @@ holds the client's address, or every request counts against the proxy's
 address and the rate limit is shared by everybody. With Caddy:
 
 ```
+{
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 60s
+		}
+	}
+}
+
 feedback.example.org {
 	request_body {
 		max_size 16MB
@@ -131,6 +181,10 @@ feedback.example.org {
 	reverse_proxy 127.0.0.1:8080
 }
 ```
+
+The `timeouts` in Caddy's global options are the upload time limits: without
+them a client may send its body as slowly as it likes. The relay has
+deadlines of its own (above), but let the proxy cut slow uploads off first.
 
 and in `.env`:
 
@@ -140,7 +194,9 @@ RELAY_TRUSTED_PROXY_HEADER=X-Forwarded-For
 ```
 
 With nginx, use `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
-and `client_max_body_size 16m;`. The relay trusts only the last address in
+`client_max_body_size 16m;`, `client_header_timeout 10s;` and
+`client_body_timeout 60s;` (nginx buffers the upload before it passes it on, so
+a slow client never reaches the relay). The relay trusts only the last address in
 the header, which is the one your proxy adds; what a client writes in front
 of it is ignored. Set the header name only when the relay cannot be reached
 around the proxy.
@@ -163,6 +219,9 @@ defaults. The ones without a default:
 | `GITHUB_APP_PRIVATE_KEY_FILE` | Path of the App's `.pem` key (Compose sets it to the secret)  |
 | `GITHUB_REPOSITORY`           | `owner/name` of the repository issues are filed in            |
 | `RELAY_PUBLIC_URL`            | The relay's address from outside, for screenshot links        |
+
+`RELAY_HEAD_TIMEOUT_SECS` (default 10) and `RELAY_UPLOAD_TIMEOUT_SECS`
+(default 60) are the deadlines for the headers and for the whole body.
 
 `GITHUB_APP_PRIVATE_KEY` may hold the key itself instead of a path, with
 `\n` for line breaks. `GITHUB_API_URL` points the relay at another GitHub
