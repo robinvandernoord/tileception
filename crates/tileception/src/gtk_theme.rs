@@ -20,7 +20,7 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::{Condvar, Mutex, MutexGuard},
 };
 
 use serde::{Deserialize, Serialize};
@@ -33,8 +33,84 @@ const DARK: &str = "-dark";
 /// Themes that GTK3 carries inside itself, without a folder.
 const BUILT_IN: [&str; 3] = ["Adwaita", "HighContrast", "HighContrastInverse"];
 
-/// One change at a time: a quick series of changes runs in order.
-static RUNNING: Mutex<()> = Mutex::new(());
+/// Changes go through one worker, which applies only the newest.
+static CHANGES: Latest<ColourScheme> = Latest::new();
+
+/// One worker thread for a series of requests that may come faster than
+/// they are carried out: the worker carries out the newest waiting request,
+/// so the last one wins, then stops when none is left. [`Self::finish`]
+/// waits for the worker and carries out a last request after everything
+/// else; requests after it are dropped.
+struct Latest<T> {
+    state: Mutex<Requests<T>>,
+    idle: Condvar,
+}
+
+struct Requests<T> {
+    wanted: Option<T>,
+    working: bool,
+    finished: bool,
+}
+
+impl<T: Send + 'static> Latest<T> {
+    const fn new() -> Self {
+        Latest { state: Mutex::new(Requests { wanted: None, working: false, finished: false }), idle: Condvar::new() }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Requests<T>> {
+        // Plain data: a panic elsewhere cannot leave it half written.
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Carries out `value` with `apply` on the worker, after what it is
+    /// carrying out now and instead of what was waiting.
+    fn request(&'static self, value: T, apply: fn(T)) {
+        let mut state = self.lock();
+        if state.finished {
+            return;
+        }
+        state.wanted = Some(value);
+        if state.working {
+            return;
+        }
+        state.working = true;
+        drop(state);
+        let spawned = std::thread::Builder::new().name("gtk-theme".into()).spawn(move || self.work(apply));
+        if let Err(err) = spawned {
+            tracing::warn!("could not follow the colour scheme in GTK applications: {err}");
+            let mut state = self.lock();
+            state.wanted = None;
+            state.working = false;
+            self.idle.notify_all();
+        }
+    }
+
+    fn work(&self, apply: fn(T)) {
+        loop {
+            let mut state = self.lock();
+            let Some(value) = state.wanted.take() else {
+                state.working = false;
+                self.idle.notify_all();
+                return;
+            };
+            drop(state);
+            apply(value);
+        }
+    }
+
+    /// Drops what waits, lets the worker finish what it is doing, then
+    /// carries out `value` here, last.
+    fn finish(&self, value: T, apply: fn(T)) {
+        let mut state = self.lock();
+        state.finished = true;
+        state.wanted = None;
+        while state.working {
+            state = self.idle.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        drop(state);
+        apply(value);
+    }
+}
 
 /// The name Tileception replaced, and the name it wrote in its place.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -153,7 +229,6 @@ fn restore(saved: &Saved) {
 
 /// Brings the theme name in line with the colour scheme, at once.
 fn apply(scheme: ColourScheme) {
-    let _running = RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(current) = current() else { return };
     let path = saved_path();
     let saved = load(&path).filter(|saved| saved.wrote == current);
@@ -184,17 +259,16 @@ fn apply(scheme: ColourScheme) {
 }
 
 /// Follows the colour scheme, in the background: gsettings may wait for the
-/// session bus.
+/// session bus. Changes are applied in order, skipping any that a newer one
+/// replaced while it waited.
 pub fn follow(scheme: ColourScheme) {
-    let spawned = std::thread::Builder::new().name("gtk-theme".into()).spawn(move || apply(scheme));
-    if let Err(err) = spawned {
-        tracing::warn!("could not follow the colour scheme in GTK applications: {err}");
-    }
+    CHANGES.request(scheme, apply);
 }
 
-/// Puts back what Tileception replaced, before the session ends.
+/// Puts back what Tileception replaced, before the session ends: after any
+/// change under way, instead of any waiting.
 pub fn end_session() {
-    apply(ColourScheme::Default);
+    CHANGES.finish(ColourScheme::Default, apply);
 }
 
 #[cfg(test)]
@@ -260,6 +334,81 @@ mod tests {
         assert!(!installed("Adwaita-dark", &roots));
         assert!(!installed("../Yaru-blue", &roots));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A flag to wait for.
+    struct Signal(Mutex<bool>, Condvar);
+
+    impl Signal {
+        const fn new() -> Self {
+            Signal(Mutex::new(false), Condvar::new())
+        }
+
+        fn wait(&self) {
+            let mut set = self.0.lock().unwrap();
+            while !*set {
+                set = self.1.wait(set).unwrap();
+            }
+        }
+
+        fn raise(&self) {
+            *self.0.lock().unwrap() = true;
+            self.1.notify_all();
+        }
+    }
+
+    #[test]
+    fn only_the_newest_change_is_applied() {
+        static LATEST: Latest<u32> = Latest::new();
+        static APPLIED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        static STARTED: Signal = Signal::new();
+        static RESUME: Signal = Signal::new();
+        fn apply(value: u32) {
+            if value == 1 {
+                // The first change is slow, so the others wait.
+                STARTED.raise();
+                RESUME.wait();
+            }
+            APPLIED.lock().unwrap().push(value);
+        }
+        LATEST.request(1, apply);
+        STARTED.wait();
+        // Dark, then Default, while the first is under way.
+        LATEST.request(2, apply);
+        LATEST.request(3, apply);
+        RESUME.raise();
+        while LATEST.lock().working {
+            std::thread::yield_now();
+        }
+        assert_eq!(*APPLIED.lock().unwrap(), [1, 3]);
+    }
+
+    #[test]
+    fn logging_out_comes_after_the_change_under_way() {
+        static LATEST: Latest<u32> = Latest::new();
+        static APPLIED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        static STARTED: Signal = Signal::new();
+        static RESUME: Signal = Signal::new();
+        fn apply(value: u32) {
+            if value == 1 {
+                STARTED.raise();
+                RESUME.wait();
+            }
+            APPLIED.lock().unwrap().push(value);
+        }
+        LATEST.request(1, apply);
+        STARTED.wait();
+        LATEST.request(2, apply);
+        let logout = std::thread::spawn(|| LATEST.finish(0, apply));
+        while !LATEST.lock().finished {
+            std::thread::yield_now();
+        }
+        // Waiting for the change under way, and nothing after logout.
+        LATEST.request(3, apply);
+        assert!(APPLIED.lock().unwrap().is_empty());
+        RESUME.raise();
+        logout.join().unwrap();
+        assert_eq!(*APPLIED.lock().unwrap(), [1, 0]);
     }
 
     #[test]
