@@ -5,7 +5,7 @@
 //! `TILECEPTION_HEADLESS_SIZE=1920x1080` sets the virtual output's size in
 //! pixels; `TILECEPTION_SCALE=1.5` (or `[outputs."headless"]`) its scale.
 //! `TILECEPTION_HEADLESS_MONITORS="DEL/DELL U2720Q/8XYZ123;GSM/LG HDR 4K/"`
-//! gives the screens monitor identities, as their EDID would.
+//! assigns synthetic EDID identities to headless outputs.
 
 use std::{os::fd::OwnedFd, time::Duration};
 
@@ -110,9 +110,7 @@ pub fn init(
     if sizes.is_empty() || sizes.len() > 16 {
         return Err("expected between 1 and 16 headless outputs".into());
     }
-    // Monitor identities, as an EDID would give them, to try `[outputs]`
-    // entries for a monitor: `MAKE/MODEL/SERIAL` per screen, separated by
-    // `;`, an empty one for a screen without.
+    // Optional synthetic EDID identities (`MAKE/MODEL/SERIAL`, `;`-separated; empty entry = none).
     let identities: Vec<Option<crate::edid::Identity>> = std::env::var("TILECEPTION_HEADLESS_MONITORS")
         .map(|value| value.split(';').map(crate::edid::Identity::from_fields).collect())
         .unwrap_or_default();

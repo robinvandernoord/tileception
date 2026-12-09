@@ -386,9 +386,9 @@ tray_max_icons = 3
 # position = [1280, 0]          # right of a 1920-wide panel at scale 1.5
 # Without positions, screens form a row in connector-name order.
 #
-# A monitor can have settings of its own, on any port, under the identity
-# `tileception msg outputs` shows for it (make code, model, serial). They
-# replace the port's settings for that monitor only.
+# To apply settings to a specific monitor regardless of port, use its identity
+# from `tileception msg outputs` (make code, model, serial). This overrides
+# connector settings for that monitor only.
 #
 # [outputs."DEL DELL U2720Q 8XYZ123"]
 # scale = 2
