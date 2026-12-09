@@ -33,8 +33,9 @@ adwaita-icon-theme              # icons and the default cursor
 [recommends]
 tileception-desktop-sources     # Mozilla's and GitHub's APT repositories
 ghostty | gnome-terminal        # terminal
-nautilus                        # files
+thunar                          # files (Nautilus would pull in GNOME Shell and GDM)
 gnome-text-editor               # text
+gnome-themes-extra              # Adwaita-dark, for GTK3 apps in dark mode
 loupe | eog                     # images
 papers | evince                 # documents
 file-roller                     # archives
