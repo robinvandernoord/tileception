@@ -178,16 +178,18 @@ fn load(path: &Path) -> Option<Saved> {
     toml::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-fn store(path: &Path, saved: &Saved) {
+/// Remembers `saved`; false when it could not be written.
+fn store(path: &Path, saved: &Saved) -> bool {
     let written = toml::to_string(saved).map_err(|err| err.to_string()).and_then(|text| {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         }
         std::fs::write(path, text).map_err(|err| err.to_string())
     });
-    if let Err(err) = written {
+    if let Err(err) = &written {
         tracing::warn!("could not remember the replaced GTK theme in {}: {err}", path.display());
     }
+    written.is_ok()
 }
 
 fn forget(path: &Path) {
@@ -215,44 +217,86 @@ fn set(name: &str) -> bool {
     gsettings(&["set", SCHEMA, KEY, name]).is_some()
 }
 
+/// The GSettings steps a restore takes, so tests can stand in for them.
+trait Settings {
+    fn current(&mut self) -> Option<String>;
+    fn set(&mut self, name: &str) -> bool;
+    fn reset(&mut self) -> bool;
+}
+
+struct GSettings;
+
+impl Settings for GSettings {
+    fn current(&mut self) -> Option<String> {
+        current()
+    }
+
+    fn set(&mut self, name: &str) -> bool {
+        set(name)
+    }
+
+    fn reset(&mut self) -> bool {
+        gsettings(&["reset", SCHEMA, KEY]).is_some()
+    }
+}
+
 /// Puts back the replaced name: a reset when that gives it, so a name that
-/// was a default stays one, and otherwise the name itself.
-fn restore(saved: &Saved) {
-    if gsettings(&["reset", SCHEMA, KEY]).is_none() {
-        return;
+/// was a default stays one, and otherwise the name itself. True only when
+/// the name is then seen to be the replaced one. When it is not, the name
+/// Tileception wrote is put back where possible, so the record of what it
+/// replaced still matches and a later try (such as the next login) can
+/// restore it.
+fn restore(settings: &mut impl Settings, saved: &Saved) -> bool {
+    if !settings.reset() {
+        return false;
     }
-    if current().as_deref() != Some(saved.previous.as_str()) {
-        set(&saved.previous);
+    let back = settings.current().as_deref() == Some(saved.previous.as_str())
+        || (settings.set(&saved.previous) && settings.current().as_deref() == Some(saved.previous.as_str()));
+    if back {
+        tracing::info!("GTK theme back to {}", saved.previous);
+    } else {
+        tracing::warn!("could not put the GTK theme back to {}; trying again later", saved.previous);
+        settings.set(&saved.wrote);
     }
-    tracing::info!("GTK theme back to {}", saved.previous);
+    back
 }
 
 /// Brings the theme name in line with the colour scheme, at once.
 fn apply(scheme: ColourScheme) {
-    let Some(current) = current() else { return };
-    let path = saved_path();
-    let saved = load(&path).filter(|saved| saved.wrote == current);
+    let roots = theme_roots();
+    apply_to(&mut GSettings, &saved_path(), scheme, |name| installed(name, &roots));
+}
+
+/// [`apply`] with these settings, the record at `path` and these themes.
+fn apply_to(settings: &mut impl Settings, path: &Path, scheme: ColourScheme, installed: impl Fn(&str) -> bool) {
+    let Some(current) = settings.current() else { return };
+    let saved = load(path).filter(|saved| saved.wrote == current);
     if saved.is_none() {
         // Gone, or the person chose a theme since: theirs now.
-        forget(&path);
+        forget(path);
     }
-    let roots = theme_roots();
-    match plan(&current, scheme, saved.as_ref(), |name| installed(name, &roots)) {
+    match plan(&current, scheme, saved.as_ref(), installed) {
         Step::Keep => {}
         Step::Restore => {
-            if let Some(saved) = &saved {
-                restore(saved);
+            // Forgotten only once it is back.
+            if saved.as_ref().is_some_and(|saved| restore(settings, saved)) {
+                forget(path);
             }
-            forget(&path);
         }
         Step::Set(name) => {
-            let previous = saved.map_or_else(|| current.clone(), |saved| saved.previous);
-            // Remembered first: a crash right after still finds it.
-            store(&path, &Saved { previous, wrote: name.clone() });
-            if set(&name) {
+            let previous = saved.as_ref().map_or_else(|| current.clone(), |saved| saved.previous.clone());
+            // Remembered first: a crash right after still finds it. Without
+            // a record, the person's theme could not be put back.
+            if !store(path, &Saved { previous, wrote: name.clone() }) {
+                return;
+            }
+            if settings.set(&name) {
                 tracing::info!("GTK theme {name}, for {scheme:?} applications");
+            } else if let Some(saved) = &saved {
+                // Still what it wrote before.
+                store(path, saved);
             } else {
-                forget(&path);
+                forget(path);
             }
         }
     }
@@ -334,6 +378,103 @@ mod tests {
         assert!(!installed("Adwaita-dark", &roots));
         assert!(!installed("../Yaru-blue", &roots));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// GSettings standing in: the name, with a default, and whether a
+    /// reset or a write works.
+    struct Fake {
+        name: String,
+        default: String,
+        reset_works: bool,
+        set_works: bool,
+    }
+
+    impl Settings for Fake {
+        fn current(&mut self) -> Option<String> {
+            Some(self.name.clone())
+        }
+
+        fn set(&mut self, name: &str) -> bool {
+            if self.set_works {
+                self.name = name.into();
+            }
+            self.set_works
+        }
+
+        fn reset(&mut self) -> bool {
+            if self.reset_works {
+                self.name = self.default.clone();
+            }
+            self.reset_works
+        }
+    }
+
+    fn fake(name: &str) -> Fake {
+        Fake { name: name.into(), default: "Yaru".into(), reset_works: true, set_works: true }
+    }
+
+    fn record(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("tileception-gtk-theme-{name}-{}.toml", std::process::id()))
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_the_record() {
+        let path = record("failed-restore");
+        let installed = with(PAIRS);
+        let mut settings = fake("Adwaita");
+        apply_to(&mut settings, &path, ColourScheme::Dark, &installed);
+        assert_eq!(settings.name, "Adwaita-dark");
+        assert_eq!(load(&path), Some(saved("Adwaita", "Adwaita-dark")));
+        // At logout the session bus is already gone.
+        settings.reset_works = false;
+        settings.set_works = false;
+        apply_to(&mut settings, &path, ColourScheme::Default, &installed);
+        assert_eq!(load(&path), Some(saved("Adwaita", "Adwaita-dark")));
+        settings.reset_works = true;
+        settings.set_works = true;
+        // At the next login it works.
+        apply_to(&mut settings, &path, ColourScheme::Default, &installed);
+        assert_eq!(settings.name, "Adwaita");
+        assert_eq!(load(&path), None);
+    }
+
+    #[test]
+    fn a_reset_that_gives_another_name_is_undone_when_writing_fails() {
+        // Reset gives the default, Yaru, not the replaced Adwaita, and the
+        // write after it fails once: the wrote name goes back, so the record
+        // still matches.
+        struct Once(Fake, usize);
+        impl Settings for Once {
+            fn current(&mut self) -> Option<String> {
+                self.0.current()
+            }
+            fn set(&mut self, name: &str) -> bool {
+                self.1 += 1;
+                if self.1 == 1 {
+                    return false;
+                }
+                self.0.set(name)
+            }
+            fn reset(&mut self) -> bool {
+                self.0.reset()
+            }
+        }
+        let mut settings = Once(fake("Adwaita-dark"), 0);
+        assert!(!restore(&mut settings, &saved("Adwaita", "Adwaita-dark")));
+        assert_eq!(settings.0.name, "Adwaita-dark");
+        assert!(restore(&mut settings, &saved("Adwaita", "Adwaita-dark")));
+        assert_eq!(settings.0.name, "Adwaita");
+    }
+
+    #[test]
+    fn no_record_no_change() {
+        // A record that cannot be written: the theme stays the person's.
+        let file = record("not-a-folder");
+        std::fs::write(&file, "").unwrap();
+        let mut settings = fake("Adwaita");
+        apply_to(&mut settings, &file.join("gtk-theme.toml"), ColourScheme::Dark, with(PAIRS));
+        assert_eq!(settings.name, "Adwaita");
+        std::fs::remove_file(file).unwrap();
     }
 
     /// A flag to wait for.
