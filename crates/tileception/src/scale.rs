@@ -232,14 +232,14 @@ pub fn validate(outputs: &BTreeMap<String, OutputConfig>) -> Result<(), String> 
     Ok(())
 }
 
-/// The key of a screen's own `[outputs]` entry, given which keys there are:
-/// its monitor identity's, else its connector's. The most specific entry
-/// replaces the others whole; `"*"` (`entry`) applies only without one.
+/// Returns the most specific `[outputs]` key present for an output: monitor
+/// identity first, then connector. Entries do not merge; `"*"` is only used
+/// when neither exists (see [`entry`]).
 pub fn own_key<'a>(has: impl Fn(&str) -> bool, connector: &'a str, identity: Option<&'a str>) -> Option<&'a str> {
     identity.filter(|key| has(key)).or_else(|| has(connector).then_some(connector))
 }
 
-/// A screen's own `[outputs]` entry: for its monitor, else its connector.
+/// Returns an output's explicit `[outputs]` entry (monitor identity, then connector).
 pub fn own_entry<'a>(
     outputs: &'a BTreeMap<String, OutputConfig>,
     connector: &str,
@@ -248,7 +248,7 @@ pub fn own_entry<'a>(
     own_key(|key| outputs.contains_key(key), connector, identity).and_then(|key| outputs.get(key))
 }
 
-/// The `[outputs]` entry that applies to a screen: its own, else `"*"`.
+/// Returns the effective `[outputs]` entry for an output (own entry, else `"*"`).
 pub fn entry<'a>(
     outputs: &'a BTreeMap<String, OutputConfig>,
     connector: &str,
@@ -257,16 +257,14 @@ pub fn entry<'a>(
     own_entry(outputs, connector, identity).or_else(|| outputs.get("*"))
 }
 
-/// A monitor identity, unless another connected screen has the same one:
-/// identical monitors without serial numbers cannot be told apart, so their
-/// connectors decide.
+/// Returns `identity` only if no other connected output has the same one;
+/// identical monitors without serial numbers fall back to connector matching.
 pub fn unique_identity(identity: Option<&str>, others: impl IntoIterator<Item = Option<String>>) -> Option<&str> {
     let identity = identity?;
     others.into_iter().all(|other| other.as_deref() != Some(identity)).then_some(identity)
 }
 
-/// Whether a reference to a screen in the config, such as `mirror`, names
-/// this one: by connector, or by monitor identity.
+/// Returns whether a config reference (e.g. `mirror`) matches `connector` or `identity`.
 pub fn names(reference: &str, connector: &str, identity: Option<&str>) -> bool {
     reference == connector || identity == Some(reference)
 }
@@ -306,9 +304,8 @@ pub fn guess(size_mm: (i32, i32), mode: (i32, i32)) -> f64 {
 }
 
 impl Tileception {
-    /// The scale an output should have: `TILECEPTION_SCALE`, else its
-    /// monitor's or connector's `[outputs]` entry, else `[outputs."*"]`,
-    /// else a guess from its size.
+    /// Target scale for `output`, in priority order: `TILECEPTION_SCALE`,
+    /// its `[outputs]` entry (monitor or connector), `[outputs."*"]`, or a DPI guess.
     pub fn wanted_scale(&self, output: &Output) -> f64 {
         if let Some(scale) = std::env::var("TILECEPTION_SCALE").ok().and_then(|value| value.trim().parse::<f64>().ok())
         {
@@ -525,13 +522,12 @@ mod tests {
         assert_eq!(scale("HDMI-A-1", dell), Some(ScaleSetting::Fixed(2.0)));
         // Another monitor on the same port gets the port's settings.
         assert_eq!(scale("DP-1", Some("GSM LG HDR 4K 0x0001")), Some(ScaleSetting::Fixed(1.5)));
-        // A screen without an EDID, as before.
+        // Output without an EDID uses the connector entry.
         assert_eq!(scale("DP-1", None), Some(ScaleSetting::Fixed(1.5)));
-        // Neither: the wildcard.
+        // Neither monitor nor connector matches: falls back to "*".
         assert_eq!(scale("DP-2", Some("GSM LG HDR 4K")), Some(ScaleSetting::Fixed(1.25)));
         assert_eq!(scale("DP-2", None), Some(ScaleSetting::Fixed(1.25)));
-        // The most specific entry replaces the others whole: nothing of the
-        // port's or the wildcard's is merged in.
+        // Entries do not merge with connector or wildcard entries.
         let own = own_entry(&outputs, "DP-1", dell).unwrap();
         assert_eq!(own.position, Some([0, 0]));
         assert_eq!(own_entry(&outputs, "DP-2", None), None);
