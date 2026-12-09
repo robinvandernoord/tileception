@@ -1938,7 +1938,7 @@ impl Tileception {
             // under the pointer on the new screen.
             let held = self.move_drag.filter(|drag| drag.free).and_then(|drag| {
                 let rect = self.world.float_rect(drag.window)?;
-                Some((drag.last.x - rect.x, drag.last.y - rect.y))
+                Some(((drag.last.x - rect.x, drag.last.y - rect.y), (rect.w, rect.h)))
             });
             if let Some(drag) = self.move_drag {
                 let _ = self.move_window_to_output(drag.window, &target);
@@ -1950,10 +1950,11 @@ impl Tileception {
                 drag.last = position;
             }
             if let Some(drag) = self.move_drag
-                && let Some((x_held, y_held)) = held
+                && let Some((offset, before)) = held
                 && let Some(rect) = self.world.float_rect(drag.window)
             {
-                let placed = Rect::new(position.x - x_held, position.y - y_held, rect.w, rect.h);
+                let room = self.world.float_room();
+                let placed = held_on_screen((position.x, position.y), offset, before, (rect.w, rect.h), room);
                 self.world.set_float_rect(drag.window, placed);
                 self.apply_layout();
             }
@@ -2288,10 +2289,52 @@ fn pack_in_order(positions: &mut [[i64; 2]], sizes: &[[i64; 2]]) {
     }
 }
 
+/// Where a floating window dragged onto another screen goes, with the
+/// pointer at `pointer` there. It was held `offset` from its corner while it
+/// was `before` big, and the new screen may have shrunk it to `size`: the
+/// pointer holds it at the same fraction of its size, so the pointer stays
+/// on it, and it is kept inside `room` as far as it fits.
+fn held_on_screen(pointer: (f64, f64), offset: (f64, f64), before: (f64, f64), size: (f64, f64), room: Rect) -> Rect {
+    let place = |pointer: f64, offset: f64, before: f64, size: f64, start: f64, room: f64| {
+        let fraction = if before > 0.0 { (offset / before).clamp(0.0, 1.0) } else { 0.0 };
+        let placed = pointer - fraction * size;
+        placed.min(start + room - size).max(start)
+    };
+    Rect::new(
+        place(pointer.0, offset.0, before.0, size.0, room.x, room.w),
+        place(pointer.1, offset.1, before.1, size.1, room.y, room.h),
+        size.0,
+        size.1,
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_dragged_onto_a_smaller_screen_stay_on_it() {
+        let room = Rect::new(0.0, 0.0, 600.0, 800.0);
+        // Held 900 px from the left of a 1200 px window, shrunk to the 600 px
+        // screen, entering it at its left edge.
+        let placed = held_on_screen((0.0, 300.0), (900.0, 100.0), (1200.0, 500.0), (600.0, 500.0), room);
+        assert_eq!(placed, Rect::new(0.0, 200.0, 600.0, 500.0));
+        // Entering at its right edge, the pointer still on the window.
+        let placed = held_on_screen((599.0, 300.0), (900.0, 100.0), (1200.0, 500.0), (600.0, 500.0), room);
+        assert!(placed.x <= 599.0 && 599.0 <= placed.x + placed.w);
+        assert_eq!(placed.x, 0.0);
+        // A window that is not shrunk keeps the offset it is held at.
+        let placed = held_on_screen((400.0, 300.0), (50.0, 20.0), (200.0, 100.0), (200.0, 100.0), room);
+        assert_eq!(placed, Rect::new(350.0, 280.0, 200.0, 100.0));
+        // ... unless that would put it over the edge.
+        let placed = held_on_screen((590.0, 5.0), (10.0, 20.0), (200.0, 100.0), (200.0, 100.0), room);
+        assert_eq!(placed, Rect::new(400.0, 0.0, 200.0, 100.0));
+        // A room that does not start at 0.
+        let room = Rect::new(1000.0, 30.0, 600.0, 800.0);
+        let placed = held_on_screen((1000.0, 30.0), (900.0, 100.0), (1200.0, 500.0), (600.0, 500.0), room);
+        assert_eq!((placed.x, placed.y), (1000.0, 30.0));
+    }
 
     #[test]
     fn twin_monitors_get_their_own_desktops_back() {
