@@ -53,40 +53,65 @@ pub fn check(
     Ok(())
 }
 
-/// What was filed lately, to refuse the same text again.
+/// What stands for a submission's text: case and spacing do not make it
+/// new.
+pub fn fingerprint(title: &str, body: &str) -> [u8; 32] {
+    let normal = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let digest = digest::digest(&digest::SHA256, format!("{}\n{}", normal(title), normal(body)).as_bytes());
+    let mut key = [0; 32];
+    key.copy_from_slice(digest.as_ref());
+    key
+}
+
+/// What became of a submission.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// It is being filed right now.
+    Filing,
+    /// GitHub was asked, and its answer never came: the issue may exist.
+    /// `id` is the hidden marker in its text, to find it by; the screenshot
+    /// stays stored under `screenshot`, and `slot` is the place it holds in
+    /// everybody's hour.
+    Unknown {
+        id: String,
+        screenshot: Option<String>,
+        slot: Instant,
+    },
+    Filed {
+        url: String,
+        number: u64,
+    },
+}
+
+/// What was sent lately, to refuse the same text again and to finish what
+/// was left unknown.
 #[derive(Default)]
-pub struct Recent(VecDeque<([u8; 32], Instant)>);
+pub struct Recent(VecDeque<([u8; 32], Instant, Outcome)>);
 
 impl Recent {
-    fn key(title: &str, body: &str) -> [u8; 32] {
-        // Case and spacing do not make a submission new.
-        let normal = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-        let digest = digest::digest(&digest::SHA256, format!("{}\n{}", normal(title), normal(body)).as_bytes());
-        let mut key = [0; 32];
-        key.copy_from_slice(digest.as_ref());
-        key
-    }
-
-    pub fn seen(&mut self, title: &str, body: &str, now: Instant) -> bool {
-        while self.0.front().is_some_and(|(_, time)| now.duration_since(*time) >= REMEMBER) {
+    pub fn outcome(&mut self, key: &[u8; 32], now: Instant) -> Option<Outcome> {
+        while self.0.front().is_some_and(|(_, time, _)| now.duration_since(*time) >= REMEMBER) {
             self.0.pop_front();
         }
-        let key = Self::key(title, body);
-        self.0.iter().any(|(seen, _)| *seen == key)
+        self.0.iter().find(|(seen, _, _)| seen == key).map(|(_, _, outcome)| outcome.clone())
     }
 
-    pub fn remember(&mut self, title: &str, body: &str, now: Instant) {
+    /// Records or replaces a submission's outcome.
+    pub fn set(&mut self, key: [u8; 32], outcome: Outcome, now: Instant) {
+        if let Some(known) = self.0.iter_mut().find(|(seen, _, _)| *seen == key) {
+            known.2 = outcome;
+            return;
+        }
         if self.0.len() >= REMEMBERED {
             self.0.pop_front();
         }
-        self.0.push_back((Self::key(title, body), now));
+        self.0.push_back((key, now, outcome));
     }
 
-    /// Forgets a submission that was not filed after all, so it can be
+    /// Forgets a submission that was certainly not filed, so it can be
     /// sent again.
-    pub fn forget(&mut self, title: &str, body: &str) {
-        let key = Self::key(title, body);
-        self.0.retain(|(seen, _)| *seen != key);
+    pub fn forget(&mut self, key: &[u8; 32]) {
+        self.0.retain(|(seen, _, _)| seen != key);
     }
 }
 
@@ -136,14 +161,20 @@ mod tests {
     fn remembers_identical_submissions_for_a_day() {
         let mut recent = Recent::default();
         let start = Instant::now();
-        assert!(!recent.seen("Title", "The same text", start));
-        recent.remember("Title", "The same text", start);
-        assert!(recent.seen("title", "the  same\ntext", start + Duration::from_secs(60)));
-        assert!(!recent.seen("Title", "Other text", start));
-        assert!(!recent.seen("Title", "The same text", start + REMEMBER));
-        recent.remember("Again", "Could not be filed", start);
-        recent.forget("Again", "Could not be filed");
-        assert!(!recent.seen("Again", "Could not be filed", start));
+        let key = fingerprint("Title", "The same text");
+        assert_eq!(key, fingerprint("title", "the  same\ntext"));
+        assert_ne!(key, fingerprint("Title", "Other text"));
+        assert_eq!(recent.outcome(&key, start), None);
+        recent.set(key, Outcome::Filing, start);
+        assert_eq!(recent.outcome(&key, start), Some(Outcome::Filing));
+        let filed = Outcome::Filed { url: "https://example.org/1".into(), number: 1 };
+        recent.set(key, filed.clone(), start + Duration::from_secs(5));
+        assert_eq!(recent.outcome(&key, start + Duration::from_secs(60)), Some(filed));
+        assert_eq!(recent.outcome(&key, start + REMEMBER), None);
+        let other = fingerprint("Again", "Could not be filed");
+        recent.set(other, Outcome::Filing, start);
+        recent.forget(&other);
+        assert_eq!(recent.outcome(&other, start), None);
     }
 
     #[test]

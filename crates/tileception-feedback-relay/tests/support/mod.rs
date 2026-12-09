@@ -3,14 +3,19 @@
 #![allow(clippy::unwrap_used, reason = "a test server fails loudly")]
 #![allow(dead_code, reason = "the tests and the example each use a part")]
 
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Mutex,
+use std::{
+    net::{TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ring::signature::{UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
 use serde_json::{json, Value};
+use tileception_feedback_relay::http;
 
 pub const INSTALLATION: u64 = 7;
 pub const TOKEN: &str = "ghs_stand_in_token";
@@ -57,42 +62,58 @@ pub struct FakeGitHub {
     pub broken: AtomicBool,
     /// Refuse the installation token once, as if it had expired.
     pub expire_token: AtomicBool,
+    /// Answer every new issue with 403, as for a refused request.
+    pub refuse: AtomicBool,
+    /// Create the next issues, then hang up without answering.
+    pub drop_after_create: AtomicBool,
+    /// Hang up on issues without creating them.
+    pub drop_before_create: AtomicBool,
+    /// Milliseconds to wait before creating an issue.
+    pub delay: AtomicU64,
     public_key: Option<Vec<u8>>,
 }
 
 impl FakeGitHub {
     pub fn start(listen: &str, repository: &str, public_key: Option<Vec<u8>>) -> Arc<Self> {
-        let server = tiny_http::Server::http(listen).unwrap();
+        let listener = TcpListener::bind(listen).unwrap();
         let fake = Arc::new(Self {
-            url: format!("http://{}", server.server_addr().to_ip().unwrap()),
+            url: format!("http://{}", listener.local_addr().unwrap()),
             repository: repository.to_string(),
             issues: Mutex::default(),
             jwts: Mutex::default(),
             token_exchanges: AtomicUsize::new(0),
             broken: AtomicBool::new(false),
             expire_token: AtomicBool::new(false),
+            refuse: AtomicBool::new(false),
+            drop_after_create: AtomicBool::new(false),
+            drop_before_create: AtomicBool::new(false),
+            delay: AtomicU64::new(0),
             public_key,
         });
         let handler = fake.clone();
         std::thread::spawn(move || {
-            for mut request in server.incoming_requests() {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
-                let authorization = request
-                    .headers()
-                    .iter()
-                    .find(|header| header.field.equiv("Authorization"))
-                    .map(|header| header.value.as_str().to_string())
-                    .unwrap_or_default();
-                let (status, answer) = handler.answer(request.method().as_str(), request.url(), &authorization, &body);
-                let _ = request.respond(
-                    tiny_http::Response::from_string(answer.to_string())
-                        .with_status_code(status)
-                        .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap()),
-                );
+            for stream in listener.incoming().flatten() {
+                let handler = handler.clone();
+                std::thread::spawn(move || handler.connection(stream));
             }
         });
         fake
+    }
+
+    fn connection(&self, mut stream: TcpStream) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let Ok((head, rest)) = http::read_head(&mut stream, deadline) else { return };
+        let body = if head.method == "POST" {
+            let Ok(body) = http::read_body(&mut stream, &head, rest, 1 << 20, deadline) else { return };
+            String::from_utf8_lossy(&body).into_owned()
+        } else {
+            String::new()
+        };
+        let authorization = head.header("Authorization").unwrap_or_default();
+        // No answer: the connection is closed, as if it had been lost.
+        let Some((status, answer)) = self.answer(&head.method, &head.path, authorization, &body) else { return };
+        let headers = [("Content-Type", "application/json".to_string())];
+        let _ = http::respond(&mut stream, status, &headers, answer.to_string().as_bytes(), true, deadline);
     }
 
     fn as_app(&self, authorization: &str) -> Result<(), (u16, Value)> {
@@ -106,7 +127,25 @@ impl FakeGitHub {
         }
     }
 
-    fn answer(&self, method: &str, path: &str, authorization: &str, body: &str) -> (u16, Value) {
+    fn answer(&self, method: &str, path: &str, authorization: &str, body: &str) -> Option<(u16, Value)> {
+        let issues = format!("/repos/{}/issues", self.repository);
+        if method == "POST"
+            && path == issues
+            && authorization == format!("Bearer {TOKEN}")
+            && !self.broken.load(Ordering::SeqCst)
+            && !self.refuse.load(Ordering::SeqCst)
+        {
+            if self.drop_before_create.load(Ordering::SeqCst) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(self.delay.load(Ordering::SeqCst)));
+            let created = self.answer_inner(method, path, authorization, body);
+            return if self.drop_after_create.load(Ordering::SeqCst) { None } else { Some(created) };
+        }
+        Some(self.answer_inner(method, path, authorization, body))
+    }
+
+    fn answer_inner(&self, method: &str, path: &str, authorization: &str, body: &str) -> (u16, Value) {
         let repository = &self.repository;
         if method == "GET" && path == format!("/repos/{repository}/installation") {
             return match self.as_app(authorization) {
@@ -127,6 +166,9 @@ impl FakeGitHub {
             if authorization != format!("Bearer {TOKEN}") || self.expire_token.swap(false, Ordering::SeqCst) {
                 return (401, json!({ "message": "Bad credentials" }));
             }
+            if self.refuse.load(Ordering::SeqCst) {
+                return (403, json!({ "message": "Resource not accessible by integration" }));
+            }
             if self.broken.load(Ordering::SeqCst) {
                 return (500, json!({ "message": "Server Error" }));
             }
@@ -143,6 +185,28 @@ impl FakeGitHub {
                 201,
                 json!({ "number": number, "html_url": format!("https://github.test/{repository}/issues/{number}") }),
             );
+        }
+        if method == "GET" && path == format!("/repos/{repository}/issues") {
+            if authorization != format!("Bearer {TOKEN}") {
+                return (401, json!({ "message": "Bad credentials" }));
+            }
+            // Newest first, as GitHub lists them.
+            let listed: Vec<Value> = self
+                .issues
+                .lock()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(index, issue)| {
+                    let number = index + 1;
+                    let mut issue = issue.clone();
+                    issue["number"] = json!(number);
+                    issue["html_url"] = json!(format!("https://github.test/{repository}/issues/{number}"));
+                    issue
+                })
+                .collect();
+            return (200, json!(listed));
         }
         (404, json!({ "message": "Not Found" }))
     }

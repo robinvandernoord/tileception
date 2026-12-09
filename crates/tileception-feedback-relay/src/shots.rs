@@ -5,6 +5,7 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -50,21 +51,37 @@ pub enum StoreError {
     Io(std::io::Error),
 }
 
+/// How long the folder's size is trusted before it is counted again:
+/// pictures deleted by hand must free their room without a restart.
+const RECOUNT: Duration = Duration::from_secs(600);
+
+/// 128 random bits as 32 hexadecimal digits.
+pub fn random_id() -> std::io::Result<String> {
+    let mut random = [0; 16];
+    SystemRandom::new().fill(&mut random).map_err(|_| std::io::Error::other("no random numbers"))?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 pub struct Store {
     dir: PathBuf,
     max_bytes: u64,
-    used: Mutex<u64>,
+    /// The bytes in use, and when they were last counted from the folder.
+    used: Mutex<(u64, Instant)>,
+}
+
+fn count(dir: &Path) -> std::io::Result<u64> {
+    let mut used = 0;
+    for entry in std::fs::read_dir(dir)? {
+        used += entry?.metadata()?.len();
+    }
+    Ok(used)
 }
 
 impl Store {
     /// Opens (and creates) the folder, counting what it holds already.
     pub fn open(dir: &Path, max_bytes: u64) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let mut used = 0;
-        for entry in std::fs::read_dir(dir)? {
-            used += entry?.metadata()?.len();
-        }
-        Ok(Self { dir: dir.to_path_buf(), max_bytes, used: Mutex::new(used) })
+        Ok(Self { dir: dir.to_path_buf(), max_bytes, used: Mutex::new((count(dir)?, Instant::now())) })
     }
 
     /// Stores a sanitized picture under a new random name, which it returns.
@@ -72,10 +89,15 @@ impl Store {
         let size = png.len() as u64;
         {
             let mut used = self.used.lock().map_err(|_| StoreError::Full)?;
-            if *used + size > self.max_bytes {
+            // Counted again now and then, and before saying it is full:
+            // someone may have deleted pictures from the volume.
+            if used.1.elapsed() >= RECOUNT || used.0 + size > self.max_bytes {
+                *used = (count(&self.dir).map_err(StoreError::Io)?, Instant::now());
+            }
+            if used.0 + size > self.max_bytes {
                 return Err(StoreError::Full);
             }
-            *used += size;
+            used.0 += size;
         }
         let written = self.write(png);
         if written.is_err() {
@@ -85,9 +107,7 @@ impl Store {
     }
 
     fn write(&self, png: &[u8]) -> std::io::Result<String> {
-        let mut random = [0; 16];
-        SystemRandom::new().fill(&mut random).map_err(|_| std::io::Error::other("no random numbers"))?;
-        let name = format!("{}.png", random.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+        let name = format!("{}.png", random_id()?);
         // Written beside it first: a half-written picture is never served.
         let temporary = self.dir.join(format!("{name}.new"));
         let written = std::fs::write(&temporary, png).and_then(|()| std::fs::rename(&temporary, self.dir.join(&name)));
@@ -99,7 +119,7 @@ impl Store {
 
     fn release(&self, size: u64) {
         if let Ok(mut used) = self.used.lock() {
-            *used = used.saturating_sub(size);
+            used.0 = used.0.saturating_sub(size);
         }
     }
 
@@ -168,6 +188,10 @@ mod tests {
         assert!(matches!(store.save(b"0123456789"), Err(StoreError::Full)));
         store.remove(&first);
         assert!(!store.path(&first).unwrap().exists());
+        store.save(b"0123456789").unwrap();
+        // Room made by deleting a picture by hand is found without a restart.
+        assert!(matches!(store.save(b"0123456789"), Err(StoreError::Full)));
+        std::fs::remove_file(store.path(&second).unwrap()).unwrap();
         store.save(b"0123456789").unwrap();
         // What is there counts after a restart.
         assert!(matches!(Store::open(&dir, 25).unwrap().save(b"0123456789"), Err(StoreError::Full)));
