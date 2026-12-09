@@ -195,7 +195,7 @@ pub struct Tileception {
     pub keyboards: Vec<smithay::reexports::input::Device>,
     /// A modifier pressed on its own, which fires its tap binding if it is
     /// let go before anything else happens.
-    pub tap_armed: Option<crate::config::Mods>,
+    pub tap_armed: Option<(crate::config::Mods, crate::input::TapFor)>,
     pub tap_fired: Vec<crate::commands::Command>,
     /// Super+D: held to peek, tapped to clear the desk.
     pub desk: crate::desk::Desk,
