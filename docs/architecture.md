@@ -76,7 +76,8 @@ The rest of Tileception sees one document. Settings, `tileception config`,
 A screen or touchscreen entry that `config.toml` has moves to the host file
 when Tileception changes its value, and stays where it is until then: an
 entry by monitor identity or `"*"` is portable and a legitimate shared
-setting, and nothing rewrites a hand-edited file at startup. A setting
+setting, and nothing but the passphrase move below rewrites a hand-edited
+file at startup. A setting
 taken out is taken out of every file, or a lower file would show through. A
 `config.toml` without the other two files is read and written byte for byte
 as before. Before anything is written, the files are combined again and
@@ -88,11 +89,33 @@ since 0.30: `position` describes the desk the monitor stands on, Settings
 writes entries by connector unless asked otherwise, and `eDP-1` is a
 different panel on each laptop.
 
-The handoff passphrase is not moved out of an existing `config.toml`.
-Removing it there would remove it for every computer that shares the file
-and has not yet a copy of its own. A passphrase set from now on, through
-`tileception pair`, Settings or `tileception config set`, goes to the
-secrets file unless `config.toml` already has one.
+A handoff passphrase in `config.toml` is the one exception: it is moved to
+the secrets file at startup (`Files::move_passphrase`), before the
+configuration is read. A secret in a file meant to be shared is worth one
+rewrite of that file, and the owner chose the move over a warning. The
+order makes it safe to stop anywhere and to run at every start: the secrets
+file is written first (0600), and only then is the line taken out of
+`config.toml`, with `toml_edit`, so the rest of the file keeps its bytes.
+A move that stopped between the two is finished at the next start.
+
+- A passphrase in the secrets file is never replaced. If the two differ,
+  the secrets file wins, as in any merge, `config.toml` is left alone and
+  a warning is logged at each start.
+- A `config.toml` that is a symlink, or lies in a symlinked directory, is
+  not rewritten: the atomic write would put a file where the link was and
+  silently detach it from a dotfiles repository. One that cannot be
+  written is left too. Both get the copy in the secrets file and a warning
+  at each start.
+- A `config.toml` or secrets file that is not valid TOML stops the move
+  with nothing changed.
+
+The cost is for people who share `config.toml`. Each computer moves the
+passphrase to its own secrets file at its next start, but one that first
+starts after the line has left the shared file, or one on an older
+version that reads only `config.toml`, has no passphrase until
+`tileception pair <the words>` is run there. [Configuration](configuration.md#files-and-what-to-sync)
+says so. A passphrase set through `tileception pair`, Settings or
+`tileception config set` goes to the secrets file.
 
 ### Inventory
 

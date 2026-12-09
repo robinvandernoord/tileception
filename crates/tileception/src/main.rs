@@ -346,6 +346,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let config_files = config_layers::Files::standard();
+    // Likewise the handoff passphrase, out of config.toml itself.
+    let moved = config_files.move_passphrase();
+    if let Some(line) = moved.describe(&config_files) {
+        if moved.needs_attention() {
+            tracing::warn!("handoff: {line}");
+        } else {
+            tracing::info!("handoff: {line}");
+        }
+    }
     let config = config::load(&config_files);
 
     let mut event_loop: EventLoop<Tileception> = EventLoop::try_new()?;
