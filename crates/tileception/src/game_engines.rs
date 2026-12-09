@@ -3,13 +3,17 @@
 //!
 //! A library either settles it or only hints at it:
 //!
-//! - **Strong**, a game on its own: Unity's player, FMOD, the Steamworks
-//!   API and Feral GameMode's client library. Only games ship these.
-//! - **Weak**, a hint that counts only with what the window does: SDL and
-//!   OpenAL. Plenty of ordinary programs map them. FFmpeg's libavdevice
-//!   links both, and through it every player built on FFmpeg (mpv, VLC's
-//!   plugins); Blender links both, emulator front ends and audio tools one
-//!   or the other. Two weak libraries together are no stronger than one.
+//! - **Strong**, a game on its own: FMOD, the Steamworks API and Feral
+//!   GameMode's client library. Only games ship these.
+//! - **Weak**, a hint that counts only with what the window does: Unity's
+//!   player, SDL and OpenAL. Plenty of ordinary programs map them. Every
+//!   Linux build made with Unity ships `UnityPlayer.so`, an architectural
+//!   walkthrough or a kiosk as much as a game; FFmpeg's libavdevice links
+//!   SDL and OpenAL, and through it every player built on FFmpeg (mpv,
+//!   VLC's plugins); Blender links both, emulator front ends and audio tools
+//!   one or the other. Unity makes a game with a strong library beside it
+//!   (Unity games on Steam map the Steamworks API). Weak libraries together
+//!   are no stronger than one.
 
 use std::{io::Read as _, path::Path};
 
@@ -33,7 +37,7 @@ pub struct Engine {
     pub strength: Strength,
 }
 
-const UNITY: Engine = Engine { name: "Unity", strength: Strength::Strong };
+const UNITY: Engine = Engine { name: "Unity", strength: Strength::Weak };
 const FMOD: Engine = Engine { name: "FMOD", strength: Strength::Strong };
 const STEAMWORKS: Engine = Engine { name: "Steamworks", strength: Strength::Strong };
 const GAMEMODE: Engine = Engine { name: "GameMode", strength: Strength::Strong };
@@ -140,9 +144,23 @@ mod tests {
                 "/games/Hollow Knight/UnityPlayer.so",
                 "/usr/lib/x86_64-linux-gnu/libc.so.6",
             ]),
-            ["Unity", "SDL", "OpenAL"]
+            ["SDL", "OpenAL", "Unity"]
         );
+        // Of two, the strong one comes first.
+        assert_eq!(found(&["/x/libSDL2-2.0.so.0", "/x/libfmod.so.13"]), ["FMOD", "SDL"]);
         assert_eq!(engines(&map(&["/games/x/UnityPlayer.so"])), [UNITY]);
+    }
+
+    #[test]
+    fn unity_alone_is_only_a_hint() {
+        // A walkthrough or kiosk built with Unity ships the same player.
+        let unity = engines(&map(&["/opt/walkthrough/UnityPlayer.so", "/usr/lib/libc.so.6"]));
+        assert_eq!(names(&unity, Strength::Strong), None);
+        assert_eq!(names(&unity, Strength::Weak).as_deref(), Some("Unity"));
+        // With the Steamworks API beside it, it is a game.
+        let steam = engines(&map(&["/games/x/UnityPlayer.so", "/games/x/libsteam_api.so"]));
+        assert_eq!(names(&steam, Strength::Strong).as_deref(), Some("Steamworks"));
+        assert_eq!(names(&steam, Strength::Weak).as_deref(), Some("Unity"));
     }
 
     #[test]

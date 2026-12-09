@@ -176,35 +176,41 @@ impl Tileception {
         }
     }
 
-    /// Whether an X11 window asks, with `_NET_WM_BYPASS_COMPOSITOR`, to be
-    /// shown without compositing, as games and fullscreen players do.
+    /// Asks Xwayland, without waiting, whether an X11 window sets
+    /// `_NET_WM_BYPASS_COMPOSITOR` to 1, as games and fullscreen players do.
     /// smithay's window manager does not follow the property, so it is read
-    /// when asked for.
-    pub(crate) fn x11_bypass_compositor(&mut self, window: u32) -> bool {
-        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
-        let known = self.x11_bypass_atom;
-        let Some(connection) = self.x11_query() else { return false };
-        let atom = match known {
-            Some(atom) => atom,
-            None => match connection.intern_atom(false, b"_NET_WM_BYPASS_COMPOSITOR").map(|cookie| cookie.reply()) {
-                Ok(Ok(reply)) => reply.atom,
-                _ => return false,
-            },
-        };
-        let reply = connection.get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1).map(|cookie| cookie.reply());
-        let bypass = match reply {
-            Ok(Ok(property)) => bypass_hint(property.format, &property.value),
-            // The window is gone.
-            Ok(Err(_)) => false,
-            Err(error) => {
-                tracing::warn!("lost the connection asking Xwayland for a window's hint: {error}");
-                self.x11_query = None;
-                self.x11_bypass_atom = None;
+    /// on a thread of its own: Xwayland may be busy, or held by another
+    /// client's server grab, and nothing on the compositor's thread may wait
+    /// for it. The answer arrives through the event loop (see
+    /// [`crate::game::GameMode::answer_bypass`]). Returns whether the
+    /// question could be sent.
+    pub(crate) fn ask_x11_bypass(&mut self, window: u32) -> bool {
+        if self.x11_bypass_probe.is_none() {
+            let Some(display) = self.xdisplay else { return false };
+            let (answers, incoming) = smithay::reexports::calloop::channel::channel::<(u32, bool)>();
+            let registered = self.loop_handle.insert_source(incoming, |event, _, state| {
+                if let smithay::reexports::calloop::channel::Event::Msg((window, bypass)) = event {
+                    state.game.answer_bypass(window, bypass);
+                }
+            });
+            if let Err(error) = registered {
+                tracing::warn!("could not watch for Xwayland's answers: {error}");
                 return false;
             }
-        };
-        self.x11_bypass_atom = Some(atom);
-        bypass
+            match BypassProbe::start(display, answers) {
+                Ok(probe) => self.x11_bypass_probe = Some(probe),
+                Err(error) => {
+                    tracing::warn!("could not start asking Xwayland for window hints: {error}");
+                    return false;
+                }
+            }
+        }
+        if self.x11_bypass_probe.as_ref().is_some_and(|probe| probe.ask(window)) {
+            return true;
+        }
+        // Its connection was lost: the next question starts it again.
+        self.x11_bypass_probe = None;
+        false
     }
 
     /// The X server's top-level windows, the lowest first.
@@ -270,6 +276,66 @@ impl Tileception {
 /// to stay composited.
 fn bypass_hint(format: u8, value: &[u8]) -> bool {
     format == 32 && value.get(..4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_ne_bytes) == Some(1)
+}
+
+/// Reads `_NET_WM_BYPASS_COMPOSITOR` from Xwayland on a thread of its own,
+/// with a connection of its own, so that a server that does not answer holds
+/// up only that thread.
+pub struct BypassProbe {
+    questions: std::sync::mpsc::Sender<u32>,
+}
+
+impl BypassProbe {
+    fn start(
+        display: u32,
+        answers: smithay::reexports::calloop::channel::Sender<(u32, bool)>,
+    ) -> std::io::Result<Self> {
+        let (questions, incoming) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("tileception-xhint".into()).spawn(move || {
+            use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+            let connection = match x11rb::rust_connection::RustConnection::connect(Some(&format!(":{display}"))) {
+                Ok((connection, _)) => connection,
+                Err(error) => return tracing::warn!("could not connect to Xwayland for window hints: {error}"),
+            };
+            let atom = match connection.intern_atom(false, b"_NET_WM_BYPASS_COMPOSITOR").map(|cookie| cookie.reply()) {
+                Ok(Ok(reply)) => reply.atom,
+                _ => return,
+            };
+            answer_questions(&incoming, &answers, |window| {
+                match connection
+                    .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)
+                    .map(|cookie| cookie.reply())
+                {
+                    Ok(Ok(property)) => Some(bypass_hint(property.format, &property.value)),
+                    // The window is gone.
+                    Ok(Err(_)) => Some(false),
+                    // The connection is.
+                    Err(_) => None,
+                }
+            });
+        })?;
+        Ok(Self { questions })
+    }
+
+    /// Queues a question; `false` once the thread has ended.
+    fn ask(&self, window: u32) -> bool {
+        self.questions.send(window).is_ok()
+    }
+}
+
+/// Answers each window asked about with `read`, until it gives up (`None`)
+/// or either end is dropped.
+fn answer_questions(
+    questions: &std::sync::mpsc::Receiver<u32>,
+    answers: &smithay::reexports::calloop::channel::Sender<(u32, bool)>,
+    mut read: impl FnMut(u32) -> Option<bool>,
+) {
+    for window in questions {
+        let Some(bypass) = read(window) else { return };
+        if answers.send((window, bypass)).is_err() {
+            return;
+        }
+    }
 }
 
 impl XWaylandShellHandler for Tileception {
@@ -511,8 +577,66 @@ impl XwmHandler for Tileception {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
-    use super::bypass_hint;
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    use smithay::reexports::calloop::channel;
+
+    use super::{answer_questions, bypass_hint};
+
+    #[test]
+    fn a_server_that_does_not_answer_holds_up_the_reader_only() {
+        let (questions, incoming) = mpsc::channel();
+        let (answers, replies) = channel::channel();
+        let (stuck, release) = mpsc::channel::<()>();
+        let reader = std::thread::spawn(move || {
+            answer_questions(&incoming, &answers, |window| {
+                // A server under a grab: the first window waits for it.
+                if window == 1 {
+                    let _ = release.recv();
+                }
+                Some(window == 2)
+            });
+        });
+        // Asking returns at once however long Xwayland takes.
+        let started = Instant::now();
+        questions.send(1).unwrap();
+        questions.send(2).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        stuck.send(()).unwrap();
+        drop(questions);
+        reader.join().unwrap();
+        let mut said = Vec::new();
+        let mut event_loop = smithay::reexports::calloop::EventLoop::<Vec<(u32, bool)>>::try_new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(replies, |event, _, said| {
+                if let channel::Event::Msg(answer) = event {
+                    said.push(answer);
+                }
+            })
+            .unwrap();
+        event_loop.dispatch(Duration::from_millis(100), &mut said).unwrap();
+        assert_eq!(said, [(1, false), (2, true)]);
+    }
+
+    #[test]
+    fn a_reader_stops_when_the_connection_is_lost() {
+        let (questions, incoming) = mpsc::channel();
+        let (answers, _replies) = channel::channel();
+        questions.send(1).unwrap();
+        questions.send(2).unwrap();
+        let mut asked = Vec::new();
+        answer_questions(&incoming, &answers, |window| {
+            asked.push(window);
+            None
+        });
+        assert_eq!(asked, [1]);
+    }
 
     #[test]
     fn only_a_one_asks_to_bypass_the_compositor() {
