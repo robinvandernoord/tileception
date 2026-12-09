@@ -580,6 +580,8 @@ fn main() -> Res<()> {
     let options = options()?;
     std::fs::create_dir_all(&options.work)?;
     let mut report = String::new();
+    // Cases each candidate gave a result for, and cases it failed.
+    let mut measured: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
     for content in &options.contents {
         for &size in &options.sizes {
             for &rate in &options.rates {
@@ -614,9 +616,12 @@ fn main() -> Res<()> {
                             }
                         }
                     }
+                    let counts = measured.entry(candidate.clone()).or_default();
                     if runs.len() == options.runs {
+                        counts.0 += 1;
                         writeln!(table, "{}", row(candidate, &clip, &summary(&runs)))?;
                     } else {
+                        counts.1 += 1;
                         writeln!(table, "| {candidate} | failed | | | | | | | | | |")?;
                     }
                 }
@@ -629,6 +634,16 @@ fn main() -> Res<()> {
     }
     if let Some(path) = &options.markdown {
         std::fs::write(path, &report)?;
+    }
+    // ffmpeg lists h264_vaapi also where the GPU or its driver cannot encode
+    // H.264: every run then fails, the tables hold only "failed" rows and a
+    // quiet exit would pass for a measurement.
+    if let Some(&(0, failed)) = measured.get("vaapi") {
+        return Err(format!(
+            "vaapi gave no result in any of {failed} cases on {}: nothing was measured on this GPU (see the messages above)",
+            options.vaapi_device
+        )
+        .into());
     }
     Ok(())
 }
