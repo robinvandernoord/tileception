@@ -335,7 +335,7 @@ fn snapshot(path: &Path) -> Result<String, String> {
         // With this computer's own settings and the private ones laid over
         // it, as `read` gives it; one of those files that is not TOML is
         // left out, and refused on the way back by `write`.
-        Ok(text) => Ok(match Files::of(path).filter(|_| is_toml(&text)) {
+        Ok(text) => Ok(match Files::for_path(path).filter(|_| is_toml(&text)) {
             Some(files) => snapshot_text(&files.combine(&text)?.text),
             None => snapshot_text(&text),
         }),
@@ -538,7 +538,7 @@ pub fn apply_document(before: &str, after: &str) -> Result<(), String> {
 /// session's config.toml comes with this computer's own settings and the
 /// private ones laid over it (see `config_layers`).
 fn read(path: &Path) -> Result<DocumentMut, String> {
-    if let Some(files) = Files::of(path) {
+    if let Some(files) = Files::for_path(path) {
         return files.read();
     }
     let text = match std::fs::read_to_string(path) {
@@ -573,7 +573,7 @@ pub fn current_values(text: &str) -> Option<toml::Table> {
 /// the running compositor reloads it once it changes. For this session's
 /// config.toml, each setting goes into the file it belongs to.
 fn write(path: &Path, doc: &DocumentMut) -> Result<(), String> {
-    if let Some(files) = Files::of(path) {
+    if let Some(files) = Files::for_path(path) {
         return files.write(doc);
     }
     let text = doc.to_string();

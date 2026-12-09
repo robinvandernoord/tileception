@@ -85,16 +85,30 @@ or `[outputs."*"]` can stay in `config.toml` when it should hold everywhere;
 entries by connector name, such as `eDP-1`, mean a different screen on each
 computer and belong in the host file.
 
-A handoff passphrase that is already in `config.toml` stays there too. To
-stop it from travelling with that file, move it:
+A handoff passphrase that is still in `config.toml`, from an older
+Tileception or put there by hand, is moved to the secrets file when
+Tileception starts. Only the `passphrase` line leaves `config.toml`; the
+other lines and your comments stay as they are, and handoff keeps listening
+with the same passphrase. The log says what moved.
 
-```sh
-tileception config --secret set handoff.passphrase "$(tileception config get handoff.passphrase)"
-```
+If you share `config.toml` between computers, each of them moves the
+passphrase to its own secrets file the next time Tileception starts there.
+Two cases need a hand:
 
-Then delete the `passphrase` line from `config.toml`, on a computer that
-shares the file only once the others have their own copy:
-`tileception pair <the words>` gives them one.
+- A computer whose first start comes after the line has left the shared
+  file has no passphrase. So has a computer on an older Tileception, which
+  does not know the secrets file and reads only `config.toml`. Run
+  `tileception pair <the words>` there. To avoid it, start the new
+  Tileception once on every computer before the file syncs.
+- A `config.toml` that is a link, as dotfile managers make them, or that
+  cannot be written, is left alone. The secrets file gets a copy and
+  Tileception warns at each start until you delete the `passphrase` line
+  yourself.
+
+When the secrets file already has a different passphrase, it is used,
+`config.toml` is left alone, and Tileception warns at each start. Delete
+the line from `config.toml`, or put the right passphrase in place with
+`tileception config --secret set handoff.passphrase "<the words>"`.
 
 To put any other setting in a particular file, edit the file, or use:
 
