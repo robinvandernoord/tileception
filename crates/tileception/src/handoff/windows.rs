@@ -37,7 +37,8 @@ use smithay::{
 };
 use tileception_core::{Placement, Rect, WindowId};
 use tileception_handoff::{
-    Area, Canvas, Message, PeerId, Picture, PointerImage, Resumed, Room, Scroll, Source, unpack_pointer,
+    Area, Canvas, Message, PeerId, Picture, PointerImage, Resumed, Room, Scroll, Source, VideoPart, unpack_pointer,
+    video,
 };
 
 use super::stream::Stream;
@@ -146,6 +147,10 @@ pub(crate) struct Remote {
     lost: bool,
     /// One of its X11 menus is open and holds the pointer.
     grab: bool,
+    /// Decodes the part of it its owner sends as video, once it does.
+    video: Option<video::Receiver>,
+    /// How many video frames were put in its picture.
+    video_frames: u64,
 }
 
 impl Remote {
@@ -170,6 +175,7 @@ impl Remote {
         self.grab = false;
         self.asked = None;
         self.cursor = None;
+        self.video = None;
     }
 
     /// Keeps its current size for while it has no picture.
@@ -340,6 +346,7 @@ impl Tileception {
                 }
             }
             Message::WindowPicture(picture) => self.window_picture(peer, &picture),
+            Message::WindowVideo(part) => self.window_video(peer, &part),
             Message::WindowGone { window } => {
                 if let Some(local) = self.handoff.windows.remote_id(peer, window) {
                     self.drop_remote(local);
@@ -362,6 +369,14 @@ impl Tileception {
                 }
             }
             // As the owner.
+            Message::WindowVideoLost { window } => {
+                if let Some(away) =
+                    self.handoff.windows.away_id(peer, window).and_then(|local| self.handoff.windows.away.get(&local))
+                    && let Some(stream) = away.stream.as_ref()
+                {
+                    stream.video_lost();
+                }
+            }
             Message::WindowAck { window, serial } => {
                 if let Some(away) = self
                     .handoff
@@ -551,7 +566,7 @@ impl Tileception {
         if !self.handoff.send(peer, message) {
             return false;
         }
-        let Some(stream) = Stream::start(peer, window.0, messenger) else {
+        let Some(stream) = Stream::start(peer, window.0, messenger, self.handoff.video_with(peer)) else {
             self.handoff.send(peer, Message::WindowGone { window: window.0 });
             return false;
         };
@@ -709,13 +724,14 @@ impl Tileception {
     /// was lost go on there.
     pub(crate) fn resume_windows(&mut self, peer: PeerId) {
         let Some(messenger) = self.handoff.messenger() else { return };
+        let codec = self.handoff.video_with(peer);
         let mut resumed = Vec::new();
         let mut failed = Vec::new();
         for (window, away) in &mut self.handoff.windows.away {
             if away.peer != peer || away.stream.is_some() {
                 continue;
             }
-            match Stream::start(peer, window.0, messenger.clone()) {
+            match Stream::start(peer, window.0, messenger.clone(), codec.clone()) {
                 Some(stream) => {
                     away.stream = Some(stream);
                     resumed.push(Resumed { window: window.0, title: away.title.clone(), app_id: away.app_id.clone() });
@@ -854,6 +870,8 @@ impl Tileception {
             cursor: None,
             lost: false,
             grab: false,
+            video: None,
+            video_frames: 0,
         };
         let size = (f64::from(remote.shown.0), f64::from(remote.shown.1));
         self.handoff.windows.remote.insert(local, remote);
@@ -905,6 +923,32 @@ impl Tileception {
         self.start_move_drag(arriving.window, self.pointer);
         if let Some(drag) = self.move_drag.as_mut() {
             drag.grab = arriving.grab;
+        }
+    }
+
+    /// Part of a video frame for one of another machine's windows: painted
+    /// into its picture, which the tiles' last message then shows.
+    fn window_video(&mut self, peer: PeerId, part: &VideoPart) {
+        let paused = self.handoff.active_edge(peer).is_none() || self.is_locked();
+        let codec = self.handoff.codec.clone();
+        let Some(local) = self.handoff.windows.remote_id(peer, part.window) else { return };
+        let Some(remote) = self.handoff.windows.remote.get_mut(&local) else { return };
+        // A frame not taken leaves the ones after it without what they
+        // build on: decoding starts over with the next key frame.
+        if paused || remote.lost {
+            remote.video = None;
+            return;
+        }
+        // Only a machine told that this one has the codec sends video.
+        let Some(codec) = codec else { return };
+        let receiver = remote.video.get_or_insert_with(|| video::Receiver::new(codec));
+        match receiver.part(part, &mut remote.canvas) {
+            video::Received::Painted => remote.video_frames += 1,
+            video::Received::Lost => {
+                tracing::debug!("handoff: a video frame of window {local:?} was lost; asking for a key frame");
+                self.handoff.send(peer, Message::WindowVideoLost { window: part.window });
+            }
+            video::Received::Waiting | video::Received::Ignored => {}
         }
     }
 
@@ -1683,14 +1727,21 @@ impl Tileception {
             .away
             .iter()
             .map(|(window, away)| {
-                let waiting = if away.stream.is_none() { " (waiting for it to link again)" } else { "" };
+                let sent = match &away.stream {
+                    Some(stream) => format!(": {}", stream.totals.summary()),
+                    None => " (waiting for it to link again)".to_string(),
+                };
                 let machine = if away.machine.is_empty() { name(away.peer) } else { away.machine.clone() };
-                format!("window {} {:?} is on {machine}{waiting}", window.0, away.title)
+                format!("window {} {:?} is on {machine}{sent}", window.0, away.title)
             })
             .collect();
         lines.extend(self.handoff.windows.remote.iter().map(|(window, remote)| {
             let waiting = if remote.lost { " (unavailable)" } else { "" };
-            format!("window {} {:?} is from {}{waiting}", window.0, remote.title, remote.owner)
+            let video = match remote.video_frames {
+                0 => String::new(),
+                frames => format!(", {frames} video frames shown"),
+            };
+            format!("window {} {:?} is from {}{waiting}{video}", window.0, remote.title, remote.owner)
         }));
         lines.sort();
         lines
@@ -1747,6 +1798,8 @@ mod tests {
             cursor: None,
             lost: false,
             grab: false,
+            video: None,
+            video_frames: 0,
         }
     }
 

@@ -25,7 +25,9 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use serde::{Deserialize, Serialize};
 use smithay::reexports::calloop::{RegistrationToken, channel};
-use tileception_handoff::{DEFAULT_PORT, Event, Held, Message, PeerId, Service, Settings, Source};
+use tileception_handoff::{
+    DEFAULT_PORT, Event, Features, Held, Message, PeerId, Service, Settings, Source, video::codec::Codec,
+};
 use zeroize::Zeroizing;
 
 pub use clipboard::RemoteClip;
@@ -128,6 +130,8 @@ pub(crate) enum Link {
 pub(crate) struct Peer {
     pub name: String,
     pub link: Link,
+    /// What it said it can do beyond the protocol's basics.
+    pub features: Features,
 }
 
 #[derive(Default)]
@@ -160,6 +164,9 @@ pub struct Handoff {
     pub(crate) edges: edges::Edges,
     /// The keyboard layout each machine types with.
     pub(crate) layouts: keymap::Layouts,
+    /// The video codec, where its library is installed: None means windows
+    /// go and come as tiles only.
+    pub(crate) codec: Option<Codec>,
 }
 
 impl Handoff {
@@ -169,6 +176,12 @@ impl Handoff {
 
     pub(crate) fn messenger(&self) -> Option<tileception_handoff::Messenger> {
         self.service.as_ref().map(Service::messenger)
+    }
+
+    /// The codec for sending video to `peer`, when both machines have it.
+    pub(crate) fn video_with(&self, peer: PeerId) -> Option<Codec> {
+        let theirs = self.peers.get(&peer).is_some_and(|entry| entry.features.has(Features::VIDEO));
+        self.codec.clone().filter(|_| theirs)
     }
 
     /// The edge where the pointer may cross to this machine, when it may.
@@ -343,6 +356,17 @@ impl Tileception {
             Err(error) => return tracing::error!("handoff: {error}"),
         };
         let sender = Mutex::new(sender);
+        self.handoff.codec = match Codec::load() {
+            Ok(codec) => {
+                tracing::info!("handoff: video goes through OpenH264 {}", codec.version());
+                Some(codec)
+            }
+            Err(error) => {
+                tracing::info!("handoff: windows are shared without video compression: {error}");
+                None
+            }
+        };
+        let features = if self.handoff.codec.is_some() { Features::VIDEO } else { Features::default() };
         let settings = Settings {
             name: config.name.unwrap_or_else(host_name),
             passphrase: Zeroizing::new(passphrase),
@@ -350,7 +374,7 @@ impl Tileception {
             peers: config.peers,
             discovery: config.discovery,
             machine: Some(machine_id(config.port)),
-            features: tileception_handoff::Features::default(),
+            features,
         };
         let started = Service::start(settings, move |event| {
             let _ = sender.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(event);
@@ -390,6 +414,7 @@ impl Tileception {
         self.handoff.peers.clear();
         self.handoff.prompt = prompt::Prompt::default();
         self.handoff.service = None;
+        self.handoff.codec = None;
         if let Some(token) = self.handoff.token.take() {
             self.loop_handle.remove(token);
         }
@@ -416,15 +441,19 @@ impl Tileception {
                     self.notify_locally(&summary, &body, Urgency::Normal);
                 }
             }
-            Event::Connected { peer, name, .. } => {
+            Event::Connected { peer, name, features, .. } => {
                 self.handoff.incompatible.remove(&name);
                 // A new connection is told everything again.
                 self.handoff.edges.forget(peer);
                 self.keymap_peer_gone(peer);
                 // A new connection asks again, unless this user said no.
-                let entry =
-                    self.handoff.peers.entry(peer).or_insert(Peer { name: name.clone(), link: Link::Dismissed });
+                let entry = self.handoff.peers.entry(peer).or_insert(Peer {
+                    name: name.clone(),
+                    link: Link::Dismissed,
+                    features,
+                });
                 entry.name = name;
+                entry.features = features;
                 if entry.link != Link::Dismissed || !self.handoff.prompt.dismissed.contains(&peer) {
                     entry.link = Link::Asking { ours: None, theirs: false };
                 }
@@ -726,6 +755,10 @@ impl Tileception {
         if let Some(service) = &self.handoff.service {
             status.push_str(&format!("listening on port {}\n", service.port()));
         }
+        match &self.handoff.codec {
+            Some(codec) => status.push_str(&format!("video: OpenH264 {}\n", codec.version())),
+            None => status.push_str("video: off (libopenh264 was not found), windows are shared as tiles\n"),
+        }
         for (peer, entry) in &self.handoff.peers {
             let state = match &entry.link {
                 Link::Asking { ours: None, .. } => "asking".to_string(),
@@ -745,7 +778,8 @@ impl Tileception {
                 Link::Dismissed => "dismissed".to_string(),
             };
             let input = if self.handoff.forwarding == Some(*peer) { ", has this machine's input" } else { "" };
-            status.push_str(&format!("{} {peer:016x} {state}{input}\n", entry.name));
+            let video = if entry.features.has(Features::VIDEO) { "" } else { ", takes no video" };
+            status.push_str(&format!("{} {peer:016x} {state}{input}{video}\n", entry.name));
         }
         for (name, protocol) in &self.handoff.incompatible {
             status.push_str(&format!(
