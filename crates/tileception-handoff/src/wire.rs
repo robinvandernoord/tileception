@@ -72,6 +72,48 @@ pub struct Picture {
     pub last: bool,
 }
 
+/// What a machine can do beyond what every machine of this `PROTOCOL` does,
+/// one bit each. It follows the hello, where machines from before it read
+/// nothing, so they keep working and are taken to have none. Anything that
+/// depends on a feature is sent only to machines that said they have it.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Features(pub u32);
+
+impl Features {
+    /// Reads H.264 for the part of a window that plays video
+    /// (`WindowVideo`), and asks for a key frame with `WindowVideoLost`.
+    pub const VIDEO: Features = Features(1);
+
+    pub fn has(self, feature: Features) -> bool {
+        self.0 & feature.0 == feature.0
+    }
+
+    #[must_use]
+    pub fn with(self, feature: Features) -> Features {
+        Features(self.0 | feature.0)
+    }
+}
+
+/// Part of one H.264 frame for the area of a window's picture that plays
+/// video. The parts of a frame come in order, before the tiles of the same
+/// picture, whose last message shows both.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct VideoPart {
+    pub window: u64,
+    /// The whole picture, in pixels, as in `Picture`.
+    pub width: u32,
+    pub height: u32,
+    /// Where in the picture the frame goes. Its edges are even.
+    pub area: Area,
+    /// The frame is a key frame: decoding starts afresh with it.
+    pub start: bool,
+    /// Which part of the frame this is, from 0.
+    pub index: u32,
+    /// The frame is complete with this part.
+    pub last: bool,
+    pub data: Vec<u8>,
+}
+
 /// Everything the compositor sends and receives. Pointer positions crossing
 /// an edge are fractions along that edge, so screens need not match in size.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -311,6 +353,13 @@ pub enum Message {
     /// The keyboard layout the sender's keys (`Key`, `WindowKey`) are typed
     /// with from now on.
     Keymap(Keymap),
+    /// Only to machines with `Features::VIDEO`.
+    WindowVideo(VideoPart),
+    /// A video frame of the window could not be shown: the next one has to
+    /// be a key frame. Only from machines with `Features::VIDEO`.
+    WindowVideoLost {
+        window: u64,
+    },
 }
 
 /// A keyboard layout, by xkb's names, and which of its layouts is active
@@ -416,6 +465,21 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Frame, postcard::Error> {
     postcard::from_bytes(bytes)
 }
 
+/// A hello with this machine's features after it.
+pub(crate) fn encode_hello(hello: &Frame, features: Features) -> Result<Vec<u8>, postcard::Error> {
+    let mut bytes = encode(hello)?;
+    bytes.extend(postcard::to_stdvec(&features)?);
+    Ok(bytes)
+}
+
+/// A received hello and the features after it: none from a machine that
+/// sends no features.
+pub(crate) fn decode_hello(bytes: &[u8]) -> Result<(Frame, Features), postcard::Error> {
+    let (frame, rest) = postcard::take_from_bytes::<Frame>(bytes)?;
+    let features = if rest.is_empty() { Features::default() } else { postcard::from_bytes(rest).unwrap_or_default() };
+    Ok((frame, features))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,6 +529,54 @@ mod tests {
         };
         let bytes = encode(&Frame::App(Message::WindowPicture(picture))).expect("encodes");
         assert!(bytes.len() + crate::secure::TAG <= crate::secure::MAX_MESSAGE);
+    }
+
+    #[test]
+    fn a_full_video_part_fits_one_noise_message() {
+        let part = VideoPart {
+            window: u64::MAX,
+            width: u32::MAX,
+            height: u32::MAX,
+            area: Area { left: u32::MAX, top: u32::MAX, width: u32::MAX, height: u32::MAX },
+            start: true,
+            index: u32::MAX,
+            last: true,
+            data: vec![0xff; PICTURE_BUDGET],
+        };
+        let frame = Frame::App(Message::WindowVideo(part));
+        let bytes = encode(&frame).expect("encodes");
+        assert!(bytes.len() + crate::secure::TAG <= crate::secure::MAX_MESSAGE);
+        assert_eq!(decode(&bytes).expect("decodes"), frame);
+    }
+
+    #[test]
+    fn features_follow_the_hello_where_older_machines_do_not_look() {
+        let hello = Frame::Hello { protocol: PROTOCOL, machine: 7, name: "desk".into() };
+        let bytes = encode_hello(&hello, Features::VIDEO).expect("encodes");
+        // A machine from before features reads the hello it always did.
+        assert_eq!(decode(&bytes).expect("decodes"), hello);
+        assert_eq!(decode_hello(&bytes).expect("decodes"), (hello.clone(), Features::VIDEO));
+        // And its own hello, with nothing after it, says it has none.
+        let old = encode(&hello).expect("encodes");
+        assert_eq!(decode_hello(&old).expect("decodes"), (hello, Features::default()));
+    }
+
+    #[test]
+    fn features_not_known_yet_are_carried_and_ignored() {
+        let later = Features(0b1010).with(Features::VIDEO);
+        assert!(later.has(Features::VIDEO));
+        assert!(!Features(0b1010).has(Features::VIDEO));
+        assert!(!Features::default().has(Features::VIDEO));
+    }
+
+    #[test]
+    fn the_messages_older_machines_know_keep_their_numbers() {
+        // New messages go at the end: an older machine of this protocol
+        // must read everything it is sent as before.
+        let keymap = encode(&Frame::App(Message::Keymap(Keymap::default()))).expect("encodes");
+        let lost = encode(&Frame::App(Message::WindowVideoLost { window: 0 })).expect("encodes");
+        assert_eq!(keymap[..2], [2, 44]);
+        assert_eq!(lost[..2], [2, 46]);
     }
 
     #[test]

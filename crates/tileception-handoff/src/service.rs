@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     secure,
-    wire::{Frame, Message, PROTOCOL},
+    wire::{self, Features, Frame, Message, PROTOCOL},
 };
 
 pub type PeerId = u64;
@@ -53,6 +53,8 @@ pub struct Settings {
     /// This machine's id, kept between runs so others recognise it after a
     /// restart; a fresh one when not given.
     pub machine: Option<PeerId>,
+    /// What this machine can do beyond the protocol's basics.
+    pub features: Features,
 }
 
 #[derive(Debug)]
@@ -62,6 +64,8 @@ pub enum Event {
         peer: PeerId,
         name: String,
         address: SocketAddr,
+        /// What it said it can do; nothing for a machine that does not say.
+        features: Features,
     },
     Received {
         peer: PeerId,
@@ -94,6 +98,7 @@ struct Shared {
     machine: PeerId,
     name: String,
     passphrase: Zeroizing<String>,
+    features: Features,
     port: u16,
     notify: Notify,
     stopping: AtomicBool,
@@ -168,7 +173,7 @@ impl Queue {
 
 impl Outbox {
     fn push(&self, frame: Frame, bulk: bool) -> bool {
-        let picture = matches!(&frame, Frame::App(Message::WindowPicture(_)));
+        let picture = matches!(&frame, Frame::App(Message::WindowPicture(_) | Message::WindowVideo(_)));
         let Ok(bytes) = crate::wire::encode(&frame) else { return false };
         drop(frame);
         if bytes.len() + secure::TAG > secure::MAX_MESSAGE {
@@ -266,6 +271,7 @@ impl Service {
             machine: settings.machine.unwrap_or_else(random_id),
             name: settings.name,
             passphrase: settings.passphrase,
+            features: settings.features,
             port,
             notify: Box::new(notify),
             stopping: AtomicBool::new(false),
@@ -506,10 +512,11 @@ impl Shared {
         stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let mut transport = secure::handshake(&mut stream, &self.passphrase, initiator)?;
         let hello = Frame::Hello { protocol: PROTOCOL, machine: self.machine, name: self.name.clone() };
-        secure::write_frame(&mut stream, &secure::seal(&mut transport, &hello)?)?;
-        let Frame::Hello { protocol, machine: peer, name } =
-            secure::open(&mut transport, &secure::read_frame(&mut stream)?)?
-        else {
+        let hello = wire::encode_hello(&hello, self.features).map_err(io::Error::other)?;
+        secure::write_frame(&mut stream, &secure::seal_bytes(&mut transport, &hello)?)?;
+        let answer = secure::open_bytes(&mut transport, &secure::read_frame(&mut stream)?)?;
+        let answer = wire::decode_hello(&answer).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let (Frame::Hello { protocol, machine: peer, name }, features) = answer else {
             return Err(secure::Error::Refused);
         };
         if protocol != PROTOCOL {
@@ -559,7 +566,7 @@ impl Shared {
         }
         if fresh {
             tracing::info!("handoff: connected to {name} at {address}");
-            (self.notify)(Event::Connected { peer, name, address });
+            (self.notify)(Event::Connected { peer, name, address, features });
         }
         let shared = self.clone();
         spawn("tileception-handoff-read", move || shared.read_loop(stream, &transport, peer, serial))?;
@@ -698,6 +705,7 @@ mod tests {
             peers,
             discovery: false,
             machine: None,
+            features: Features::default(),
         }
     }
 

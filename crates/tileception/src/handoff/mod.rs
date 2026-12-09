@@ -350,6 +350,7 @@ impl Tileception {
             peers: config.peers,
             discovery: config.discovery,
             machine: Some(machine_id(config.port)),
+            features: tileception_handoff::Features::default(),
         };
         let started = Service::start(settings, move |event| {
             let _ = sender.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(event);

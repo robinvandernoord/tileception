@@ -166,16 +166,25 @@ pub struct Canvas {
 }
 
 impl Canvas {
+    /// Makes the picture this size, starting afresh when it was another.
+    /// False for a size no picture has.
+    pub fn fit(&mut self, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 || width > LARGEST || height > LARGEST {
+            return false;
+        }
+        if (width, height) != (self.width, self.height) {
+            self.width = width;
+            self.height = height;
+            self.pixels = vec![0; width as usize * height as usize * 4];
+        }
+        true
+    }
+
     /// Paints one message's tiles, starting afresh when the size changed.
     /// False when the message does not make sense; nothing is painted then.
     pub fn paint(&mut self, picture: &Picture) -> bool {
-        if picture.width == 0 || picture.height == 0 || picture.width > LARGEST || picture.height > LARGEST {
+        if !self.fit(picture.width, picture.height) {
             return false;
-        }
-        if (picture.width, picture.height) != (self.width, self.height) {
-            self.width = picture.width;
-            self.height = picture.height;
-            self.pixels = vec![0; picture.width as usize * picture.height as usize * 4];
         }
         let fits = |tile: &Tile| {
             tile.left.checked_add(tile.width).is_some_and(|right| right <= self.width)
