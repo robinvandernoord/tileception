@@ -575,7 +575,9 @@ pub fn describe(problems: &[Problem]) -> String {
 
 /// A copy of the last `config.toml` that loaded without problems, used at
 /// startup when the file is not TOML at all. The files that override it are
-/// read as they are then.
+/// read as they are then. It never holds a secret setting (`SECRETS`): the
+/// Wizard's agent may read the state directory, and a secret from it would
+/// come back after it was taken out of the files.
 fn last_good_path() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -584,22 +586,36 @@ fn last_good_path() -> PathBuf {
 }
 
 fn remember_good(text: &str) {
+    keep_good(&last_good_path(), &crate::config_layers::hide_secrets(text));
+}
+
+/// Takes the secret settings out of a copy kept by an earlier version.
+fn scrub_last_good(path: &Path) {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        let scrubbed = crate::config_layers::hide_secrets(&text);
+        if scrubbed != text {
+            keep_good(path, &scrubbed);
+            tracing::info!("config: took the secret settings out of {}", path.display());
+        }
+    }
+}
+
+fn keep_good(path: &Path, text: &str) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let path = last_good_path();
-    if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+    if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
         return;
     }
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    // The config can hold passphrases and tokens.
+    // The config can hold tokens in addresses.
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(&path)
+        .open(path)
         .and_then(|mut file| file.write_all(text.as_bytes()));
     if let Err(error) = written {
         tracing::warn!("could not keep a copy of the config in {}: {error}", path.display());
@@ -616,22 +632,32 @@ pub fn path() -> PathBuf {
 
 /// The files as one config, with what was left out of them (an upper file
 /// that is not TOML, and each setting that is wrong) and their combined text.
+/// No message quotes a value from the secrets file or a secret setting.
 fn parse_files(files: &Files, shared: &str) -> Result<(Config, Vec<Problem>, String), String> {
     let combined = files.combine(shared)?;
-    let (config, mistakes) = Config::parse_lenient(&combined.text)?;
+    let redactor = &combined.redactor;
+    let (config, mistakes) = Config::parse_lenient(&combined.text).map_err(|error| redactor.apply(&error))?;
     let mut problems: Vec<Problem> = combined
         .problems
         .into_iter()
         .map(|(path, message)| Problem { path: path.display().to_string(), message })
         .collect();
     problems.extend(mistakes);
+    for problem in &mut problems {
+        problem.message = redactor.apply(&problem.message);
+    }
     Ok((config, problems, combined.text))
 }
 
 /// Reads the config files, writing the defaults to `config.toml` first if it
 /// is missing.
 pub fn load(files: &Files) -> Config {
+    load_with(files, &last_good_path())
+}
+
+fn load_with(files: &Files, last_good: &Path) -> Config {
     let path = &files.shared;
+    scrub_last_good(last_good);
     if !path.exists() {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -656,7 +682,7 @@ pub fn load(files: &Files) -> Config {
     match parse_files(files, &text) {
         Ok((config, problems, _)) => {
             if problems.is_empty() {
-                remember_good(&text);
+                keep_good(last_good, &crate::config_layers::hide_secrets(&text));
             }
             for problem in &problems {
                 tracing::warn!("config {}: left out {problem}", path.display());
@@ -665,10 +691,11 @@ pub fn load(files: &Files) -> Config {
         }
         Err(error) => {
             tracing::error!("config {}: {error}", path.display());
-            let last_good = last_good_path();
-            match std::fs::read_to_string(&last_good)
+            // Without secrets even if it could not be scrubbed: they come
+            // from the secrets file alone.
+            match std::fs::read_to_string(last_good)
                 .map_err(|error| error.to_string())
-                .and_then(|text| parse_files(files, &text))
+                .and_then(|text| parse_files(files, &crate::config_layers::hide_secrets(&text)))
             {
                 Ok((config, _, _)) => {
                     tracing::warn!("config: using the last one that loaded, kept in {}", last_good.display());
@@ -977,6 +1004,65 @@ mod tests {
         assert_eq!(problems[0].path, files.host.display().to_string());
         // A config.toml that is not TOML is still an error.
         assert!(parse_files(&files, "[general\n").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_last_good_copy_never_brings_a_secret_back() {
+        let root = std::env::temp_dir().join(format!("tileception-config-last-good-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = Files {
+            shared: root.join("config.toml"),
+            host: root.join("hosts/desk.toml"),
+            secret: root.join("private/secrets.toml"),
+        };
+        let last_good = root.join("state/config.last-good.toml");
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        // Kept by an earlier version, passphrase and all.
+        std::fs::write(&last_good, "[general]\ngap = 7\n\n[handoff]\npassphrase = \"stale words here\"\n").unwrap();
+        // The first start of this version, with a config.toml that is not
+        // TOML: the passphrase in it cannot be moved.
+        std::fs::write(&files.shared, "[general\n[handoff]\npassphrase = \"current words here\"\n").unwrap();
+        let config = load_with(&files, &last_good);
+        assert_eq!(config.world_settings().gap, 7.0, "the copy is used");
+        assert_eq!(config.file.handoff.passphrase, None, "without the secret it held");
+        let kept = std::fs::read_to_string(&last_good).unwrap();
+        assert!(!kept.contains("words") && kept.contains("gap = 7"), "scrubbed: {kept}");
+
+        // A config.toml that loads is kept without its secrets, which
+        // still load from where they are.
+        std::fs::write(&files.shared, "[general]\ngap = 5\n\n[handoff]\npassphrase = \"current words here\"\n")
+            .unwrap();
+        let config = load_with(&files, &last_good);
+        assert_eq!(config.file.handoff.passphrase.as_deref(), Some("current words here"));
+        let kept = std::fs::read_to_string(&last_good).unwrap();
+        assert_eq!(kept, "[general]\ngap = 5\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_message_about_the_files_quotes_the_secrets_file() {
+        let root = std::env::temp_dir().join(format!("tileception-config-redact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = Files {
+            shared: root.join("config.toml"),
+            host: root.join("hosts/desk.toml"),
+            secret: root.join("private/secrets.toml"),
+        };
+        std::fs::create_dir_all(root.join("private")).unwrap();
+        std::fs::write(&files.shared, "[general]\ngap = 4\n").unwrap();
+        // A token moved into the secrets file by hand, under a setting that
+        // takes a number.
+        std::fs::write(&files.secret, "[general]\ngap = \"token-in-a-wrong-place\"\n").unwrap();
+        let (config, problems, _) = parse_files(&files, "[general]\ngap = 4\n").unwrap();
+        assert_eq!(config.world_settings().gap, crate::config::Config::default_config().world_settings().gap);
+        let said = describe(&problems);
+        assert!(said.contains("general.gap") && !said.contains("token"), "{said}");
+        // Not TOML at all: where, only.
+        std::fs::write(&files.secret, "[handoff]\npassphrase = \"private words here\" stray\n").unwrap();
+        let (_, problems, _) = parse_files(&files, "[general]\ngap = 4\n").unwrap();
+        let said = describe(&problems);
+        assert!(said.contains("line 2") && !said.contains("words"), "{said}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

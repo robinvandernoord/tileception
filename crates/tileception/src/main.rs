@@ -346,13 +346,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let config_files = config_layers::Files::standard();
-    // Likewise the handoff passphrase, out of config.toml itself.
-    let moved = config_files.move_passphrase();
-    if let Some(line) = moved.describe(&config_files) {
+    // Likewise the secret settings, such as the handoff passphrase, out of
+    // config.toml and the host file.
+    for (from, setting, moved) in config_files.move_secrets() {
+        let Some(line) = moved.describe(&setting, config_files.path(from), &config_files.secret) else { continue };
         if moved.needs_attention() {
-            tracing::warn!("handoff: {line}");
+            tracing::warn!("config: {line}");
         } else {
-            tracing::info!("handoff: {line}");
+            tracing::info!("config: {line}");
         }
     }
     let config = config::load(&config_files);

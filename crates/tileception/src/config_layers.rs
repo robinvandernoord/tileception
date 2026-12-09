@@ -23,7 +23,7 @@ use toml_edit::{DocumentMut, Item, Key};
 use crate::config_edit::{keep_place, table};
 
 /// One of the files the configuration is read from, lowest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Layer {
     Shared,
     Host,
@@ -53,6 +53,8 @@ pub struct Combined {
     pub text: String,
     /// The file and what is wrong with it.
     pub problems: Vec<(PathBuf, String)>,
+    /// For messages about `text`, which holds the secrets.
+    pub redactor: Redactor,
 }
 
 /// A setting: its section and name, or a top-level item that is not a
@@ -71,14 +73,183 @@ const SECRET_HEADER: &str = "\
 # sync this file as it is.
 ";
 
+/// The secret settings, as `(section, name)`. Each one is written to the
+/// secrets file alone, whichever file or flag a change names; is moved there
+/// from `config.toml` and the host file at startup (`Files::move_secrets`);
+/// is left out of the last-good copy of `config.toml` and of the text
+/// Settings' editors show; and its value is never quoted in an error. A
+/// setting added here gets all of that.
+pub const SECRETS: [(&str, &str); 1] = [("handoff", "passphrase")];
+
+/// Whether `section.name` is one of `SECRETS`.
+pub fn is_secret(section: &str, name: Option<&str>) -> bool {
+    name.is_some_and(|name| SECRETS.contains(&(section, name)))
+}
+
 /// The file Tileception writes a setting to when no file has it yet.
 /// Screens and touchscreens are this computer's hardware, as are the name
 /// it shows to other computers and the addresses it finds them at.
 pub fn home_layer(section: &str, name: Option<&str>) -> Layer {
+    if is_secret(section, name) {
+        return Layer::Secret;
+    }
     match (section, name) {
         ("outputs" | "touchscreens", _) | ("handoff", Some("name" | "peers")) => Layer::Host,
-        ("handoff", Some("passphrase")) => Layer::Secret,
         _ => Layer::Shared,
+    }
+}
+
+/// Takes the secret settings out of a document, and a section they leave
+/// empty unless a comment is on it. Returns whether there were any.
+pub fn remove_secrets(doc: &mut DocumentMut) -> bool {
+    let mut removed = false;
+    for (section, name) in SECRETS {
+        let setting: Setting = (section.into(), Some(name.into()));
+        if item(doc, &setting).is_some() {
+            remove_setting(doc, &setting);
+            removed = true;
+        }
+    }
+    removed
+}
+
+/// A setting's value without its comments, to compare.
+fn bare(item: &Item) -> String {
+    match item.as_value() {
+        Some(value) => value.clone().decorated("", "").to_string(),
+        None => item.to_string(),
+    }
+}
+
+/// A config text without its secret settings, for showing or keeping it
+/// somewhere less private. A text that is not TOML is returned as it is:
+/// it is a file as written, with nothing laid over it.
+pub fn hide_secrets(text: &str) -> String {
+    match text.parse::<DocumentMut>() {
+        Ok(mut doc) => {
+            if remove_secrets(&mut doc) {
+                doc.to_string()
+            } else {
+                text.to_string()
+            }
+        }
+        Err(_) => text.to_string(),
+    }
+}
+
+/// `edited`, a text `hide_secrets` was shown, with the secret settings of
+/// `from` put back where it has none of its own.
+pub fn restore_secrets(edited: &str, from: &str) -> String {
+    let (Ok(mut doc), Ok(from)) = (edited.parse::<DocumentMut>(), from.parse::<DocumentMut>()) else {
+        return edited.to_string();
+    };
+    let mut restored = false;
+    for (section, name) in SECRETS {
+        let setting: Setting = (section.into(), Some(name.into()));
+        if item(&doc, &setting).is_some() {
+            continue;
+        }
+        if let Some(found) = item(&from, &setting).cloned() {
+            let mut found = found;
+            place_at_end(&mut found);
+            restored |= put(&mut doc, &setting, key(&from, &setting), found).is_ok();
+        }
+    }
+    if restored { doc.to_string() } else { edited.to_string() }
+}
+
+/// Says where a text is not TOML. The line itself is shown, as the parser
+/// gives it, unless `private` (the secrets file) or the line names a
+/// secret setting: then only where.
+fn syntax_error(text: &str, error: &toml_edit::TomlError, private: bool) -> String {
+    let start = error.span().map_or(0, |span| span.start.min(text.len()));
+    let line_start = text[..start].rfind('\n').map_or(0, |offset| offset + 1);
+    let line_end = text[start..].find('\n').map_or(text.len(), |offset| start + offset);
+    let line = &text[line_start..line_end];
+    let names_secret = SECRETS.iter().any(|(_, name)| line.contains(name));
+    if !private && !names_secret {
+        return error.to_string();
+    }
+    let number = text[..start].matches('\n').count() + 1;
+    let column = text[line_start..start].chars().count() + 1;
+    format!("not valid TOML at line {number}, column {column} (the line is not shown, as it may hold a secret)")
+}
+
+/// Hides what the secrets file holds from a message about the files: its
+/// text values, and any other value long enough to be a secret, such as a
+/// number used as a passphrase.
+#[derive(Clone, Default)]
+pub struct Redactor {
+    hidden: Vec<String>,
+}
+
+impl std::fmt::Debug for Redactor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Redactor({} values)", self.hidden.len())
+    }
+}
+
+impl Redactor {
+    /// What to hide: every value in the secrets file, and the secret
+    /// settings of the other files.
+    fn new(docs: [&DocumentMut; 3]) -> Redactor {
+        fn collect(value: &toml_edit::Value, hidden: &mut Vec<String>) {
+            match value {
+                toml_edit::Value::String(text) => hidden.push(text.value().clone()),
+                toml_edit::Value::Array(items) => items.iter().for_each(|item| collect(item, hidden)),
+                toml_edit::Value::InlineTable(table) => table.iter().for_each(|(_, item)| collect(item, hidden)),
+                toml_edit::Value::Boolean(_) => {}
+                other => {
+                    let shown = other.clone().decorated("", "").to_string();
+                    if shown.len() >= 4 {
+                        hidden.push(shown);
+                    }
+                }
+            }
+        }
+        fn walk(item: &Item, hidden: &mut Vec<String>) {
+            match item {
+                Item::Value(value) => collect(value, hidden),
+                Item::Table(table) => table.iter().for_each(|(_, item)| walk(item, hidden)),
+                Item::ArrayOfTables(tables) => {
+                    tables.iter().for_each(|table| table.iter().for_each(|(_, item)| walk(item, hidden)));
+                }
+                Item::None => {}
+            }
+        }
+        let [shared, host, secret] = docs;
+        let mut hidden = Vec::new();
+        walk(secret.as_item(), &mut hidden);
+        for doc in [shared, host] {
+            for (section, name) in SECRETS {
+                if let Some(item) = item(doc, &(section.into(), Some(name.into()))) {
+                    walk(item, &mut hidden);
+                }
+            }
+        }
+        hidden.retain(|text| !text.is_empty());
+        // The longest first, so that a value inside another goes with it.
+        hidden.sort_by_key(|text| std::cmp::Reverse(text.len()));
+        hidden.dedup();
+        Redactor { hidden }
+    }
+
+    pub fn apply(&self, message: &str) -> String {
+        let mut message = message.to_string();
+        for text in &self.hidden {
+            message = message.replace(text.as_str(), "(hidden)");
+        }
+        message
+    }
+}
+
+/// Checks a combined configuration as loading does, naming each setting
+/// that is wrong rather than quoting lines of a text no file has.
+fn validate(text: &str, redactor: &Redactor) -> Result<(), String> {
+    match crate::config::Config::parse_lenient(text) {
+        Ok((_, problems)) if problems.is_empty() => Ok(()),
+        Ok((_, problems)) => Err(redactor.apply(&crate::config::describe(&problems))),
+        Err(error) => Err(redactor.apply(&error)),
     }
 }
 
@@ -149,21 +320,43 @@ impl Files {
 
     /// `shared_text` with the host and secrets files laid over it.
     pub fn combine(&self, shared_text: &str) -> Result<Combined, String> {
+        // Parsed even when nothing is laid over it, so that a line with a
+        // secret in it is never quoted.
+        let shared = parse(shared_text)?;
         let mut problems = Vec::new();
-        let mut upper = |path: &Path| match read_upper(path) {
+        let mut upper = |layer: Layer| match read_upper(self.path(layer), layer == Layer::Secret) {
             Ok(doc) => doc,
             Err(error) => {
-                problems.push((path.to_path_buf(), error));
+                problems.push((self.path(layer).to_path_buf(), error));
                 DocumentMut::new()
             }
         };
-        let (host, secret) = (upper(&self.host), upper(&self.secret));
-        if host.is_empty() && secret.is_empty() {
-            // Nothing to lay over it: the file exactly as it is written.
-            return Ok(Combined { text: shared_text.to_string(), problems });
+        let mut docs = Docs { host: upper(Layer::Host), secret: upper(Layer::Secret), shared };
+        let redactor = Redactor::new([&docs.shared, &docs.host, &docs.secret]);
+        let mut changed = false;
+        for layer in [Layer::Shared, Layer::Host, Layer::Secret] {
+            for (section, name) in SECRETS {
+                let setting: Setting = (section.into(), Some(name.into()));
+                let doc = docs.layer_mut(layer);
+                if item(doc, &setting).is_some_and(|found| found.as_str().is_none()) {
+                    remove(doc, &setting);
+                    changed = true;
+                    problems.push((
+                        self.path(layer).to_path_buf(),
+                        format!("{section}.{name}: left out, it must be text (the value is not shown)"),
+                    ));
+                }
+            }
         }
-        let shared = parse(shared_text)?;
-        Ok(Combined { text: Docs { shared, host, secret }.combined().to_string(), problems })
+        let (combined, mixed) = docs.merge();
+        problems.extend(mixed.into_iter().map(|(layer, message)| (self.path(layer).to_path_buf(), message)));
+        let text = if docs.host.is_empty() && docs.secret.is_empty() && !changed {
+            // Nothing laid over it: the file exactly as it is written.
+            shared_text.to_string()
+        } else {
+            combined.to_string()
+        };
+        Ok(Combined { text, problems, redactor })
     }
 
     /// The three files as they are; an upper file that is not TOML is an
@@ -180,7 +373,7 @@ impl Files {
 
     fn read_upper(&self, layer: Layer) -> Result<DocumentMut, String> {
         let path = self.path(layer);
-        read_upper(path).map_err(|error| format!("{}: {error}", path.display()))
+        read_upper(path, layer == Layer::Secret).map_err(|error| format!("{}: {error}", path.display()))
     }
 
     /// The configuration in effect as one document.
@@ -198,8 +391,22 @@ impl Files {
         };
         // When another of the files is broken, this one is checked alone.
         let mut docs = self.read_docs().unwrap_or_default();
-        *docs.layer_mut(layer) = parse(content)?;
-        crate::config::Config::parse(&docs.combined().to_string()).map(|_| ())
+        let new = if layer == Layer::Secret { parse_private(content)? } else { parse(content)? };
+        if layer != Layer::Secret {
+            // A secret goes to the secrets file alone: one that is new or
+            // changed here is refused, one the file already had is left
+            // for the move at startup.
+            for (section, name) in SECRETS {
+                let setting: Setting = (section.into(), Some(name.into()));
+                let value = |doc: &DocumentMut| item(doc, &setting).map(bare);
+                if value(&new).is_some() && value(&new) != value(docs.layer(layer)) {
+                    return Err(secret_elsewhere(section, name, &self.secret));
+                }
+            }
+        }
+        *docs.layer_mut(layer) = new;
+        let redactor = Redactor::new([&docs.shared, &docs.host, &docs.secret]);
+        validate(&docs.combined().to_string(), &redactor)
     }
 
     /// Writes a changed document: each setting goes back into the file it
@@ -208,26 +415,42 @@ impl Files {
     /// the upper ones first. Nothing is written when the result would not
     /// load.
     pub fn write(&self, after: &DocumentMut) -> Result<(), String> {
-        crate::config::Config::parse(&after.to_string())
-            .map_err(|error| format!("not changed, the result would be invalid: {error}"))?;
+        let invalid = |error: String| format!("not changed, the result would be invalid: {error}");
         let shared_text = match std::fs::read_to_string(&self.shared) {
             Ok(text) => Some(text),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(format!("{}: {error}", self.shared.display())),
         };
+        let (host, secret) = (self.read_upper(Layer::Host)?, self.read_upper(Layer::Secret)?);
+        let redactor = Redactor::new([after, &host, &secret]);
+        validate(&after.to_string(), &redactor).map_err(invalid)?;
         let Ok(shared) = parse(shared_text.as_deref().unwrap_or(crate::config::DEFAULT)) else {
             // A config.toml that is not TOML is being repaired: `after` is
-            // that file alone, and the other files stay as they are.
-            let docs = Docs {
-                shared: after.clone(),
-                host: self.read_upper(Layer::Host)?,
-                secret: self.read_upper(Layer::Secret)?,
-            };
-            crate::config::Config::parse(&docs.combined().to_string())
-                .map_err(|error| format!("not changed, the result would be invalid: {error}"))?;
-            return write_file(&self.shared, &after.to_string(), false);
+            // that file alone, and the other files stay as they are. A
+            // secret in it goes to the secrets file on the way, as at
+            // startup, unless that file has another one.
+            let mut docs = Docs { shared: after.clone(), host, secret };
+            validate(&docs.combined().to_string(), &redactor).map_err(invalid)?;
+            let mut moved = false;
+            for (section, name) in SECRETS {
+                let setting: Setting = (section.into(), Some(name.into()));
+                let Some(found) = item(&docs.shared, &setting).cloned() else { continue };
+                match item(&docs.secret, &setting) {
+                    Some(kept) if bare(kept) != bare(&found) => continue,
+                    Some(_) => {}
+                    None => {
+                        put(&mut docs.secret, &setting, key(&docs.shared, &setting), found)?;
+                        moved = true;
+                    }
+                }
+                remove_setting(&mut docs.shared, &setting);
+            }
+            if moved {
+                write_file(&self.secret, &with_header(&self.secret, SECRET_HEADER, &docs.secret), true)?;
+            }
+            return write_file(&self.shared, &docs.shared.to_string(), false);
         };
-        let old = Docs { shared, host: self.read_upper(Layer::Host)?, secret: self.read_upper(Layer::Secret)? };
+        let old = Docs { shared, host, secret };
         let new = old.split(after)?;
         // Each setting must come out of the files as the document has it.
         if values(&new.combined()) != values(after) {
@@ -250,7 +473,8 @@ impl Files {
     /// Writes one file's document as it is, for a setting put into a
     /// particular file by hand (`tileception config --host set ...`).
     pub fn write_layer(&self, layer: Layer, docs: &Docs) -> Result<(), String> {
-        crate::config::Config::parse(&docs.combined().to_string())
+        let redactor = Redactor::new([&docs.shared, &docs.host, &docs.secret]);
+        validate(&docs.combined().to_string(), &redactor)
             .map_err(|error| format!("not changed, the result would be invalid: {error}"))?;
         let path = self.path(layer);
         let header = match layer {
@@ -262,99 +486,140 @@ impl Files {
     }
 }
 
-/// What `Files::move_passphrase` did with a handoff passphrase in
-/// `config.toml`.
+/// What `Files::move_secret` did with a secret setting in `config.toml` or
+/// the host file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PassphraseMove {
-    /// `config.toml` has none.
+pub enum SecretMove {
+    /// The file has none.
     Nothing,
-    /// It is in the secrets file now and gone from `config.toml`.
+    /// It is in the secrets file now and gone from the file.
     Moved,
-    /// It is in the secrets file, and `config.toml` still has it, because
-    /// of this: the file is a link, or could not be written.
+    /// It is in the secrets file, and the file still has it, because of
+    /// this: the file is a link, read-only, or could not be written.
     Left(String),
-    /// The secrets file has another one, which is used; `config.toml` is
-    /// left alone.
+    /// The secrets file has another value, which is used; the file is left
+    /// alone.
     Differs,
     /// Nothing changed: a file could not be read or written.
     Failed(String),
 }
 
-impl PassphraseMove {
-    /// One line for the log, when there is something to say.
-    pub fn describe(&self, files: &Files) -> Option<String> {
-        let (shared, secret) = (files.shared.display(), files.secret.display());
+impl SecretMove {
+    /// One line for the log, when there is something to say. Never the
+    /// value.
+    pub fn describe(&self, setting: &str, from: &Path, secret: &Path) -> Option<String> {
+        let (from, secret) = (from.display(), secret.display());
         match self {
-            PassphraseMove::Nothing => None,
-            PassphraseMove::Moved => Some(format!("moved the handoff passphrase from {shared} to {secret}")),
-            PassphraseMove::Left(why) => Some(format!(
-                "the handoff passphrase is kept in {secret}, but is still in {shared} too, because {why}: \
-                 remove the passphrase line there"
+            SecretMove::Nothing => None,
+            SecretMove::Moved => Some(format!("moved {setting} from {from} to {secret}")),
+            SecretMove::Left(why) => Some(format!(
+                "{setting} is kept in {secret}, but is still in {from} too, because {why}: remove it there"
             )),
-            PassphraseMove::Differs => Some(format!(
-                "{shared} and {secret} hold different handoff passphrases; the one in {secret} is used: \
-                 remove the passphrase line from {shared}, or put the right one in {secret}"
+            SecretMove::Differs => Some(format!(
+                "{from} and {secret} hold different values of {setting}; the one in {secret} is used: \
+                 remove it from {from}, or put the right one in {secret}"
             )),
-            PassphraseMove::Failed(error) => Some(format!(
-                "could not move the handoff passphrase from {shared} to {secret} ({error}); it is still used from {shared}"
+            SecretMove::Failed(error) => Some(format!(
+                "could not move {setting} from {from} to {secret} ({error}); it is still used from {from}"
             )),
         }
     }
 
     /// Whether the user has something to do or to know is wrong.
     pub fn needs_attention(&self) -> bool {
-        matches!(self, PassphraseMove::Left(_) | PassphraseMove::Differs | PassphraseMove::Failed(_))
+        matches!(self, SecretMove::Left(_) | SecretMove::Differs | SecretMove::Failed(_))
     }
 }
 
+/// Why a secret is not written to another file than the secrets file.
+fn secret_elsewhere(section: &str, name: &str, secret: &Path) -> String {
+    format!(
+        "{section}.{name} is a secret and is kept only in {}, which is never synced: \
+         set it with `tileception config set {section}.{name} ...` instead",
+        secret.display()
+    )
+}
+
+/// Takes a setting out, and the section it leaves empty unless a comment
+/// is on it.
+fn remove_setting(doc: &mut DocumentMut, setting: &Setting) {
+    remove(doc, setting);
+    let bare = doc.get(&setting.0).and_then(Item::as_table).is_some_and(|table| {
+        table.is_empty()
+            && !table.decor().prefix().and_then(|prefix| prefix.as_str()).is_some_and(|text| text.contains('#'))
+    });
+    if bare {
+        doc.remove(&setting.0);
+    }
+}
+
+/// Whether `path`, or one of the `levels` directories above it, is a link.
+fn linked(path: &Path, levels: usize) -> bool {
+    path.ancestors()
+        .take(levels + 1)
+        .any(|path| std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()))
+}
+
 impl Files {
-    /// Moves a handoff passphrase from `config.toml`, which may be shared
-    /// between computers, to the secrets file. Safe to run at every start:
-    /// the secrets file is written first, and only then is the line taken
-    /// out of `config.toml`, whose other lines and comments stay as they
-    /// are. A passphrase already in the secrets file is never replaced. A
-    /// `config.toml` that is a link is not rewritten, as that would put a
-    /// file in place of the link.
-    pub fn move_passphrase(&self) -> PassphraseMove {
-        const SETTING: (&str, &str) = ("handoff", "passphrase");
-        let Ok(text) = std::fs::read_to_string(&self.shared) else { return PassphraseMove::Nothing };
-        // As written: old names in the file stay until something else changes it.
-        let Ok(mut shared) = text.parse::<DocumentMut>() else { return PassphraseMove::Nothing };
-        let setting: Setting = (SETTING.0.into(), Some(SETTING.1.into()));
-        let Some(found) = item(&shared, &setting).cloned() else { return PassphraseMove::Nothing };
-        let mut secret = match self.read_upper(Layer::Secret) {
-            Ok(secret) => secret,
-            Err(error) => return PassphraseMove::Failed(error),
-        };
-        match item(&secret, &setting) {
-            Some(kept) if kept.as_str() != found.as_str() => return PassphraseMove::Differs,
-            // An earlier move got this far.
-            Some(_) => {}
-            None => {
-                let written = put(&mut secret, &setting, key(&shared, &setting), found)
-                    .and_then(|()| write_file(&self.secret, &with_header(&self.secret, SECRET_HEADER, &secret), true));
-                if let Err(error) = written {
-                    return PassphraseMove::Failed(error);
+    /// Moves every secret setting (`SECRETS`) out of the host file and
+    /// `config.toml`, which may be shared between computers, into the
+    /// secrets file: the host file first, as its value is the one in
+    /// effect. Returns what happened, by file and setting.
+    pub fn move_secrets(&self) -> Vec<(Layer, String, SecretMove)> {
+        let mut moves = Vec::new();
+        for from in [Layer::Host, Layer::Shared] {
+            for (section, name) in SECRETS {
+                let moved = self.move_secret(from, section, name);
+                if moved != SecretMove::Nothing {
+                    moves.push((from, format!("{section}.{name}"), moved));
                 }
             }
         }
-        let linked =
-            |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
-        if linked(&self.shared) || self.shared.parent().is_some_and(linked) {
-            return PassphraseMove::Left("it is a link, perhaps into a folder shared with other computers".into());
+        moves
+    }
+
+    /// Moves one secret setting from `config.toml` or the host file to the
+    /// secrets file. Safe to run at every start: the secrets file is written
+    /// first, and only then is the setting taken out of the file, whose
+    /// other lines and comments stay as they are. A value already in the
+    /// secrets file is never replaced. A file that is a link, or lies in a
+    /// linked directory, is not rewritten, as that would put a file in place
+    /// of the link; nor is one without write permission, which says it is
+    /// not to be changed (whoever runs Tileception, root included).
+    pub fn move_secret(&self, from: Layer, section: &str, name: &str) -> SecretMove {
+        let path = self.path(from);
+        let Ok(text) = std::fs::read_to_string(path) else { return SecretMove::Nothing };
+        // As written: old names in the file stay until something else changes it.
+        let Ok(mut source) = text.parse::<DocumentMut>() else { return SecretMove::Nothing };
+        let setting: Setting = (section.into(), Some(name.into()));
+        let Some(found) = item(&source, &setting).cloned() else { return SecretMove::Nothing };
+        let mut secret = match self.read_upper(Layer::Secret) {
+            Ok(secret) => secret,
+            Err(error) => return SecretMove::Failed(error),
+        };
+        match item(&secret, &setting) {
+            Some(kept) if bare(kept) != bare(&found) => return SecretMove::Differs,
+            // An earlier move got this far.
+            Some(_) => {}
+            None => {
+                let written = put(&mut secret, &setting, key(&source, &setting), found)
+                    .and_then(|()| write_file(&self.secret, &with_header(&self.secret, SECRET_HEADER, &secret), true));
+                if let Err(error) = written {
+                    return SecretMove::Failed(error);
+                }
+            }
         }
-        remove(&mut shared, &setting);
-        // A section left with nothing in it goes, unless a comment is on it.
-        let bare = shared.get(SETTING.0).and_then(Item::as_table).is_some_and(|table| {
-            table.is_empty()
-                && !table.decor().prefix().and_then(|prefix| prefix.as_str()).is_some_and(|text| text.contains('#'))
-        });
-        if bare {
-            shared.remove(SETTING.0);
+        // config.toml and its directory; the host file, hosts/ and that.
+        if linked(path, if from == Layer::Host { 2 } else { 1 }) {
+            return SecretMove::Left("it is a link, perhaps into a folder shared with other computers".into());
         }
-        match write_file(&self.shared, &shared.to_string(), false) {
-            Ok(()) => PassphraseMove::Moved,
-            Err(error) => PassphraseMove::Left(format!("it could not be written ({error})")),
+        if std::fs::metadata(path).is_ok_and(|metadata| metadata.permissions().readonly()) {
+            return SecretMove::Left("it is read-only".into());
+        }
+        remove_setting(&mut source, &setting);
+        match write_file(path, &source.to_string(), false) {
+            Ok(()) => SecretMove::Moved,
+            Err(error) => SecretMove::Left(format!("it could not be written ({error})")),
         }
     }
 }
@@ -379,16 +644,53 @@ impl Docs {
     /// The shared file with the host file and then the secrets file laid
     /// over it, setting by setting.
     pub fn combined(&self) -> DocumentMut {
+        self.merge().0
+    }
+
+    /// `combined`, and where a section is a table in one file and not in
+    /// another (`theme = false` under `[theme] font_size = 15`). The table's
+    /// settings are kept and the other is left out, named with its file:
+    /// one mistake must not cost the valid settings of another file.
+    pub fn merge(&self) -> (DocumentMut, Vec<(Layer, String)>) {
         let mut doc = self.shared.clone();
-        for upper in [&self.host, &self.secret] {
+        let mut problems = Vec::new();
+        // The file each top-level item of `doc` came from.
+        let from = |doc: &DocumentMut, section: &str, below: Layer| {
+            [Layer::Host, Layer::Shared]
+                .into_iter()
+                .filter(|layer| *layer < below)
+                .find(|layer| {
+                    self.layer(*layer)
+                        .get(section)
+                        .is_some_and(|item| item.is_table_like() == doc.get(section).is_some_and(Item::is_table_like))
+                })
+                .unwrap_or(Layer::Shared)
+        };
+        for (upper_layer, upper) in [(Layer::Host, &self.host), (Layer::Secret, &self.secret)] {
             for setting in settings(upper) {
                 let Some(mut item) = item(upper, &setting).cloned() else { continue };
+                let section = setting.0.as_str();
+                let lower_is_table = doc.get(section).map(Item::is_table_like);
+                match (&setting.1, lower_is_table) {
+                    // A setting in a section that is something else below.
+                    (Some(_), Some(false)) => {
+                        let lower = from(&doc, section, upper_layer);
+                        problems.push((lower, format!("{section}: left out, it is not a table")));
+                        doc.remove(section);
+                    }
+                    // Something else over a table of settings below.
+                    (None, Some(true)) if !item.is_table_like() => {
+                        problems.push((upper_layer, format!("{section}: left out, it is not a table")));
+                        continue;
+                    }
+                    _ => {}
+                }
                 place_at_end(&mut item);
-                // A section that is not a table is left for validation to report.
+                // Not expected to fail now: the section is a table or absent.
                 let _ = put(&mut doc, &setting, key(upper, &setting), item);
             }
         }
-        doc
+        (doc, problems)
     }
 
     /// The file that has a setting, highest first.
@@ -418,6 +720,19 @@ impl Docs {
                 remove(&mut new.secret, &setting);
                 continue;
             };
+            if is_secret(&setting.0, setting.1.as_deref()) && excerpt(after, &setting) != excerpt(&before, &setting) {
+                // A secret is written to the secrets file alone, and taken
+                // out of the others, whichever had it.
+                let mut changed = now.clone();
+                match item(&self.secret, &setting) {
+                    Some(old) => keep_place(&mut changed, Some(old)),
+                    None => place_at_end(&mut changed),
+                }
+                put(&mut new.secret, &setting, key(after, &setting), changed)?;
+                remove_setting(&mut new.host, &setting);
+                remove_setting(&mut new.shared, &setting);
+                continue;
+            }
             let upper = match owner {
                 Some(layer @ (Layer::Host | Layer::Secret)) => {
                     if excerpt(after, &setting) != excerpt(&before, &setting) {
@@ -428,10 +743,9 @@ impl Docs {
                     true
                 }
                 // In config.toml or new: a setting of this computer moves
-                // to its file once its value changes. A secret that
-                // config.toml still has stays there: `move_passphrase`
-                // takes it out at startup, and where that could not be
-                // done a change of value should not do it either.
+                // to its file once its value changes. An unchanged secret
+                // that config.toml still has stays there for
+                // `move_secrets` at startup.
                 _ => match home_layer(&setting.0, setting.1.as_deref()) {
                     Layer::Shared => false,
                     Layer::Secret if owner == Some(Layer::Shared) => false,
@@ -480,9 +794,11 @@ fn with_header(path: &Path, header: &str, doc: &DocumentMut) -> String {
     if path.exists() || header.is_empty() { text } else { format!("{header}\n{}", text.trim_start()) }
 }
 
-/// A file above `config.toml`: empty when it is missing.
-fn read_upper(path: &Path) -> Result<DocumentMut, String> {
+/// A file above `config.toml`: empty when it is missing. The secrets file
+/// is `private`: where it is not TOML, its text is never quoted.
+fn read_upper(path: &Path, private: bool) -> Result<DocumentMut, String> {
     match std::fs::read_to_string(path) {
+        Ok(text) if private => parse_private(&text),
         Ok(text) => parse(&text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
         Err(error) => Err(error.to_string()),
@@ -490,8 +806,18 @@ fn read_upper(path: &Path) -> Result<DocumentMut, String> {
 }
 
 /// A config text as a document, with old names given their current ones.
+/// Where it is not TOML, the line is quoted unless it names a secret.
 pub(crate) fn parse(text: &str) -> Result<DocumentMut, String> {
-    let mut doc: DocumentMut = text.parse().map_err(|error| format!("{error}"))?;
+    parse_as(text, false)
+}
+
+/// `parse` for the secrets file: where it is not TOML, only where.
+fn parse_private(text: &str) -> Result<DocumentMut, String> {
+    parse_as(text, true)
+}
+
+fn parse_as(text: &str, private: bool) -> Result<DocumentMut, String> {
+    let mut doc: DocumentMut = text.parse().map_err(|error| syntax_error(text, &error, private))?;
     use_current_names(&mut doc);
     Ok(doc)
 }
@@ -701,6 +1027,14 @@ mod tests {
             self.files.write(&doc)
         }
 
+        fn move_shared(&self) -> SecretMove {
+            self.files.move_secret(Layer::Shared, "handoff", "passphrase")
+        }
+
+        fn describe(&self, result: &SecretMove) -> String {
+            result.describe("handoff.passphrase", &self.files.shared, &self.files.secret).unwrap()
+        }
+
         fn config(&self) -> crate::config::Config {
             let combined = self.files.combine(&self.text(Layer::Shared)).unwrap();
             assert!(combined.problems.is_empty(), "{:?}", combined.problems);
@@ -840,16 +1174,19 @@ mod tests {
             .change(|doc| {
                 doc["theme"]["font_size"] = toml_edit::value(16);
                 doc["theme"]["radius"] = toml_edit::value(5);
-                // Already in config.toml: it stays there until moved by hand.
-                doc["handoff"]["passphrase"] = toml_edit::value("new shared words");
             })
             .unwrap();
         assert_eq!(fixture.text(Layer::Host), "# this laptop\n[theme]\n# small panel\nfont_size = 16\n");
         assert_eq!(
             fixture.text(Layer::Shared),
-            "[theme]\nradius = 5\nfont_size = 13\n\n[handoff]\npassphrase = \"new shared words\"\n"
+            "[theme]\nradius = 5\nfont_size = 13\n\n[handoff]\npassphrase = \"old shared words\"\n",
+            "an unchanged secret is left for the move at startup"
         );
         assert!(!fixture.files.secret.exists());
+        // A secret, though, goes to the secrets file alone once it changes.
+        fixture.change(|doc| doc["handoff"]["passphrase"] = toml_edit::value("new private words")).unwrap();
+        assert_eq!(fixture.text(Layer::Shared), "[theme]\nradius = 5\nfont_size = 13\n");
+        assert!(fixture.text(Layer::Secret).ends_with("[handoff]\npassphrase = \"new private words\"\n"));
 
         // Taken out in the document: out of both files.
         fixture.change(|doc| drop(doc["theme"].as_table_mut().unwrap().remove("font_size"))).unwrap();
@@ -885,10 +1222,10 @@ mod tests {
     #[test]
     fn a_passphrase_in_config_toml_moves_to_the_secrets_file_once() {
         let fixture = Fixture::new("move");
-        assert_eq!(fixture.files.move_passphrase(), PassphraseMove::Nothing, "no config.toml");
+        assert_eq!(fixture.move_shared(), SecretMove::Nothing, "no config.toml");
         let text = "# mine\n[general]\ngap = 4 # tight\n\n[doctor]\n\n# sharing\n[handoff]\nenabled = true\n# three words\npassphrase = \"citizen calzone dazzler\" # ours\nport = 24000\n";
         fixture.write(Layer::Shared, text);
-        assert_eq!(fixture.files.move_passphrase(), PassphraseMove::Moved);
+        assert_eq!(fixture.move_shared(), SecretMove::Moved);
         // Only that line went: comments, order and old names stay.
         assert_eq!(
             fixture.text(Layer::Shared),
@@ -905,11 +1242,11 @@ mod tests {
         let config = fixture.config().file;
         assert_eq!(config.handoff.passphrase.as_deref(), Some("citizen calzone dazzler"));
         assert!(config.handoff.enabled && config.handoff.port == 24000);
-        assert!(PassphraseMove::Moved.describe(&fixture.files).unwrap().contains("moved"));
+        assert!(fixture.describe(&SecretMove::Moved).contains("moved"));
 
         // Again: nothing to do, and nothing changes.
         let (shared, secret) = (fixture.text(Layer::Shared), fixture.text(Layer::Secret));
-        assert_eq!(fixture.files.move_passphrase(), PassphraseMove::Nothing);
+        assert_eq!(fixture.move_shared(), SecretMove::Nothing);
         assert_eq!((fixture.text(Layer::Shared), fixture.text(Layer::Secret)), (shared, secret));
     }
 
@@ -918,7 +1255,7 @@ mod tests {
         let fixture = Fixture::new("move-empty");
         fixture.write(Layer::Shared, "[general]\ngap = 4\n\n[handoff]\npassphrase = \"citizen calzone dazzler\"\n");
         fixture.write(Layer::Secret, "[theme]\nradius = 3\n");
-        assert_eq!(fixture.files.move_passphrase(), PassphraseMove::Moved);
+        assert_eq!(fixture.move_shared(), SecretMove::Moved);
         assert_eq!(fixture.text(Layer::Shared), "[general]\ngap = 4\n");
         // What the secrets file had stays, without a header put on top.
         assert_eq!(
@@ -935,7 +1272,7 @@ mod tests {
         fixture.write(Layer::Shared, "[handoff]\nenabled = true\npassphrase = \"citizen calzone dazzler\"\n");
         let secret = "[handoff]\npassphrase = \"citizen calzone dazzler\"\n";
         fixture.write(Layer::Secret, secret);
-        assert_eq!(fixture.files.move_passphrase(), PassphraseMove::Moved);
+        assert_eq!(fixture.move_shared(), SecretMove::Moved);
         assert_eq!(fixture.text(Layer::Shared), "[handoff]\nenabled = true\n");
         assert_eq!(fixture.text(Layer::Secret), secret);
     }
@@ -947,8 +1284,8 @@ mod tests {
         let secret = "[handoff]\npassphrase = \"this computer's words\"\n";
         fixture.write(Layer::Shared, shared);
         fixture.write(Layer::Secret, secret);
-        let result = fixture.files.move_passphrase();
-        assert_eq!(result, PassphraseMove::Differs);
+        let result = fixture.move_shared();
+        assert_eq!(result, SecretMove::Differs);
         assert!(result.needs_attention());
         assert_eq!((fixture.text(Layer::Shared).as_str(), fixture.text(Layer::Secret).as_str()), (shared, secret));
         assert_eq!(fixture.config().file.handoff.passphrase.as_deref(), Some("this computer's words"));
@@ -963,33 +1300,172 @@ mod tests {
         std::fs::write(&target, text).unwrap();
         std::fs::create_dir_all(fixture.files.shared.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&target, &fixture.files.shared).unwrap();
-        let result = fixture.files.move_passphrase();
-        assert!(matches!(result, PassphraseMove::Left(_)), "{result:?}");
-        assert!(result.describe(&fixture.files).unwrap().contains("is a link"));
+        let result = fixture.move_shared();
+        assert!(matches!(result, SecretMove::Left(_)), "{result:?}");
+        assert!(fixture.describe(&result).contains("is a link"));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
         assert!(std::fs::symlink_metadata(&fixture.files.shared).unwrap().file_type().is_symlink());
         assert!(fixture.text(Layer::Secret).contains("citizen calzone dazzler"));
         assert_eq!(mode(&fixture.files.secret), 0o600);
         // And on every later start, with nothing written.
         let secret = fixture.text(Layer::Secret);
-        assert!(matches!(fixture.files.move_passphrase(), PassphraseMove::Left(_)));
+        assert!(matches!(fixture.move_shared(), SecretMove::Left(_)));
         assert_eq!(fixture.text(Layer::Secret), secret);
     }
 
     #[test]
-    fn a_config_that_cannot_be_written_keeps_its_passphrase() {
+    fn a_read_only_config_keeps_its_passphrase() {
+        use std::os::unix::fs::PermissionsExt;
         let fixture = Fixture::new("move-readonly");
         let text = "[handoff]\npassphrase = \"citizen calzone dazzler\"\n";
         fixture.write(Layer::Shared, text);
-        // The temporary file's place is taken by a folder: no write gets
-        // through, whoever runs the test.
-        std::fs::create_dir_all(fixture.files.shared.with_extension("toml.new").join("in-the-way")).unwrap();
-        let result = fixture.files.move_passphrase();
-        assert!(matches!(result, PassphraseMove::Left(_)), "{result:?}");
-        assert!(result.describe(&fixture.files).unwrap().contains("could not be written"));
+        // Its folder can be written, so a rename could replace it: the
+        // file's own permission says it is not to be changed, also to root.
+        std::fs::set_permissions(&fixture.files.shared, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let result = fixture.move_shared();
+        assert_eq!(result, SecretMove::Left("it is read-only".into()));
+        assert!(fixture.describe(&result).contains("read-only"));
         assert_eq!(fixture.text(Layer::Shared), text);
+        assert_eq!(mode(&fixture.files.shared), 0o444, "the same file, untouched");
         assert!(fixture.text(Layer::Secret).contains("citizen calzone dazzler"));
         assert_eq!(fixture.config().file.handoff.passphrase.as_deref(), Some("citizen calzone dazzler"));
+    }
+
+    #[test]
+    fn a_config_whose_replacement_cannot_be_written_keeps_its_passphrase() {
+        let fixture = Fixture::new("move-blocked");
+        let text = "[handoff]\npassphrase = \"citizen calzone dazzler\"\n";
+        fixture.write(Layer::Shared, text);
+        // The temporary file's place is taken by a folder, as a full disk
+        // or a folder without write permission would stop it.
+        std::fs::create_dir_all(fixture.files.shared.with_extension("toml.new").join("in-the-way")).unwrap();
+        let result = fixture.move_shared();
+        assert!(matches!(result, SecretMove::Left(_)), "{result:?}");
+        assert!(fixture.describe(&result).contains("could not be written"));
+        assert_eq!(fixture.text(Layer::Shared), text);
+        assert!(fixture.text(Layer::Secret).contains("citizen calzone dazzler"));
+    }
+
+    #[test]
+    fn a_secret_in_the_host_file_moves_too() {
+        let fixture = Fixture::new("move-host");
+        fixture.write(Layer::Shared, "[handoff]\nenabled = true\npassphrase = \"old shared words\"\n");
+        fixture.write(Layer::Host, "# desk\n[handoff]\nname = \"desk\"\npassphrase = \"host words here\"\n");
+        let moves = fixture.files.move_secrets();
+        // The host file's, in effect, moves; config.toml's differs and stays.
+        assert_eq!(
+            moves,
+            [
+                (Layer::Host, "handoff.passphrase".to_string(), SecretMove::Moved),
+                (Layer::Shared, "handoff.passphrase".to_string(), SecretMove::Differs)
+            ]
+        );
+        assert_eq!(fixture.text(Layer::Host), "# desk\n[handoff]\nname = \"desk\"\n");
+        assert!(fixture.text(Layer::Secret).contains("host words here"));
+        assert_eq!(fixture.config().file.handoff.passphrase.as_deref(), Some("host words here"));
+        let line = moves[0].2.describe(&moves[0].1, &fixture.files.host, &fixture.files.secret).unwrap();
+        assert!(line.contains("hosts/laptop.toml") && !line.contains("words"), "{line}");
+    }
+
+    #[test]
+    fn a_secret_is_only_ever_written_to_the_secrets_file() {
+        let fixture = Fixture::new("secret-routing");
+        fixture.write(Layer::Shared, "[handoff]\nenabled = true\n");
+        // Put in the host file by hand, before the move at startup.
+        fixture.write(Layer::Host, "[handoff]\npassphrase = \"host words here\"\n");
+        fixture.change(|doc| doc["handoff"]["passphrase"] = toml_edit::value("new private words")).unwrap();
+        assert!(!fixture.text(Layer::Host).contains("passphrase"), "{}", fixture.text(Layer::Host));
+        assert!(fixture.text(Layer::Secret).contains("new private words"));
+        // The Wizard writing one into config.toml or the host file is refused.
+        let error =
+            fixture.files.check(&fixture.files.shared, "[handoff]\npassphrase = \"agent words\"\n").unwrap_err();
+        assert!(error.contains("secret") && !error.contains("agent words"), "{error}");
+        assert!(fixture.files.check(&fixture.files.host, "[handoff]\npassphrase = \"agent words\"\n").is_err());
+        assert!(fixture.files.check(&fixture.files.shared, "[handoff]\nenabled = false\n").is_ok());
+        // Repairing a config.toml that is not TOML takes the secret along.
+        fixture.write(Layer::Shared, "[handoff\nenabled = true\n");
+        std::fs::remove_file(&fixture.files.secret).unwrap();
+        let repaired = parse("[handoff]\nenabled = true\npassphrase = \"repaired words\"\n").unwrap();
+        fixture.files.write(&repaired).unwrap();
+        assert_eq!(fixture.text(Layer::Shared), "[handoff]\nenabled = true\n");
+        assert!(fixture.text(Layer::Secret).contains("repaired words"));
+        assert_eq!(mode(&fixture.files.secret), 0o600);
+    }
+
+    #[test]
+    fn a_broken_secrets_file_is_never_quoted() {
+        let fixture = Fixture::new("quote");
+        fixture.write(Layer::Shared, "[general]\ngap = 4\n");
+        fixture.write(Layer::Secret, "[handoff]\npassphrase = \"private words here\" stray\n");
+        let combined = fixture.files.combine(&fixture.text(Layer::Shared)).unwrap();
+        assert_eq!(combined.problems.len(), 1);
+        let (path, message) = &combined.problems[0];
+        assert_eq!(path, &fixture.files.secret);
+        assert!(message.contains("line 2") && !message.contains("words"), "{message}");
+        for error in [
+            fixture.files.read().unwrap_err(),
+            fixture.files.check(&fixture.files.secret, &fixture.text(Layer::Secret)).unwrap_err(),
+            fixture.change(|doc| doc["general"]["gap"] = toml_edit::value(5)).unwrap_err(),
+        ] {
+            assert!(!error.contains("words") && !error.contains("stray"), "{error}");
+        }
+        // Nor a line of config.toml that holds a secret.
+        let error = parse("[handoff]\npassphrase = \"private words here\" stray\n").unwrap_err();
+        assert!(error.contains("line 2") && !error.contains("words"), "{error}");
+        // Other lines of config.toml are quoted, to be fixed.
+        assert!(parse("[general]\ngap = 4 stray\n").unwrap_err().contains("gap = 4 stray"));
+    }
+
+    #[test]
+    fn a_secret_that_is_not_text_is_left_out_unquoted() {
+        let fixture = Fixture::new("not-text");
+        fixture.write(Layer::Shared, "[general]\ngap = 4\n");
+        fixture.write(Layer::Secret, "[handoff]\npassphrase = 918273645\n\n[general]\npasphrase = \"typo words\"\n");
+        let combined = fixture.files.combine(&fixture.text(Layer::Shared)).unwrap();
+        assert!(combined.problems.iter().any(|(_, message)| message.contains("must be text")));
+        let all = format!("{:?}", combined.problems);
+        assert!(!all.contains("918273645"), "{all}");
+        let (_, problems) = crate::config::Config::parse_lenient(&combined.text).unwrap();
+        let named = combined.redactor.apply(&crate::config::describe(&problems));
+        assert!(named.contains("general.pasphrase") && !named.contains("typo words"), "{named}");
+        let error = fixture.change(|doc| doc["general"]["gap"] = toml_edit::value(5)).unwrap_err();
+        assert!(!error.contains("typo words") && !error.contains("918273645"), "{error}");
+    }
+
+    #[test]
+    fn settings_editors_show_no_secret_and_keep_it() {
+        let text = "[general]\ngap = 4\n\n# sharing\n[handoff]\nenabled = true\npassphrase = \"private words\"\n";
+        let shown = hide_secrets(text);
+        assert_eq!(shown, "[general]\ngap = 4\n\n# sharing\n[handoff]\nenabled = true\n");
+        let edited = shown.replace("gap = 4", "gap = 6");
+        let back = restore_secrets(&edited, text);
+        assert_eq!(back, text.replace("gap = 4", "gap = 6"));
+        // A passphrase typed into the editor is the one kept.
+        let typed = format!("{edited}passphrase = \"typed words\"\n");
+        assert_eq!(restore_secrets(&typed, text), typed);
+        // A section that held nothing else goes, and comes back.
+        let alone = "[general]\ngap = 4\n\n[handoff]\npassphrase = \"private words\"\n";
+        assert_eq!(hide_secrets(alone), "[general]\ngap = 4\n");
+        let back = restore_secrets(&hide_secrets(alone), alone);
+        assert_eq!(parse(&back).unwrap()["handoff"]["passphrase"].as_str(), Some("private words"));
+    }
+
+    #[test]
+    fn a_broken_shared_section_leaves_the_host_settings_in_it() {
+        let fixture = Fixture::new("mixed");
+        fixture.write(Layer::Shared, "theme = false\n\n[general]\ngap = 4\n");
+        fixture.write(Layer::Host, "[theme]\nfont_size = 15\n");
+        let combined = fixture.files.combine(&fixture.text(Layer::Shared)).unwrap();
+        assert_eq!(combined.problems, [(fixture.files.shared.clone(), "theme: left out, it is not a table".into())]);
+        let config = crate::config::Config::parse(&combined.text).unwrap().file;
+        assert_eq!((config.theme.font_size, config.general.gap), (15.0, 4.0));
+        // And the other way round: a host file's mistake does not cost
+        // config.toml's section.
+        fixture.write(Layer::Shared, "[theme]\nfont_size = 13\n");
+        fixture.write(Layer::Host, "theme = false\n");
+        let combined = fixture.files.combine(&fixture.text(Layer::Shared)).unwrap();
+        assert_eq!(combined.problems, [(fixture.files.host.clone(), "theme: left out, it is not a table".into())]);
+        assert_eq!(crate::config::Config::parse(&combined.text).unwrap().file.theme.font_size, 13.0);
     }
 
     #[test]
@@ -998,11 +1474,11 @@ mod tests {
         let text = "[handoff]\npassphrase = \"citizen calzone dazzler\"\n";
         fixture.write(Layer::Shared, text);
         fixture.write(Layer::Secret, "[handoff\n");
-        assert!(matches!(fixture.files.move_passphrase(), PassphraseMove::Failed(_)));
+        assert!(matches!(fixture.move_shared(), SecretMove::Failed(_)));
         assert_eq!((fixture.text(Layer::Shared).as_str(), fixture.text(Layer::Secret).as_str()), (text, "[handoff\n"));
         // A config.toml that is not TOML is left to be repaired.
         fixture.write(Layer::Shared, "[handoff\npassphrase = \"x\"\n");
-        assert_eq!(fixture.files.move_passphrase(), PassphraseMove::Nothing);
+        assert_eq!(fixture.move_shared(), SecretMove::Nothing);
     }
 
     #[test]

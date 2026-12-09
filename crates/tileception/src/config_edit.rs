@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{DocumentMut, Item, Value};
 
-use crate::config_layers::{Files, Layer, parse, use_current_names};
+use crate::config_layers::{Files, Layer, is_secret, parse, use_current_names};
 
 /// What `tileception config --help` prints.
 pub const HELP: &str = "\
@@ -20,8 +20,9 @@ Two more files override config.toml, setting by setting: the host file, for
 this computer only, and the secrets file, which must not be synced. `get`
 prints the value in effect from all three. `set` changes a setting in the
 file that has it; a new one goes to config.toml, except this computer's
-screens, touchscreens and handoff name and peers (the host file) and the
-handoff passphrase (the secrets file).
+screens, touchscreens and handoff name and peers (the host file). The
+handoff passphrase is a secret: it is only ever written to the secrets file,
+and --host refuses it.
 
 Commands:
   get <section.key>           print the value in effect: yours, else the default
@@ -119,12 +120,19 @@ fn run_layer(files: &Files, layer: Layer, args: &[String]) -> Result<(), String>
 /// Sets a setting in one particular file, whichever file would get it
 /// otherwise.
 pub(crate) fn set_in_layer(files: &Files, layer: Layer, key: &str, value: &str) -> Result<(), String> {
+    let (section, name) = split(key)?;
+    if layer != Layer::Secret && is_secret(section, Some(name)) {
+        return Err(format!(
+            "not changed: {section}.{name} is a secret and is kept only in {}, which is never synced. \
+             Use `tileception config set {section}.{name} ...` or `tileception config --secret set ...`",
+            files.secret.display()
+        ));
+    }
     let mut docs = files.read_docs()?;
     // Typed like the value in effect, which another file may hold.
-    let (section, name) = split(key)?;
     let combined = docs.combined();
     let like = lookup(&combined, section, name).cloned().or_else(|| lookup(&defaults(), section, name).cloned());
-    let mut new = typed(like.as_ref(), value, key)?;
+    let mut new = if is_secret(section, Some(name)) { Value::from(value) } else { typed(like.as_ref(), value, key)? };
     let doc = docs.layer_mut(layer);
     if let Some(old) = lookup(doc, section, name) {
         if show(old) == show(&new) {
@@ -686,7 +694,12 @@ fn set(doc: &mut DocumentMut, key: &str, text: &str) -> Result<bool, String> {
     let (section, name) = split(key)?;
     let defaults = defaults();
     let current = lookup(doc, section, name).cloned();
-    let mut value = typed(current.as_ref().or_else(|| lookup(&defaults, section, name)), text, key)?;
+    // A secret is text, whatever it looks like, so that no error quotes it.
+    let mut value = if is_secret(section, Some(name)) {
+        Value::from(text)
+    } else {
+        typed(current.as_ref().or_else(|| lookup(&defaults, section, name)), text, key)?
+    };
     if let Some(old) = &current {
         if show(old) == show(&value) {
             return Ok(false);
@@ -839,6 +852,10 @@ mod tests {
         assert!(error.contains("number"), "{error}");
         assert!(set_in_layer(&files, Layer::Host, "general.bogus", "1").is_err());
 
+        // A secret is never put anywhere but the secrets file.
+        let error = set_in_layer(&files, Layer::Host, "handoff.passphrase", "host words here").unwrap_err();
+        assert!(error.contains("secret") && error.contains("private/secrets.toml"), "{error}");
+        assert!(!read(&files.host).contains("passphrase"));
         set_in_layer(&files, Layer::Secret, "handoff.passphrase", "citizen calzone dazzler").unwrap();
         assert_eq!(in_effect("handoff.passphrase"), "citizen calzone dazzler");
         assert!(!read(&files.shared).contains("passphrase") && !read(&files.host).contains("passphrase"));

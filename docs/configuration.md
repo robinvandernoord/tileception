@@ -67,7 +67,8 @@ scale = 1.5
 
 The laptop gets font size 15 with the shared accent, and both screen
 entries. A list, such as `[[rules]]` or `general.autostart`, is replaced
-whole too, not added to. Any setting can go in any of the files. The same
+whole too, not added to. Any setting can go in any of the files, except
+the handoff passphrase, which belongs in the secrets file alone. The same
 commented examples and names apply in all three.
 
 Settings, `tileception config`, `tileception pair` and `tileception msg`
@@ -76,20 +77,24 @@ setting no file has yet goes to `config.toml`, with these exceptions:
 
 - `[outputs]` and `[touchscreens]`, and `name` and `peers` under
   `[handoff]`, go to the host file. They describe this computer.
-- `passphrase` under `[handoff]` goes to the secrets file.
+- `passphrase` under `[handoff]` is a secret. It goes to the secrets file
+  whichever file had it, and is taken out of the others.
+  `tileception config --host set handoff.passphrase` is refused.
 
 A screen entry that is in `config.toml` stays there until you change it in
 Settings, which moves it to the host file. A monitor's own entry (see
-[Settings for a monitor on any port](#settings-for-a-monitor-on-any-port))
+[Per-monitor settings](#per-monitor-settings))
 or `[outputs."*"]` can stay in `config.toml` when it should hold everywhere;
 entries by connector name, such as `eDP-1`, mean a different screen on each
 computer and belong in the host file.
 
-A handoff passphrase that is still in `config.toml`, from an older
-Tileception or put there by hand, is moved to the secrets file when
-Tileception starts. Only the `passphrase` line leaves `config.toml`; the
-other lines and your comments stay as they are, and handoff keeps listening
-with the same passphrase. The log says what moved.
+A handoff passphrase that is still in `config.toml` or the host file, from
+an older Tileception or put there by hand, is moved to the secrets file when
+Tileception starts. Only the `passphrase` line leaves the file; the other
+lines and your comments stay as they are, and handoff keeps listening with
+the same passphrase. The log says what moved, never the passphrase itself.
+The copy of the last `config.toml` that loaded, which Tileception keeps in
+`~/.local/state/tileception` in case the file breaks, never holds it.
 
 If you share `config.toml` between computers, each of them moves the
 passphrase to its own secrets file the next time Tileception starts there.
@@ -100,10 +105,10 @@ Two cases need a hand:
   does not know the secrets file and reads only `config.toml`. Run
   `tileception pair <the words>` there. To avoid it, start the new
   Tileception once on every computer before the file syncs.
-- A `config.toml` that is a link, as dotfile managers make them, or that
-  cannot be written, is left alone. The secrets file gets a copy and
-  Tileception warns at each start until you delete the `passphrase` line
-  yourself.
+- A `config.toml` that is a link, as dotfile managers make them, that is
+  read-only (no write permission, `chmod a-w`) or that cannot be written,
+  is left alone. The secrets file gets a copy and Tileception warns at each
+  start until you delete the `passphrase` line yourself.
 
 When the secrets file already has a different passphrase, it is used,
 `config.toml` is left alone, and Tileception warns at each start. Delete
@@ -120,16 +125,20 @@ tileception config --host unset theme.font_size
 `tileception config get theme.font_size` prints the value in effect from all
 three files. In Settings, **Edit config.toml** shows the settings in effect
 on this computer, those of the other two files included, and saves each
-back where it belongs. A mistake in the host or secrets file leaves out that
+back where it belongs. The handoff passphrase is not shown there; change it
+under **Sharing**. A mistake in the host or secrets file leaves out that
 setting, as in `config.toml`; a file that is not TOML at all is ignored,
 named in the log and by `tileception msg reload`, and Settings will not save
-until it is fixed.
+until it is fixed. Messages about the secrets file say where the mistake is
+but never quote its lines or values.
 
 Earlier versions kept `home-devices.json` beside `config.toml`. Tileception moves
 it to the private directory the first time it starts and says so in the log.
 If the old file is a link (as dotfile managers make), it is copied and the
 link is left, because other computers may still read its target; the log
-then asks you to remove it, on every start until you do.
+then asks you to remove it, on every start until you do. A `[home] devices`
+setting with the old place, which the old default config showed, means the
+new one.
 
 ## Shortcuts
 
