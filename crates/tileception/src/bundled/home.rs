@@ -83,14 +83,15 @@ pub struct HomePlugin {
 impl HomePlugin {
     pub fn new(args: &[String]) -> Result<Self, String> {
         let devices = args.iter().position(|arg| arg == "--devices").and_then(|index| args.get(index + 1));
-        let path = match devices {
-            Some(path) => Some(crate::wallpaper::expand_home(path)),
-            None => {
-                // The compositor moved it at startup; a plugin started by
-                // hand finds it too.
-                crate::home::move_device_file(|line, _| eprintln!("home: {line}"));
-                store::default_path()
-            }
+        // The old default place means the default, as in Settings.
+        let configured = store::resolve(devices.map(|path| crate::wallpaper::expand_home(path)));
+        let path = if configured == store::resolve(None) {
+            // The compositor moved it at startup; a plugin started by hand
+            // finds it too.
+            crate::home::move_device_file(|line, _| eprintln!("home: {line}"));
+            store::resolve(None)
+        } else {
+            configured
         };
         Ok(Self {
             path,

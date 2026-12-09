@@ -157,10 +157,27 @@ pub struct DataPoint {
 /// computer. While a file from before is still in the config directory and
 /// could not be moved (see `migrate`), that one is used.
 pub fn default_path() -> Option<PathBuf> {
-    let private = private_path()?;
-    match legacy_path() {
-        Some(legacy) if !private.exists() && legacy.exists() => Some(legacy),
-        _ => Some(private),
+    resolve(None)
+}
+
+/// The device file for a `[home] devices` setting. The old default place,
+/// which the default config used to show, means the default: the file was
+/// moved from there at startup (`migrate`), and everything that reads it
+/// must look in the same place.
+pub fn resolve(configured: Option<PathBuf>) -> Option<PathBuf> {
+    resolve_in(configured, legacy_path(), private_path())
+}
+
+fn resolve_in(configured: Option<PathBuf>, legacy: Option<PathBuf>, private: Option<PathBuf>) -> Option<PathBuf> {
+    match configured {
+        Some(path) if Some(&path) != legacy.as_ref() => Some(path),
+        _ => {
+            let private = private?;
+            match legacy {
+                Some(legacy) if !private.exists() && legacy.exists() => Some(legacy),
+                _ => Some(private),
+            }
+        }
     }
 }
 
@@ -240,11 +257,17 @@ pub fn migrate_default() -> Option<(Migration, PathBuf, PathBuf)> {
 /// copied instead of moved: its target may be shared with computers that
 /// still read it there.
 pub fn migrate(old: &Path, new: &Path) -> Migration {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     let Ok(metadata) = std::fs::symlink_metadata(old) else { return Migration::Nothing };
     if new.exists() {
-        return Migration::Both;
+        return finish_link(old, new);
     }
+    place(old, new, &metadata)
+}
+
+/// `migrate` once it found no file at `new`. One may appear there at any
+/// moment, and is never replaced.
+fn place(old: &Path, new: &Path, metadata: &std::fs::Metadata) -> Migration {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     let private = std::fs::Permissions::from_mode(0o600);
     let made =
         match new.parent().filter(|dir| !dir.exists()) {
@@ -267,12 +290,21 @@ pub fn migrate(old: &Path, new: &Path) -> Migration {
             .parent()
             .and_then(|dir| std::fs::symlink_metadata(dir).ok())
             .is_some_and(|dir| dir.file_type().is_symlink());
-    // The same file system: one step, and nothing to clean up after a crash.
-    if !linked && std::fs::rename(old, new).is_ok() {
-        return match std::fs::set_permissions(new, private) {
-            Ok(()) => Migration::Moved,
-            Err(error) => Migration::Copied(format!("its permissions could not be set ({error})")),
-        };
+    // The same file system: a second name for the file, which fails
+    // rather than replace a file put there since the check above (by an
+    // import, say); then the old name goes.
+    if !linked {
+        match std::fs::hard_link(old, new) {
+            Ok(()) => {
+                if let Err(error) = std::fs::set_permissions(new, private) {
+                    return Migration::Copied(format!("its permissions could not be set ({error})"));
+                }
+                return finish_link(old, new);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Migration::Both,
+            // Another file system, or one without links: copied below.
+            Err(_) => {}
+        }
     }
     let content = match std::fs::read(old) {
         Ok(content) => content,
@@ -297,6 +329,23 @@ pub fn migrate(old: &Path, new: &Path) -> Migration {
     }
     if linked {
         return Migration::Copied("it is a link, perhaps into a folder shared with other computers".into());
+    }
+    match std::fs::remove_file(old) {
+        Ok(()) => Migration::Moved,
+        Err(error) => Migration::Copied(format!("it could not be removed ({error})")),
+    }
+}
+
+/// Both places have a file. When they are one file under two names, as a
+/// move stopped between linking and removing leaves it, the old name goes.
+fn finish_link(old: &Path, new: &Path) -> Migration {
+    use std::os::unix::fs::MetadataExt;
+    let same = match (std::fs::symlink_metadata(old), std::fs::metadata(new)) {
+        (Ok(old), Ok(new)) => old.is_file() && (old.dev(), old.ino()) == (new.dev(), new.ino()),
+        _ => false,
+    };
+    if !same {
+        return Migration::Both;
     }
     match std::fs::remove_file(old) {
         Ok(()) => Migration::Moved,
@@ -405,6 +454,49 @@ mod tests {
         // Again, with only the new file: nothing to do, and nothing changes.
         assert_eq!(migrate(&old, &new), Migration::Nothing);
         assert_eq!(load(&new).expect("loads"), file);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_device_file_written_during_the_move_is_never_replaced() {
+        // An import writes the new place after `migrate` found it empty.
+        let (dir, old, new) = places("race");
+        std::fs::write(&old, "{\"source\": \"simulated\"}").expect("written");
+        let newer = DeviceFile { source: "tuya".into(), ..Default::default() };
+        save(&new, &newer).expect("saved");
+        let metadata = std::fs::symlink_metadata(&old).expect("there");
+        assert_eq!(place(&old, &new, &metadata), Migration::Both);
+        assert_eq!(load(&new).expect("loads"), newer, "the import's file stays");
+        assert_eq!(std::fs::read_to_string(&old).expect("kept"), "{\"source\": \"simulated\"}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_move_stopped_after_linking_is_finished() {
+        let (dir, old, new) = places("linked-twice");
+        std::fs::write(&old, "{\"source\": \"simulated\"}").expect("written");
+        std::fs::create_dir_all(new.parent().expect("parent")).expect("made");
+        std::fs::hard_link(&old, &new).expect("linked");
+        assert_eq!(migrate(&old, &new), Migration::Moved);
+        assert!(!old.exists() && new.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_old_default_place_in_the_setting_means_the_default() {
+        let (dir, old, new) = places("resolve");
+        let resolve = |configured: Option<&Path>| {
+            resolve_in(configured.map(Path::to_path_buf), Some(old.clone()), Some(new.clone()))
+        };
+        // The old default config showed this path: it is read where it moved.
+        assert_eq!(resolve(Some(&old)), Some(new.clone()));
+        assert_eq!(resolve(None), Some(new.clone()));
+        let elsewhere = dir.join("mine/devices.json");
+        assert_eq!(resolve(Some(&elsewhere)), Some(elsewhere.clone()), "a place of your own stays");
+        // While the old file could not be moved, it is read where it is.
+        std::fs::write(&old, "{}").expect("written");
+        assert_eq!(resolve(Some(&old)), Some(old.clone()));
+        assert_eq!(resolve(None), Some(old.clone()));
         let _ = std::fs::remove_dir_all(dir);
     }
 

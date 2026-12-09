@@ -33,11 +33,10 @@ pub struct HomeConfig {
 }
 
 impl HomeConfig {
+    /// The device file. The old default beside config.toml, which the
+    /// default config used to show, means the default (`store::resolve`).
     pub(crate) fn path(&self) -> Option<PathBuf> {
-        match &self.devices {
-            Some(path) => Some(crate::wallpaper::expand_home(path)),
-            None => store::default_path(),
-        }
+        store::resolve(self.devices.as_deref().map(crate::wallpaper::expand_home))
     }
 }
 
@@ -285,10 +284,13 @@ pub(crate) fn move_device_file(report: impl FnOnce(&str, bool)) {
 pub fn run(args: &[String]) -> Result<(), String> {
     let flag = |name: &str| args.iter().position(|arg| arg == name).and_then(|index| args.get(index + 1)).cloned();
     let has = |name: &str| args.iter().any(|arg| arg == name);
-    if flag("--file").is_none() {
+    // The default file, also by its old place, is moved first, as at startup.
+    let mut file = store::resolve(flag("--file").map(PathBuf::from));
+    if file == store::resolve(None) {
         move_device_file(|line, _| eprintln!("{line}"));
+        file = store::resolve(None);
     }
-    let file = flag("--file").map(PathBuf::from).or_else(store::default_path).ok_or("no config directory")?;
+    let file = file.ok_or("no config directory")?;
     match args.first().map(String::as_str) {
         Some("import") => import(
             &file,
