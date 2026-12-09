@@ -113,7 +113,7 @@ impl Tileception {
             return;
         }
         let Some(name) = self.output.as_ref().map(Output::name) else { return };
-        let pointer = self.capture_pointer(renderer);
+        let pointer = self.drawn_pointer(renderer);
         let elements: Vec<&OutputElement> = pointer.iter().chain(scene).collect();
         let (width, height) = self.output_pixels();
         let size: Size<i32, Physical> = (width, height).into();

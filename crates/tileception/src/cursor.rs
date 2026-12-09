@@ -137,13 +137,24 @@ fn frame_at(frames: &Frames, elapsed: Duration) -> (Frame, Option<Duration>) {
 
 /// A cursor for each output scale in use, loaded the first time a screen of
 /// that scale draws the pointer. Moving between screens of different scales
-/// then keeps the theme and the named shapes already read.
+/// then keeps the theme and the named shapes already read. Scales no screen
+/// has any more are dropped, with their shapes and animation frames.
 #[derive(Default)]
 pub struct Cursors(HashMap<u64, Cursor>);
 
 impl Cursors {
-    pub fn for_scale(&mut self, scale: f64) -> &mut Cursor {
+    /// The cursor for `scale`, after dropping those for scales not in
+    /// `in_use` (the screens' scales, of which `scale` is one).
+    pub fn for_scale(&mut self, scale: f64, in_use: &[f64]) -> &mut Cursor {
+        self.0.retain(|kept, _| *kept == scale.to_bits() || in_use.iter().any(|used| used.to_bits() == *kept));
         self.0.entry(scale.to_bits()).or_insert_with(|| Cursor::load(scale))
+    }
+
+    #[cfg(test)]
+    fn scales(&self) -> Vec<f64> {
+        let mut scales: Vec<f64> = self.0.values().map(|cursor| cursor.scale).collect();
+        scales.sort_by(f64::total_cmp);
+        scales
     }
 }
 
@@ -195,6 +206,20 @@ mod tests {
     }
 
     #[test]
+    fn cursors_for_scales_no_screen_has_are_dropped() {
+        let mut cursors = Cursors::default();
+        cursors.for_scale(1.0, &[1.0, 2.0]);
+        cursors.for_scale(2.0, &[1.0, 2.0]);
+        assert_eq!(cursors.scales(), [1.0, 2.0]);
+        // The 2x screen became 1.5x.
+        cursors.for_scale(1.5, &[1.0, 1.5]);
+        assert_eq!(cursors.scales(), [1.0, 1.5]);
+        // The 1x screen was unplugged.
+        cursors.for_scale(1.5, &[1.5]);
+        assert_eq!(cursors.scales(), [1.5]);
+    }
+
+    #[test]
     fn animated_shapes_loop_through_their_frames() {
         let animated = frames(&[30, 50, 20]);
         let shown = |millis: u64| {
@@ -213,14 +238,15 @@ mod tests {
 
     #[test]
     fn each_scale_loads_its_cursor_once() {
+        const BOTH: &[f64] = &[1.0, 2.0];
         let mut cursors = Cursors::default();
-        let first = cursors.for_scale(1.0).started;
-        let (scale, size) = (cursors.for_scale(2.0).scale, cursors.for_scale(2.0).size);
+        let first = cursors.for_scale(1.0, BOTH).started;
+        let (scale, size) = (cursors.for_scale(2.0, BOTH).scale, cursors.for_scale(2.0, BOTH).size);
         assert_eq!(scale, 2.0);
-        assert!(size >= cursors.for_scale(1.0).size);
+        assert!(size >= cursors.for_scale(1.0, BOTH).size);
         // Back on the first screen: the cursor loaded for it, not a new one.
-        assert_eq!(cursors.for_scale(1.0).started, first);
-        assert_eq!(cursors.for_scale(1.0).scale, 1.0);
+        assert_eq!(cursors.for_scale(1.0, BOTH).started, first);
+        assert_eq!(cursors.for_scale(1.0, BOTH).scale, 1.0);
         assert_eq!(cursors.0.len(), 2);
     }
 }

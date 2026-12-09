@@ -382,19 +382,22 @@ impl Tileception {
 
     /// The scene with the pointer on top, for captures that asked for it.
     fn scene_with_pointer(&mut self, renderer: &mut GlesRenderer) -> Scene {
-        let mut elements = self.capture_pointer(renderer);
+        let mut elements = self.drawn_pointer(renderer);
         let scene = self.scene(renderer, None);
         elements.extend(scene.elements);
         Scene { elements, ..scene }
     }
 
-    pub(crate) fn capture_pointer(&mut self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
+    /// The pointer as Tileception draws it on the context screen, when that
+    /// is where the pointer is: for the screen itself, its mirrors and its
+    /// captures, all from one cursor cache.
+    pub(crate) fn drawn_pointer(&mut self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
         if !self.is_active_output() {
             return Vec::new();
         }
-        let mut cursors = std::mem::take(&mut self.capture_cursors);
+        let mut cursors = std::mem::take(&mut self.cursors);
         let elements = self.cursor_elements(renderer, &mut cursors);
-        self.capture_cursors = cursors;
+        self.cursors = cursors;
         elements
     }
 
@@ -471,7 +474,7 @@ impl Tileception {
             Scene { elements: displayed.iter().collect(), size: self.output_pixels(), clear: self.clear_colour() };
         let wants_pointer =
             pending.iter().any(|capture| matches!(&capture.target, CaptureTarget::Copy(copy) if copy.cursor));
-        let pointer = if wants_pointer { self.capture_pointer(renderer) } else { Vec::new() };
+        let pointer = if wants_pointer { self.drawn_pointer(renderer) } else { Vec::new() };
         let pointer_scene = (!pointer.is_empty()).then(|| Scene {
             elements: pointer.iter().chain(displayed).collect(),
             size: scene.size,

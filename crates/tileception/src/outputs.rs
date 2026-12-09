@@ -680,6 +680,11 @@ impl Tileception {
         self.output == self.outputs.active && self.split().is_none_or(|areas| areas.context == areas.active)
     }
 
+    /// The scales of the screens with a desktop.
+    pub fn screen_scales(&self) -> Vec<f64> {
+        std::iter::once(self.scale).chain(self.outputs.parked.values().map(|desktop| desktop.scale)).collect()
+    }
+
     pub fn output_named(&self, name: &str) -> Option<Output> {
         self.all_outputs().into_iter().find(|output| output.name() == name)
     }
