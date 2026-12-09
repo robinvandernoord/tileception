@@ -11,13 +11,15 @@
 //!
 //! What tells a game comes in two strengths (see [`Verdict`]). A strong
 //! signal makes the window a game: a window rule, the Wayland game content
-//! type, what runs it and what started it ([`identify`]), a game engine
-//! only games ship ([`crate::game_engines`]) and a registration with Feral
-//! GameMode ([`crate::feral_gamemode`]). A weak one (SDL or OpenAL in the
-//! process, an X11 window asking to bypass the compositor) is also true of
-//! video players and editors, so it only lowers what the window must do:
-//! fullscreen and holding the pointer in any way, with the cursor shown or
-//! not. Weak signals do not add up to a strong one.
+//! type, what runs it and what started it ([`identify`]), a library only
+//! games ship ([`crate::game_engines`]) and a registration with Feral
+//! GameMode ([`crate::feral_gamemode`]). A weak one (Unity, SDL or OpenAL in
+//! the process, an X11 window asking to bypass the compositor) is also true
+//! of video players, editors, kiosks and remote desktop clients, so it only
+//! lowers what the window must do: fullscreen with the pointer locked (the
+//! relative motion of mouse-look), with the cursor shown or not. A pointer
+//! that is only confined is not enough: remote desktop clients confine it
+//! too. Weak signals do not add up to a strong one.
 
 use std::{
     collections::HashMap,
@@ -66,6 +68,9 @@ const MAX_ANCESTORS: usize = 32;
 const LOOK_AGAIN: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
 /// How long an X11 window's bypass-compositor hint is taken as read.
 const HINT_AGE: Duration = Duration::from_secs(1);
+/// How long an unanswered question about a hint is waited for before it is
+/// asked again.
+const HINT_PATIENCE: Duration = Duration::from_secs(5);
 
 /// `tileception msg game-mode ...`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,9 +114,8 @@ pub struct GameMode {
     identities: HashMap<WindowId, Identity>,
     /// The processes registered with Feral GameMode.
     pub(crate) registered: crate::feral_gamemode::Registered,
-    /// The X11 window last asked for its bypass-compositor hint, what it
-    /// said and when.
-    bypass: Option<(u32, bool, Instant)>,
+    /// What each X11 window's bypass-compositor hint last said.
+    hints: Hints,
     /// When the toast was shown, and whether it says game mode is on.
     toast: Option<(Instant, bool)>,
     /// The game had the keyboard at the last look, so the toast shows again
@@ -127,6 +131,59 @@ pub struct GameMode {
     chord_key: Option<Keycode>,
 }
 
+/// What an X11 window's bypass-compositor hint said, and when.
+struct Hint {
+    bypass: bool,
+    /// When it was asked for, or answered.
+    when: Instant,
+    /// Asked for and not yet answered.
+    pending: bool,
+}
+
+/// The bypass-compositor hints of the X11 windows seen, one each, read off
+/// the main thread: what is here is what Xwayland last said.
+#[derive(Default)]
+struct Hints(HashMap<u32, Hint>);
+
+impl Hints {
+    /// What is known of a window's hint, and whether to ask Xwayland again:
+    /// when it was never asked, when the answer is [`HINT_AGE`] old, or when
+    /// no answer came for [`HINT_PATIENCE`]. Asking marks it pending.
+    fn read(&mut self, window: u32, now: Instant) -> (bool, bool) {
+        let Some(hint) = self.0.get_mut(&window) else {
+            self.0.insert(window, Hint { bypass: false, when: now, pending: true });
+            return (false, true);
+        };
+        let wait = if hint.pending { HINT_PATIENCE } else { HINT_AGE };
+        if now.saturating_duration_since(hint.when) < wait {
+            return (hint.bypass, false);
+        }
+        hint.when = now;
+        hint.pending = true;
+        (hint.bypass, true)
+    }
+
+    /// Xwayland's answer for a window, which may be gone from here by now.
+    /// Returns whether it differs from what was known.
+    fn answer(&mut self, window: u32, bypass: bool, now: Instant) -> bool {
+        let Some(hint) = self.0.get_mut(&window) else { return false };
+        let changed = hint.bypass != bypass;
+        *hint = Hint { bypass, when: now, pending: false };
+        changed
+    }
+}
+
+impl GameMode {
+    /// What Xwayland answered about an X11 window's bypass-compositor hint,
+    /// taken from the event loop. A hint that changed what the window
+    /// counts as is looked at straight away, not after [`RECHECK`].
+    pub(crate) fn answer_bypass(&mut self, window: u32, bypass: bool) {
+        if self.hints.answer(window, bypass, Instant::now()) {
+            self.last_check = None;
+        }
+    }
+}
+
 /// What a window's process said when it was last looked at.
 struct Identity {
     app_id: String,
@@ -136,7 +193,7 @@ struct Identity {
     hint: Option<String>,
     /// The process and its ancestors up to Tileception, which GameMode may
     /// hold any of.
-    pids: Vec<u32>,
+    pids: Vec<Pid>,
     looked: Instant,
     looks: usize,
 }
@@ -179,7 +236,9 @@ struct Play {
     fullscreen: bool,
     /// The pointer is locked in place, as for mouse-look.
     locked: bool,
-    /// The pointer is kept inside the window, as strategy games do.
+    /// The pointer is kept inside the window, as strategy games do and as
+    /// remote desktop clients do. It lets a game be told by a strong signal
+    /// only, and is what changes when a confinement starts.
     confined: bool,
     cursor_hidden: bool,
 }
@@ -188,13 +247,14 @@ impl Play {
     /// Whether this is playing, for a window that is this sure a game. The
     /// less is known, the more the window must do: a game need only be
     /// fullscreen or lock the pointer; a hinted one must be fullscreen and
-    /// hold the pointer (a fullscreen film holds none; Blender, which maps
-    /// SDL and OpenAL, locks the pointer to drag a value, but in a window);
+    /// lock it (a fullscreen film holds none; Blender, which maps SDL and
+    /// OpenAL, locks the pointer to drag a value, but in a window; a
+    /// fullscreen remote desktop client built on SDL only confines it);
     /// anything else must also hide the cursor.
     fn playing(self, sure: Sure) -> bool {
         match sure {
             Sure::Game => self.fullscreen || self.locked,
-            Sure::Hint => self.fullscreen && (self.locked || self.confined),
+            Sure::Hint => self.fullscreen && self.locked,
             Sure::Unknown => self.fullscreen && self.locked && self.cursor_hidden,
         }
     }
@@ -464,6 +524,14 @@ impl Tileception {
             let windows = &self.windows;
             self.game.identities.retain(|window, _| windows.contains_key(window));
         }
+        if self.game.hints.0.len() > self.windows.len() {
+            let x11: Vec<u32> = self
+                .windows
+                .values()
+                .filter_map(|window| window.x11_surface().map(smithay::xwayland::X11Surface::window_id))
+                .collect();
+            self.game.hints.0.retain(|window, _| x11.contains(window));
+        }
     }
 
     /// Whether `window` is being played: a game (by rule or by what runs
@@ -530,6 +598,7 @@ impl Tileception {
             return Verdict::Game("it says so (content type)".into());
         }
         let now = Instant::now();
+        let remote = is_remote_desktop(&app_id);
         let known = self.game.identities.get(&window_id).filter(|identity| identity.app_id == app_id);
         if known.is_none_or(|identity| identity.stale(now)) {
             let looks = known.map_or(0, |identity| identity.looks) + 1;
@@ -549,6 +618,11 @@ impl Tileception {
         }
         let engine = identity.hint.clone();
         let bypass = x11.is_some_and(|x11| self.bypasses_compositor(x11, now));
+        if remote {
+            // These grab the pointer and use SDL for the remote screen they
+            // show; weak signs say nothing of a game here.
+            return Verdict::NotGame;
+        }
         match (engine, bypass) {
             (Some(engine), true) => Verdict::Hint(format!("{engine}, and asks to bypass the compositor")),
             (Some(engine), false) => Verdict::Hint(engine),
@@ -557,17 +631,16 @@ impl Tileception {
         }
     }
 
-    /// Whether an X11 window sets `_NET_WM_BYPASS_COMPOSITOR` to 1, asked
-    /// of Xwayland at most once every [`HINT_AGE`].
+    /// Whether an X11 window sets `_NET_WM_BYPASS_COMPOSITOR` to 1, as last
+    /// known. Xwayland is asked again once the answer is [`HINT_AGE`] old,
+    /// but never waited for: until it answers, the window counts as it did
+    /// (or, never asked, as not asking), and the answer, when it changes
+    /// anything, brings the next look forward.
     fn bypasses_compositor(&mut self, x11: u32, now: Instant) -> bool {
-        if let Some((window, bypass, asked)) = self.game.bypass
-            && window == x11
-            && now - asked < HINT_AGE
-        {
-            return bypass;
+        let (bypass, ask) = self.game.hints.read(x11, now);
+        if ask {
+            self.ask_x11_bypass(x11);
         }
-        let bypass = self.x11_bypass_compositor(x11);
-        self.game.bypass = Some((x11, bypass, now));
         bypass
     }
 
@@ -699,11 +772,57 @@ fn is_lutris_wrapper(process: &Process) -> bool {
             .any(|arg| Path::new(arg).file_name().is_some_and(|name| name == "lutris-wrapper"))
 }
 
+/// A process, told from another that gets its process id later: the id
+/// with the moment the process started, which no process after it shares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Pid {
+    pub pid: u32,
+    /// Clock ticks after boot when it started, or `None` when its `stat`
+    /// could not be read (it was gone), which matches nothing.
+    pub started: Option<u64>,
+}
+
+impl Pid {
+    pub fn read(proc: &Path, pid: u32) -> Self {
+        let stat = std::fs::read_to_string(proc.join(pid.to_string()).join("stat")).unwrap_or_default();
+        Self { pid, started: started_of(&stat) }
+    }
+}
+
+/// The start time, field 22, from `/proc/<pid>/stat`.
+fn started_of(stat: &str) -> Option<u64> {
+    let after_name = &stat[stat.rfind(')')? + 1..];
+    after_name.split_whitespace().nth(19)?.parse().ok()
+}
+
 /// The parent pid from `/proc/<pid>/stat`. The name before it is in
 /// parentheses and may hold spaces and parentheses itself.
 fn parent_of(stat: &str) -> Option<u32> {
     let after_name = &stat[stat.rfind(')')? + 1..];
     after_name.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Remote desktop and virtual machine clients, by app id. They show another
+/// computer's screen, grab the pointer and often are built on SDL, as games
+/// are, so SDL says nothing of a game in them, nor does a hint to bypass the
+/// compositor.
+fn is_remote_desktop(app_id: &str) -> bool {
+    const CLIENTS: [&str; 12] = [
+        "freerdp",
+        "remmina",
+        "rdesktop",
+        "krdc",
+        "vncviewer",
+        "virt-viewer",
+        "virt-manager",
+        "gnome.boxes",
+        "rustdesk",
+        "anydesk",
+        "teamviewer",
+        "xpra",
+    ];
+    let app_id = app_id.to_ascii_lowercase();
+    CLIENTS.iter().any(|client| app_id.contains(client))
 }
 
 /// Wine runs every Windows program, whoever starts it: its loader, or a
@@ -747,7 +866,7 @@ struct Look {
     /// Why it may be one: a weak signal.
     hint: Option<String>,
     /// The process and its ancestors up to `own_pid`.
-    pids: Vec<u32>,
+    pids: Vec<Pid>,
 }
 
 /// Looks at the process `pid` of a window with `app_id`: what runs it and
@@ -766,13 +885,14 @@ fn look(proc: &Path, pid: Option<u32>, own_pid: u32, app_id: &str, apps: &AppInd
 }
 
 /// A process and its ancestors, the nearest first, up to but without
-/// `own_pid` and init.
-fn lineage(proc: &Path, pid: u32, own_pid: u32) -> Vec<u32> {
-    let mut pids = Vec::new();
+/// `own_pid` and init, each with its start time: an ancestor that is gone
+/// by now may have its process id given to an unrelated process.
+fn lineage(proc: &Path, pid: u32, own_pid: u32) -> Vec<Pid> {
+    let mut pids: Vec<Pid> = Vec::new();
     let mut pid = pid;
-    while pid > 1 && pid != own_pid && pids.len() <= MAX_ANCESTORS && !pids.contains(&pid) {
-        pids.push(pid);
+    while pid > 1 && pid != own_pid && pids.len() <= MAX_ANCESTORS && !pids.iter().any(|seen| seen.pid == pid) {
         let stat = std::fs::read_to_string(proc.join(pid.to_string()).join("stat")).unwrap_or_default();
+        pids.push(Pid { pid, started: started_of(&stat) });
         let Some(parent) = parent_of(&stat) else { break };
         pid = parent;
     }
@@ -846,6 +966,25 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_start_time_past_odd_names() {
+        let stat = "77 (Web Content (x) y) R 5 77 77 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 4 0 987654 1000 20";
+        assert_eq!(started_of(stat), Some(987_654));
+        assert_eq!(parent_of(stat), Some(5));
+        assert_eq!(started_of("77 (x) R 5 77"), None);
+        assert_eq!(started_of("garbage"), None);
+    }
+
+    #[test]
+    fn remote_desktop_clients_are_known_by_app_id() {
+        for app_id in ["sdl-freerdp", "xfreerdp", "org.remmina.Remmina", "virt-viewer", "org.gnome.Boxes", "RustDesk"] {
+            assert!(is_remote_desktop(app_id), "{app_id}");
+        }
+        for app_id in ["hl_linux", "mpv", "Celeste.bin.x86_64", "org.blender.Blender", ""] {
+            assert!(!is_remote_desktop(app_id), "{app_id}");
+        }
+    }
+
+    #[test]
     fn reads_the_parent_past_odd_names() {
         assert_eq!(parent_of("1234 (hl_linux) S 1200 1234 1234 0"), Some(1200));
         assert_eq!(parent_of("77 (Web Content (x)) R 5 77"), Some(5));
@@ -881,10 +1020,15 @@ mod tests {
         // A game that draws its own cursor, or keeps the pointer inside.
         assert!(play(true, true, false).playing(Sure::Hint));
         assert!(!play(true, true, false).playing(Sure::Unknown));
+        // A remote desktop client on SDL (FreeRDP's) confines the pointer
+        // fullscreen; that is not enough, hidden cursor or not.
         let confined = Play { fullscreen: true, confined: true, ..Play::default() };
-        assert!(confined.playing(Sure::Hint));
+        assert!(!confined.playing(Sure::Hint));
+        assert!(!Play { cursor_hidden: true, ..confined }.playing(Sure::Hint));
         assert!(!confined.playing(Sure::Unknown));
-        assert!(!Play { fullscreen: false, ..confined }.playing(Sure::Hint));
+        // A game by a strong signal is a game with the pointer confined.
+        assert!(confined.playing(Sure::Game));
+        assert!(!Play { fullscreen: false, locked: true, ..confined }.playing(Sure::Hint));
         // Whatever plays unknown plays hinted, and whatever plays hinted
         // plays as a game; none plays unless it could.
         for bits in 0..16 {
@@ -944,10 +1088,23 @@ mod tests {
             Self { root }
         }
 
+        /// What `/proc/<pid>/stat` says: the parent is field 4, the start
+        /// time field 22.
+        fn stat(&self, pid: u32, parent: u32, started: u64) {
+            let dir = self.root.join("proc").join(pid.to_string());
+            let stat = format!("{pid} (x y) S {parent} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {started} 5000 0");
+            std::fs::write(dir.join("stat"), stat).expect("stat");
+        }
+
+        /// What `lineage` reads of a process made by `process`.
+        fn pid(&self, pid: u32) -> Pid {
+            Pid { pid, started: Some(1000 + u64::from(pid)) }
+        }
+
         fn process(&self, pid: u32, parent: u32, exe: &str, cmdline: &[&str]) {
             let dir = self.root.join("proc").join(pid.to_string());
             std::fs::create_dir_all(&dir).expect("process dir");
-            std::fs::write(dir.join("stat"), format!("{pid} (x) S {parent} 0 0")).expect("stat");
+            self.stat(pid, parent, 1000 + u64::from(pid));
             std::fs::write(dir.join("cmdline"), cmdline.join("\0")).expect("cmdline");
             std::os::unix::fs::symlink(exe, dir.join("exe")).expect("exe link");
         }
@@ -992,6 +1149,72 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn a_reused_process_id_is_not_the_registered_game() {
+        let fixture = Fixture::new("reuse");
+        fixture.process(50, 1, "/usr/bin/tileception", &["tileception"]);
+        // A window whose process was started by a script, which has gone.
+        fixture.process(700, 50, "/usr/bin/sh", &["sh", "start.sh"]);
+        fixture.process(710, 700, "/usr/bin/xterm", &["xterm"]);
+        let window = look(&fixture.proc(), Some(710), 50, "xterm", &fixture.apps()).pids;
+        assert_eq!(window, [fixture.pid(710), fixture.pid(700)]);
+
+        let registered = crate::feral_gamemode::Registered::with_proc(fixture.proc());
+        // GameMode holds the process the window has.
+        registered.add(710);
+        assert!(registered.any_of(&window));
+        registered.remove(710);
+        assert!(!registered.any_of(&window));
+
+        // The script ends, and a game later started gets its process id.
+        std::fs::remove_dir_all(fixture.proc().join("700")).expect("remove process");
+        fixture.process(700, 1, "/games/hl_linux", &["/games/hl_linux"]);
+        fixture.stat(700, 1, 424_242);
+        registered.add(700);
+        assert!(registered.any_of(&[Pid::read(&fixture.proc(), 700)]));
+        assert!(!registered.any_of(&window), "the old window took the new game's process id for its ancestor");
+        // Nor does an ancestor that was already gone when the window was seen.
+        let gone = [Pid { pid: 700, started: None }];
+        assert!(!registered.any_of(&gone));
+    }
+
+    #[test]
+    fn a_hint_is_asked_for_without_waiting_and_kept_per_window() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut hints = Hints::default();
+        // Never asked: not asking, and a question to send.
+        assert_eq!(hints.read(7, after(0)), (false, true));
+        // Not asked again while the answer is awaited.
+        assert_eq!(hints.read(7, after(1)), (false, false));
+        assert_eq!(hints.read(7, after(4)), (false, false));
+        // An unanswered question is asked again after a while.
+        assert_eq!(hints.read(7, after(5)), (false, true));
+        // Two windows keep their own hint.
+        assert_eq!(hints.read(8, after(5)), (false, true));
+        assert!(hints.answer(7, true, after(6)));
+        assert!(!hints.answer(8, false, after(6)));
+        assert_eq!(hints.read(7, after(6)), (true, false));
+        assert_eq!(hints.read(8, after(6)), (false, false));
+        // What was said stands while it is asked about again.
+        assert_eq!(hints.read(7, after(7)), (true, true));
+        assert_eq!(hints.read(7, after(7)), (true, false));
+        // An answer for a window that was dropped changes nothing.
+        hints.0.remove(&8);
+        assert!(!hints.answer(8, true, after(8)));
+        assert_eq!(hints.read(8, after(8)), (false, true));
+    }
+
+    #[test]
+    fn an_answer_that_changes_a_hint_brings_the_next_look_forward() {
+        let mut game = GameMode { last_check: Some(Instant::now()), ..GameMode::default() };
+        let _ = game.hints.read(3, Instant::now());
+        game.answer_bypass(3, false);
+        assert!(game.last_check.is_some());
+        game.answer_bypass(3, true);
+        assert!(game.last_check.is_none());
     }
 
     #[test]
@@ -1133,7 +1356,7 @@ mod tests {
         assert_eq!(identify(&fixture.proc(), Some(430), 50, "", &apps).as_deref(), bottles);
         assert_eq!(identify(&fixture.proc(), Some(510), 50, "org.gnome.Calculator", &apps), None);
         // The chain of parents leaves the sandbox through bwrap.
-        assert_eq!(lineage(&fixture.proc(), 420, 50), [420, 410, 400]);
+        assert_eq!(lineage(&fixture.proc(), 420, 50), [fixture.pid(420), fixture.pid(410), fixture.pid(400)]);
     }
 
     #[test]
@@ -1143,7 +1366,10 @@ mod tests {
         fixture.entry("steam", "/usr/bin/steam %U", "Game;");
         fixture.process(50, 1, "/usr/bin/tileception", &["tileception"]);
         fixture.process(600, 50, "/games/Knight/knight.x86_64", &["./knight.x86_64"]);
-        fixture.maps(600, &["/games/Knight/UnityPlayer.so", "/usr/lib/libSDL2-2.0.so.0"]);
+        fixture
+            .maps(600, &["/games/Knight/UnityPlayer.so", "/games/Knight/libfmod.so.13", "/usr/lib/libSDL2-2.0.so.0"]);
+        fixture.process(640, 50, "/opt/walkthrough/Walkthrough.x86_64", &["./Walkthrough.x86_64"]);
+        fixture.maps(640, &["/opt/walkthrough/UnityPlayer.so", "/usr/lib/libc.so.6"]);
         fixture.process(610, 50, "/usr/bin/mpv", &["mpv", "film.mkv"]);
         fixture.maps(610, &["/usr/lib/libavdevice.so.60", "/usr/lib/libSDL2-2.0.so.0", "/usr/lib/libopenal.so.1"]);
         fixture.process(620, 50, "/usr/bin/foot", &["foot"]);
@@ -1155,14 +1381,30 @@ mod tests {
         let look = |pid, app_id| look(&fixture.proc(), Some(pid), 50, app_id, &apps);
         assert_eq!(
             look(600, ""),
-            Look { game: Some("uses Unity".into()), hint: Some("uses SDL".into()), pids: vec![600] }
+            Look {
+                game: Some("uses FMOD".into()),
+                hint: Some("uses Unity and SDL".into()),
+                pids: vec![fixture.pid(600)]
+            }
         );
-        assert_eq!(look(610, "mpv"), Look { game: None, hint: Some("uses SDL and OpenAL".into()), pids: vec![610] });
-        assert_eq!(look(620, "foot"), Look { game: None, hint: None, pids: vec![620] });
+        // Unity on its own, as in a walkthrough, is only a hint.
+        assert_eq!(
+            look(640, "walkthrough"),
+            Look { game: None, hint: Some("uses Unity".into()), pids: vec![fixture.pid(640)] }
+        );
+        assert_eq!(
+            look(610, "mpv"),
+            Look { game: None, hint: Some("uses SDL and OpenAL".into()), pids: vec![fixture.pid(610)] }
+        );
+        assert_eq!(look(620, "foot"), Look { game: None, hint: None, pids: vec![fixture.pid(620)] });
         // What started it settles it before its libraries are read.
         assert_eq!(
             look(630, ""),
-            Look { game: Some("started by steam (a game launcher)".into()), hint: None, pids: vec![630, 100] }
+            Look {
+                game: Some("started by steam (a game launcher)".into()),
+                hint: None,
+                pids: vec![fixture.pid(630), fixture.pid(100)]
+            }
         );
         // A window whose process is unknown has only its app id.
         assert_eq!(super::look(&fixture.proc(), None, 50, "mpv", &apps), Look::default());
@@ -1177,10 +1419,11 @@ mod tests {
         fixture.process(80, 1, "/usr/bin/game", &["game"]);
         fixture.process(90, 91, "/usr/bin/a", &["a"]);
         fixture.process(91, 90, "/usr/bin/b", &["b"]);
-        assert_eq!(lineage(&fixture.proc(), 70, 50), [70, 60]);
-        assert_eq!(lineage(&fixture.proc(), 80, 50), [80]);
-        assert_eq!(lineage(&fixture.proc(), 90, 50), [90, 91]);
-        // A process that is gone is still the one GameMode may hold.
-        assert_eq!(lineage(&fixture.proc(), 4242, 50), [4242]);
+        assert_eq!(lineage(&fixture.proc(), 70, 50), [fixture.pid(70), fixture.pid(60)]);
+        assert_eq!(lineage(&fixture.proc(), 80, 50), [fixture.pid(80)]);
+        assert_eq!(lineage(&fixture.proc(), 90, 50), [fixture.pid(90), fixture.pid(91)]);
+        // A process that is gone has no start time, so nothing it is
+        // compared with can be taken for it.
+        assert_eq!(lineage(&fixture.proc(), 4242, 50), [Pid { pid: 4242, started: None }]);
     }
 }

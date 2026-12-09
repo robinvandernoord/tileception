@@ -13,8 +13,11 @@
 use std::{
     collections::HashSet,
     num::NonZeroU32,
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
 };
+
+use crate::game::Pid;
 
 use zbus::{
     blocking::{Connection, MessageIterator, connection::Builder, fdo::DBusProxy},
@@ -27,37 +30,62 @@ const PATH: &str = "/com/feralinteractive/GameMode";
 const INTERFACE: &str = "com.feralinteractive.GameMode";
 const BUS: &str = "org.freedesktop.DBus";
 
-/// The process ids GameMode holds as games, shared with the compositor.
-#[derive(Clone, Default)]
-pub struct Registered(Arc<Mutex<HashSet<u32>>>);
+/// The processes GameMode holds as games, shared with the compositor. Each
+/// is kept with the moment it started, read when it was registered: a
+/// process id given later to another process is not the game.
+#[derive(Clone)]
+pub struct Registered {
+    games: Arc<Mutex<HashSet<Pid>>>,
+    proc: Arc<PathBuf>,
+}
+
+impl Default for Registered {
+    fn default() -> Self {
+        Self::with_proc("/proc")
+    }
+}
 
 impl Registered {
-    fn lock(&self) -> MutexGuard<'_, HashSet<u32>> {
+    /// Reads processes from `proc`, a pretend `/proc` in tests.
+    pub fn with_proc(proc: impl Into<PathBuf>) -> Self {
+        Self { games: Arc::default(), proc: Arc::new(proc.into()) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashSet<Pid>> {
         // Plain data, so a panic elsewhere cannot leave it half written.
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.games.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Whether any of `pids` is registered as a game.
-    pub fn any_of(&self, pids: &[u32]) -> bool {
+    /// The process as it is now; `None` when it is gone or no process id,
+    /// which cannot be told from a successor and so is not kept.
+    fn alive(&self, pid: i32) -> Option<Pid> {
+        let pid = Pid::read(&self.proc, u32::try_from(pid).ok()?);
+        pid.started.map(|_| pid)
+    }
+
+    /// Whether any of these processes, the same ones and not just the same
+    /// process ids, is registered as a game.
+    pub fn any_of(&self, processes: &[Pid]) -> bool {
         let registered = self.lock();
-        !registered.is_empty() && pids.iter().any(|pid| registered.contains(pid))
+        !registered.is_empty()
+            && processes.iter().any(|process| process.started.is_some() && registered.contains(process))
     }
 
-    fn add(&self, pid: i32) {
-        if let Ok(pid) = u32::try_from(pid) {
-            self.lock().insert(pid);
+    pub(crate) fn add(&self, pid: i32) {
+        if let Some(process) = self.alive(pid) {
+            self.lock().insert(process);
         }
     }
 
-    fn remove(&self, pid: i32) {
+    pub(crate) fn remove(&self, pid: i32) {
         if let Ok(pid) = u32::try_from(pid) {
-            self.lock().remove(&pid);
+            self.lock().retain(|process| process.pid != pid);
         }
     }
 
     /// What `ListGames` answered replaces what was known.
     fn replace(&self, pids: impl IntoIterator<Item = i32>) {
-        *self.lock() = pids.into_iter().filter_map(|pid| u32::try_from(pid).ok()).collect();
+        *self.lock() = pids.into_iter().filter_map(|pid| self.alive(pid)).collect();
     }
 
     fn clear(&self) {
@@ -188,18 +216,86 @@ mod tests {
 
     #[test]
     fn keeps_the_registered_pids() {
-        let registered = Registered::default();
-        assert!(!registered.any_of(&[10, 20]));
+        let procs = Procs::new();
+        let registered = procs.registered();
+        assert!(!procs.held(&registered, &[10, 20]));
         registered.add(20);
         registered.add(-1);
-        assert!(registered.any_of(&[10, 20]));
-        assert!(!registered.any_of(&[10]));
+        assert!(procs.held(&registered, &[10, 20]));
+        assert!(!procs.held(&registered, &[10]));
         registered.remove(20);
-        assert!(!registered.any_of(&[20]));
+        assert!(!procs.held(&registered, &[20]));
         registered.replace([5, 6, -3]);
-        assert!(registered.any_of(&[6]));
+        assert!(procs.held(&registered, &[6]));
         registered.clear();
-        assert!(!registered.any_of(&[5, 6]));
+        assert!(!procs.held(&registered, &[5, 6]));
+    }
+
+    #[test]
+    fn a_process_id_given_to_another_process_is_not_the_game() {
+        let procs = Procs::new();
+        let registered = procs.registered();
+        registered.add(4021);
+        let game = [Pid::read(&procs.0, 4021)];
+        assert!(registered.any_of(&game));
+        // The game ends and its id goes to a new game, which registers.
+        registered.remove(4021);
+        procs.start(4021, 99_999);
+        registered.add(4021);
+        assert!(procs.held(&registered, &[4021]));
+        assert!(!registered.any_of(&game), "a window of the old process took the new game for its ancestor");
+        // A process that is already gone cannot be registered.
+        registered.add(31_337);
+        assert!(!procs.held(&registered, &[31_337]));
+        assert!(!registered.any_of(&[Pid { pid: 31_337, started: None }]));
+        // Unregistering takes the id whichever process held it.
+        registered.add(5);
+        registered.remove(5);
+        assert!(!procs.held(&registered, &[5]));
+    }
+
+    /// A pretend `/proc` with the processes the tests register.
+    struct Procs(std::path::PathBuf);
+
+    impl Procs {
+        fn new() -> Procs {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "tileception-gamemode-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let procs = Procs(root);
+            for pid in [1, 5, 6, 10, 20, 4021, 5000, 5001, 7777] {
+                procs.start(pid, 100 + u64::from(pid));
+            }
+            procs
+        }
+
+        /// Makes process `pid` one that started at `started`, replacing
+        /// whichever had the id.
+        fn start(&self, pid: u32, started: u64) {
+            let dir = self.0.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let stat = format!("{pid} (game) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {started} 1 2");
+            std::fs::write(dir.join("stat"), stat).unwrap();
+        }
+
+        fn registered(&self) -> Registered {
+            Registered::with_proc(&self.0)
+        }
+
+        /// Whether any of the processes now holding these ids is registered.
+        fn held(&self, registered: &Registered, pids: &[u32]) -> bool {
+            let processes: Vec<Pid> = pids.iter().map(|pid| Pid::read(&self.0, *pid)).collect();
+            registered.any_of(&processes)
+        }
+    }
+
+    impl Drop for Procs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     /// A private session bus.
@@ -263,43 +359,45 @@ mod tests {
     fn follows_a_running_daemon() {
         let bus = Bus::new();
         let gamemoded = daemon(&bus, &[4021]);
-        let registered = Registered::default();
+        let procs = Procs::new();
+        let registered = procs.registered();
         watch(bus.builder(), &registered).unwrap();
-        eventually("the games held at the start are known", || registered.any_of(&[4021]));
+        eventually("the games held at the start are known", || procs.held(&registered, &[4021]));
 
         emit(&gamemoded, "GameRegistered", 5000);
-        eventually("a registration is seen", || registered.any_of(&[5000]));
+        eventually("a registration is seen", || procs.held(&registered, &[5000]));
         emit(&gamemoded, "GameUnregistered", 4021);
-        eventually("an unregistration is seen", || !registered.any_of(&[4021]));
-        assert!(registered.any_of(&[5000]));
+        eventually("an unregistration is seen", || !procs.held(&registered, &[4021]));
+        assert!(procs.held(&registered, &[5000]));
 
         // Another program's signal of the same name is not the daemon's.
         let other = bus.builder().build().unwrap();
         emit(&other, "GameRegistered", 7777);
         emit(&gamemoded, "GameRegistered", 5001);
-        eventually("the daemon's next registration is seen", || registered.any_of(&[5001]));
-        assert!(!registered.any_of(&[7777]));
+        eventually("the daemon's next registration is seen", || procs.held(&registered, &[5001]));
+        assert!(!procs.held(&registered, &[7777]));
 
         // A daemon that stops takes its games with it.
         drop(gamemoded);
-        eventually("the games go with the daemon", || !registered.any_of(&[5000, 5001]));
+        eventually("the games go with the daemon", || !procs.held(&registered, &[5000, 5001]));
     }
 
     #[test]
     fn waits_for_a_daemon_without_starting_or_becoming_one() {
         let bus = Bus::new();
-        let registered = Registered::default();
+        let procs = Procs::new();
+        let registered = procs.registered();
         watch(bus.builder(), &registered).unwrap();
         let client = bus.builder().build().unwrap();
         let dbus = DBusProxy::new(&client).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert!(!dbus.name_has_owner(NAME.try_into().unwrap()).unwrap());
-        assert!(!registered.any_of(&[1, 4021]));
+        assert!(!procs.held(&registered, &[1, 4021]));
 
         // One that starts later is asked what it holds.
         let gamemoded = daemon(&bus, &[4021]);
-        eventually("a daemon started later is asked", || registered.any_of(&[4021]));
+        eventually("a daemon started later is asked", || procs.held(&registered, &[4021]));
         emit(&gamemoded, "GameRegistered", 5000);
-        eventually("and followed", || registered.any_of(&[5000]));
+        eventually("and followed", || procs.held(&registered, &[5000]));
     }
 }
