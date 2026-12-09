@@ -25,6 +25,7 @@ mod colour_pick;
 mod commands;
 mod config;
 mod config_edit;
+mod config_layers;
 mod confine;
 mod controls;
 mod cursor;
@@ -173,6 +174,10 @@ Files:
   $XDG_CONFIG_HOME/tileception/config.toml   settings and key bindings; written
                                              with defaults when missing, reloaded
                                              on save
+  .../tileception/hosts/<host name>.toml     settings for this computer only,
+                                             over config.toml's
+  $XDG_DATA_HOME/tileception/private/        what is never shared: secrets.toml
+                                             (over both) and smart home keys
   ~/.local/state/tileception/tileception.log the session's log (from
                                              tileception-session)
   /etc/tileception/greeter.toml              the greeter's settings
@@ -331,8 +336,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if greeter {
         return run_greeter(nested, headless);
     }
-    let config_path = config::path();
-    let config = config::load(&config_path);
+    // Before anything reads the device file: what sat beside config.toml
+    // and must not be shared between computers moves to the private folder.
+    home::move_device_file(|line, warning| {
+        if warning {
+            tracing::warn!("home: {line}");
+        } else {
+            tracing::info!("home: {line}");
+        }
+    });
+    let config_files = config_layers::Files::standard();
+    let config = config::load(&config_files);
 
     let mut event_loop: EventLoop<Tileception> = EventLoop::try_new()?;
     let display: Display<Tileception> = Display::new()?;
@@ -347,7 +361,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         udev::init(&mut event_loop, &mut state)?;
     }
-    config::watch(&event_loop.handle(), config_path);
+    config::watch(&event_loop.handle(), config_files);
     memory::watch(&event_loop.handle());
     wallpaper::watch(&event_loop.handle());
     let socket = ipc::socket_path(&state.socket_name.to_string_lossy());

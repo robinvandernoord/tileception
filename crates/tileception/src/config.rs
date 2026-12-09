@@ -1,4 +1,5 @@
-//! `~/.config/tileception/config.toml`: settings and key bindings.
+//! `~/.config/tileception/config.toml`: settings and key bindings. The file
+//! for this computer alone and the private one override it (`config_layers`).
 
 use std::{
     collections::BTreeMap,
@@ -18,6 +19,7 @@ use smithay::{
 use crate::{
     Tileception,
     commands::{self, Command},
+    config_layers::Files,
 };
 
 pub const DEFAULT: &str = include_str!("default-config.toml");
@@ -571,8 +573,9 @@ pub fn describe(problems: &[Problem]) -> String {
     problems.iter().map(Problem::to_string).collect::<Vec<_>>().join("; ")
 }
 
-/// A copy of the last config file that loaded without problems, used at
-/// startup when the file is not TOML at all.
+/// A copy of the last `config.toml` that loaded without problems, used at
+/// startup when the file is not TOML at all. The files that override it are
+/// read as they are then.
 fn last_good_path() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -611,8 +614,24 @@ pub fn path() -> PathBuf {
     base.join("tileception").join("config.toml")
 }
 
-/// Reads the config file, writing the defaults there first if it is missing.
-pub fn load(path: &Path) -> Config {
+/// The files as one config, with what was left out of them (an upper file
+/// that is not TOML, and each setting that is wrong) and their combined text.
+fn parse_files(files: &Files, shared: &str) -> Result<(Config, Vec<Problem>, String), String> {
+    let combined = files.combine(shared)?;
+    let (config, mistakes) = Config::parse_lenient(&combined.text)?;
+    let mut problems: Vec<Problem> = combined
+        .problems
+        .into_iter()
+        .map(|(path, message)| Problem { path: path.display().to_string(), message })
+        .collect();
+    problems.extend(mistakes);
+    Ok((config, problems, combined.text))
+}
+
+/// Reads the config files, writing the defaults to `config.toml` first if it
+/// is missing.
+pub fn load(files: &Files) -> Config {
+    let path = &files.shared;
     if !path.exists() {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -622,6 +641,11 @@ pub fn load(path: &Path) -> Config {
             Err(err) => tracing::warn!("could not write {}: {err}", path.display()),
         }
     }
+    for path in [&files.host, &files.secret] {
+        if path.exists() {
+            tracing::info!("config: {} overrides {}", path.display(), files.shared.display());
+        }
+    }
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) => {
@@ -629,8 +653,8 @@ pub fn load(path: &Path) -> Config {
             return Config::default_config();
         }
     };
-    match Config::parse_lenient(&text) {
-        Ok((config, problems)) => {
+    match parse_files(files, &text) {
+        Ok((config, problems, _)) => {
             if problems.is_empty() {
                 remember_good(&text);
             }
@@ -644,9 +668,9 @@ pub fn load(path: &Path) -> Config {
             let last_good = last_good_path();
             match std::fs::read_to_string(&last_good)
                 .map_err(|error| error.to_string())
-                .and_then(|text| Config::parse_lenient(&text))
+                .and_then(|text| parse_files(files, &text))
             {
-                Ok((config, _)) => {
+                Ok((config, _, _)) => {
                     tracing::warn!("config: using the last one that loaded, kept in {}", last_good.display());
                     config
                 }
@@ -663,11 +687,16 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
 }
 
-/// Reloads the config whenever the file changes.
-pub fn watch(handle: &LoopHandle<'static, Tileception>, path: PathBuf) {
-    let mut last = modified(&path);
+/// When each config file was last written; `None` for one that is not there.
+fn stamps(files: &Files) -> [Option<SystemTime>; 3] {
+    files.paths().map(modified)
+}
+
+/// Reloads the config whenever one of its files changes, appears or goes.
+pub fn watch(handle: &LoopHandle<'static, Tileception>, files: Files) {
+    let mut last = stamps(&files);
     let _ = handle.insert_source(Timer::from_duration(Duration::from_secs(1)), move |_, _, state| {
-        let now = modified(&path);
+        let now = stamps(&files);
         if now != last {
             last = now;
             if let Err(err) = state.reload_config() {
@@ -680,19 +709,21 @@ pub fn watch(handle: &LoopHandle<'static, Tileception>, path: PathBuf) {
 
 impl Tileception {
     pub fn reload_config(&mut self) -> Result<(), String> {
-        let path = path();
-        let text = std::fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let files = Files::standard();
+        let path = &files.shared;
+        let shared = std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
         // Not TOML at all: the config that is running stays, and an open
         // Settings shows the file as it is, to be repaired there.
-        let (config, problems) = Config::parse_lenient(&text).inspect_err(|_| self.settings_config_changed(&text))?;
+        let (config, problems, text) =
+            parse_files(&files, &shared).inspect_err(|_| self.settings_config_changed(&shared))?;
         let result = self.apply_config(config);
-        // An open Settings follows the file, keeping what was edited there.
+        // An open Settings follows the files, keeping what was edited there.
         self.settings_config_changed(&text);
         result?;
         if !problems.is_empty() {
             return Err(format!("reloaded, leaving out {}", describe(&problems)));
         }
-        remember_good(&text);
+        remember_good(&shared);
         tracing::info!("config reloaded");
         Ok(())
     }
@@ -909,6 +940,44 @@ mod tests {
         let (config, problems) = Config::parse_lenient(DEFAULT).unwrap();
         assert!(problems.is_empty());
         assert_eq!(config.binds.len(), Config::default_config().binds.len());
+    }
+
+    #[test]
+    fn the_files_load_as_one_config_and_each_is_watched() {
+        let root = std::env::temp_dir().join(format!("tileception-config-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = Files {
+            shared: root.join("config.toml"),
+            host: root.join("hosts/desk.toml"),
+            secret: root.join("private/secrets.toml"),
+        };
+        std::fs::create_dir_all(root.join("hosts")).unwrap();
+        let shared = "[general]\ngap = 4\ntab_height = 20\n";
+        std::fs::write(&files.shared, shared).unwrap();
+        let (config, problems, text) = parse_files(&files, shared).unwrap();
+        assert!(problems.is_empty());
+        assert_eq!((config.world_settings().gap, text.as_str()), (4.0, shared));
+        let alone = stamps(&files);
+        assert_eq!(alone[1], None);
+
+        // The host file appears: seen by the watcher, and it wins.
+        std::fs::write(&files.host, "[general]\ngap = 9\nbogus = 1\n").unwrap();
+        assert_ne!(stamps(&files), alone);
+        let (config, problems, _) = parse_files(&files, shared).unwrap();
+        assert_eq!(config.world_settings().gap, 9.0);
+        assert_eq!(config.world_settings().tab_height, 20.0);
+        // A mistake in it costs only itself, as in config.toml.
+        assert_eq!(problems.iter().map(|problem| problem.path.as_str()).collect::<Vec<_>>(), ["general.bogus"]);
+
+        // Not TOML at all: left out and named, and config.toml still loads.
+        std::fs::write(&files.host, "[general\ngap = 9\n").unwrap();
+        let (config, problems, _) = parse_files(&files, shared).unwrap();
+        assert_eq!(config.world_settings().gap, 4.0);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].path, files.host.display().to_string());
+        // A config.toml that is not TOML is still an error.
+        assert!(parse_files(&files, "[general\n").is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

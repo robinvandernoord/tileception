@@ -2539,9 +2539,7 @@ impl Tileception {
             }
             tileception_acp::FileOp::Write { path, content } => {
                 // A configuration that would not load is sent back, not saved.
-                if path == crate::config::path()
-                    && let Err(error) = crate::config::Config::parse(&content)
-                {
+                if let Err(error) = crate::config_layers::Files::standard().check(&path, &content) {
                     self.doctor_reply(
                         request_id,
                         Err(format!("Tileception would not load this configuration: {error}. Nothing was written.")),
@@ -5711,6 +5709,7 @@ fn doctor_mode_warning(doctor: &Doctor) -> Option<&str> {
 /// Sent with the first question, so the agent knows what it is helping with.
 fn doctor_context(mode: &str) -> String {
     let config = crate::config::path();
+    let host = crate::config_layers::Files::standard().host;
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
@@ -5718,7 +5717,9 @@ fn doctor_context(mode: &str) -> String {
         "You are the Wizard inside Tileception, a zoomable, nesting tiling Wayland compositor. You help the user \
          with Tileception's settings, shortcuts and default apps, in plain language.\n\
          - The configuration is {config} (TOML). Tileception reloads it as soon as it is saved. Its comments \
-         document every option; `tileception msg reload` reports errors.\n\
+         document every option; `tileception msg reload` reports errors. A setting for this computer only \
+         (its screens under [outputs], [touchscreens]) belongs in {host}, which overrides the same setting in \
+         config.toml and may not exist yet; `tileception config get <section.key>` prints the value in effect.\n\
          - `tileception msg <command>` runs a compositor command, for example `tree` (the layout) or `volume`. \
          `tileception msg help` lists every command; features that are switched on and off rather than \
          configured, such as the rubber duck (`duck`), are only there.\n\
@@ -5773,6 +5774,7 @@ fn doctor_context(mode: &str) -> String {
          The user's permission mode is \"{mode}\".\n\
          Keep changes small, say what you change, and keep the file's comments. Answer briefly.",
         config = config.display(),
+        host = host.display(),
         log = state.join("tileception/tileception.log").display(),
         defaults = state.join("tileception/default-config.toml").display(),
         docs = state.join("tileception/docs/index.md").display(),

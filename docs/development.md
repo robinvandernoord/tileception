@@ -159,6 +159,13 @@ TILECEPTION_HEADLESS_OUTPUTS=1280x800,1920x1080 \
 TILECEPTION_HEADLESS_MONITORS='DEL/DELL U2720Q/8XYZ123;GSM/LG HDR 4K/' \
 cargo plane run -p tileception -- --headless
 ```
+An instance started for a test reads your own config unless told otherwise.
+Give it an `XDG_CONFIG_HOME` of its own, and an `XDG_DATA_HOME` too: the
+[secrets file](configuration.md#files-and-what-to-sync) in
+`$XDG_DATA_HOME/tileception/private` overrides `config.toml`, and the smart
+home's device file is there. The host file is `hosts/<host name>.toml` in
+that config directory.
+
 The command interface supports screenshots and input injection in headless and
 nested instances. `tileception msg --help` lists the commands.
 
@@ -304,8 +311,10 @@ To see what happened:
 ### Handoff between two instances
 
 Two headless instances on one machine can stand in for two computers sharing
-through handoff. Give each its own `XDG_CONFIG_HOME` and `XDG_STATE_HOME`, and a
-config that links it to the other over localhost only:
+through handoff. Give each its own `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and
+`XDG_DATA_HOME` (the last holds `tileception/private`, with the secrets file
+that overrides `config.toml`), and a config that links it to the other over
+localhost only:
 
 ```toml
 [handoff]
