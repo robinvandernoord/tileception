@@ -130,6 +130,8 @@ pub struct Tileception {
     pub x11_overlay_geometry: std::collections::HashMap<u32, smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
     /// A connection of our own to Xwayland, for asking where windows are.
     pub x11_query: Option<x11rb::rust_connection::RustConnection>,
+    /// The `_NET_WM_BYPASS_COMPOSITOR` atom on that connection, once asked.
+    pub x11_bypass_atom: Option<u32>,
     /// Where X11 windows asked to be before smithay would place them, by X
     /// window, applied when they map.
     pub x11_refused_configure: std::collections::HashMap<u32, smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
@@ -406,6 +408,7 @@ impl Tileception {
             x11_overlays: Vec::new(),
             x11_overlay_geometry: std::collections::HashMap::new(),
             x11_query: None,
+            x11_bypass_atom: None,
             x11_refused_configure: std::collections::HashMap::new(),
             popups: PopupManager::default(),
             seat,

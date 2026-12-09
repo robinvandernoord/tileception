@@ -3,11 +3,21 @@
 //!
 //! Super+Caps Lock (the `game-mode` command) switches it for the focused
 //! window. It also comes on by itself, whichever launcher started the game:
-//! for the focused window when it is a game (see [`identify`]) and is
-//! fullscreen or holds a pointer lock, and for any fullscreen window that
-//! locks the pointer and hides the cursor, as mouse-look does. It ends when
-//! the game loses the keyboard, and when one it came on for by itself
-//! leaves fullscreen and lets go of the pointer.
+//! for the focused window when it is a game and is fullscreen or holds a
+//! pointer lock, and for any fullscreen window that locks the pointer and
+//! hides the cursor, as mouse-look does. It ends when the game loses the
+//! keyboard, and when one it came on for by itself leaves fullscreen and
+//! lets go of the pointer.
+//!
+//! What tells a game comes in two strengths (see [`Verdict`]). A strong
+//! signal makes the window a game: a window rule, the Wayland game content
+//! type, what runs it and what started it ([`identify`]), a game engine
+//! only games ship ([`crate::game_engines`]) and a registration with Feral
+//! GameMode ([`crate::feral_gamemode`]). A weak one (SDL or OpenAL in the
+//! process, an X11 window asking to bypass the compositor) is also true of
+//! video players and editors, so it only lowers what the window must do:
+//! fullscreen and holding the pointer in any way, with the cursor shown or
+//! not. Weak signals do not add up to a strong one.
 
 use std::{
     collections::HashMap,
@@ -50,6 +60,12 @@ const FADE_IN: f64 = 0.12;
 const FADE_OUT: f64 = 0.4;
 /// Ancestors looked at before giving up, well past any launcher's depth.
 const MAX_ANCESTORS: usize = 32;
+/// When a process that was not a game is looked at again, counted from the
+/// look before: a game loads its engine and registers with GameMode a
+/// while after its first window opens. After these it is left alone.
+const LOOK_AGAIN: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
+/// How long an X11 window's bypass-compositor hint is taken as read.
+const HINT_AGE: Duration = Duration::from_secs(1);
 
 /// `tileception msg game-mode ...`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,9 +103,15 @@ pub struct GameMode {
     /// for by itself until that window stops playing or closes; each with
     /// whether it was fullscreen when it last had the keyboard.
     declined: HashMap<WindowId, bool>,
-    /// Why each window's process is a game (`None`: it is not), worked out
-    /// once per app id: a window that changes it is looked at again.
-    identities: HashMap<WindowId, (String, Option<String>)>,
+    /// What each window's process says about being a game, worked out once
+    /// per app id (a window that changes it is looked at again) and, while
+    /// it is not a game, again at [`LOOK_AGAIN`].
+    identities: HashMap<WindowId, Identity>,
+    /// The processes registered with Feral GameMode.
+    pub(crate) registered: crate::feral_gamemode::Registered,
+    /// The X11 window last asked for its bypass-compositor hint, what it
+    /// said and when.
+    bypass: Option<(u32, bool, Instant)>,
     /// When the toast was shown, and whether it says game mode is on.
     toast: Option<(Instant, bool)>,
     /// The game had the keyboard at the last look, so the toast shows again
@@ -105,24 +127,81 @@ pub struct GameMode {
     chord_key: Option<Keycode>,
 }
 
+/// What a window's process said when it was last looked at.
+struct Identity {
+    app_id: String,
+    /// Why it is a game, by a strong signal.
+    game: Option<String>,
+    /// Why it may be one, by a weak signal.
+    hint: Option<String>,
+    /// The process and its ancestors up to Tileception, which GameMode may
+    /// hold any of.
+    pids: Vec<u32>,
+    looked: Instant,
+    looks: usize,
+}
+
+impl Identity {
+    /// Whether the process is due another look: only while it is not a
+    /// game, and a few times.
+    fn stale(&self, now: Instant) -> bool {
+        self.game.is_none()
+            && self
+                .looks
+                .checked_sub(1)
+                .and_then(|last| LOOK_AGAIN.get(last))
+                .is_some_and(|wait| now - self.looked >= *wait)
+    }
+}
+
 enum Verdict {
+    /// A game, by a strong signal.
     Game(String),
+    /// Perhaps a game, by a weak signal: it counts with what the window
+    /// does (see [`Play::playing`]).
+    Hint(String),
     NotGame,
     /// A window rule says it is not a game.
     RuledOut,
+}
+
+/// How sure a window is a game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sure {
+    Game,
+    Hint,
+    Unknown,
 }
 
 /// What the focused window is doing that game mode looks at.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Play {
     fullscreen: bool,
+    /// The pointer is locked in place, as for mouse-look.
     locked: bool,
+    /// The pointer is kept inside the window, as strategy games do.
+    confined: bool,
     cursor_hidden: bool,
 }
 
 impl Play {
-    fn playing(self, game: bool) -> bool {
-        (game && (self.fullscreen || self.locked)) || (self.fullscreen && self.locked && self.cursor_hidden)
+    /// Whether this is playing, for a window that is this sure a game. The
+    /// less is known, the more the window must do: a game need only be
+    /// fullscreen or lock the pointer; a hinted one must be fullscreen and
+    /// hold the pointer (a fullscreen film holds none; Blender, which maps
+    /// SDL and OpenAL, locks the pointer to drag a value, but in a window);
+    /// anything else must also hide the cursor.
+    fn playing(self, sure: Sure) -> bool {
+        match sure {
+            Sure::Game => self.fullscreen || self.locked,
+            Sure::Hint => self.fullscreen && (self.locked || self.confined),
+            Sure::Unknown => self.fullscreen && self.locked && self.cursor_hidden,
+        }
+    }
+
+    /// Whether any window doing this could be playing.
+    fn could_play(self) -> bool {
+        self.fullscreen || self.locked
     }
 }
 
@@ -184,14 +263,22 @@ impl Tileception {
     }
 
     fn game_mode_status(&mut self) -> String {
-        let Some(active) = self.game.active else { return "game mode off".into() };
-        let how = if active.manual { "switched on" } else { "by itself" };
-        let why = match self.verdict(active.window) {
+        let why = |verdict| match verdict {
             Verdict::Game(reason) => reason,
+            Verdict::Hint(reason) => format!("perhaps, {reason}"),
             Verdict::NotGame => "-".into(),
             Verdict::RuledOut => "not a game, by window rule".into(),
         };
-        format!("game mode on window {} ({how}); game: {why}", active.window.0)
+        let Some(active) = self.game.active else {
+            // What the focused window counts as, to see why game mode
+            // stays off for it.
+            return match self.keyboard_window() {
+                Some(window) => format!("game mode off; window {} game: {}", window.0, why(self.verdict(window))),
+                None => "game mode off".into(),
+            };
+        };
+        let how = if active.manual { "switched on" } else { "by itself" };
+        format!("game mode on window {} ({how}); game: {}", active.window.0, why(self.verdict(active.window)))
     }
 
     fn enter_game_mode(&mut self, window: WindowId, manual: bool) {
@@ -384,11 +471,11 @@ impl Tileception {
     /// that steers by mouse with the cursor hidden.
     fn window_playing(&mut self, window: WindowId) -> bool {
         let play = self.play(window);
-        if !play.fullscreen && !play.locked {
+        if !play.could_play() {
             return false;
         }
-        let Some(game) = self.is_game(window) else { return false };
-        play.playing(game)
+        let Some(sure) = self.is_game(window) else { return false };
+        play.playing(sure)
     }
 
     /// Whether `window` is fullscreen on the screen (or area) it is on,
@@ -399,33 +486,37 @@ impl Tileception {
     }
 
     fn play(&self, window: WindowId) -> Play {
-        let locked = self.windows.get(&window).and_then(|window| window.wl_surface()).is_some_and(|surface| {
+        // Whether the window holds the pointer: locked, or else confined.
+        let held = self.windows.get(&window).and_then(|window| window.wl_surface()).and_then(|surface| {
             let pointer = self.seat.get_pointer().expect("seat has a pointer");
             with_pointer_constraint(&surface, &pointer, |constraint| {
-                constraint.is_some_and(|constraint| {
-                    constraint.is_active() && matches!(&*constraint, PointerConstraint::Locked(_))
-                })
+                let constraint = constraint.filter(|constraint| constraint.is_active())?;
+                Some(matches!(&*constraint, PointerConstraint::Locked(_)))
             })
         });
         Play {
             fullscreen: self.fullscreen == Some(window),
-            locked,
+            locked: held == Some(true),
+            confined: held == Some(false),
             cursor_hidden: matches!(self.cursor_status, CursorImageStatus::Hidden),
         }
     }
 
-    /// Whether a window is a game: `None` when a rule says it is not, which
-    /// also keeps game mode from coming on by itself.
-    fn is_game(&mut self, window_id: WindowId) -> Option<bool> {
+    /// How sure a window is a game: `None` when a rule says it is not,
+    /// which also keeps game mode from coming on by itself.
+    fn is_game(&mut self, window_id: WindowId) -> Option<Sure> {
         match self.verdict(window_id) {
-            Verdict::Game(_) => Some(true),
-            Verdict::NotGame => Some(false),
+            Verdict::Game(_) => Some(Sure::Game),
+            Verdict::Hint(_) => Some(Sure::Hint),
+            Verdict::NotGame => Some(Sure::Unknown),
             Verdict::RuledOut => None,
         }
     }
 
-    /// Whether, and why, a window is a game. Rules and the content type are
-    /// asked every time, as they can change; the process once per app id.
+    /// Whether, and why, a window is a game. Rules, the content type,
+    /// GameMode's registrations and an X11 window's hint are asked every
+    /// time, as they can change; the process once per app id, and a few
+    /// times more while it is not a game.
     fn verdict(&mut self, window_id: WindowId) -> Verdict {
         let Some(window) = self.windows.get(&window_id) else { return Verdict::NotGame };
         let app_id = crate::state::app_id(window);
@@ -438,16 +529,46 @@ impl Tileception {
         if window.wl_surface().is_some_and(|surface| crate::frame_timing::says_game(&surface)) {
             return Verdict::Game("it says so (content type)".into());
         }
-        if self.game.identities.get(&window_id).is_none_or(|(seen, _)| *seen != app_id) {
+        let now = Instant::now();
+        let known = self.game.identities.get(&window_id).filter(|identity| identity.app_id == app_id);
+        if known.is_none_or(|identity| identity.stale(now)) {
+            let looks = known.map_or(0, |identity| identity.looks) + 1;
             let pid = window_pid(self, window);
-            let reason = identify(Path::new("/proc"), pid, std::process::id(), &app_id, self.launcher.apps());
-            tracing::info!(window = window_id.0, app = app_id, pid, reason, "game check");
-            self.game.identities.insert(window_id, (app_id, reason));
+            let look = look(Path::new("/proc"), pid, std::process::id(), &app_id, self.launcher.apps());
+            tracing::info!(window = window_id.0, app = app_id, pid, game = look.game, hint = look.hint, "game check");
+            let identity = Identity { app_id, game: look.game, hint: look.hint, pids: look.pids, looked: now, looks };
+            self.game.identities.insert(window_id, identity);
         }
-        match self.game.identities.get(&window_id) {
-            Some((_, Some(reason))) => Verdict::Game(reason.clone()),
-            _ => Verdict::NotGame,
+        let x11 = window.x11_surface().map(smithay::xwayland::X11Surface::window_id);
+        let Some(identity) = self.game.identities.get(&window_id) else { return Verdict::NotGame };
+        if let Some(reason) = &identity.game {
+            return Verdict::Game(reason.clone());
         }
+        if self.game.registered.any_of(&identity.pids) {
+            return Verdict::Game("registered with GameMode".into());
+        }
+        let engine = identity.hint.clone();
+        let bypass = x11.is_some_and(|x11| self.bypasses_compositor(x11, now));
+        match (engine, bypass) {
+            (Some(engine), true) => Verdict::Hint(format!("{engine}, and asks to bypass the compositor")),
+            (Some(engine), false) => Verdict::Hint(engine),
+            (None, true) => Verdict::Hint("asks to bypass the compositor".into()),
+            (None, false) => Verdict::NotGame,
+        }
+    }
+
+    /// Whether an X11 window sets `_NET_WM_BYPASS_COMPOSITOR` to 1, asked
+    /// of Xwayland at most once every [`HINT_AGE`].
+    fn bypasses_compositor(&mut self, x11: u32, now: Instant) -> bool {
+        if let Some((window, bypass, asked)) = self.game.bypass
+            && window == x11
+            && now - asked < HINT_AGE
+        {
+            return bypass;
+        }
+        let bypass = self.x11_bypass_compositor(x11);
+        self.game.bypass = Some((x11, bypass, now));
+        bypass
     }
 
     /// The toast at the top centre saying game mode is on and how to leave
@@ -503,10 +624,14 @@ impl Tileception {
 }
 
 /// The process behind a window: the X11 client's own, or the Wayland
-/// client's (an X11 window's Wayland client would be Xwayland).
+/// client's (an X11 window's Wayland client would be Xwayland). An X11
+/// client is asked of the X server, which knows the process on the other
+/// end of its socket: the `_NET_WM_PID` a window carries is the number the
+/// program has for itself, which inside a Flatpak or other sandbox with its
+/// own process ids is another process's out here.
 fn window_pid(state: &Tileception, window: &smithay::desktop::Window) -> Option<u32> {
     if let Some(x11) = window.x11_surface() {
-        return x11.pid();
+        return x11.get_client_pid().ok().filter(|pid| *pid != 0).or_else(|| x11.pid());
     }
     let client = window.toplevel()?.wl_surface().client()?;
     let credentials = client.get_credentials(&state.display_handle).ok()?;
@@ -519,7 +644,8 @@ struct Process {
     exe: Option<PathBuf>,
     cmdline: Vec<String>,
     parent: u32,
-    cgroup: String,
+    /// The Flatpak app it runs in, if any.
+    flatpak: Option<String>,
 }
 
 fn read_process(proc: &Path, pid: u32) -> Option<Process> {
@@ -534,8 +660,43 @@ fn read_process(proc: &Path, pid: u32) -> Option<Process> {
             .map(|arg| String::from_utf8_lossy(arg).into_owned())
             .collect(),
         parent: parent_of(&stat)?,
-        cgroup: std::fs::read_to_string(dir.join("cgroup")).unwrap_or_default(),
+        flatpak: flatpak_of(&dir),
     })
+}
+
+/// The Flatpak app the process in `dir` runs in: named by its systemd
+/// scope, or else by the `.flatpak-info` every Flatpak sandbox has at its
+/// root, which is how the desktop portals tell too. The file is there
+/// whoever started the sandbox, a scope only when systemd made one.
+fn flatpak_of(dir: &Path) -> Option<String> {
+    let cgroup = std::fs::read_to_string(dir.join("cgroup")).unwrap_or_default();
+    if let Some(app) = flatpak_app(&cgroup) {
+        return Some(app.to_owned());
+    }
+    let info = std::fs::read_to_string(dir.join("root/.flatpak-info")).ok()?;
+    flatpak_info_app(&info).map(str::to_owned)
+}
+
+/// The app a sandbox's `.flatpak-info` names: `name` under `[Application]`.
+fn flatpak_info_app(info: &str) -> Option<&str> {
+    let lines = info.lines().map(str::trim).skip_while(|line| *line != "[Application]").skip(1);
+    lines.take_while(|line| !line.starts_with('[')).find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim_end() == "name" && !value.trim().is_empty()).then(|| value.trim())
+    })
+}
+
+/// Lutris starts every game under its `lutris-wrapper`, which stays the
+/// game's ancestor after Lutris itself is closed: it adopts the game's
+/// orphaned processes. It renames itself `lutris-wrapper: <game>` where it
+/// can, and is otherwise a Python script of that name.
+fn is_lutris_wrapper(process: &Process) -> bool {
+    process.cmdline.first().is_some_and(|first| first.starts_with("lutris-wrapper:"))
+        || process
+            .cmdline
+            .iter()
+            .take(2)
+            .any(|arg| Path::new(arg).file_name().is_some_and(|name| name == "lutris-wrapper"))
 }
 
 /// The parent pid from `/proc/<pid>/stat`. The name before it is in
@@ -578,12 +739,60 @@ fn is_game_entry(app: &tileception_apps::App) -> bool {
     app.categories.iter().any(|category| category == "Game")
 }
 
+/// What one look at a window's process found.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Look {
+    /// Why it is a game.
+    game: Option<String>,
+    /// Why it may be one: a weak signal.
+    hint: Option<String>,
+    /// The process and its ancestors up to `own_pid`.
+    pids: Vec<u32>,
+}
+
+/// Looks at the process `pid` of a window with `app_id`: what runs it and
+/// what started it ([`identify`]), then the engines it has loaded.
+fn look(proc: &Path, pid: Option<u32>, own_pid: u32, app_id: &str, apps: &AppIndex) -> Look {
+    use crate::game_engines::{Strength, engines_of, names};
+    let mut look = Look { game: identify(proc, pid, own_pid, app_id, apps), ..Look::default() };
+    let Some(pid) = pid else { return look };
+    look.pids = lineage(proc, pid, own_pid);
+    if look.game.is_none() {
+        let engines = engines_of(proc, pid);
+        look.game = names(&engines, Strength::Strong).map(|names| format!("uses {names}"));
+        look.hint = names(&engines, Strength::Weak).map(|names| format!("uses {names}"));
+    }
+    look
+}
+
+/// A process and its ancestors, the nearest first, up to but without
+/// `own_pid` and init.
+fn lineage(proc: &Path, pid: u32, own_pid: u32) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let mut pid = pid;
+    while pid > 1 && pid != own_pid && pids.len() <= MAX_ANCESTORS && !pids.contains(&pid) {
+        pids.push(pid);
+        let stat = std::fs::read_to_string(proc.join(pid.to_string()).join("stat")).unwrap_or_default();
+        let Some(parent) = parent_of(&stat) else { break };
+        pid = parent;
+    }
+    pids
+}
+
 /// Why the window of process `pid` with `app_id` is a game, or `None`.
 /// A game is whatever runs under Wine, or whatever has a desktop entry in
 /// the `Game` category (its own, by app id, Flatpak or program), or was
 /// started, however indirectly, by a program that has one: Steam, Lutris,
-/// Heroic or a game's own launcher. The search stops at `own_pid`, so
-/// programs started from Tileception's launcher are not all games.
+/// Heroic, Bottles or a game's own launcher. The search stops at
+/// `own_pid`, so programs started from Tileception's launcher are not all
+/// games.
+///
+/// The processes are the ones seen from here. A Flatpak launcher's games
+/// have process ids of their own inside its sandbox, but a Wayland
+/// client's is the socket's, and so the one outside; from there the chain
+/// of parents leads out of the sandbox through `bwrap` like any other.
+/// It rarely needs to: every process in the sandbox names the launcher's
+/// app.
 fn identify(proc: &Path, pid: Option<u32>, own_pid: u32, app_id: &str, apps: &AppIndex) -> Option<String> {
     if let Some(app) = apps.get(&format!("{app_id}.desktop")).filter(|app| is_game_entry(app)) {
         return Some(format!("{} is a game", app.id));
@@ -593,7 +802,9 @@ fn identify(proc: &Path, pid: Option<u32>, own_pid: u32, app_id: &str, apps: &Ap
     if runs_wine(&first) {
         return Some("runs under Wine".into());
     }
-    if let Some(app) = flatpak_app(&first.cgroup)
+    if let Some(app) = first
+        .flatpak
+        .as_deref()
         .and_then(|app_id| apps.get(&format!("{app_id}.desktop")))
         .filter(|app| is_game_entry(app))
     {
@@ -601,6 +812,9 @@ fn identify(proc: &Path, pid: Option<u32>, own_pid: u32, app_id: &str, apps: &Ap
     }
     let mut process = first;
     for depth in 0..MAX_ANCESTORS {
+        if depth > 0 && is_lutris_wrapper(&process) {
+            return Some("started by Lutris (a game launcher)".into());
+        }
         if let Some(app) = entries_for(&process, apps).into_iter().find(|app| is_game_entry(app)) {
             // Named by the program, not the entry: a launcher such as Steam
             // is also run by every game shortcut it makes.
@@ -647,14 +861,73 @@ mod tests {
 
     #[test]
     fn mouse_look_counts_without_a_known_game() {
-        let play = |fullscreen, locked, cursor_hidden| Play { fullscreen, locked, cursor_hidden };
-        assert!(play(true, false, false).playing(true));
-        assert!(play(false, true, false).playing(true));
-        assert!(!play(false, false, false).playing(true));
+        let play = |fullscreen, locked, cursor_hidden| Play { fullscreen, locked, cursor_hidden, confined: false };
+        assert!(play(true, false, false).playing(Sure::Game));
+        assert!(play(false, true, false).playing(Sure::Game));
+        assert!(!play(false, false, false).playing(Sure::Game));
         // A video player: fullscreen, but it never takes the pointer.
-        assert!(!play(true, false, true).playing(false));
-        assert!(play(true, true, true).playing(false));
-        assert!(!play(false, true, true).playing(false));
+        assert!(!play(true, false, true).playing(Sure::Unknown));
+        assert!(play(true, true, true).playing(Sure::Unknown));
+        assert!(!play(false, true, true).playing(Sure::Unknown));
+    }
+
+    #[test]
+    fn a_hint_counts_only_fullscreen_with_the_pointer_held() {
+        let play = |fullscreen, locked, cursor_hidden| Play { fullscreen, locked, cursor_hidden, confined: false };
+        // mpv maps SDL and OpenAL: fullscreen with the cursor hidden.
+        assert!(!play(true, false, true).playing(Sure::Hint));
+        // Blender maps them too, and locks the pointer to drag a value.
+        assert!(!play(false, true, true).playing(Sure::Hint));
+        // A game that draws its own cursor, or keeps the pointer inside.
+        assert!(play(true, true, false).playing(Sure::Hint));
+        assert!(!play(true, true, false).playing(Sure::Unknown));
+        let confined = Play { fullscreen: true, confined: true, ..Play::default() };
+        assert!(confined.playing(Sure::Hint));
+        assert!(!confined.playing(Sure::Unknown));
+        assert!(!Play { fullscreen: false, ..confined }.playing(Sure::Hint));
+        // Whatever plays unknown plays hinted, and whatever plays hinted
+        // plays as a game; none plays unless it could.
+        for bits in 0..16 {
+            let play = Play {
+                fullscreen: bits & 1 != 0,
+                locked: bits & 2 != 0,
+                confined: bits & 2 == 0 && bits & 4 != 0,
+                cursor_hidden: bits & 8 != 0,
+            };
+            assert!(!play.playing(Sure::Unknown) || play.playing(Sure::Hint), "{play:?}");
+            assert!(!play.playing(Sure::Hint) || play.playing(Sure::Game), "{play:?}");
+            assert!(!play.playing(Sure::Game) || play.could_play(), "{play:?}");
+        }
+    }
+
+    #[test]
+    fn a_process_is_looked_at_again_a_few_times_unless_a_game() {
+        let start = Instant::now();
+        let identity = |game: Option<&str>, looks| Identity {
+            app_id: String::new(),
+            game: game.map(str::to_owned),
+            hint: None,
+            pids: Vec::new(),
+            looked: start,
+            looks,
+        };
+        assert!(!identity(None, 1).stale(start + Duration::from_secs(4)));
+        assert!(identity(None, 1).stale(start + Duration::from_secs(5)));
+        assert!(!identity(None, 2).stale(start + Duration::from_secs(29)));
+        assert!(identity(None, 2).stale(start + Duration::from_secs(30)));
+        assert!(!identity(None, 3).stale(start + Duration::from_secs(3600)));
+        assert!(!identity(Some("uses Unity"), 1).stale(start + Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn reads_the_app_a_sandbox_names() {
+        let info = "[Application]\nname=com.usebottles.bottles\nruntime=runtime/org.gnome.Platform/x86_64/47\n\n\
+                    [Instance]\ninstance-id=123\nname=not-this\n";
+        assert_eq!(flatpak_info_app(info), Some("com.usebottles.bottles"));
+        assert_eq!(flatpak_info_app("[Runtime]\nname=org.gnome.Platform\n"), None);
+        assert_eq!(flatpak_info_app("[Instance]\nname=x\n[Application]\nruntime=y\n[Context]\nname=z\n"), None);
+        assert_eq!(flatpak_info_app("[Application]\n name = org.example.App \n"), Some("org.example.App"));
+        assert_eq!(flatpak_info_app(""), None);
     }
 
     /// A pretend `/proc` and applications folder.
@@ -677,6 +950,27 @@ mod tests {
             std::fs::write(dir.join("stat"), format!("{pid} (x) S {parent} 0 0")).expect("stat");
             std::fs::write(dir.join("cmdline"), cmdline.join("\0")).expect("cmdline");
             std::os::unix::fs::symlink(exe, dir.join("exe")).expect("exe link");
+        }
+
+        /// The libraries a process has mapped.
+        fn maps(&self, pid: u32, libraries: &[&str]) {
+            let lines: String =
+                libraries.iter().map(|path| format!("7f00-7f10 r-xp 00000000 08:01 9  {path}\n")).collect();
+            std::fs::write(self.root.join("proc").join(pid.to_string()).join("maps"), lines).expect("maps");
+        }
+
+        /// Puts a process in a Flatpak sandbox, as its root shows it.
+        fn sandbox(&self, pid: u32, app: &str) {
+            let root = self.root.join("proc").join(pid.to_string()).join("root");
+            std::fs::create_dir_all(&root).expect("sandbox root");
+            std::fs::write(root.join(".flatpak-info"), format!("[Application]\nname={app}\n")).expect("info");
+        }
+
+        /// Puts a process in the systemd scope of a Flatpak app.
+        fn scope(&self, pid: u32, app: &str) {
+            let cgroup =
+                format!("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-{app}-77.scope\n");
+            std::fs::write(self.root.join("proc").join(pid.to_string()).join("cgroup"), cgroup).expect("cgroup");
         }
 
         fn entry(&self, desktop_id: &str, exec: &str, categories: &str) {
@@ -762,5 +1056,131 @@ mod tests {
             identify(&fixture.proc(), Some(80), 50, "", &apps).as_deref(),
             Some("org.example.Puzzle.desktop is a game")
         );
+    }
+
+    #[test]
+    fn lutris_games_are_found_by_its_wrapper() {
+        let fixture = Fixture::new("lutris");
+        // No entry for Lutris here, and Lutris itself was closed: the
+        // wrapper now hangs off the session.
+        fixture.process(50, 1, "/usr/bin/tileception", &["tileception"]);
+        fixture.process(900, 1, "/usr/bin/python3.12", &["lutris-wrapper: Celeste"]);
+        fixture.process(910, 900, "/games/Celeste/Celeste.bin.x86_64", &["/games/Celeste/Celeste.bin.x86_64"]);
+        // Without setproctitle the wrapper keeps its script's command line.
+        fixture.process(
+            920,
+            1,
+            "/usr/bin/python3.12",
+            &["python3", "/usr/share/lutris/bin/lutris-wrapper", "Celeste", "0"],
+        );
+        fixture.process(930, 920, "/usr/bin/bash", &["bash", "start.sh"]);
+        fixture.process(940, 930, "/games/Celeste/Celeste", &["./Celeste"]);
+        // A program that merely mentions the wrapper is not one.
+        fixture.process(950, 50, "/usr/bin/gedit", &["gedit", "--new-window", "lutris-wrapper"]);
+        fixture.process(960, 950, "/usr/bin/foot", &["foot"]);
+        let apps = fixture.apps();
+        let lutris = Some("started by Lutris (a game launcher)");
+        assert_eq!(identify(&fixture.proc(), Some(910), 50, "", &apps).as_deref(), lutris);
+        assert_eq!(identify(&fixture.proc(), Some(940), 50, "", &apps).as_deref(), lutris);
+        assert_eq!(identify(&fixture.proc(), Some(960), 50, "foot", &apps), None);
+    }
+
+    #[test]
+    fn a_launchers_own_window_and_electron_children_follow_its_entry() {
+        let fixture = Fixture::new("heroic");
+        // Heroic: an Electron program whose games are its main process's
+        // descendants, through the store's command line tool.
+        fixture.entry("heroic", "/opt/Heroic/heroic %U", "Game;");
+        fixture.process(50, 1, "/usr/bin/tileception", &["tileception"]);
+        fixture.process(300, 50, "/opt/Heroic/heroic", &["/opt/Heroic/heroic"]);
+        fixture.process(310, 300, "/opt/Heroic/heroic", &["/opt/Heroic/heroic", "--type=renderer"]);
+        fixture.process(320, 300, "/opt/Heroic/resources/bin/legendary", &["legendary", "launch", "Game"]);
+        fixture.process(330, 320, "/games/Game/Game.x86_64", &["/games/Game/Game.x86_64"]);
+        let apps = fixture.apps();
+        assert_eq!(
+            identify(&fixture.proc(), Some(310), 50, "heroic", &apps).as_deref(),
+            Some("heroic.desktop is a game")
+        );
+        assert_eq!(
+            identify(&fixture.proc(), Some(330), 50, "", &apps).as_deref(),
+            Some("started by heroic (a game launcher)")
+        );
+    }
+
+    #[test]
+    fn a_flatpak_launchers_games_name_its_app() {
+        let fixture = Fixture::new("flatpak");
+        fixture.entry("com.usebottles.bottles", "flatpak run com.usebottles.bottles", "Utility;Game;Emulator;");
+        fixture.entry("org.gnome.Calculator", "flatpak run org.gnome.Calculator", "Utility;Calculator;");
+        fixture.process(50, 1, "/usr/bin/tileception", &["tileception"]);
+        // Outside: bwrap, started for the launcher. Inside, the launcher
+        // and a native game it started, with the process ids seen from
+        // outside. The game is in the sandbox without a scope of its own.
+        fixture.process(400, 50, "/usr/bin/bwrap", &["bwrap", "--args", "40", "bottles"]);
+        fixture.process(410, 400, "/app/bin/bottles", &["/app/bin/bottles"]);
+        fixture.process(420, 410, "/run/host/games/quake", &["/run/host/games/quake"]);
+        fixture.sandbox(420, "com.usebottles.bottles");
+        // One with a scope and no readable root.
+        fixture.process(430, 410, "/run/host/games/doom", &["/run/host/games/doom"]);
+        fixture.scope(430, "com.usebottles.bottles");
+        // A sandboxed program that is no game.
+        fixture.process(500, 50, "/usr/bin/bwrap", &["bwrap", "--args", "41", "gnome-calculator"]);
+        fixture.process(510, 500, "/app/bin/gnome-calculator", &["gnome-calculator"]);
+        fixture.sandbox(510, "org.gnome.Calculator");
+        let apps = fixture.apps();
+        let bottles = Some("Flatpak com.usebottles.bottles.desktop is a game");
+        assert_eq!(identify(&fixture.proc(), Some(420), 50, "", &apps).as_deref(), bottles);
+        assert_eq!(identify(&fixture.proc(), Some(430), 50, "", &apps).as_deref(), bottles);
+        assert_eq!(identify(&fixture.proc(), Some(510), 50, "org.gnome.Calculator", &apps), None);
+        // The chain of parents leaves the sandbox through bwrap.
+        assert_eq!(lineage(&fixture.proc(), 420, 50), [420, 410, 400]);
+    }
+
+    #[test]
+    fn engines_tell_a_game_or_only_hint_at_one() {
+        let fixture = Fixture::new("engines");
+        fixture.entry("mpv", "mpv --player-operation-mode=pseudo-gui -- %U", "AudioVideo;Player;");
+        fixture.entry("steam", "/usr/bin/steam %U", "Game;");
+        fixture.process(50, 1, "/usr/bin/tileception", &["tileception"]);
+        fixture.process(600, 50, "/games/Knight/knight.x86_64", &["./knight.x86_64"]);
+        fixture.maps(600, &["/games/Knight/UnityPlayer.so", "/usr/lib/libSDL2-2.0.so.0"]);
+        fixture.process(610, 50, "/usr/bin/mpv", &["mpv", "film.mkv"]);
+        fixture.maps(610, &["/usr/lib/libavdevice.so.60", "/usr/lib/libSDL2-2.0.so.0", "/usr/lib/libopenal.so.1"]);
+        fixture.process(620, 50, "/usr/bin/foot", &["foot"]);
+        fixture.maps(620, &["/usr/lib/libc.so.6"]);
+        fixture.process(100, 1, "/usr/bin/steam", &["steam"]);
+        fixture.process(630, 100, "/games/hl", &["/games/hl"]);
+        fixture.maps(630, &["/usr/lib/libSDL2-2.0.so.0"]);
+        let apps = fixture.apps();
+        let look = |pid, app_id| look(&fixture.proc(), Some(pid), 50, app_id, &apps);
+        assert_eq!(
+            look(600, ""),
+            Look { game: Some("uses Unity".into()), hint: Some("uses SDL".into()), pids: vec![600] }
+        );
+        assert_eq!(look(610, "mpv"), Look { game: None, hint: Some("uses SDL and OpenAL".into()), pids: vec![610] });
+        assert_eq!(look(620, "foot"), Look { game: None, hint: None, pids: vec![620] });
+        // What started it settles it before its libraries are read.
+        assert_eq!(
+            look(630, ""),
+            Look { game: Some("started by steam (a game launcher)".into()), hint: None, pids: vec![630, 100] }
+        );
+        // A window whose process is unknown has only its app id.
+        assert_eq!(super::look(&fixture.proc(), None, 50, "mpv", &apps), Look::default());
+    }
+
+    #[test]
+    fn a_lineage_ends_at_tileception_init_or_a_loop() {
+        let fixture = Fixture::new("lineage");
+        fixture.process(50, 1, "/usr/bin/tileception", &["tileception"]);
+        fixture.process(60, 50, "/usr/bin/sh", &["sh"]);
+        fixture.process(70, 60, "/usr/bin/game", &["game"]);
+        fixture.process(80, 1, "/usr/bin/game", &["game"]);
+        fixture.process(90, 91, "/usr/bin/a", &["a"]);
+        fixture.process(91, 90, "/usr/bin/b", &["b"]);
+        assert_eq!(lineage(&fixture.proc(), 70, 50), [70, 60]);
+        assert_eq!(lineage(&fixture.proc(), 80, 50), [80]);
+        assert_eq!(lineage(&fixture.proc(), 90, 50), [90, 91]);
+        // A process that is gone is still the one GameMode may hold.
+        assert_eq!(lineage(&fixture.proc(), 4242, 50), [4242]);
     }
 }
