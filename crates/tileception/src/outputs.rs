@@ -34,7 +34,7 @@ pub struct ConnectedMonitor {
     pub transform: Transform,
     /// The screen this one shows instead of a desktop, while it does.
     pub mirror: Option<String>,
-    /// The monitor identity, unless another connected screen shares it.
+    /// Unique EDID monitor identity, or `None` if absent or duplicated among connected outputs.
     pub identity: Option<String>,
 }
 
@@ -88,9 +88,8 @@ pub struct Outputs {
     /// The areas of the last screen, from when it went, so they come back
     /// with it.
     remembered: Option<Remembered>,
-    /// The desktops of screens that went while another stayed, by monitor
-    /// identity or else connector name (`screen_key`), so their windows go
-    /// back as they were when the screen returns.
+    /// Saved desktops of disconnected outputs, keyed by [`Tileception::screen_key`],
+    /// so their windows return to the same layout on reconnect.
     departed: BTreeMap<String, Departed>,
     /// Screens that show another instead of a desktop of their own.
     pub mirroring: crate::mirroring::Mirroring,
@@ -324,9 +323,8 @@ impl Tileception {
                 mirror: None,
             });
         }
-        // A screen mirrors another only while that one is on and is a
-        // desktop itself; otherwise it is a desktop of its own. Either may
-        // be named by connector or by monitor identity.
+        // Mirror only when the target output is enabled and not itself mirroring;
+        // both outputs may be referenced by connector name or monitor identity.
         let shown: Vec<Option<Output>> = runtime
             .iter()
             .map(|target| {
@@ -657,17 +655,14 @@ impl Tileception {
         self.all_outputs().into_iter().find(|output| output.name() == name)
     }
 
-    /// A screen's monitor identity from its EDID, while no other connected
-    /// screen has the same one: identical monitors without serial numbers
-    /// cannot be told apart, so their connectors decide.
+    /// Returns `output`'s EDID identity if no other connected output shares it.
     pub fn output_identity(&self, output: &Output) -> Option<String> {
         let identity = crate::edid::identity(output)?;
         let others = self.outputs.connected.values().filter(|other| *other != output).map(crate::edid::identity);
         crate::scale::unique_identity(Some(&identity), others).map(str::to_string)
     }
 
-    /// A screen's own entry in `outputs`: for its monitor, else for its
-    /// connector.
+    /// Looks up `output`'s explicit `[outputs]` entry (monitor identity first, then connector).
     pub fn output_entry<'a>(
         &self,
         outputs: &'a BTreeMap<String, OutputConfig>,
@@ -676,7 +671,7 @@ impl Tileception {
         crate::scale::own_entry(outputs, &output.name(), self.output_identity(output).as_deref())
     }
 
-    /// The entry in `outputs` that applies to a screen: its own, else `"*"`.
+    /// Looks up the effective `[outputs]` entry for `output` (own entry, falling back to `"*"`).
     pub fn output_setting<'a>(
         &self,
         outputs: &'a BTreeMap<String, OutputConfig>,
@@ -685,23 +680,19 @@ impl Tileception {
         crate::scale::entry(outputs, &output.name(), self.output_identity(output).as_deref())
     }
 
-    /// Whether a screen named in the config (`mirror`, a touchscreen's
-    /// `output`) is this one, by connector or monitor identity.
+    /// Returns whether a config reference (e.g. `mirror` or touchscreen `output`) matches `output`.
     pub fn refers_to(&self, reference: &str, output: &Output) -> bool {
         crate::scale::names(reference, &output.name(), self.output_identity(output).as_deref())
     }
 
-    /// The connected screen, with a desktop or not, that a name in the
-    /// config refers to.
+    /// Finds the connected output (desktop or mirror) matching a config reference.
     pub fn connected_referred(&self, reference: &str) -> Option<Output> {
         self.outputs
             .connected_named(reference)
             .or_else(|| self.outputs.connected.values().find(|output| self.refers_to(reference, output)).cloned())
     }
 
-    /// What a screen's desktops are remembered by while it is gone: its
-    /// monitor, so another monitor on the same port starts afresh, else its
-    /// connector.
+    /// Key used to remember a disconnected output's desktops (monitor identity, else connector name).
     fn screen_key(&self, output: &Output) -> String {
         self.output_identity(output).unwrap_or_else(|| output.name())
     }
@@ -1912,12 +1903,28 @@ impl Tileception {
             return position;
         };
         if target != current {
+            // Where the pointer holds a window moving as itself, so it stays
+            // under the pointer on the new screen.
+            let held = self.move_drag.filter(|drag| drag.free).and_then(|drag| {
+                let rect = self.world.float_rect(drag.window)?;
+                Some((drag.last.x - rect.x, drag.last.y - rect.y))
+            });
             if let Some(drag) = self.move_drag {
                 let _ = self.move_window_to_output(drag.window, &target);
             }
             self.activate_output(&target);
             if let Some(drag) = self.move_drag.as_mut() {
                 drag.target = None;
+                // The last point was on the screen it left.
+                drag.last = position;
+            }
+            if let Some(drag) = self.move_drag
+                && let Some((x_held, y_held)) = held
+                && let Some(rect) = self.world.float_rect(drag.window)
+            {
+                let placed = Rect::new(position.x - x_held, position.y - y_held, rect.w, rect.h);
+                self.world.set_float_rect(drag.window, placed);
+                self.apply_layout();
             }
         }
         // A window dragged over another area of a split screen goes along.
@@ -2037,10 +2044,8 @@ impl Tileception {
         bounds.unwrap_or_else(|| self.output_rect())
     }
 
-    /// One line per screen, or per area of a split screen: name, whether
-    /// input goes there, size in pixels, logical position and scale, then
-    /// the monitor identity, quoted as an `[outputs]` key, when the EDID
-    /// gave one.
+    /// Formats one line per output (or split area): name, active flag, pixel size,
+    /// logical position, scale, and quoted EDID monitor identity if available.
     pub fn outputs_status(&self) -> String {
         let active = self.active_area();
         self.all_areas()
@@ -2099,7 +2104,7 @@ fn world_windows(world: &World) -> Vec<WindowId> {
     remembered_windows(&world.snapshot().root).into_iter().chain(world.minimized()).collect()
 }
 
-/// ` monitor "<identity>"` for `outputs_status`, or nothing.
+/// Formats the ` monitor "<identity>"` suffix for `outputs_status`.
 fn monitor_suffix(output: &Output) -> String {
     crate::edid::identity(output).map(|identity| format!(" monitor {identity:?}")).unwrap_or_default()
 }
