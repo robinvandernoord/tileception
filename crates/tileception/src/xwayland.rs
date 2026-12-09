@@ -176,6 +176,29 @@ impl Tileception {
         }
     }
 
+    /// Moves an X11 menu or tooltip to `place` on the X screen. The window
+    /// manager's connection (smithay's) refuses to place windows that place
+    /// themselves, so this goes through our own, as any client's may. What
+    /// was asked stands in until X reports the change.
+    pub(crate) fn move_overlay(&mut self, overlay: &X11Surface, place: Rectangle<i32, Logical>) {
+        use x11rb::{
+            connection::Connection as _,
+            protocol::xproto::{ConfigureWindowAux, ConnectionExt as _},
+        };
+        let Some(connection) = self.x11_query() else { return };
+        let aux = ConfigureWindowAux::new().x(place.loc.x).y(place.loc.y);
+        let sent = connection.configure_window(overlay.window_id(), &aux).map(drop).and_then(|()| connection.flush());
+        match sent {
+            Ok(()) => {
+                self.x11_overlay_geometry.insert(overlay.window_id(), place);
+            }
+            Err(error) => {
+                tracing::warn!("lost the connection moving a menu in Xwayland: {error}");
+                self.x11_query = None;
+            }
+        }
+    }
+
     /// The X server's top-level windows, the lowest first.
     pub(crate) fn x11_stacking(&mut self) -> Vec<u32> {
         use x11rb::{connection::Connection as _, protocol::xproto::ConnectionExt as _};

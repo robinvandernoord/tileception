@@ -229,6 +229,13 @@ impl RemoteCursor {
     }
 }
 
+/// Where a menu at `overlay` on the X screen goes when its window moves by
+/// `delta`: it keeps its place from the window's corner. None when the
+/// window stayed.
+fn moved_along(overlay: Rectangle<i32, Logical>, delta: Point<i32, Logical>) -> Option<Rectangle<i32, Logical>> {
+    (delta != Point::default()).then(|| Rectangle::new(overlay.loc + delta, overlay.size))
+}
+
 /// An area of a canvas, when it lies within it.
 fn within(area: Area, canvas: &Canvas) -> bool {
     area.width > 0
@@ -1408,7 +1415,23 @@ impl Tileception {
             } else {
                 x11.geometry().loc
             };
+            // Read after the stand-ins were arranged, which moves it too.
+            let before = x11.geometry().loc;
             let _ = x11.configure(Rectangle::new(place, size));
+            self.move_away_overlays(window, place - before);
+        }
+    }
+
+    /// One of this machine's X11 windows shown elsewhere moved by `delta` on
+    /// the X screen, as its place on that machine changed. Its open menus
+    /// and tooltips go with it: they placed themselves from where it was,
+    /// and would otherwise stay there, apart from their window in its
+    /// picture and under the pointer.
+    pub(crate) fn move_away_overlays(&mut self, window: WindowId, delta: Point<i32, Logical>) {
+        for overlay in self.handoff.windows.overlays_of(window) {
+            if let Some(place) = moved_along(self.overlay_geometry(&overlay), delta) {
+                self.move_overlay(&overlay, place);
+            }
         }
     }
 
@@ -1742,6 +1765,19 @@ mod tests {
         // A key down here is still let go of, so none stays stuck.
         assert_eq!(away_key_route(false, false, false), AwayKey::Type);
         assert_eq!(away_key_route(true, false, false), AwayKey::Drop);
+    }
+
+    #[test]
+    fn a_menu_keeps_its_place_from_its_window_as_the_window_moves() {
+        let menu = Rectangle::new((1400, 300).into(), (146, 171).into());
+        // The window went from the right half of that screen to the left.
+        let moved = moved_along(menu, (-634, 0).into()).expect("the window moved");
+        assert_eq!(moved, Rectangle::new((766, 300).into(), (146, 171).into()));
+        // From the window's corner the menu is where it opened.
+        let (before, after) = (Point::<i32, Logical>::from((1932, 34)), Point::from((1298, 34)));
+        assert_eq!(menu.loc - before, moved.loc - after);
+        // A window that only changed size leaves its menus alone.
+        assert_eq!(moved_along(menu, (0, 0).into()), None);
     }
 
     #[test]
