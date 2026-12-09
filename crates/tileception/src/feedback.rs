@@ -1,11 +1,17 @@
 //! "Send feedback": confirm an exact preview and optional system details
-//! before opening a pre-filled GitHub issue in the browser. The issue is
+//! before opening a pre-filled GitHub issue in the browser. That issue is
 //! filed under the user's own GitHub account; nothing is sent from here.
 //!
 //! An optional screenshot is picked with the area screenshot tool, which
 //! can draw on it and blur what is private. A link cannot carry a picture,
 //! so it goes on the clipboard and into a file when the issue opens, for
 //! the user to paste or attach on GitHub themselves.
+//!
+//! With a relay configured (`[feedback] relay`), the review also offers to
+//! send without a GitHub account: the title, text, details and screenshot
+//! go to the relay, which files the issue as its GitHub App's bot. That
+//! issue and its screenshot are public at once. No key ships here: the
+//! relay holds it (`crates/tileception-feedback-relay`).
 
 use std::{
     fmt::Write as _,
@@ -15,15 +21,18 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use smithay::{
     backend::{
         allocator::Fourcc,
         renderer::{element::memory::MemoryRenderBuffer, gles::GlesRenderer},
     },
     input::keyboard::keysyms,
+    reexports::calloop::channel,
     utils::Transform,
 };
 use tileception_core::{Point, Rect};
@@ -120,6 +129,183 @@ fn issue_url_with_body(title: &str, body: &str) -> String {
     format!("{NEW_ISSUE}?template=feedback.md&labels=feedback&title={}&body={}", encode(title), encode(body))
 }
 
+/// The `[feedback]` section.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FeedbackConfig {
+    /// The address of a feedback relay, which files feedback for people
+    /// without a GitHub account. Empty: feedback only opens in the browser.
+    pub relay: String,
+}
+
+impl FeedbackConfig {
+    /// Where feedback is posted, if a relay is set.
+    fn endpoint(&self) -> Option<String> {
+        let relay = self.relay.trim().trim_end_matches('/');
+        let web = ["https://", "http://"].iter().any(|scheme| relay.len() > scheme.len() && relay.starts_with(scheme));
+        if !web || relay.chars().any(|character| character.is_whitespace() || character.is_control()) {
+            return None;
+        }
+        Some(if relay.ends_with(RELAY_PATH) { relay.to_string() } else { format!("{relay}{RELAY_PATH}") })
+    }
+}
+
+const RELAY_PATH: &str = "/v1/feedback";
+/// A relay that takes longer than this, screenshot included, has failed.
+const RELAY_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// One submission to the relay, exactly as it is sent.
+#[derive(Debug, Clone, PartialEq)]
+struct Outgoing {
+    endpoint: String,
+    title: String,
+    body: String,
+    details: Option<String>,
+    png: Option<Arc<[u8]>>,
+}
+
+impl Outgoing {
+    /// The relay's request: text as it is, the picture in base64. The
+    /// relay's trap for programs, `website`, stays empty.
+    fn json(&self) -> serde_json::Value {
+        let mut request = serde_json::json!({ "title": self.title, "body": self.body, "website": "" });
+        if let Some(details) = &self.details {
+            request["details"] = details.as_str().into();
+        }
+        if let Some(png) = &self.png {
+            request["screenshot"] = base64::engine::general_purpose::STANDARD.encode(png).into();
+        }
+        request
+    }
+
+    /// Sends it and waits for the answer. Not for the compositor's thread.
+    fn post(&self) -> Result<Filed, String> {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(RELAY_TIMEOUT))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut response = agent
+            .post(&self.endpoint)
+            .header("User-Agent", concat!("tileception/", env!("CARGO_PKG_VERSION")))
+            .send_json(self.json())
+            .map_err(|error| format!("The relay could not be reached ({error})."))?;
+        let status = response.status().as_u16();
+        let answer = response.body_mut().with_config().limit(64 * 1024).read_to_string().unwrap_or_default();
+        relay_reply(status, &answer)
+    }
+}
+
+/// The issue a relay filed.
+#[derive(Debug, Clone, PartialEq)]
+struct Filed {
+    url: String,
+    number: Option<u64>,
+}
+
+/// One line of a relay's words, short enough to show.
+fn shown(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut line: String = line.chars().filter(|character| !character.is_control()).take(240).collect();
+    if text.chars().count() > 240 {
+        line.push('\u{2026}');
+    }
+    line
+}
+
+/// What a relay's answer means: the filed issue, or why there is none, in
+/// the relay's own words where it gave any.
+fn relay_reply(status: u16, answer: &str) -> Result<Filed, String> {
+    let answer: serde_json::Value = serde_json::from_str(answer).unwrap_or_default();
+    if (200..300).contains(&status) {
+        // The address is opened and copied later: only a plain web address
+        // will do.
+        return match answer.get("url").and_then(serde_json::Value::as_str) {
+            Some(url)
+                if (url.starts_with("https://") || url.starts_with("http://"))
+                    && url.len() <= 2048
+                    && !url.chars().any(|character| character.is_whitespace() || character.is_control()) =>
+            {
+                Ok(Filed { url: url.to_string(), number: answer.get("number").and_then(serde_json::Value::as_u64) })
+            }
+            _ => Err("The relay did not say where the issue is.".into()),
+        };
+    }
+    match answer.get("message").and_then(serde_json::Value::as_str).map(shown) {
+        Some(message) if !message.is_empty() => Err(message),
+        _ => Err(format!("The relay answered with error {status}.")),
+    }
+}
+
+/// Where sending through the relay stands.
+#[derive(Debug, Clone, PartialEq)]
+enum Relay {
+    Idle,
+    Sending,
+    Sent {
+        filed: Filed,
+        /// The link was put on the clipboard.
+        copied: bool,
+    },
+    /// Why it was not sent. The text is kept, to try again or to open in
+    /// the browser instead.
+    Failed(String),
+}
+
+impl Relay {
+    /// Sending or sent: nothing about the feedback can change any more.
+    fn settled(&self) -> bool {
+        matches!(self, Relay::Sending | Relay::Sent { .. })
+    }
+}
+
+/// What the dialog says in place of the preview once the issue is filed.
+fn sent_text(filed: &Filed, copied: bool) -> String {
+    let issue = filed.number.map_or_else(|| "an issue".to_string(), |number| format!("issue #{number}"));
+    let mut text = format!(
+        "Thank you! Your feedback was filed as {issue}. It is public now, at:\n\n{}\n\nAnswers appear there; \
+         keep the link to follow them.",
+        filed.url
+    );
+    if copied {
+        text.push_str("\n\nThe link is on the clipboard.");
+    }
+    text
+}
+
+/// The heading and the line under it. The second is a warning when sending
+/// failed.
+fn headings(review: bool, relay: bool, state: &Relay) -> (&'static str, String, bool) {
+    match state {
+        Relay::Sending => ("Sending feedback...", "Waiting for the relay to file the issue.".into(), false),
+        Relay::Sent { .. } => ("Feedback sent", "Filed without a GitHub account, as a public issue.".into(), false),
+        Relay::Failed(message) => ("Send feedback", format!("Not sent: {message}"), true),
+        Relay::Idle if !review => {
+            ("Send feedback", "Write your feedback, then review before opening GitHub.".into(), false)
+        }
+        Relay::Idle if relay => (
+            "Send feedback",
+            "\"Send publicly\" needs no account: the issue and its screenshot are public at once.".into(),
+            false,
+        ),
+        Relay::Idle => ("Send feedback", "Review exactly what will open on GitHub.".into(), false),
+    }
+}
+
+/// The buttons along the bottom with their natural widths, the step forward
+/// last. `relay` says whether a relay is configured.
+fn buttons(review: bool, relay: bool, state: &Relay) -> &'static [(Action, f64)] {
+    match state {
+        Relay::Sending => &[(Action::Cancel, 96.0)],
+        Relay::Sent { .. } => &[(Action::CopyLink, 112.0), (Action::OpenIssue, 124.0), (Action::Cancel, 96.0)],
+        Relay::Idle | Relay::Failed(_) if !review => &[(Action::Cancel, 96.0), (Action::Review, 148.0)],
+        Relay::Idle | Relay::Failed(_) if relay => {
+            &[(Action::Cancel, 96.0), (Action::Edit, 96.0), (Action::Send, 148.0), (Action::Open, 148.0)]
+        }
+        Relay::Idle | Relay::Failed(_) => &[(Action::Cancel, 96.0), (Action::Edit, 96.0), (Action::Open, 148.0)],
+    }
+}
+
 /// A snapshot of exactly what the browser will receive. Details are only
 /// collected after the user checks the option, and discarded on unchecking.
 pub struct Feedback {
@@ -141,9 +327,99 @@ pub struct Feedback {
     selecting: Option<Action>,
     edited: Instant,
     repeat_text: bool,
+    relay: Relay,
 }
 
 impl Feedback {
+    fn new(title: &str, conversation: Option<String>) -> Self {
+        Feedback {
+            title: crate::text_input::TextInput::new(title),
+            message: crate::text_input::TextInput::default().multiline(4096),
+            details: None,
+            screenshot: Screenshot::Off,
+            conversation,
+            with_conversation: false,
+            selected: if title.is_empty() { Action::Title } else { Action::Message },
+            scroll: 0,
+            edit_scroll: 0,
+            review: false,
+            epoch: NEXT_DIALOG.fetch_add(1, Ordering::Relaxed),
+            compose: crate::ui::compose_state(),
+            selecting: None,
+            edited: Instant::now(),
+            repeat_text: false,
+            relay: Relay::Idle,
+        }
+    }
+
+    /// What goes to the relay at `endpoint`, or why it cannot go yet. The
+    /// relay puts the picture and the details in the issue itself, so the
+    /// body carries neither.
+    fn outgoing(&self, endpoint: String) -> Result<Outgoing, String> {
+        if self.title.text.trim().is_empty() {
+            return Err("Add a title first: choose Edit, then send again.".into());
+        }
+        if self.message.text.trim().is_empty() {
+            return Err("Write your feedback first: choose Edit, then send again.".into());
+        }
+        Ok(Outgoing {
+            endpoint,
+            title: self.title.text.trim().to_string(),
+            body: issue_body(
+                &self.message.text,
+                None,
+                self.conversation.as_deref().filter(|_| self.with_conversation),
+                None,
+            ),
+            details: self.details.clone(),
+            png: match &self.screenshot {
+                Screenshot::Attached(shot) => Some(shot.png.clone()),
+                Screenshot::Off | Screenshot::Dropped => None,
+            },
+        })
+    }
+
+    /// Starts sending: the submission to post, unless one is on its way or
+    /// filed already. What cannot be sent yet shows as a failure.
+    fn start_sending(&mut self, endpoint: String) -> Option<Outgoing> {
+        if self.relay.settled() {
+            return None;
+        }
+        match self.outgoing(endpoint) {
+            Ok(outgoing) => {
+                self.relay = Relay::Sending;
+                self.review = true;
+                self.selected = Action::Cancel;
+                self.selecting = None;
+                Some(outgoing)
+            }
+            Err(message) => {
+                self.relay = Relay::Failed(message);
+                self.selected = Action::Edit;
+                None
+            }
+        }
+    }
+
+    /// The relay answered. Returns false if nothing was being sent.
+    fn sent(&mut self, result: Result<Filed, String>) -> bool {
+        if self.relay != Relay::Sending {
+            return false;
+        }
+        self.scroll = 0;
+        match result {
+            Ok(filed) => {
+                self.relay = Relay::Sent { filed, copied: false };
+                self.selected = Action::OpenIssue;
+            }
+            Err(message) => {
+                self.relay = Relay::Failed(message);
+                self.selected = Action::Send;
+            }
+        }
+        true
+    }
+
     /// The Wizard goes in the screenshot only with the conversation:
     /// it shows more than the last question and answer, so leaving the
     /// conversation out leaves the panel out too.
@@ -218,6 +494,12 @@ enum Action {
     Review,
     Edit,
     Open,
+    /// Sends through the relay, without a GitHub account.
+    Send,
+    /// Copies the filed issue's address.
+    CopyLink,
+    /// Opens the filed issue in the browser.
+    OpenIssue,
 }
 
 impl PointerAction for Action {
@@ -290,23 +572,7 @@ impl Tileception {
         self.close_power_menu();
         self.ui_pressed = None;
         self.stop_key_repeat();
-        self.feedback = Some(Feedback {
-            title: crate::text_input::TextInput::new(title),
-            message: crate::text_input::TextInput::default().multiline(4096),
-            details: None,
-            screenshot: Screenshot::Off,
-            conversation,
-            with_conversation: false,
-            selected: if title.is_empty() { Action::Title } else { Action::Message },
-            scroll: 0,
-            edit_scroll: 0,
-            review: false,
-            epoch: NEXT_DIALOG.fetch_add(1, Ordering::Relaxed),
-            compose: crate::ui::compose_state(),
-            selecting: None,
-            edited: Instant::now(),
-            repeat_text: false,
-        });
+        self.feedback = Some(Feedback::new(title, conversation));
         self.force_keyboard_focus_sync();
         self.schedule_render();
     }
@@ -392,8 +658,31 @@ impl Tileception {
                 }
                 self.schedule_render();
             }
+            Action::Send => self.feedback_send(),
+            Action::CopyLink => {
+                let Some(feedback) = &mut self.feedback else { return };
+                let Relay::Sent { filed, copied } = &mut feedback.relay else { return };
+                *copied = true;
+                let url = filed.url.clone();
+                feedback.selected = Action::CopyLink;
+                self.copy_text(url);
+                self.schedule_render();
+            }
+            Action::OpenIssue => {
+                let Some(Relay::Sent { filed, .. }) = self.feedback.as_ref().map(|feedback| &feedback.relay) else {
+                    return;
+                };
+                let url = filed.url.clone();
+                self.close_feedback();
+                self.spawn("xdg-open", &[url]);
+            }
             Action::Review | Action::Edit => {
                 if let Some(feedback) = &mut self.feedback {
+                    if feedback.relay.settled() {
+                        return;
+                    }
+                    // A failure belonged to the text as it was.
+                    feedback.relay = Relay::Idle;
                     feedback.review = action == Action::Review;
                     feedback.selected = if feedback.review { Action::Open } else { Action::Message };
                     feedback.scroll = 0;
@@ -403,6 +692,60 @@ impl Tileception {
             }
             Action::Title | Action::Message => {}
         }
+    }
+
+    /// Posts the feedback to the relay on a thread of its own; the answer
+    /// comes back through the event loop.
+    fn feedback_send(&mut self) {
+        let Some(endpoint) = self.config.file.feedback.endpoint() else { return };
+        let Some(feedback) = &mut self.feedback else { return };
+        let epoch = feedback.epoch;
+        let outgoing = feedback.start_sending(endpoint);
+        self.schedule_render();
+        let Some(outgoing) = outgoing else { return };
+        let (sender, receiver) = channel::channel();
+        let mut answered = false;
+        let registered = self.loop_handle.insert_source(receiver, move |event, _, state| {
+            let result = match event {
+                channel::Event::Msg(result) => result,
+                channel::Event::Closed if answered => return,
+                channel::Event::Closed => Err("Sending stopped without an answer.".into()),
+            };
+            answered = true;
+            state.feedback_sent(epoch, result);
+        });
+        let started = registered.is_ok()
+            && std::thread::Builder::new()
+                .name("tileception-feedback".into())
+                .spawn(move || {
+                    let _ = sender.send(outgoing.post());
+                })
+                .is_ok();
+        if !started {
+            self.feedback_sent(epoch, Err("Tileception could not start sending.".into()));
+        }
+    }
+
+    /// The relay's answer for the dialog that sent it. If that dialog was
+    /// closed meanwhile, a notification says how it went.
+    fn feedback_sent(&mut self, epoch: u64, result: Result<Filed, String>) {
+        if let Err(error) = &result {
+            tracing::warn!("feedback relay: {error}");
+        }
+        match &mut self.feedback {
+            Some(feedback) if feedback.epoch == epoch => {
+                feedback.sent(result);
+            }
+            _ => match result {
+                Ok(filed) => {
+                    self.notify_locally("Feedback sent", &filed.url, tileception_notify::Urgency::Normal);
+                }
+                Err(error) => {
+                    self.notify_locally("Feedback not sent", &error, tileception_notify::Urgency::Normal);
+                }
+            },
+        }
+        self.schedule_render();
     }
 
     /// Open and drawn: not waiting in the screenshot tool.
@@ -514,8 +857,11 @@ impl Tileception {
         let message_top = title.bottom() + 30.0;
         let message = Rect::new(left, message_top, inner, (above - message_top - 12.0).max(1.0));
         let review = self.feedback.as_ref().is_some_and(|feedback| feedback.review);
+        let relay = self.feedback.as_ref().map_or(&Relay::Idle, |feedback| &feedback.relay);
+        // Once it is on its way, what was sent cannot change.
+        let settled = relay.settled();
         let mut controls = if review { Vec::new() } else { vec![(Action::Title, title), (Action::Message, message)] };
-        if let Some(conversation) = conversation {
+        if let Some(conversation) = conversation.filter(|_| !settled) {
             controls.push((Action::Conversation, conversation));
         }
         // The screenshot's buttons, at the end of its row; the review only
@@ -535,14 +881,12 @@ impl Tileception {
             controls.push((*action, Rect::new(shot_x, shot.y + (shot.h - 30.0) / 2.0, width, 30.0)));
             shot_x += width + 6.0;
         }
-        controls.push((Action::Details, details));
+        if !settled {
+            controls.push((Action::Details, details));
+        }
         // Buttons sit together on the right, the step forward last, and
         // shrink alike when the screen is narrow.
-        let buttons: &[(Action, f64)] = if review {
-            &[(Action::Cancel, 96.0), (Action::Edit, 96.0), (Action::Open, 148.0)]
-        } else {
-            &[(Action::Cancel, 96.0), (Action::Review, 148.0)]
-        };
+        let buttons = buttons(review, self.config.file.feedback.endpoint().is_some(), relay);
         let gap = 8.0;
         let gaps = gap * (buttons.len() - 1) as f64;
         let natural: f64 = buttons.iter().map(|(_, width)| width).sum();
@@ -578,7 +922,10 @@ impl Tileception {
     /// The preview is literal text, including blank lines.
     fn feedback_lines(&self, width: f64) -> Vec<String> {
         let Some(feedback) = &self.feedback else { return Vec::new() };
-        let preview = format!("Title:\n{}\n\nBody:\n{}", feedback.title.text, feedback.body());
+        let preview = match &feedback.relay {
+            Relay::Sent { filed, copied } => sent_text(filed, *copied),
+            _ => format!("Title:\n{}\n\nBody:\n{}", feedback.title.text, feedback.body()),
+        };
         self.feedback_text_rows(&preview, width).into_iter().map(|range| preview[range].to_string()).collect()
     }
 
@@ -623,7 +970,9 @@ impl Tileception {
         feedback.repeat_text = !feedback.review && matches!(feedback.selected, Action::Title | Action::Message);
         feedback.selecting = None;
         if sym == keysyms::KEY_Escape {
-            if feedback.review {
+            if feedback.relay.settled() {
+                self.close_feedback()
+            } else if feedback.review {
                 self.feedback_activate(Action::Edit)
             } else {
                 self.close_feedback()
@@ -791,18 +1140,20 @@ impl Tileception {
         painter.fill(self.output_rect(), crate::theme::Colour([0.0, 0.0, 0.0, 0.62]), 0.0);
         painter.frosted(layout.panel, Shape::filled(theme.popup(), theme.radius));
         let label = |top, height| Rect::new(layout.panel.x + 16.0, layout.panel.y + top, layout.panel.w - 32.0, height);
-        painter.text("Send feedback", label(12.0, 32.0), Style::new(theme.font_size * 1.4, theme.text).weight(300));
-        if layout.panel.h >= 300.0 {
-            painter.text(
-                if feedback.review {
-                    "Review exactly what will open on GitHub."
-                } else {
-                    "Write your feedback, then review before opening GitHub."
-                },
-                label(44.0, 32.0),
-                Style::new(theme.font_size, theme.muted).lines(2),
-            );
+        let offered = self.config.file.feedback.endpoint().is_some();
+        let (heading, line, failed) = headings(feedback.review, offered, &feedback.relay);
+        let roomy = layout.panel.h >= 300.0;
+        // A failure is said even where there is no room for the second line.
+        if failed && !roomy {
+            painter.text(&line, label(12.0, 32.0), Style::new(theme.font_size, theme.warning).lines(2));
+        } else {
+            painter.text(heading, label(12.0, 32.0), Style::new(theme.font_size * 1.4, theme.text).weight(300));
         }
+        if roomy {
+            let colour = if failed { theme.warning } else { theme.muted };
+            painter.text(&line, label(44.0, 32.0), Style::new(theme.font_size, colour).lines(2));
+        }
+        let sent = matches!(feedback.relay, Relay::Sent { .. });
         for (action, rect) in &layout.controls {
             let selected = feedback.selected == *action;
             match action {
@@ -831,9 +1182,16 @@ impl Tileception {
                     painter.text(text, label, Style::new(theme.font_size, theme.text));
                 }
                 _ => {
-                    let primary = matches!(action, Action::Review | Action::Open);
+                    let primary =
+                        matches!(action, Action::Review | Action::Open) || (sent && *action == Action::Cancel);
                     let text = match action {
+                        Action::Cancel if feedback.relay.settled() => "Close",
                         Action::Cancel => "Cancel",
+                        Action::Send if matches!(feedback.relay, Relay::Failed(_)) => "Try again",
+                        Action::Send => "Send publicly",
+                        Action::CopyLink if matches!(feedback.relay, Relay::Sent { copied: true, .. }) => "Copied",
+                        Action::CopyLink => "Copy link",
+                        Action::OpenIssue => "Open issue",
                         Action::Review => "Review",
                         Action::Edit | Action::EditShot => "Edit",
                         Action::AddShot => "Add screenshot...",
@@ -852,7 +1210,10 @@ impl Tileception {
             .filter(|(action, _)| matches!(action, Action::AddShot | Action::EditShot | Action::RemoveShot))
             .map(|(_, rect)| rect.x)
             .fold(layout.shot.right(), f64::min);
-        self.draw_feedback_shot(&mut painter, layout.shot, buttons);
+        // Once it is on its way the row only shows a picture that went along.
+        if !feedback.relay.settled() || (!sent && matches!(feedback.screenshot, Screenshot::Attached(_))) {
+            self.draw_feedback_shot(&mut painter, layout.shot, buttons);
+        }
         if !feedback.review {
             for (action, rect, label, placeholder) in [
                 (Action::Title, layout.title, "Title", "Short summary"),
@@ -1067,6 +1428,162 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("read"), b"third");
         assert!(!std::fs::symlink_metadata(&path).expect("metadata").file_type().is_symlink());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn relay(address: &str) -> Option<String> {
+        FeedbackConfig { relay: address.into() }.endpoint()
+    }
+
+    #[test]
+    fn a_relay_is_offered_only_for_a_web_address() {
+        assert_eq!(relay(""), None);
+        assert_eq!(relay("   "), None);
+        assert_eq!(relay("feedback.example.org"), None);
+        assert_eq!(relay("https://"), None);
+        assert_eq!(relay("file:///etc/passwd"), None);
+        assert_eq!(relay("https://feedback.example.org/a b"), None);
+        assert_eq!(relay("https://feedback.example.org").as_deref(), Some("https://feedback.example.org/v1/feedback"));
+        assert_eq!(relay(" http://127.0.0.1:8080/ ").as_deref(), Some("http://127.0.0.1:8080/v1/feedback"));
+        assert_eq!(
+            relay("https://example.org/relay/v1/feedback").as_deref(),
+            Some("https://example.org/relay/v1/feedback")
+        );
+        assert_eq!(FeedbackConfig::default().relay, "");
+    }
+
+    fn written(title: &str, message: &str) -> Feedback {
+        let mut feedback = Feedback::new(title, Some("Last Wizard question:\nWhy?\n".into()));
+        feedback.message.paste(message);
+        feedback
+    }
+
+    #[test]
+    fn builds_the_relays_request() {
+        let endpoint = "https://feedback.example.org/v1/feedback";
+        let version = format!("Tileception {}\n", env!("CARGO_PKG_VERSION"));
+        let mut feedback = written(" Zoom is slow ", "It stutters.\nOn battery.");
+        let plain = feedback.outgoing(endpoint.into()).expect("ready to send");
+        assert_eq!(plain.endpoint, endpoint);
+        assert_eq!(plain.title, "Zoom is slow");
+        // Neither the conversation nor the details go unless chosen, and
+        // the body has no note about pasting a screenshot.
+        assert_eq!(plain.body, format!("It stutters.\nOn battery.\n\n---\n{version}"));
+        assert_eq!(
+            plain.json(),
+            serde_json::json!({ "title": "Zoom is slow", "body": plain.body, "website": "" }),
+            "nothing but what the review showed"
+        );
+
+        feedback.with_conversation = true;
+        feedback.details = Some("OS: test\n".into());
+        let mut full = feedback.outgoing(endpoint.into()).expect("ready to send");
+        assert!(full.body.ends_with(&format!("{version}\nLast Wizard question:\nWhy?\n")));
+        full.png = Some(Arc::from(&b"\x89PNG\r\n\x1a\n"[..]));
+        let json = full.json();
+        assert_eq!(json["details"], "OS: test\n");
+        assert_eq!(json["screenshot"], "iVBORw0KGgo=");
+        assert_eq!(json["website"], "");
+    }
+
+    #[test]
+    fn reads_the_relays_answer() {
+        let filed = relay_reply(201, r#"{"url":"https://github.com/o/r/issues/12","number":12,"screenshot":null}"#);
+        assert_eq!(filed, Ok(Filed { url: "https://github.com/o/r/issues/12".into(), number: Some(12) }));
+        assert_eq!(
+            relay_reply(200, r#"{"url":"http://localhost/issues/1"}"#),
+            Ok(Filed { url: "http://localhost/issues/1".into(), number: None })
+        );
+        // Only a plain web address is ever opened or copied.
+        for answer in [
+            r#"{"url":"file:///etc/passwd"}"#,
+            r#"{"url":"javascript:alert(1)"}"#,
+            r#"{"url":"https://example.org/a b"}"#,
+            r#"{"number":3}"#,
+            "<html>welcome</html>",
+            "",
+        ] {
+            assert_eq!(relay_reply(201, answer), Err("The relay did not say where the issue is.".into()), "{answer}");
+        }
+        // The relay's own words are shown, on one line and not too long.
+        assert_eq!(
+            relay_reply(429, r#"{"error":"rate_limited","message":"Try again in\n 42 minutes."}"#),
+            Err("Try again in 42 minutes.".into())
+        );
+        let long = format!(r#"{{"message":"{}"}}"#, "x".repeat(500));
+        assert_eq!(relay_reply(422, &long).expect_err("an error").chars().count(), 241);
+        assert_eq!(relay_reply(502, "<html>Bad Gateway</html>"), Err("The relay answered with error 502.".into()));
+        assert_eq!(relay_reply(500, r#"{"message":""}"#), Err("The relay answered with error 500.".into()));
+    }
+
+    #[test]
+    fn sending_moves_through_its_states() {
+        let endpoint = || "https://feedback.example.org/v1/feedback".to_string();
+        // Nothing is sent without a title and a text; the reason shows as a failure.
+        let mut empty = written("", "Text");
+        assert_eq!(empty.start_sending(endpoint()), None);
+        assert!(matches!(&empty.relay, Relay::Failed(message) if message.contains("title")));
+        let mut untold = written("Title", "  ");
+        assert_eq!(untold.start_sending(endpoint()), None);
+        assert!(matches!(&untold.relay, Relay::Failed(message) if message.contains("feedback")));
+
+        let mut feedback = written("Zoom is slow", "It stutters.");
+        // An answer nobody waits for changes nothing.
+        assert!(!feedback.sent(Err("late".into())));
+        assert_eq!(feedback.relay, Relay::Idle);
+        let outgoing = feedback.start_sending(endpoint()).expect("sending");
+        assert_eq!(feedback.relay, Relay::Sending);
+        assert!(feedback.review && feedback.selected == Action::Cancel);
+        // Not twice at once.
+        assert_eq!(feedback.start_sending(endpoint()), None);
+        assert_eq!(feedback.relay, Relay::Sending);
+
+        // A failure keeps the text and offers to try again.
+        assert!(feedback.sent(Err("The relay took this feedback for spam.".into())));
+        assert_eq!(feedback.relay, Relay::Failed("The relay took this feedback for spam.".into()));
+        assert!(feedback.selected == Action::Send);
+        assert_eq!(feedback.message.text, "It stutters.");
+        assert_eq!(feedback.start_sending(endpoint()), Some(outgoing));
+
+        let filed = Filed { url: "https://github.com/o/r/issues/12".into(), number: Some(12) };
+        assert!(feedback.sent(Ok(filed.clone())));
+        assert_eq!(feedback.relay, Relay::Sent { filed, copied: false });
+        assert!(feedback.selected == Action::OpenIssue);
+        // Once filed it is not sent again.
+        assert_eq!(feedback.start_sending(endpoint()), None);
+        assert!(!feedback.sent(Err("late".into())));
+    }
+
+    #[test]
+    fn offers_the_buttons_of_each_state() {
+        let actions = |review, relay, state: &Relay| -> Vec<Action> {
+            buttons(review, relay, state).iter().map(|(action, _)| *action).collect()
+        };
+        let sent = Relay::Sent { filed: Filed { url: "https://example.org/1".into(), number: None }, copied: false };
+        let failed = Relay::Failed("no".into());
+        assert!(actions(false, true, &Relay::Idle) == [Action::Cancel, Action::Review]);
+        // Without a relay the review is as it always was.
+        assert!(actions(true, false, &Relay::Idle) == [Action::Cancel, Action::Edit, Action::Open]);
+        assert!(actions(true, true, &Relay::Idle) == [Action::Cancel, Action::Edit, Action::Send, Action::Open]);
+        // After a failure: edit, try again, or fall back to the browser.
+        assert!(actions(true, true, &failed) == [Action::Cancel, Action::Edit, Action::Send, Action::Open]);
+        assert!(actions(true, true, &Relay::Sending) == [Action::Cancel]);
+        assert!(actions(true, true, &sent) == [Action::CopyLink, Action::OpenIssue, Action::Cancel]);
+        // The four of the review fit the dialog at its narrowest full width.
+        let widths: f64 = buttons(true, true, &Relay::Idle).iter().map(|(_, width)| width + 8.0).sum();
+        assert!(widths <= 720.0 - 32.0);
+    }
+
+    #[test]
+    fn says_that_sending_is_public() {
+        let (_, line, warning) = headings(true, true, &Relay::Idle);
+        assert!(line.contains("public at once") && line.contains("screenshot") && !warning);
+        assert!(!headings(true, false, &Relay::Idle).1.contains("public"));
+        let (heading, line, warning) = headings(true, true, &Relay::Failed("Try again in 5 minutes.".into()));
+        assert_eq!((heading, line.as_str(), warning), ("Send feedback", "Not sent: Try again in 5 minutes.", true));
+        let filed = Filed { url: "https://github.com/o/r/issues/12".into(), number: Some(12) };
+        let text = sent_text(&filed, false);
+        assert!(text.contains("issue #12") && text.contains("public") && text.contains(&filed.url));
+        assert!(!text.contains("clipboard") && sent_text(&filed, true).contains("clipboard"));
     }
 
     #[test]

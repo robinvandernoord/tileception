@@ -294,6 +294,14 @@ enabled = false
 # Minutes between reading them again.
 # refresh_minutes = 15
 
+[feedback]
+# The address of a feedback relay, for sending feedback without a GitHub
+# account. With one set, the "Send feedback" review offers "Send publicly"
+# beside "Open in browser": the title, text, system details you included and
+# screenshot go to the relay, which files them as a public GitHub issue at
+# once. Empty: feedback only opens in the browser, under your own account.
+# relay = ""
+
 [shell]
 # Each part of the desktop is Tileception's own ("builtin"), switched off
 # ("none"), or a command that runs in its place. Changes apply on save.
