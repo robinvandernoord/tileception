@@ -33,6 +33,7 @@ jobs:
             crates/tileception-apps
             crates/tileception-auth
             crates/tileception-notify
+            crates/tileception-feedback-relay
       - name: Configure cargo-plane for local builds
         run: |
           make tools
@@ -46,9 +47,10 @@ jobs:
       - name: Install build dependencies
         # dbus-daemon: the notification service's tests run a private bus.
         # fonts-dejavu-core: the text tests shape text with a real font.
+        # openssl: the feedback relay's tests make a throwaway key with it.
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends $(scripts/deps.sh list build) dbus-daemon fonts-dejavu-core
+          sudo apt-get install -y -qq --no-install-recommends $(scripts/deps.sh list build) dbus-daemon fonts-dejavu-core openssl
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -57,6 +59,7 @@ jobs:
             crates/tileception-apps
             crates/tileception-auth
             crates/tileception-notify
+            crates/tileception-feedback-relay
       - name: Configure cargo-plane for local builds
         run: |
           make tools

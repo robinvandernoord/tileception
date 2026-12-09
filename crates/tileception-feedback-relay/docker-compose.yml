@@ -1,0 +1,40 @@
+# Copy .env.example to .env, put the App's key in secrets/github-app.pem,
+# then: docker compose up -d --build
+services:
+  relay:
+    build: .
+    image: tileception-feedback-relay
+    restart: unless-stopped
+    # Passes signals on, so the container stops at once.
+    init: true
+    env_file: .env
+    environment:
+      GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github_app_key
+      RELAY_BLOCKLIST_FILE: /etc/relay/blocklist.txt
+    secrets:
+      - github_app_key
+    volumes:
+      - screenshots:/data
+      - ./blocklist.txt:/etc/relay/blocklist.txt:ro
+    # Only this machine reaches the relay; the reverse proxy in front of it
+    # serves it to the world over HTTPS.
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "tileception-feedback-relay", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+secrets:
+  github_app_key:
+    file: ./secrets/github-app.pem
+
+volumes:
+  screenshots:

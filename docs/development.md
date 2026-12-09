@@ -34,9 +34,10 @@ cargo plane test -p tileception-core
 
 ### Independent crates
 
-`tileception-apps`, `tileception-auth` and `tileception-notify` have independent
-workspaces. Root `--workspace` commands do not test or lint them; `make fmt`,
-`make test` and `make lint` include them explicitly.
+`tileception-apps`, `tileception-auth`, `tileception-notify` and
+`tileception-feedback-relay` have independent workspaces. Root `--workspace`
+commands do not test or lint them; `make fmt`, `make test` and `make lint`
+include them explicitly.
 
 For an independent crate, run from that crate's directory. For example:
 
@@ -108,6 +109,7 @@ locked dependencies for all platforms, and ship with both installation paths.
 | `tileception-media`   | Audio, media playback and backlight controls                                                            |
 | `tileception-acp`     | Agent registry, installation and ACP client                                                             |
 | `tileception-updates` | Pending APT updates, kernels, release checks, apt history, and the helper that changes packages as root |
+| `tileception-feedback-relay` | Self-hosted service that files feedback as GitHub issues; not part of the Tileception packages |
 
 The layout engine has no Smithay dependency or I/O. The compositor drives it
 with window and input events, then renders the resulting layout. DRM/KMS runs
@@ -482,8 +484,8 @@ so major and minor releases do not need separate dependency-range updates.
 If version requirements are added later, they must also accept the new crate
 versions.
 
-The independent `tileception-apps`, `tileception-auth` and `tileception-notify`
-crates have their own versions. They do not inherit the compositor's release
+The independent `tileception-apps`, `tileception-auth`, `tileception-notify`
+and `tileception-feedback-relay` crates have their own versions. They do not inherit the compositor's release
 version.
 
 ## Documentation
