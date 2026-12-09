@@ -114,6 +114,21 @@ if ! cmp -s "resources/tileception-wake@.service" "$wake_unit" || ! sudo cmp -s 
     echo "Installed the wake-up alarm unit and its polkit rule (Suspend until in the power menu)"
 fi
 
+# Install systemd MemoryLow drop-ins to keep the compositor out of swap
+# (see crates/tileception/src/app_scope.rs); takes effect on next login.
+memory_changed=false
+for unit in user.slice user-.slice session-.scope; do
+    memory_dropin="$unit.d/50-tileception-memory.conf"
+    if ! cmp -s "resources/systemd/$memory_dropin" "/etc/systemd/system/$memory_dropin"; then
+        sudo install -D -m 644 "resources/systemd/$memory_dropin" "/etc/systemd/system/$memory_dropin"
+        memory_changed=true
+    fi
+done
+if $memory_changed; then
+    sudo systemctl daemon-reload
+    echo "Installed session memory protection (takes effect on next login)"
+fi
+
 # The update manager's helper runs as root through pkexec, under a polkit
 # policy that names its path: both belong to root, in system directories.
 updates_helper=/usr/libexec/tileception-updates-helper

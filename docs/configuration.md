@@ -384,6 +384,18 @@ bottom, above the bar, and bar menus and previews open upwards. Use `"top"` to
 restore the default.
 External bars such as Waybar use their own position settings.
 
+While one window fills the screen (Super+M, or zoomed in on a single window),
+the built-in bar folds to a thin line along its edge and slides open when the
+pointer touches that edge. To keep it from folding:
+
+```toml
+[shell]
+bar_autohide = false
+```
+
+The bar then stays fully shown and keeps its space. Fullscreen windows (Super+F)
+still cover it.
+
 The built-in bar shows a small minimap of the whole layout next to the back and
 forward buttons; [Using Tileception](usage.md#minimap) describes it. To hide it:
 
@@ -401,10 +413,11 @@ has the same switch on its Network page. To hide it:
 bar_network = false
 ```
 
-Tileception answers polkit when a program needs an administrator's password,
-as installing updates does ([Using Tileception](usage.md#administrator-rights)).
-`shell.polkit` accepts only `"builtin"` or `"none"`; with `"none"`, start
-another polkit agent through autostart.
+Tileception acts as the polkit agent when a program requests administrator
+privileges, such as installing updates
+([Using Tileception](usage.md#administrator-rights)). `shell.polkit` accepts
+only `"builtin"` or `"none"`; with `"none"`, start another polkit agent through
+autostart.
 
 `shell.media` accepts only `"builtin"` or `"none"`. To replace the media controls,
 set it to `"none"` and bind volume, brightness and playback keys to your own
@@ -706,12 +719,12 @@ Set `disable_on_external_mouse = true` to turn the touchpad off while an
 external mouse is plugged in; it comes back when the mouse is unplugged.
 
 `speed` accepts values from -1 to 1; positive values make the pointer faster.
-`swipe_distance` is the distance in pixels before a swipe binding runs and must
-be greater than zero. Swipes and pinches that move around move the view with
-your fingers, and letting go early cancels them. Swipes bound to `resize` drag
-the divider as far as your fingers go, whatever amount the binding gives; the
-amount only says which way. Set `follow_fingers = false` to have all of them
-run all at once instead, a resize then moving the divider by its amount.
+`swipe_distance` is the distance in pixels before a swipe binding triggers and
+must be greater than zero. Navigation swipes and pinches track your fingers live
+and cancel if released early. Swipes bound to `resize` drag the divider in step
+with your fingers, using the binding's amount only for direction. Set
+`follow_fingers = false` to trigger gestures all at once instead, with `resize`
+moving the divider by the configured amount.
 
 For physical clicks, set `click_method = "areas"` to use button areas, or
 `click_method = "clickfinger"` to choose the button by finger count. Leaving it
