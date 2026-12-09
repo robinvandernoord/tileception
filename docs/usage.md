@@ -325,18 +325,24 @@ mouse pointer. Tileception counts a window as a game when:
 - its program, or the program that started it (Steam, Lutris, Heroic, Bottles,
   a game's own launcher), has an application entry in the **Game** category.
   This includes launchers installed as Flatpaks;
-- its program has loaded Unity, FMOD, the Steamworks library or the GameMode
+- its program has loaded FMOD, the Steamworks library or the GameMode
   library;
 - it is registered with [Feral GameMode](https://github.com/FeralInteractive/gamemode),
   for example because it was started with `gamemoderun`. Tileception only
   listens to GameMode when it is running; it does not need it.
 
 Some signs are shared with programs that are not games, so they count for
-less: a program that has loaded SDL or OpenAL (video players and editors do
-too), and an X11 window that asks to bypass the compositor. For such a
-window, game mode comes on when it is fullscreen and holds the pointer: locks
-it, or keeps it inside the window. Several of these signs together count the
-same as one.
+less: a program that has loaded Unity (every program built with Unity does,
+walkthroughs and kiosks as much as games), SDL or OpenAL (video players and
+editors do too), and an X11 window that asks to bypass the compositor. For
+such a window, game mode comes on when it is fullscreen and locks the pointer
+in place, as mouse-look does. A pointer that is only kept inside the window
+is not enough, because remote desktop clients do that too; a Unity program
+that also has loaded FMOD or the Steamworks library counts as a game. Several
+of these signs together count the same as one. For a game that none of this
+catches, a window rule with `game = true` decides. Remote desktop and virtual
+machine clients (FreeRDP, Remmina, virt-viewer, Boxes and the like) are never
+taken for a game by these signs.
 
 Any fullscreen window that locks the pointer and hides it, as games do for
 mouse-look, counts too. A window rule with `game = true` or `game = false`
