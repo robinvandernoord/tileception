@@ -1,4 +1,4 @@
-use std::{process::ExitCode, sync::Arc, time::Duration};
+use std::{net::TcpListener, process::ExitCode, sync::Arc, time::Duration};
 
 use tileception_feedback_relay::{config::Config, server::Relay};
 
@@ -30,15 +30,13 @@ fn main() -> ExitCode {
             config.proxy_header.as_deref().unwrap_or("the connection"),
         );
         let relay = Relay::new(config)?;
-        let server = tiny_http::Server::http(&listen).map_err(|error| format!("{listen}: {error}"))?;
+        let listener = TcpListener::bind(&listen).map_err(|error| format!("{listen}: {error}"))?;
         eprintln!("tileception-feedback-relay listening on {listen}: {summary}");
-        Ok((Arc::new(relay), Arc::new(server)))
+        Ok((Arc::new(relay), listener))
     });
     match started {
-        Ok((relay, server)) => {
-            for thread in relay.serve(&server, 4) {
-                let _ = thread.join();
-            }
+        Ok((relay, listener)) => {
+            let _ = relay.serve(listener).join();
             ExitCode::SUCCESS
         }
         Err(error) => {

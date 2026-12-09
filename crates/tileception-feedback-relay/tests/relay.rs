@@ -4,12 +4,15 @@
 mod support;
 
 use std::{
+    io::{Read as _, Write as _},
+    net::{TcpListener, TcpStream},
     path::PathBuf,
     process::Command,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, OnceLock,
     },
+    time::{Duration, Instant},
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -87,9 +90,9 @@ fn start(settings: &[(&str, &str)]) -> Setup {
     let config =
         Config::from_env(|name| pairs.iter().find(|(known, _)| known == name).map(|(_, value)| value.clone())).unwrap();
     let relay = Arc::new(Relay::new(config).unwrap());
-    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
-    let url = format!("http://{}", server.server_addr().to_ip().unwrap());
-    relay.serve(&server, 2);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    relay.serve(listener);
     Setup { url, github, data }
 }
 
@@ -339,30 +342,260 @@ fn rejects_spam() {
     let _ = std::fs::remove_file(list);
 }
 
+fn shots(setup: &Setup) -> usize {
+    std::fs::read_dir(setup.data.join("screenshots")).unwrap().count()
+}
+
 #[test]
-fn recovers_when_github_fails() {
+fn recovers_when_github_refuses() {
+    let setup = start(&[("RELAY_RATE_GLOBAL_HOUR", "1")]);
+    let body = json!({
+        "title": "Bar",
+        "body": "The bar hides itself when I do not want it to.",
+        "screenshot": STANDARD.encode(picture(8, 8)),
+    });
+    setup.github.refuse.store(true, Ordering::SeqCst);
+    let (status, answer) = post(&setup, &body);
+    assert_eq!((status, answer["error"].as_str().unwrap()), (502, "github"), "{answer}");
+    assert!(!answer["message"].as_str().unwrap().contains("Resource"), "GitHub's words stay in the log");
+    // GitHub certainly filed nothing: no picture is kept, the place in
+    // everybody's hour is free again (it is only one), and the same text can
+    // be sent again.
+    assert_eq!(shots(&setup), 0);
+    setup.github.refuse.store(false, Ordering::SeqCst);
+    assert_eq!(post(&setup, &body).0, 201);
+    assert_eq!(shots(&setup), 1);
+    assert_eq!(filed(&setup).len(), 1);
+}
+
+#[test]
+fn recovers_from_an_expired_token() {
+    let setup = start(&[]);
+    assert_eq!(post(&setup, &feedback("First", "The first thing I wanted to say.")).0, 201);
+    setup.github.expire_token.store(true, Ordering::SeqCst);
+    assert_eq!(post(&setup, &feedback("Launcher", "Search could match the middle of names.")).0, 201);
+    assert_eq!(setup.github.token_exchanges.load(Ordering::SeqCst), 2);
+    assert_eq!(filed(&setup).len(), 2);
+}
+
+/// GitHub may have created the issue when its answer is lost. The relay
+/// keeps the screenshot the issue links to, and a retry finds the issue
+/// instead of filing a second.
+#[test]
+fn does_not_file_twice_when_github_loses_its_answer() {
+    for lost in ["drops the connection", "fails with a 500"] {
+        let setup = start(&[]);
+        let body = json!({
+            "title": "Bar",
+            "body": "The bar hides itself when I do not want it to.",
+            "screenshot": STANDARD.encode(picture(8, 8)),
+        });
+        if lost == "fails with a 500" {
+            // The stand-in cannot both create and fail; look at the refusal
+            // to create instead.
+            setup.github.broken.store(true, Ordering::SeqCst);
+        } else {
+            setup.github.drop_after_create.store(true, Ordering::SeqCst);
+        }
+        let (status, answer) = post(&setup, &body);
+        assert_eq!((status, answer["error"].as_str().unwrap()), (502, "github"), "{lost}: {answer}");
+        assert!(answer["message"].as_str().unwrap().contains("confirm"));
+        // Nothing is thrown away: the issue may exist and show the picture.
+        assert_eq!(shots(&setup), 1, "{lost}");
+        let created = filed(&setup).len();
+        assert_eq!(created, usize::from(lost == "drops the connection"));
+        setup.github.drop_after_create.store(false, Ordering::SeqCst);
+        setup.github.broken.store(false, Ordering::SeqCst);
+        let (status, answer) = post(&setup, &body);
+        assert_eq!(status, 201, "{lost}: {answer}");
+        // Either found, or filed now: one issue, one picture, linked from it.
+        assert_eq!(filed(&setup).len(), 1, "{lost}");
+        assert_eq!(answer["number"], 1);
+        assert_eq!(shots(&setup), 1);
+        let issue = filed(&setup)[0]["body"].as_str().unwrap().to_string();
+        let link = answer["screenshot"].as_str().unwrap();
+        assert!(issue.contains(&format!("![Screenshot]({link})")), "{lost}");
+        assert!(issue.contains("<!-- tileception-relay:"));
+        // And now it is known: the same text is a duplicate.
+        assert_eq!(post(&setup, &body).0, 409);
+        assert_eq!(filed(&setup).len(), 1);
+    }
+}
+
+#[test]
+fn files_after_a_lost_request_that_never_arrived() {
     let setup = start(&[]);
     let body = json!({
         "title": "Bar",
         "body": "The bar hides itself when I do not want it to.",
         "screenshot": STANDARD.encode(picture(8, 8)),
     });
-    setup.github.broken.store(true, Ordering::SeqCst);
+    setup.github.drop_before_create.store(true, Ordering::SeqCst);
+    assert_eq!(post(&setup, &body).0, 502);
+    assert!(filed(&setup).is_empty());
+    setup.github.drop_before_create.store(false, Ordering::SeqCst);
     let (status, answer) = post(&setup, &body);
-    assert_eq!((status, answer["error"].as_str().unwrap()), (502, "github"), "{answer}");
-    assert!(!answer["message"].as_str().unwrap().contains("Server Error"), "GitHub's words stay in the log");
-    // No picture is kept for an issue that was not filed, and the same
-    // text can be sent again.
-    assert_eq!(std::fs::read_dir(setup.data.join("screenshots")).unwrap().count(), 0);
-    setup.github.broken.store(false, Ordering::SeqCst);
-    assert_eq!(post(&setup, &body).0, 201);
-    assert_eq!(std::fs::read_dir(setup.data.join("screenshots")).unwrap().count(), 1);
+    assert_eq!(status, 201, "{answer}");
+    assert_eq!(filed(&setup).len(), 1);
+    // The picture kept for the first try is the one the issue links to.
+    assert_eq!(shots(&setup), 1);
+}
 
-    // An installation token GitHub no longer takes is replaced.
-    setup.github.expire_token.store(true, Ordering::SeqCst);
-    assert_eq!(post(&setup, &feedback("Launcher", "Search could match the middle of names.")).0, 201);
-    assert_eq!(setup.github.token_exchanges.load(Ordering::SeqCst), 2);
-    assert_eq!(filed(&setup).len(), 2);
+#[test]
+fn keeps_to_the_global_limit_with_requests_at_once() {
+    let setup = Arc::new(start(&[("RELAY_RATE_GLOBAL_HOUR", "1")]));
+    // GitHub is slow, so that every request is in flight together.
+    setup.github.delay.store(300, Ordering::SeqCst);
+    let threads: Vec<_> = (0..6)
+        .map(|index| {
+            let setup = setup.clone();
+            std::thread::spawn(move || {
+                post(&setup, &feedback("Feedback", &format!("Thought number {index} about the tiling.")))
+            })
+        })
+        .collect();
+    let answers: Vec<(u16, Value)> = threads.into_iter().map(|thread| thread.join().unwrap()).collect();
+    let created = answers.iter().filter(|(status, _)| *status == 201).count();
+    assert_eq!(created, 1, "{answers:?}");
+    assert!(answers
+        .iter()
+        .filter(|(status, _)| *status != 201)
+        .all(|(status, answer)| *status == 429 && answer["error"] == "busy"));
+    assert_eq!(filed(&setup).len(), 1);
+}
+
+#[test]
+fn the_screenshot_limit_is_exact() {
+    let size = picture(16, 16).len();
+    let encoded = STANDARD.encode(picture(16, 16));
+    let body = json!({ "title": "Title", "body": "This is long enough to be feedback.", "screenshot": encoded });
+    let at = start(&[("RELAY_MAX_SCREENSHOT_BYTES", &size.to_string())]);
+    assert_eq!(post(&at, &body).0, 201);
+    // One byte less is refused, though it would still round to the same
+    // number of base64 characters.
+    let under = start(&[("RELAY_MAX_SCREENSHOT_BYTES", &(size - 1).to_string())]);
+    let (status, answer) = post(&under, &body);
+    assert_eq!((status, answer["error"].as_str().unwrap()), (413, "screenshot_too_large"), "{answer}");
+    assert!(filed(&under).is_empty());
+}
+
+fn connect(setup: &Setup) -> TcpStream {
+    TcpStream::connect(setup.url.strip_prefix("http://").unwrap()).unwrap()
+}
+
+/// The start of a feedback POST whose body is `length` bytes, which the
+/// caller then sends (or does not).
+fn post_head(length: usize) -> String {
+    format!(
+        "POST /v1/feedback HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n"
+    )
+}
+
+/// The status line of what the relay says, waiting at most `wait`.
+fn status_line(stream: &mut TcpStream, wait: Duration) -> String {
+    stream.set_read_timeout(Some(wait)).unwrap();
+    let mut got = Vec::new();
+    let mut buffer = [0; 1024];
+    while !got.windows(2).any(|pair| pair == b"\r\n") {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => got.extend_from_slice(&buffer[..read]),
+        }
+    }
+    String::from_utf8_lossy(&got).lines().next().unwrap_or_default().to_string()
+}
+
+fn health(setup: &Setup) -> (u16, Duration) {
+    let started = Instant::now();
+    let status = agent().get(format!("{}/healthz", setup.url)).call().unwrap().status().as_u16();
+    (status, started.elapsed())
+}
+
+#[test]
+fn slow_clients_cannot_block_anyone_else() {
+    let setup = start(&[("RELAY_HEAD_TIMEOUT_SECS", "1"), ("RELAY_UPLOAD_TIMEOUT_SECS", "2")]);
+    // More uploads than the relay ever had workers, each promising a body
+    // and sending none; and clients that never finish their headers.
+    let mut uploads: Vec<TcpStream> = (0..12)
+        .map(|_| {
+            let mut stream = connect(&setup);
+            stream.write_all(post_head(5000).as_bytes()).unwrap();
+            stream.write_all(b"{\"title\":").unwrap();
+            stream
+        })
+        .collect();
+    let mut stalled: Vec<TcpStream> = (0..4)
+        .map(|_| {
+            let mut stream = connect(&setup);
+            stream.write_all(b"POST /v1/feedback HTTP/1.1\r\nHost: relay\r\n").unwrap();
+            stream
+        })
+        .collect();
+    let (status, took) = health(&setup);
+    assert_eq!(status, 200);
+    assert!(took < Duration::from_millis(500), "the health check waited {took:?}");
+    // Real feedback goes through meanwhile.
+    assert_eq!(post(&setup, &feedback("Bar", "The bar hides itself when I do not want it to.")).0, 201);
+    // The slow ones are cut off at their deadlines, with an answer.
+    let started = Instant::now();
+    for stream in &mut stalled {
+        assert!(status_line(stream, Duration::from_secs(5)).contains("408"));
+    }
+    for stream in &mut uploads {
+        assert!(status_line(stream, Duration::from_secs(5)).contains("408"));
+    }
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert_eq!(health(&setup).0, 200);
+}
+
+#[test]
+fn a_trickling_upload_does_not_extend_its_deadline() {
+    let setup = start(&[("RELAY_UPLOAD_TIMEOUT_SECS", "2")]);
+    let mut stream = connect(&setup);
+    stream.write_all(post_head(5000).as_bytes()).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    // A byte every 300 ms would take 25 minutes to finish.
+    std::thread::spawn(move || {
+        while writer.write_all(b" ").is_ok() {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    });
+    let started = Instant::now();
+    assert!(status_line(&mut stream, Duration::from_secs(8)).contains("408"));
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(4), "{took:?}");
+}
+
+#[test]
+fn a_client_over_its_limit_is_refused_before_its_body_is_read() {
+    let setup = start(&[("RELAY_RATE_PER_CLIENT_HOUR", "1"), ("RELAY_UPLOAD_TIMEOUT_SECS", "30")]);
+    assert_eq!(post(&setup, &feedback("Bar", "The bar hides itself when I do not want it to.")).0, 201);
+    let mut stream = connect(&setup);
+    stream.write_all(post_head(1_000_000).as_bytes()).unwrap();
+    let started = Instant::now();
+    // No body was sent, and the answer comes at once.
+    assert!(status_line(&mut stream, Duration::from_secs(5)).contains("429"));
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+}
+
+#[test]
+fn reads_chunked_bodies_and_refuses_bodies_of_no_known_length() {
+    let setup = start(&[]);
+    let json = r#"{"title":"Bar","body":"The bar hides itself when I do not want it to."}"#;
+    let mut stream = connect(&setup);
+    let (first, second) = json.split_at(20);
+    write!(
+        stream,
+        "POST /v1/feedback HTTP/1.1\r\nHost: r\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{first}\r\n{:x}\r\n{second}\r\n0\r\n\r\n",
+        first.len(),
+        second.len()
+    )
+    .unwrap();
+    assert!(status_line(&mut stream, Duration::from_secs(5)).contains("201"));
+    let mut stream = connect(&setup);
+    write!(stream, "POST /v1/feedback HTTP/1.1\r\nHost: r\r\nContent-Type: application/json\r\n\r\n").unwrap();
+    assert!(status_line(&mut stream, Duration::from_secs(5)).contains("411"));
+    assert_eq!(filed(&setup).len(), 1);
 }
 
 #[test]

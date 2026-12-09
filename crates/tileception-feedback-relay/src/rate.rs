@@ -48,8 +48,7 @@ fn wait(times: &VecDeque<Instant>, now: Instant) -> Duration {
 impl Limiter {
     /// Counts an attempt by `client`, whatever becomes of it, so that
     /// rejected spam uses up the sender's hour too.
-    pub fn attempt(&mut self, client: Client, per_client: usize, global: usize, now: Instant) -> Result<(), Limited> {
-        expire(&mut self.filed, now);
+    pub fn attempt(&mut self, client: Client, per_client: usize, now: Instant) -> Result<(), Limited> {
         self.clients.retain(|_, times| {
             expire(times, now);
             !times.is_empty()
@@ -59,15 +58,32 @@ impl Limiter {
             return Err(Limited::Client(wait(times, now)));
         }
         times.push_back(now);
+        Ok(())
+    }
+
+    /// Whether everybody's hour is used up, without taking a place in it.
+    pub fn full(&mut self, global: usize, now: Instant) -> Result<(), Limited> {
+        expire(&mut self.filed, now);
         if self.filed.len() >= global {
             return Err(Limited::Everyone(wait(&self.filed, now)));
         }
         Ok(())
     }
 
-    /// Counts an issue that is about to be filed against everybody's hour.
-    pub fn filed(&mut self, now: Instant) {
+    /// Takes a place in everybody's hour for an issue about to be filed.
+    /// Checking and taking are one step, so that requests arriving together
+    /// cannot share the last place. [`Self::release`] gives it back.
+    pub fn reserve(&mut self, global: usize, now: Instant) -> Result<(), Limited> {
+        self.full(global, now)?;
         self.filed.push_back(now);
+        Ok(())
+    }
+
+    /// Gives back the place taken at `now` for an issue that was not filed.
+    pub fn release(&mut self, now: Instant) {
+        if let Some(index) = self.filed.iter().rposition(|time| *time == now) {
+            self.filed.remove(index);
+        }
     }
 }
 
@@ -85,27 +101,31 @@ mod tests {
         let mut limiter = Limiter::default();
         let start = Instant::now();
         let (one, other) = (client("192.0.2.1"), client("192.0.2.2"));
-        assert_eq!(limiter.attempt(one, 2, 100, start), Ok(()));
-        assert_eq!(limiter.attempt(one, 2, 100, start + Duration::from_secs(600)), Ok(()));
+        assert_eq!(limiter.attempt(one, 2, start), Ok(()));
+        assert_eq!(limiter.attempt(one, 2, start + Duration::from_secs(600)), Ok(()));
         assert_eq!(
-            limiter.attempt(one, 2, 100, start + Duration::from_secs(1200)),
+            limiter.attempt(one, 2, start + Duration::from_secs(1200)),
             Err(Limited::Client(Duration::from_secs(2400)))
         );
-        assert_eq!(limiter.attempt(other, 2, 100, start + Duration::from_secs(1200)), Ok(()));
+        assert_eq!(limiter.attempt(other, 2, start + Duration::from_secs(1200)), Ok(()));
         // The first attempt has left the window.
-        assert_eq!(limiter.attempt(one, 2, 100, start + Duration::from_secs(3600)), Ok(()));
+        assert_eq!(limiter.attempt(one, 2, start + Duration::from_secs(3600)), Ok(()));
     }
 
     #[test]
     fn caps_what_everyone_files_per_hour() {
         let mut limiter = Limiter::default();
         let start = Instant::now();
-        for index in 0..2 {
-            assert_eq!(limiter.attempt(client(&format!("192.0.2.{index}")), 5, 2, start), Ok(()));
-            limiter.filed(start);
-        }
-        assert_eq!(limiter.attempt(client("192.0.2.9"), 5, 2, start), Err(Limited::Everyone(WINDOW)));
-        assert_eq!(limiter.attempt(client("192.0.2.9"), 5, 2, start + WINDOW), Ok(()));
+        let later = start + Duration::from_secs(60);
+        assert_eq!(limiter.reserve(2, start), Ok(()));
+        assert_eq!(limiter.reserve(2, later), Ok(()));
+        assert_eq!(limiter.full(2, later), Err(Limited::Everyone(Duration::from_secs(3540))));
+        assert_eq!(limiter.reserve(2, later), Err(Limited::Everyone(Duration::from_secs(3540))));
+        // A place given back is free again, and only that one.
+        limiter.release(later);
+        assert_eq!(limiter.reserve(2, later), Ok(()));
+        assert_eq!(limiter.reserve(2, later), Err(Limited::Everyone(Duration::from_secs(3540))));
+        assert_eq!(limiter.reserve(2, start + WINDOW), Ok(()));
     }
 
     #[test]

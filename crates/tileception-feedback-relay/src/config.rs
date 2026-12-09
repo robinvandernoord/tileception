@@ -1,7 +1,7 @@
 //! Settings, read from the environment. Secrets come from files or
 //! variables given at run time, never from the image.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 /// Everything the relay can be told. [`Config::from_env`] documents the
 /// variable behind each field.
@@ -34,6 +34,11 @@ pub struct Config {
     pub max_links: usize,
     /// Lower-case words and phrases that mark a submission as spam.
     pub blocklist: Vec<String>,
+    /// How long a client may take to send the request line and headers.
+    pub head_timeout: Duration,
+    /// How long a client may take to send the whole body, however slowly
+    /// it sends: the deadline does not move when bytes arrive.
+    pub upload_timeout: Duration,
 }
 
 impl Config {
@@ -47,7 +52,10 @@ impl Config {
             None => Ok(default),
         };
         let private_key = match (get("GITHUB_APP_PRIVATE_KEY_FILE"), get("GITHUB_APP_PRIVATE_KEY")) {
-            (Some(path), _) => std::fs::read_to_string(&path).map_err(|error| format!("{path}: {error}"))?,
+            (Some(path), _) => {
+                warn_if_shared(&path);
+                std::fs::read_to_string(&path).map_err(|error| format!("{path}: {error}"))?
+            }
             // A variable cannot always hold line breaks.
             (None, Some(key)) => key.replace("\\n", "\n"),
             (None, None) => return Err("GITHUB_APP_PRIVATE_KEY_FILE is not set".into()),
@@ -95,6 +103,8 @@ impl Config {
             min_chars: number("RELAY_MIN_CHARS", 10)? as usize,
             max_links: number("RELAY_MAX_LINKS", 3)? as usize,
             blocklist,
+            head_timeout: Duration::from_secs(number("RELAY_HEAD_TIMEOUT_SECS", 10)?.max(1)),
+            upload_timeout: Duration::from_secs(number("RELAY_UPLOAD_TIMEOUT_SECS", 60)?.max(1)),
         })
     }
 
@@ -104,6 +114,19 @@ impl Config {
         self.max_screenshot_bytes.div_ceil(3) * 4
             + 6 * (self.max_title_chars + self.max_body_chars + self.max_details_chars)
             + 4096
+    }
+}
+
+/// Says so in the log when other users of the machine can read the key.
+fn warn_if_shared(path: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Ok(metadata) = std::fs::metadata(path) {
+        if metadata.permissions().mode() & 0o077 != 0 {
+            eprintln!(
+                "warning: {path} can be read by other users; the GitHub App's key should be readable by the relay's \
+                 user only (mode 0600)"
+            );
+        }
     }
 }
 

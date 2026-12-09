@@ -74,6 +74,35 @@ pub struct Issue {
     pub number: u64,
 }
 
+/// Why an issue was not filed.
+#[derive(Debug, PartialEq)]
+pub enum CreateError {
+    /// GitHub certainly did not create it.
+    Refused(String),
+    /// The request went out but no answer came back, or GitHub failed
+    /// while handling it: the issue may exist.
+    Unknown(String),
+}
+
+/// A failed call; `status` is missing when there was no answer at all.
+struct CallError {
+    status: Option<u16>,
+    /// Whether the request left the relay: when it did not, GitHub cannot
+    /// have acted on it.
+    sent: bool,
+    message: String,
+}
+
+impl CallError {
+    fn text(message: impl Into<String>) -> Self {
+        Self { status: None, sent: true, message: message.into() }
+    }
+
+    fn unsent(message: impl Into<String>) -> Self {
+        Self { status: None, sent: false, message: message.into() }
+    }
+}
+
 pub struct Client {
     agent: ureq::Agent,
     api: String,
@@ -102,7 +131,7 @@ impl Client {
         }
     }
 
-    fn call(&self, post: Option<&Value>, path: &str, authorization: &str) -> Result<Value, String> {
+    fn call(&self, post: Option<&Value>, path: &str, authorization: &str) -> Result<Value, CallError> {
         let url = format!("{}{path}", self.api);
         let headers = [
             ("Authorization", authorization),
@@ -126,14 +155,18 @@ impl Client {
                 request.call()
             }
         };
-        let mut response = sent.map_err(|error| format!("GitHub could not be reached: {error}"))?;
+        let mut response = sent.map_err(|error| CallError::text(format!("GitHub could not be reached: {error}")))?;
         let status = response.status().as_u16();
         let value: Value = response.body_mut().read_json().unwrap_or(Value::Null);
         if (200..300).contains(&status) {
             return Ok(value);
         }
         let message = value.get("message").and_then(Value::as_str).unwrap_or("no message");
-        Err(format!("GitHub answered {status} to {path}: {message}"))
+        Err(CallError {
+            status: Some(status),
+            sent: true,
+            message: format!("GitHub answered {status} to {path}: {message}"),
+        })
     }
 
     fn now() -> u64 {
@@ -153,33 +186,90 @@ impl Client {
         let id = match *installation {
             Some(id) => id,
             None => {
-                let found = self.call(None, &format!("/repos/{}/installation", self.repository), &bearer)?;
+                let found = self
+                    .call(None, &format!("/repos/{}/installation", self.repository), &bearer)
+                    .map_err(|error| error.message)?;
                 let id = found.get("id").and_then(Value::as_u64).ok_or("GitHub named no installation")?;
                 *installation = Some(id);
                 id
             }
         };
-        let granted = self.call(Some(&json!({})), &format!("/app/installations/{id}/access_tokens"), &bearer)?;
+        let granted = self
+            .call(Some(&json!({})), &format!("/app/installations/{id}/access_tokens"), &bearer)
+            .map_err(|error| error.message)?;
         let fresh = granted.get("token").and_then(Value::as_str).ok_or("GitHub gave no installation token")?;
         *token = Some((fresh.to_string(), Instant::now()));
         Ok(fresh.to_string())
     }
 
-    /// Files the issue. A token GitHub no longer accepts is replaced once.
-    pub fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<Issue, String> {
-        let issue = json!({ "title": title, "body": body, "labels": labels });
-        let path = format!("/repos/{}/issues", self.repository);
-        let mut filed = self.call(Some(&issue), &path, &format!("Bearer {}", self.token()?));
-        if matches!(&filed, Err(error) if error.contains("answered 401")) {
+    /// Calls as the installation. A token GitHub no longer accepts is
+    /// replaced once.
+    fn call_as_installation(&self, post: Option<&Value>, path: &str) -> Result<Value, CallError> {
+        let mut answer = Err(CallError::unsent(""));
+        for _ in 0..2 {
+            let token = self.token().map_err(CallError::unsent)?;
+            answer = self.call(post, path, &format!("Bearer {token}"));
+            if !matches!(&answer, Err(error) if error.status == Some(401)) {
+                break;
+            }
             if let Ok(mut token) = self.token.lock() {
                 *token = None;
             }
-            filed = self.call(Some(&issue), &path, &format!("Bearer {}", self.token()?));
         }
-        let filed = filed?;
+        answer
+    }
+
+    /// Files the issue.
+    pub fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<Issue, CreateError> {
+        let issue = json!({ "title": title, "body": body, "labels": labels });
+        let filed = self.call_as_installation(Some(&issue), &format!("/repos/{}/issues", self.repository)).map_err(
+            |error| match error.status {
+                // The request went out and no answer came, or GitHub failed
+                // after it took the request.
+                None if error.sent => CreateError::Unknown(error.message),
+                Some(500..) => CreateError::Unknown(error.message),
+                _ => CreateError::Refused(error.message),
+            },
+        )?;
         Ok(Issue {
-            url: filed.get("html_url").and_then(Value::as_str).ok_or("GitHub gave no issue address")?.to_string(),
+            url: filed
+                .get("html_url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CreateError::Unknown("GitHub gave no issue address".into()))?
+                .to_string(),
             number: filed.get("number").and_then(Value::as_u64).unwrap_or(0),
         })
     }
+
+    /// Looks for an issue whose text holds `marker` among the latest
+    /// issues with these labels: used to find out whether an issue whose
+    /// answer was lost was created after all.
+    pub fn find_issue(&self, marker: &str, labels: &[String]) -> Result<Option<Issue>, String> {
+        let mut path = format!("/repos/{}/issues?state=all&sort=created&direction=desc&per_page=100", self.repository);
+        if !labels.is_empty() {
+            path.push_str("&labels=");
+            path.push_str(&labels.iter().map(|label| percent_encode(label)).collect::<Vec<_>>().join(","));
+        }
+        let listed = self.call_as_installation(None, &path).map_err(|error| error.message)?;
+        let found = listed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|issue| issue.get("body").and_then(Value::as_str).is_some_and(|body| body.contains(marker)));
+        Ok(found.and_then(|issue| {
+            Some(Issue {
+                url: issue.get("html_url")?.as_str()?.to_string(),
+                number: issue.get("number").and_then(Value::as_u64).unwrap_or(0),
+            })
+        }))
+    }
+}
+
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (byte as char).to_string(),
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
 }

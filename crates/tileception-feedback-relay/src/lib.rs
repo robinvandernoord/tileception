@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod github;
+pub mod http;
 pub mod rate;
 pub mod server;
 pub mod shots;
