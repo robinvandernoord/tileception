@@ -345,6 +345,14 @@ binding, use `tileception msg game-mode` (`on`, `off`, or `status`, which says
 why a window counts as a game). Switching consoles with **Ctrl+Alt+F1** to
 **F12** keeps working in game mode.
 
+X11 games that grab the keyboard get Super and every Super combination
+without game mode, and so does any other X11 program for as long as it holds
+such a grab, while its window has the keyboard. Clicking another window gives
+the shortcuts back, and so does **Super+Caps Lock**, until the program lets
+go of the keyboard and grabs it again. Pressing Super on its own shows a
+notice that says so. Pressing Super+Caps Lock once more switches game mode on
+for the window. Switching consoles keeps working here too.
+
 ## Desktop controls
 
 | Shortcut        | Action                                   |
