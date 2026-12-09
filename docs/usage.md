@@ -346,12 +346,14 @@ why a window counts as a game). Switching consoles with **Ctrl+Alt+F1** to
 **F12** keeps working in game mode.
 
 X11 games that grab the keyboard get Super and every Super combination
-without game mode, and so does any other X11 program for as long as it holds
-such a grab, while its window has the keyboard. Clicking another window gives
-the shortcuts back, and so does **Super+Caps Lock**, until the program lets
-go of the keyboard and grabs it again. Pressing Super on its own shows a
-notice that says so. Pressing Super+Caps Lock once more switches game mode on
-for the window. Switching consoles keeps working here too.
+without game mode, while their window has the keyboard: the window only has
+to count as a game, as above, and need not be fullscreen or hold the pointer.
+Clicking another window gives the shortcuts back, and so does
+**Super+Caps Lock**, until the game lets go of the keyboard and grabs it
+again. Pressing Super on its own shows a notice that says so. Pressing
+Super+Caps Lock once more switches game mode on for the window. Switching
+consoles keeps working here too. Other X11 programs that grab the keyboard,
+such as a menu while it is open, do not take Super.
 
 ## Desktop controls
 
