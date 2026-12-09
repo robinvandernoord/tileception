@@ -2034,7 +2034,7 @@ impl Tileception {
             self.launcher.quiet_until = Some(Instant::now() + HOME_QUIET);
         }
         self.close_launcher();
-        self.spawn("sh", &["-c".into(), command]);
+        self.spawn_app(Some(app_id), "sh", &["-c".into(), command]);
         let entry = self.launcher.usage.entry(app_id.to_string()).or_insert(Usage { count: 0, last_used: UNIX_EPOCH });
         entry.count = entry.count.saturating_add(1);
         entry.last_used = SystemTime::now();
