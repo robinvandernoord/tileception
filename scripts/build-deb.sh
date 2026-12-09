@@ -122,6 +122,12 @@ install -D -m 644 resources/greeter.toml "$root/etc/tileception/greeter.toml"
 # the person at the computer start it.
 install -D -m 644 "resources/tileception-wake@.service" "$root/usr/lib/systemd/system/tileception-wake@.service"
 install -D -m 644 resources/tileception-wake.rules "$root/usr/share/polkit-1/rules.d/40-tileception-wake.rules"
+# Systemd MemoryLow drop-ins to keep the compositor out of swap (takes effect
+# on next login after postinst reloads systemd).
+for unit in user.slice user-.slice session-.scope; do
+    install -D -m 644 "resources/systemd/$unit.d/50-tileception-memory.conf" \
+        "$root/usr/lib/systemd/system/$unit.d/50-tileception-memory.conf"
+done
 # The update manager's helper, which pkexec runs as root, and the polkit
 # policy that names its path.
 install -D -m 755 "$built_updates_helper" "$root/usr/libexec/tileception-updates-helper"

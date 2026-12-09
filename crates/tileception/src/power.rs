@@ -382,10 +382,10 @@ impl Tileception {
             PowerAction::LogOut => self.loop_signal.stop(),
             // Lock first, so the machine wakes up locked.
             PowerAction::Suspend => self.lock_session(true),
-            PowerAction::Restart => self.spawn("systemctl", &["reboot".into()]),
-            PowerAction::PowerOff => self.spawn("systemctl", &["poweroff".into()]),
+            PowerAction::Restart => self.spawn_in_session("systemctl", &["reboot".into()]),
+            PowerAction::PowerOff => self.spawn_in_session("systemctl", &["poweroff".into()]),
             PowerAction::More => self.power_page(Page::More, 0),
-            PowerAction::Uefi => self.spawn("systemctl", &["reboot".into(), "--firmware-setup".into()]),
+            PowerAction::Uefi => self.spawn_in_session("systemctl", &["reboot".into(), "--firmware-setup".into()]),
         }
     }
 

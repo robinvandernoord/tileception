@@ -336,6 +336,18 @@ bottom, above the bar, and bar menus and previews open upwards. Use `"top"` to
 restore the default.
 External bars such as Waybar use their own position settings.
 
+While one window fills the screen (Super+M, or zoomed in on a single window),
+the built-in bar folds to a thin line along its edge and slides open when the
+pointer touches that edge. To keep it from folding:
+
+```toml
+[shell]
+bar_autohide = false
+```
+
+The bar then stays fully shown and keeps its space. Fullscreen windows (Super+F)
+still cover it.
+
 The built-in bar shows a small minimap of the whole layout next to the back and
 forward buttons; [Using Tileception](usage.md#minimap) describes it. To hide it:
 

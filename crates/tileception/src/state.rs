@@ -164,6 +164,8 @@ pub struct Tileception {
     /// Running as the desktop session (not nested or headless), so desktop
     /// services such as notifications may be started.
     pub session_services: bool,
+    /// Spawns apps in systemd scopes outside the session cgroup (full sessions only).
+    pub app_launcher: Option<crate::app_scope::Launcher>,
     pub fade_in: crate::render::FadeIn,
     /// XDG entries waiting for Xwayland startup to finish.
     pub pending_autostart: Vec<tileception_apps::AutostartEntry>,
@@ -492,6 +494,7 @@ impl Tileception {
             doctor: Default::default(),
             duck: Default::default(),
             session_services: false,
+            app_launcher: None,
             fade_in: Default::default(),
             pending_autostart: Vec::new(),
             notification_bus: None,
@@ -613,13 +616,29 @@ impl Tileception {
         self.spawn("sh", &["-c".into(), command]);
     }
 
+    /// Spawns a program in its own systemd scope when available, or directly otherwise.
     pub fn spawn(&self, cmd: &str, args: &[String]) {
+        let mut launch = self.launch(cmd, args);
+        launch.configure(|command| {
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+        });
+        let name = label(cmd, args);
+        launch.spawn_then(move |child| match child {
+            Ok(child) => watch_child(child, name),
+            Err(err) => tracing::warn!("could not start {name}: {err}"),
+        });
+    }
+
+    /// Spawns directly in the login session (for power/lock commands that polkit and logind check by session).
+    pub fn spawn_in_session(&self, cmd: &str, args: &[String]) {
         self.spawn_child(cmd, args, false);
     }
 
-    /// Like [`Self::spawn`], returning the process id. With `group` the
-    /// program leads a process group of its own, so it can be stopped with
-    /// everything it started.
+    /// Spawns a program directly in the login session and returns its PID.
+    /// With `group`, puts it in its own process group so the whole tree can be killed.
     pub fn spawn_child(&self, cmd: &str, args: &[String], group: bool) -> Option<u32> {
         let mut command = self.command(cmd, args);
         if group {
@@ -639,6 +658,17 @@ impl Tileception {
                 tracing::warn!("could not start {cmd}: {err}");
                 None
             }
+        }
+    }
+
+    /// Prepares a [`crate::app_scope::Launch`] from [`Self::command`], scoped when `app_launcher` is active.
+    pub fn launch(&self, cmd: &str, args: &[String]) -> crate::app_scope::Launch {
+        let direct = self.command(cmd, args);
+        match &self.app_launcher {
+            Some(launcher) => crate::app_scope::Launch::scoped(cmd, args, direct, launcher, |wrapper, wrapped| {
+                self.command(wrapper, wrapped)
+            }),
+            None => crate::app_scope::Launch::direct(direct),
         }
     }
 
@@ -1342,7 +1372,7 @@ impl Tileception {
         if matches!(self.lock, crate::lock::LockState::BuiltIn)
             && std::mem::take(&mut self.builtin_locker.suspend_after_lock)
         {
-            self.spawn("systemctl", &["suspend".into()]);
+            self.spawn_in_session("systemctl", &["suspend".into()]);
         }
         for window in self.windows.values() {
             window.refresh();
