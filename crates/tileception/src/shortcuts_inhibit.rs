@@ -30,11 +30,15 @@ delegate_keyboard_shortcuts_inhibit!(Tileception);
 
 impl Tileception {
     /// Whether keys go to the focused window without Tileception's shortcuts:
-    /// it holds an active inhibitor and none of Tileception's own panels has
-    /// the keyboard. The lock screen is handled before this is asked.
+    /// it holds an active inhibitor, or it is an X11 window whose program
+    /// grabbed the keyboard, and none of Tileception's own panels has the
+    /// keyboard. The lock screen is handled before this is asked.
     pub(crate) fn shortcuts_inhibited(&self) -> bool {
         if self.panel_has_keys() {
             return false;
+        }
+        if self.x11_grab_has_keys() {
+            return true;
         }
         let Some(focus) = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus()) else {
             return false;
