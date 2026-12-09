@@ -37,6 +37,7 @@ mod doctor_mcp;
 mod doctor_policy;
 mod drag;
 mod duck;
+mod edid;
 mod feedback;
 mod file_chooser;
 mod focus;

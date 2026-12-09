@@ -751,10 +751,30 @@ impl Screen {
                 }
             }
             Kind::Displays => {
-                if !self.monitors.iter().any(|monitor| monitor.name == row.name) {
+                let monitor = self.selected.and_then(|index| self.row_monitor(index));
+                if let Some(monitor) = monitor
+                    && let Some(identity) = &monitor.identity
+                {
+                    // Whichever key the row is saved under now, the other
+                    // must be free to rename it to.
+                    let other = if row.name == *identity { &monitor.name } else { identity };
+                    if !self.rows.iter().any(|candidate| candidate.name == *other) {
+                        fields.push(Spec::field(
+                            Path::Name,
+                            "Settings apply to",
+                            "A monitor keeps its own settings on any port. Settings for the port apply to any \
+                             monitor plugged in there that has none of its own.",
+                            Form::Choice(vec![
+                                (format!("Any monitor on {}", monitor.name), monitor.name.clone()),
+                                (format!("This monitor: {identity}"), identity.clone()),
+                            ]),
+                        ));
+                    }
+                } else if monitor.is_none() {
                     name(
-                        "Connector",
-                        "Connected screens appear automatically; saved disconnected screens remain available.",
+                        "Connector or monitor",
+                        "A connector such as DP-1, or a monitor as `tileception msg outputs` shows it. Connected \
+                         screens appear automatically; saved disconnected screens remain available.",
                     );
                 }
                 if row.name != "*" {
@@ -791,7 +811,7 @@ impl Screen {
                 }
                 let mirroring = row.name != "*" && row.value.get("mirror").is_some();
                 let mut modes = vec![("Preferred resolution and refresh".into(), "preferred".into())];
-                if let Some(monitor) = self.monitors.iter().find(|monitor| monitor.name == row.name) {
+                if let Some(monitor) = monitor {
                     for mode in &monitor.modes {
                         let value = displays::mode_string(*mode);
                         modes.push((
@@ -907,8 +927,7 @@ impl Screen {
     }
     pub fn remove(&mut self) {
         if let Some(index) = self.selected {
-            if self.kind == Kind::Displays && self.monitors.iter().any(|monitor| monitor.name == self.rows[index].name)
-            {
+            if self.kind == Kind::Displays && self.row_monitor(index).is_some() {
                 let scale = self
                     .rows
                     .iter()
@@ -1395,6 +1414,60 @@ mod tests {
         let Ok(Refresh::New(mut fresh)) = screen.refreshed(AUTO) else { panic!("an untouched screen is read again") };
         fresh.keep_view(&screen);
         assert_eq!(fresh.edit.as_ref().map(|(_, input)| input.text.as_str()), Some("auto"));
+    }
+
+    fn monitor(connector: &str, identity: Option<&str>) -> displays::Monitor {
+        displays::Monitor {
+            name: connector.into(),
+            identity: identity.map(Into::into),
+            width: 1920.,
+            height: 1080.,
+            scale: None,
+            auto_scale: 1.,
+            modes: Vec::new(),
+        }
+    }
+
+    fn row_named(screen: &Screen, name: &str) -> usize {
+        screen.rows.iter().position(|row| row.name == name).unwrap()
+    }
+
+    #[test]
+    fn a_monitor_uses_its_own_row_over_its_connector() {
+        let mut screen = displays("[outputs.DP-1]\nscale = 1.5\n[outputs.\"DEL DELL U2720Q 8XYZ123\"]\nscale = 2\n");
+        screen.monitors.push(monitor("DP-1", Some("DEL DELL U2720Q 8XYZ123")));
+        let own = row_named(&screen, "DEL DELL U2720Q 8XYZ123");
+        let port = row_named(&screen, "DP-1");
+        assert_eq!(screen.row_monitor(own).map(|found| found.name.as_str()), Some("DP-1"));
+        assert!(screen.row_monitor(port).is_none());
+        assert!(screen.row_for_other_monitors(port));
+        // Another monitor on the port uses the port's row.
+        screen.monitors[0] = monitor("DP-1", Some("GSM LG HDR 4K"));
+        assert!(screen.row_monitor(own).is_none());
+        assert!(screen.row_monitor(port).is_some());
+    }
+
+    #[test]
+    fn settings_move_from_the_port_to_the_monitor() {
+        let mut screen = displays("[outputs.DP-1]\nscale = 1.5\n");
+        screen.monitors.push(monitor("DP-1", Some("DEL DELL U2720Q 8XYZ123")));
+        screen.selected = Some(row_named(&screen, "DP-1"));
+        let fields = screen.fields(&[], &[]);
+        let applies = fields.iter().find(|field| field.label == "Settings apply to").unwrap().clone();
+        screen.set_text(&applies, "DEL DELL U2720Q 8XYZ123").unwrap();
+        let source = screen.source().unwrap();
+        assert!(source.contains("[outputs.\"DEL DELL U2720Q 8XYZ123\"]"), "{source}");
+        assert!(!source.contains("DP-1"), "{source}");
+        assert!(screen.row_monitor(screen.selected.unwrap()).is_some());
+        // Without an identity, or with both rows saved, there is no choice.
+        let mut plain = displays("[outputs.DP-1]\nscale = 1.5\n");
+        plain.monitors.push(monitor("DP-1", None));
+        plain.selected = Some(0);
+        assert!(plain.fields(&[], &[]).iter().all(|field| field.label != "Settings apply to"));
+        let mut both = displays("[outputs.DP-1]\nscale = 1.5\n[outputs.\"DEL DELL U2720Q 8XYZ123\"]\nscale = 2\n");
+        both.monitors.push(monitor("DP-1", Some("DEL DELL U2720Q 8XYZ123")));
+        both.selected = Some(row_named(&both, "DEL DELL U2720Q 8XYZ123"));
+        assert!(both.fields(&[], &[]).iter().all(|field| field.label != "Settings apply to"));
     }
 
     #[test]

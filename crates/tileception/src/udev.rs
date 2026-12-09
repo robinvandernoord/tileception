@@ -762,15 +762,20 @@ impl Tileception {
         };
         let wl_mode = WlMode::from(mode);
         let (width_mm, height_mm) = connector.size().unwrap_or((0, 0));
+        let identity = crate::edid::for_connector(manager.device(), connector.handle());
         let output = Output::new(
             name.clone(),
             PhysicalProperties {
                 size: (width_mm as i32, height_mm as i32).into(),
                 subpixel: connector.subpixel().into(),
-                make: "Unknown".into(),
-                model: "Unknown".into(),
+                make: identity.as_ref().map_or_else(|| "Unknown".into(), |identity| identity.make.clone()),
+                model: identity.as_ref().map_or_else(|| "Unknown".into(), |identity| identity.model.clone()),
             },
         );
+        if let Some(identity) = &identity {
+            tracing::info!("{name} is {:?}", identity.key());
+        }
+        crate::edid::remember(&output, identity.as_ref());
         output.set_preferred(wl_mode);
         for mode in connector.modes() {
             output.add_mode(WlMode::from(*mode));
