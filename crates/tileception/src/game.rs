@@ -105,6 +105,39 @@ pub struct GameMode {
     chord_key: Option<Keycode>,
 }
 
+/// Who keeps Tileception's shortcuts from the user for the window with the
+/// keyboard: game mode, an X11 game's keyboard grab, or both at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Holders {
+    game: bool,
+    grab: bool,
+}
+
+impl Holders {
+    fn any(self) -> bool {
+        self.game || self.grab
+    }
+
+    /// Super+Caps Lock, the way out: one press lets go of everything.
+    fn after_way_out(self) -> Self {
+        Self { game: false, grab: false }
+    }
+
+    /// What the toast says after the way out, when the shortcuts work
+    /// again: that game mode is off when it was on, else that the keyboard
+    /// was taken back from the grab.
+    fn toast_after_way_out(self) -> Toast {
+        debug_assert!(!self.after_way_out().any());
+        if self.game { Toast::Off } else { Toast::GrabAside }
+    }
+
+    /// What the toast says when game mode ended: that the shortcuts work
+    /// again, unless a grab still has every key.
+    fn toast_after_game_mode(self) -> Toast {
+        if self.grab { Toast::Grab } else { Toast::Off }
+    }
+}
+
 /// What the toast at the top of the screen says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Toast {
@@ -117,6 +150,14 @@ enum Toast {
     Grab,
     /// The grab was set aside.
     GrabAside,
+}
+
+#[cfg(test)]
+impl Toast {
+    /// Whether the toast tells the user that Super shortcuts work again.
+    fn shortcuts_work(self) -> bool {
+        matches!(self, Toast::Off | Toast::GrabAside)
+    }
 }
 
 enum Verdict {
@@ -228,8 +269,15 @@ impl Tileception {
         if declined {
             let fullscreen = self.fullscreen_on_its_screen(active.window);
             self.game.declined.insert(active.window, fullscreen);
+            // Switched off to get the shortcuts back: the game's keyboard
+            // grab must not keep them.
+            if self.x11_grab_window() == Some(active.window) {
+                self.set_x11_grab_aside();
+            }
         }
-        self.game.toast = Some((Instant::now(), Toast::Off));
+        // Game mode that ended by itself leaves a keyboard grab standing.
+        let holders = Holders { game: false, grab: self.x11_grab_has_keys() };
+        self.game.toast = Some((Instant::now(), holders.toast_after_game_mode()));
         self.schedule_render();
     }
 
@@ -250,13 +298,12 @@ impl Tileception {
             return false;
         }
         let Some(keyboard) = self.seat.get_keyboard() else { return false };
-        let game_keys = self.game_has_keys();
-        // An X11 game that grabbed the keyboard must not keep it from
-        // the user: Super+Caps Lock sets its grab aside.
-        let grab_keys = !game_keys && self.x11_grab_has_keys();
+        // A game in game mode, an X11 game that grabbed the keyboard, or
+        // one that is both: none may keep the keyboard from the user.
+        let holders = Holders { game: self.game_has_keys(), grab: self.x11_grab_has_keys() };
         // A virtual machine or remote desktop holding every key gets this one
         // too, unless it is the game being left.
-        if !game_keys && !grab_keys && self.shortcuts_inhibited() {
+        if !holders.any() && self.shortcuts_inhibited() {
             return false;
         }
         let caps_lock = keyboard.with_xkb_state(self, |context| {
@@ -267,7 +314,7 @@ impl Tileception {
             })
         });
         // The way out works with Caps Lock given another meaning too.
-        if !caps_lock && !((game_keys || grab_keys) && code.raw() == CAPS_LOCK_KEYCODE) {
+        if !caps_lock && !(holders.any() && code.raw() == CAPS_LOCK_KEYCODE) {
             return false;
         }
         let mut held = Mods::from_state(&keyboard.modifier_state());
@@ -275,30 +322,32 @@ impl Tileception {
             held.alt = false;
             held.logo = true;
         }
-        if grab_keys {
-            // Only the way out is taken from the program: Caps Lock itself,
-            // and with other modifiers, is one of its keys.
-            if held != (Mods { logo: true, ..Mods::default() }) {
-                return false;
-            }
-            self.set_x11_grab_aside();
+        if holders.any() && held == (Mods { logo: true, ..Mods::default() }) {
+            // The way out, whatever the bindings say. One press gives the
+            // shortcuts back from game mode and from a grab alike.
             self.game.chord_key = Some(code);
             self.tap_armed = None;
-            self.game.toast = Some((Instant::now(), Toast::GrabAside));
+            if holders.grab {
+                self.set_x11_grab_aside();
+            }
+            if holders.game {
+                self.leave_game_mode(true);
+            }
+            self.game.toast = Some((Instant::now(), holders.toast_after_way_out()));
             self.schedule_render();
             return true;
         }
-        let bound = self
+        if holders.grab && !holders.game {
+            // Only the way out is taken from the program: Caps Lock itself,
+            // and with other modifiers, is one of its keys.
+            return false;
+        }
+        let Some(commands) = self
             .config
             .lookup(held, keysyms::KEY_Caps_Lock)
             .filter(|commands| commands.iter().any(|command| matches!(command, Command::GameMode(_))))
-            .map(<[Command]>::to_vec);
-        let commands = if game_keys && held == (Mods { logo: true, ..Mods::default() }) {
-            // The way out, whatever the bindings say.
-            vec![Command::GameMode(GameModeCommand::Off)]
-        } else if let Some(commands) = bound {
-            commands
-        } else {
+            .map(<[Command]>::to_vec)
+        else {
             return false;
         };
         self.game.chord_key = Some(code);
@@ -680,6 +729,31 @@ fn identify(proc: &Path, pid: Option<u32>, own_pid: u32, app_id: &str, apps: &Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_way_out_gives_the_shortcuts_back_from_game_mode_and_a_grab() {
+        for holders in [
+            Holders { game: true, grab: false },
+            Holders { game: false, grab: true },
+            // Game mode on for an X11 game that also grabbed the keyboard:
+            // leaving game mode alone would leave the grab holding the keys.
+            Holders { game: true, grab: true },
+        ] {
+            assert!(!holders.after_way_out().any(), "{holders:?}");
+            assert!(Toast::shortcuts_work(holders.toast_after_way_out()), "{holders:?}");
+        }
+        assert_eq!(Holders { game: true, grab: true }.toast_after_way_out(), Toast::Off);
+        assert_eq!(Holders { game: false, grab: true }.toast_after_way_out(), Toast::GrabAside);
+    }
+
+    #[test]
+    fn the_toast_for_game_mode_ending_is_true_about_a_grab() {
+        let ended = Holders { game: false, grab: false };
+        assert_eq!(ended.toast_after_game_mode(), Toast::Off);
+        let grabbed = Holders { game: false, grab: true };
+        assert_eq!(grabbed.toast_after_game_mode(), Toast::Grab);
+        assert!(!Toast::shortcuts_work(grabbed.toast_after_game_mode()));
+    }
 
     #[test]
     fn parses_commands() {

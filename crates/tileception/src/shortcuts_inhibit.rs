@@ -48,7 +48,9 @@ impl Tileception {
         })
     }
 
-    /// Whether one of Tileception's own panels has the keyboard.
+    /// Whether one of Tileception's own panels has the keyboard. The
+    /// notification panel stays open while a window is used beside it, and
+    /// has the keyboard only until a click outside it.
     pub(crate) fn panel_has_keys(&self) -> bool {
         self.launcher.open
             || self.power_menu.is_some()
@@ -56,7 +58,7 @@ impl Tileception {
             || self.password_prompt.is_some()
             || self.colour_pick.is_some()
             || self.shot.is_some()
-            || self.notifications.open
+            || self.notifications_keyboard()
             || self.network.zoom.open
             || self.duck.typing()
             || (self.doctor.open && self.doctor.focused)

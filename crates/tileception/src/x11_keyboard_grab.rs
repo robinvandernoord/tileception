@@ -89,6 +89,12 @@ impl Tileception {
         grab.held.has_keys(surface.as_deref())
     }
 
+    /// The window of the grab the program still holds.
+    pub(crate) fn x11_grab_window(&self) -> Option<tileception_core::WindowId> {
+        let grab = self.x11_keyboard_grab.as_ref().filter(|grab| grab.grab.grab().is_alive())?;
+        self.window_of_surface(&grab.held.surface)
+    }
+
     /// Super+Caps Lock while a grab takes every key: Tileception's
     /// shortcuts work again until the program lets go of this grab.
     pub(crate) fn set_x11_grab_aside(&mut self) {
