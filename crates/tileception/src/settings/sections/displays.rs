@@ -91,7 +91,15 @@ impl Screen {
                 row.name != "*" && enabled(row) && !mirroring(row) && !self.row_for_other_monitors(*index)
             })
             .collect();
-        indices.sort_by_key(|index| (!self.is_connected(*index), self.rows[*index].name.clone()));
+        // Connected screens in the desktop's order, by connector; the others by name after them.
+        let place = |index: &usize| {
+            let row = &self.rows[*index];
+            (!self.is_connected(*index), self.row_monitor(*index).map_or(row.name.as_str(), |monitor| &monitor.name))
+        };
+        indices.sort_by(|first, second| {
+            let ((first_off, first), (second_off, second)) = (place(first), place(second));
+            first_off.cmp(&second_off).then_with(|| crate::outputs::arrangement_order(first, second))
+        });
         struct RowMetrics {
             index: usize,
             connected: bool,

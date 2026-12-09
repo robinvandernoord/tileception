@@ -1470,6 +1470,26 @@ mod tests {
     }
 
     #[test]
+    fn the_map_orders_screens_as_the_desktop_does() {
+        // Rows named after the monitors sort the other way round from their connectors.
+        let mut screen =
+            displays("[outputs.\"SAM Odyssey G5\"]\nscale = 1\n[outputs.\"DEL DELL U2720Q 8XYZ123\"]\nscale = 1\n");
+        screen.monitors.push(monitor("DP-1", Some("SAM Odyssey G5")));
+        screen.monitors.push(monitor("DP-2", Some("DEL DELL U2720Q 8XYZ123")));
+        let samsung = row_named(&screen, "SAM Odyssey G5");
+        let dell = row_named(&screen, "DEL DELL U2720Q 8XYZ123");
+        let rects = screen.display_rects();
+        let place =
+            |row: usize| rects.iter().find(|(index, _)| *index == row).map(|(_, rect)| (rect.x, rect.y)).unwrap();
+        // DP-1 first, on the left, as on the desktop.
+        assert_eq!(place(samsung), (0., 0.));
+        assert_eq!(place(dell), (1920., 0.));
+        let mut desktop = ["DP-2".to_string(), "DP-1".into()];
+        desktop.sort_by(|first, second| crate::outputs::arrangement_order(first, second));
+        assert_eq!(desktop, ["DP-1", "DP-2"]);
+    }
+
+    #[test]
     fn scale_input_that_is_not_a_number_is_refused() {
         let mut screen = displays(AUTO);
         let field = Spec::key("scale", "Scale", "", Form::Scale);

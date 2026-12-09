@@ -670,7 +670,7 @@ impl Tileception {
     pub fn all_outputs(&self) -> Vec<Output> {
         let mut outputs: Vec<_> = self.outputs.parked.values().map(|desktop| desktop.output.clone()).collect();
         outputs.extend(self.output.clone());
-        outputs.sort_by_key(Output::name);
+        outputs.sort_by(|first, second| arrangement_order(&first.name(), &second.name()));
         outputs
     }
 
@@ -2287,6 +2287,14 @@ fn pack_in_order(positions: &mut [[i64; 2]], sizes: &[[i64; 2]]) {
         let highest = positions[previous][across] + sizes[previous][across] - 1;
         positions[current][across] = positions[current][across].clamp(lowest, highest);
     }
+}
+
+/// The order screens are arranged in, by their connectors: automatic places
+/// go left to right in it, and it decides which screen gives way when two
+/// overlap. Settings' Displays map orders its connected screens by the same,
+/// whatever their rows are named, so it shows the arrangement the desktop has.
+pub fn arrangement_order(first: &str, second: &str) -> std::cmp::Ordering {
+    first.cmp(second)
 }
 
 /// Where a floating window dragged onto another screen goes, with the
