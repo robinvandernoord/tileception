@@ -31,7 +31,8 @@ const KEYBOARD: u32 = 1;
 const SUCCESS: u32 = 0;
 const CANCELLED: u32 = 1;
 const ENDED: u32 = 2;
-/// Restore data names its maker and format; the data is the program's path.
+/// Restore data names its maker and format; the data is the program's
+/// [`Program::key`].
 const VENDOR: &str = "tileception";
 const RESTORE_VERSION: u32 = 1;
 /// Evdev key codes are this much lower than xkb's.
@@ -49,31 +50,51 @@ pub struct Program {
     pub app_id: String,
     /// The executable, while the caller's process can be found.
     pub path: Option<PathBuf>,
+    /// What the executable runs: itself, or a script when it is an
+    /// interpreter.
+    pub runs: Runs,
     /// Runs in a Flatpak or Snap sandbox, which gave it its app ID.
     pub sandboxed: bool,
 }
 
-impl Program {
-    /// What to remember the program by. A sandboxed program by its app ID,
-    /// which the sandbox gives it. Any other program by its executable,
-    /// because xdg-desktop-portal takes such a program's app ID from how it
-    /// was started (the systemd scope it was started in), which changes with
-    /// the launcher, the shortcut or the autostart entry used. None when
-    /// neither is known.
-    pub fn key(&self) -> Option<String> {
-        self.keys().into_iter().next()
-    }
+/// What a program's executable runs.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Runs {
+    /// The executable is the program.
+    #[default]
+    Itself,
+    /// The executable is an interpreter or runtime, such as Python, running
+    /// this script (a file or directory).
+    Script(PathBuf),
+    /// The executable is an interpreter, and what it runs cannot be told, as
+    /// with `python3 -m module` or `sh -c command`.
+    Unknown,
+}
 
-    /// Every name the program may have been remembered by, [`Self::key`]
-    /// first. A program that is not sandboxed may have been remembered by an
-    /// app ID before, so that one counts too.
-    pub fn keys(&self) -> Vec<String> {
-        let app_id = (!self.app_id.is_empty()).then(|| self.app_id.clone());
+impl Program {
+    /// What to remember the program by, for "Always" and for its shortcuts.
+    ///
+    /// A sandboxed program by its app ID, which the sandbox gives it. Any
+    /// other program by its executable, because xdg-desktop-portal takes such
+    /// a program's app ID from how it was started (the systemd scope it was
+    /// started in), which changes with the launcher, the shortcut or the
+    /// autostart entry used, and is the terminal's for everything started in
+    /// one. An interpreter runs many programs, so a program it runs is
+    /// remembered by both the interpreter and its script.
+    ///
+    /// None when the program cannot be told apart from others: it must then
+    /// be asked about every time, so that an approval never reaches a program
+    /// the user did not approve.
+    pub fn key(&self) -> Option<String> {
         if self.sandboxed {
-            return app_id.into_iter().collect();
+            return (!self.app_id.is_empty()).then(|| self.app_id.clone());
         }
-        let path = self.path.as_ref().and_then(|path| path.to_str()).map(str::to_owned);
-        path.into_iter().chain(app_id).collect()
+        let path = self.path.as_ref()?.to_str()?;
+        match &self.runs {
+            Runs::Itself => Some(path.to_owned()),
+            Runs::Script(script) => Some(format!("{path} {}", script.to_str()?)),
+            Runs::Unknown => None,
+        }
     }
 }
 
@@ -163,15 +184,149 @@ pub(crate) fn caller(session: &str) -> Option<String> {
 /// under another name, so this identifies, it does not authenticate.
 pub(crate) async fn program(connection: &zbus::Connection, session: &str, app_id: String) -> Program {
     let pid = caller_pid(connection, session).await;
-    let path = pid.and_then(|pid| {
-        std::fs::read_link(format!("/proc/{pid}/exe")).ok().or_else(|| {
-            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-            command_path(&cmdline, std::env::var_os("PATH").as_deref())
-        })
-    });
     // Readable even for a program that is not dumpable.
+    let cmdline = pid.and_then(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).ok()).unwrap_or_default();
+    let path = pid.and_then(|pid| {
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .or_else(|| command_path(&cmdline, std::env::var_os("PATH").as_deref()))
+    });
+    let cwd = pid.and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok());
+    let runs = path.as_deref().map(|path| runs(path, &cmdline, cwd.as_deref())).unwrap_or_default();
     let cgroup = pid.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok());
-    Program { app_id, path, sandboxed: cgroup.as_deref().is_some_and(sandboxed) }
+    Program { app_id, path, runs, sandboxed: cgroup.as_deref().is_some_and(sandboxed) }
+}
+
+/// Interpreters and runtimes, by executable name without a version: each
+/// runs whatever program it is given, so its path does not tell programs
+/// apart.
+const INTERPRETERS: &[&str] = &[
+    "python",
+    "pypy",
+    "perl",
+    "ruby",
+    "node",
+    "nodejs",
+    "bun",
+    "deno",
+    "java",
+    "gjs",
+    "cjs",
+    "lua",
+    "luajit",
+    "php",
+    "tclsh",
+    "wish",
+    "guile",
+    "julia",
+    "Rscript",
+    "dart",
+    "mono",
+    "dotnet",
+    "electron",
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "ksh",
+    "mksh",
+    "fish",
+    "wine",
+    "wine-preloader",
+    "wine64-preloader",
+    "ld-linux-x86-64.so",
+    "ld-linux-aarch64.so",
+];
+
+/// Options before which an interpreter's next argument is not the program it
+/// runs: code, a module or a value.
+const NOT_A_SCRIPT: &[&str] = &[
+    "-c",
+    "-m",
+    "-e",
+    "-E",
+    "-p",
+    "-r",
+    "--eval",
+    "--print",
+    "--require",
+    "--import",
+    "-cp",
+    "-classpath",
+    "--class-path",
+    "--module",
+    "--command",
+];
+
+/// An executable's name without a version: `python3.12` is `python`.
+fn unversioned(name: &std::ffi::OsStr) -> &str {
+    name.to_str()
+        .unwrap_or_default()
+        .trim_end_matches(|letter: char| letter.is_ascii_digit() || letter == '.' || letter == '-')
+}
+
+/// What the executable `exe` runs, from the command line it was started
+/// with and its working directory. An executable is an interpreter when its
+/// name says so, or when the file it was given starts with `#!` naming it.
+fn runs(exe: &std::path::Path, cmdline: &[u8], cwd: Option<&std::path::Path>) -> Runs {
+    use std::os::unix::ffi::OsStrExt;
+    let name = exe.file_name().map(unversioned).unwrap_or_default();
+    let mut args = cmdline.split(|&byte| byte == 0).skip(1).map(std::ffi::OsStr::from_bytes);
+    // The first argument that is not an option, unless an option before it
+    // takes code, a module or a value.
+    let mut operand = None;
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
+        if text == "--" {
+            operand = args.next();
+            break;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            if NOT_A_SCRIPT.contains(&text.as_ref()) {
+                break;
+            }
+            continue;
+        }
+        operand = Some(arg);
+        break;
+    }
+    let script = operand.filter(|operand| !operand.is_empty()).and_then(|operand| {
+        let operand = std::path::Path::new(operand);
+        let full = if operand.is_absolute() { operand.to_path_buf() } else { cwd?.join(operand) };
+        std::fs::canonicalize(full).ok()
+    });
+    let named = INTERPRETERS.contains(&name);
+    if !named && !script.as_deref().is_some_and(|script| shebang_names(script, name)) {
+        return Runs::Itself;
+    }
+    script.map_or(Runs::Unknown, Runs::Script)
+}
+
+/// Whether `script` starts with a `#!` line that runs the interpreter
+/// `name` (without a version), directly or through `env`.
+fn shebang_names(script: &std::path::Path, name: &str) -> bool {
+    use std::io::Read;
+    if name.is_empty() {
+        return false;
+    }
+    let mut head = [0; 256];
+    let Ok(read) = std::fs::File::open(script).and_then(|mut file| file.read(&mut head)) else {
+        return false;
+    };
+    let Some(line) = head[..read].strip_prefix(b"#!") else {
+        return false;
+    };
+    let line = line.split(|&byte| byte == b'\n').next().unwrap_or_default();
+    let line = String::from_utf8_lossy(line);
+    let mut words = line.split_whitespace();
+    let base = |word: &str| unversioned(std::path::Path::new(word).file_name().unwrap_or_default()).to_owned();
+    match words.next().map(base) {
+        Some(first) if first == "env" => {
+            words.find(|word| !word.starts_with('-')).is_some_and(|word| base(word) == name)
+        }
+        Some(first) => first == name,
+        None => false,
+    }
 }
 
 async fn caller_pid(connection: &zbus::Connection, session: &str) -> Option<u32> {
@@ -206,12 +361,12 @@ fn command_path(cmdline: &[u8], search: Option<&std::ffi::OsStr>) -> Option<Path
     found.filter(|path| path.is_file()).map(|path| std::fs::canonicalize(&path).unwrap_or(path))
 }
 
-fn restore_data(path: &str) -> Option<OwnedValue> {
-    OwnedValue::try_from(Value::from((VENDOR, RESTORE_VERSION, Value::new(path)))).ok()
+fn restore_data(key: &str) -> Option<OwnedValue> {
+    OwnedValue::try_from(Value::from((VENDOR, RESTORE_VERSION, Value::new(key)))).ok()
 }
 
-/// Whether restore data, `(suv)`, is ours and for `path`.
-fn restores(data: &Value<'_>, path: &str) -> bool {
+/// Whether restore data, `(suv)`, is ours and for the program known as `key`.
+fn restores(data: &Value<'_>, key: &str) -> bool {
     let Value::Structure(structure) = data else {
         return false;
     };
@@ -219,7 +374,7 @@ fn restores(data: &Value<'_>, path: &str) -> bool {
         [Value::Str(vendor), Value::U32(version), Value::Value(stored)] => {
             vendor.as_str() == VENDOR
                 && *version == RESTORE_VERSION
-                && matches!(&**stored, Value::Str(stored) if stored.as_str() == path)
+                && matches!(&**stored, Value::Str(stored) if stored.as_str() == key)
         }
         _ => false,
     }
@@ -300,8 +455,9 @@ impl RemoteDesktop {
         };
         session.types = number(&options, "types").unwrap_or(KEYBOARD);
         session.persist = number(&options, "persist_mode").unwrap_or(0).min(2);
-        let path = session.program.path.as_ref().and_then(|path| path.to_str());
-        session.restored = path.zip(options.get("restore_data")).is_some_and(|(path, data)| restores(data, path));
+        let key = session.program.key();
+        session.restored =
+            key.as_deref().zip(options.get("restore_data")).is_some_and(|(key, data)| restores(data, key));
         (SUCCESS, Results::new())
     }
 
@@ -315,17 +471,22 @@ impl RemoteDesktop {
         #[zbus(object_server)] server: &ObjectServer,
     ) -> (u32, Results) {
         let found = self.shared.sessions().get(session_handle.as_str()).map(|session| {
-            let path = session.program.path.as_ref().and_then(|path| path.to_str()).map(str::to_owned);
-            (session.program.clone(), path, session.types & KEYBOARD != 0, session.persist, session.restored)
+            (
+                session.program.clone(),
+                session.program.key(),
+                session.types & KEYBOARD != 0,
+                session.persist,
+                session.restored,
+            )
         });
-        let Some((program, path, keyboard, persist, restored)) = found else {
+        let Some((program, key, keyboard, persist, restored)) = found else {
             return (ENDED, Results::new());
         };
         if !keyboard {
             return (ENDED, Results::new());
         }
-        // Without its path the program cannot be recognised next time.
-        let persist = if path.is_some() { persist } else { 0 };
+        // Without a key the program cannot be recognised next time.
+        let persist = if key.is_some() { persist } else { 0 };
         let answer = if restored { Some(Answer::Remember) } else { self.ask(&handle, program, persist, server).await };
         match answer {
             Some(Answer::Allow | Answer::Remember) => {}
@@ -340,7 +501,7 @@ impl RemoteDesktop {
             Results::from([("devices".into(), OwnedValue::from(KEYBOARD)), ("clipboard_enabled".into(), false.into())]);
         if answer == Some(Answer::Remember)
             && persist > 0
-            && let Some(data) = path.as_deref().and_then(restore_data)
+            && let Some(data) = key.as_deref().and_then(restore_data)
         {
             results.insert("restore_data".into(), data);
             results.insert("persist_mode".into(), OwnedValue::from(persist));
@@ -435,8 +596,28 @@ struct Question {
 /// Programs always allowed to type, kept across sessions.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct AlwaysFile {
+    /// [`ALWAYS_VERSION`] when written by a Tileception that keeps programs
+    /// apart by [`Program::key`]; 0 before.
+    #[serde(default)]
+    version: u32,
     #[serde(default)]
     always: Vec<String>,
+}
+
+/// Before this version, a program that is not sandboxed could be kept under
+/// the path of an interpreter shared with other programs, or under a path
+/// another program's approval was copied to from their shared app ID.
+const ALWAYS_VERSION: u32 = 2;
+
+/// The programs kept in a `typing.toml`. An older file's paths are dropped,
+/// because they may cover programs the user never approved: those programs
+/// are asked about once more. App IDs of sandboxed programs stay.
+fn read_always(text: &str) -> Vec<String> {
+    let file = toml::from_str::<AlwaysFile>(text).unwrap_or_default();
+    if file.version >= ALWAYS_VERSION {
+        return file.always;
+    }
+    file.always.into_iter().filter(|key| !key.starts_with('/')).collect()
 }
 
 fn always_path() -> PathBuf {
@@ -448,10 +629,7 @@ fn always_path() -> PathBuf {
 
 impl Typing {
     fn always(&mut self) -> &mut Vec<String> {
-        self.always.get_or_insert_with(|| {
-            let text = std::fs::read_to_string(always_path()).unwrap_or_default();
-            toml::from_str::<AlwaysFile>(&text).map(|file| file.always).unwrap_or_default()
-        })
+        self.always.get_or_insert_with(|| read_always(&std::fs::read_to_string(always_path()).unwrap_or_default()))
     }
 
     fn allow_always(&mut self, program: String) {
@@ -460,7 +638,7 @@ impl Typing {
             return;
         }
         always.push(program);
-        let file = AlwaysFile { always: always.clone() };
+        let file = AlwaysFile { version: ALWAYS_VERSION, always: always.clone() };
         let path = always_path();
         let written = toml::to_string(&file).map_err(|err| err.to_string()).and_then(|text| {
             if let Some(dir) = path.parent() {
@@ -532,12 +710,9 @@ impl Tileception {
             return;
         }
         let key = program.key();
-        let keys = program.keys();
-        if self.typing.always().iter().any(|always| keys.contains(always)) {
-            // Under the name it is known by now, if it was allowed under another.
-            if let Some(key) = &key {
-                self.typing.allow_always(key.clone());
-            }
+        if let Some(key) = &key
+            && self.typing.always().contains(key)
+        {
             let _ = reply.try_send(if persist > 0 { Answer::Remember } else { Answer::Allow });
             return;
         }
@@ -704,24 +879,102 @@ mod tests {
 
     #[test]
     fn programs_are_known_by_app_id_or_path() {
-        let keepassxc = Program { app_id: String::new(), path: Some("/usr/bin/keepassxc".into()), sandboxed: false };
+        let native = |app_id: &str, path: Option<&str>| Program {
+            app_id: app_id.into(),
+            path: path.map(PathBuf::from),
+            runs: Runs::Itself,
+            sandboxed: false,
+        };
+        let keepassxc = native("", Some("/usr/bin/keepassxc"));
         assert_eq!(keepassxc.key().as_deref(), Some("/usr/bin/keepassxc"));
         let flatpak = Program {
             app_id: "org.keepassxc.KeePassXC".into(),
             path: Some("/app/bin/keepassxc".into()),
+            runs: Runs::Itself,
             sandboxed: true,
         };
         assert_eq!(flatpak.key().as_deref(), Some("org.keepassxc.KeePassXC"));
-        assert_eq!(flatpak.keys(), ["org.keepassxc.KeePassXC"]);
-        assert_eq!(Program { app_id: String::new(), path: None, sandboxed: false }.key(), None);
+        assert_eq!(native("", None).key(), None);
         // Started from a scope, so with an app ID that depends on how.
-        let scoped = Program { app_id: "sleep".into(), path: Some("/usr/bin/keepassxc".into()), sandboxed: false };
-        assert_eq!(scoped.key().as_deref(), Some("/usr/bin/keepassxc"));
-        assert_eq!(scoped.keys(), ["/usr/bin/keepassxc", "sleep"]);
-        let unknown = Program { app_id: "org.chromium.Chromium".into(), path: None, sandboxed: false };
-        assert_eq!(unknown.key().as_deref(), Some("org.chromium.Chromium"));
-        let file: AlwaysFile = toml::from_str("always = [\"/usr/bin/keepassxc\"]").unwrap();
-        assert_eq!(file.always, ["/usr/bin/keepassxc"]);
+        let scoped = native("sleep", Some("/usr/bin/keepassxc"));
+        assert_eq!(scoped.key(), keepassxc.key());
+        // An app ID that is not the sandbox's identifies nothing.
+        assert_eq!(native("org.chromium.Chromium", None).key(), None);
+    }
+
+    #[test]
+    fn apps_sharing_an_interpreter_are_kept_apart() {
+        let python = |app_id: &str, runs| Program {
+            app_id: app_id.into(),
+            path: Some("/usr/bin/python3.12".into()),
+            runs,
+            sandboxed: false,
+        };
+        let first = python("org.example.First", Runs::Script("/usr/bin/first".into()));
+        let second = python("org.example.Second", Runs::Script("/usr/bin/second".into()));
+        assert_eq!(first.key().as_deref(), Some("/usr/bin/python3.12 /usr/bin/first"));
+        assert_ne!(first.key(), second.key());
+        // The same app, started another way, is still the same.
+        assert_eq!(python("foot", Runs::Script("/usr/bin/first".into())).key(), first.key());
+        assert_eq!(python("org.example.First", Runs::Unknown).key(), None);
+
+        // "Always" for the first does not let the second type.
+        let mut typing = Typing { always: Some(vec![first.key().unwrap()]), ..Default::default() };
+        assert!(typing.always().contains(&first.key().unwrap()));
+        assert!(!typing.always().contains(&second.key().unwrap()));
+        assert!(!typing.always().iter().any(|always| always == "/usr/bin/python3.12"));
+    }
+
+    #[test]
+    fn interpreters_are_told_from_their_command_line() {
+        let dir = std::env::temp_dir().join(format!("tileception-runs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let script = dir.join("first");
+        std::fs::write(&script, "#!/usr/bin/env python3\nprint()\n").unwrap();
+        let tool = dir.join("tool");
+        std::fs::write(&tool, "#!/usr/bin/gawk -f\n").unwrap();
+        let text = dir.join("notes.sh");
+        std::fs::write(&text, "#!/bin/sh\n").unwrap();
+        let python = std::path::Path::new("/usr/bin/python3.12");
+        let line = |words: &[&str]| words.join("\0").into_bytes();
+        let first = format!("{}", script.display());
+
+        // A script started by its #! line, and by name from its directory.
+        assert_eq!(
+            runs(python, &line(&["/usr/bin/python3", &first, "--minimized"]), None),
+            Runs::Script(script.clone())
+        );
+        assert_eq!(runs(python, &line(&["python3", "-s", "first"]), Some(&dir)), Runs::Script(script.clone()));
+        assert_eq!(runs(python, &line(&["python3", "--", "first"]), Some(&dir)), Runs::Script(script.clone()));
+        // Code or a module instead of a file, or a file that cannot be found.
+        assert_eq!(runs(python, &line(&["python3", "-m", "first"]), Some(&dir)), Runs::Unknown);
+        assert_eq!(runs(python, &line(&["python3", "-c", "print()"]), None), Runs::Unknown);
+        assert_eq!(runs(python, &line(&["python3", "first"]), None), Runs::Unknown);
+        assert_eq!(runs(python, &line(&["python3"]), None), Runs::Unknown);
+        assert_eq!(runs(std::path::Path::new("/usr/bin/bash"), &line(&["sh", "-c", "x"]), None), Runs::Unknown);
+        // An interpreter not listed, named by the script's #! line.
+        let gawk = std::path::Path::new("/usr/bin/gawk");
+        let started = format!("{}", tool.display());
+        assert_eq!(runs(gawk, &line(&["/usr/bin/gawk", "-f", &started]), None), Runs::Script(tool.clone()));
+        // A program given a file to open is still itself.
+        let editor = std::path::Path::new("/usr/bin/mousepad");
+        let opened = format!("{}", text.display());
+        assert_eq!(runs(editor, &line(&["mousepad", &opened]), None), Runs::Itself);
+        assert_eq!(runs(std::path::Path::new("/usr/bin/keepassxc"), &line(&["keepassxc"]), None), Runs::Itself);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn older_typing_files_drop_paths() {
+        let old = "always = [\"/usr/bin/python3.12\", \"/usr/bin/keepassxc\", \"org.keepassxc.KeePassXC\"]";
+        assert_eq!(read_always(old), ["org.keepassxc.KeePassXC"]);
+        let current = "version = 2\nalways = [\"/usr/bin/keepassxc\", \"org.keepassxc.KeePassXC\"]";
+        assert_eq!(read_always(current), ["/usr/bin/keepassxc", "org.keepassxc.KeePassXC"]);
+        let written =
+            toml::to_string(&AlwaysFile { version: ALWAYS_VERSION, always: vec!["/usr/bin/keepassxc".into()] });
+        assert_eq!(read_always(&written.unwrap()), ["/usr/bin/keepassxc"]);
+        assert!(read_always("").is_empty());
     }
 
     #[test]

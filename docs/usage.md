@@ -663,7 +663,12 @@ KeePassXC 2.8 and newer can type usernames and passwords into other windows
 through the desktop portal. The first time a program wants to type, a
 notification asks whether to allow it: **Deny**, **Allow once** or **Always**.
 **Always** is remembered in `~/.local/state/tileception/typing.toml`; remove the
-program's line there to be asked again. Keys go to the
+program's line there to be asked again. A program is remembered by its
+executable, or by its Flatpak or Snap app ID. One run by an interpreter, such
+as a Python program, is remembered by the interpreter and its script, so other
+programs on the same interpreter are still asked; when the script cannot be
+told, the question comes every time. Approvals of programs outside a sandbox
+kept by Tileception 0.30 and earlier are asked for once more. Keys go to the
 window you are using, and nothing is typed while the screen is locked.
 
 For KeePassXC's global auto-type shortcut, open its settings, go to

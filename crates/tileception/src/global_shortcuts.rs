@@ -323,13 +323,14 @@ impl Shortcuts {
         &mut self.kept
     }
 
-    /// The keys kept for a shortcut under any of the program's `keys`,
-    /// preferring the first.
-    fn kept_trigger(&mut self, keys: &[String], shortcut_id: &str) -> Option<Trigger> {
-        let kept = self.kept();
-        keys.iter().find_map(|key| {
-            kept.iter().find(|kept| &kept.program == key && kept.shortcut_id == shortcut_id).map(|kept| kept.trigger)
-        })
+    /// The keys kept for a shortcut of the program known as `program`, a
+    /// [`Program::key`]. A program without one has nothing kept.
+    fn kept_trigger(&mut self, program: Option<&str>, shortcut_id: &str) -> Option<Trigger> {
+        let program = program?;
+        self.kept()
+            .iter()
+            .find(|kept| kept.program == program && kept.shortcut_id == shortcut_id)
+            .map(|kept| kept.trigger)
     }
 
     fn keep(&mut self, program: Option<&str>, shortcut_id: &str, trigger: Trigger) {
@@ -395,16 +396,11 @@ impl Tileception {
         match message {
             Message::Bind { session, program, shortcuts, reply } => {
                 let key = program.key();
-                let keys = program.keys();
                 let (name, desktop_entry) = self.program_name(&program);
                 let shortcuts: Vec<Shortcut> = shortcuts
                     .into_iter()
                     .map(|(shortcut_id, description)| {
-                        let trigger = self.shortcuts.kept_trigger(&keys, &shortcut_id);
-                        if let Some(trigger) = trigger {
-                            // Under the name it is known by now, if it was kept under another.
-                            self.shortcuts.keep(key.as_deref(), &shortcut_id, trigger);
-                        }
+                        let trigger = self.shortcuts.kept_trigger(key.as_deref(), &shortcut_id);
                         Shortcut { shortcut_id, description, trigger }
                     })
                     .collect();
@@ -419,21 +415,14 @@ impl Tileception {
                 let listed = match self.shortcuts.sessions.get(&session) {
                     Some(bound) => bound.shortcuts.clone(),
                     None => {
-                        let keys = program.keys();
-                        let mut listed: Vec<Shortcut> = Vec::new();
-                        // By the first of its names that has a shortcut's keys.
-                        for key in &keys {
-                            for kept in self.shortcuts.kept().iter().filter(|kept| &kept.program == key) {
-                                if !listed.iter().any(|shortcut| shortcut.shortcut_id == kept.shortcut_id) {
-                                    listed.push(Shortcut {
-                                        shortcut_id: kept.shortcut_id.clone(),
-                                        description: kept.shortcut_id.clone(),
-                                        trigger: Some(kept.trigger),
-                                    });
-                                }
-                            }
-                        }
-                        listed
+                        let key = program.key();
+                        let kept = self.shortcuts.kept().iter().filter(|kept| Some(&kept.program) == key.as_ref());
+                        kept.map(|kept| Shortcut {
+                            shortcut_id: kept.shortcut_id.clone(),
+                            description: kept.shortcut_id.clone(),
+                            trigger: Some(kept.trigger),
+                        })
+                        .collect()
                     }
                 };
                 let _ = reply.try_send(listed);
@@ -674,21 +663,29 @@ mod tests {
     }
 
     #[test]
-    fn kept_keys_are_found_under_any_name_of_the_program() {
+    fn kept_keys_stay_with_the_program_under_a_shared_interpreter() {
+        use crate::remote_desktop::Runs;
         let trigger = Trigger::new(Mods { ctrl: true, alt: true, ..Default::default() }, 'a' as u32);
-        let other = Trigger::new(Mods { logo: true, ..Default::default() }, 'a' as u32);
-        let kept = |program: &str, trigger| Kept { program: program.into(), shortcut_id: "autotype".into(), trigger };
-        let mut shortcuts = Shortcuts {
-            kept: vec![kept("org.keepassxc.KeePassXC", other), kept("/usr/bin/keepassxc", trigger)],
-            loaded: true,
-            ..Default::default()
+        // Two apps with their own desktop IDs, both run by Python.
+        let python = |app_id: &str, runs| Program {
+            app_id: app_id.into(),
+            path: Some("/usr/bin/python3.12".into()),
+            runs,
+            sandboxed: false,
         };
-        // Its executable first, then the app ID it was started with.
-        let keys = ["/usr/bin/keepassxc".to_string(), "org.keepassxc.KeePassXC".into()];
-        assert_eq!(shortcuts.kept_trigger(&keys, "autotype"), Some(trigger));
-        assert_eq!(shortcuts.kept_trigger(&keys[1..], "autotype"), Some(other));
-        assert_eq!(shortcuts.kept_trigger(&["sleep".into()], "autotype"), None);
-        assert_eq!(shortcuts.kept_trigger(&keys, "other"), None);
+        let first = python("org.example.First", Runs::Script("/usr/bin/first".into()));
+        let second = python("org.example.Second", Runs::Script("/usr/bin/second".into()));
+        let mut shortcuts = Shortcuts { loaded: true, ..Default::default() };
+        shortcuts.kept = vec![Kept { program: first.key().unwrap(), shortcut_id: "autotype".into(), trigger }];
+        assert_eq!(shortcuts.kept_trigger(first.key().as_deref(), "autotype"), Some(trigger));
+        assert_eq!(shortcuts.kept_trigger(second.key().as_deref(), "autotype"), None);
+        // Started under the first one's app ID, but running something else.
+        let unknown = python("org.example.First", Runs::Unknown);
+        assert_eq!(shortcuts.kept_trigger(unknown.key().as_deref(), "autotype"), None);
+        // Keys kept under the bare interpreter, as before, reach neither.
+        shortcuts.kept[0].program = "/usr/bin/python3.12".into();
+        assert_eq!(shortcuts.kept_trigger(first.key().as_deref(), "autotype"), None);
+        assert_eq!(shortcuts.kept_trigger(second.key().as_deref(), "autotype"), None);
     }
 
     #[test]
