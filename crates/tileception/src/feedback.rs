@@ -139,15 +139,60 @@ pub struct FeedbackConfig {
 }
 
 impl FeedbackConfig {
-    /// Where feedback is posted, if a relay is set.
-    fn endpoint(&self) -> Option<String> {
+    /// Where feedback is posted: `Ok(None)` when no relay is set, and the
+    /// reason, in words for the dialog, when the address cannot be used.
+    /// The screenshot, the text and the Wizard exchange go there, so only
+    /// `https://` will do, except for a relay on this machine.
+    fn relay_address(&self) -> Result<Option<String>, String> {
         let relay = self.relay.trim().trim_end_matches('/');
-        let web = ["https://", "http://"].iter().any(|scheme| relay.len() > scheme.len() && relay.starts_with(scheme));
-        if !web || relay.chars().any(|character| character.is_whitespace() || character.is_control()) {
-            return None;
+        if relay.is_empty() {
+            return Ok(None);
         }
-        Some(if relay.ends_with(RELAY_PATH) { relay.to_string() } else { format!("{relay}{RELAY_PATH}") })
+        if relay.chars().any(|character| character.is_whitespace() || character.is_control()) {
+            return Err("The relay address in the [feedback] settings has spaces or control characters.".into());
+        }
+        let rest = if let Some(rest) = relay.strip_prefix("https://") {
+            rest
+        } else if let Some(rest) = relay.strip_prefix("http://") {
+            if !loopback_host(rest) {
+                return Err("The relay address must start with https://, or feedback would travel unencrypted. \
+                            Plain http:// is only allowed for localhost."
+                    .into());
+            }
+            rest
+        } else {
+            return Err("The relay address in the [feedback] settings must start with https://.".into());
+        };
+        if rest.is_empty() || rest.starts_with(['/', '?', '#']) {
+            return Err("The relay address in the [feedback] settings has no host name.".into());
+        }
+        Ok(Some(if relay.ends_with(RELAY_PATH) { relay.to_string() } else { format!("{relay}{RELAY_PATH}") }))
     }
+
+    /// Where feedback is posted, if a relay is set and its address is fine.
+    fn endpoint(&self) -> Option<String> {
+        self.relay_address().ok().flatten()
+    }
+
+    /// Why a relay that is set cannot be used.
+    fn problem(&self) -> Option<String> {
+        self.relay_address().err()
+    }
+}
+
+/// Whether an address (after its scheme) names this machine: `localhost`
+/// or a loopback IP address. What comes before an `@` is not the host.
+fn loopback_host(address: &str) -> bool {
+    let authority = address.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => host
+            .rsplit_once(':')
+            .map_or(host, |(name, port)| if port.chars().all(|digit| digit.is_ascii_digit()) { name } else { host }),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
 }
 
 const RELAY_PATH: &str = "/v1/feedback";
@@ -183,6 +228,10 @@ impl Outgoing {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(RELAY_TIMEOUT))
             .http_status_as_error(false)
+            // An answer that sends the feedback somewhere else, perhaps
+            // over plain http, is not followed.
+            .max_redirects(0)
+            .max_redirects_will_error(false)
             .build()
             .into();
         let mut response = agent
@@ -274,20 +323,26 @@ fn sent_text(filed: &Filed, copied: bool) -> String {
 }
 
 /// The heading and the line under it. The second is a warning when sending
-/// failed.
-fn headings(review: bool, relay: bool, state: &Relay) -> (&'static str, String, bool) {
+/// failed or the relay's address cannot be used (`problem`). Wherever
+/// "Send publicly" is offered, the line says that sending is public at
+/// once.
+fn headings(review: bool, relay: bool, state: &Relay, problem: Option<&str>) -> (&'static str, String, bool) {
     match state {
+        Relay::Idle | Relay::Failed(_) if problem.is_some() && !relay => {
+            ("Send feedback", problem.unwrap_or_default().to_string(), true)
+        }
         Relay::Sending => ("Sending feedback...", "Waiting for the relay to file the issue.".into(), false),
         Relay::Sent { .. } => ("Feedback sent", "Filed without a GitHub account, as a public issue.".into(), false),
+        Relay::Failed(message) if review && relay => {
+            ("Send feedback", format!("Sending again is public at once. Not sent: {message}"), true)
+        }
         Relay::Failed(message) => ("Send feedback", format!("Not sent: {message}"), true),
         Relay::Idle if !review => {
             ("Send feedback", "Write your feedback, then review before opening GitHub.".into(), false)
         }
-        Relay::Idle if relay => (
-            "Send feedback",
-            "\"Send publicly\" needs no account: the issue and its screenshot are public at once.".into(),
-            false,
-        ),
+        Relay::Idle if relay => {
+            ("Send feedback", "Send publicly: the issue and its screenshot are public at once.".into(), false)
+        }
         Relay::Idle => ("Send feedback", "Review exactly what will open on GitHub.".into(), false),
     }
 }
@@ -1141,11 +1196,14 @@ impl Tileception {
         painter.frosted(layout.panel, Shape::filled(theme.popup(), theme.radius));
         let label = |top, height| Rect::new(layout.panel.x + 16.0, layout.panel.y + top, layout.panel.w - 32.0, height);
         let offered = self.config.file.feedback.endpoint().is_some();
-        let (heading, line, failed) = headings(feedback.review, offered, &feedback.relay);
+        let problem = self.config.file.feedback.problem();
+        let (heading, line, failed) = headings(feedback.review, offered, &feedback.relay, problem.as_deref());
         let roomy = layout.panel.h >= 300.0;
-        // A failure is said even where there is no room for the second line.
-        if failed && !roomy {
-            painter.text(&line, label(12.0, 32.0), Style::new(theme.font_size, theme.warning).lines(2));
+        // A failure, and what is public, are said even where there is no
+        // room for the second line.
+        let public = offered && feedback.review && matches!(feedback.relay, Relay::Idle | Relay::Failed(_));
+        if (failed || public) && !roomy {
+            painter.text(&line, label(8.0, 36.0), Style::new(theme.font_size, theme.warning).lines(2));
         } else {
             painter.text(heading, label(12.0, 32.0), Style::new(theme.font_size * 1.4, theme.text).weight(300));
         }
@@ -1451,6 +1509,51 @@ mod tests {
         assert_eq!(FeedbackConfig::default().relay, "");
     }
 
+    fn problem(address: &str) -> Option<String> {
+        FeedbackConfig { relay: address.into() }.problem()
+    }
+
+    #[test]
+    fn a_relay_must_use_https_unless_it_is_on_this_machine() {
+        // Feedback, screenshots and Wizard exchanges must not cross a
+        // network unencrypted.
+        for address in [
+            "http://feedback.example.org",
+            "http://192.0.2.7:8080",
+            "http://localhost.example.org",
+            "http://127.0.0.1.example.org",
+            // Before the `@` is a user name, not the host.
+            "http://127.0.0.1@feedback.example.org/",
+            "http://localhost:80@feedback.example.org/",
+            "http://10.0.0.1/relay",
+            "http://[2001:db8::1]:8080",
+            "HTTP://feedback.example.org",
+        ] {
+            assert_eq!(relay(address), None, "{address}");
+            let reason = problem(address).unwrap_or_default();
+            assert!(reason.contains("https://"), "{address}: {reason}");
+        }
+        for address in [
+            "http://localhost",
+            "http://LOCALHOST:8080/relay",
+            "http://127.0.0.1:8080",
+            "http://127.1.2.3",
+            "http://[::1]:8080",
+            "http://user@localhost:8080",
+            "https://feedback.example.org",
+        ] {
+            assert!(relay(address).is_some(), "{address}");
+            assert_eq!(problem(address), None, "{address}");
+        }
+        // Said in words for the dialog; a relay that is not set is no problem.
+        assert_eq!(problem(""), None);
+        assert!(problem("feedback.example.org").is_some_and(|reason| reason.contains("https://")));
+        assert!(problem("https://").is_some());
+        assert!(problem("https:///relay").is_some_and(|reason| reason.contains("host")));
+        assert!(problem("https://a b").is_some_and(|reason| reason.contains("spaces")));
+        assert!(problem("ftp://example.org").is_some());
+    }
+
     fn written(title: &str, message: &str) -> Feedback {
         let mut feedback = Feedback::new(title, Some("Last Wizard question:\nWhy?\n".into()));
         feedback.message.paste(message);
@@ -1575,11 +1678,19 @@ mod tests {
 
     #[test]
     fn says_that_sending_is_public() {
-        let (_, line, warning) = headings(true, true, &Relay::Idle);
+        let (_, line, warning) = headings(true, true, &Relay::Idle, None);
         assert!(line.contains("public at once") && line.contains("screenshot") && !warning);
-        assert!(!headings(true, false, &Relay::Idle).1.contains("public"));
-        let (heading, line, warning) = headings(true, true, &Relay::Failed("Try again in 5 minutes.".into()));
-        assert_eq!((heading, line.as_str(), warning), ("Send feedback", "Not sent: Try again in 5 minutes.", true));
+        assert!(!headings(true, false, &Relay::Idle, None).1.contains("public"));
+        // Also where "Try again" sends it once more.
+        let (heading, line, warning) = headings(true, true, &Relay::Failed("Try again in 5 minutes.".into()), None);
+        assert_eq!(
+            (heading, line.as_str(), warning),
+            ("Send feedback", "Sending again is public at once. Not sent: Try again in 5 minutes.", true)
+        );
+        // A relay address that cannot be used is said, and nothing is offered.
+        let (_, line, warning) =
+            headings(false, false, &Relay::Idle, Some("The relay address must start with https://."));
+        assert_eq!((line.as_str(), warning), ("The relay address must start with https://.", true));
         let filed = Filed { url: "https://github.com/o/r/issues/12".into(), number: Some(12) };
         let text = sent_text(&filed, false);
         assert!(text.contains("issue #12") && text.contains("public") && text.contains(&filed.url));
