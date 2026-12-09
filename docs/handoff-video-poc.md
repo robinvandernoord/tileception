@@ -1,12 +1,16 @@
 # Handoff video: a proof of concept
 
-An open investigation for [issue #145](https://github.com/robinvandernoord/tileception/issues/145),
-not a decision. A window shown on another machine through handoff is sent as
-compressed tiles. That is exact and cheap for ordinary windows, and far too
+The investigation for [issue #145](https://github.com/robinvandernoord/tileception/issues/145).
+Its recommendation was accepted and built: see "Handoff video" in
+[Architecture and design decisions](architecture.md#decisions) for what was
+decided and how it works now. The rest of this page is as it was written
+before that decision.
+
+A window shown on another machine through handoff is sent as compressed tiles. That is exact and cheap for ordinary windows, and far too
 many bytes for a window that plays video. This page measures the tiles against
 H.264 from three encoders, weighs what each would cost to ship, and
-recommends a direction. Nothing here is in the shipped binary: the code is a
-separate crate in `poc/handoff-video`.
+recommends a direction. The measuring code is a separate crate in
+`poc/handoff-video`, not part of the shipped binary.
 
 ## Summary
 
