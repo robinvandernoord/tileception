@@ -338,7 +338,11 @@ loaded `libopenh264` (see [Architecture](architecture.md#handoff)).
 system's library: a path that does not exist leaves it without video, which is
 how to try the fallback to tiles and a mix of machines with and without the
 library, and a library unpacked from another release's package tries that
-version. `tileception msg handoff` shows whether video is on, and per window
+version (`dpkg -x libopenh264-8_*.deb dir`). The codec's tests load the same
+way, so they can be run against each version this way too. They pass without
+testing anything where no library loads, unless
+`TILECEPTION_REQUIRE_OPENH264=1` is set, which turns that into a failure;
+CI sets it and installs `libopenh264-7`. `tileception msg handoff` shows whether video is on, and per window
 shown elsewhere how many bytes went as tiles and as video, which is the way to
 compare the two. The tests of `tileception-handoff` that go through the codec
 pass without testing anything on a machine without the library, and print

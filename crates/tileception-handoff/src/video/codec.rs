@@ -9,8 +9,12 @@
 //!
 //! This is the one place in the crate that calls foreign code. The
 //! declarations follow `codec_api.h`, `codec_app_def.h` and `codec_def.h`;
-//! the tests check their sizes against what a C compiler gives for 2.4 and
-//! 2.7.
+//! the tests check their sizes against what a C compiler gave for the
+//! headers of every release from 2.3.0 to 2.7.0 (2.3.0, 2.3.1, 2.4.0, 2.4.1,
+//! 2.5.0, 2.6.0 and 2.7.0), which also all declare the same methods in the
+//! same order. The libraries of 2.3.1 (Debian 12), 2.4.1 (Ubuntu 24.04) and
+//! 2.6.0 (Debian 13) were also run through the codec tests; 2.5 and 2.7 were
+//! checked by their headers only.
 
 use std::{
     ffi::{c_int, c_long, c_uchar, c_uint, c_void},
@@ -91,7 +95,12 @@ struct EncoderTable {
     uninitialize: unsafe extern "C" fn(EncoderHandle) -> c_int,
     encode_frame: unsafe extern "C" fn(EncoderHandle, *const SourcePicture, *mut c_void) -> c_int,
     encode_parameter_sets: *const c_void,
-    force_intra_frame: unsafe extern "C" fn(EncoderHandle, bool) -> c_int,
+    // `int ForceIntraFrame(bool bIDR, int iLayerId = -1)`: the C++ default
+    // is filled in by a C++ caller, not by the library, so a Rust caller
+    // passes the layer itself (see `Encoder::force_key`). The C-style
+    // listing in `codec_api.h` leaves the layer out; the class is what the
+    // library implements.
+    force_intra_frame: unsafe extern "C" fn(EncoderHandle, bool, c_int) -> c_int,
     set_option: unsafe extern "C" fn(EncoderHandle, c_int, *mut c_void) -> c_int,
     get_option: *const c_void,
 }
@@ -213,6 +222,8 @@ const VIDEO_FORMAT_I420: c_int = 23;
 const FRAME_INVALID: c_int = 0;
 const FRAME_IDR: c_int = 1;
 const FRAME_SKIPPED: c_int = 4;
+/// `iLayerId` of `ForceIntraFrame`: every layer.
+const ALL_LAYERS: c_int = -1;
 const ENCODER_OPTION_TRACE_LEVEL: c_int = 25;
 const DECODER_OPTION_TRACE_LEVEL: c_int = 9;
 const LOG_QUIET: c_int = 0;
@@ -416,12 +427,18 @@ impl Encoder {
         (self.width, self.height)
     }
 
-    /// Makes the next frame a key frame.
+    /// Makes the next frame a key frame (an IDR frame, on every layer).
+    /// False when the library refused.
     #[allow(unsafe_code, reason = "asks the OpenH264 encoder for a key frame through its C interface")]
-    pub fn force_key(&mut self) {
-        // SAFETY: `handle` is this live encoder; `ForceIntraFrame` takes
-        // nothing else but a flag.
-        unsafe { ((**self.handle).force_intra_frame)(self.handle, true) };
+    pub fn force_key(&mut self) -> bool {
+        // SAFETY: `handle` is this live encoder. Every version accepted by
+        // `shape` declares `int ForceIntraFrame(bool bIDR, int iLayerId =
+        // -1)` (checked in the headers of 2.3.0 to 2.7.0), so it takes the
+        // flag and the layer, and -1 means all layers. Passing no layer
+        // would leave the register or stack slot of that argument to
+        // whatever the caller held.
+        let result = unsafe { ((**self.handle).force_intra_frame)(self.handle, true, ALL_LAYERS) };
+        result == 0
     }
 
     /// Encodes one picture in I420: `luma` is `width` by `height` bytes,
@@ -647,6 +664,29 @@ impl Drop for Decoder {
     }
 }
 
+/// The system's OpenH264 (or the file `TILECEPTION_OPENH264` names), for the
+/// tests of this crate and of the compositor's use of it. Where it cannot be
+/// loaded the test passes without testing anything, unless
+/// `TILECEPTION_REQUIRE_OPENH264` is set to something but 0: then it fails,
+/// so that CI cannot go green without testing the codec. Not for use outside
+/// tests.
+#[doc(hidden)]
+pub fn test_codec() -> Option<Codec> {
+    match Codec::load() {
+        Ok(codec) => {
+            eprintln!("testing with OpenH264 {}", codec.version());
+            Some(codec)
+        }
+        Err(error) => {
+            let required =
+                std::env::var("TILECEPTION_REQUIRE_OPENH264").is_ok_and(|value| !value.is_empty() && value != "0");
+            assert!(!required, "TILECEPTION_REQUIRE_OPENH264 is set but OpenH264 cannot be loaded: {error}");
+            eprintln!("skipped: {error}");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::mem::{offset_of, size_of};
@@ -655,10 +695,11 @@ mod tests {
 
     #[test]
     fn structures_are_as_large_as_a_c_compiler_makes_them() {
-        // Printed by a C program including the headers of 2.4.1 (Ubuntu
-        // 24.04) and 2.7.0, on x86-64. They only hold on 64-bit machines.
-        // The headers of 2.3.1 (Debian 12) are those of 2.4.1, and 2.6.0's
-        // (Debian 13) differ from them in the fields 2.7.0 has too.
+        // Printed by a C++ program including the headers of every release
+        // from 2.3.0 to 2.7.0 (see the top of this file), on x86-64: the
+        // sizes and offsets below are the same in 2.3.0 to 2.5.0 (except
+        // where noted) and in 2.6.0 and 2.7.0. They only hold on 64-bit
+        // machines.
         if size_of::<usize>() != 8 {
             return;
         }
@@ -666,7 +707,8 @@ mod tests {
         assert_eq!(size_of::<SourcePicture>(), 80);
         assert_eq!((offset_of!(SourcePicture, data), offset_of!(SourcePicture, width)), (24, 56));
         assert_eq!(offset_of!(SourcePicture, timestamp), 64);
-        // 2.4's is 72 bytes: everything before the PSNR flags.
+        // 2.3.0 to 2.5.0 have 72 bytes: everything before the PSNR flags,
+        // which they never read.
         assert_eq!(offset_of!(SourcePicture, psnr), 72);
         assert_eq!(size_of::<LayerBefore26>(), 40);
         assert_eq!((offset_of!(LayerBefore26, frame_type), offset_of!(LayerBefore26, layer_type)), (4, 8));
@@ -714,5 +756,56 @@ mod tests {
         // A library that is not OpenH264.
         let other = Codec::load_from(&[PathBuf::from("libc.so.6")]);
         assert!(matches!(other, Err(LoadError::Incomplete(_))));
+    }
+
+    /// A grey picture with a stripe at `step`: the planes of an I420 frame.
+    fn planes(width: usize, height: usize, step: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut luma = vec![100u8; width * height];
+        for line in 0..height {
+            for column in 0..width {
+                if (column + step * 9) % 40 < 8 {
+                    luma[line * width + column] = 200;
+                }
+            }
+        }
+        (luma, vec![128u8; width * height / 4], vec![128u8; width * height / 4])
+    }
+
+    /// Whether Annex B `bytes` hold a slice of an IDR picture (NAL type 5).
+    fn has_idr_slice(bytes: &[u8]) -> bool {
+        bytes.windows(4).any(|window| window[..3] == [0, 0, 1] && window[3] & 0x1f == 5)
+    }
+
+    #[test]
+    fn a_forced_key_frame_is_an_idr_frame_every_time() {
+        let Some(codec) = test_codec() else { return };
+        let (width, height) = (320, 240);
+        let mut encoder = Encoder::new(&codec, width as u32, height as u32, 1_000_000, 30.0).expect("an encoder");
+        let mut key_frames = 0;
+        for step in 0..60 {
+            let (luma, blue, red) = planes(width, height, step);
+            // Several times, and between frames that are not: the layer
+            // argument must be what the library expects every time.
+            let forced = step % 20 == 10;
+            if forced {
+                assert!(encoder.force_key(), "OpenH264 refused to force a key frame");
+            }
+            let encoded = encoder.encode(&luma, &blue, &red, step as u64 * 33).expect("encodes");
+            let Some(encoded) = encoded else {
+                assert!(!forced, "a forced key frame was skipped");
+                continue;
+            };
+            // The key flag is what the library says; the bytes must agree.
+            assert_eq!(encoded.key, has_idr_slice(encoded.bytes), "step {step}");
+            assert_eq!(encoded.key, step == 0 || forced, "step {step}: key frame or not");
+            key_frames += usize::from(encoded.key);
+            // A key frame stands alone: a new decoder takes it.
+            if encoded.key {
+                let mut decoder = Decoder::new(&codec).expect("a decoder");
+                let decoded = decoder.decode(encoded.bytes).expect("decodes").expect("a picture");
+                assert_eq!((decoded.width, decoded.height), (width as u32, height as u32));
+            }
+        }
+        assert_eq!(key_frames, 4, "the first frame and three forced ones");
     }
 }
