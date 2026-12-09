@@ -581,7 +581,15 @@ include, and the screenshot then go to that relay, which files them as a
 GitHub issue. The issue and the screenshot are public as soon as they are
 sent. Nothing is sent before you choose **Send publicly**, and nothing but
 what the review shows. Without `relay` (the default) the button is not
-offered and nothing is ever sent from Tileception itself. See
+offered and nothing is ever sent from Tileception itself.
+
+The address must start with `https://`, because the text, the screenshot and
+the Wizard exchange would otherwise cross the network unencrypted. Plain
+`http://` is accepted only for a relay on the same machine (`localhost`, or a
+loopback address such as `127.0.0.1` or `[::1]`), for example while trying
+one out. With any other `http://` address, or one that is not a web address
+at all, the button is not offered and the feedback dialog shows the problem
+in its first line. Tileception does not follow a redirect from the relay. See
 [Usage](usage.md#feedback) for the dialog, and the relay's
 [README](../crates/tileception-feedback-relay/README.md) to run one.
 
