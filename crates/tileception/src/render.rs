@@ -30,7 +30,7 @@ use smithay::{
 use tileception_core::{Node, NodeId, Rect, WindowId, WindowRole};
 
 use crate::{
-    cursor::Cursor,
+    cursor::Cursors,
     shapes::{Shape, Shapes},
     state::Tileception,
     theme::Colour,
@@ -753,19 +753,19 @@ impl Tileception {
 
     /// The pointer and what it drags, drawn by us when Tileception owns the
     /// screen.
-    pub fn cursor_elements(&mut self, renderer: &mut GlesRenderer, cursor: &mut Cursor) -> Vec<OutputElement> {
+    pub fn cursor_elements(&mut self, renderer: &mut GlesRenderer, cursors: &mut Cursors) -> Vec<OutputElement> {
         // The pointer is on another machine.
         if self.handoff.forwarding.is_some() || self.handoff.away {
             return Vec::new();
         }
-        let mut elements = self.pointer_elements(renderer, cursor);
+        let mut elements = self.pointer_elements(renderer, cursors);
         elements.extend(self.drag_elements(renderer));
         elements
     }
 
     /// The pointer: the client's own cursor surface when it set one,
     /// otherwise the theme's arrow.
-    fn pointer_elements(&mut self, renderer: &mut GlesRenderer, cursor: &mut Cursor) -> Vec<OutputElement> {
+    fn pointer_elements(&mut self, renderer: &mut GlesRenderer, cursors: &mut Cursors) -> Vec<OutputElement> {
         use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
         if self.draws_lock_screen() {
             self.cursor_status = CursorImageStatus::default_named();
@@ -785,9 +785,7 @@ impl Tileception {
         // Enlarged with the area while one is presented.
         let pos = self.zoom_pointer();
         let scale = self.scale;
-        if cursor.scale != scale {
-            *cursor = Cursor::load(scale);
-        }
+        let cursor = cursors.for_scale(scale);
         // Grown by shaking the mouse, or bursting.
         if let Some(elements) = self.shaken_pointer(renderer, cursor, pos) {
             return elements;
