@@ -3752,6 +3752,7 @@ name = "tileception-handoff"
 version = "0.30.0"
 dependencies = [
  "getrandom 0.3.4",
+ "libloading",
  "lz4_flex",
  "mdns-sd",
  "postcard",

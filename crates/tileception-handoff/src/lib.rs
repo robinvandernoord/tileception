@@ -10,6 +10,7 @@ mod held;
 mod picture;
 mod secure;
 mod service;
+pub mod video;
 mod wire;
 
 pub use held::{Held, Released, Source};
