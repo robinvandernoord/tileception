@@ -314,7 +314,9 @@ impl Tileception {
         let pressed = key_state == KeyState::Pressed;
         let keycode = code.raw();
         let mut modifier = false;
+        self.forget_dead_x11_grab();
         let inhibited = self.shortcuts_inhibited();
+        let grabbed = inhibited && self.x11_grab_has_keys();
         let game = self.game_has_keys() && !self.panel_has_keys();
         // The release of a key whose press Tileception kept: the program
         // never saw it go down.
@@ -425,7 +427,15 @@ impl Tileception {
             if inhibited {
                 // The focused window takes every key (a virtual machine or a
                 // remote desktop), except switching consoles and quitting.
-                state.tap_armed = None;
+                // So does an X11 program that grabbed the keyboard; Super on
+                // its own shows how to take the keys back from it.
+                let tapped = grabbed.then(|| state.track_tap(pressed, raw_sym, Mods::from_state(mods))).flatten();
+                if tapped.is_some_and(|tap| tap.logo || (state.nested && tap.alt)) {
+                    state.show_grab_toast();
+                }
+                if !grabbed {
+                    state.tap_armed = None;
+                }
                 if let Some(command @ Command::Action(Action::Vt(_) | Action::Quit)) =
                     builtin(Mods::from_state(mods), sym, raw_sym, false)
                     && pressed
