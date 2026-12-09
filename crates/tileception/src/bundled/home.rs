@@ -85,7 +85,12 @@ impl HomePlugin {
         let devices = args.iter().position(|arg| arg == "--devices").and_then(|index| args.get(index + 1));
         let path = match devices {
             Some(path) => Some(crate::wallpaper::expand_home(path)),
-            None => store::default_path(),
+            None => {
+                // The compositor moved it at startup; a plugin started by
+                // hand finds it too.
+                crate::home::move_device_file(|line, _| eprintln!("home: {line}"));
+                store::default_path()
+            }
         };
         Ok(Self {
             path,
