@@ -141,14 +141,17 @@ impl Launch {
     }
 
     /// Spawns in a systemd scope via `launcher`, falling back to `direct`.
+    /// `app_id` is the desktop entry's ID (without `.desktop`) when the
+    /// command comes from one; see [`wrap`].
     pub fn scoped(
         cmd: &str,
         args: &[String],
+        app_id: Option<&str>,
         direct: Command,
         launcher: &Launcher,
         make: impl FnOnce(&str, &[String]) -> Command,
     ) -> Self {
-        let (wrapper, wrapped) = wrap(cmd, args);
+        let (wrapper, wrapped) = wrap(cmd, args, app_id);
         Self { scoped: Some((make(&wrapper, &wrapped), launcher.clone())), direct }
     }
 
@@ -215,7 +218,11 @@ fn in_scope(mut scoped: Command) -> Result<Child, String> {
 }
 
 /// Wraps `cmd` and `args` in `systemd-run --user --scope` with the readiness gate.
-pub fn wrap(cmd: &str, args: &[String]) -> (String, Vec<String>) {
+///
+/// xdg-desktop-portal takes an unsandboxed program's app ID from this scope's
+/// name, so the scope is named after `app_id` (a desktop entry's ID) when the
+/// command comes from one, and after the program it runs otherwise.
+pub fn wrap(cmd: &str, args: &[String], app_id: Option<&str>) -> (String, Vec<String>) {
     static STARTED: AtomicU64 = AtomicU64::new(0);
     // In-place restarts reuse the PID, so mix in a timestamp to avoid colliding with pre-restart scopes.
     static INVOCATION: OnceLock<String> = OnceLock::new();
@@ -224,7 +231,7 @@ pub fn wrap(cmd: &str, args: &[String]) -> (String, Vec<String>) {
         format!("{:x}{:x}", std::process::id(), nanos & 0xffff_ffff_ffff)
     });
     let serial = STARTED.fetch_add(1, Ordering::Relaxed);
-    let unit = unit_name(cmd, args, invocation, serial);
+    let unit = unit_name(cmd, args, app_id, invocation, serial);
     // --expand-environment=no prevents systemd >= 258 from expanding ${...} in args.
     let mut wrapped: Vec<String> =
         ["--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "--expand-environment=no"]
@@ -237,11 +244,28 @@ pub fn wrap(cmd: &str, args: &[String]) -> (String, Vec<String>) {
     ("systemd-run".into(), wrapped)
 }
 
-/// Builds an XDG-style scope name (`app-tileception-<program>-<unique>.scope`).
-fn unit_name(cmd: &str, args: &[String], invocation: &str, serial: u64) -> String {
+/// Builds an XDG-style scope name (`app-tileception-<app ID>-<unique>.scope`).
+/// The app ID is `app_id` when given, or else the program a command runs:
+/// for a shell line, the one after `exec`, or its first word that is not a
+/// variable assignment. A shell line such as `sleep 2 && exec keepassxc`
+/// (a delayed autostart entry) is named after `keepassxc`, not `sleep`.
+fn unit_name(cmd: &str, args: &[String], app_id: Option<&str>, invocation: &str, serial: u64) -> String {
+    let name = match app_id.filter(|app_id| !app_id.is_empty()) {
+        Some(app_id) => escape(app_id),
+        None => program_name(cmd, args),
+    };
+    format!("app-tileception-{name}-{invocation}x{serial}.scope")
+}
+
+/// The program `cmd` with `args` runs, in the characters a unit name allows.
+fn program_name(cmd: &str, args: &[String]) -> String {
     let program = if cmd == "sh" && args.first().map(String::as_str) == Some("-c") {
         let line = args.get(1).map(String::as_str).unwrap_or_default();
-        line.split_whitespace().find(|word| *word != "exec" && !word.contains('=')).unwrap_or("sh")
+        let mut words = line.split_whitespace().skip_while(|word| *word != "exec");
+        let after_exec = words.next().and_then(|_| words.find(|word| !word.contains('=')));
+        after_exec
+            .or_else(|| line.split_whitespace().find(|word| *word != "exec" && !word.contains('=')))
+            .unwrap_or("sh")
     } else {
         cmd
     };
@@ -255,7 +279,21 @@ fn unit_name(cmd: &str, args: &[String], invocation: &str, serial: u64) -> Strin
     if name.is_empty() {
         name.push_str("program");
     }
-    format!("app-tileception-{name}-{invocation}x{serial}.scope")
+    name
+}
+
+/// An app ID in a unit name, escaped the way systemd does (`\x2d` for a
+/// hyphen), which xdg-desktop-portal undoes when it reads the ID back.
+fn escape(app_id: &str) -> String {
+    let mut escaped = String::new();
+    for byte in app_id.bytes().take(128) {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':') {
+            escaped.push(char::from(byte));
+        } else {
+            escaped.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    escaped
 }
 
 #[cfg(test)]
@@ -268,28 +306,56 @@ mod tests {
 
     #[test]
     fn a_scope_is_named_after_the_program() {
-        assert_eq!(unit_name("firefox", &[], "7", 0), "app-tileception-firefox-7x0.scope");
-        assert_eq!(unit_name("/usr/bin/foot", &strings(&["-e", "htop"]), "7", 3), "app-tileception-foot-7x3.scope");
+        assert_eq!(unit_name("firefox", &[], None, "7", 0), "app-tileception-firefox-7x0.scope");
+        assert_eq!(
+            unit_name("/usr/bin/foot", &strings(&["-e", "htop"]), None, "7", 3),
+            "app-tileception-foot-7x3.scope"
+        );
     }
 
     #[test]
     fn a_shell_line_is_named_after_its_first_program() {
         let line = |text: &str| strings(&["-c", text]);
-        assert_eq!(unit_name("sh", &line("exec vivaldi --new-window"), "1", 2), "app-tileception-vivaldi-1x2.scope");
-        assert_eq!(unit_name("sh", &line("GDK_SCALE=2 /opt/app/run"), "1", 2), "app-tileception-run-1x2.scope");
-        assert_eq!(unit_name("sh", &line(""), "1", 2), "app-tileception-sh-1x2.scope");
+        assert_eq!(
+            unit_name("sh", &line("exec vivaldi --new-window"), None, "1", 2),
+            "app-tileception-vivaldi-1x2.scope"
+        );
+        assert_eq!(unit_name("sh", &line("GDK_SCALE=2 /opt/app/run"), None, "1", 2), "app-tileception-run-1x2.scope");
+        assert_eq!(unit_name("sh", &line(""), None, "1", 2), "app-tileception-sh-1x2.scope");
+    }
+
+    #[test]
+    fn a_delayed_shell_line_is_named_after_what_it_execs() {
+        let line = |text: &str| strings(&["-c", text]);
+        let delayed = line("sleep 2 && exec keepassxc");
+        assert_eq!(unit_name("sh", &delayed, None, "1", 2), "app-tileception-keepassxc-1x2.scope");
+        let moved = line("sleep 5 && cd '/srv/x' && exec /usr/bin/app --flag");
+        assert_eq!(unit_name("sh", &moved, None, "1", 2), "app-tileception-app-1x2.scope");
+        let assigned = line("exec GDK_SCALE=2 vivaldi");
+        assert_eq!(unit_name("sh", &assigned, None, "1", 2), "app-tileception-vivaldi-1x2.scope");
+    }
+
+    #[test]
+    fn a_desktop_entry_names_its_scope() {
+        let delayed = strings(&["-c", "sleep 2 && exec keepassxc"]);
+        assert_eq!(
+            unit_name("sh", &delayed, Some("org.keepassxc.KeePassXC"), "1", 2),
+            "app-tileception-org.keepassxc.KeePassXC-1x2.scope"
+        );
+        assert_eq!(unit_name("sh", &[], Some("google-chrome"), "1", 0), "app-tileception-google\\x2dchrome-1x0.scope");
+        assert_eq!(unit_name("firefox", &[], Some(""), "1", 0), "app-tileception-firefox-1x0.scope");
     }
 
     #[test]
     fn a_scope_name_keeps_to_the_characters_systemd_allows() {
-        assert_eq!(unit_name("org.gnome-Nautilus", &[], "1", 0), "app-tileception-org.gnome_Nautilus-1x0.scope");
-        assert_eq!(unit_name("blåbær", &[], "1", 0), "app-tileception-bl_b_r-1x0.scope");
-        assert_eq!(unit_name("/", &[], "1", 0), "app-tileception-program-1x0.scope");
+        assert_eq!(unit_name("org.gnome-Nautilus", &[], None, "1", 0), "app-tileception-org.gnome_Nautilus-1x0.scope");
+        assert_eq!(unit_name("blåbær", &[], None, "1", 0), "app-tileception-bl_b_r-1x0.scope");
+        assert_eq!(unit_name("/", &[], None, "1", 0), "app-tileception-program-1x0.scope");
     }
 
     #[test]
     fn a_wrapped_program_keeps_its_arguments_after_the_separator() {
-        let (cmd, args) = wrap("sh", &strings(&["-c", "exec foot --server"]));
+        let (cmd, args) = wrap("sh", &strings(&["-c", "exec foot --server"]), None);
         assert_eq!(cmd, "systemd-run");
         let separator = args.iter().position(|arg| arg == "--").expect("a separator");
         assert_eq!(args[separator + 1..separator + 3], strings(&["sh", "-c"]));
