@@ -66,6 +66,10 @@ with the wire format in `tileception-handoff`).
   other machine shows them; when a window's place there changes, its open X11
   menus are moved by the same amount, so they stay with their window in the
   picture and under the pointer.
+- Open investigation: video-heavy windows need far fewer bytes than tiles can
+  give. [Handoff video: a proof of concept](handoff-video-poc.md) measures the
+  tiles against H.264 encoders and recommends a direction; nothing is decided
+  or shipped yet.
 
 ## Out of scope
 
