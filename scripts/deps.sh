@@ -5,15 +5,15 @@
 #   scripts/deps.sh install [group...]   install what is missing, after asking
 #   scripts/deps.sh list [group...]      print the package names (for CI)
 #
-# Groups are build, runtime and optional; without any, all three. video
-# (the promo video's tools) is only checked when asked for.
+# Groups are build, runtime, recommended and optional; without any, all four.
+# video (the promo video's tools) is only checked when asked for.
 set -eu
 cd "$(dirname "$0")/.."
 
 list=deps/debian.txt
 mode="${1:-check}"
 [ $# -gt 0 ] && shift
-groups="${*:-build runtime optional}"
+groups="${*:-build runtime recommended optional}"
 
 if ! command -v dpkg-query >/dev/null 2>&1; then
     echo "This checker knows Debian, Ubuntu and Mint (dpkg). On other systems, see $list for what to install." >&2
@@ -29,8 +29,24 @@ packages() {
     ' "$list"
 }
 
+# Of the names an entry gives (`new-name|old-name`), the first this release's
+# apt knows; the first one when it knows none. apt only knows what its lists
+# hold: on a fresh machine they are empty until `apt update`, so install mode
+# updates them before it picks (see below) and `list` is for after one.
+pick() {
+    for name in $(echo "$1" | tr '|' ' '); do
+        if apt-cache show "$name" >/dev/null 2>&1; then
+            echo "$name"
+            return
+        fi
+    done
+    echo "${1%%|*}"
+}
+
 if [ "$mode" = list ]; then
-    packages
+    for entry in $(packages); do
+        pick "$entry"
+    done
     exit 0
 fi
 
@@ -39,11 +55,23 @@ fi
 # package ("hold ok installed") is installed too: asking apt for it again
 # would try to upgrade it past the hold.
 native=$(dpkg --print-architecture)
+installed() {
+    dpkg-query -W -f='${Status} ${Architecture}\n' "$1" 2>/dev/null \
+        | grep -qxE "(install|hold) ok installed ($native|all)"
+}
 missing=""
-for p in $(packages); do
-    if ! dpkg-query -W -f='${Status} ${Architecture}\n' "$p" 2>/dev/null \
-        | grep -qxE "(install|hold) ok installed ($native|all)"; then
-        missing="$missing $p"
+missing_entries=""
+for entry in $(packages); do
+    found=""
+    for name in $(echo "$entry" | tr '|' ' '); do
+        if installed "$name"; then
+            found=1
+            break
+        fi
+    done
+    if [ -z "$found" ]; then
+        missing="$missing $(pick "$entry")"
+        missing_entries="$missing_entries $entry"
     fi
 done
 
@@ -60,7 +88,7 @@ fi
 case "$mode" in
     check)
         echo "Missing packages ($groups):$missing"
-        echo "Install them with:  make deps   (or: sudo apt install$missing)"
+        echo "Install them with:  make deps   (or: sudo apt update && sudo apt install$missing)"
         exit 1
         ;;
     install)
@@ -68,12 +96,23 @@ case "$mode" in
         printf "Install them with sudo apt install? [Y/n] "
         read -r answer
         case "$answer" in
-            ""|y|Y|yes) sudo apt update && sudo apt install$missing ;;
+            ""|y|Y|yes)
+                sudo apt update
+                # The names are chosen now, from lists that are up to date:
+                # before the update, a fresh Debian 12 knows no package at
+                # all and the first alternative (libopenh264-8) would be
+                # picked, which that release does not have.
+                names=""
+                for entry in $missing_entries; do
+                    names="$names $(pick "$entry")"
+                done
+                sudo apt install$names
+                ;;
             *) echo "Nothing installed."; exit 1 ;;
         esac
         ;;
     *)
-        echo "usage: scripts/deps.sh check|install|list [build|runtime|optional|video ...]" >&2
+        echo "usage: scripts/deps.sh check|install|list [build|runtime|recommended|optional|video ...]" >&2
         exit 2
         ;;
 esac

@@ -657,6 +657,28 @@ The pick follows the pointer onto your other screens and, with handoff, onto
 other machines: the colour is picked and copied on the machine the pointer is
 on, and handoff shares that clipboard as usual.
 
+### Video in a window on another machine
+
+A window you take to another machine through handoff keeps running on its own
+machine, which sends pictures of it. Ordinary windows are sent exactly, pixel
+for pixel. A part of a window that keeps changing as a whole, such as a film,
+a video call or a game, is sent as H.264 video instead while it moves: far
+less goes over the network, and it stays smooth on Wi-Fi. That part looks as
+video does, slightly soft, while it plays. About a third of a second after it
+stops or you pause it, it is sent exactly once more, so a paused frame, text
+and still pictures end sharp. The rest of the window, such as a player's
+controls or the page around a video, stays exact throughout. A part with
+see-through pixels is never sent as video, as video has no transparency; it
+stays exact.
+
+This needs the OpenH264 library (`libopenh264`) on both machines. The package
+recommends it, so apt installs it by default. Where either machine lacks it,
+windows are sent exactly as before, which is correct but heavy for video.
+`tileception msg handoff` shows on each machine whether video is on, and for
+each window shown elsewhere how much was sent as tiles and as video.
+[Troubleshooting](troubleshooting.md#video-in-a-window-on-another-machine-stutters)
+has more.
+
 ### Password manager auto-type
 
 KeePassXC 2.8 and newer can type usernames and passwords into other windows

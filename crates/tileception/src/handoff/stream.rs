@@ -6,6 +6,11 @@
 //! picture waits until the other machine says this one arrived, so a slow
 //! network lowers the rate instead of piling pictures up.
 //!
+//! Where both machines have the video codec, the thread also looks for a
+//! part of the window that plays video and sends that part as H.264 while
+//! it moves (`tileception_handoff::video`); everything else, and that part
+//! once it stands still, is tiles as before.
+//!
 //! The pointer over such a window goes along too: when the other machine's
 //! pointer is over it and its program sets a pointer picture of its own,
 //! that picture is sent whenever it changes. A shape it asks for by name is
@@ -42,7 +47,10 @@ use smithay::{
     xwayland::X11Surface,
 };
 use tileception_core::WindowId;
-use tileception_handoff::{Area, Header, Message, Messenger, PeerId, PointerImage, pack, pack_pointer};
+use tileception_handoff::{
+    Area, Header, Message, Messenger, PeerId, PointerImage, VideoPart, pack, pack_pointer,
+    video::{self, codec::Codec},
+};
 
 use crate::{
     Tileception,
@@ -108,6 +116,45 @@ struct Job {
     changed: Vec<Area>,
 }
 
+/// What a stream sent so far, for `handoff status`.
+#[derive(Default)]
+pub(crate) struct Sent {
+    pictures: AtomicU64,
+    tile_bytes: AtomicU64,
+    video_frames: AtomicU64,
+    video_bytes: AtomicU64,
+    /// The size of the area sent as video now, 0 when none is.
+    video_width: AtomicU64,
+    video_height: AtomicU64,
+}
+
+impl Sent {
+    /// One line's worth: how much went as tiles and as video.
+    pub(crate) fn summary(&self) -> String {
+        let megabytes = |bytes: &AtomicU64| bytes.load(Ordering::Relaxed) as f64 / 1e6;
+        let mut summary = format!(
+            "{} pictures, {:.2} MB of tiles",
+            self.pictures.load(Ordering::Relaxed),
+            megabytes(&self.tile_bytes)
+        );
+        let frames = self.video_frames.load(Ordering::Relaxed);
+        if frames > 0 {
+            summary.push_str(&format!(", {:.2} MB of video in {frames} frames", megabytes(&self.video_bytes)));
+        }
+        let (width, height) = (self.video_width.load(Ordering::Relaxed), self.video_height.load(Ordering::Relaxed));
+        if width > 0 {
+            summary.push_str(&format!(", video now {width}x{height}"));
+        }
+        summary
+    }
+
+    fn playing(&self, area: Option<Area>) {
+        let (width, height) = area.map_or((0, 0), |area| (area.width, area.height));
+        self.video_width.store(u64::from(width), Ordering::Relaxed);
+        self.video_height.store(u64::from(height), Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct Stream {
     texture: Option<GlesTexture>,
     damage: Option<OutputDamageTracker>,
@@ -121,39 +168,219 @@ pub(crate) struct Stream {
     /// Goes up whenever sharing pauses, so pictures still queued then are
     /// not sent after all.
     round: Arc<AtomicU64>,
+    /// The other machine could not show a video frame: the next one has to
+    /// be a key frame.
+    key: Arc<AtomicBool>,
+    pub(crate) totals: Arc<Sent>,
+}
+
+/// Where a stream's thread puts the messages for the other machine: the
+/// link, or a recorder in tests.
+trait Outlet: Send + 'static {
+    /// Queues bulk data, waiting for room; false when the link is gone.
+    fn bulk(&self, peer: PeerId, message: Message) -> bool;
+}
+
+impl Outlet for Messenger {
+    fn bulk(&self, peer: PeerId, message: Message) -> bool {
+        self.send_bulk(peer, message)
+    }
+}
+
+/// The thread's side of a stream.
+struct Worker<O: Outlet> {
+    peer: PeerId,
+    outlet: O,
+    round: Arc<AtomicU64>,
+    busy: Arc<AtomicBool>,
+    key: Arc<AtomicBool>,
+    totals: Arc<Sent>,
+    /// None where either machine lacks the codec: tiles only.
+    video: Option<video::Sender>,
+    /// The round the video sender's state belongs to.
+    video_round: u64,
+    /// The last picture sent, for sending its video area as tiles once the
+    /// video stands still.
+    last: Option<Job>,
+    started: Instant,
+}
+
+impl<O: Outlet> Worker<O> {
+    fn current(&self, round: u64) -> bool {
+        self.round.load(Ordering::Acquire) == round
+    }
+
+    /// Sends the tiles of `areas`. False when the connection is gone.
+    fn send_tiles(&self, job: &Job, areas: &[Area]) -> bool {
+        for message in pack(&job.header, &job.pixels, areas) {
+            if !self.current(job.round) {
+                break;
+            }
+            let bytes: usize = message.tiles.iter().map(|tile| tile.pixels.len()).sum();
+            if !self.outlet.bulk(self.peer, Message::WindowPicture(message)) {
+                return false;
+            }
+            self.totals.tile_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Sends the parts of a video frame, as long as sharing was not paused
+    /// since the picture they are from: like the tiles, nothing captured
+    /// before a pause goes out after it, even when the frame was encoded or
+    /// waited for room in the queue while sharing paused. False when the
+    /// connection is gone.
+    fn send_video(&self, round: u64, parts: Vec<VideoPart>) -> bool {
+        for part in parts {
+            if !self.current(round) {
+                break;
+            }
+            let bytes = part.data.len() as u64;
+            if !self.outlet.bulk(self.peer, Message::WindowVideo(part)) {
+                return false;
+            }
+            self.totals.video_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Sends one picture. False when the connection is gone.
+    fn picture(&mut self, job: Job) -> bool {
+        if !self.current(job.round) {
+            return true;
+        }
+        let Some(sender) = self.video.as_mut() else {
+            self.totals.pictures.fetch_add(1, Ordering::Relaxed);
+            return self.send_tiles(&job, &job.changed);
+        };
+        // Pictures were dropped since the last one: what the other machine
+        // shows is unknown, and video starts over.
+        if self.video_round != job.round {
+            sender.reset();
+            self.video_round = job.round;
+        }
+        if self.key.swap(false, Ordering::AcqRel) {
+            sender.want_key();
+        }
+        let now = self.started.elapsed();
+        let outgoing = sender.picture(now, job.header.width, job.header.height, &job.pixels, &job.changed);
+        let playing = sender.playing();
+        self.totals.playing(playing);
+        self.totals.pictures.fetch_add(1, Ordering::Relaxed);
+        if !outgoing.video.is_empty() {
+            self.totals.video_frames.fetch_add(1, Ordering::Relaxed);
+        }
+        // The frame first: the last message of the tiles shows the picture.
+        if !self.send_video(job.round, outgoing.video) {
+            return false;
+        }
+        let sent = self.send_tiles(&job, &outgoing.tiles);
+        // Kept only while video plays: its area is sent from it once still.
+        // Not a capture of a window nobody watches any more.
+        self.last = playing.is_some().then_some(job);
+        sent
+    }
+
+    /// No picture came for a while: a video that stands still is sent as
+    /// tiles, from the last picture. False when the connection is gone.
+    fn still(&mut self) -> bool {
+        // A capture from before a pause is not sent, so not kept either.
+        if self.last.as_ref().is_some_and(|job| !self.current(job.round)) {
+            self.last = None;
+        }
+        let Some(sender) = self.video.as_mut() else { return true };
+        let exact = sender.idle(self.started.elapsed());
+        let playing = sender.playing();
+        self.totals.playing(playing);
+        let sent = match (exact, self.last.as_ref()) {
+            (Some(area), Some(job)) => self.send_tiles(job, &[area]),
+            _ => true,
+        };
+        // Video ended: the capture kept for its area (a whole window, 32 MiB
+        // at 4K) is not needed again.
+        if playing.is_none() {
+            self.last = None;
+        }
+        sent
+    }
+
+    fn run(mut self, jobs: &mpsc::Receiver<Job>) {
+        loop {
+            let wait = self.video.as_ref().and_then(video::Sender::next_check);
+            let job = match wait {
+                Some(due) => match jobs.recv_timeout(due.saturating_sub(self.started.elapsed())) {
+                    Ok(job) => Some(job),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                },
+                None => match jobs.recv() {
+                    Ok(job) => Some(job),
+                    Err(mpsc::RecvError) => return,
+                },
+            };
+            let connected = match job {
+                Some(job) => {
+                    let connected = self.picture(job);
+                    self.busy.store(false, Ordering::Release);
+                    connected
+                }
+                None => self.still(),
+            };
+            if !connected {
+                return;
+            }
+        }
+    }
 }
 
 impl Stream {
-    /// Starts the thread that sends a window's pictures to `peer`.
-    pub(crate) fn start(peer: PeerId, window: u64, messenger: Messenger) -> Option<Stream> {
+    /// Starts the thread that sends a window's pictures to `peer`; with
+    /// `codec`, when both machines have it, parts that play video as video.
+    pub(crate) fn start(peer: PeerId, window: u64, messenger: Messenger, codec: Option<Codec>) -> Option<Stream> {
+        Stream::start_with(peer, window, messenger, codec)
+    }
+
+    fn start_with(peer: PeerId, window: u64, outlet: impl Outlet, codec: Option<Codec>) -> Option<Stream> {
         let (jobs, receiver) = mpsc::sync_channel::<Job>(1);
         let round = Arc::new(AtomicU64::new(0));
-        let current = round.clone();
         let busy = Arc::new(AtomicBool::new(false));
-        let working = busy.clone();
-        let started = std::thread::Builder::new().name("tileception-handoff-picture".into()).spawn(move || {
-            while let Ok(job) = receiver.recv() {
-                if current.load(Ordering::Acquire) != job.round {
-                    working.store(false, Ordering::Release);
-                    continue;
-                }
-                for message in pack(&job.header, &job.pixels, &job.changed) {
-                    if current.load(Ordering::Acquire) != job.round {
-                        break;
-                    }
-                    if !messenger.send_bulk(peer, Message::WindowPicture(message)) {
-                        working.store(false, Ordering::Release);
-                        return;
-                    }
-                }
-                working.store(false, Ordering::Release);
-            }
-        });
+        let key = Arc::new(AtomicBool::new(false));
+        let totals = Arc::new(Sent::default());
+        let worker = Worker {
+            peer,
+            outlet,
+            round: round.clone(),
+            busy: busy.clone(),
+            key: key.clone(),
+            totals: totals.clone(),
+            video: codec.map(|codec| video::Sender::new(codec, window)),
+            video_round: 0,
+            last: None,
+            started: Instant::now(),
+        };
+        let started =
+            std::thread::Builder::new().name("tileception-handoff-picture".into()).spawn(move || worker.run(&receiver));
         if let Err(error) = started {
             tracing::warn!("handoff: cannot send pictures of window {window}: {error}");
             return None;
         }
-        Some(Stream { texture: None, damage: None, size: (0, 0), serial: 0, sent: None, jobs, busy, round })
+        Some(Stream {
+            texture: None,
+            damage: None,
+            size: (0, 0),
+            serial: 0,
+            sent: None,
+            jobs,
+            busy,
+            round,
+            key,
+            totals,
+        })
+    }
+
+    /// The other machine lost a video frame.
+    pub(crate) fn video_lost(&self) {
+        self.key.store(true, Ordering::Release);
     }
 
     pub(crate) fn acked(&mut self, serial: u64) {
@@ -541,6 +768,20 @@ mod tests {
     }
 
     #[test]
+    fn what_was_sent_reads_as_one_line() {
+        let sent = Sent::default();
+        sent.pictures.store(12, Ordering::Relaxed);
+        sent.tile_bytes.store(1_500_000, Ordering::Relaxed);
+        assert_eq!(sent.summary(), "12 pictures, 1.50 MB of tiles");
+        sent.video_frames.store(7, Ordering::Relaxed);
+        sent.video_bytes.store(20_000, Ordering::Relaxed);
+        sent.playing(Some(Area { left: 10, top: 20, width: 640, height: 360 }));
+        assert_eq!(sent.summary(), "12 pictures, 1.50 MB of tiles, 0.02 MB of video in 7 frames, video now 640x360");
+        sent.playing(None);
+        assert_eq!(sent.summary(), "12 pictures, 1.50 MB of tiles, 0.02 MB of video in 7 frames");
+    }
+
+    #[test]
     fn a_window_alone_is_the_whole_picture() {
         let placed = place(rect(0, 0, 400, 300), &[], 1.5);
         assert_eq!(placed.size, (600, 450));
@@ -571,5 +812,205 @@ mod tests {
         let placed = place(rect(0, 0, 400, 300), &[rect(0, 0, 20000, 10)], 1.0);
         assert_eq!(placed.size, (LARGEST, 300));
         assert_eq!(placed.popups[0].width, LARGEST as u32);
+    }
+
+    /// Records what a stream's thread sends, and can pause sharing (as
+    /// the compositor does with `Stream::restart`) when a video frame starts
+    /// to go out.
+    #[derive(Clone, Default)]
+    struct Recorder {
+        sent: Arc<std::sync::Mutex<Vec<Message>>>,
+        /// The round to move on once a video part is sent.
+        pause_on_video: Option<Arc<AtomicU64>>,
+    }
+
+    impl Recorder {
+        fn take(&self) -> Vec<Message> {
+            std::mem::take(&mut *self.sent.lock().expect("the lock"))
+        }
+    }
+
+    impl Outlet for Recorder {
+        fn bulk(&self, _peer: PeerId, message: Message) -> bool {
+            if matches!(message, Message::WindowVideo(_))
+                && let Some(round) = &self.pause_on_video
+            {
+                round.fetch_add(1, Ordering::AcqRel);
+            }
+            self.sent.lock().expect("the lock").push(message);
+            true
+        }
+    }
+
+    const WIDTH: u32 = 640;
+    const HEIGHT: u32 = 480;
+    const VIDEO: Area = Area { left: 64, top: 64, width: 384, height: 288 };
+    const FRAME: Duration = Duration::from_millis(33);
+
+    fn whole() -> Area {
+        Area { left: 0, top: 0, width: WIDTH, height: HEIGHT }
+    }
+
+    /// A grey window with a moving pattern in `VIDEO`.
+    fn moving(step: u32) -> Vec<u8> {
+        let mut pixels = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+        for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (column, line) = (index as u32 % WIDTH, index as u32 / WIDTH);
+            let inside = (VIDEO.left..VIDEO.left + VIDEO.width).contains(&column)
+                && (VIDEO.top..VIDEO.top + VIDEO.height).contains(&line);
+            let colour = if inside {
+                let wave = ((column + step * 7) / 4 % 64) as u8 * 3;
+                [wave, 255 - wave, (line / 2 % 128) as u8 + (step % 100) as u8, 255]
+            } else {
+                [200, 200, 200, 255]
+            };
+            pixel.copy_from_slice(&colour);
+        }
+        pixels
+    }
+
+    fn job(round: u64, step: u32) -> Job {
+        let header = Header {
+            window: 5,
+            serial: u64::from(step) + 1,
+            width: WIDTH,
+            height: HEIGHT,
+            scale: 1.0,
+            body: whole(),
+            popups: Vec::new(),
+            grab: false,
+        };
+        Job { round, header, pixels: moving(step), changed: vec![if step == 0 { whole() } else { VIDEO }] }
+    }
+
+    fn make_worker(outlet: Recorder, round: Arc<AtomicU64>, codec: Option<Codec>) -> Worker<Recorder> {
+        Worker {
+            peer: 1,
+            outlet,
+            round,
+            busy: Arc::new(AtomicBool::new(false)),
+            key: Arc::new(AtomicBool::new(false)),
+            totals: Arc::new(Sent::default()),
+            video: codec.map(|codec| video::Sender::new(codec, 5)),
+            video_round: 0,
+            last: None,
+            started: Instant::now(),
+        }
+    }
+
+    /// Makes the worker's clock read `time`.
+    fn set_clock(worker: &mut Worker<Recorder>, time: Duration) {
+        worker.started = Instant::now().checked_sub(time).expect("a clock that has run this long");
+    }
+
+    fn video_parts(messages: &[Message]) -> Vec<VideoPart> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::WindowVideo(part) => Some(part.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn part(index: u32, last: bool) -> VideoPart {
+        VideoPart { window: 5, width: 8, height: 8, area: VIDEO, start: false, index, last, data: vec![1, 2, 3] }
+    }
+
+    #[test]
+    fn video_parts_queued_before_a_pause_are_not_sent_after_it() {
+        let round = Arc::new(AtomicU64::new(3));
+        // Sharing pauses while the first part of a frame goes out.
+        let recorder = Recorder { pause_on_video: Some(round.clone()), ..Recorder::default() };
+        let worker = make_worker(recorder.clone(), round.clone(), None);
+        assert!(worker.send_video(3, vec![part(0, false), part(1, false), part(2, true)]));
+        assert_eq!(video_parts(&recorder.take()).len(), 1, "the parts after the pause were sent");
+        // A frame of the new round goes out whole, up to its own pause.
+        let quiet = Recorder::default();
+        let worker = make_worker(quiet.clone(), round, None);
+        assert!(worker.send_video(4, vec![part(0, false), part(1, true)]));
+        assert_eq!(video_parts(&quiet.take()).len(), 2);
+        // Parts of a stale round are not sent at all.
+        assert!(worker.send_video(3, vec![part(0, true)]));
+        assert!(quiet.take().is_empty());
+    }
+
+    #[test]
+    fn the_capture_kept_for_video_goes_when_video_ends() {
+        let Some(codec) = tileception_handoff::video::codec::test_codec() else { return };
+        let recorder = Recorder::default();
+        let round = Arc::new(AtomicU64::new(0));
+        let mut worker = make_worker(recorder.clone(), round, Some(codec));
+        let mut when = Duration::ZERO;
+        for step in 0..60 {
+            set_clock(&mut worker, when);
+            assert!(worker.picture(job(0, step)));
+            when += FRAME;
+        }
+        assert!(worker.last.is_some(), "kept while video plays");
+        assert!(!video_parts(&recorder.take()).is_empty());
+        // It stands still: its area is sent as tiles, from the capture.
+        set_clock(&mut worker, when + video::detect::STILL);
+        assert!(worker.still());
+        assert!(worker.last.is_some());
+        let exact = recorder.take();
+        assert!(exact.iter().any(|message| matches!(message, Message::WindowPicture(_))), "{exact:?}");
+        // And later video ends: the capture (the whole window) is dropped.
+        set_clock(&mut worker, when + video::detect::LEAVE + FRAME);
+        assert!(worker.still());
+        assert_eq!(worker.video.as_ref().and_then(video::Sender::playing), None);
+        assert!(worker.last.is_none(), "a whole window kept for nothing");
+    }
+
+    #[test]
+    fn a_frame_the_other_machine_lost_is_followed_by_a_key_frame() {
+        let Some(codec) = tileception_handoff::video::codec::test_codec() else { return };
+        let recorder = Recorder::default();
+        let stream = Stream::start_with(1, 5, recorder.clone(), Some(codec.clone())).expect("a stream");
+        let mut receiver = video::Receiver::new(codec);
+        let mut canvas = tileception_handoff::Canvas::default();
+        let started = Instant::now();
+        // As `process_streams` hands the thread one picture at a time.
+        let send = |step: u32| {
+            stream.busy.store(true, Ordering::Release);
+            stream.jobs.send(job(stream.round.load(Ordering::Acquire), step)).expect("the thread is there");
+            while stream.busy.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            video_parts(&recorder.take())
+        };
+        let mut step = 0;
+        let mut frames_before = 0;
+        while frames_before < 8 {
+            // Frames go at the pace of the clock the detector reads.
+            std::thread::sleep((FRAME * step).saturating_sub(started.elapsed()));
+            for part in send(step) {
+                assert_ne!(receiver.part(&part, &mut canvas), video::Received::Lost);
+                frames_before += usize::from(part.last);
+            }
+            step += 1;
+            assert!(step < 200, "video never started");
+        }
+        // A frame goes missing: the receiver sees a part out of order and says
+        // so, and the owner's side passes it on as it does for a
+        // `WindowVideoLost`.
+        std::thread::sleep((FRAME * step).saturating_sub(started.elapsed()));
+        let mut parts = send(step);
+        step += 1;
+        let mut broken = parts.remove(0);
+        broken.index = 1;
+        assert_eq!(receiver.part(&broken, &mut canvas), video::Received::Lost);
+        stream.video_lost();
+        // The next frame the thread sends is a key frame that shows.
+        std::thread::sleep((FRAME * step).saturating_sub(started.elapsed()));
+        let parts = send(step);
+        assert!(!parts.is_empty() && parts.iter().all(|part| part.start), "the frame after a loss is a key frame");
+        let results: Vec<_> = parts.iter().map(|part| receiver.part(part, &mut canvas)).collect();
+        assert_eq!(results.last(), Some(&video::Received::Painted));
+        // Then ordinary frames again.
+        step += 1;
+        std::thread::sleep((FRAME * step).saturating_sub(started.elapsed()));
+        let parts = send(step);
+        assert!(!parts.is_empty() && parts.iter().all(|part| !part.start));
     }
 }

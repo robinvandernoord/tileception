@@ -20,6 +20,7 @@ reimplementation: it copies behaviour, not code or assets (icons, copy text).
 | File manager     | Thunar, recommended by `tileception-desktop`. On Ubuntu 26.04, Nautilus pulls in GNOME Shell and GDM, and GDM competes with greetd. The ISO removes Ubuntu's Nautilus along with GNOME Shell. Folders open in Thunar first, and in Nautilus where only Nautilus is installed. |
 | App appearance   | Tileception signals light or dark mode through its portal backend (`color-scheme`). GTK3 ignores that, so the session also switches the GSettings `gtk-theme` key to its installed `-dark` variant and restores the previous value (`gtk_theme.rs`). `GTK_USE_PORTAL=1` is not used because it also moves GTK3 file dialogs to the portal and GTK3 waits on the portal at startup. |
 | Memory           | Systemd drop-ins set `MemoryLow=256M` on `user.slice`, `user-.slice`, and `session-.scope` (shared across login sessions) to keep the compositor out of swap. Launched apps run in `app-tileception-*.scope` under `app.slice` (`systemd-run --user --scope`) so they don't consume that budget; the compositor, Xwayland, plugins, helpers, and power/lock commands stay in logind's session scope for polkit, session tracking, and backlight access. |
+| Handoff video    | Hybrid, decided on [issue #145](https://github.com/robinvandernoord/tileception/issues/145): windows travel as exact tiles, and only an area found to play video is sent as H.264, returning to exact tiles as soon as it is still. The encoder and decoder are the distribution's OpenH264 (`libopenh264`, loaded at run time and recommended by the package, never linked or bundled); x264 and GPL builds of libavcodec stay out. Where either machine lacks the library, handoff stays on tiles. The measurements behind this are in [Handoff video: a proof of concept](handoff-video-poc.md). |
 
 ## Workspace
 
@@ -66,10 +67,61 @@ with the wire format in `tileception-handoff`).
   other machine shows them; when a window's place there changes, its open X11
   menus are moved by the same amount, so they stay with their window in the
   picture and under the pointer.
-- Open investigation: video-heavy windows need far fewer bytes than tiles can
-  give. [Handoff video: a proof of concept](handoff-video-poc.md) measures the
-  tiles against H.264 encoders and recommends a direction; nothing is decided
-  or shipped yet.
+- A part of a window that plays video goes as H.264 while it moves (see the
+  decision above). Per picture, the sender marks the 32-pixel cells that
+  changed; a patch of cells that changed in three quarters of the pictures of
+  the last second, at least 256 by 144 pixels and nearly a full rectangle, is
+  the video area, with the edges its changes had most often. Entering takes
+  most of a second on purpose, so typing, scrolling a little or a spinner
+  never start it. Leaving is quick: 300 ms after the area last changed as a
+  whole it is sent once as tiles, and after 2 s the encoder is given up. One
+  area per window. The thresholds are constants with tests in
+  `tileception-handoff/src/video/detect.rs`.
+- The area's edges are made even, which 4:2:0 needs, and not aligned to
+  16-pixel macroblocks: the codec pads to those inside, and exact edges keep
+  the lossy picture from reaching into the text beside a video. An odd edge
+  is rounded inward, never outward: the pixel at it stays with the tiles, so
+  no pixel of a border or a button beside the video becomes lossy.
+- H.264 carries colour and no alpha, and the receiver's decoder only
+  writes colour. So an area is video only while every pixel of it is fully
+  opaque (`colour::opaque`); otherwise it stays on tiles, which carry alpha.
+  This was chosen over sending alpha as a second stream (more code, a second
+  encoder and decoder, and a window with see-through pixels in a moving area
+  is rare). When an overlay fades in over a video that was playing, the
+  whole area goes out as tiles in that picture and video may start again
+  once it is opaque and steady.
+- Nothing captured before a pause or lock is sent after it, video included:
+  the thread checks the stream's round before every video part, as before
+  every message of tiles. It keeps the last capture only while video plays
+  (to send the area exactly once it stands still), and drops it when video
+  ends.
+- The bit rate is fixed per area, 4 bits a second for each of its pixels
+  between 1 and 16 Mbit/s (8.3 Mbit/s for 1920x1080), with no B-frames and
+  nothing buffered. It does not follow the network: the next picture still
+  waits until the last one arrived, so a slow link lowers the frame rate, as
+  with tiles. A key frame starts a stream, and follows when the receiver says
+  it lost a frame; after a pause or a new connection the window starts over
+  with tiles.
+- Machines say what they can do in their hello, after the part older versions
+  read (`Features` in `tileception-handoff/src/wire.rs`). Video is sent only
+  to a machine that said it takes it, so machines with and without the
+  library, and from before video, keep working together on the same protocol
+  number.
+- OpenH264 is loaded at run time through a small binding of our own
+  (`video/codec.rs`), the only foreign code in handoff. Its structures
+  changed in 2.6 (`libopenh264.so.8`); the version the library reports picks
+  the shape. Accepted are 2.3 to 2.7, anything else is refused. The
+  structures' sizes and offsets and the order of the methods were checked
+  with a C++ compiler against the headers of 2.3.0, 2.3.1, 2.4.0, 2.4.1,
+  2.5.0, 2.6.0 and 2.7.0 (all the same from 2.3.0 to 2.5.0, and from 2.6.0 to
+  2.7.0), and the codec tests were run against the libraries of 2.3.1
+  (Debian 12), 2.4.1 (Ubuntu 24.04) and 2.6.0 (Debian 13); 2.5 and 2.7 are
+  accepted on the strength of their headers alone. The key frame request
+  passes its layer argument (`ForceIntraFrame(bool, int iLayerId = -1)`: the
+  C++ default is not applied through a function pointer) as -1.
+- Known limits: frames are decoded and converted on the receiving
+  compositor's main thread, which a large area at a high frame rate will
+  feel; and the rate is not adapted to the link.
 
 ## Out of scope
 

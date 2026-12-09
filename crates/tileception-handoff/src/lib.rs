@@ -10,12 +10,13 @@ mod held;
 mod picture;
 mod secure;
 mod service;
+pub mod video;
 mod wire;
 
 pub use held::{Held, Released, Source};
 pub use picture::{Area, Canvas, Header, pack, pack_pointer, pack_thumbnail, unpack_pointer, unpack_rgba};
 pub use service::{DEFAULT_PORT, Event, Messenger, PeerId, Service, Settings, random_id};
 pub use wire::{
-    CHUNK, DragKind, DragPreview, Keymap, MAX_POPUPS, Message, PICTURE_BUDGET, PROTOCOL, Picture, PointerImage,
-    Resumed, Room, Scroll, Target, Thumbnail, Tile,
+    CHUNK, DragKind, DragPreview, Features, Keymap, MAX_POPUPS, Message, PICTURE_BUDGET, PROTOCOL, Picture,
+    PointerImage, Resumed, Room, Scroll, Target, Thumbnail, Tile, VideoPart,
 };

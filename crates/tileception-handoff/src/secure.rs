@@ -121,6 +121,7 @@ fn receive_handshake(stream: &mut impl Read, noise: &mut HandshakeState) -> Resu
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn seal(transport: &mut TransportState, frame: &Frame) -> io::Result<Vec<u8>> {
     let plain = wire::encode(frame).map_err(io::Error::other)?;
     seal_bytes(transport, &plain)
@@ -138,11 +139,18 @@ pub(crate) fn seal_bytes(transport: &mut TransportState, plain: &[u8]) -> io::Re
 }
 
 pub(crate) fn open(transport: &mut TransportState, sealed: &[u8]) -> io::Result<Frame> {
+    let plain = open_bytes(transport, sealed)?;
+    wire::decode(&plain).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// What a sealed message holds, before it is read as a frame.
+pub(crate) fn open_bytes(transport: &mut TransportState, sealed: &[u8]) -> io::Result<Vec<u8>> {
     let mut plain = vec![0; sealed.len()];
     let length = transport
         .read_message(sealed, &mut plain)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "message failed authentication"))?;
-    wire::decode(&plain[..length]).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    plain.truncate(length);
+    Ok(plain)
 }
 
 #[cfg(test)]
