@@ -1,0 +1,27 @@
+[package]
+name = "tileception-feedback-relay"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Files Tileception feedback as GitHub issues for people without a GitHub account"
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_unsafe = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"
+
+[dependencies]
+base64 = "0.22"
+png = "0.18"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
