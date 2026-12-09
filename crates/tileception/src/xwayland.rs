@@ -176,6 +176,37 @@ impl Tileception {
         }
     }
 
+    /// Whether an X11 window asks, with `_NET_WM_BYPASS_COMPOSITOR`, to be
+    /// shown without compositing, as games and fullscreen players do.
+    /// smithay's window manager does not follow the property, so it is read
+    /// when asked for.
+    pub(crate) fn x11_bypass_compositor(&mut self, window: u32) -> bool {
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+        let known = self.x11_bypass_atom;
+        let Some(connection) = self.x11_query() else { return false };
+        let atom = match known {
+            Some(atom) => atom,
+            None => match connection.intern_atom(false, b"_NET_WM_BYPASS_COMPOSITOR").map(|cookie| cookie.reply()) {
+                Ok(Ok(reply)) => reply.atom,
+                _ => return false,
+            },
+        };
+        let reply = connection.get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1).map(|cookie| cookie.reply());
+        let bypass = match reply {
+            Ok(Ok(property)) => bypass_hint(property.format, &property.value),
+            // The window is gone.
+            Ok(Err(_)) => false,
+            Err(error) => {
+                tracing::warn!("lost the connection asking Xwayland for a window's hint: {error}");
+                self.x11_query = None;
+                self.x11_bypass_atom = None;
+                return false;
+            }
+        };
+        self.x11_bypass_atom = Some(atom);
+        bypass
+    }
+
     /// The X server's top-level windows, the lowest first.
     pub(crate) fn x11_stacking(&mut self) -> Vec<u32> {
         use x11rb::{connection::Connection as _, protocol::xproto::ConnectionExt as _};
@@ -232,6 +263,13 @@ impl Tileception {
     fn x11_window_id(&self, surface: &X11Surface) -> Option<tileception_core::WindowId> {
         self.windows.iter().find(|(_, window)| window.x11_surface() == Some(surface)).map(|(window_id, _)| *window_id)
     }
+}
+
+/// What a `_NET_WM_BYPASS_COMPOSITOR` property says: one 32-bit number,
+/// where 1 asks to bypass the compositor, 0 has no preference and 2 asks
+/// to stay composited.
+fn bypass_hint(format: u8, value: &[u8]) -> bool {
+    format == 32 && value.get(..4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_ne_bytes) == Some(1)
 }
 
 impl XWaylandShellHandler for Tileception {
@@ -469,5 +507,22 @@ impl XwmHandler for Tileception {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bypass_hint;
+
+    #[test]
+    fn only_a_one_asks_to_bypass_the_compositor() {
+        assert!(bypass_hint(32, &1u32.to_ne_bytes()));
+        // No preference, and asking to stay composited.
+        assert!(!bypass_hint(32, &0u32.to_ne_bytes()));
+        assert!(!bypass_hint(32, &2u32.to_ne_bytes()));
+        // Not set, or not a number.
+        assert!(!bypass_hint(0, &[]));
+        assert!(!bypass_hint(8, b"1"));
+        assert!(!bypass_hint(32, &[1, 0]));
     }
 }
