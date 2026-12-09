@@ -145,7 +145,9 @@ the complete bindings, including tabs, window moves, screenshots and gestures.
 
 Tileception creates `~/.config/tileception/config.toml` on first run. If you set
 `XDG_CONFIG_HOME`, it uses `$XDG_CONFIG_HOME/tileception/config.toml` instead.
-Changes reload automatically when you save the file.
+Changes reload automatically when you save the file. Settings for one computer
+only, such as its screens, go in `hosts/<host name>.toml` beside it; see
+[Files and what to sync](docs/configuration.md#files-and-what-to-sync).
 
 For example, edit these values in their existing sections to reduce the gaps,
 change the accent colour and add another terminal shortcut:

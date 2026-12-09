@@ -68,6 +68,14 @@ reload explicitly and see any error:
 tileception msg reload
 ```
 
+If the file loads and a setting still has another value, this computer's
+host file or the secrets file may set it too; both override `config.toml`.
+`tileception config get <section.key>` prints the value in effect. Look in
+the files `tileception config --host path` and `tileception config --secret
+path` print, or take the setting out of one with `tileception config --host
+unset <section.key>`. Screens changed in Settings are kept in the host file.
+See [Files and what to sync](configuration.md#files-and-what-to-sync).
+
 A failed reload keeps the last working settings. If the config is invalid when
 Tileception starts, it uses the built-in defaults and logs the error instead.
 

@@ -3,7 +3,9 @@
 Edit `~/.config/tileception/config.toml`, or
 `$XDG_CONFIG_HOME/tileception/config.toml` if you set `XDG_CONFIG_HOME`.
 Tileception creates a commented config on first run and reloads changes when
-you save it.
+you save it. With one computer, that file is all you need. With several, see
+[Files and what to sync](#files-and-what-to-sync) for the file each computer
+keeps to itself.
 
 The examples below are partial configs. Merge them into the matching sections
 of your file instead of adding duplicate section headings. The
@@ -11,6 +13,109 @@ of your file instead of adding duplicate section headings. The
 non-plugin settings, including defaults and what leaving optional values unset
 means. Commented examples may use different values from the defaults.
 [Plugins](plugins.md) documents plugin settings separately.
+
+## Files and what to sync
+
+Settings are read from three files. Each one overrides the one before it,
+setting by setting:
+
+| File                                              | For                                                         | Sync it?                       |
+| ------------------------------------------------- | ----------------------------------------------------------- | ------------------------------ |
+| `~/.config/tileception/config.toml`               | Everything your computers have in common                    | Yes                            |
+| `~/.config/tileception/hosts/<host name>.toml`    | One computer: its screens, touchscreens and handoff name    | Yes; each computer reads its own |
+| `~/.local/share/tileception/private/secrets.toml` | What must stay on this computer, such as the handoff passphrase | No                         |
+
+`~/.config/tileception` holds nothing else, so the whole directory can be
+copied or synced between your computers as it is. The private directory
+(`$XDG_DATA_HOME/tileception/private`, readable by you only) also holds the
+smart home's `home-devices.json` with its device keys. Never put it in a
+synced folder or a dotfiles repository unencrypted. The state directory
+(`~/.local/state/tileception`: the log, remembered arrangements, this
+computer's handoff id) and `~/.cache/tileception` belong to one computer and
+are not worth syncing.
+
+The host file is named after the computer's host name in lower case
+(`hostname` prints it): `hosts/laptop.toml` on a computer called `laptop`.
+`tileception config --host path` prints its path, and `tileception config
+--secret path` that of the secrets file. Neither file exists until it is
+needed. Two computers with the same host name share a host file, so give
+each its own name.
+
+A setting is one `section.key`, such as `theme.font_size`, one key binding
+under `[binds]`, one screen under `[outputs]` or one plugin under
+`[plugins]`. The host file replaces it whole and leaves the other settings
+of the section alone:
+
+```toml
+# config.toml
+[theme]
+font_size = 13
+accent = "#e5b567"
+
+[outputs."DEL DELL U2720Q 8XYZ123"]
+scale = 2
+```
+
+```toml
+# hosts/laptop.toml
+[theme]
+font_size = 15                  # a small, dense panel
+
+[outputs."eDP-1"]
+scale = 1.5
+```
+
+The laptop gets font size 15 with the shared accent, and both screen
+entries. A list, such as `[[rules]]` or `general.autostart`, is replaced
+whole too, not added to. Any setting can go in any of the files. The same
+commented examples and names apply in all three.
+
+Settings, `tileception config`, `tileception pair` and `tileception msg`
+commands that change a setting write it back to the file that has it. A
+setting no file has yet goes to `config.toml`, with these exceptions:
+
+- `[outputs]` and `[touchscreens]`, and `name` and `peers` under
+  `[handoff]`, go to the host file. They describe this computer.
+- `passphrase` under `[handoff]` goes to the secrets file.
+
+A screen entry that is in `config.toml` stays there until you change it in
+Settings, which moves it to the host file. A monitor's own entry (see
+[Settings for a monitor on any port](#settings-for-a-monitor-on-any-port))
+or `[outputs."*"]` can stay in `config.toml` when it should hold everywhere;
+entries by connector name, such as `eDP-1`, mean a different screen on each
+computer and belong in the host file.
+
+A handoff passphrase that is already in `config.toml` stays there too. To
+stop it from travelling with that file, move it:
+
+```sh
+tileception config --secret set handoff.passphrase "$(tileception config get handoff.passphrase)"
+```
+
+Then delete the `passphrase` line from `config.toml`, on a computer that
+shares the file only once the others have their own copy:
+`tileception pair <the words>` gives them one.
+
+To put any other setting in a particular file, edit the file, or use:
+
+```sh
+tileception config --host set theme.font_size 15
+tileception config --host unset theme.font_size
+```
+
+`tileception config get theme.font_size` prints the value in effect from all
+three files. In Settings, **Edit config.toml** shows the settings in effect
+on this computer, those of the other two files included, and saves each
+back where it belongs. A mistake in the host or secrets file leaves out that
+setting, as in `config.toml`; a file that is not TOML at all is ignored,
+named in the log and by `tileception msg reload`, and Settings will not save
+until it is fixed.
+
+Earlier versions kept `home-devices.json` beside `config.toml`. Tileception moves
+it to the private directory the first time it starts and says so in the log.
+If the old file is a link (as dotfile managers make), it is copied and the
+link is left, because other computers may still read its target; the log
+then asks you to remove it, on every start until you do.
 
 ## Shortcuts
 
@@ -939,8 +1044,9 @@ your app account's data center, and link your app account under **Devices**,
 **Settings > Smart home** walks through this in three steps, with a how-to and
 fixes for the usual problems. Enter the project's Access ID and Access Secret,
 choose its data center and import: your devices are saved with their homes,
-rooms and local keys to `~/.config/tileception/home-devices.json`, readable by
-you only, and `[home] enabled` is switched on. After that the page lists the
+rooms and local keys to `~/.local/share/tileception/private/home-devices.json`,
+readable by you only and [kept out of the config directory](#files-and-what-to-sync),
+and `[home] enabled` is switched on. After that the page lists the
 devices and whether they answer. **Refresh devices** fetches the list again,
 for example after adding a light in the app; with a saved Access Secret it needs
 no typing. The **Smart home in the panel** switch turns `[home] enabled` on

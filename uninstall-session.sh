@@ -2,8 +2,9 @@
 # Undoes install-session.sh: removes the login screen entry and portal backend
 # (needs sudo) and the binaries in ~/.local/bin.
 #
-# Your config (~/.config/tileception) and logs (~/.local/state/tileception) are kept;
-# pass --purge to remove those too.
+# Your config (~/.config/tileception), private files
+# (~/.local/share/tileception/private) and logs (~/.local/state/tileception)
+# are kept; pass --purge to remove those too.
 set -e
 
 # The .deb installs the same login screen entry and PAM file; mixing the two
@@ -78,6 +79,7 @@ rm -f "$wlr_sum"
 rmdir "$HOME/.local/share/tileception/xdg/fastfetch" "$HOME/.local/share/tileception/xdg" 2>/dev/null || true
 
 if [ "$1" = "--purge" ]; then
-    rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/tileception" "${XDG_STATE_HOME:-$HOME/.local/state}/tileception"
-    echo "Removed the Tileception config and logs"
+    rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/tileception" "${XDG_STATE_HOME:-$HOME/.local/state}/tileception" \
+        "${XDG_DATA_HOME:-$HOME/.local/share}/tileception/private"
+    echo "Removed the Tileception config, its private files (secrets, smart home keys) and logs"
 fi
