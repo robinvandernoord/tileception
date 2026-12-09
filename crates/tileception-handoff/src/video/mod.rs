@@ -7,6 +7,9 @@
 //! through the codec (`codec`), and is sent once more as tiles as soon as
 //! it stands still. Both machines need the codec's library; `Sender` and
 //! `Receiver` exist only where it loaded.
+//!
+//! H.264 here carries colour and no alpha. A window whose video area is not
+//! fully opaque is therefore sent as tiles (`colour::opaque`), however busy.
 
 pub mod codec;
 pub mod colour;
@@ -118,6 +121,18 @@ impl Sender {
         }
         let mut outgoing = Outgoing::default();
         let hole = match step.video {
+            // Video carries colours only: an area with any see-through pixel
+            // stays on tiles, which carry alpha. The receiver keeps what it
+            // painted, so when an area stops being opaque (an overlay fades
+            // over it) the area is sent as tiles once, and the detector
+            // watches for it to be opaque again.
+            Some((area, _)) if !colour::opaque(pixels, width, area) => {
+                self.detector.abandon();
+                if self.encoder.take().is_some() {
+                    outgoing.tiles.push(area);
+                }
+                None
+            }
             Some((area, start)) => match self.encode(when, width, height, pixels, area, start) {
                 Ok(parts) => {
                     outgoing.video = parts;
@@ -182,8 +197,10 @@ impl Sender {
         if !colour::to_planes(pixels, width, area, &mut self.planes) {
             return Err("the video area does not lie within the picture".into());
         }
-        if std::mem::take(&mut self.key_wanted) {
-            encoder.force_key();
+        // Asked again with every frame until one comes out as a key frame:
+        // the library may refuse, or skip the frame to hold its bit rate.
+        if self.key_wanted && !encoder.force_key() {
+            tracing::debug!("handoff: OpenH264 would not force a key frame for window {}", self.window);
         }
         let when = u64::try_from(when.as_millis()).unwrap_or(u64::MAX);
         let encoded = encoder
@@ -192,6 +209,9 @@ impl Sender {
         // A frame the encoder skipped to hold its bit rate: the area keeps
         // its last frame until the next, or until it is sent as tiles.
         let Some(encoded) = encoded else { return Ok(Vec::new()) };
+        if encoded.key {
+            self.key_wanted = false;
+        }
         let pieces = encoded.bytes.chunks(PICTURE_BUDGET);
         let count = pieces.len();
         Ok(pieces
@@ -299,16 +319,11 @@ mod tests {
     const VIDEO: Area = Area { left: 64, top: 64, width: 384, height: 288 };
     const FRAME: Duration = Duration::from_millis(33);
 
-    /// The system's OpenH264, or None (and the test passes without testing
-    /// anything) on a machine without it.
+    /// The system's OpenH264. None, and the test passes without testing
+    /// anything, only where it cannot be loaded and is not required (see
+    /// `codec::test_codec`).
     fn codec() -> Option<Codec> {
-        match Codec::load() {
-            Ok(codec) => Some(codec),
-            Err(error) => {
-                eprintln!("skipped: {error}");
-                None
-            }
-        }
+        codec::test_codec()
     }
 
     /// A grey window with a moving pattern in `VIDEO` at step `step`.
@@ -524,5 +539,153 @@ mod tests {
         }
         assert_eq!(sender.playing(), None);
         assert_eq!(sender.next_check(), None);
+    }
+
+    /// Plays video for a while through `sender` into `receiver`; returns the
+    /// next step and time.
+    fn play_video(sender: &mut Sender, receiver: &mut Receiver, canvas: &mut Canvas, steps: u32) -> (u32, Duration) {
+        let mut when = Duration::ZERO;
+        for step in 0..steps {
+            let changed = if step == 0 { vec![whole()] } else { vec![VIDEO] };
+            let outgoing = sender.picture(when, WIDTH, HEIGHT, &picture(step), &changed);
+            for part in &outgoing.video {
+                receiver.part(part, canvas);
+            }
+            when += FRAME;
+        }
+        (steps, when)
+    }
+
+    #[test]
+    fn a_video_area_that_is_not_opaque_stays_on_tiles() {
+        let Some(codec) = codec() else { return };
+        let mut sender = Sender::new(codec.clone(), 5);
+        let receiver = Receiver::new(codec);
+        let canvas = Canvas::default();
+        // A window that is see-through at one pixel inside what moves: video
+        // would leave the receiver with the alpha it had.
+        let mut when = Duration::ZERO;
+        for step in 0..90 {
+            let mut pixels = picture(step);
+            let index = ((VIDEO.top + 10) * WIDTH + VIDEO.left + 10) as usize * 4;
+            pixels[index + 3] = 128;
+            let changed = if step == 0 { vec![whole()] } else { vec![VIDEO] };
+            let outgoing = sender.picture(when, WIDTH, HEIGHT, &pixels, &changed);
+            assert!(outgoing.video.is_empty(), "step {step}: video of a see-through area");
+            assert_eq!(outgoing.tiles, changed, "step {step}");
+            assert_eq!(sender.playing(), None);
+            when += FRAME;
+        }
+        assert!(receiver.decoder.is_none());
+        assert!(canvas.pixels.is_empty());
+    }
+
+    #[test]
+    fn an_overlay_that_fades_in_over_video_ends_it_as_tiles_and_alpha_follows() {
+        let Some(codec) = codec() else { return };
+        let mut sender = Sender::new(codec.clone(), 5);
+        let mut receiver = Receiver::new(codec);
+        let mut canvas = Canvas::default();
+        let (mut step, mut when) = play_video(&mut sender, &mut receiver, &mut canvas, 60);
+        assert_eq!(sender.playing(), Some(VIDEO));
+        // An overlay lowers the alpha of a patch of the video: the video
+        // area goes out as tiles in this very picture.
+        let mut pixels = picture(step);
+        let patch = Area { left: VIDEO.left + 40, top: VIDEO.top + 40, width: 20, height: 20 };
+        for line in patch.top..patch.top + patch.height {
+            for column in patch.left..patch.left + patch.width {
+                pixels[((line * WIDTH + column) * 4 + 3) as usize] = 90;
+            }
+        }
+        let outgoing = sender.picture(when, WIDTH, HEIGHT, &pixels, &[VIDEO]);
+        assert!(outgoing.video.is_empty());
+        assert_eq!(sender.playing(), None);
+        assert!(outgoing.tiles.contains(&VIDEO), "the whole area goes as tiles: {:?}", outgoing.tiles);
+        paint_tiles(&mut canvas, &pixels, &outgoing.tiles);
+        assert_eq!(difference(&canvas.pixels, &pixels, VIDEO), 0, "colours and alpha both arrived");
+        // It fades out again: the area is opaque, and video may start again
+        // after it has been steady, with a key frame.
+        step += 1;
+        when += FRAME;
+        let mut restarted = None;
+        for _ in 0..60 {
+            let outgoing = sender.picture(when, WIDTH, HEIGHT, &picture(step), &[VIDEO]);
+            if let Some(first) = outgoing.video.first() {
+                restarted = Some(first.start);
+                break;
+            }
+            paint_tiles(&mut canvas, &picture(step), &outgoing.tiles);
+            step += 1;
+            when += FRAME;
+        }
+        assert_eq!(restarted, Some(true));
+    }
+
+    #[test]
+    fn a_reconnected_receiver_gets_video_again_from_a_key_frame() {
+        let Some(codec) = codec() else { return };
+        let mut sender = Sender::new(codec.clone(), 5);
+        let mut receiver = Receiver::new(codec.clone());
+        let mut canvas = Canvas::default();
+        let (mut step, mut when) = play_video(&mut sender, &mut receiver, &mut canvas, 60);
+        assert_eq!(sender.playing(), Some(VIDEO));
+
+        // The link drops and the other machine's window starts over with a
+        // receiver and a picture of its own, while this sender, not yet told
+        // (or the window kept on a link that came back), sends on with frames
+        // that depend on ones the new receiver never got.
+        let mut receiver = Receiver::new(codec.clone());
+        let mut canvas = Canvas::default();
+        let mut next = |sender: &mut Sender| {
+            let outgoing = sender.picture(when, WIDTH, HEIGHT, &picture(step), &[VIDEO]);
+            step += 1;
+            when += FRAME;
+            outgoing
+        };
+        let outgoing = next(&mut sender);
+        let results: Vec<Received> = outgoing.video.iter().map(|part| receiver.part(part, &mut canvas)).collect();
+        assert!(outgoing.video.iter().all(|part| !part.start));
+        assert_eq!(results.last(), Some(&Received::Lost), "no decoder to take it: a key frame is asked for");
+        // The request travels back, and the next frame is the key frame.
+        sender.want_key();
+        let outgoing = next(&mut sender);
+        assert!(outgoing.video.iter().all(|part| part.start));
+        let last = outgoing.video.iter().map(|part| receiver.part(part, &mut canvas)).last();
+        assert_eq!(last, Some(Received::Painted));
+
+        // A sender that starts over (a new stream after the link came back)
+        // starts with a key frame the receiver takes at once, whatever it
+        // held before, the size included.
+        let mut sender = Sender::new(codec, 5);
+        let mut when = Duration::ZERO;
+        let mut first = None;
+        for step in 0..60 {
+            let changed = if step == 0 { vec![whole()] } else { vec![VIDEO] };
+            let outgoing = sender.picture(when, WIDTH, HEIGHT, &picture(step), &changed);
+            if first.is_none() && !outgoing.video.is_empty() {
+                first = Some(outgoing.video[0].start);
+            }
+            for part in &outgoing.video {
+                assert_ne!(receiver.part(part, &mut canvas), Received::Lost);
+            }
+            when += FRAME;
+        }
+        assert_eq!(first, Some(true));
+    }
+
+    #[test]
+    fn a_key_frame_is_asked_for_until_one_comes() {
+        let Some(codec) = codec() else { return };
+        let mut sender = Sender::new(codec.clone(), 5);
+        let mut receiver = Receiver::new(codec);
+        let mut canvas = Canvas::default();
+        let (step, when) = play_video(&mut sender, &mut receiver, &mut canvas, 60);
+        sender.want_key();
+        let outgoing = sender.picture(when, WIDTH, HEIGHT, &picture(step), &[VIDEO]);
+        assert!(!outgoing.video.is_empty());
+        assert!(outgoing.video.iter().all(|part| part.start));
+        // Once, not for ever.
+        let outgoing = sender.picture(when + FRAME, WIDTH, HEIGHT, &picture(step + 1), &[VIDEO]);
+        assert!(outgoing.video.iter().all(|part| !part.start));
     }
 }

@@ -284,19 +284,11 @@ impl Detector {
             }
         }
         let [left, top, right, bottom] = edges.map(|values| most_common(&values));
-        // Even on every side, as 4:2:0 needs, growing where the picture
-        // has room and shrinking where it ends on an odd pixel.
-        let (left, top) = (left? & !1, top? & !1);
-        let even_end = |end: u32, limit: u32| {
-            if end.is_multiple_of(2) {
-                end
-            } else if end < limit {
-                end + 1
-            } else {
-                end - 1
-            }
-        };
-        let (right, bottom) = (even_end(right?, self.width), even_end(bottom?, self.height));
+        // Even on every side, as 4:2:0 needs, and always shrinking: a pixel
+        // at an odd edge belongs to what is beside the video (a border, a
+        // button), which must stay exact, so it is left to the tiles.
+        let (left, top) = ((left? + 1) & !1, (top? + 1) & !1);
+        let (right, bottom) = (right? & !1, bottom? & !1);
         if right <= left || bottom <= top {
             return None;
         }
@@ -422,8 +414,9 @@ mod tests {
         // Not before the pictures span `SPAN` and agreed `SETTLED` times.
         assert!(FRAME * started as u32 >= SPAN, "started after {started} pictures");
         assert!(started <= 30);
-        // The exact rectangle, made even: grown by a pixel on each odd side.
-        let even = area(100, 50, 642, 362);
+        // The exact rectangle, made even: shrunk by a pixel on each odd
+        // side, so no pixel beside the video becomes lossy.
+        let even = area(102, 52, 640, 360);
         assert_eq!(steps[started], Step { video: Some((even, true)), exact: None, ended: false });
         assert_eq!(detector.playing(), Some(even));
         // Then every picture is a frame of the same stream.
@@ -571,5 +564,27 @@ mod tests {
         let steps = play(&mut detector, &mut when, 40, &[area(0, 0, 641, 361)]);
         let started = steps.iter().find_map(|step| step.video).expect("video starts");
         assert_eq!(started, (area(0, 0, 640, 360), true));
+    }
+
+    #[test]
+    fn an_odd_edge_is_left_to_the_tiles_not_taken_into_the_video() {
+        // Every parity of every side: the area lies inside what changed.
+        for (left, top, width, height) in
+            [(100, 50, 640, 360), (101, 50, 640, 360), (100, 51, 641, 361), (101, 51, 642, 362)]
+        {
+            let mut detector = Detector::new(SIZE.0, SIZE.1);
+            let mut when = Duration::ZERO;
+            let changing = area(left, top, width, height);
+            let steps = play(&mut detector, &mut when, 40, &[changing]);
+            let (video, _) = steps.iter().find_map(|step| step.video).expect("video starts");
+            assert!(video.left >= left && video.top >= top, "{video:?} inside {changing:?}");
+            assert!(video.left + video.width <= left + width, "{video:?} inside {changing:?}");
+            assert!(video.top + video.height <= top + height, "{video:?} inside {changing:?}");
+            assert!([video.left, video.top, video.width, video.height].iter().all(|side| side % 2 == 0));
+            // At most one pixel is given back on each side.
+            assert!(video.left - left <= 1 && video.top - top <= 1);
+            assert!(left + width - (video.left + video.width) <= 1);
+            assert!(top + height - (video.top + video.height) <= 1);
+        }
     }
 }

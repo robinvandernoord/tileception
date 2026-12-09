@@ -667,7 +667,9 @@ less goes over the network, and it stays smooth on Wi-Fi. That part looks as
 video does, slightly soft, while it plays. About a third of a second after it
 stops or you pause it, it is sent exactly once more, so a paused frame, text
 and still pictures end sharp. The rest of the window, such as a player's
-controls or the page around a video, stays exact throughout.
+controls or the page around a video, stays exact throughout. A part with
+see-through pixels is never sent as video, as video has no transparency; it
+stays exact.
 
 This needs the OpenH264 library (`libopenh264`) on both machines. The package
 recommends it, so apt installs it by default. Where either machine lacks it,

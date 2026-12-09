@@ -79,7 +79,22 @@ with the wire format in `tileception-handoff`).
   `tileception-handoff/src/video/detect.rs`.
 - The area's edges are made even, which 4:2:0 needs, and not aligned to
   16-pixel macroblocks: the codec pads to those inside, and exact edges keep
-  the lossy picture from reaching into the text beside a video.
+  the lossy picture from reaching into the text beside a video. An odd edge
+  is rounded inward, never outward: the pixel at it stays with the tiles, so
+  no pixel of a border or a button beside the video becomes lossy.
+- H.264 carries colour and no alpha, and the receiver's decoder only
+  writes colour. So an area is video only while every pixel of it is fully
+  opaque (`colour::opaque`); otherwise it stays on tiles, which carry alpha.
+  This was chosen over sending alpha as a second stream (more code, a second
+  encoder and decoder, and a window with see-through pixels in a moving area
+  is rare). When an overlay fades in over a video that was playing, the
+  whole area goes out as tiles in that picture and video may start again
+  once it is opaque and steady.
+- Nothing captured before a pause or lock is sent after it, video included:
+  the thread checks the stream's round before every video part, as before
+  every message of tiles. It keeps the last capture only while video plays
+  (to send the area exactly once it stands still), and drops it when video
+  ends.
 - The bit rate is fixed per area, 4 bits a second for each of its pixels
   between 1 and 16 Mbit/s (8.3 Mbit/s for 1920x1080), with no B-frames and
   nothing buffered. It does not follow the network: the next picture still
@@ -95,7 +110,15 @@ with the wire format in `tileception-handoff`).
 - OpenH264 is loaded at run time through a small binding of our own
   (`video/codec.rs`), the only foreign code in handoff. Its structures
   changed in 2.6 (`libopenh264.so.8`); the version the library reports picks
-  the shape, checked against 2.3, 2.4 and 2.6, and other versions are refused.
+  the shape. Accepted are 2.3 to 2.7, anything else is refused. The
+  structures' sizes and offsets and the order of the methods were checked
+  with a C++ compiler against the headers of 2.3.0, 2.3.1, 2.4.0, 2.4.1,
+  2.5.0, 2.6.0 and 2.7.0 (all the same from 2.3.0 to 2.5.0, and from 2.6.0 to
+  2.7.0), and the codec tests were run against the libraries of 2.3.1
+  (Debian 12), 2.4.1 (Ubuntu 24.04) and 2.6.0 (Debian 13); 2.5 and 2.7 are
+  accepted on the strength of their headers alone. The key frame request
+  passes its layer argument (`ForceIntraFrame(bool, int iLayerId = -1)`: the
+  C++ default is not applied through a function pointer) as -1.
 - Known limits: frames are decoded and converted on the receiving
   compositor's main thread, which a large area at a high frame rate will
   feel; and the rate is not adapted to the link.

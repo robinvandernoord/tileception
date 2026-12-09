@@ -66,6 +66,22 @@ pub fn to_planes(pixels: &[u8], width: u32, area: Area, planes: &mut Planes) -> 
     true
 }
 
+/// Whether every pixel of `area` is fully opaque: video carries no alpha, so
+/// only such an area can be sent as video. False for an area that does not
+/// lie within the pixels.
+pub fn opaque(pixels: &[u8], width: u32, area: Area) -> bool {
+    let stride = width as usize * 4;
+    let fits = area.left.checked_add(area.width).is_some_and(|right| right <= width)
+        && (area.top as usize + area.height as usize).checked_mul(stride).is_some_and(|end| end <= pixels.len());
+    if !fits {
+        return false;
+    }
+    (area.top..area.top + area.height).all(|line| {
+        let start = line as usize * stride + area.left as usize * 4;
+        pixels[start..start + area.width as usize * 4].as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255)
+    })
+}
+
 /// Writes a decoded picture's colours over `area` of a picture `width`
 /// pixels wide, leaving each pixel's alpha as it is. False, with nothing
 /// written, when the picture is not the area's size or the area does not
