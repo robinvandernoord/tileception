@@ -112,7 +112,7 @@ enum Toast {
     On,
     /// Game mode is off.
     Off,
-    /// An X11 program's keyboard grab takes every key, and how to set it
+    /// An X11 game's keyboard grab takes every key, and how to set it
     /// aside.
     Grab,
     /// The grab was set aside.
@@ -251,7 +251,7 @@ impl Tileception {
         }
         let Some(keyboard) = self.seat.get_keyboard() else { return false };
         let game_keys = self.game_has_keys();
-        // An X11 program that grabbed the keyboard must not keep it from
+        // An X11 game that grabbed the keyboard must not keep it from
         // the user: Super+Caps Lock sets its grab aside.
         let grab_keys = !game_keys && self.x11_grab_has_keys();
         // A virtual machine or remote desktop holding every key gets this one
@@ -325,7 +325,7 @@ impl Tileception {
         self.schedule_render();
     }
 
-    /// Super pressed on its own while an X11 program's keyboard grab takes
+    /// Super pressed on its own while an X11 game's keyboard grab takes
     /// every key: says so, and how to get the shortcuts back.
     pub(crate) fn show_grab_toast(&mut self) {
         self.game.toast = Some((Instant::now(), Toast::Grab));
@@ -461,6 +461,12 @@ impl Tileception {
         }
     }
 
+    /// Whether a window counts as a game, whether or not game mode is on
+    /// for it: what an X11 keyboard grab asks.
+    pub(crate) fn counts_as_game(&mut self, window: WindowId) -> bool {
+        self.is_game(window) == Some(true)
+    }
+
     /// Whether, and why, a window is a game. Rules and the content type are
     /// asked every time, as they can change; the process once per app id.
     fn verdict(&mut self, window_id: WindowId) -> Verdict {
@@ -490,7 +496,7 @@ impl Tileception {
     /// The toast at the top centre saying game mode is on and how to leave
     /// it, or that it is off: a struck-through, quiet gamepad then, so the
     /// two are told apart at a glance. A keyboard stands for an X11
-    /// program's keyboard grab in the same way.
+    /// game's keyboard grab in the same way.
     pub fn game_toast_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
         let Some((shown, toast)) = self.game.toast else { return Vec::new() };
         let now = Instant::now();
