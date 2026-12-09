@@ -30,7 +30,9 @@ packages() {
 }
 
 # Of the names an entry gives (`new-name|old-name`), the first this release's
-# apt knows; the first one when it knows none.
+# apt knows; the first one when it knows none. apt only knows what its lists
+# hold: on a fresh machine they are empty until `apt update`, so install mode
+# updates them before it picks (see below) and `list` is for after one.
 pick() {
     for name in $(echo "$1" | tr '|' ' '); do
         if apt-cache show "$name" >/dev/null 2>&1; then
@@ -58,6 +60,7 @@ installed() {
         | grep -qxE "(install|hold) ok installed ($native|all)"
 }
 missing=""
+missing_entries=""
 for entry in $(packages); do
     found=""
     for name in $(echo "$entry" | tr '|' ' '); do
@@ -66,7 +69,10 @@ for entry in $(packages); do
             break
         fi
     done
-    [ -n "$found" ] || missing="$missing $(pick "$entry")"
+    if [ -z "$found" ]; then
+        missing="$missing $(pick "$entry")"
+        missing_entries="$missing_entries $entry"
+    fi
 done
 
 if ! command -v cargo >/dev/null 2>&1; then
@@ -82,7 +88,7 @@ fi
 case "$mode" in
     check)
         echo "Missing packages ($groups):$missing"
-        echo "Install them with:  make deps   (or: sudo apt install$missing)"
+        echo "Install them with:  make deps   (or: sudo apt update && sudo apt install$missing)"
         exit 1
         ;;
     install)
@@ -90,7 +96,18 @@ case "$mode" in
         printf "Install them with sudo apt install? [Y/n] "
         read -r answer
         case "$answer" in
-            ""|y|Y|yes) sudo apt update && sudo apt install$missing ;;
+            ""|y|Y|yes)
+                sudo apt update
+                # The names are chosen now, from lists that are up to date:
+                # before the update, a fresh Debian 12 knows no package at
+                # all and the first alternative (libopenh264-8) would be
+                # picked, which that release does not have.
+                names=""
+                for entry in $missing_entries; do
+                    names="$names $(pick "$entry")"
+                done
+                sudo apt install$names
+                ;;
             *) echo "Nothing installed."; exit 1 ;;
         esac
         ;;
