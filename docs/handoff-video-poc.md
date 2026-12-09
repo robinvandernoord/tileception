@@ -10,16 +10,44 @@ separate crate in `poc/handoff-video`.
 
 ## Summary
 
+What holds depends on the kind of content. All figures are 1920x1080 at 30
+frames a second, from the tables below, and the encode times are for OpenH264
+on one thread of a loaded virtual machine without a GPU (a frame at 60 frames
+a second has 16.7 ms, at 30 frames a second 33.3 ms).
+
+| Content (clip)                        | Tiles, Mbit/s | H.264, Mbit/s | OpenH264 encode, mean (95th percentile) |
+| ------------------------------------- | ------------: | ------------: | --------------------------------------: |
+| Mostly still window (`ui`)            |           5.2 |    0.7 to 3.8 |                          11.7 (17.4) ms |
+| Motion graphics, a simple game (`video`) |         69.7 |    8.5 to 9.7 |                          15.8 (26.9) ms |
+| Scrolling text (`scroll`)             |         133.7 |    1.0 to 4.3 |                          19.5 (26.3) ms |
+| Film-like, every pixel changes (`mandelbrot`, a synthetic zoom) | 825.1 |    9.0 to 9.9 |                          27.7 (37.5) ms |
+
 - **Tiles stay the default.** For a mostly still window they are exact, take
-  well under a millisecond a frame and a few Mbit/s.
-- **Tiles cannot carry video.** A 1920x1080 window that changes everywhere
-  takes 3.4 MB a frame after LZ4, 825 Mbit/s at 30
-  frames a second. Handoff waits for each picture to arrive before sending the
-  next, so the rate drops instead: 3 to 4 frames a second over 100 Mbit/s
-  Wi-Fi.
-- **H.264 fits the same content in 4 to 14 Mbit/s**, a hundredth of that, at
-  the cost of 5 to 30 ms of one CPU core per frame in software on this
-  machine, and of sharpness: text comes out at 36 to 45 dB instead of exact.
+  0.2 ms a frame and 5 Mbit/s. H.264 would send fewer bits, but takes 50
+  times as long and is not exact.
+- **Tiles cannot carry content that changes everywhere.** Only the synthetic
+  Mandelbrot zoom, where every pixel changes every frame, takes 3.4 MB a frame
+  (825 Mbit/s at 30 frames a second, 1.8 Gbit/s at 60). Handoff waits for each
+  picture to arrive before sending the next, so there the rate drops to 3 to 4
+  frames a second over 100 Mbit/s Wi-Fi. Motion graphics, where about a
+  quarter of the picture changes, take 70 Mbit/s at the same size and rate:
+  too much for Wi-Fi, but not an order of magnitude beyond it. Scrolling text
+  takes 134 Mbit/s.
+- **H.264 fits all of them in 1 to 14 Mbit/s** (4 to 14 for the two video
+  clips), at the cost of sharpness: text comes out at 36 to 45 dB instead of
+  exact, and film-like content at 23 to 26 dB because the bit rate is too low
+  for it.
+- **Software encoding keeps up with 60 frames a second only for the lightest
+  content.** At 1920x1080 and 60 frames a second (16.7 ms) OpenH264 averaged
+  11.0 ms on `ui`, within the budget at the 95th percentile (15.6 ms); 13.6 ms
+  on `video`, within it on average but over it at the 95th percentile
+  (19.7 ms); and 19.5 and 28.3 ms on `scroll` and `mandelbrot`, over it on
+  average. At 30 frames a second (33.3 ms) all four average within the
+  budget, and only `mandelbrot` goes over it at the 95th percentile
+  (37.5 ms). At 1280x720 it took 5 to
+  12 ms. 1920x1080 at 60 is not within reach of one thread here, except for
+  mostly still windows. This is where VA-API, or more than one thread, would
+  have to help.
 - **Recommended: OpenH264 for the video part of a window only, tiles for the
   rest, with VA-API as a later, optional encoder behind the same message.**
   Reasons and the owner's decisions are under [Recommendation](#recommendation).
@@ -115,14 +143,21 @@ Run it again with:
 
 ```sh
 cd poc/handoff-video
-cargo plane run --release -- --markdown results.md      # every table below
-cargo plane run --release -- --help                     # sizes, rates, clips, candidates
-./vaapi.sh                                              # tiles, x264 and VA-API on this machine's GPU
+cargo plane run --release -- --seconds 3 --markdown results.md   # every table below
+cargo plane run --release -- --help                              # sizes, rates, clips, candidates
+./vaapi.sh                                                       # tiles, x264 and VA-API on this machine's GPU
 ```
 
 It needs `ffmpeg` with libx264, the DejaVu Sans Mono font, a C++ compiler and
-`nasm` (for OpenH264's assembly), and about 2 GB of disk for the largest clip
-while it is measured.
+`nasm` (for OpenH264's assembly), and about 4 GB of free disk: while the
+largest clip (1920x1080 at 60 frames a second, three seconds) is measured, its
+raw frames and the decoded ones are both on disk, 1.5 GB each, with the encoded
+streams and some room beside them. Without `--seconds` the clips are two
+seconds long, which is quicker and needs about 3 GB; the tables below were
+made with three. `vaapi.sh` uses three seconds too.
+ffmpeg lists `h264_vaapi` also where the GPU or its driver cannot encode
+H.264: a case that fails gets a `failed` row, and when no VA-API case gave a
+result the harness and `vaapi.sh` exit with an error and say so.
 
 ## Results
 
