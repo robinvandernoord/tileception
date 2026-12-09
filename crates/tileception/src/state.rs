@@ -220,8 +220,9 @@ pub struct Tileception {
     /// Set in `--greeter` mode.
     pub greeter: Option<Box<crate::greeter::Greeter>>,
     pub pending_captures: Vec<crate::capture::PendingCapture>,
-    /// The pointer image for captures that ask for it, loaded on first use.
-    pub capture_cursor: Option<crate::cursor::Cursor>,
+    /// The pointer image for captures that ask for it, for each scale, loaded
+    /// on first use.
+    pub capture_cursors: crate::cursor::Cursors,
     pub theme: crate::theme::Theme,
     pub text: std::cell::RefCell<crate::text::Text>,
     pub shapes: std::cell::OnceCell<crate::shapes::Shapes>,
@@ -465,7 +466,7 @@ impl Tileception {
             pending_captures: Vec::new(),
             image_copy: Default::default(),
             sharing: Default::default(),
-            capture_cursor: None,
+            capture_cursors: Default::default(),
             theme,
             text: Default::default(),
             shapes: Default::default(),
@@ -618,7 +619,16 @@ impl Tileception {
 
     /// Spawns a program in its own systemd scope when available, or directly otherwise.
     pub fn spawn(&self, cmd: &str, args: &[String]) {
-        let mut launch = self.launch(cmd, args);
+        self.spawn_app(None, cmd, args);
+    }
+
+    /// Like [`Self::spawn`], for a command from the desktop entry with ID
+    /// `app_id` (such as `org.keepassxc.KeePassXC.desktop`). Its scope is
+    /// named after the entry, which is the app ID xdg-desktop-portal gives
+    /// the program.
+    pub fn spawn_app(&self, app_id: Option<&str>, cmd: &str, args: &[String]) {
+        let app_id = app_id.map(|app_id| app_id.strip_suffix(".desktop").unwrap_or(app_id));
+        let mut launch = self.launch_app(app_id, cmd, args);
         launch.configure(|command| {
             command
                 .stdin(std::process::Stdio::null())
@@ -663,11 +673,18 @@ impl Tileception {
 
     /// Prepares a [`crate::app_scope::Launch`] from [`Self::command`], scoped when `app_launcher` is active.
     pub fn launch(&self, cmd: &str, args: &[String]) -> crate::app_scope::Launch {
+        self.launch_app(None, cmd, args)
+    }
+
+    /// [`Self::launch`] with the app ID to name the scope after.
+    fn launch_app(&self, app_id: Option<&str>, cmd: &str, args: &[String]) -> crate::app_scope::Launch {
         let direct = self.command(cmd, args);
         match &self.app_launcher {
-            Some(launcher) => crate::app_scope::Launch::scoped(cmd, args, direct, launcher, |wrapper, wrapped| {
-                self.command(wrapper, wrapped)
-            }),
+            Some(launcher) => {
+                crate::app_scope::Launch::scoped(cmd, args, app_id, direct, launcher, |wrapper, wrapped| {
+                    self.command(wrapper, wrapped)
+                })
+            }
             None => crate::app_scope::Launch::direct(direct),
         }
     }

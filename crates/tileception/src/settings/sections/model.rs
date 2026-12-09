@@ -755,15 +755,14 @@ impl Screen {
                 if let Some(monitor) = monitor
                     && let Some(identity) = &monitor.identity
                 {
-                    // Whichever key the row is saved under now, the other
-                    // must be free to rename it to.
+                    // Only offer switching scope if the target key is not already used by another row.
                     let other = if row.name == *identity { &monitor.name } else { identity };
                     if !self.rows.iter().any(|candidate| candidate.name == *other) {
                         fields.push(Spec::field(
                             Path::Name,
                             "Settings apply to",
-                            "A monitor keeps its own settings on any port. Settings for the port apply to any \
-                             monitor plugged in there that has none of its own.",
+                            "Monitor settings follow this display across ports. Port settings apply to any \
+                             other display plugged into this port.",
                             Form::Choice(vec![
                                 (format!("Any monitor on {}", monitor.name), monitor.name.clone()),
                                 (format!("This monitor: {identity}"), identity.clone()),
@@ -773,7 +772,7 @@ impl Screen {
                 } else if monitor.is_none() {
                     name(
                         "Connector or monitor",
-                        "A connector such as DP-1, or a monitor as `tileception msg outputs` shows it. Connected \
+                        "Connector name (e.g. DP-1) or monitor identity from tileception msg outputs. Connected \
                          screens appear automatically; saved disconnected screens remain available.",
                     );
                 }

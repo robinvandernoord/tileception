@@ -1,29 +1,25 @@
-//! Which monitor a screen is: make, model and serial number from its EDID,
-//! so `[outputs]` can follow a monitor from port to port and tell two
-//! monitors on the same port apart.
+//! Monitor identity (make, model, and serial) parsed from EDID so `[outputs]`
+//! entries can match a monitor across ports.
 //!
-//! The fields follow libdisplay-info, which sway and niri also read, except
-//! that the make stays the three-letter manufacturer code (`DEL`, `GSM`,
-//! `BOE`): naming the company needs a registry Tileception does not carry,
-//! and a code never changes when such a registry is updated.
+//! Matches `libdisplay-info` (used by sway and niri), except `make` stays as
+//! the 3-letter PNP ID (`DEL`, `GSM`, `BOE`) to avoid bundling a vendor
+//! registry and to keep keys stable across registry updates.
 
 use smithay::output::Output;
 
-/// What a monitor's EDID says it is.
+/// Monitor identity parsed from an EDID base block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
-    /// The three-letter manufacturer code.
+    /// Three-letter PNP manufacturer ID (e.g. `DEL`, `GSM`, `BOE`).
     pub make: String,
-    /// The monitor's name, or its product code as `0x1234`.
+    /// Display name descriptor, or hex product code (`0x1234`) if absent.
     pub model: String,
-    /// The serial number text, or the numeric serial as `0x0000ABCD`. None
-    /// when the EDID has neither: identical monitors then look the same.
+    /// Serial descriptor, or hex numeric serial (`0x0000ABCD`); `None` if neither is present.
     pub serial: Option<String>,
 }
 
 impl Identity {
-    /// The `[outputs]` key for this monitor: make, model and serial, each
-    /// present one separated by a space, as `tileception msg outputs` shows it.
+    /// Formats the `[outputs]` key (`"<make> <model>[ <serial>]"`), matching `tileception msg outputs`.
     pub fn key(&self) -> String {
         [Some(self.make.as_str()), Some(self.model.as_str()), self.serial.as_deref()]
             .into_iter()
@@ -33,7 +29,7 @@ impl Identity {
             .join(" ")
     }
 
-    /// Reads an EDID's base block. None when it is not one.
+    /// Parses a 128-byte EDID base block, returning `None` if the header or vendor ID is invalid.
     pub fn parse(edid: &[u8]) -> Option<Self> {
         const HEADER: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
         if edid.len() < 128 || edid.get(..8)? != HEADER {
@@ -69,7 +65,7 @@ impl Identity {
         })
     }
 
-    /// For a headless screen: `MAKE/MODEL/SERIAL`, the serial optional.
+    /// Parses `MAKE/MODEL[/SERIAL]` for headless test outputs.
     pub fn from_fields(text: &str) -> Option<Self> {
         let mut fields = text.split('/').map(str::trim);
         let make = fields.next().filter(|make| !make.is_empty())?.to_string();
@@ -79,7 +75,7 @@ impl Identity {
     }
 }
 
-/// A descriptor's 13 bytes of text: up to a newline, without the padding.
+/// Extracts trimmed ASCII text from a 13-byte EDID descriptor (stopping at `\n`).
 fn descriptor_text(bytes: &[u8]) -> Option<String> {
     let end = bytes.iter().position(|byte| *byte == b'\n').unwrap_or(bytes.len());
     let text: String =
@@ -88,10 +84,9 @@ fn descriptor_text(bytes: &[u8]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Kept with each screen's `Output`.
 struct MonitorKey(String);
 
-/// Notes which monitor a screen is, before it is connected.
+/// Attaches a monitor identity key to `output`'s user data.
 pub fn remember(output: &Output, identity: Option<&Identity>) {
     if let Some(identity) = identity {
         let key = identity.key();
@@ -99,12 +94,12 @@ pub fn remember(output: &Output, identity: Option<&Identity>) {
     }
 }
 
-/// The monitor identity of a screen, when its EDID gave one.
+/// Returns the monitor identity key attached to `output`, if any.
 pub fn identity(output: &Output) -> Option<String> {
     output.user_data().get::<MonitorKey>().map(|key| key.0.clone())
 }
 
-/// Reads a connector's EDID property.
+/// Reads and parses a DRM connector's `EDID` blob property.
 pub fn for_connector(
     device: &impl smithay::reexports::drm::control::Device,
     connector: smithay::reexports::drm::control::connector::Handle,
@@ -124,8 +119,7 @@ pub fn for_connector(
 mod tests {
     use super::*;
 
-    /// A base block with the given manufacturer, product, numeric serial and
-    /// descriptors.
+    /// Builds a minimal 128-byte EDID base block for tests.
     fn edid(make: &str, product: u16, number: u32, descriptors: &[(u8, &str)]) -> Vec<u8> {
         let mut bytes = vec![0u8; 128];
         bytes[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
@@ -164,7 +158,7 @@ mod tests {
         // A laptop panel: no name, no serial text, a numeric serial.
         let panel = Identity::parse(&edid("BOE", 0x0bca, 0xabcd, &[])).unwrap();
         assert_eq!(panel.key(), "BOE 0x0BCA 0x0000ABCD");
-        // Nothing to tell identical monitors apart.
+        // No serial text or numeric serial.
         let plain = Identity::parse(&edid("GSM", 0x5b09, 0, &[(0xfc, "LG HDR 4K")])).unwrap();
         assert_eq!(plain.serial, None);
         assert_eq!(plain.key(), "GSM LG HDR 4K");

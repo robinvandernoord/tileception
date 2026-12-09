@@ -3,8 +3,7 @@ use super::*;
 #[derive(PartialEq)]
 pub(super) struct Monitor {
     pub name: String,
-    /// The monitor identity from its EDID, unless another connected screen
-    /// shares it.
+    /// Unique EDID monitor identity, or `None` if absent or duplicated.
     pub identity: Option<String>,
     pub width: f64,
     pub height: f64,
@@ -33,8 +32,7 @@ impl Screen {
         self.row_monitor(index).is_some()
     }
 
-    /// The name of the row whose settings a connected monitor uses: its
-    /// identity's, else its connector's, as the compositor chooses.
+    /// Row key active for `monitor` (identity first, then connector), matching compositor precedence.
     pub(super) fn monitor_row_name<'a>(&self, monitor: &'a Monitor) -> Option<&'a str> {
         crate::scale::own_key(
             |key| self.rows.iter().any(|row| row.name == key),
@@ -43,14 +41,13 @@ impl Screen {
         )
     }
 
-    /// The connected monitor that uses a row's settings.
+    /// Connected monitor currently governed by row `index`.
     pub(super) fn row_monitor(&self, index: usize) -> Option<&Monitor> {
         let name = &self.rows.get(index)?.name;
         self.monitors.iter().find(|monitor| self.monitor_row_name(monitor) == Some(name.as_str()))
     }
 
-    /// Whether a row is a connector's whose monitor uses its own identity
-    /// row instead: it still applies to other monitors plugged in there.
+    /// True when row `index` is a connected port overridden by that monitor's own identity row.
     pub(super) fn row_for_other_monitors(&self, index: usize) -> bool {
         self.row_monitor(index).is_none()
             && self.rows.get(index).is_some_and(|row| self.monitors.iter().any(|monitor| monitor.name == row.name))
@@ -90,7 +87,7 @@ impl Screen {
         let mut indices: Vec<_> = (0..self.rows.len())
             .filter(|index| {
                 let row = &self.rows[*index];
-                // A port whose monitor has a row of its own is drawn as that.
+                // Skip connector rows overridden by a monitor-specific row (drawn under the identity row).
                 row.name != "*" && enabled(row) && !mirroring(row) && !self.row_for_other_monitors(*index)
             })
             .collect();

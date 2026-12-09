@@ -324,8 +324,8 @@ impl Tileception {
                             } else {
                                 "Connected"
                             };
-                            // A monitor's own row says where it is now.
-                            if monitor.name == row.name { state } else { &format!("{state} to {}", monitor.name) }
+                            // Show which connector a monitor-specific row is currently on.
+                            if monitor.name == row.name { state } else { &format!("{state} on {}", monitor.name) }
                         } else if screen.row_for_other_monitors(index) {
                             "For other monitors"
                         } else if row.name == "*" {
@@ -934,7 +934,7 @@ impl Tileception {
                         ..Shape::filled(if selected { theme.accent.alpha(0.14) } else { theme.background }, 5.)
                     },
                 );
-                // A monitor's own row is shown by its connector, which fits.
+                // Label monitor-specific rows with their connector name so it fits in the box.
                 let monitor = screen.row_monitor(index);
                 painter.text(
                     monitor.map_or(&screen.rows[index].name, |monitor| &monitor.name),
