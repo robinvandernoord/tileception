@@ -101,7 +101,7 @@ pub(crate) struct Windows {
     /// X11 menus and tooltips of this machine's windows shown elsewhere,
     /// with their window: drawn into its picture there, not on a screen
     /// here.
-    overlays: Vec<(X11Surface, WindowId)>,
+    overlays: Vec<Claimed>,
     /// Stand-ins for the screens of machines showing this machine's
     /// windows.
     pub(crate) screens: super::screens::PeerScreens,
@@ -229,6 +229,46 @@ impl RemoteCursor {
     }
 }
 
+/// An X11 menu or tooltip of a window shown elsewhere.
+struct Claimed {
+    overlay: X11Surface,
+    /// The window whose picture it is drawn into.
+    owner: WindowId,
+    /// Whether it moves when `owner` does. Not when it names a parent that
+    /// could not be found: `owner` is then only the likeliest of its
+    /// program's windows, good enough to draw it with and not to move it.
+    follows: bool,
+}
+
+/// One of a program's X11 windows shown on another machine.
+#[derive(Debug, Clone, Copy)]
+struct Shown {
+    window: WindowId,
+    /// Its X window, which a menu names as its parent.
+    client: u32,
+    /// Its frame's place in the X stacking, the lowest first.
+    height: Option<usize>,
+}
+
+/// Which of a program's windows shown on a machine a new X11 menu or tooltip
+/// belongs to, and whether it moves with it. The parent it names
+/// (`WM_TRANSIENT_FOR`) decides: one of the windows, or a menu already
+/// claimed, as a submenu's is. Only a menu that names none goes to the
+/// program's highest window, which is where menus open. One that names a
+/// parent not found is drawn with that window too, and left where it is when
+/// the window moves: it may belong to another.
+fn overlay_owner(named: Option<u32>, shown: &[Shown], claimed: &[(u32, WindowId, bool)]) -> Option<(WindowId, bool)> {
+    let highest = shown.iter().max_by_key(|shown| (shown.height, shown.window.0)).map(|shown| shown.window)?;
+    let Some(parent) = named else { return Some((highest, true)) };
+    if let Some(shown) = shown.iter().find(|shown| shown.client == parent) {
+        return Some((shown.window, true));
+    }
+    if let Some((_, owner, follows)) = claimed.iter().find(|(overlay, _, _)| *overlay == parent) {
+        return Some((*owner, *follows));
+    }
+    Some((highest, false))
+}
+
 /// Where a menu at `overlay` on the X screen goes when its window moves by
 /// `delta`: it keeps its place from the window's corner. None when the
 /// window stayed.
@@ -284,16 +324,25 @@ impl Windows {
 
     /// Whether an X11 menu or tooltip belongs to a window shown elsewhere.
     pub(crate) fn overlay_is_away(&self, overlay: &X11Surface) -> bool {
-        self.overlays.iter().any(|(claimed, _)| claimed == overlay)
+        self.overlays.iter().any(|claimed| &claimed.overlay == overlay)
     }
 
     /// The X11 menus and tooltips of a window shown elsewhere, lowest first.
     pub(crate) fn overlays_of(&self, window: WindowId) -> Vec<X11Surface> {
-        self.overlays.iter().filter(|(_, owner)| *owner == window).map(|(overlay, _)| overlay.clone()).collect()
+        self.overlays.iter().filter(|claimed| claimed.owner == window).map(|claimed| claimed.overlay.clone()).collect()
+    }
+
+    /// Those of them that move when the window does.
+    fn overlays_following(&self, window: WindowId) -> Vec<X11Surface> {
+        self.overlays
+            .iter()
+            .filter(|claimed| claimed.owner == window && claimed.follows)
+            .map(|claimed| claimed.overlay.clone())
+            .collect()
     }
 
     pub(crate) fn overlay_gone(&mut self, overlay: &X11Surface) {
-        self.overlays.retain(|(claimed, _)| claimed != overlay);
+        self.overlays.retain(|claimed| &claimed.overlay != overlay);
     }
 
     /// The machines this machine's windows are shown on.
@@ -577,7 +626,7 @@ impl Tileception {
         self.release_away_keys(away.peer);
         let windows = &mut self.handoff.windows;
         // Its open menus are drawn here again.
-        windows.overlays.retain(|(_, owner)| *owner != window);
+        windows.overlays.retain(|claimed| claimed.owner != window);
         if windows.away_keyboard == Some(window) {
             windows.away_keyboard = None;
         }
@@ -795,7 +844,7 @@ impl Tileception {
     /// One of this machine's windows closed.
     pub(crate) fn window_forgotten(&mut self, window: WindowId) {
         self.handoff.windows.unsent_children.remove(&window);
-        self.handoff.windows.overlays.retain(|(_, owner)| *owner != window);
+        self.handoff.windows.overlays.retain(|claimed| claimed.owner != window);
         if let Some(away) = self.handoff.windows.away.remove(&window) {
             self.handoff.send(away.peer, Message::WindowGone { window: window.0 });
             self.drop_peer_screens();
@@ -1428,7 +1477,7 @@ impl Tileception {
     /// and would otherwise stay there, apart from their window in its
     /// picture and under the pointer.
     pub(crate) fn move_away_overlays(&mut self, window: WindowId, delta: Point<i32, Logical>) {
-        for overlay in self.handoff.windows.overlays_of(window) {
+        for overlay in self.handoff.windows.overlays_following(window) {
             if let Some(place) = moved_along(self.overlay_geometry(&overlay), delta) {
                 self.move_overlay(&overlay, place);
             }
@@ -1437,19 +1486,21 @@ impl Tileception {
 
     /// An X11 menu or tooltip just appeared. On the stand-in for another
     /// machine's screen, it is that machine's to show: drawn into the
-    /// picture of one of its program's windows there, the highest in the X
-    /// stacking. Any would put it in the right place, as they all sit where
-    /// that machine shows them.
+    /// picture of one of its program's windows there: the one it names as
+    /// its parent, or else the highest in the X stacking (`overlay_owner`).
+    /// Any would draw it in the right place, as they all sit where that
+    /// machine shows them, but it must move only with its own.
     pub(crate) fn claim_overlay(&mut self, overlay: &X11Surface) {
         let menu = self.overlay_geometry(overlay);
         let Some(peer) = self.peer_screen_at(menu.loc) else { return };
+        let stacking = self.x11_stacking();
         // Menus seldom say which process they are from; their X client says
         // which program.
         let same_program = |x11: &X11Surface| {
             self.same_x11_client(x11.window_id(), overlay.window_id())
                 .unwrap_or_else(|| x11.pid().is_some() && x11.pid() == overlay.pid())
         };
-        let shown: Vec<(WindowId, u32)> = self
+        let shown: Vec<Shown> = self
             .handoff
             .windows
             .away
@@ -1457,17 +1508,23 @@ impl Tileception {
             .filter(|(_, away)| away.peer == peer && away.stream.is_some())
             .filter_map(|(window, _)| {
                 let x11 = self.windows.get(window)?.x11_surface()?;
-                same_program(x11).then(|| (*window, x11.mapped_window_id().unwrap_or_else(|| x11.window_id())))
+                let frame = x11.mapped_window_id().unwrap_or_else(|| x11.window_id());
+                same_program(x11).then(|| Shown {
+                    window: *window,
+                    client: x11.window_id(),
+                    height: stacking.iter().position(|stacked| *stacked == frame),
+                })
             })
             .collect();
-        if shown.is_empty() {
-            return;
-        }
-        let stacking = self.x11_stacking();
-        let height = |frame: u32| stacking.iter().position(|window| *window == frame);
-        let owner = shown.iter().max_by_key(|(window, frame)| (height(*frame), window.0)).map(|(window, _)| *window);
-        if let Some(owner) = owner {
-            self.handoff.windows.overlays.push((overlay.clone(), owner));
+        let claimed: Vec<(u32, WindowId, bool)> = self
+            .handoff
+            .windows
+            .overlays
+            .iter()
+            .map(|claimed| (claimed.overlay.window_id(), claimed.owner, claimed.follows))
+            .collect();
+        if let Some((owner, follows)) = overlay_owner(overlay.is_transient_for(), &shown, &claimed) {
+            self.handoff.windows.overlays.push(Claimed { overlay: overlay.clone(), owner, follows });
         }
     }
 
@@ -1778,6 +1835,29 @@ mod tests {
         assert_eq!(menu.loc - before, moved.loc - after);
         // A window that only changed size leaves its menus alone.
         assert_eq!(moved_along(menu, (0, 0).into()), None);
+    }
+
+    #[test]
+    fn a_menu_goes_with_the_window_it_names_not_the_one_on_top() {
+        // Two windows of one program on the other machine, the second on top.
+        let lower = Shown { window: WindowId(3), client: 0x40_0010, height: Some(4) };
+        let upper = Shown { window: WindowId(5), client: 0x40_0020, height: Some(9) };
+        let shown = [lower, upper];
+        // A tooltip of the lower window says so: it is not the upper one's,
+        // and moving the upper window must not take it along.
+        assert_eq!(overlay_owner(Some(0x40_0010), &shown, &[]), Some((WindowId(3), true)));
+        // A submenu names the menu it opened from.
+        let claimed = [(0x40_0100, WindowId(3), true)];
+        assert_eq!(overlay_owner(Some(0x40_0100), &shown, &claimed), Some((WindowId(3), true)));
+        // One that names nothing is taken to be the top window's, as before.
+        assert_eq!(overlay_owner(None, &shown, &claimed), Some((WindowId(5), true)));
+        // One that names a window not shown there is drawn, and stays put,
+        // and so does a submenu of it.
+        assert_eq!(overlay_owner(Some(0x40_0999), &shown, &claimed), Some((WindowId(5), false)));
+        let claimed = [(0x40_0200, WindowId(5), false)];
+        assert_eq!(overlay_owner(Some(0x40_0200), &shown, &claimed), Some((WindowId(5), false)));
+        // None of the program's windows is there: not that machine's to show.
+        assert_eq!(overlay_owner(Some(0x40_0010), &[], &[]), None);
     }
 
     #[test]
