@@ -31,7 +31,7 @@ const KEYBOARD: u32 = 1;
 const SUCCESS: u32 = 0;
 const CANCELLED: u32 = 1;
 const ENDED: u32 = 2;
-/// Restore data names its maker and format; the data is the program's path.
+/// Portal restore_data vendor tag; payload is [`Program::key`].
 const VENDOR: &str = "tileception";
 const RESTORE_VERSION: u32 = 1;
 /// Evdev key codes are this much lower than xkb's.
@@ -49,31 +49,44 @@ pub struct Program {
     pub app_id: String,
     /// The executable, while the caller's process can be found.
     pub path: Option<PathBuf>,
+    /// Whether the executable is the app itself or an interpreter running a script.
+    pub runs: Runs,
     /// Runs in a Flatpak or Snap sandbox, which gave it its app ID.
     pub sandboxed: bool,
 }
 
-impl Program {
-    /// What to remember the program by. A sandboxed program by its app ID,
-    /// which the sandbox gives it. Any other program by its executable,
-    /// because xdg-desktop-portal takes such a program's app ID from how it
-    /// was started (the systemd scope it was started in), which changes with
-    /// the launcher, the shortcut or the autostart entry used. None when
-    /// neither is known.
-    pub fn key(&self) -> Option<String> {
-        self.keys().into_iter().next()
-    }
+/// Distinguishes standalone binaries from interpreted scripts.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Runs {
+    /// Standalone executable.
+    #[default]
+    Itself,
+    /// Interpreter/runtime executing a resolved script path.
+    Script(PathBuf),
+    /// Interpreter/runtime with no identifiable script (e.g. `python3 -m`, `sh -c`).
+    Unknown,
+}
 
-    /// Every name the program may have been remembered by, [`Self::key`]
-    /// first. A program that is not sandboxed may have been remembered by an
-    /// app ID before, so that one counts too.
-    pub fn keys(&self) -> Vec<String> {
-        let app_id = (!self.app_id.is_empty()).then(|| self.app_id.clone());
+impl Program {
+    /// Stable identifier for persisting "Always" approvals and global shortcuts.
+    ///
+    /// - Sandboxed apps (Flatpak/Snap): sandbox-provided `app_id`.
+    /// - Unsandboxed apps: executable path, plus script path for interpreters
+    ///   (portal `app_id` for unsandboxed apps comes from the systemd scope and
+    ///   varies by launch method or terminal).
+    ///
+    /// Returns `None` when the program cannot be uniquely identified, forcing a
+    /// prompt each time rather than risking over-broad approval.
+    pub fn key(&self) -> Option<String> {
         if self.sandboxed {
-            return app_id.into_iter().collect();
+            return (!self.app_id.is_empty()).then(|| self.app_id.clone());
         }
-        let path = self.path.as_ref().and_then(|path| path.to_str()).map(str::to_owned);
-        path.into_iter().chain(app_id).collect()
+        let path = self.path.as_ref()?.to_str()?;
+        match &self.runs {
+            Runs::Itself => Some(path.to_owned()),
+            Runs::Script(script) => Some(format!("{path} {}", script.to_str()?)),
+            Runs::Unknown => None,
+        }
     }
 }
 
@@ -161,17 +174,324 @@ pub(crate) fn caller(session: &str) -> Option<String> {
 /// from the same user. Its command line stays readable, so the executable is
 /// then found from the command it was started as. A program can start itself
 /// under another name, so this identifies, it does not authenticate.
+///
+/// Offloaded to its own thread so slow filesystems cannot stall the D-Bus executor.
 pub(crate) async fn program(connection: &zbus::Connection, session: &str, app_id: String) -> Program {
-    let pid = caller_pid(connection, session).await;
-    let path = pid.and_then(|pid| {
-        std::fs::read_link(format!("/proc/{pid}/exe")).ok().or_else(|| {
-            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-            command_path(&cmdline, std::env::var_os("PATH").as_deref())
-        })
+    let unknown = |app_id| Program { app_id, path: None, runs: Runs::Unknown, sandboxed: false };
+    let Some(pid) = caller_pid(connection, session).await else {
+        return unknown(app_id);
+    };
+    let search = std::env::var_os("PATH");
+    let (sender, receiver) = async_channel::bounded(1);
+    let spawned = std::thread::Builder::new().name("portal-caller".into()).spawn(move || {
+        let _ = sender.send_blocking(inspect(pid, search.as_deref()));
     });
-    // Readable even for a program that is not dumpable.
-    let cgroup = pid.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok());
-    Program { app_id, path, sandboxed: cgroup.as_deref().is_some_and(sandboxed) }
+    if let Err(error) = spawned {
+        tracing::warn!("could not look at the portal caller: {error}");
+        return unknown(app_id);
+    }
+    let Ok((path, runs, sandboxed)) = receiver.recv().await else {
+        return unknown(app_id);
+    };
+    Program { app_id, path, runs, sandboxed }
+}
+
+fn inspect(pid: u32, search: Option<&std::ffi::OsStr>) -> (Option<PathBuf>, Runs, bool) {
+    // Readable even for non-dumpable processes.
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok().or_else(|| command_path(&cmdline, search));
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+    let runs = path.as_deref().map(|path| runs(path, &cmdline, cwd.as_deref())).unwrap_or_default();
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
+    (path, runs, cgroup.as_deref().is_some_and(sandboxed))
+}
+
+/// Allowlist for finding an interpreter's script argument; unrecognized options
+/// yield `None` so an option value or inline code cannot impersonate a script.
+struct Grammar {
+    names: &'static [&'static str],
+    flags: &'static [&'static str],
+    /// Combinable short flags (e.g. `-sB`).
+    letters: &'static str,
+    /// Options taking a separate value, `-Wval`, or `--opt=val`.
+    valued: &'static [&'static str],
+    /// Prefixes whose value is always attached in the same argument.
+    attached: &'static [&'static str],
+    script: &'static [&'static str],
+    commands: &'static [&'static str],
+    plus: bool,
+    operand: fn(&str) -> bool,
+}
+
+impl Grammar {
+    const fn new(names: &'static [&'static str]) -> Grammar {
+        Grammar {
+            names,
+            flags: &[],
+            letters: "",
+            valued: &[],
+            attached: &[],
+            script: &[],
+            commands: &[],
+            plus: false,
+            operand: |_| true,
+        }
+    }
+
+    fn operand<'a>(&self, mut args: impl Iterator<Item = &'a std::ffi::OsStr>) -> Option<&'a std::ffi::OsStr> {
+        let mut commanded = false;
+        while let Some(arg) = args.next() {
+            let text = arg.to_str();
+            match text {
+                Some("--") => return args.next().filter(|arg| self.is_operand(arg)),
+                Some("-") => return None,
+                Some(text) if self.script.contains(&text) => return args.next().filter(|arg| is_script_path(arg)),
+                Some(text) if text.starts_with('-') || (self.plus && text.starts_with('+')) => {
+                    if self.valued.contains(&text) {
+                        args.next()?;
+                    } else if !self.takes_alone(text) {
+                        return None;
+                    }
+                }
+                None if arg.as_encoded_bytes().first().is_some_and(|byte| matches!(byte, b'-' | b'+')) => return None,
+                Some(text) if !commanded && self.commands.contains(&text) => commanded = true,
+                _ => return Some(arg).filter(|arg| self.is_operand(arg)),
+            }
+        }
+        None
+    }
+
+    fn takes_alone(&self, text: &str) -> bool {
+        let letters = text.get(1..).unwrap_or_default();
+        self.flags.contains(&text)
+            || (!self.letters.is_empty()
+                && !letters.is_empty()
+                && !text.starts_with("--")
+                && letters.chars().all(|letter| self.letters.contains(letter)))
+            || self.attached.iter().any(|&prefix| text.len() > prefix.len() && text.starts_with(prefix))
+            || self.valued.iter().any(|&option| {
+                if option.starts_with("--") {
+                    text.strip_prefix(option).is_some_and(|rest| rest.starts_with('='))
+                } else {
+                    option.len() == 2 && text.len() > 2 && text.starts_with(option)
+                }
+            })
+    }
+
+    fn is_operand(&self, arg: &std::ffi::OsStr) -> bool {
+        is_script_path(arg) && arg.to_str().is_none_or(|text| (self.operand)(text))
+    }
+}
+
+fn is_script_path(arg: &std::ffi::OsStr) -> bool {
+    !arg.is_empty() && arg != "-"
+}
+
+/// Distinguishes a script path from a subcommand.
+fn path_like(word: &str) -> bool {
+    word.contains(['/', '.'])
+}
+
+/// Omits `-c`, `-s`, and `-i` (inline commands and stdin).
+const SHELL: Grammar = Grammar {
+    flags: &["--norc", "--noprofile", "--posix", "--login", "--noediting", "--restricted"],
+    letters: "aefhklmnprtuvxBCEHPT",
+    valued: &["-o", "+o", "-O", "+O", "--rcfile", "--init-file"],
+    plus: true,
+    ..Grammar::new(&["sh", "bash", "dash", "zsh", "ksh", "mksh"])
+};
+
+/// Interpreters/runtimes that cannot identify an app by binary path alone.
+const INTERPRETERS: &[Grammar] = &[
+    Grammar {
+        letters: "bBdEiIOPqRsSuvx",
+        valued: &["-W", "-X", "--check-hash-based-pycs"],
+        ..Grammar::new(&["python", "pypy"])
+    },
+    Grammar { letters: "sTtUwWX", ..Grammar::new(&["perl"]) },
+    Grammar { flags: &["--verbose"], letters: "dvwW", attached: &["-W"], ..Grammar::new(&["ruby"]) },
+    Grammar {
+        flags: &[
+            "--no-warnings",
+            "--no-deprecation",
+            "--trace-warnings",
+            "--trace-deprecation",
+            "--throw-deprecation",
+            "--enable-source-maps",
+        ],
+        attached: &["--max-old-space-size=", "--max-semi-space-size=", "--stack-size=", "--title="],
+        ..Grammar::new(&["node", "nodejs"])
+    },
+    Grammar {
+        flags: &["--bun", "--smol", "--watch", "--hot"],
+        commands: &["run"],
+        operand: path_like,
+        ..Grammar::new(&["bun"])
+    },
+    Grammar {
+        flags: &["-A", "--allow-all", "-q", "--quiet"],
+        attached: &["--allow-", "--deny-"],
+        commands: &["run"],
+        operand: path_like,
+        ..Grammar::new(&["deno"])
+    },
+    Grammar {
+        flags: &["-ea", "-da", "-esa", "-dsa", "-server", "-client"],
+        attached: &["-D", "-X", "-ea:", "-da:"],
+        script: &["-jar"],
+        // Non-.java operands are class names, not script files.
+        operand: |word| word.ends_with(".java"),
+        ..Grammar::new(&["java"])
+    },
+    Grammar { script: &["-m", "--module"], ..Grammar::new(&["gjs", "cjs"]) },
+    Grammar { flags: &["-E", "-W", "-i"], ..Grammar::new(&["lua", "luajit"]) },
+    Grammar { flags: &["-n", "-q", "-H"], script: &["-f"], ..Grammar::new(&["php"]) },
+    Grammar { valued: &["-encoding"], ..Grammar::new(&["tclsh"]) },
+    Grammar {
+        flags: &["-sync"],
+        valued: &["-encoding", "-display", "-geometry", "-name", "-use", "-visual", "-colormap"],
+        ..Grammar::new(&["wish"])
+    },
+    Grammar {
+        flags: &["--auto-compile", "--no-auto-compile", "--debug", "--no-debug", "-q"],
+        // `\` is the meta switch a `#!` line gives guile before the script.
+        script: &["-s", "\\"],
+        ..Grammar::new(&["guile"])
+    },
+    Grammar {
+        flags: &["-q", "--quiet", "--project"],
+        valued: &["-t", "--threads"],
+        attached: &["--project=", "--startup-file=", "--color=", "--history-file=", "--banner=", "-O", "--optimize="],
+        ..Grammar::new(&["julia"])
+    },
+    Grammar {
+        flags: &[
+            "--vanilla",
+            "--verbose",
+            "--slave",
+            "--no-echo",
+            "--quiet",
+            "--silent",
+            "--no-environ",
+            "--no-site-file",
+            "--no-init-file",
+            "--no-restore",
+            "--no-save",
+        ],
+        attached: &["--default-packages="],
+        ..Grammar::new(&["Rscript"])
+    },
+    Grammar { commands: &["run"], operand: path_like, ..Grammar::new(&["dart"]) },
+    Grammar {
+        flags: &["--debug", "--server", "--desktop"],
+        attached: &["--debug=", "--gc=", "--runtime=", "--optimize="],
+        ..Grammar::new(&["mono"])
+    },
+    Grammar { commands: &["exec"], operand: path_like, ..Grammar::new(&["dotnet"]) },
+    // Options omitted conservatively: Chromium flags can take separate values.
+    Grammar::new(&["electron"]),
+    SHELL,
+    Grammar {
+        flags: &["-l", "--login", "-P", "--private", "-N", "--no-config", "-n", "--no-execute"],
+        ..Grammar::new(&["fish"])
+    },
+    Grammar::new(&["wine", "wine-preloader", "wine64-preloader", "ld-linux-x86-64.so", "ld-linux-aarch64.so"]),
+];
+
+/// Strips trailing version characters from an executable name (e.g. `python3.12` -> `python`).
+fn unversioned(name: &std::ffi::OsStr) -> &str {
+    name.to_str()
+        .unwrap_or_default()
+        .trim_end_matches(|letter: char| letter.is_ascii_digit() || letter == '.' || letter == '-')
+}
+
+/// Classifies `exe` from its `/proc/<pid>/cmdline` and `cwd`.
+fn runs(exe: &std::path::Path, cmdline: &[u8], cwd: Option<&std::path::Path>) -> Runs {
+    use std::os::unix::ffi::OsStrExt;
+    let name = exe.file_name().map(unversioned).unwrap_or_default();
+    let args: Vec<_> = cmdline.split(|&byte| byte == 0).skip(1).map(std::ffi::OsStr::from_bytes).collect();
+    let args = args.strip_suffix(&[std::ffi::OsStr::new("")]).unwrap_or(&args);
+    let resolve = |operand: &std::ffi::OsStr| {
+        let operand = std::path::Path::new(operand);
+        let full = if operand.is_absolute() { operand.to_path_buf() } else { cwd?.join(operand) };
+        std::fs::canonicalize(full).ok()
+    };
+    if let Some(grammar) = INTERPRETERS.iter().find(|grammar| grammar.names.contains(&name)) {
+        let script = grammar
+            .operand(args.iter().copied())
+            .and_then(resolve)
+            .filter(|script| std::fs::metadata(script).is_ok_and(|metadata| metadata.is_file() || metadata.is_dir()));
+        return script.map_or(Runs::Unknown, Runs::Script);
+    }
+    if !name.is_empty() {
+        // Kernel passes at most 1 `#!` arg; allow up to 2 for `env -S`.
+        for (index, operand) in args.iter().enumerate().take(3) {
+            let Some(script) = resolve(operand) else { continue };
+            let started = |(program, options): (String, Vec<String>)| {
+                program == name
+                    && options.len() == index
+                    && options.iter().zip(args).all(|(option, arg)| std::ffi::OsStr::new(option) == *arg)
+            };
+            if shebang(&script).is_some_and(started) {
+                return Runs::Script(script);
+            }
+        }
+    }
+    Runs::Itself
+}
+
+/// Parses a regular file's `#!` interpreter (unversioned) and preceding options.
+fn shebang(script: &std::path::Path) -> Option<(String, Vec<String>)> {
+    use std::{
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let before = std::fs::metadata(script).ok().filter(std::fs::Metadata::is_file)?;
+    // Guard against a FIFO or device swap between stat and read.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+        .open(script)
+        .ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
+        return None;
+    }
+    let mut head = [0; 256];
+    let read = file.read(&mut head).ok()?;
+    let line = head[..read].strip_prefix(b"#!")?;
+    // Reject `#!` lines exceeding the 256-byte kernel limit.
+    let line = &line[..line.iter().position(|&byte| byte == b'\n')?];
+    let line = std::str::from_utf8(line).ok()?.trim_matches([' ', '\t']);
+    let (interpreter, argument) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+    let argument = argument.trim_matches([' ', '\t']);
+    let base = |word: &str| unversioned(std::path::Path::new(word).file_name().unwrap_or_default()).to_owned();
+    if base(interpreter) != "env" {
+        let options = if argument.is_empty() { Vec::new() } else { vec![argument.to_owned()] };
+        return Some((base(interpreter), options));
+    }
+    // Conservative: reject other `env` flags and `-S` quoting/expansion.
+    let mut words = argument.split_whitespace();
+    let first = words.next()?;
+    let program = if first == "-S" {
+        words.next()?
+    } else if let Some(program) = first.strip_prefix("-S") {
+        program
+    } else {
+        if first.starts_with('-') || words.next().is_some() {
+            return None;
+        }
+        first
+    };
+    let options: Vec<String> = words.map(str::to_owned).collect();
+    if program.starts_with('-')
+        || std::iter::once(program)
+            .chain(options.iter().map(String::as_str))
+            .any(|word| word.contains(['"', '\'', '\\', '$']))
+    {
+        return None;
+    }
+    Some((base(program), options))
 }
 
 async fn caller_pid(connection: &zbus::Connection, session: &str) -> Option<u32> {
@@ -206,12 +526,12 @@ fn command_path(cmdline: &[u8], search: Option<&std::ffi::OsStr>) -> Option<Path
     found.filter(|path| path.is_file()).map(|path| std::fs::canonicalize(&path).unwrap_or(path))
 }
 
-fn restore_data(path: &str) -> Option<OwnedValue> {
-    OwnedValue::try_from(Value::from((VENDOR, RESTORE_VERSION, Value::new(path)))).ok()
+fn restore_data(key: &str) -> Option<OwnedValue> {
+    OwnedValue::try_from(Value::from((VENDOR, RESTORE_VERSION, Value::new(key)))).ok()
 }
 
-/// Whether restore data, `(suv)`, is ours and for `path`.
-fn restores(data: &Value<'_>, path: &str) -> bool {
+/// Returns `true` if portal restore_data `(suv)` matches our vendor, version, and `key`.
+fn restores(data: &Value<'_>, key: &str) -> bool {
     let Value::Structure(structure) = data else {
         return false;
     };
@@ -219,7 +539,7 @@ fn restores(data: &Value<'_>, path: &str) -> bool {
         [Value::Str(vendor), Value::U32(version), Value::Value(stored)] => {
             vendor.as_str() == VENDOR
                 && *version == RESTORE_VERSION
-                && matches!(&**stored, Value::Str(stored) if stored.as_str() == path)
+                && matches!(&**stored, Value::Str(stored) if stored.as_str() == key)
         }
         _ => false,
     }
@@ -300,8 +620,9 @@ impl RemoteDesktop {
         };
         session.types = number(&options, "types").unwrap_or(KEYBOARD);
         session.persist = number(&options, "persist_mode").unwrap_or(0).min(2);
-        let path = session.program.path.as_ref().and_then(|path| path.to_str());
-        session.restored = path.zip(options.get("restore_data")).is_some_and(|(path, data)| restores(data, path));
+        let key = session.program.key();
+        session.restored =
+            key.as_deref().zip(options.get("restore_data")).is_some_and(|(key, data)| restores(data, key));
         (SUCCESS, Results::new())
     }
 
@@ -315,17 +636,22 @@ impl RemoteDesktop {
         #[zbus(object_server)] server: &ObjectServer,
     ) -> (u32, Results) {
         let found = self.shared.sessions().get(session_handle.as_str()).map(|session| {
-            let path = session.program.path.as_ref().and_then(|path| path.to_str()).map(str::to_owned);
-            (session.program.clone(), path, session.types & KEYBOARD != 0, session.persist, session.restored)
+            (
+                session.program.clone(),
+                session.program.key(),
+                session.types & KEYBOARD != 0,
+                session.persist,
+                session.restored,
+            )
         });
-        let Some((program, path, keyboard, persist, restored)) = found else {
+        let Some((program, key, keyboard, persist, restored)) = found else {
             return (ENDED, Results::new());
         };
         if !keyboard {
             return (ENDED, Results::new());
         }
-        // Without its path the program cannot be recognised next time.
-        let persist = if path.is_some() { persist } else { 0 };
+        // Cannot persist approval without a stable key.
+        let persist = if key.is_some() { persist } else { 0 };
         let answer = if restored { Some(Answer::Remember) } else { self.ask(&handle, program, persist, server).await };
         match answer {
             Some(Answer::Allow | Answer::Remember) => {}
@@ -340,7 +666,7 @@ impl RemoteDesktop {
             Results::from([("devices".into(), OwnedValue::from(KEYBOARD)), ("clipboard_enabled".into(), false.into())]);
         if answer == Some(Answer::Remember)
             && persist > 0
-            && let Some(data) = path.as_deref().and_then(restore_data)
+            && let Some(data) = key.as_deref().and_then(restore_data)
         {
             results.insert("restore_data".into(), data);
             results.insert("persist_mode".into(), OwnedValue::from(persist));
@@ -435,8 +761,25 @@ struct Question {
 /// Programs always allowed to type, kept across sessions.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct AlwaysFile {
+    /// Format version (`0` before [`ALWAYS_VERSION`]).
+    #[serde(default)]
+    version: u32,
     #[serde(default)]
     always: Vec<String>,
+}
+
+/// Version where unsandboxed entries switched to [`Program::key`] (including script paths).
+/// Older files may contain bare interpreter paths or migrated app-ID approvals.
+const ALWAYS_VERSION: u32 = 2;
+
+/// Parses `typing.toml`. For versions older than [`ALWAYS_VERSION`], drops
+/// path-based entries (forcing a one-time re-prompt) while keeping sandboxed app IDs.
+fn read_always(text: &str) -> Vec<String> {
+    let file = toml::from_str::<AlwaysFile>(text).unwrap_or_default();
+    if file.version >= ALWAYS_VERSION {
+        return file.always;
+    }
+    file.always.into_iter().filter(|key| !key.starts_with('/')).collect()
 }
 
 fn always_path() -> PathBuf {
@@ -448,10 +791,7 @@ fn always_path() -> PathBuf {
 
 impl Typing {
     fn always(&mut self) -> &mut Vec<String> {
-        self.always.get_or_insert_with(|| {
-            let text = std::fs::read_to_string(always_path()).unwrap_or_default();
-            toml::from_str::<AlwaysFile>(&text).map(|file| file.always).unwrap_or_default()
-        })
+        self.always.get_or_insert_with(|| read_always(&std::fs::read_to_string(always_path()).unwrap_or_default()))
     }
 
     fn allow_always(&mut self, program: String) {
@@ -460,7 +800,7 @@ impl Typing {
             return;
         }
         always.push(program);
-        let file = AlwaysFile { always: always.clone() };
+        let file = AlwaysFile { version: ALWAYS_VERSION, always: always.clone() };
         let path = always_path();
         let written = toml::to_string(&file).map_err(|err| err.to_string()).and_then(|text| {
             if let Some(dir) = path.parent() {
@@ -532,12 +872,9 @@ impl Tileception {
             return;
         }
         let key = program.key();
-        let keys = program.keys();
-        if self.typing.always().iter().any(|always| keys.contains(always)) {
-            // Under the name it is known by now, if it was allowed under another.
-            if let Some(key) = &key {
-                self.typing.allow_always(key.clone());
-            }
+        if let Some(key) = &key
+            && self.typing.always().contains(key)
+        {
             let _ = reply.try_send(if persist > 0 { Answer::Remember } else { Answer::Allow });
             return;
         }
@@ -704,24 +1041,102 @@ mod tests {
 
     #[test]
     fn programs_are_known_by_app_id_or_path() {
-        let keepassxc = Program { app_id: String::new(), path: Some("/usr/bin/keepassxc".into()), sandboxed: false };
+        let native = |app_id: &str, path: Option<&str>| Program {
+            app_id: app_id.into(),
+            path: path.map(PathBuf::from),
+            runs: Runs::Itself,
+            sandboxed: false,
+        };
+        let keepassxc = native("", Some("/usr/bin/keepassxc"));
         assert_eq!(keepassxc.key().as_deref(), Some("/usr/bin/keepassxc"));
         let flatpak = Program {
             app_id: "org.keepassxc.KeePassXC".into(),
             path: Some("/app/bin/keepassxc".into()),
+            runs: Runs::Itself,
             sandboxed: true,
         };
         assert_eq!(flatpak.key().as_deref(), Some("org.keepassxc.KeePassXC"));
-        assert_eq!(flatpak.keys(), ["org.keepassxc.KeePassXC"]);
-        assert_eq!(Program { app_id: String::new(), path: None, sandboxed: false }.key(), None);
-        // Started from a scope, so with an app ID that depends on how.
-        let scoped = Program { app_id: "sleep".into(), path: Some("/usr/bin/keepassxc".into()), sandboxed: false };
-        assert_eq!(scoped.key().as_deref(), Some("/usr/bin/keepassxc"));
-        assert_eq!(scoped.keys(), ["/usr/bin/keepassxc", "sleep"]);
-        let unknown = Program { app_id: "org.chromium.Chromium".into(), path: None, sandboxed: false };
-        assert_eq!(unknown.key().as_deref(), Some("org.chromium.Chromium"));
-        let file: AlwaysFile = toml::from_str("always = [\"/usr/bin/keepassxc\"]").unwrap();
-        assert_eq!(file.always, ["/usr/bin/keepassxc"]);
+        assert_eq!(native("", None).key(), None);
+        // Unsandboxed app with a scope-derived app ID uses its executable path.
+        let scoped = native("sleep", Some("/usr/bin/keepassxc"));
+        assert_eq!(scoped.key(), keepassxc.key());
+        // Unsandboxed app ID without a path yields no key.
+        assert_eq!(native("org.chromium.Chromium", None).key(), None);
+    }
+
+    #[test]
+    fn apps_sharing_an_interpreter_are_kept_apart() {
+        let python = |app_id: &str, runs| Program {
+            app_id: app_id.into(),
+            path: Some("/usr/bin/python3.12".into()),
+            runs,
+            sandboxed: false,
+        };
+        let first = python("org.example.First", Runs::Script("/usr/bin/first".into()));
+        let second = python("org.example.Second", Runs::Script("/usr/bin/second".into()));
+        assert_eq!(first.key().as_deref(), Some("/usr/bin/python3.12 /usr/bin/first"));
+        assert_ne!(first.key(), second.key());
+        // Launch method (different app_id) does not change the key.
+        assert_eq!(python("foot", Runs::Script("/usr/bin/first".into())).key(), first.key());
+        assert_eq!(python("org.example.First", Runs::Unknown).key(), None);
+
+        // Approving one script does not approve another or the bare interpreter.
+        let mut typing = Typing { always: Some(vec![first.key().unwrap()]), ..Default::default() };
+        assert!(typing.always().contains(&first.key().unwrap()));
+        assert!(!typing.always().contains(&second.key().unwrap()));
+        assert!(!typing.always().iter().any(|always| always == "/usr/bin/python3.12"));
+    }
+
+    #[test]
+    fn interpreters_are_told_from_their_command_line() {
+        let dir = std::env::temp_dir().join(format!("tileception-runs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let script = dir.join("first");
+        std::fs::write(&script, "#!/usr/bin/env python3\nprint()\n").unwrap();
+        let tool = dir.join("tool");
+        std::fs::write(&tool, "#!/usr/bin/gawk -f\n").unwrap();
+        let text = dir.join("notes.sh");
+        std::fs::write(&text, "#!/bin/sh\n").unwrap();
+        let python = std::path::Path::new("/usr/bin/python3.12");
+        let line = |words: &[&str]| words.join("\0").into_bytes();
+        let first = format!("{}", script.display());
+
+        // Resolved script path (absolute, relative with flags, and after '--').
+        assert_eq!(
+            runs(python, &line(&["/usr/bin/python3", &first, "--minimized"]), None),
+            Runs::Script(script.clone())
+        );
+        assert_eq!(runs(python, &line(&["python3", "-s", "first"]), Some(&dir)), Runs::Script(script.clone()));
+        assert_eq!(runs(python, &line(&["python3", "--", "first"]), Some(&dir)), Runs::Script(script.clone()));
+        // Module, inline code, missing cwd, or no script -> Unknown.
+        assert_eq!(runs(python, &line(&["python3", "-m", "first"]), Some(&dir)), Runs::Unknown);
+        assert_eq!(runs(python, &line(&["python3", "-c", "print()"]), None), Runs::Unknown);
+        assert_eq!(runs(python, &line(&["python3", "first"]), None), Runs::Unknown);
+        assert_eq!(runs(python, &line(&["python3"]), None), Runs::Unknown);
+        assert_eq!(runs(std::path::Path::new("/usr/bin/bash"), &line(&["sh", "-c", "x"]), None), Runs::Unknown);
+        // Unlisted interpreter detected via shebang.
+        let gawk = std::path::Path::new("/usr/bin/gawk");
+        let started = format!("{}", tool.display());
+        assert_eq!(runs(gawk, &line(&["/usr/bin/gawk", "-f", &started]), None), Runs::Script(tool.clone()));
+        // Non-interpreter opening a script file stays Runs::Itself.
+        let editor = std::path::Path::new("/usr/bin/mousepad");
+        let opened = format!("{}", text.display());
+        assert_eq!(runs(editor, &line(&["mousepad", &opened]), None), Runs::Itself);
+        assert_eq!(runs(std::path::Path::new("/usr/bin/keepassxc"), &line(&["keepassxc"]), None), Runs::Itself);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn older_typing_files_drop_paths() {
+        let old = "always = [\"/usr/bin/python3.12\", \"/usr/bin/keepassxc\", \"org.keepassxc.KeePassXC\"]";
+        assert_eq!(read_always(old), ["org.keepassxc.KeePassXC"]);
+        let current = "version = 2\nalways = [\"/usr/bin/keepassxc\", \"org.keepassxc.KeePassXC\"]";
+        assert_eq!(read_always(current), ["/usr/bin/keepassxc", "org.keepassxc.KeePassXC"]);
+        let written =
+            toml::to_string(&AlwaysFile { version: ALWAYS_VERSION, always: vec!["/usr/bin/keepassxc".into()] });
+        assert_eq!(read_always(&written.unwrap()), ["/usr/bin/keepassxc"]);
+        assert!(read_always("").is_empty());
     }
 
     #[test]

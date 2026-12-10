@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::frame_timing::FrameDone;
-use crate::{Tileception, cursor::Cursors, mirror::Mirror};
+use crate::{Tileception, mirror::Mirror};
 use smithay::{
     backend::{
         allocator::{
@@ -98,8 +98,6 @@ const STILL_POLL: Duration = Duration::from_millis(100);
 pub struct Udev {
     pub session: LibSeatSession,
     pub renderer: GlesRenderer,
-    /// The pointer, loaded for each screen scale in use.
-    pub cursors: Cursors,
     gpus: Vec<Gpu>,
     render_pending: bool,
     /// The timer that looks again for changes while frames come out empty.
@@ -476,7 +474,6 @@ pub fn init(
     state.udev = Some(Box::new(Udev {
         session: session.clone(),
         renderer,
-        cursors: Cursors::default(),
         gpus,
         render_pending: false,
         poll: None,
@@ -1152,11 +1149,8 @@ impl Tileception {
                         state.process_captures(&mut udev.renderer, Some(&scene));
                         state.draw_for_mirrors(&mut udev.renderer, &scene);
                         let renderer = gpu.renderer.as_mut().unwrap_or(&mut udev.renderer);
-                        let mut elements = if state.is_active_output() {
-                            state.cursor_elements(renderer, &mut udev.cursors)
-                        } else {
-                            Vec::new()
-                        };
+                        let mut elements =
+                            if state.is_active_output() { state.drawn_pointer(renderer) } else { Vec::new() };
                         let elements = if let Some(secondary) = gpu.renderer.as_mut() {
                             let size = state.output_pixels();
                             // The pointer is drawn by the secondary GPU itself, so

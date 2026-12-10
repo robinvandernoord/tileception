@@ -486,8 +486,18 @@ impl Tileception {
         }
     }
 
+    /// Whether the notification is still active. The history keeps closed
+    /// notifications, whose apps no longer listen for actions under the
+    /// freedesktop notification spec.
+    fn notification_live(&self, notification: &Notification) -> bool {
+        self.notifications.active.contains_key(&notification.id)
+    }
+
     /// What a click on the card does: its default action, if it has one.
     fn open_notification(&mut self, notification: &Notification) {
+        if !self.notification_live(notification) {
+            return;
+        }
         if notification.default_action {
             self.press_notification_button(notification, "default");
         } else if let Some((key, _)) = notification.actions.first() {
@@ -959,7 +969,8 @@ impl Tileception {
         };
         let body = Rect::new(text_x, summary.bottom() + 2.0, text_w, body_h);
         cursor = body.bottom().max(icon.map_or(0.0, |icon_rect| icon_rect.bottom()));
-        let count = if locked.is_some() { 0 } else { notification.actions.len() };
+        let count =
+            if locked.is_some() || !self.notification_live(&notification) { 0 } else { notification.actions.len() };
         let actions = if count > 0 {
             let top = cursor + 12.0;
             let gap = 8.0;
@@ -1072,6 +1083,7 @@ impl Tileception {
                 }
             }
             if notification.default_action
+                && self.notification_live(notification)
                 && card.rect.contains(point)
                 && kind == NotificationKind::Service
                 && card.close.is_some()
@@ -1427,56 +1439,11 @@ impl Tileception {
             );
         }
         for (index, (action, (_, label))) in card.actions.iter().zip(&notification.actions).enumerate() {
-            let hover = action.contains(pointer);
-            let primary = index == 0;
-            if primary {
-                let alpha = if hover { 0.32 } else { 0.2 };
-                painter.shape(
-                    *action,
-                    Shape {
-                        radius: theme.radius,
-                        fill: (theme.accent.alpha(alpha), theme.accent.alpha(alpha * 0.6)),
-                        border_width: 1.0,
-                        border: theme.accent.alpha(0.5),
-                        ..Default::default()
-                    },
-                );
-            } else {
-                let fill = if hover { theme.surface_raised.mix(theme.border, 0.5) } else { theme.surface_raised };
-                painter.shape(
-                    *action,
-                    Shape { border_width: 1.0, border: theme.border, ..Shape::filled(fill, theme.radius) },
-                );
-            }
-            let colour = if primary {
-                theme.accent
-            } else if hover {
-                theme.text
-            } else {
-                theme.text.alpha(0.85)
-            };
             // With the keyboard: a ring on the chosen button, and numbers.
-            let label = if answering {
-                if self.notifications.answering.is_some_and(|(_, chosen)| chosen == index) {
-                    let ring = Rect::new(action.x - 3.0, action.y - 3.0, action.w + 6.0, action.h + 6.0);
-                    painter.shape(
-                        ring,
-                        Shape {
-                            border_width: 2.0,
-                            border: theme.accent,
-                            ..Shape::filled(crate::theme::Colour::TRANSPARENT, theme.radius + 3.0)
-                        },
-                    );
-                }
-                if index < 9 { format!("{}  {label}", index + 1) } else { label.clone() }
-            } else {
-                label.clone()
-            };
-            painter.text(
-                &label,
-                action.inset(6.0),
-                Style::new(theme.font_size * 0.92, colour).bold().align(Align::Centre),
-            );
+            let chosen = answering && self.notifications.answering.is_some_and(|(_, chosen)| chosen == index);
+            let label = if answering && index < 9 { format!("{}  {label}", index + 1) } else { label.clone() };
+            let look = if index == 0 { Look::Primary } else { Look::Plain };
+            painter.button(*action, Button::new(&label, look).focused(chosen), action.contains(pointer));
         }
 
         // How long the popup has left, as a thin bar along the bottom.

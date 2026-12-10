@@ -222,9 +222,8 @@ pub struct Tileception {
     /// Set in `--greeter` mode.
     pub greeter: Option<Box<crate::greeter::Greeter>>,
     pub pending_captures: Vec<crate::capture::PendingCapture>,
-    /// The pointer image for captures that ask for it, for each scale, loaded
-    /// on first use.
-    pub capture_cursors: crate::cursor::Cursors,
+    /// Lazily loaded cursor cache per output scale, shared by rendering, mirrors, and captures.
+    pub cursors: crate::cursor::Cursors,
     pub theme: crate::theme::Theme,
     pub text: std::cell::RefCell<crate::text::Text>,
     pub shapes: std::cell::OnceCell<crate::shapes::Shapes>,
@@ -469,7 +468,7 @@ impl Tileception {
             pending_captures: Vec::new(),
             image_copy: Default::default(),
             sharing: Default::default(),
-            capture_cursors: Default::default(),
+            cursors: Default::default(),
             theme,
             text: Default::default(),
             shapes: Default::default(),
