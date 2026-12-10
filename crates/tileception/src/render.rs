@@ -785,7 +785,7 @@ impl Tileception {
         // Enlarged with the area while one is presented.
         let pos = self.zoom_pointer();
         let scale = self.scale;
-        let cursor = cursors.for_scale(scale);
+        let cursor = cursors.for_scale(scale, &self.screen_scales());
         // Grown by shaking the mouse, or bursting.
         if let Some(elements) = self.shaken_pointer(renderer, cursor, pos) {
             return elements;
