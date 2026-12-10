@@ -4,8 +4,10 @@
 //! Actions come in three families, each opened by tapping a modifier during
 //! a drag: Shift converts, Ctrl offers tools, Alt offers file actions. The
 //! catalog lists every action Tileception means to offer, filtered by what
-//! is dragged: the kind of file, and how many. Most are not built yet and
-//! say so; choosing one does nothing.
+//! is dragged: the kind of file, and how many. Most run a helper program in
+//! the background (see `file_jobs.rs`). One whose helper is not installed,
+//! or that needs an editor Tileception does not have, says so; choosing it
+//! does nothing.
 //!
 //! The reel only talks to an [`ActionProvider`], so another provider (an
 //! external converter with its own catalog) can replace [`LocalProvider`]
@@ -14,6 +16,8 @@
 //! and launch helpers.
 
 use std::path::{Path, PathBuf};
+
+use crate::file_jobs::{Caps, Job, Naming, Recipe, extension};
 
 /// The three groups of actions, in the order the wheel goes through them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,20 +100,6 @@ impl Kind {
     }
 }
 
-/// A file's extension in lower case, with common spellings made one.
-fn extension(path: &Path) -> String {
-    let extension = path.extension().map(|extension| extension.to_string_lossy().to_ascii_lowercase());
-    match extension.as_deref() {
-        Some("jpeg") => "jpg".into(),
-        Some("tif") => "tiff".into(),
-        Some("htm") => "html".into(),
-        Some("aif") => "aiff".into(),
-        Some("markdown") => "md".into(),
-        Some(other) => other.into(),
-        None => String::new(),
-    }
-}
-
 /// The dragged files, in the order the program listed them.
 #[derive(Debug, Clone)]
 pub struct Selection {
@@ -118,8 +108,10 @@ pub struct Selection {
 }
 
 impl Selection {
-    /// Looks at each path on disk; call it off the main thread.
+    /// Looks at each path on disk, and at which helper programs are
+    /// installed, so the catalog is quick to list; call it off the main thread.
     pub fn new(paths: Vec<PathBuf>) -> Selection {
+        Caps::current();
         let kinds = paths.iter().map(|path| Kind::from_path(path, path.is_dir())).collect();
         Selection { paths, kinds }
     }
@@ -162,30 +154,20 @@ impl Selection {
     fn all_have(&self, wanted: &str) -> bool {
         !self.paths.is_empty() && self.paths.iter().all(|path| extension(path) == wanted)
     }
-
-    fn stem(&self) -> String {
-        let Some(first) = self.paths.first() else { return String::new() };
-        let name = display_name(first);
-        for ending in [".tar.gz", ".tar.bz2", ".tar.xz"] {
-            if let Some(stem) = name.strip_suffix(ending) {
-                return stem.into();
-            }
-        }
-        first.file_stem().map_or(name, |stem| stem.to_string_lossy().into_owned())
-    }
 }
 
 fn display_name(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
 }
 
-/// Whether choosing an entry does something yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether choosing an entry does something.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     Ready,
-    /// Listed so the catalog is complete, but not built: choosing it does
-    /// nothing, and the drop is called off.
-    NotYet,
+    /// Listed so the catalog is complete, but it cannot run here: a helper
+    /// program is missing, or the action is not built. Says which, in a few
+    /// words. Choosing it does nothing, and the drop is called off.
+    Unavailable(String),
 }
 
 /// One action, worked out for the dragged files.
@@ -208,6 +190,9 @@ pub struct Entry {
     /// Whether `outcome` names a file or folder that would be made, rather
     /// than saying what happens.
     pub makes: bool,
+    /// How the result is made, for actions that run a job.
+    recipe: Option<Recipe>,
+    naming: Naming,
 }
 
 /// What the compositor should do to carry out a chosen action.
@@ -215,12 +200,18 @@ pub struct Entry {
 pub enum Effect {
     /// Put this text on the clipboard.
     CopyText(String),
+    /// Put these files on the clipboard, to paste in a file manager.
+    CopyFiles(Vec<PathBuf>),
     /// Open the configured terminal in this folder.
     OpenTerminal(PathBuf),
     /// Show these files in the file manager; without one that answers,
     /// open the folder instead.
     Reveal { uris: Vec<String>, folder: PathBuf },
-    /// Nothing at all: the action is not available yet.
+    /// Ask for a folder, starting in this one, and move the files there.
+    MoveTo { files: Vec<PathBuf>, from: Option<PathBuf> },
+    /// Run this in the background (see `file_jobs.rs`).
+    Run(Job),
+    /// Nothing at all: the action is not available.
     Nothing,
 }
 
@@ -239,12 +230,13 @@ pub fn provider() -> &'static dyn ActionProvider {
     &LocalProvider
 }
 
-/// The built-in provider: the full catalog, with copying paths, revealing
-/// files and opening a terminal working, and everything else not yet.
+/// The built-in provider: the catalog, carried out with the helper programs
+/// this machine has (see `file_jobs.rs`). What needs a helper that is not
+/// installed, or an editor Tileception does not have, is listed with why.
 pub struct LocalProvider;
 
-impl ActionProvider for LocalProvider {
-    fn actions(&self, selection: &Selection, family: Family) -> Vec<Entry> {
+impl LocalProvider {
+    fn entries(selection: &Selection, family: Family, caps: &Caps) -> Vec<Entry> {
         if selection.count() == 0 {
             return Vec::new();
         }
@@ -256,12 +248,29 @@ impl ActionProvider for LocalProvider {
         specs
             .into_iter()
             .filter(|spec| selection.count() >= spec.min_count)
-            .map(|spec| spec.entry(selection, family))
+            .map(|spec| spec.entry(selection, family, caps))
             .collect()
+    }
+}
+
+impl ActionProvider for LocalProvider {
+    fn actions(&self, selection: &Selection, family: Family) -> Vec<Entry> {
+        LocalProvider::entries(selection, family, &Caps::current())
     }
 
     fn run(&self, selection: &Selection, entry: &Entry) -> Effect {
-        if entry.status != Status::Ready || entry.family != Family::Actions {
+        if entry.status != Status::Ready {
+            return Effect::Nothing;
+        }
+        if let Some(recipe) = &entry.recipe {
+            return Effect::Run(Job {
+                recipe: recipe.clone(),
+                naming: entry.naming,
+                inputs: selection.paths.clone(),
+                label: entry.label.clone(),
+            });
+        }
+        if entry.family != Family::Actions {
             return Effect::Nothing;
         }
         match entry.key {
@@ -278,23 +287,29 @@ impl ActionProvider for LocalProvider {
                 },
                 None => Effect::Nothing,
             },
+            "copy_files" => Effect::CopyFiles(selection.paths.clone()),
+            "move" => Effect::MoveTo {
+                files: selection.paths.clone(),
+                from: selection.paths.first().and_then(|path| path.parent()).map(Path::to_path_buf),
+            },
             _ => Effect::Nothing,
         }
     }
 }
 
-/// What an action makes, for its preview.
-#[derive(Clone, Copy)]
-enum Output {
-    /// A file in another format, beside the original.
-    Format(&'static str),
-    /// A changed copy with a word added to its name, maybe in a new format.
-    Copy(&'static str, Option<&'static str>),
-    /// A folder of results.
-    Folder(&'static str),
-    /// A fixed description of what happens.
-    Says(&'static str),
+/// How an entry is carried out.
+enum How {
+    /// By the compositor itself (see [`ActionProvider::run`]).
+    Builtin,
+    Make(Recipe),
+    /// Not at all, and why.
+    No(&'static str),
 }
+
+const NEEDS_EDITOR: &str = "Needs an editor, which is not built yet";
+const NEEDS_PASSWORD: &str = "Needs a password prompt, which is not built yet";
+const NO_WRITER: &str = "No Linux program writes this format";
+const NOT_BUILT: &str = "Not built yet";
 
 struct Spec {
     key: &'static str,
@@ -302,36 +317,46 @@ struct Spec {
     short: &'static str,
     tag: Option<&'static str>,
     icon: &'static str,
-    status: Status,
-    output: Output,
+    how: How,
+    naming: Naming,
     /// Items needed at least, for actions that combine several.
     min_count: usize,
 }
 
 impl Spec {
-    fn entry(self, selection: &Selection, family: Family) -> Entry {
+    fn entry(self, selection: &Selection, family: Family, caps: &Caps) -> Entry {
         let several = selection.count() > 1;
-        let outcome = match self.output {
-            Output::Format(extension) if several => format!("{} as .{extension}", selection.subject()),
-            Output::Format(extension) => format!("{}.{extension}", selection.stem()),
-            Output::Copy(word, extension) if several => {
+        let first = selection.paths.first().map_or(Path::new(""), PathBuf::as_path);
+        // One result from everything, or one for each.
+        let combines = matches!(
+            self.how,
+            How::Make(Recipe::Pack(_) | Recipe::ImagesToPdf | Recipe::Collage | Recipe::PdfMerge | Recipe::Join)
+        );
+        let outcome = match self.naming {
+            Naming::Says(text) => text.into(),
+            Naming::Format(extension) if combines && several => format!("Archive.{extension}"),
+            naming if combines || !several => {
+                let name = naming.name(first);
+                if matches!(naming, Naming::Folder(_)) { format!("{name}/") } else { name }
+            }
+            Naming::Format(extension) => format!("{} as .{extension}", selection.subject()),
+            Naming::Copy(word, extension) => {
                 format!(
                     "{} {word}{}",
                     selection.subject(),
-                    extension.map(|ext| format!(" as .{ext}")).unwrap_or_default()
+                    extension.map(|extension| format!(" as .{extension}")).unwrap_or_default()
                 )
             }
-            Output::Copy(word, extension) => {
-                let first = selection.paths.first().map(|path| extension_of_name(path)).unwrap_or_default();
-                let extension = extension.map_or(first, String::from);
-                if extension.is_empty() {
-                    format!("{} {word}", selection.stem())
-                } else {
-                    format!("{} {word}.{extension}", selection.stem())
-                }
+            Naming::Folder(word) => format!("A “{word}” folder for each of {}", selection.subject()),
+        };
+        let (status, recipe) = match self.how {
+            How::Builtin => (Status::Ready, None),
+            How::No(why) => (Status::Unavailable(why.into()), None),
+            How::Make(recipe) => {
+                let status =
+                    recipe.missing(&selection.paths, self.naming, caps).map_or(Status::Ready, Status::Unavailable);
+                (status, Some(recipe))
             }
-            Output::Folder(word) => format!("{} {word}/", selection.stem()),
-            Output::Says(text) => text.into(),
         };
         Entry {
             key: self.key,
@@ -340,25 +365,30 @@ impl Spec {
             short: self.short.into(),
             tag: self.tag,
             icon: self.icon,
-            status: self.status,
+            status,
             outcome,
-            makes: !matches!(self.output, Output::Says(_)),
+            makes: !matches!(self.naming, Naming::Says(_)),
+            recipe,
+            naming: self.naming,
         }
     }
 }
 
-fn extension_of_name(path: &Path) -> String {
-    path.extension().map(|extension| extension.to_string_lossy().into_owned()).unwrap_or_default()
+/// A conversion to another format.
+fn convert_to(key: &'static str, label: &'static str, tag: &'static str, naming: Naming, how: How) -> Spec {
+    Spec { key, label, short: tag, tag: Some(tag), icon: icon::FILE, how, naming, min_count: 1 }
 }
 
-/// A conversion to another format, not built yet.
-fn convert_to(key: &'static str, label: &'static str, tag: &'static str, output: Output) -> Spec {
-    Spec { key, label, short: tag, tag: Some(tag), icon: icon::FILE, status: Status::NotYet, output, min_count: 1 }
-}
-
-/// A tool or action, not built yet.
-fn later(key: &'static str, label: &'static str, short: &'static str, icon: &'static str, output: Output) -> Spec {
-    Spec { key, label, short, tag: None, icon, status: Status::NotYet, output, min_count: 1 }
+/// A tool or action.
+fn tool(
+    key: &'static str,
+    label: &'static str,
+    short: &'static str,
+    icon: &'static str,
+    naming: Naming,
+    how: How,
+) -> Spec {
+    Spec { key, label, short, tag: None, icon, how, naming, min_count: 1 }
 }
 
 fn needs(mut spec: Spec, count: usize) -> Spec {
@@ -366,172 +396,626 @@ fn needs(mut spec: Spec, count: usize) -> Spec {
     spec
 }
 
+fn magick(args: &'static [&'static str]) -> How {
+    How::Make(Recipe::Magick(args))
+}
+
+fn ffmpeg(args: &'static [&'static str], encoders: &'static [&'static str]) -> How {
+    How::Make(Recipe::Ffmpeg { args, encoders })
+}
+
+fn office(filter: &'static str) -> How {
+    How::Make(Recipe::Office { filter, infilter: None })
+}
+
+const H264: [&str; 12] =
+    ["-c:v", "libx264", "-crf", "21", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k"];
+const GIF: [&str; 4] =
+    ["-vf", "fps=12,scale=480:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse", "-loop", "0"];
+
 /// Shift: other formats for what is dragged, leaving out the one it has.
 fn conversions(selection: &Selection) -> Vec<Spec> {
-    use Output::{Copy, Folder, Format};
-    let format = |key: &'static str, label: &'static str, tag: &'static str| convert_to(key, label, tag, Format(key));
+    use Naming::{Copy, Folder, Format};
+    let format = |key: &'static str, label: &'static str, tag: &'static str, how: How| {
+        convert_to(key, label, tag, Format(key), how)
+    };
+    let document = |key: &'static str, label: &'static str, tag: &'static str| {
+        convert_to(key, label, tag, Format(key), How::Make(Recipe::Document(key)))
+    };
+    let pdf_text = |key: &'static str, label: &'static str, tag: &'static str| {
+        convert_to(key, label, tag, Format(key), How::Make(Recipe::PdfText(key)))
+    };
+    let pages = |format: &'static str, dpi: u32| How::Make(Recipe::Pages { format, dpi });
     let mut list = match selection.kind() {
         Some(Kind::Image) => vec![
-            format("jpg", "JPEG", "JPG"),
-            format("png", "PNG", "PNG"),
-            format("webp", "WebP", "WEBP"),
-            format("heic", "HEIC", "HEIC"),
-            format("avif", "AVIF", "AVIF"),
-            format("tiff", "TIFF", "TIFF"),
-            format("bmp", "BMP", "BMP"),
-            format("gif", "GIF", "GIF"),
-            format("pdf", "PDF", "PDF"),
+            format("jpg", "JPEG", "JPG", magick(&["-background", "white", "-alpha", "remove", "-quality", "90"])),
+            format("png", "PNG", "PNG", magick(&[])),
+            format("webp", "WebP", "WEBP", magick(&["-quality", "85"])),
+            format("heic", "HEIC", "HEIC", magick(&[])),
+            format("avif", "AVIF", "AVIF", magick(&[])),
+            format("tiff", "TIFF", "TIFF", magick(&[])),
+            format("bmp", "BMP", "BMP", magick(&[])),
+            format("gif", "GIF", "GIF", magick(&[])),
+            format("pdf", "PDF", "PDF", magick(&[])),
         ],
         Some(Kind::Audio) => vec![
-            format("mp3", "MP3", "MP3"),
-            format("m4a", "M4A (AAC)", "M4A"),
-            format("wav", "WAV", "WAV"),
-            format("flac", "FLAC", "FLAC"),
-            format("ogg", "Ogg Vorbis", "OGG"),
-            format("opus", "Opus", "OPUS"),
-            format("aiff", "AIFF", "AIFF"),
-            format("wma", "WMA", "WMA"),
+            format("mp3", "MP3", "MP3", ffmpeg(&["-vn", "-c:a", "libmp3lame", "-q:a", "2"], &["libmp3lame"])),
+            format("m4a", "M4A (AAC)", "M4A", ffmpeg(&["-vn", "-c:a", "aac", "-b:a", "192k"], &["aac"])),
+            format("wav", "WAV", "WAV", ffmpeg(&["-vn"], &[])),
+            format("flac", "FLAC", "FLAC", ffmpeg(&["-vn", "-c:a", "flac"], &["flac"])),
+            format("ogg", "Ogg Vorbis", "OGG", ffmpeg(&["-vn", "-c:a", "libvorbis", "-q:a", "5"], &["libvorbis"])),
+            format("opus", "Opus", "OPUS", ffmpeg(&["-vn", "-c:a", "libopus", "-b:a", "128k"], &["libopus"])),
+            format("aiff", "AIFF", "AIFF", ffmpeg(&["-vn"], &[])),
+            format("wma", "WMA", "WMA", ffmpeg(&["-vn", "-c:a", "wmav2", "-b:a", "192k"], &["wmav2"])),
         ],
         Some(Kind::Video) => vec![
-            format("mp4", "MP4", "MP4"),
-            format("mov", "QuickTime", "MOV"),
-            format("mkv", "Matroska", "MKV"),
-            format("webm", "WebM", "WEBM"),
-            format("avi", "AVI", "AVI"),
-            format("wmv", "WMV", "WMV"),
-            convert_to("gif", "Animated GIF", "GIF", Format("gif")),
-            convert_to("mp3", "MP3 audio only", "MP3", Format("mp3")),
-            convert_to("m4a", "M4A audio only", "M4A", Format("m4a")),
+            format("mp4", "MP4", "MP4", ffmpeg(&H264, &["libx264", "aac"])),
+            format("mov", "QuickTime", "MOV", ffmpeg(&H264, &["libx264", "aac"])),
+            format("mkv", "Matroska", "MKV", ffmpeg(&H264, &["libx264", "aac"])),
+            format(
+                "webm",
+                "WebM",
+                "WEBM",
+                ffmpeg(
+                    &["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-c:a", "libopus"],
+                    &["libvpx-vp9", "libopus"],
+                ),
+            ),
+            format(
+                "avi",
+                "AVI",
+                "AVI",
+                ffmpeg(&["-c:v", "mpeg4", "-q:v", "4", "-c:a", "libmp3lame", "-q:a", "3"], &["mpeg4", "libmp3lame"]),
+            ),
+            format("wmv", "WMV", "WMV", ffmpeg(&["-c:v", "wmv2", "-q:v", "4", "-c:a", "wmav2"], &["wmv2", "wmav2"])),
+            format("gif", "Animated GIF", "GIF", ffmpeg(&GIF, &["gif"])),
+            format(
+                "mp3",
+                "MP3 audio only",
+                "MP3",
+                ffmpeg(&["-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", "2"], &["libmp3lame"]),
+            ),
+            format(
+                "m4a",
+                "M4A audio only",
+                "M4A",
+                ffmpeg(&["-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", "192k"], &["aac"]),
+            ),
         ],
         Some(Kind::Pdf) => vec![
-            convert_to("jpg", "Pages as JPEG, 300 DPI", "JPG", Folder("pages")),
-            convert_to("png", "Pages as PNG, 300 DPI", "PNG", Folder("pages")),
-            convert_to("pptx", "Slides, one per page", "PPTX", Format("pptx")),
-            format("txt", "Plain text", "TXT"),
-            format("md", "Markdown", "MD"),
-            format("rtf", "Rich text", "RTF"),
-            format("html", "Web page", "HTML"),
-            format("docx", "Word document", "DOCX"),
-            format("xlsx", "Spreadsheet", "XLSX"),
-            format("epub", "E-book", "EPUB"),
+            convert_to("jpg", "Pages as JPEG, 300 DPI", "JPG", Folder("pages"), pages("jpeg", 300)),
+            convert_to("png", "Pages as PNG, 300 DPI", "PNG", Folder("pages"), pages("png", 300)),
+            format(
+                "pptx",
+                "Slides, one per page",
+                "PPTX",
+                How::Make(Recipe::Office {
+                    filter: "pptx:Impress MS PowerPoint 2007 XML",
+                    infilter: Some("impress_pdf_import"),
+                }),
+            ),
+            pdf_text("txt", "Plain text", "TXT"),
+            pdf_text("md", "Markdown", "MD"),
+            pdf_text("rtf", "Rich text", "RTF"),
+            pdf_text("html", "Web page", "HTML"),
+            pdf_text("docx", "Word document", "DOCX"),
+            format("xlsx", "Spreadsheet", "XLSX", How::No("Needs table recognition, which is not built yet")),
+            pdf_text("epub", "E-book", "EPUB"),
         ],
         Some(Kind::Document) => vec![
-            format("pdf", "PDF", "PDF"),
-            format("docx", "Word document", "DOCX"),
-            format("odt", "OpenDocument text", "ODT"),
-            format("rtf", "Rich text", "RTF"),
-            format("txt", "Plain text", "TXT"),
-            format("md", "Markdown", "MD"),
-            format("html", "Web page", "HTML"),
-            format("epub", "E-book", "EPUB"),
-            convert_to("png", "Pages as PNG", "PNG", Folder("pages")),
-            format("pages", "Apple Pages", "PAGES"),
+            document("pdf", "PDF", "PDF"),
+            document("docx", "Word document", "DOCX"),
+            document("odt", "OpenDocument text", "ODT"),
+            document("rtf", "Rich text", "RTF"),
+            document("txt", "Plain text", "TXT"),
+            document("md", "Markdown", "MD"),
+            document("html", "Web page", "HTML"),
+            document("epub", "E-book", "EPUB"),
+            convert_to("png", "Pages as PNG", "PNG", Folder("pages"), pages("png", 150)),
+            format("pages", "Apple Pages", "PAGES", How::No(NO_WRITER)),
         ],
         Some(Kind::Slides) => vec![
-            format("pdf", "PDF", "PDF"),
-            format("pptx", "PowerPoint", "PPTX"),
-            format("odp", "OpenDocument slides", "ODP"),
-            convert_to("jpg", "Slides as JPEG", "JPG", Folder("slides")),
-            convert_to("png", "Slides as PNG", "PNG", Folder("slides")),
-            format("key", "Apple Keynote", "KEY"),
+            format("pdf", "PDF", "PDF", office("pdf:impress_pdf_Export")),
+            format("pptx", "PowerPoint", "PPTX", office("pptx:Impress MS PowerPoint 2007 XML")),
+            format("odp", "OpenDocument slides", "ODP", office("odp:impress8")),
+            convert_to("jpg", "Slides as JPEG", "JPG", Folder("slides"), pages("jpeg", 150)),
+            convert_to("png", "Slides as PNG", "PNG", Folder("slides"), pages("png", 150)),
+            format("key", "Apple Keynote", "KEY", How::No(NO_WRITER)),
         ],
         Some(Kind::Spreadsheet) => vec![
-            format("xlsx", "Excel workbook", "XLSX"),
-            format("ods", "OpenDocument spreadsheet", "ODS"),
-            format("csv", "Comma-separated values", "CSV"),
-            format("tsv", "Tab-separated values", "TSV"),
-            format("md", "Markdown table", "MD"),
-            format("html", "Web page", "HTML"),
-            format("json", "JSON", "JSON"),
-            format("pdf", "PDF", "PDF"),
-            format("numbers", "Apple Numbers", "NUMBERS"),
+            format("xlsx", "Excel workbook", "XLSX", office("xlsx:Calc MS Excel 2007 XML")),
+            format("ods", "OpenDocument spreadsheet", "ODS", office("ods:calc8")),
+            format(
+                "csv",
+                "Comma-separated values",
+                "CSV",
+                office("csv:Text - txt - csv (StarCalc):44,34,76,1,,0,false,true"),
+            ),
+            format("tsv", "Tab-separated values", "TSV", How::Make(Recipe::Sheet("tsv"))),
+            format("md", "Markdown table", "MD", How::Make(Recipe::Sheet("md"))),
+            format("html", "Web page", "HTML", office("html:HTML (StarCalc)")),
+            format("json", "JSON", "JSON", How::Make(Recipe::Sheet("json"))),
+            format("pdf", "PDF", "PDF", office("pdf:calc_pdf_Export")),
+            format("numbers", "Apple Numbers", "NUMBERS", How::No(NO_WRITER)),
         ],
         Some(Kind::Subtitles) => vec![
-            format("srt", "SubRip", "SRT"),
-            format("vtt", "WebVTT", "VTT"),
-            convert_to("txt", "Plain text, without timings", "TXT", Format("txt")),
+            format("srt", "SubRip", "SRT", ffmpeg(&[], &[])),
+            format("vtt", "WebVTT", "VTT", ffmpeg(&[], &[])),
+            format("txt", "Plain text, without timings", "TXT", How::Make(Recipe::SubtitleText)),
         ],
         Some(Kind::Archive) => vec![
-            convert_to("unpack", "Unpack into a folder", "DIR", Folder("unpacked")),
-            convert_to("zip", "Repack as ZIP", "ZIP", Copy("repacked", Some("zip"))),
-            convert_to("tar", "Repack as TAR", "TAR", Copy("repacked", Some("tar"))),
-            convert_to("gz", "Repack as TAR.GZ", "GZ", Copy("repacked", Some("tar.gz"))),
-            convert_to("bz2", "Repack as TAR.BZ2", "BZ2", Copy("repacked", Some("tar.bz2"))),
-            convert_to("xz", "Repack as TAR.XZ", "XZ", Copy("repacked", Some("tar.xz"))),
+            convert_to("unpack", "Unpack into a folder", "DIR", Folder("unpacked"), How::Make(Recipe::Unpack)),
+            convert_to("zip", "Repack as ZIP", "ZIP", Copy("repacked", Some("zip")), How::Make(Recipe::Repack("zip"))),
+            convert_to("tar", "Repack as TAR", "TAR", Copy("repacked", Some("tar")), How::Make(Recipe::Repack("tar"))),
+            convert_to(
+                "gz",
+                "Repack as TAR.GZ",
+                "GZ",
+                Copy("repacked", Some("tar.gz")),
+                How::Make(Recipe::Repack("tar.gz")),
+            ),
+            convert_to(
+                "bz2",
+                "Repack as TAR.BZ2",
+                "BZ2",
+                Copy("repacked", Some("tar.bz2")),
+                How::Make(Recipe::Repack("tar.bz2")),
+            ),
+            convert_to(
+                "xz",
+                "Repack as TAR.XZ",
+                "XZ",
+                Copy("repacked", Some("tar.xz")),
+                How::Make(Recipe::Repack("tar.xz")),
+            ),
         ],
         Some(Kind::Folder | Kind::Other) | None => Vec::new(),
     };
     // A format the files already have is no conversion.
-    list.retain(|spec| !(matches!(spec.output, Format(_)) && selection.all_have(spec.key)));
+    list.retain(|spec| !(matches!(spec.naming, Format(_)) && selection.all_have(spec.key)));
     if selection.kind() != Some(Kind::Archive) {
+        let pack = |kind: &'static str| How::Make(Recipe::Pack(kind));
         list.extend([
-            convert_to("zip", "Package as ZIP", "ZIP", Format("zip")),
-            convert_to("tar", "Package as TAR", "TAR", Format("tar")),
-            convert_to("gz", "Package as TAR.GZ", "GZ", Format("tar.gz")),
-            convert_to("bz2", "Package as TAR.BZ2", "BZ2", Format("tar.bz2")),
-            convert_to("xz", "Package as TAR.XZ", "XZ", Format("tar.xz")),
+            convert_to("zip", "Package as ZIP", "ZIP", Format("zip"), pack("zip")),
+            convert_to("tar", "Package as TAR", "TAR", Format("tar"), pack("tar")),
+            convert_to("gz", "Package as TAR.GZ", "GZ", Format("tar.gz"), pack("tar.gz")),
+            convert_to("bz2", "Package as TAR.BZ2", "BZ2", Format("tar.bz2"), pack("tar.bz2")),
+            convert_to("xz", "Package as TAR.XZ", "XZ", Format("tar.xz"), pack("tar.xz")),
         ]);
     }
     list
 }
 
-/// Ctrl: tools for the kind of file.
+/// Ctrl: tools for the kind of file. A tool that would need a setting comes
+/// as a few rows, one per choice.
 fn tools(selection: &Selection) -> Vec<Spec> {
-    use Output::{Copy, Folder, Says};
+    use Naming::{Copy, Folder, Says};
+    let editor = || How::No(NEEDS_EDITOR);
     let metadata = || {
         [
-            later("strip", "Remove metadata", "No metadata", icon::CLEAN, Copy("clean", None)),
-            later("tags", "Inspect or edit metadata", "Metadata", icon::TAG, Says("Opens an editor for its tags")),
+            tool("strip", "Remove metadata", "No metadata", icon::CLEAN, Copy("clean", None), How::Make(Recipe::Strip)),
+            tool(
+                "tags",
+                "Inspect or edit metadata",
+                "Metadata",
+                icon::TAG,
+                Says("Opens an editor for its tags"),
+                editor(),
+            ),
         ]
     };
     let mut list = match selection.kind() {
         Some(Kind::Image) => vec![
-            later("resize", "Resize", "Resize", icon::RESIZE, Copy("resized", None)),
-            later("compress", "Compress", "Compress", icon::COMPRESS, Copy("compressed", None)),
-            later("rotate", "Rotate", "Rotate", icon::ROTATE, Copy("rotated", None)),
-            later("flip", "Mirror", "Mirror", icon::FLIP, Copy("mirrored", None)),
-            later("gray", "Black and white", "B&W", icon::GRAY, Copy("bw", None)),
-            later("adjust", "Adjust colour and light", "Adjust", icon::GRAY, Copy("adjusted", None)),
-            later("crop", "Crop", "Crop", icon::CROP, Copy("cropped", None)),
-            later("annotate", "Annotate", "Annotate", icon::TEXT, Copy("annotated", None)),
-            later("background", "Add a background", "Background", icon::IMAGE, Copy("framed", None)),
-            later("cutout", "Remove background", "Cut out", icon::CUTOUT, Copy("cutout", Some("png"))),
-            later("redact", "Redact faces and text", "Redact", icon::REDACT, Copy("redacted", None)),
-            later("ocr", "Text from picture", "Text", icon::TEXT, Copy("text", Some("txt"))),
-            needs(later("combine", "Combine into one PDF", "One PDF", icon::MERGE, Copy("combined", Some("pdf"))), 2),
-            needs(later("collage", "Make a collage", "Collage", icon::IMAGE, Copy("collage", Some("jpg"))), 2),
+            tool(
+                "resize_half",
+                "Resize to half",
+                "Half size",
+                icon::RESIZE,
+                Copy("half", None),
+                magick(&["-resize", "50%"]),
+            ),
+            tool(
+                "resize_quarter",
+                "Resize to a quarter",
+                "Quarter size",
+                icon::RESIZE,
+                Copy("quarter", None),
+                magick(&["-resize", "25%"]),
+            ),
+            tool(
+                "resize_hd",
+                "Resize to fit 1920 pixels",
+                "1920 px",
+                icon::RESIZE,
+                Copy("1920", None),
+                magick(&["-resize", "1920x1920>"]),
+            ),
+            tool(
+                "compress",
+                "Compress, smaller",
+                "Compress",
+                icon::COMPRESS,
+                Copy("compressed", None),
+                magick(&["-strip", "-quality", "80"]),
+            ),
+            tool(
+                "compress_more",
+                "Compress, smallest",
+                "Smallest",
+                icon::COMPRESS,
+                Copy("small", None),
+                magick(&["-strip", "-quality", "60"]),
+            ),
+            tool(
+                "rotate_right",
+                "Rotate right",
+                "Rotate",
+                icon::ROTATE,
+                Copy("rotated", None),
+                magick(&["-rotate", "90"]),
+            ),
+            tool(
+                "rotate_left",
+                "Rotate left",
+                "Rotate left",
+                icon::ROTATE,
+                Copy("rotated", None),
+                magick(&["-rotate", "-90"]),
+            ),
+            tool(
+                "rotate_half",
+                "Rotate upside down",
+                "Upside down",
+                icon::ROTATE,
+                Copy("rotated", None),
+                magick(&["-rotate", "180"]),
+            ),
+            tool("flip", "Mirror left to right", "Mirror", icon::FLIP, Copy("mirrored", None), magick(&["-flop"])),
+            tool("flip_down", "Mirror top to bottom", "Flip", icon::FLIP, Copy("flipped", None), magick(&["-flip"])),
+            tool("gray", "Black and white", "B&W", icon::GRAY, Copy("bw", None), magick(&["-colorspace", "Gray"])),
+            tool("adjust", "Adjust colour and light", "Adjust", icon::GRAY, Copy("adjusted", None), editor()),
+            tool("crop", "Crop", "Crop", icon::CROP, Copy("cropped", None), editor()),
+            tool("annotate", "Annotate", "Annotate", icon::TEXT, Copy("annotated", None), editor()),
+            tool(
+                "background",
+                "Add a white background",
+                "Background",
+                icon::IMAGE,
+                Copy("framed", None),
+                magick(&["-background", "white", "-alpha", "remove", "-bordercolor", "white", "-border", "6%"]),
+            ),
+            tool(
+                "cutout",
+                "Remove background",
+                "Cut out",
+                icon::CUTOUT,
+                Copy("cutout", Some("png")),
+                How::Make(Recipe::Cutout),
+            ),
+            tool("redact", "Redact faces and text", "Redact", icon::REDACT, Copy("redacted", None), editor()),
+            tool("ocr", "Text from picture", "Text", icon::TEXT, Copy("text", Some("txt")), How::Make(Recipe::Ocr)),
+            needs(
+                tool(
+                    "combine",
+                    "Combine into one PDF",
+                    "One PDF",
+                    icon::MERGE,
+                    Copy("combined", Some("pdf")),
+                    How::Make(Recipe::ImagesToPdf),
+                ),
+                2,
+            ),
+            needs(
+                tool(
+                    "collage",
+                    "Make a collage",
+                    "Collage",
+                    icon::IMAGE,
+                    Copy("collage", Some("jpg")),
+                    How::Make(Recipe::Collage),
+                ),
+                2,
+            ),
         ],
-        Some(Kind::Pdf) => vec![
-            later("compress", "Compress", "Compress", icon::COMPRESS, Copy("compressed", None)),
-            needs(later("merge", "Merge into one PDF", "Merge", icon::MERGE, Copy("merged", None)), 2),
-            later("split", "Split into pages", "Split", icon::SPLIT, Folder("pages")),
-            later("organize", "Organize pages", "Pages", icon::SPLIT, Copy("organized", None)),
-            later("rotate", "Rotate pages", "Rotate", icon::ROTATE, Copy("rotated", None)),
-            later("extract", "Extract text", "Extract text", icon::TEXT, Copy("text", Some("txt"))),
-            later("ocr", "Make searchable", "Searchable", icon::TEXT, Copy("searchable", None)),
-            later("password", "Protect with a password", "Password", icon::LOCK, Copy("protected", None)),
-            later("unlock", "Remove the password", "Unlock", icon::UNLOCK, Copy("unlocked", None)),
-        ],
+        Some(Kind::Pdf) => {
+            let compress = |setting: &'static str| How::Make(Recipe::PdfCompress(setting));
+            let rotate = |angle: &'static str| How::Make(Recipe::PdfRotate(angle));
+            vec![
+                tool(
+                    "compress",
+                    "Compress, smaller",
+                    "Compress",
+                    icon::COMPRESS,
+                    Copy("compressed", None),
+                    compress("/ebook"),
+                ),
+                tool(
+                    "compress_more",
+                    "Compress, smallest",
+                    "Smallest",
+                    icon::COMPRESS,
+                    Copy("small", None),
+                    compress("/screen"),
+                ),
+                tool(
+                    "compress_lossless",
+                    "Compress without losing quality",
+                    "Lossless",
+                    icon::COMPRESS,
+                    Copy("packed", None),
+                    compress("lossless"),
+                ),
+                needs(
+                    tool(
+                        "merge",
+                        "Merge into one PDF",
+                        "Merge",
+                        icon::MERGE,
+                        Copy("merged", None),
+                        How::Make(Recipe::PdfMerge),
+                    ),
+                    2,
+                ),
+                tool("split", "Split into pages", "Split", icon::SPLIT, Folder("pages"), How::Make(Recipe::PdfSplit)),
+                tool("organize", "Organize pages", "Pages", icon::SPLIT, Copy("organized", None), editor()),
+                tool(
+                    "rotate_right",
+                    "Rotate pages right",
+                    "Rotate",
+                    icon::ROTATE,
+                    Copy("rotated", None),
+                    rotate("+90"),
+                ),
+                tool(
+                    "rotate_left",
+                    "Rotate pages left",
+                    "Rotate left",
+                    icon::ROTATE,
+                    Copy("rotated", None),
+                    rotate("-90"),
+                ),
+                tool(
+                    "rotate_half",
+                    "Rotate pages upside down",
+                    "Upside down",
+                    icon::ROTATE,
+                    Copy("rotated", None),
+                    rotate("+180"),
+                ),
+                tool(
+                    "extract",
+                    "Extract text",
+                    "Extract text",
+                    icon::TEXT,
+                    Copy("text", Some("txt")),
+                    How::Make(Recipe::PdfText("txt")),
+                ),
+                tool(
+                    "ocr",
+                    "Make searchable",
+                    "Searchable",
+                    icon::TEXT,
+                    Copy("searchable", None),
+                    How::Make(Recipe::PdfSearchable),
+                ),
+                tool(
+                    "password",
+                    "Protect with a password",
+                    "Password",
+                    icon::LOCK,
+                    Copy("protected", None),
+                    How::No(NEEDS_PASSWORD),
+                ),
+                tool(
+                    "unlock",
+                    "Remove the password",
+                    "Unlock",
+                    icon::UNLOCK,
+                    Copy("unlocked", None),
+                    How::No(NEEDS_PASSWORD),
+                ),
+            ]
+        }
         Some(Kind::Video) => vec![
-            later("compress", "Compress", "Compress", icon::COMPRESS, Copy("compressed", None)),
-            later("trim", "Trim", "Trim", icon::TRIM, Copy("trimmed", None)),
-            later("crop", "Crop", "Crop", icon::CROP, Copy("cropped", None)),
-            later("speed", "Change speed", "Speed", icon::SPEED, Copy("faster", None)),
-            needs(later("join", "Join clips", "Join", icon::MERGE, Copy("joined", None)), 2),
-            later("split", "Split into parts", "Split", icon::SPLIT, Folder("parts")),
-            later("mute", "Remove sound", "Mute", icon::MUTE, Copy("muted", None)),
-            later("audio", "Extract audio", "Audio", icon::AUDIO, Copy("audio", Some("m4a"))),
-            later("frame", "Save frames", "Frames", icon::IMAGE, Copy("frame", Some("jpg"))),
-            later("rotate", "Rotate", "Rotate", icon::ROTATE, Copy("rotated", None)),
-            later("redact", "Redact", "Redact", icon::REDACT, Copy("redacted", None)),
+            tool(
+                "compress",
+                "Compress to 720p",
+                "720p",
+                icon::COMPRESS,
+                Copy("720p", Some("mp4")),
+                ffmpeg(
+                    &[
+                        "-vf",
+                        "scale=-2:'min(720,ih)'",
+                        "-c:v",
+                        "libx264",
+                        "-crf",
+                        "26",
+                        "-preset",
+                        "medium",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "128k",
+                    ],
+                    &["libx264", "aac"],
+                ),
+            ),
+            tool(
+                "compress_more",
+                "Compress to 480p",
+                "480p",
+                icon::COMPRESS,
+                Copy("480p", Some("mp4")),
+                ffmpeg(
+                    &[
+                        "-vf",
+                        "scale=-2:'min(480,ih)'",
+                        "-c:v",
+                        "libx264",
+                        "-crf",
+                        "28",
+                        "-preset",
+                        "medium",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "96k",
+                    ],
+                    &["libx264", "aac"],
+                ),
+            ),
+            tool("trim", "Trim", "Trim", icon::TRIM, Copy("trimmed", None), editor()),
+            tool("crop", "Crop", "Crop", icon::CROP, Copy("cropped", None), editor()),
+            tool(
+                "speed_double",
+                "Play twice as fast",
+                "2× speed",
+                icon::SPEED,
+                Copy("fast", None),
+                ffmpeg(&["-vf", "setpts=PTS/2", "-af", "atempo=2"], &[]),
+            ),
+            tool(
+                "speed_half",
+                "Play at half speed",
+                "½ speed",
+                icon::SPEED,
+                Copy("slow", None),
+                ffmpeg(&["-vf", "setpts=2*PTS", "-af", "atempo=0.5"], &[]),
+            ),
+            needs(
+                tool("join", "Join clips", "Join", icon::MERGE, Copy("joined", Some("mp4")), How::Make(Recipe::Join)),
+                2,
+            ),
+            tool(
+                "split",
+                "Split into one-minute parts",
+                "1 min parts",
+                icon::SPLIT,
+                Folder("parts"),
+                How::Make(Recipe::Segments(60)),
+            ),
+            tool(
+                "split_long",
+                "Split into ten-minute parts",
+                "10 min parts",
+                icon::SPLIT,
+                Folder("parts"),
+                How::Make(Recipe::Segments(600)),
+            ),
+            tool(
+                "mute",
+                "Remove sound",
+                "Mute",
+                icon::MUTE,
+                Copy("muted", None),
+                ffmpeg(&["-map", "0:v", "-c", "copy", "-an"], &[]),
+            ),
+            tool(
+                "audio",
+                "Extract audio",
+                "Audio",
+                icon::AUDIO,
+                Copy("audio", Some("m4a")),
+                ffmpeg(&["-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", "192k"], &["aac"]),
+            ),
+            tool(
+                "frame",
+                "Save a still frame",
+                "Frame",
+                icon::IMAGE,
+                Copy("frame", Some("jpg")),
+                ffmpeg(&["-vf", "thumbnail", "-frames:v", "1", "-q:v", "2"], &[]),
+            ),
+            tool(
+                "rotate_right",
+                "Rotate right",
+                "Rotate",
+                icon::ROTATE,
+                Copy("rotated", None),
+                ffmpeg(&["-vf", "transpose=1", "-c:a", "copy"], &[]),
+            ),
+            tool(
+                "rotate_left",
+                "Rotate left",
+                "Rotate left",
+                icon::ROTATE,
+                Copy("rotated", None),
+                ffmpeg(&["-vf", "transpose=2", "-c:a", "copy"], &[]),
+            ),
+            tool("redact", "Redact", "Redact", icon::REDACT, Copy("redacted", None), editor()),
         ],
         Some(Kind::Audio) => vec![
-            later("compress", "Compress", "Compress", icon::COMPRESS, Copy("compressed", None)),
-            later("trim", "Trim", "Trim", icon::TRIM, Copy("trimmed", None)),
-            later("normalize", "Normalize loudness", "Loudness", icon::AUDIO, Copy("normalized", None)),
-            later("channels", "Mono or stereo", "Channels", icon::AUDIO, Copy("mono", None)),
-            later("visualize", "Make a visualizer video", "Visualizer", icon::IMAGE, Copy("visualizer", Some("mp4"))),
-            later("bleep", "Bleep parts", "Bleep", icon::MUTE, Copy("bleeped", None)),
+            tool(
+                "compress",
+                "Compress to AAC",
+                "Compress",
+                icon::COMPRESS,
+                Copy("compressed", Some("m4a")),
+                ffmpeg(&["-vn", "-c:a", "aac", "-b:a", "128k"], &["aac"]),
+            ),
+            tool("trim", "Trim", "Trim", icon::TRIM, Copy("trimmed", None), editor()),
+            tool(
+                "trim_silence",
+                "Trim silence at the ends",
+                "No silence",
+                icon::TRIM,
+                Copy("trimmed", None),
+                ffmpeg(
+                    &[
+                        "-vn",
+                        "-af",
+                        "silenceremove=start_periods=1:start_silence=0.1:start_threshold=-50dB,areverse,\
+                         silenceremove=start_periods=1:start_silence=0.1:start_threshold=-50dB,areverse",
+                    ],
+                    &[],
+                ),
+            ),
+            tool(
+                "normalize",
+                "Normalize loudness",
+                "Loudness",
+                icon::AUDIO,
+                Copy("normalized", None),
+                ffmpeg(&["-vn", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11"], &[]),
+            ),
+            tool("mono", "Make mono", "Mono", icon::AUDIO, Copy("mono", None), ffmpeg(&["-vn", "-ac", "1"], &[])),
+            tool(
+                "stereo",
+                "Make stereo",
+                "Stereo",
+                icon::AUDIO,
+                Copy("stereo", None),
+                ffmpeg(&["-vn", "-ac", "2"], &[]),
+            ),
+            tool(
+                "visualize",
+                "Make a visualizer video",
+                "Visualizer",
+                icon::IMAGE,
+                Copy("visualizer", Some("mp4")),
+                ffmpeg(
+                    &[
+                        "-filter_complex",
+                        "[0:a]showwaves=s=1280x720:mode=cline:colors=white,format=yuv420p[v]",
+                        "-map",
+                        "[v]",
+                        "-map",
+                        "0:a",
+                        "-c:v",
+                        "libx264",
+                        "-c:a",
+                        "aac",
+                        "-shortest",
+                    ],
+                    &["libx264", "aac"],
+                ),
+            ),
+            tool("bleep", "Bleep parts", "Bleep", icon::MUTE, Copy("bleeped", None), editor()),
         ],
         _ => Vec::new(),
     };
@@ -541,20 +1025,11 @@ fn tools(selection: &Selection) -> Vec<Spec> {
     list
 }
 
-/// Alt: things to do with the files themselves. The working ones first.
+/// Alt: things to do with the files themselves.
 fn actions(selection: &Selection) -> Vec<Spec> {
-    use Output::Says;
+    use Naming::Says;
     let several = selection.count() > 1;
-    let ready = |key, label, short, icon, says| Spec {
-        key,
-        label,
-        short,
-        tag: None,
-        icon,
-        status: Status::Ready,
-        output: Says(says),
-        min_count: 1,
-    };
+    let ready = |key, label, short, icon, says| tool(key, label, short, icon, Says(says), How::Builtin);
     vec![
         if several {
             ready("path", "Copy paths", "Paths", icon::PATH, "One path per line on the clipboard")
@@ -563,11 +1038,18 @@ fn actions(selection: &Selection) -> Vec<Spec> {
         },
         ready("reveal", "Show in file manager", "Show", icon::REVEAL, "Opens the folder with it selected"),
         ready("terminal", "Open a terminal here", "Terminal", icon::TERMINAL, "Starts in the folder it is in"),
-        later("copy_files", "Copy to the clipboard", "Copy", icon::COPY, Says("Paste the files in a file manager")),
-        later("move", "Move to a folder", "Move", icon::MOVE, Says("Asks where to")),
-        later("send", "Send to a nearby device", "Send", icon::SEND, Says("Over the local network")),
-        later("shelf", "Keep on a shelf", "Shelf", icon::SHELF, Says("Drag it out again later")),
-        later("trash", "Move to Trash", "Trash", icon::TRASH, Says("Can be restored from the Trash")),
+        ready("copy_files", "Copy to the clipboard", "Copy", icon::COPY, "Paste the files in a file manager"),
+        ready("move", "Move to a folder", "Move", icon::MOVE, "Asks where to"),
+        tool("send", "Send to a nearby device", "Send", icon::SEND, Says("Over the local network"), How::No(NOT_BUILT)),
+        tool("shelf", "Keep on a shelf", "Shelf", icon::SHELF, Says("Drag it out again later"), How::No(NOT_BUILT)),
+        tool(
+            "trash",
+            "Move to Trash",
+            "Trash",
+            icon::TRASH,
+            Says("Can be restored from the Trash"),
+            How::Make(Recipe::Trash),
+        ),
     ]
 }
 
@@ -604,4 +1086,228 @@ pub mod icon {
     pub const REVEAL: &str =
         r#"<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/>"#;
     pub const SHELF: &str = r#"<path d="M3 17h18M6 17V9h5v8M13 17V5h5v12"/>"#;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests unwrap their setup")]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+    use crate::file_jobs::{Outcome, start};
+
+    fn selection(paths: &[&str]) -> Selection {
+        Selection::new(paths.iter().map(PathBuf::from).collect())
+    }
+
+    fn keys(entries: &[Entry]) -> Vec<&'static str> {
+        entries.iter().map(|entry| entry.key).collect()
+    }
+
+    #[test]
+    fn the_catalog_fits_what_is_dragged() {
+        let caps = Caps::everything();
+        let photo = selection(&["/p/photo.jpeg"]);
+        let convert = LocalProvider::entries(&photo, Family::Convert, &caps);
+        // No conversion to the format it has; packaging comes last.
+        assert!(!keys(&convert).contains(&"jpg"));
+        assert!(keys(&convert).starts_with(&["png", "webp"]));
+        assert!(keys(&convert).ends_with(&["zip", "tar", "gz", "bz2", "xz"]));
+        let tools = LocalProvider::entries(&photo, Family::Tools, &caps);
+        // Tools that combine files need more than one.
+        assert!(!keys(&tools).contains(&"combine"));
+        let photos = selection(&["/p/one.png", "/p/two.png"]);
+        assert!(keys(&LocalProvider::entries(&photos, Family::Tools, &caps)).contains(&"combine"));
+        // Mixed kinds share only packaging and the file actions.
+        let mixed = selection(&["/p/one.png", "/d/report.pdf"]);
+        assert_eq!(keys(&LocalProvider::entries(&mixed, Family::Convert, &caps)), ["zip", "tar", "gz", "bz2", "xz"]);
+        assert!(LocalProvider::entries(&mixed, Family::Tools, &caps).is_empty());
+        assert_eq!(LocalProvider::entries(&mixed, Family::Actions, &caps).len(), 8);
+    }
+
+    #[test]
+    fn keys_are_unique_within_a_family() {
+        let caps = Caps::everything();
+        let samples = [
+            "/s/a.png",
+            "/s/a.mp3",
+            "/s/a.mp4",
+            "/s/a.pdf",
+            "/s/a.docx",
+            "/s/a.pptx",
+            "/s/a.xlsx",
+            "/s/a.srt",
+            "/s/a.zip",
+            "/s/a.bin",
+        ];
+        for sample in samples {
+            let files = selection(&[sample, sample]);
+            for family in Family::ALL {
+                let entries = LocalProvider::entries(&files, family, &caps);
+                let mut seen = std::collections::HashSet::new();
+                for entry in &entries {
+                    assert!(seen.insert(entry.key), "{} twice for {sample} in {family:?}", entry.key);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entries_say_what_they_make_and_why_not() {
+        let report = selection(&["/d/report.pdf"]);
+        let convert = LocalProvider::entries(&report, Family::Convert, &Caps::everything());
+        let entry = |key: &str| convert.iter().find(|entry| entry.key == key).unwrap();
+        assert_eq!(entry("docx").outcome, "report.docx");
+        assert_eq!(entry("png").outcome, "report pages/");
+        assert_eq!(entry("docx").status, Status::Ready);
+        assert!(matches!(&entry("xlsx").status, Status::Unavailable(why) if why.contains("table recognition")));
+        // Nothing installed: everything that runs a helper names it.
+        let bare = LocalProvider::entries(&report, Family::Convert, &Caps::nothing());
+        let docx = bare.iter().find(|entry| entry.key == "docx").unwrap();
+        assert_eq!(docx.status, Status::Unavailable("Needs poppler-utils".into()));
+        assert_eq!(LocalProvider.run(&report, docx), Effect::Nothing);
+        let several = selection(&["/p/one.png", "/q/two.png"]);
+        let tools = LocalProvider::entries(&several, Family::Tools, &Caps::everything());
+        let tool = |key: &str| tools.iter().find(|entry| entry.key == key).unwrap();
+        assert_eq!(tool("rotate_left").outcome, "2 items rotated");
+        assert_eq!(tool("combine").outcome, "one combined.pdf");
+        let zip = LocalProvider::entries(&several, Family::Convert, &Caps::everything());
+        assert_eq!(zip.iter().find(|entry| entry.key == "zip").unwrap().outcome, "Archive.zip");
+    }
+
+    #[test]
+    fn ready_entries_run_as_jobs_on_the_dragged_files() {
+        let photo = selection(&["/p/photo.png"]);
+        let caps = Caps::everything();
+        let tools = LocalProvider::entries(&photo, Family::Tools, &caps);
+        let rotate = tools.iter().find(|entry| entry.key == "rotate_left").unwrap();
+        let Effect::Run(job) = LocalProvider.run(&photo, rotate) else { panic!("rotating runs no job") };
+        assert_eq!(job.inputs, photo.paths);
+        assert_eq!(job.recipe, Recipe::Magick(&["-rotate", "-90"]));
+        assert_eq!(job.naming.name(&photo.paths[0]), "photo rotated.png");
+        let actions = LocalProvider::entries(&photo, Family::Actions, &caps);
+        let action = |key: &str| actions.iter().find(|entry| entry.key == key).unwrap();
+        assert_eq!(LocalProvider.run(&photo, action("copy_files")), Effect::CopyFiles(photo.paths.clone()));
+        assert_eq!(LocalProvider.run(&photo, action("path")), Effect::CopyText("/p/photo.png".into()));
+        assert!(matches!(LocalProvider.run(&photo, action("trash")), Effect::Run(Job { recipe: Recipe::Trash, .. })));
+        assert_eq!(LocalProvider.run(&photo, action("shelf")), Effect::Nothing);
+    }
+
+    /// Runs every entry that is ready on this machine against a small file
+    /// of each kind, made with the same helpers. Slow (LibreOffice starts a
+    /// dozen times), so only on request:
+    /// `cargo plane test -p tileception catalog_runs -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "runs every installed helper; takes minutes"]
+    fn catalog_runs_on_real_files() {
+        let caps = Caps::current();
+        let root = std::env::temp_dir().join(format!("tileception-catalog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sources = root.join("sources");
+        std::fs::create_dir_all(&sources).unwrap();
+        let made = |program: &str, args: &[&str], out: &Path| {
+            let status = Command::new(program).args(args).arg(out).stderr(std::process::Stdio::null()).status();
+            status.is_ok_and(|status| status.success()) && out.exists()
+        };
+        let mut samples: Vec<Vec<PathBuf>> = Vec::new();
+        let magick = caps.magick().unwrap_or("convert");
+        let (one, two) = (sources.join("one.png"), sources.join("two.png"));
+        if made(magick, &["-size", "320x240", "gradient:teal-white"], &one)
+            && made(magick, &["-size", "320x240", "gradient:white-navy"], &two)
+        {
+            samples.push(vec![one.clone(), two.clone()]);
+            let pdf = sources.join("paper.pdf");
+            if made(magick, &[one.to_str().unwrap(), two.to_str().unwrap()], &pdf) {
+                samples.push(vec![pdf.clone(), pdf]);
+            }
+        }
+        let tone = sources.join("tone.wav");
+        if made("ffmpeg", &["-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2"], &tone) {
+            samples.push(vec![tone]);
+        }
+        let clip = sources.join("clip.mkv");
+        let clip_args = [
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=320x240:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "pcm_s16le",
+        ];
+        if made("ffmpeg", &clip_args, &clip) {
+            samples.push(vec![clip.clone(), clip]);
+        }
+        let notes = sources.join("notes.md");
+        std::fs::write(&notes, "# Notes\n\nA *short* note.\n\n| a | b |\n| - | - |\n| 1 | 2 |\n").unwrap();
+        samples.push(vec![notes.clone()]);
+        for (target, name) in [("docx", "letter.docx"), ("pptx", "talk.pptx")] {
+            let out = sources.join(name);
+            if made("pandoc", &[notes.to_str().unwrap(), "-t", target, "-o"], &out) {
+                samples.push(vec![out]);
+            }
+        }
+        let table = sources.join("stock.csv");
+        std::fs::write(&table, "name,qty\nPear,3\nPlum,5\n").unwrap();
+        samples.push(vec![table]);
+        let subtitles = sources.join("talk.srt");
+        std::fs::write(&subtitles, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+        samples.push(vec![subtitles]);
+        let archive = sources.join("bundle.tar.gz");
+        let packed = Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&sources).arg("notes.md").status();
+        if packed.is_ok_and(|status| status.success()) {
+            samples.push(vec![archive]);
+        }
+
+        let (mut ran, mut failed, mut skipped) = (0, Vec::new(), Vec::new());
+        for files in samples {
+            // The files, then one alone, so tools for several run too.
+            let alone = (files.len() > 1).then(|| files[..1].to_vec());
+            for files in std::iter::once(files).chain(alone) {
+                let selection = Selection::new(files);
+                for family in Family::ALL {
+                    for entry in LocalProvider::entries(&selection, family, &caps) {
+                        let what = format!(
+                            "{} {}:{} ({} files)",
+                            selection.name(),
+                            family.label(),
+                            entry.key,
+                            selection.count()
+                        );
+                        if let Status::Unavailable(why) = &entry.status {
+                            skipped.push(format!("{what}: {why}"));
+                            continue;
+                        }
+                        let Effect::Run(job) = LocalProvider.run(&selection, &entry) else { continue };
+                        if matches!(job.recipe, Recipe::Trash | Recipe::MoveTo(_)) {
+                            continue;
+                        }
+                        ran += 1;
+                        let stage = root.join(format!("stage-{ran}"));
+                        let (sender, receiver) = std::sync::mpsc::channel();
+                        start(job, stage, move |outcome| sender.send(outcome).unwrap());
+                        match receiver.recv_timeout(std::time::Duration::from_secs(300)) {
+                            Ok(Outcome::Done(outputs)) if !outputs.is_empty() => println!("ok      {what}"),
+                            other => {
+                                println!("FAILED  {what}: {other:?}");
+                                failed.push(what);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        skipped.sort();
+        skipped.dedup();
+        println!("\n{ran} ran, {} failed. Not available here:\n{}", failed.len(), skipped.join("\n"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(failed.is_empty(), "failed: {failed:#?}");
+    }
 }

@@ -10,8 +10,10 @@
 //!
 //! With an action chosen, releasing the button calls the drop off (the
 //! program under the pointer gets nothing and the dragging program hears
-//! it was cancelled) and then carries out the action. Actions that are not
-//! available yet do nothing at all.
+//! it was cancelled) and then carries out the action (`file_delivery.rs`):
+//! what it makes is dropped on the window under the pointer once it is
+//! ready, or saved beside the original. Actions that are not available
+//! here do nothing at all.
 
 use std::time::{Duration, Instant};
 
@@ -27,7 +29,8 @@ use tileception_core::Rect;
 use crate::{
     Tileception,
     config::Mods,
-    file_actions::{self, Effect, Entry, Family, Selection, Status},
+    file_actions::{self, Entry, Family, Selection, Status},
+    file_delivery::Target,
     input::AxisInput,
     launcher::Paste,
     shapes::Shape,
@@ -330,43 +333,16 @@ impl Tileception {
         // Away from every surface first, so the release drops onto nothing
         // and the dragging program is told the drag was cancelled.
         let location = pointer.current_location();
+        // Over a program's window, that is where a result goes.
+        let target = self.surface_under(location).map(|(surface, _)| Target { surface, location });
         pointer.motion(self, None, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
         let state = smithay::backend::input::ButtonState::Released;
         pointer.button(self, &ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time });
         pointer.frame(self);
         let effect = file_actions::provider().run(&selection, &entry);
-        self.carry_out(effect, &entry);
+        self.carry_out_file_action(effect, &entry.label, target);
         self.schedule_render();
         true
-    }
-
-    fn carry_out(&mut self, effect: Effect, entry: &Entry) {
-        match effect {
-            Effect::CopyText(text) => self.copy_text(text),
-            Effect::OpenTerminal(folder) => {
-                if self.terminal.trim().is_empty() {
-                    self.notify_locally(
-                        "No terminal to open",
-                        "Set general.terminal in the config.",
-                        tileception_notify::Urgency::Normal,
-                    );
-                } else {
-                    self.open_terminal_in(&folder.to_string_lossy());
-                }
-            }
-            Effect::Reveal { uris, folder } => {
-                // The file manager interface selects the files; without a
-                // file manager that offers it, just open their folder.
-                let script = "dbus-send --session --print-reply --dest=org.freedesktop.FileManager1 \
-                    /org/freedesktop/FileManager1 org.freedesktop.FileManager1.ShowItems \
-                    \"array:string:$1\" string: >/dev/null 2>&1 || exec xdg-open \"$2\"";
-                let args = ["-c", script, "sh", &uris.join(","), &folder.to_string_lossy()];
-                self.spawn("sh", &args.map(String::from));
-            }
-            Effect::Nothing => {
-                tracing::info!("file actions: {} is not available yet; the drop was called off", entry.label);
-            }
-        }
     }
 }
 
@@ -438,7 +414,7 @@ pub fn draw_reel(painter: &mut Painter, reel: &Reel, anchor: Rect, pointer: (f64
 
     // What a release does, or how to start.
     if reel.expanded() {
-        let not_yet = chosen.is_some_and(|entry| entry.status == Status::NotYet);
+        let not_yet = chosen.is_some_and(|entry| entry.status != Status::Ready);
         let note = Rect::new(panel.x + 5.0, line_top + 3.0, panel.w - 10.0, headline_height + detail_height + 14.0);
         painter.fill(note, well, 7.0);
         let colour = if not_yet { theme.warning } else { theme.text };
@@ -527,7 +503,7 @@ fn draw_rows<'a>(painter: &mut Painter, area: Rect, index: usize, entry_at: impl
             1 => 0.75,
             _ => 0.35,
         };
-        let not_yet = entry.status == Status::NotYet;
+        let not_yet = entry.status != Status::Ready;
         painter.alpha = alpha * fade * if not_yet { 0.6 } else { 1.0 };
         let current = offset == 0;
         let colour = if current { theme.text } else { theme.muted };
@@ -549,7 +525,7 @@ fn draw_rows<'a>(painter: &mut Painter, area: Rect, index: usize, entry_at: impl
                 if current { theme.accent } else { colour },
             ),
         }
-        let state_text = if not_yet { "Not yet" } else { "" };
+        let state_text = if not_yet { "Not here" } else { "" };
         let state_style =
             Style::new(theme.font_size * 0.72, if current && not_yet { theme.warning } else { theme.muted });
         let state_width = if not_yet { painter.measure(state_text, 80.0, state_style).0 } else { 0.0 };
@@ -574,9 +550,10 @@ fn peek(list: &[Entry]) -> String {
 
 /// Two lines on what releasing would do with this entry chosen.
 fn describe(entry: &Entry, selection: &Selection) -> (String, String) {
-    match entry.status {
+    match &entry.status {
         Status::Ready => {
             let headline = match entry.key {
+                _ if entry.makes => format!("Release to make {}", entry.outcome),
                 "path" if selection.count() > 1 => format!("Release to copy the paths of {}", selection.subject()),
                 "path" => format!("Release to copy the path of {}", selection.subject()),
                 "reveal" => format!("Release to show {} in the file manager", selection.subject()),
@@ -587,15 +564,18 @@ fn describe(entry: &Entry, selection: &Selection) -> (String, String) {
                 }
                 _ => format!("Release: {}", entry.label),
             };
-            (headline, format!("{}. Nothing is dropped. Esc for a normal drop.", entry.outcome))
+            let detail = if entry.makes {
+                "Over a window, it is dropped there; otherwise it is saved beside the original. \
+                 Esc for a normal drop."
+                    .to_string()
+            } else {
+                format!("{}. Nothing is dropped. Esc for a normal drop.", entry.outcome)
+            };
+            (headline, detail)
         }
-        Status::NotYet => {
-            let would =
-                if entry.makes { format!("Would make {}. ", entry.outcome) } else { format!("{}. ", entry.outcome) };
-            (
-                format!("{}: not available yet", entry.label),
-                format!("{would}Releasing changes nothing and drops nothing. Esc for a normal drop."),
-            )
-        }
+        Status::Unavailable(why) => (
+            format!("{}: not available here", entry.label),
+            format!("{why}. Releasing changes nothing and drops nothing. Esc for a normal drop."),
+        ),
     }
 }

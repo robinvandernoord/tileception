@@ -42,6 +42,8 @@ mod edid;
 mod feedback;
 mod file_actions;
 mod file_chooser;
+mod file_delivery;
+mod file_jobs;
 mod focus;
 mod frame_timing;
 mod frost;

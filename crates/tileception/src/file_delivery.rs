@@ -1,0 +1,486 @@
+//! What becomes of a file action once it is chosen: its job runs in the
+//! background (`file_jobs.rs`), a notification offers to cancel a slow one,
+//! and the result goes where the files were let go of.
+//!
+//! Let go of over a program's window, the result is dropped on that window
+//! as a drag of Tileception's own, the way another machine's drag is
+//! carried on here. A program that does not take files, an X11 program, or
+//! a window that went away meanwhile leaves the result beside its original
+//! instead, as does letting go over the desktop. Results are made in a
+//! folder under the cache first, so a program that takes one reads it from
+//! there; those folders are cleared a day later.
+
+use std::{
+    collections::HashMap,
+    os::fd::OwnedFd,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use smithay::{
+    backend::input::ButtonState,
+    input::pointer::{ButtonEvent, GrabStartData, MotionEvent},
+    reexports::{
+        calloop::{
+            channel,
+            timer::{TimeoutAction, Timer},
+        },
+        wayland_server::{
+            Resource,
+            protocol::{wl_data_device_manager::DndAction, wl_surface::WlSurface},
+        },
+    },
+    utils::{IsAlive, Logical, Point, SERIAL_COUNTER},
+    wayland::selection::data_device::{SourceMetadata, start_dnd},
+};
+use tileception_notify::Urgency;
+
+use crate::{
+    Tileception,
+    commands::Command,
+    file_actions::{self, Effect, Family, Selection, Status},
+    file_chooser::Pick,
+    file_jobs::{self, Handle, Job, Outcome, Output, Recipe},
+    launcher::Clip,
+};
+
+/// A job still running after this gets a notification with a way to stop it.
+const SLOW: Duration = Duration::from_millis(700);
+/// How long a program gets to say whether it takes what hovers over it.
+const ANSWER: Duration = Duration::from_millis(160);
+/// Staged results older than this are removed.
+const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
+const BTN_LEFT: u32 = 0x110;
+
+/// Where files were let go of with an action chosen.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub surface: WlSurface,
+    pub location: Point<f64, Logical>,
+}
+
+#[derive(Default)]
+pub struct FileJobs {
+    next: u64,
+    running: HashMap<u64, Running>,
+    results: Option<channel::Sender<(u64, Outcome)>>,
+    /// A result hovering over the window it is for.
+    delivery: Option<Delivery>,
+    /// What the last delivery hands to the program that took it, which
+    /// reads it after the drop.
+    served: Option<Vec<PathBuf>>,
+}
+
+struct Running {
+    handle: Handle,
+    /// "WebP: photo.png", for notifications.
+    title: String,
+    /// What to say when a job that makes no file is done.
+    done: String,
+    notification: Option<u32>,
+    target: Option<Target>,
+}
+
+struct Delivery {
+    title: String,
+    outputs: Vec<Output>,
+    target: Target,
+    /// Where the pointer really was when the result was put over the window.
+    pointer_at: Point<f64, Logical>,
+    attempts: u8,
+    refused: bool,
+}
+
+fn subject(paths: &[PathBuf]) -> String {
+    match paths {
+        [one] => one.file_name().map_or_else(|| one.display().to_string(), |name| name.to_string_lossy().into_owned()),
+        several => format!("{} items", several.len()),
+    }
+}
+
+fn stage_root() -> PathBuf {
+    crate::shot::cache_dir().join("file-actions")
+}
+
+/// Removes staged results nothing can still be reading.
+fn prune_stages() {
+    let spawned = std::thread::Builder::new().name("tileception-file-prune".into()).spawn(|| {
+        let Ok(entries) = std::fs::read_dir(stage_root()) else { return };
+        for entry in entries.flatten() {
+            let old = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                .is_some_and(|age| age > KEEP);
+            if old {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    });
+    if let Err(error) = spawned {
+        tracing::warn!("file actions: cannot clear old results: {error}");
+    }
+}
+
+impl Tileception {
+    /// Carries out what a chosen action means. `target` is where the files
+    /// were let go of, when that was over a program's window.
+    pub(crate) fn carry_out_file_action(&mut self, effect: Effect, label: &str, target: Option<Target>) {
+        match effect {
+            Effect::CopyText(text) => self.copy_text(text),
+            Effect::CopyFiles(files) => self.copy_files(&files),
+            Effect::OpenTerminal(folder) => {
+                if self.terminal.trim().is_empty() {
+                    self.notify_locally("No terminal to open", "Set general.terminal in the config.", Urgency::Normal);
+                } else {
+                    self.open_terminal_in(&folder.to_string_lossy());
+                }
+            }
+            Effect::Reveal { uris, folder } => {
+                // The file manager interface selects the files; without a
+                // file manager that offers it, just open their folder.
+                let script = "dbus-send --session --print-reply --dest=org.freedesktop.FileManager1 \
+                    /org/freedesktop/FileManager1 org.freedesktop.FileManager1.ShowItems \
+                    \"array:string:$1\" string: >/dev/null 2>&1 || exec xdg-open \"$2\"";
+                let args = ["-c", script, "sh", &uris.join(","), &folder.to_string_lossy()];
+                self.spawn("sh", &args.map(String::from));
+            }
+            Effect::MoveTo { files, from } => {
+                let label = label.to_string();
+                self.choose_file("Move to", Pick::Folder, from, move |state, chosen| match chosen {
+                    Ok(Some(folder)) => {
+                        let job = Job {
+                            recipe: Recipe::MoveTo(folder),
+                            naming: file_jobs::Naming::Says(""),
+                            inputs: files,
+                            label,
+                        };
+                        state.start_file_job(job, None);
+                    }
+                    Ok(None) => {}
+                    Err(error) => state.notify_locally("Could not ask where to move to", &error, Urgency::Normal),
+                });
+            }
+            Effect::Run(job) => {
+                self.start_file_job(job, target);
+            }
+            Effect::Nothing => {
+                tracing::info!("file actions: {label} is not available; the drop was called off");
+            }
+        }
+    }
+
+    /// Puts files on the clipboard the way file managers do, so they paste
+    /// as files there and as their paths in a text field.
+    pub(crate) fn copy_files(&mut self, files: &[PathBuf]) {
+        let uris = file_jobs::uri_list(files);
+        let lines: Vec<&str> = uris.lines().collect();
+        let paths: Vec<String> = files.iter().map(|path| path.to_string_lossy().into_owned()).collect();
+        let types: Vec<(String, Vec<u8>)> = vec![
+            ("text/uri-list".into(), uris.clone().into_bytes()),
+            ("x-special/gnome-copied-files".into(), format!("copy\n{}", lines.join("\n")).into_bytes()),
+            ("text/plain;charset=utf-8".into(), paths.join("\n").into_bytes()),
+            ("text/plain".into(), paths.join("\n").into_bytes()),
+        ];
+        let mime_types = types.iter().map(|(mime_type, _)| mime_type.clone()).collect();
+        self.offer_clipboard(mime_types, Clip::Saved(Arc::from(types)));
+    }
+
+    /// Starts a job in the background. Returns its number, for cancelling.
+    pub(crate) fn start_file_job(&mut self, job: Job, target: Option<Target>) -> u64 {
+        if self.file_jobs.results.is_none() {
+            let (sender, receiver) = channel::channel::<(u64, Outcome)>();
+            let registered = self.loop_handle.insert_source(receiver, |event, _, state| {
+                if let channel::Event::Msg((id, outcome)) = event {
+                    state.file_job_finished(id, outcome);
+                }
+            });
+            match registered {
+                Ok(_) => self.file_jobs.results = Some(sender),
+                Err(error) => tracing::error!("file actions: cannot hear from jobs: {error}"),
+            }
+            prune_stages();
+        }
+        self.file_jobs.next += 1;
+        let id = self.file_jobs.next;
+        let title = format!("{}: {}", job.label, subject(&job.inputs));
+        let done = match &job.recipe {
+            Recipe::Trash => "Moved to the Trash".to_string(),
+            Recipe::MoveTo(folder) => format!("Moved to {}", folder.display()),
+            _ => "Done".to_string(),
+        };
+        let stage = stage_root().join(format!("{}-{id}", std::process::id()));
+        let results = self.file_jobs.results.clone();
+        tracing::info!("file actions: job {id} starts: {title}");
+        let handle = file_jobs::start(job, stage, move |outcome| {
+            if let Some(results) = results {
+                let _ = results.send((id, outcome));
+            }
+        });
+        self.file_jobs.running.insert(id, Running { handle, title, done, notification: None, target });
+        let slow = self.loop_handle.insert_source(Timer::from_duration(SLOW), move |_, _, state| {
+            state.file_job_is_slow(id);
+            TimeoutAction::Drop
+        });
+        if let Err(error) = slow {
+            tracing::warn!("file actions: cannot time a job: {error}");
+        }
+        id
+    }
+
+    fn file_job_is_slow(&mut self, id: u64) {
+        let Some(title) = self.file_jobs.running.get(&id).map(|running| running.title.clone()) else { return };
+        let buttons = vec![("Cancel", Some(Command::FileActionCancel(id)))];
+        let notification = self.notify_locally_with(&title, "Working on it", Urgency::Low, buttons);
+        if let Some(running) = self.file_jobs.running.get_mut(&id) {
+            running.notification = Some(notification);
+        }
+    }
+
+    /// Stops a running job; what it made so far is removed.
+    pub(crate) fn cancel_file_job(&mut self, id: u64) -> Result<(), String> {
+        let running = self.file_jobs.running.get(&id).ok_or_else(|| format!("no file action {id} is running"))?;
+        running.handle.cancel();
+        Ok(())
+    }
+
+    /// The running jobs, for `tileception msg file-action`.
+    pub(crate) fn file_jobs_status(&self) -> String {
+        let mut lines: Vec<String> =
+            self.file_jobs.running.iter().map(|(id, running)| format!("{id}\t{}", running.title)).collect();
+        lines.sort();
+        if lines.is_empty() { "no file actions are running".into() } else { lines.join("\n") }
+    }
+
+    fn file_job_finished(&mut self, id: u64, outcome: Outcome) {
+        let Some(running) = self.file_jobs.running.remove(&id) else { return };
+        if let Some(notification) = running.notification {
+            self.close_local_notification(notification);
+        }
+        match outcome {
+            Outcome::Cancelled => tracing::info!("file actions: job {id} was cancelled"),
+            Outcome::Failed(reason) => {
+                tracing::warn!("file actions: job {id} failed: {reason}");
+                self.notify_locally(&format!("{} failed", running.title), &reason, Urgency::Normal);
+            }
+            Outcome::Done(outputs) if outputs.is_empty() => {
+                tracing::info!("file actions: job {id} is done");
+                self.notify_locally(&running.title, &running.done, Urgency::Low);
+            }
+            Outcome::Done(outputs) => {
+                tracing::info!("file actions: job {id} made {} result(s)", outputs.len());
+                match running.target {
+                    Some(target) => self.deliver_results(running.title, outputs, target),
+                    None => self.save_results(&running.title, &outputs),
+                }
+            }
+        }
+    }
+
+    /// Moves results beside their originals and says where they are.
+    fn save_results(&mut self, title: &str, outputs: &[Output]) {
+        match file_jobs::place(outputs) {
+            Ok(placed) => {
+                let Some(first) = placed.first() else { return };
+                let summary = match placed.len() {
+                    1 => title.to_string(),
+                    count => format!("{title}: {count} results"),
+                };
+                self.notify_saved(&summary, first, None);
+            }
+            Err(reason) => {
+                let kept = outputs.first().map(|output| output.staged.display().to_string()).unwrap_or_default();
+                self.notify_locally(
+                    &format!("{title}: could not save beside the original"),
+                    &format!("{reason}. The result is still at {kept}"),
+                    Urgency::Normal,
+                );
+            }
+        }
+    }
+
+    /// Puts results over the window they were let go of on, as a drag of
+    /// Tileception's own, and lets go once the program had time to answer.
+    fn deliver_results(&mut self, title: String, outputs: Vec<Output>, target: Target) {
+        let pointer = self.seat.get_pointer().expect("seat has a pointer");
+        let free = self.file_jobs.delivery.is_none()
+            && self.drag.is_none()
+            && !pointer.is_grabbed()
+            && !self.is_locked()
+            && !self.handoff.drags.carrying();
+        // The window may have moved or closed while the job ran: only what
+        // is still there, of the same program, gets the result.
+        let under = self
+            .surface_under(target.location)
+            .filter(|(surface, _)| target.surface.alive() && surface.client() == target.surface.client());
+        let Some((surface, origin)) = under.filter(|_| free) else {
+            return self.save_results(&title, &outputs);
+        };
+        let mime_types = ["text/uri-list", "text/plain;charset=utf-8", "text/plain"].map(String::from).to_vec();
+        let metadata = SourceMetadata { mime_types, dnd_action: DndAction::Copy };
+        let start = GrabStartData { focus: None, button: BTN_LEFT, location: target.location };
+        self.file_jobs.served = Some(outputs.iter().map(|output| output.staged.clone()).collect());
+        self.file_jobs.delivery = Some(Delivery {
+            title,
+            outputs,
+            target: target.clone(),
+            pointer_at: self.pointer,
+            attempts: 0,
+            refused: false,
+        });
+        let (display, seat) = (self.display_handle.clone(), self.seat.clone());
+        start_dnd(&display, &seat, self, SERIAL_COUNTER.next_serial(), Some(start), None, metadata);
+        self.hover_delivery(surface, origin, target.location);
+    }
+
+    fn hover_delivery(&mut self, surface: WlSurface, origin: Point<f64, Logical>, location: Point<f64, Logical>) {
+        let pointer = self.seat.get_pointer().expect("seat has a pointer");
+        let time = self.input_time();
+        let event = MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time };
+        pointer.motion(self, Some((surface, origin)), &event);
+        pointer.frame(self);
+        let answer = self.loop_handle.insert_source(Timer::from_duration(ANSWER), |_, _, state| {
+            state.release_delivery();
+            TimeoutAction::Drop
+        });
+        if answer.is_err() {
+            self.release_delivery();
+        }
+    }
+
+    /// Lets go of a result over its window. A pointer that moved meanwhile
+    /// took the result along, so it is put back first, a few times at most.
+    fn release_delivery(&mut self) {
+        let pointer_now = self.pointer;
+        let Some(delivery) = self.file_jobs.delivery.as_mut() else { return };
+        if delivery.pointer_at != pointer_now && delivery.attempts < 3 {
+            delivery.attempts += 1;
+            delivery.pointer_at = pointer_now;
+            let target = delivery.target.clone();
+            if let Some((surface, origin)) = self.surface_under(target.location) {
+                return self.hover_delivery(surface, origin, target.location);
+            }
+        }
+        let pointer = self.seat.get_pointer().expect("seat has a pointer");
+        let time = self.input_time();
+        let event =
+            ButtonEvent { button: BTN_LEFT, state: ButtonState::Released, serial: SERIAL_COUNTER.next_serial(), time };
+        // With a button really held, the drag stays until that is let go
+        // of; `file_delivery_dropped` hears of it either way.
+        pointer.button(self, &event);
+        pointer.frame(self);
+    }
+
+    /// Whether Tileception's own drag is a file action's result, not
+    /// another machine's drag.
+    pub(crate) fn delivering_files(&self) -> bool {
+        !self.handoff.drags.carrying() && (self.file_jobs.delivery.is_some() || self.file_jobs.served.is_some())
+    }
+
+    /// The result was let go of; `file_delivery_refused` has been called
+    /// first if the program does not want it.
+    pub(crate) fn file_delivery_dropped(&mut self) {
+        // After the refusal that may follow in the same breath.
+        self.loop_handle.insert_idle(Tileception::settle_delivery);
+    }
+
+    pub(crate) fn file_delivery_refused(&mut self) {
+        if let Some(delivery) = self.file_jobs.delivery.as_mut() {
+            delivery.refused = true;
+        }
+        self.file_jobs.served = None;
+    }
+
+    fn settle_delivery(&mut self) {
+        let Some(delivery) = self.file_jobs.delivery.take() else { return };
+        if delivery.refused {
+            tracing::info!("file actions: the window did not take the result; saving it beside the original");
+            self.save_results(&delivery.title, &delivery.outputs);
+        } else {
+            let names: Vec<PathBuf> = delivery.outputs.iter().map(|output| output.staged.clone()).collect();
+            let body = format!("Dropped {} where you let go", subject(&names));
+            self.notify_locally(&delivery.title, &body, Urgency::Low);
+        }
+        self.schedule_render();
+    }
+
+    /// The program a result was dropped on reads it.
+    pub(crate) fn file_delivery_send(&mut self, mime_type: &str, pipe: OwnedFd) {
+        let Some(files) = &self.file_jobs.served else { return };
+        let bytes = if mime_type == "text/uri-list" {
+            file_jobs::uri_list(files).into_bytes()
+        } else {
+            let paths: Vec<String> = files.iter().map(|path| path.to_string_lossy().into_owned()).collect();
+            paths.join("\n").into_bytes()
+        };
+        file_jobs::serve(pipe, bytes);
+    }
+
+    /// The program is done reading.
+    pub(crate) fn file_delivery_finished(&mut self) {
+        self.file_jobs.served = None;
+    }
+
+    /// `tileception msg file-action`: lists what fits some files, or
+    /// carries one action out on them without a drag. The result is saved
+    /// beside the original.
+    pub(crate) fn file_action_command(&mut self, action: Option<&str>, files: Vec<PathBuf>) -> Result<String, String> {
+        if let Some(missing) = files.iter().find(|path| !path.is_absolute() || path.symlink_metadata().is_err()) {
+            return Err(format!("{} is not a file here (use full paths)", missing.display()));
+        }
+        let selection = Selection::new(files);
+        let provider = file_actions::provider();
+        let families = [(Family::Convert, "convert"), (Family::Tools, "tools"), (Family::Actions, "actions")];
+        let Some(action) = action else {
+            let mut lines = Vec::new();
+            for (family, name) in families {
+                for entry in provider.actions(&selection, family) {
+                    let state = match &entry.status {
+                        Status::Ready => "ready".to_string(),
+                        Status::Unavailable(why) => why.clone(),
+                    };
+                    lines.push(format!("{name}:{}\t{}\t{state}", entry.key, entry.label));
+                }
+            }
+            return Ok(lines.join("\n"));
+        };
+        let (family, key) = action
+            .split_once(':')
+            .and_then(|(family, key)| Some((families.iter().find(|(_, name)| *name == family)?.0, key)))
+            .ok_or_else(|| format!("{action:?} is not convert:<key>, tools:<key> or actions:<key>"))?;
+        let entries = provider.actions(&selection, family);
+        let entry = entries.iter().find(|entry| entry.key == key).ok_or_else(|| {
+            format!("no action {action:?} for these files; list them with: file-action list <file>...")
+        })?;
+        if let Status::Unavailable(why) = &entry.status {
+            return Err(format!("{}: {why}", entry.label));
+        }
+        match provider.run(&selection, entry) {
+            Effect::Run(job) => Ok(format!("started file action {}", self.start_file_job(job, None))),
+            effect => {
+                self.carry_out_file_action(effect, &entry.label, None);
+                Ok(String::new())
+            }
+        }
+    }
+}
+
+/// Whether a path is inside the folder results are staged in.
+#[cfg(test)]
+fn staged(path: &std::path::Path) -> bool {
+    path.starts_with(stage_root())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notifications_name_what_is_worked_on() {
+        assert_eq!(subject(&[PathBuf::from("/home/robin/photo.png")]), "photo.png");
+        assert_eq!(subject(&[PathBuf::from("/a/one"), PathBuf::from("/a/two")]), "2 items");
+        assert!(staged(&stage_root().join("1-1/0/photo.webp")));
+    }
+}
