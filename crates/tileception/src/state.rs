@@ -181,6 +181,8 @@ pub struct Tileception {
     pub resize_drag: Option<ResizeDrag>,
     /// A program's drag and drop in progress here.
     pub drag: Option<crate::drag::LocalDrag>,
+    /// File actions running in the background, and their results on the way.
+    pub file_jobs: crate::file_delivery::FileJobs,
     /// Scrolling not yet turned into wheel binding steps.
     pub wheel_accum: (f64, f64),
     /// The touchpad gesture in progress.
@@ -434,6 +436,7 @@ impl Tileception {
             desktop_size: std::collections::HashSet::new(),
             move_drag: None,
             drag: None,
+            file_jobs: Default::default(),
             resize_drag: None,
             wheel_accum: (0.0, 0.0),
             gesture: None,
