@@ -9,13 +9,21 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use http_body_util::{BodyExt as _, Full};
+use hyper::{
+    body::{Bytes, Incoming},
+    header::{self, HeaderValue},
+    server::conn::http1,
+    service::service_fn,
+    Request, Response, StatusCode,
+};
+use hyper_util::rt::TokioIo;
 use ring::signature::{UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
 use serde_json::{json, Value};
-use tileception_feedback_relay::http;
 
 pub const INSTALLATION: u64 = 7;
 pub const TOKEN: &str = "ghs_stand_in_token";
@@ -100,20 +108,31 @@ impl FakeGitHub {
         fake
     }
 
-    fn connection(&self, mut stream: TcpStream) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let Ok((head, rest)) = http::read_head(&mut stream, deadline) else { return };
-        let body = if head.method == "POST" {
-            let Ok(body) = http::read_body(&mut stream, &head, rest, 1 << 20, deadline) else { return };
-            String::from_utf8_lossy(&body).into_owned()
-        } else {
-            String::new()
-        };
-        let authorization = head.header("Authorization").unwrap_or_default();
-        // No answer: the connection is closed, as if it had been lost.
-        let Some((status, answer)) = self.answer(&head.method, &head.path, authorization, &body) else { return };
-        let headers = [("Content-Type", "application/json".to_string())];
-        let _ = http::respond(&mut stream, status, &headers, answer.to_string().as_bytes(), true, deadline);
+    /// One connection on its own thread, because answering may sleep.
+    fn connection(self: Arc<Self>, stream: TcpStream) {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+        runtime.block_on(async {
+            stream.set_nonblocking(true).unwrap();
+            let Ok(stream) = tokio::net::TcpStream::from_std(stream) else { return };
+            let service = service_fn(|request| self.clone().serve(request));
+            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+        });
+    }
+
+    /// An error closes the connection without an answer, as if it had been
+    /// lost.
+    async fn serve(self: Arc<Self>, request: Request<Incoming>) -> Result<Response<Full<Bytes>>, &'static str> {
+        let (head, body) = request.into_parts();
+        let body = body.collect().await.map_err(|_| "no body")?.to_bytes();
+        let body = String::from_utf8_lossy(&body).into_owned();
+        let authorization =
+            head.headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()).unwrap_or_default();
+        let (status, answer) =
+            self.answer(head.method.as_str(), head.uri.path(), authorization, &body).ok_or("hang up")?;
+        let mut response = Response::new(Full::new(Bytes::from(answer.to_string())));
+        *response.status_mut() = StatusCode::from_u16(status).unwrap();
+        response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        Ok(response)
     }
 
     fn as_app(&self, authorization: &str) -> Result<(), (u16, Value)> {
