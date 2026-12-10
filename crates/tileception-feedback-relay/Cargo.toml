@@ -19,8 +19,12 @@ allow_attributes_without_reason = "deny"
 
 [dependencies]
 base64 = "0.22"
+http-body-util = { version = "0.1", default-features = false }
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 png = "0.18"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["io-util", "net", "rt", "time"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }

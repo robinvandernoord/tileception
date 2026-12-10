@@ -1,11 +1,18 @@
 //! The HTTP side: `POST /v1/feedback`, `GET /s/<name>.png` and
 //! `GET /healthz`. Every answer but a picture is JSON.
 //!
-//! Each connection has its own thread and deadlines, so that slow clients
-//! cannot keep the relay from answering the health check or anyone else.
+//! HTTP itself is [hyper]'s: it reads the request line, headers and chunked
+//! bodies, and times out a client that is slow to send its headers. The
+//! relay adds what a public service needs on top: a deadline for the whole
+//! body that trickling cannot extend, a limit on the body's size, a cap on
+//! connections, and a time limit on every connection. All of that runs on
+//! one small async thread; everything that blocks (decoding pictures,
+//! calling GitHub, reading files) runs on tokio's blocking threads, so slow
+//! clients cannot keep the relay from answering anyone else.
 
 use std::{
-    net::{IpAddr, TcpListener, TcpStream},
+    convert::Infallible,
+    net::{IpAddr, TcpListener},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard,
@@ -15,22 +22,43 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
+use hyper::{
+    body::{Bytes, Incoming},
+    header::{self, HeaderMap, HeaderValue},
+    http::request::Parts,
+    server::conn::http1,
+    service::service_fn,
+    Request, Response, StatusCode,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+    time::timeout,
+};
 
 use crate::{
     config::Config,
     github::{Client, CreateError, Key},
-    http::{self, Head, Refused},
-    rate::{self, Limited, Limiter},
+    rate::{self, Limited as Overused, Limiter},
     shots::{self, Store, StoreError},
     spam::{self, Outcome, Recent, Spam},
 };
 
 /// The most connections served at once; more are closed unanswered.
 const MAX_CONNECTIONS: usize = 256;
-/// How long an answer may take to be written to a client that reads slowly.
-const REPLY_TIME: Duration = Duration::from_secs(30);
+/// The longest a request's headers may be.
+const MAX_HEAD: usize = 16 * 1024;
+/// How long writing a short answer may take after the client's headers
+/// timed out.
+const TIMEOUT_REPLY_TIME: Duration = Duration::from_secs(5);
+/// What a connection may take beyond its head and upload deadlines: the
+/// time to file the issue (several GitHub calls) and to write the answer
+/// to a client that reads slowly.
+const ANSWER_TIME: Duration = Duration::from_secs(150);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // A thread that panicked left nothing half-done that matters here.
@@ -137,10 +165,19 @@ fn minutes(wait: Duration) -> u64 {
     wait.as_secs().div_ceil(60).max(1)
 }
 
-/// What a connection gets back.
+/// What a request gets back.
 enum Answer {
     Json(Reply),
     Picture(Vec<u8>),
+}
+
+/// Counts a connection against the cap while it lives.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Relay {
@@ -163,7 +200,7 @@ impl Relay {
             .and_then(|()| limiter.full(config.global_per_hour, now))
         {
             Ok(()) => Ok(()),
-            Err(Limited::Client(wait)) => Err(Reply {
+            Err(Overused::Client(wait)) => Err(Reply {
                 retry_after: Some(wait.as_secs().max(1)),
                 ..Reply::error(
                     429,
@@ -171,7 +208,7 @@ impl Relay {
                     format!("You sent feedback several times just now. Try again in {} minutes.", minutes(wait)),
                 )
             }),
-            Err(Limited::Everyone(wait)) => Err(busy(wait)),
+            Err(Overused::Everyone(wait)) => Err(busy(wait)),
         }
     }
 
@@ -305,7 +342,7 @@ impl Relay {
             None => {
                 // The place in everybody's hour is taken now, in one step
                 // with the check, and given back when nothing is filed.
-                if let Err(Limited::Everyone(wait) | Limited::Client(wait)) =
+                if let Err(Overused::Everyone(wait) | Overused::Client(wait)) =
                     lock(&self.limiter).reserve(config.global_per_hour, now)
                 {
                     forget();
@@ -381,22 +418,37 @@ impl Relay {
     /// Whose request this is: the connection's address, or what the
     /// trusted proxy wrote in its header. A proxy appends to a list a
     /// client may have started, so only the last entry is the proxy's own.
-    fn client(&self, peer: Option<IpAddr>, head: &Head) -> rate::Client {
-        let forwarded =
-            self.config.proxy_header.as_deref().and_then(|name| head.header(name)).and_then(forwarded_address);
+    fn client(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> rate::Client {
+        // With several headers of this name, the one written last is the
+        // proxy's own.
+        let forwarded = self
+            .config
+            .proxy_header
+            .as_deref()
+            .and_then(|name| headers.get_all(name).iter().next_back())
+            .and_then(|value| value.to_str().ok())
+            .and_then(forwarded_address);
         forwarded.or(peer).unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)).into()
     }
 
-    fn answer(&self, stream: &mut TcpStream, head: &Head, rest: Vec<u8>) -> Answer {
-        let reply = match (head.method.as_str(), head.path.as_str()) {
+    async fn answer(self: &Arc<Self>, peer: Option<IpAddr>, request: Request<Incoming>) -> Answer {
+        let (head, body) = request.into_parts();
+        let reply = match (head.method.as_str(), head.uri.path()) {
             ("GET" | "HEAD", "/healthz") => Reply { status: 200, body: json!({ "status": "ok" }), retry_after: None },
             ("GET" | "HEAD", path) if path.starts_with("/s/") => {
-                match self.store.path(&path[3..]).and_then(|path| std::fs::read(path).ok()) {
+                let (relay, name) = (self.clone(), path[3..].to_string());
+                let picture = tokio::task::spawn_blocking(move || {
+                    relay.store.path(&name).and_then(|path| std::fs::read(path).ok())
+                })
+                .await
+                .ok()
+                .flatten();
+                match picture {
                     Some(picture) => return Answer::Picture(picture),
                     None => Reply::error(404, "not_found", "There is no such screenshot."),
                 }
             }
-            ("POST", "/v1/feedback") => self.post(stream, head, rest),
+            ("POST", "/v1/feedback") => self.post(peer, &head, body).await,
             (_, "/healthz" | "/v1/feedback") => {
                 Reply::error(405, "method_not_allowed", "That method is not allowed here.")
             }
@@ -405,9 +457,12 @@ impl Relay {
         Answer::Json(reply)
     }
 
-    fn post(&self, stream: &mut TcpStream, head: &Head, rest: Vec<u8>) -> Reply {
-        let json =
-            head.header("Content-Type").is_some_and(|kind| kind.to_ascii_lowercase().starts_with("application/json"));
+    async fn post(self: &Arc<Self>, peer: Option<IpAddr>, head: &Parts, body: Incoming) -> Reply {
+        let json = head
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|kind| kind.to_str().ok())
+            .is_some_and(|kind| kind.to_ascii_lowercase().starts_with("application/json"));
         if !json {
             // Also keeps web pages from posting here unasked: a browser
             // asks first for this content type, and the relay never says
@@ -415,48 +470,56 @@ impl Relay {
             return Reply::error(415, "unsupported", "Send the feedback as application/json.");
         }
         let max = self.config.max_request_bytes();
-        if head
-            .header("Content-Length")
-            .and_then(|length| length.parse::<usize>().ok())
-            .is_some_and(|length| length > max)
-        {
-            return refusal(Refused::TooLarge);
+        let announced = head
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|length| length.to_str().ok())
+            .and_then(|length| length.parse::<usize>().ok());
+        if announced.is_some_and(|length| length > max) {
+            return too_large();
         }
         // The client's hour is used up before its body is read, so a client
         // that has had its share cannot make the relay wait for more.
-        if let Err(reply) =
-            self.admit(self.client(stream.peer_addr().ok().map(|address| address.ip()), head), Instant::now())
-        {
+        if let Err(reply) = self.admit(self.client(peer, &head.headers), Instant::now()) {
             return reply;
         }
-        match http::read_body(stream, head, rest, max, Instant::now() + self.config.upload_timeout) {
-            Ok(raw) => self.submit(&raw, Instant::now()),
-            Err(refused) => refusal(refused),
+        // Without a length, hyper takes a request for one without a body.
+        if announced.is_none() && !head.headers.contains_key(header::TRANSFER_ENCODING) {
+            return Reply::error(411, "bad_request", "The request needs a Content-Length.");
+        }
+        // One deadline for the whole body, however slowly it trickles in.
+        let raw = match timeout(self.config.upload_timeout, Limited::new(body, max).collect()).await {
+            Err(_) => return Reply::error(408, "timeout", "The request took too long to arrive."),
+            Ok(Err(error)) if error.is::<LengthLimitError>() => return too_large(),
+            Ok(Err(_)) => return Reply::error(400, "bad_request", "The request could not be read."),
+            Ok(Ok(collected)) => collected.to_bytes(),
+        };
+        let relay = self.clone();
+        match tokio::task::spawn_blocking(move || relay.submit(&raw, Instant::now())).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                eprintln!("filing feedback failed: {error}");
+                Reply::error(500, "internal", "The relay has a problem. Try again later.")
+            }
         }
     }
 
-    fn connection(&self, mut stream: TcpStream) {
-        let _ = stream.set_nodelay(true);
-        let (answer, with_body) = match http::read_head(&mut stream, Instant::now() + self.config.head_timeout) {
-            Ok((head, rest)) => (self.answer(&mut stream, &head, rest), head.method != "HEAD"),
-            Err(Refused::TooLarge) => {
-                (Answer::Json(Reply::error(431, "bad_request", "The request headers are too large.")), true)
-            }
-            Err(refused) => (Answer::Json(refusal(refused)), true),
-        };
-        let (status, headers, body) = match answer {
+    async fn handle(
+        self: Arc<Self>,
+        peer: Option<IpAddr>,
+        request: Request<Incoming>,
+    ) -> Result<Response<Full<Bytes>>, Infallible> {
+        let (status, headers, body) = match self.answer(peer, request).await {
             Answer::Picture(picture) => (
                 200,
-                [
-                    ("Content-Type", "image/png"),
-                    ("X-Content-Type-Options", "nosniff"),
-                    ("Content-Security-Policy", "default-src 'none'"),
+                vec![
+                    ("Content-Type", "image/png".to_string()),
+                    ("X-Content-Type-Options", "nosniff".to_string()),
+                    ("Content-Security-Policy", "default-src 'none'".to_string()),
                     // Short, so that a picture taken down stops being served
                     // from caches soon.
-                    ("Cache-Control", "public, max-age=3600"),
-                ]
-                .map(|(name, value)| (name, value.to_string()))
-                .to_vec(),
+                    ("Cache-Control", "public, max-age=3600".to_string()),
+                ],
                 picture,
             ),
             Answer::Json(reply) => {
@@ -467,35 +530,87 @@ impl Relay {
                 (reply.status, headers, reply.body.to_string().into_bytes())
             }
         };
-        let _ = http::respond(&mut stream, status, &headers, &body, with_body, Instant::now() + REPLY_TIME);
+        let mut response = Response::new(Full::new(Bytes::from(body)));
+        *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        for (name, value) in headers {
+            if let Ok(value) = HeaderValue::from_str(&value) {
+                response.headers_mut().insert(name, value);
+            }
+        }
+        Ok(response)
     }
 
-    /// Answers connections, one thread each, until the process ends.
+    /// One connection, one request. Headers that do not arrive in time get
+    /// `408`; what the client is still sending after its answer is let
+    /// through for a moment, so that it reads the answer instead of a
+    /// broken connection.
+    async fn connection(self: Arc<Self>, mut stream: TcpStream, peer: Option<IpAddr>) {
+        let _ = stream.set_nodelay(true);
+        let mut http = http1::Builder::new();
+        http.timer(TokioTimer::new())
+            .header_read_timeout(self.config.head_timeout)
+            .max_buf_size(MAX_HEAD)
+            .keep_alive(false);
+        let relay = self.clone();
+        let service = service_fn(move |request| relay.clone().handle(peer, request));
+        if let Err(error) = http.serve_connection(TokioIo::new(&mut stream), service).await {
+            if error.is_timeout() {
+                let body = Reply::error(408, "timeout", "The request took too long to arrive").body.to_string();
+                let answer = format!(
+                    "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = timeout(TIMEOUT_REPLY_TIME, stream.write_all(answer.as_bytes())).await;
+            }
+        }
+        let _ = timeout(TIMEOUT_REPLY_TIME, stream.shutdown()).await;
+        let mut buffer = [0; 16 * 1024];
+        let mut drained = 0;
+        let linger = async {
+            while drained < 1024 * 1024 {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => drained += read,
+                }
+            }
+        };
+        let _ = timeout(Duration::from_secs(1), linger).await;
+    }
+
+    async fn accept(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let active = Arc::new(AtomicUsize::new(0));
+        // A connection's deadlines in total, so that nothing lingers.
+        let lifetime = self.config.head_timeout + self.config.upload_timeout + ANSWER_TIME;
+        loop {
+            let Ok((stream, address)) = listener.accept().await else {
+                // Out of file descriptors, perhaps: do not spin.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                active.fetch_sub(1, Ordering::SeqCst);
+                continue;
+            }
+            let (relay, slot) = (self.clone(), Slot(active.clone()));
+            tokio::spawn(async move {
+                let _ = timeout(lifetime, relay.connection(stream, Some(address.ip()))).await;
+                drop(slot);
+            });
+        }
+    }
+
+    /// Answers connections until the process ends. The thread it returns
+    /// runs a one-threaded async runtime for the network; the work that
+    /// blocks goes to tokio's blocking threads.
     pub fn serve(self: &Arc<Self>, listener: TcpListener) -> JoinHandle<()> {
         let relay = self.clone();
-        let active = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else {
-                    // Out of file descriptors, perhaps: do not spin.
-                    std::thread::sleep(Duration::from_millis(50));
-                    continue;
-                };
-                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    continue;
-                }
-                let (relay, active) = (relay.clone(), active.clone());
-                let spawned = std::thread::Builder::new().spawn({
-                    let active = active.clone();
-                    move || {
-                        relay.connection(stream);
-                        active.fetch_sub(1, Ordering::SeqCst);
-                    }
-                });
-                if spawned.is_err() {
-                    active.fetch_sub(1, Ordering::SeqCst);
-                }
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build();
+            match runtime.map(|runtime| runtime.block_on(relay.accept(listener))) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) | Err(error) => eprintln!("the relay stopped listening: {error}"),
             }
         })
     }
@@ -520,14 +635,8 @@ fn unconfirmed() -> Reply {
     )
 }
 
-/// The answer to a request that could not be read.
-fn refusal(refused: Refused) -> Reply {
-    match refused {
-        Refused::Slow => Reply::error(408, "timeout", "The request took too long to arrive."),
-        Refused::TooLarge => Reply::error(413, "too_large", "The request is too large."),
-        Refused::Malformed => Reply::error(400, "bad_request", "The request could not be read."),
-        Refused::LengthRequired => Reply::error(411, "bad_request", "The request needs a Content-Length."),
-    }
+fn too_large() -> Reply {
+    Reply::error(413, "too_large", "The request is too large.")
 }
 
 /// The last address in a forwarding header, with or without a port.

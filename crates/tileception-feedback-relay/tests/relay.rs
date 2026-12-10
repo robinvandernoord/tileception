@@ -619,3 +619,39 @@ fn answers_everything_else_in_json() {
     assert_eq!(response.body_mut().read_json::<Value>().unwrap()["error"], "unsupported");
     assert!(filed(&setup).is_empty());
 }
+
+#[test]
+fn serves_at_most_256_connections_and_recovers() {
+    let setup = start(&[("RELAY_HEAD_TIMEOUT_SECS", "3")]);
+    let mut silent: Vec<TcpStream> = (0..256).map(|_| connect(&setup)).collect();
+    // Let the relay accept them all first.
+    std::thread::sleep(Duration::from_millis(500));
+    // The 257th is closed unanswered while the others hold their places.
+    let mut extra = connect(&setup);
+    extra.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut buffer = [0; 64];
+    assert_eq!(extra.read(&mut buffer).unwrap_or(0), 0, "nothing is said to a connection over the cap");
+    // The silent ones are answered at their deadline, which frees the places.
+    for stream in &mut silent {
+        assert!(status_line(stream, Duration::from_secs(6)).contains("408"));
+    }
+    // A cut-off connection keeps its place until its client hangs up.
+    drop(silent);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(health(&setup).0, 200);
+}
+
+#[test]
+fn refuses_huge_headers_and_leaves_out_the_body_of_a_head_request() {
+    let setup = start(&[]);
+    let mut stream = connect(&setup);
+    write!(stream, "GET /healthz HTTP/1.1\r\nHost: r\r\nX-Filler: {}\r\n\r\n", "a".repeat(40_000)).unwrap();
+    assert!(status_line(&mut stream, Duration::from_secs(5)).contains("431"));
+    let mut stream = connect(&setup);
+    write!(stream, "HEAD /healthz HTTP/1.1\r\nHost: r\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let _ = stream.read_to_string(&mut answer);
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.ends_with("\r\n\r\n"), "a HEAD answer has no body: {answer:?}");
+}

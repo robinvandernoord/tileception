@@ -8,7 +8,11 @@ relay's address.
 
 It is written in Rust because the repository has no other server-side
 language, and it reuses crates the compositor already builds (`ureq`, `png`,
-`ring`). Like `tileception-notify` it is an independent workspace: it is not
+`ring`). It serves HTTP with [hyper](https://hyper.rs/) 1.x on a small
+`tokio` runtime, with only the features it needs: hyper is the maintained
+HTTP/1.1 implementation under most Rust web servers, parses requests and
+chunked bodies, and has a header read timeout. A framework such as axum would
+add routing and middleware the three endpoints do not need. Like `tileception-notify` it is an independent workspace: it is not
 part of the Tileception packages.
 
 ## What it does
@@ -58,11 +62,16 @@ screenshot. A submission that GitHub certainly refused (a 4xx) leaves nothing
 behind and can be sent again. An unconfirmed submission is remembered for a
 day; its screenshot stays on the volume.
 
-Each connection is served on its own thread with deadlines: the request line
+Each connection serves one request and has deadlines: the request line
 and headers must arrive within `RELAY_HEAD_TIMEOUT_SECS` (10) and the whole
 body within `RELAY_UPLOAD_TIMEOUT_SECS` (60), however slowly it trickles in,
 or the client gets `408`. Slow uploads therefore cannot keep the health check
-or other clients waiting. At most 256 connections are served at once.
+or other clients waiting. At most 256 connections are served at once; more
+are closed unanswered. Networking runs on one async thread. Everything that
+blocks (decoding and encoding pictures, calling GitHub, reading files) runs
+on tokio's blocking threads, never on that one. A request hyper itself
+refuses as malformed or too large (headers over 16 KiB) gets hyper's own
+`400` or `431`, with no JSON body.
 
 The answer to a filed issue is `201`:
 
