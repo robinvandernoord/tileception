@@ -76,8 +76,8 @@ impl Caps {
     pub fn current() -> Arc<Caps> {
         static CACHE: Mutex<Option<(Instant, Arc<Caps>)>> = Mutex::new(None);
         let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((at, caps)) = cache.as_ref()
-            && at.elapsed() < CAPS_AGE
+        if let Some((probed, caps)) = cache.as_ref()
+            && probed.elapsed() < CAPS_AGE
         {
             return caps.clone();
         }
@@ -308,7 +308,7 @@ pub enum Media {
 }
 
 impl Media {
-    pub fn of(path: &Path) -> Media {
+    pub fn from_path(path: &Path) -> Media {
         match extension(path).as_str() {
             "jpg" | "png" | "webp" | "heic" | "heif" | "tiff" | "avif" | "bmp" | "gif" | "svg" => Media::Image,
             "pdf" => Media::Pdf,
@@ -385,7 +385,7 @@ impl Recipe {
             }
             Recipe::PdfCompress(_) => need("gs", "Ghostscript"),
             Recipe::PdfSearchable => need("ocrmypdf", "OCRmyPDF"),
-            Recipe::Strip => inputs.iter().find_map(|input| match Media::of(input) {
+            Recipe::Strip => inputs.iter().find_map(|input| match Media::from_path(input) {
                 Media::Sound => need("ffmpeg", "FFmpeg"),
                 Media::Pdf => need("exiftool", "ExifTool").or_else(|| need("qpdf", "qpdf")),
                 Media::Image if caps.has("exiftool") => None,
@@ -468,23 +468,23 @@ pub enum Step {
     },
     Rename {
         from: PathBuf,
-        to: PathBuf,
+        into: PathBuf,
     },
     SubtitleText {
         from: PathBuf,
-        to: PathBuf,
+        into: PathBuf,
     },
     /// A delimited table as a Markdown table or JSON.
     Table {
         from: PathBuf,
-        to: PathBuf,
+        into: PathBuf,
         delimiter: u8,
         json: bool,
     },
     /// qpdf's arguments in a file only this user can read, so the password
     /// is in no command line; run as `qpdf @file`.
     QpdfArguments {
-        to: PathBuf,
+        into: PathBuf,
         password: Secret,
         protect: bool,
         input: PathBuf,
@@ -493,7 +493,7 @@ pub enum Step {
     /// The list FFmpeg's concat reader wants.
     ConcatList {
         inputs: Vec<PathBuf>,
-        to: PathBuf,
+        into: PathBuf,
     },
 }
 
@@ -599,7 +599,7 @@ pub fn plan(job: &Job, stage: &Path, caps: &Caps) -> Result<Plan, String> {
         Recipe::Join => {
             let out = whole(&mut plan, job.naming.name(first));
             let list = scratch.join("clips.txt");
-            plan.steps.push(Step::ConcatList { inputs: job.inputs.clone(), to: list.clone() });
+            plan.steps.push(Step::ConcatList { inputs: job.inputs.clone(), into: list.clone() });
             let mut args: Vec<OsString> = FFMPEG_QUIET.iter().map(OsString::from).collect();
             args.extend(["-f", "concat", "-safe", "0", "-i"].map(OsString::from));
             args.push(list.into_os_string());
@@ -612,8 +612,8 @@ pub fn plan(job: &Job, stage: &Path, caps: &Caps) -> Result<Plan, String> {
             let mut taken = HashSet::new();
             for input in &inputs {
                 let name = input.file_name().ok_or("a file without a name cannot be moved")?;
-                let to = unique_in(folder, &name.to_string_lossy(), &mut taken);
-                plan.steps.push(run_on("mv", &["-n", "--"], &[input, &to]));
+                let into = unique_in(folder, &name.to_string_lossy(), &mut taken);
+                plan.steps.push(run_on("mv", &["-n", "--"], &[input, &into]));
             }
         }
         recipe => {
@@ -664,7 +664,7 @@ fn office(
     let extension = filter.split(':').next().unwrap_or(filter);
     let stem = input.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
     let written = scratch.join(format!("{stem}.{extension}"));
-    Ok(vec![run(program, args), Step::Rename { from: written, to: out.into() }])
+    Ok(vec![run(program, args), Step::Rename { from: written, into: out.into() }])
 }
 
 fn pandoc(input: &Path, out: &Path, target: &str) -> Step {
@@ -751,7 +751,7 @@ fn one(recipe: &Recipe, input: &Path, out: &Path, scratch: &Path, caps: &Caps) -
             };
             match *target {
                 "tsv" if delimiter == b'\t' && table != input => {
-                    steps.push(Step::Rename { from: table, to: out.into() });
+                    steps.push(Step::Rename { from: table, into: out.into() });
                 }
                 "tsv" => steps.extend(office(
                     caps,
@@ -761,11 +761,11 @@ fn one(recipe: &Recipe, input: &Path, out: &Path, scratch: &Path, caps: &Caps) -
                     scratch,
                     out,
                 )?),
-                target => steps.push(Step::Table { from: table, to: out.into(), delimiter, json: target == "json" }),
+                target => steps.push(Step::Table { from: table, into: out.into(), delimiter, json: target == "json" }),
             }
             steps
         }
-        Recipe::SubtitleText => vec![Step::SubtitleText { from: input.into(), to: out.into() }],
+        Recipe::SubtitleText => vec![Step::SubtitleText { from: input.into(), into: out.into() }],
         Recipe::Unpack => {
             let mut steps = vec![Step::Mkdir(out.into())];
             steps.push(unpack(&source, input, out));
@@ -806,20 +806,20 @@ fn one(recipe: &Recipe, input: &Path, out: &Path, scratch: &Path, caps: &Caps) -
         Recipe::PdfSearchable => vec![run_on("ocrmypdf", &["--skip-text"], &[input, out])],
         Recipe::PdfProtect(password) | Recipe::PdfUnlock(password) => {
             let arguments = scratch.join("qpdf-arguments");
-            let mut at = OsString::from("@");
-            at.push(&arguments);
+            let mut argument = OsString::from("@");
+            argument.push(&arguments);
             vec![
                 Step::QpdfArguments {
-                    to: arguments,
+                    into: arguments,
                     password: password.clone(),
                     protect: matches!(recipe, Recipe::PdfProtect(_)),
                     input: input.into(),
                     out: out.into(),
                 },
-                run("qpdf", [at]),
+                run("qpdf", [argument]),
             ]
         }
-        Recipe::Strip => match Media::of(input) {
+        Recipe::Strip => match Media::from_path(input) {
             Media::Sound => {
                 vec![ffmpeg(input, &["-map", "0", "-map_metadata", "-1", "-map_chapters", "-1", "-c", "copy"], out)]
             }
@@ -929,8 +929,8 @@ pub fn unique_in(folder: &Path, name: &str, taken: &mut HashSet<PathBuf>) -> Pat
     let path = Path::new(name);
     let (stem, ending) = match name.to_ascii_lowercase() {
         lower if [".tar.gz", ".tar.bz2", ".tar.xz"].iter().any(|ending| lower.ends_with(ending)) => {
-            let at = lower.rfind(".tar.").unwrap_or(name.len());
-            (name[..at].to_string(), name[at..].to_string())
+            let cut = lower.rfind(".tar.").unwrap_or(name.len());
+            (name[..cut].to_string(), name[cut..].to_string())
         }
         _ => match (path.file_stem(), path.extension()) {
             (Some(stem), Some(extension)) => {
@@ -956,17 +956,17 @@ pub fn place(outputs: &[Output]) -> Result<Vec<PathBuf>, String> {
     let mut placed = Vec::new();
     for output in outputs {
         let name = output.staged.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        let to = unique_in(&output.beside, &name, &mut taken);
-        if std::fs::rename(&output.staged, &to).is_err() {
+        let into = unique_in(&output.beside, &name, &mut taken);
+        if std::fs::rename(&output.staged, &into).is_err() {
             // Another filesystem: mv copies and removes.
-            let moved = Command::new("mv").arg("--").arg(&output.staged).arg(&to).stdin(Stdio::null()).output();
+            let moved = Command::new("mv").arg("--").arg(&output.staged).arg(&into).stdin(Stdio::null()).output();
             match moved {
                 Ok(done) if done.status.success() => {}
                 Ok(done) => return Err(last_line(&String::from_utf8_lossy(&done.stderr))),
                 Err(error) => return Err(error.to_string()),
             }
         }
-        placed.push(to);
+        placed.push(into);
     }
     Ok(placed)
 }
@@ -1068,48 +1068,49 @@ fn made(path: &Path) -> bool {
 }
 
 fn take(step: &Step, log: &Path, handle: &Handle) -> Result<(), String> {
-    let io = |error: std::io::Error| error.to_string();
+    let failed = |error: std::io::Error| error.to_string();
     match step {
-        Step::Mkdir(folder) => std::fs::create_dir_all(folder).map_err(io),
-        Step::Rename { from, to } => {
-            std::fs::rename(from, to).map_err(|error| format!("{} was not made ({error})", display_name(from)))
+        Step::Mkdir(folder) => std::fs::create_dir_all(folder).map_err(failed),
+        Step::Rename { from, into } => {
+            std::fs::rename(from, into).map_err(|error| format!("{} was not made ({error})", display_name(from)))
         }
-        Step::SubtitleText { from, to } => {
-            let text = std::fs::read_to_string(from).map_err(io)?;
-            std::fs::write(to, subtitle_text(&text)).map_err(io)
+        Step::SubtitleText { from, into } => {
+            let text = std::fs::read_to_string(from).map_err(failed)?;
+            std::fs::write(into, subtitle_text(&text)).map_err(failed)
         }
-        Step::Table { from, to, delimiter, json } => {
-            let text = std::fs::read_to_string(from).map_err(io)?;
+        Step::Table { from, into, delimiter, json } => {
+            let text = std::fs::read_to_string(from).map_err(failed)?;
             let rows = parse_table(&text, *delimiter);
-            std::fs::write(to, if *json { table_json(&rows) } else { table_markdown(&rows) }).map_err(io)
+            std::fs::write(into, if *json { table_json(&rows) } else { table_markdown(&rows) }).map_err(failed)
         }
-        Step::QpdfArguments { to, password, protect, input, out } => {
+        Step::QpdfArguments { into, password, protect, input, out } => {
             use std::os::unix::fs::OpenOptionsExt;
             let (input, out) = (input.to_string_lossy(), out.to_string_lossy());
             let Secret(password) = password;
-            // One argument to a line.
+            // One argument into a line.
             let lines = if *protect {
                 format!("--encrypt\n{password}\n{password}\n256\n--\n{input}\n{out}\n")
             } else {
                 format!("--password={password}\n--decrypt\n{input}\n{out}\n")
             };
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to).map_err(io)?;
-            file.write_all(lines.as_bytes()).map_err(io)
+            let mut file =
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(into).map_err(failed)?;
+            file.write_all(lines.as_bytes()).map_err(failed)
         }
-        Step::ConcatList { inputs, to } => {
+        Step::ConcatList { inputs, into } => {
             let mut list = String::new();
             for input in inputs {
                 list.push_str(&format!("file '{}'\n", input.to_string_lossy().replace('\'', "'\\''")));
             }
-            std::fs::write(to, list).map_err(io)
+            std::fs::write(into, list).map_err(failed)
         }
         Step::Run { program, args, dir, stdout } => {
             use std::os::unix::process::CommandExt;
-            let errors = std::fs::File::create(log).map_err(io)?;
+            let errors = std::fs::File::create(log).map_err(failed)?;
             let mut command = Command::new(program);
             command.args(args).stdin(Stdio::null()).stderr(errors).process_group(0);
             match stdout {
-                Some(path) => command.stdout(std::fs::File::create(path).map_err(io)?),
+                Some(path) => command.stdout(std::fs::File::create(path).map_err(failed)?),
                 None => command.stdout(Stdio::null()),
             };
             if let Some(dir) = dir {
