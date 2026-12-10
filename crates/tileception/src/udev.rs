@@ -542,6 +542,9 @@ pub fn init(
             }
             state.idle_activity();
             state.discover_gpus();
+            // libinput's lid reports are from before the pause and come
+            // after the scan: the lid may have opened meanwhile.
+            state.read_lid(true);
             state.scan_connectors();
             state.schedule_render();
         }
@@ -555,6 +558,9 @@ pub fn init(
         UdevEvent::Removed { device_id } => state.remove_gpu(device_id),
     })?;
 
+    // Before the first scan, so a panel under a closed lid is not lit:
+    // libinput reports the lid later, if at all.
+    state.read_lid(false);
     state.scan_connectors();
     Ok(())
 }
@@ -612,6 +618,7 @@ impl Tileception {
                 lit.reset_scanout(&self.loop_handle, "after wake");
             }
         }
+        self.read_lid(false);
         self.scan_connectors();
         self.schedule_render();
     }

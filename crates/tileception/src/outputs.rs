@@ -74,7 +74,7 @@ struct PreviewDesktop {
 
 #[derive(Default)]
 pub struct Outputs {
-    connected: BTreeMap<String, Output>,
+    pub(crate) connected: BTreeMap<String, Output>,
     globals: BTreeMap<String, GlobalId>,
     preview: Option<OutputPreview>,
     generation: u64,
@@ -270,7 +270,7 @@ impl Tileception {
         let mut runtime = Vec::new();
         for output in self.outputs.connected.values() {
             let explicit = self.output_entry(proposed, output);
-            let mut setting = explicit.or_else(|| proposed.get("*")).cloned().unwrap_or_default();
+            let mut setting = self.configured_setting(proposed, output);
             // The closed lid turns the panel off as `enabled = false` would.
             if lid.panels_off.contains(&output.name()) {
                 setting.enabled = false;
@@ -683,6 +683,12 @@ impl Tileception {
         output: &Output,
     ) -> Option<&'a OutputConfig> {
         crate::scale::entry(outputs, &output.name(), self.output_identity(output).as_deref())
+    }
+
+    /// What `proposed` sets for `output` before the lid has its say; see
+    /// [`configured`].
+    pub fn configured_setting(&self, proposed: &BTreeMap<String, OutputConfig>, output: &Output) -> OutputConfig {
+        configured(proposed, &output.name(), self.output_identity(output).as_deref())
     }
 
     /// Returns whether a config reference (e.g. `mirror` or touchscreen `output`) matches `output`.
@@ -1642,8 +1648,8 @@ impl Tileception {
         let result = self.apply_configured_outputs(&proposed);
         // Whether the screens changed or not, a closed lid with no other
         // screen on hides everything.
-        let lock = self.lid_plan(&proposed).lock;
-        self.lock_for_lid(lock);
+        let plan = self.lid_plan(&proposed);
+        self.settle_lid_lock(&plan);
         result
     }
 
@@ -1657,21 +1663,6 @@ impl Tileception {
             };
         }
         Ok(())
-    }
-
-    /// What the lid asks of the connected screens with `proposed` settings.
-    pub(crate) fn lid_plan(&self, proposed: &BTreeMap<String, OutputConfig>) -> crate::lid::LidPlan {
-        let screens: Vec<_> = self
-            .outputs
-            .connected
-            .keys()
-            .map(|name| crate::lid::LidScreen {
-                name,
-                builtin: self.builtin_panel(name),
-                enabled: proposed.get(name).or_else(|| proposed.get("*")).is_none_or(|setting| setting.enabled),
-            })
-            .collect();
-        crate::lid::plan(self.outputs.lid.is_closed(), self.config.file.general.lid, &screens)
     }
 
     pub(crate) fn configure_output_layouts(&mut self) {
@@ -2140,6 +2131,14 @@ impl Tileception {
 /// Every window of a world: tiled, floating and minimized.
 fn world_windows(world: &World) -> Vec<WindowId> {
     remembered_windows(&world.snapshot().root).into_iter().chain(world.minimized()).collect()
+}
+
+/// What `proposed` sets for a screen before the lid has its say: its own
+/// entry (monitor identity first, then connector), else `"*"`, else the
+/// defaults. Whether a screen is on comes from here for the display code
+/// and the lid alike, so they always agree.
+pub fn configured(proposed: &BTreeMap<String, OutputConfig>, connector: &str, identity: Option<&str>) -> OutputConfig {
+    crate::scale::entry(proposed, connector, identity).cloned().unwrap_or_default()
 }
 
 /// Formats the ` monitor "<identity>"` suffix for `outputs_status`.
