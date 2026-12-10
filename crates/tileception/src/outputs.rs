@@ -88,11 +88,40 @@ pub struct Outputs {
     /// The areas of the last screen, from when it went, so they come back
     /// with it.
     remembered: Option<Remembered>,
-    /// Saved desktops of disconnected outputs, keyed by [`Tileception::screen_key`],
+    /// Saved desktops of disconnected outputs, by [`Tileception::screen_key`],
     /// so their windows return to the same layout on reconnect.
-    departed: BTreeMap<String, Departed>,
+    departed: Vec<(ScreenKey, Departed)>,
+    /// Every screen seen this session, so twin monitors are not treated as a
+    /// moved one.
+    seen: Vec<ScreenKey>,
     /// Screens that show another instead of a desktop of their own.
     pub mirroring: crate::mirroring::Mirroring,
+}
+
+/// Identifies a screen for saved desktop state by connector name and optional
+/// EDID monitor identity (shared by identical monitors without serial numbers).
+#[derive(Debug, Clone, PartialEq)]
+struct ScreenKey {
+    connector: String,
+    monitor: Option<String>,
+}
+
+impl ScreenKey {
+    /// Finds the index of the matching entry in `saved`:
+    /// 1. Exact `(connector, monitor)` match.
+    /// 2. Unique `monitor` match on a different connector (when `self.monitor` is `Some`).
+    fn find<'a>(&self, saved: impl IntoIterator<Item = &'a ScreenKey>) -> Option<usize> {
+        let saved: Vec<&ScreenKey> = saved.into_iter().collect();
+        if let Some(index) = saved.iter().position(|key| *key == self) {
+            return Some(index);
+        }
+        self.monitor.as_ref()?;
+        let mut same = saved.iter().enumerate().filter(|(_, key)| key.monitor == self.monitor);
+        match (same.next(), same.next()) {
+            (Some((index, _)), None) => Some(index),
+            _ => None,
+        }
+    }
 }
 
 /// What a screen that went had: its areas' desktops and which was active.
@@ -105,7 +134,7 @@ struct Departed {
 /// one world, and this says where each goes back.
 struct Remembered {
     /// The screen's `screen_key`.
-    name: String,
+    name: ScreenKey,
     active: usize,
     areas: Vec<RememberedArea>,
 }
@@ -611,6 +640,7 @@ impl Tileception {
     /// desktop starts as a mirror, so programs never see it come and go;
     /// `configure_outputs` settles the rest.
     pub fn connect_output(&mut self, output: Output) {
+        self.screen_arrives(&output);
         let outputs = &self.config.file.outputs;
         let source = crate::scale::validate(outputs)
             .ok()
@@ -641,7 +671,7 @@ impl Tileception {
     pub fn all_outputs(&self) -> Vec<Output> {
         let mut outputs: Vec<_> = self.outputs.parked.values().map(|desktop| desktop.output.clone()).collect();
         outputs.extend(self.output.clone());
-        outputs.sort_by_key(Output::name);
+        outputs.sort_by(|first, second| arrangement_order(&first.name(), &second.name()));
         outputs
     }
 
@@ -649,6 +679,11 @@ impl Tileception {
     /// split screen, its active area.
     pub fn is_active_output(&self) -> bool {
         self.output == self.outputs.active && self.split().is_none_or(|areas| areas.context == areas.active)
+    }
+
+    /// Output scales of all active and parked desktops.
+    pub fn screen_scales(&self) -> Vec<f64> {
+        std::iter::once(self.scale).chain(self.outputs.parked.values().map(|desktop| desktop.scale)).collect()
     }
 
     pub fn output_named(&self, name: &str) -> Option<Output> {
@@ -692,13 +727,44 @@ impl Tileception {
             .or_else(|| self.outputs.connected.values().find(|output| self.refers_to(reference, output)).cloned())
     }
 
-    /// Key used to remember a disconnected output's desktops (monitor identity, else connector name).
-    fn screen_key(&self, output: &Output) -> String {
-        self.output_identity(output).unwrap_or_else(|| output.name())
+    /// Key for remembering a disconnected output's desktops (connector + EDID identity).
+    fn screen_key(&self, output: &Output) -> ScreenKey {
+        ScreenKey { connector: output.name(), monitor: crate::edid::identity(output) }
+    }
+
+    /// Records `output` in `seen` and rekeys saved state if an unplugged
+    /// monitor moved to another connector.
+    fn screen_arrives(&mut self, output: &Output) {
+        let key = self.screen_key(output);
+        let Some(index) = key.find(&self.outputs.seen) else {
+            self.outputs.seen.push(key);
+            return;
+        };
+        let known = self.outputs.seen[index].clone();
+        if known == key {
+            return;
+        }
+        let elsewhere = self.outputs.connected.values().any(|other| other != output && self.screen_key(other) == known);
+        if elsewhere {
+            // Record the twin so `find` will not treat either as moved.
+            self.outputs.seen.push(key);
+            return;
+        }
+        tracing::info!("{} is the monitor that was on {}", key.connector, known.connector);
+        for (saved, _) in &mut self.outputs.departed {
+            if *saved == known {
+                *saved = key.clone();
+            }
+        }
+        if let Some(remembered) = self.outputs.remembered.as_mut().filter(|remembered| remembered.name == known) {
+            remembered.name = key.clone();
+        }
+        self.outputs.seen[index] = key;
     }
 
     /// Adds a fresh desktop, retaining the current desktop on first connection.
     pub fn add_output(&mut self, output: Output) {
+        self.screen_arrives(&output);
         // The first screen puts the windows back on one.
         self.mark_toplevels_dirty();
         self.outputs.connected.insert(output.name(), output.clone());
@@ -747,7 +813,8 @@ impl Tileception {
         let claimed: Vec<WindowId> = self
             .outputs
             .departed
-            .values()
+            .iter()
+            .map(|(_, departed)| departed)
             .flat_map(|departed| &departed.desktops)
             .flat_map(|desktop| world_windows(&desktop.world))
             .collect();
@@ -766,12 +833,10 @@ impl Tileception {
                 })
             })
             .collect();
+        let key = self.screen_key(output);
+        self.outputs.departed.retain(|(saved, _)| *saved != key);
         if desktops.iter().any(|desktop| !world_windows(&desktop.world).is_empty()) {
-            let key = self.screen_key(output);
-            self.outputs.departed.insert(key, Departed { active, desktops });
-        } else {
-            let key = self.screen_key(output);
-            self.outputs.departed.remove(&key);
+            self.outputs.departed.push((key, Departed { active, desktops }));
         }
     }
 
@@ -780,9 +845,10 @@ impl Tileception {
     /// longer has give their windows to the first.
     fn restore_departed(&mut self, output: &Output) {
         let key = self.screen_key(output);
-        let Some(Departed { active: was_active, mut desktops }) = self.outputs.departed.remove(&key) else {
+        let Some(index) = self.outputs.departed.iter().position(|(saved, _)| *saved == key) else {
             return;
         };
+        let (_, Departed { active: was_active, mut desktops }) = self.outputs.departed.remove(index);
         let count = self.outputs.areas.get(&output.name()).map_or(1, |areas| areas.shares.len());
         let active = self.active_area();
         let mut homes = Vec::new();
@@ -1454,8 +1520,8 @@ impl Tileception {
     /// When the screen whose areas were remembered is split again into as
     /// many areas, its windows go back to the areas they were in, in the
     /// layout they had there. Windows opened meanwhile stay in the first.
-    fn restore_remembered_areas(&mut self, key: &str) {
-        let Some(remembered) = self.outputs.remembered.take_if(|remembered| remembered.name == key) else {
+    fn restore_remembered_areas(&mut self, key: &ScreenKey) {
+        let Some(remembered) = self.outputs.remembered.take_if(|remembered| remembered.name == *key) else {
             return;
         };
         if remembered.areas.len() != self.area_count() || self.area_index() != 0 {
@@ -1907,7 +1973,7 @@ impl Tileception {
             // under the pointer on the new screen.
             let held = self.move_drag.filter(|drag| drag.free).and_then(|drag| {
                 let rect = self.world.float_rect(drag.window)?;
-                Some((drag.last.x - rect.x, drag.last.y - rect.y))
+                Some(((drag.last.x - rect.x, drag.last.y - rect.y), (rect.w, rect.h)))
             });
             if let Some(drag) = self.move_drag {
                 let _ = self.move_window_to_output(drag.window, &target);
@@ -1919,10 +1985,11 @@ impl Tileception {
                 drag.last = position;
             }
             if let Some(drag) = self.move_drag
-                && let Some((x_held, y_held)) = held
+                && let Some((offset, before)) = held
                 && let Some(rect) = self.world.float_rect(drag.window)
             {
-                let placed = Rect::new(position.x - x_held, position.y - y_held, rect.w, rect.h);
+                let room = self.world.float_room();
+                let placed = held_on_screen((position.x, position.y), offset, before, (rect.w, rect.h), room);
                 self.world.set_float_rect(drag.window, placed);
                 self.apply_layout();
             }
@@ -2257,10 +2324,92 @@ fn pack_in_order(positions: &mut [[i64; 2]], sizes: &[[i64; 2]]) {
     }
 }
 
+/// Canonical connector ordering used for automatic left-to-right placement,
+/// overlap resolution, and the Settings Displays map.
+pub fn arrangement_order(first: &str, second: &str) -> std::cmp::Ordering {
+    first.cmp(second)
+}
+
+/// Computes the rect for a floating window dragged onto another screen.
+/// Preserves the pointer's proportional grab offset (`offset / before`) if
+/// the window was resized to `size`, clamped within `room`.
+fn held_on_screen(pointer: (f64, f64), offset: (f64, f64), before: (f64, f64), size: (f64, f64), room: Rect) -> Rect {
+    let place = |pointer: f64, offset: f64, before: f64, size: f64, start: f64, room: f64| {
+        let fraction = if before > 0.0 { (offset / before).clamp(0.0, 1.0) } else { 0.0 };
+        let placed = pointer - fraction * size;
+        placed.min(start + room - size).max(start)
+    };
+    Rect::new(
+        place(pointer.0, offset.0, before.0, size.0, room.x, room.w),
+        place(pointer.1, offset.1, before.1, size.1, room.y, room.h),
+        size.0,
+        size.1,
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_dragged_onto_a_smaller_screen_stay_on_it() {
+        let room = Rect::new(0.0, 0.0, 600.0, 800.0);
+        // Grabbed at x=900 on a 1200 px window, shrunk to 600 px, entering at left edge.
+        let placed = held_on_screen((0.0, 300.0), (900.0, 100.0), (1200.0, 500.0), (600.0, 500.0), room);
+        assert_eq!(placed, Rect::new(0.0, 200.0, 600.0, 500.0));
+        // Entering at right edge keeps the pointer on the window.
+        let placed = held_on_screen((599.0, 300.0), (900.0, 100.0), (1200.0, 500.0), (600.0, 500.0), room);
+        assert!(placed.x <= 599.0 && 599.0 <= placed.x + placed.w);
+        assert_eq!(placed.x, 0.0);
+        // Unresized window keeps its grab offset.
+        let placed = held_on_screen((400.0, 300.0), (50.0, 20.0), (200.0, 100.0), (200.0, 100.0), room);
+        assert_eq!(placed, Rect::new(350.0, 280.0, 200.0, 100.0));
+        // Clamped to room bounds.
+        let placed = held_on_screen((590.0, 5.0), (10.0, 20.0), (200.0, 100.0), (200.0, 100.0), room);
+        assert_eq!(placed, Rect::new(400.0, 0.0, 200.0, 100.0));
+        // Non-zero room origin.
+        let room = Rect::new(1000.0, 30.0, 600.0, 800.0);
+        let placed = held_on_screen((1000.0, 30.0), (900.0, 100.0), (1200.0, 500.0), (600.0, 500.0), room);
+        assert_eq!((placed.x, placed.y), (1000.0, 30.0));
+    }
+
+    #[test]
+    fn twin_monitors_get_their_own_desktops_back() {
+        let key = |connector: &str, monitor: Option<&str>| ScreenKey {
+            connector: connector.into(),
+            monitor: monitor.map(str::to_owned),
+        };
+        // Two identical monitors without serial numbers.
+        let twin = Some("SAM S24R350");
+        let mut departed: Vec<(ScreenKey, &str)> = Vec::new();
+        let mut leave = |screen: ScreenKey, desktop| {
+            departed.retain(|(saved, _)| *saved != screen);
+            departed.push((screen, desktop));
+        };
+        // Both disconnect.
+        leave(key("DP-1", twin), "DP-1's windows");
+        leave(key("DP-2", twin), "DP-2's windows");
+        let mut back = |screen: ScreenKey| {
+            let index = screen.find(departed.iter().map(|(saved, _)| saved))?;
+            Some(departed.remove(index).1)
+        };
+        // Each reconnects on its original port and gets its own desktop back.
+        assert_eq!(back(key("DP-1", twin)), Some("DP-1's windows"));
+        assert_eq!(back(key("DP-2", twin)), Some("DP-2's windows"));
+
+        let saved = [key("DP-1", twin), key("DP-2", twin)];
+        // Reconnecting a twin on a different port is ambiguous and matches neither.
+        assert_eq!(key("HDMI-1", twin).find(&saved), None);
+        // Unique monitor identity matches across ports.
+        let dell = Some("DEL DELL U2720Q 8XYZ123");
+        assert_eq!(key("HDMI-1", dell).find(&[key("DP-1", twin), key("DP-3", dell)]), Some(1));
+        // Different monitor (or missing identity) on the same port does not match.
+        assert_eq!(key("DP-1", dell).find(&saved), None);
+        assert_eq!(key("DP-1", None).find(&saved), None);
+        assert_eq!(key("DP-1", None).find(&[key("DP-1", None)]), Some(0));
+        assert_eq!(key("DP-1", twin).find(&[key("DP-1", None)]), None);
+    }
 
     #[test]
     fn arranged_positions_normalize_negative_and_disconnected_offsets() {
