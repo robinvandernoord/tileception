@@ -30,7 +30,7 @@ use smithay::{
 use tileception_core::{Node, NodeId, Rect, WindowId, WindowRole};
 
 use crate::{
-    cursor::Cursor,
+    cursor::Cursors,
     shapes::{Shape, Shapes},
     state::Tileception,
     theme::Colour,
@@ -46,8 +46,10 @@ smithay::backend::renderer::element::render_elements! {
     Texture = TextureRenderElement<GlesTexture>,
     Clipped = CropRenderElement<AreaElement>,
     Backdrop = crate::frost::Backdrop,
+    Rain = crate::greeter::rain_gl::RainElement,
     Rounded = crate::rounded::Rounded<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
     RoundedCropped = crate::rounded::CroppedRounded,
+    ShrunkCropped = crate::shrink::CroppedShrunk,
 }
 
 smithay::backend::renderer::element::render_elements! {
@@ -61,6 +63,7 @@ smithay::backend::renderer::element::render_elements! {
     Texture = TextureRenderElement<GlesTexture>,
     Rounded = crate::rounded::Rounded<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
     RoundedCropped = crate::rounded::CroppedRounded,
+    ShrunkCropped = crate::shrink::CroppedShrunk,
 }
 
 /// How long a session takes to fade in from black, in seconds: it follows the
@@ -350,6 +353,7 @@ impl Tileception {
         if active {
             elements.extend(self.strip_elements(renderer, feedback));
             elements.extend(self.selection_elements(renderer));
+            elements.extend(self.pin_elements(renderer));
         }
         elements.extend(bar);
         // Under the bar, so the calendar and the map open over it.
@@ -403,7 +407,7 @@ impl Tileception {
                 &rect,
                 Shape { glow_radius: 24.0, glow: Colour([0.0, 0.0, 0.0, 0.45]), ..Default::default() },
             );
-            if let Some(preview) = drag.target.and_then(|target| self.world.drop_preview(target, view)) {
+            if let Some(preview) = drag.target.and_then(|target| self.world.drop_preview(target, drag.window, view)) {
                 let shape = Shape {
                     radius: theme.radius,
                     fill: (theme.accent.alpha(0.16), theme.accent.alpha(0.16)),
@@ -462,7 +466,7 @@ impl Tileception {
                 push_shape(&mut elements, shapes.as_ref(), &drawn.content, outline);
             }
             // Plugins' own surfaces go over the frames drawn for them.
-            let slots = self.dashboard_slots(self.home_centre());
+            let slots = self.dashboard_slots();
             elements.extend(self.dashboard_surface_elements(renderer, &slots));
             let mut painter = crate::ui::Painter::new(self, renderer);
             painter.alpha = fade;
@@ -490,6 +494,16 @@ impl Tileception {
         let mut float_popups = Vec::new();
         let mut floats = Vec::new();
         let area = self.area_clip();
+        // Beside pinned windows the layout fills only the room they leave:
+        // tiles stop there, as do the slots of tiles just outside it, so
+        // nothing of the layout shows behind a translucent pinned window.
+        // Menus keep the whole area, to reach over a pinned window.
+        let room = self.world.layout_room();
+        let tile_clip = if room == self.world.screen() {
+            area
+        } else {
+            Some(area.and_then(|area| intersection(&area, &room)).unwrap_or(room))
+        };
         for drawn in &drawn_windows {
             if !self.draw_capture_window(drawn.window_id, feedback) {
                 continue;
@@ -544,11 +558,11 @@ impl Tileception {
             let mask_corners =
                 round.is_none() || plain_touches_corners(&surfaces, &frame_rect, area, theme.radius, self.scale);
             push_shape(&mut elements, shapes.as_ref(), &frame_rect, self.frame(focused, mask_corners));
-            let surfaces = match &area {
+            let surfaces = match &tile_clip {
                 Some(clip) => clip_elements(surfaces, clip, self.scale),
                 None => surfaces,
             };
-            self.blur_window(window, drawn, area, &surfaces);
+            self.blur_window(window, drawn, tile_clip, &surfaces);
             elements.extend(surfaces);
         }
 
@@ -576,8 +590,8 @@ impl Tileception {
                 None => push_shape(&mut elements, shapes.as_ref(), &rect, fill),
                 Some(drawn) => {
                     for band in around(&rect, &drawn.content) {
-                        let band = match &area {
-                            Some(area) => intersection(&band, area),
+                        let band = match &tile_clip {
+                            Some(clip) => intersection(&band, clip),
                             None => Some(band),
                         };
                         let Some(band) = band else { continue };
@@ -594,7 +608,11 @@ impl Tileception {
             None => elements,
         };
         float_popups.extend(clip(popups));
-        AreaLayers { popups: float_popups, floats, tiles: clip(elements) }
+        let tiles = match &tile_clip {
+            Some(clip) => clip_elements(elements, clip, self.scale),
+            None => elements,
+        };
+        AreaLayers { popups: float_popups, floats, tiles }
     }
 
     /// A feedback still can exclude the Wizard's window and every preview of it.
@@ -735,19 +753,19 @@ impl Tileception {
 
     /// The pointer and what it drags, drawn by us when Tileception owns the
     /// screen.
-    pub fn cursor_elements(&mut self, renderer: &mut GlesRenderer, cursor: &mut Cursor) -> Vec<OutputElement> {
+    pub fn cursor_elements(&mut self, renderer: &mut GlesRenderer, cursors: &mut Cursors) -> Vec<OutputElement> {
         // The pointer is on another machine.
         if self.handoff.forwarding.is_some() || self.handoff.away {
             return Vec::new();
         }
-        let mut elements = self.pointer_elements(renderer, cursor);
+        let mut elements = self.pointer_elements(renderer, cursors);
         elements.extend(self.drag_elements(renderer));
         elements
     }
 
     /// The pointer: the client's own cursor surface when it set one,
     /// otherwise the theme's arrow.
-    fn pointer_elements(&mut self, renderer: &mut GlesRenderer, cursor: &mut Cursor) -> Vec<OutputElement> {
+    fn pointer_elements(&mut self, renderer: &mut GlesRenderer, cursors: &mut Cursors) -> Vec<OutputElement> {
         use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
         if self.draws_lock_screen() {
             self.cursor_status = CursorImageStatus::default_named();
@@ -767,9 +785,7 @@ impl Tileception {
         // Enlarged with the area while one is presented.
         let pos = self.zoom_pointer();
         let scale = self.scale;
-        if cursor.scale != scale {
-            *cursor = Cursor::load(scale);
-        }
+        let cursor = cursors.for_scale(scale);
         // Grown by shaking the mouse, or bursting.
         if let Some(elements) = self.shaken_pointer(renderer, cursor, pos) {
             return elements;
@@ -839,7 +855,7 @@ impl Tileception {
         self.picture_faded(renderer, window_id, content, 1.0)
     }
 
-    /// A window picture at some opacity.
+    /// Renders a window preview at the given opacity.
     pub fn picture_faded(
         &self,
         renderer: &mut GlesRenderer,
@@ -850,7 +866,7 @@ impl Tileception {
         self.picture_rounded(renderer, window_id, content, alpha, None)
     }
 
-    /// A window picture, its surfaces cut to `round` when given.
+    /// Renders a window preview, optionally masked to `round` or downscaled with the shrink shader.
     fn picture_rounded(
         &self,
         renderer: &mut GlesRenderer,
@@ -880,6 +896,7 @@ impl Tileception {
             output_scale,
         );
         let crop = physical(content, output_scale);
+        let shrink = if round.is_none() { self.shrink_program(renderer) } else { None };
         let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
             window.render_elements(renderer, origin, Scale::from(1.0), alpha);
         surfaces
@@ -895,10 +912,14 @@ impl Tileception {
                         }
                     }
                 }
-                None => {
-                    let scaled = RescaleRenderElement::from_element(surface, origin, scale);
-                    CropRenderElement::from_element(scaled, 1.0, crop).map(OutputElement::Scaled)
-                }
+                None => match crate::shrink::shrink(shrink.as_ref(), surface, origin, scale) {
+                    crate::shrink::Cut::Shrunk(shrunk) => {
+                        CropRenderElement::from_element(shrunk, 1.0, crop).map(OutputElement::ShrunkCropped)
+                    }
+                    crate::shrink::Cut::Plain(scaled) => {
+                        CropRenderElement::from_element(scaled, 1.0, crop).map(OutputElement::Scaled)
+                    }
+                },
             })
             .collect()
     }
@@ -942,8 +963,7 @@ fn popup_elements(
         .collect()
 }
 
-/// A live window without its popups, uniformly fitted into its slot.
-/// How a tiled window's surfaces are cut to its rounded rectangle.
+/// Parameters for masking a tiled window's surfaces to a rounded rectangle.
 #[derive(Debug, Clone)]
 pub(crate) struct Round {
     program: smithay::backend::renderer::gles::GlesTexProgram,
@@ -953,7 +973,16 @@ pub(crate) struct Round {
 }
 
 impl Tileception {
-    /// The rounding for a window drawn at `content`, if the shader compiled.
+    /// Returns the downscaling shader, compiling it on first use.
+    fn shrink_program(&self, renderer: &mut GlesRenderer) -> Option<smithay::backend::renderer::gles::GlesTexProgram> {
+        self.shrink
+            .get_or_init(|| {
+                crate::shrink::compile(renderer).map_err(|error| tracing::error!("shrink shader: {error}")).ok()
+            })
+            .clone()
+    }
+
+    /// Returns rounded-corner shader parameters for `content`, compiling the shader on first use.
     fn round_corners(&self, renderer: &mut GlesRenderer, content: &Rect) -> Option<Round> {
         let program = self
             .rounded
@@ -967,7 +996,7 @@ impl Tileception {
     }
 }
 
-/// A live window at some opacity, its surfaces cut to `round` when given.
+/// Renders a live window at the given opacity, optionally masked to `round`.
 fn live_faded(
     renderer: &mut GlesRenderer,
     window: &smithay::desktop::Window,
@@ -1082,6 +1111,7 @@ pub(crate) fn clip_elements(elements: Vec<OutputElement>, rect: &Rect, scale: f6
                 OutputElement::Scaled(element) => AreaElement::Scaled(element),
                 OutputElement::Rounded(element) => AreaElement::Rounded(element),
                 OutputElement::RoundedCropped(element) => AreaElement::RoundedCropped(element),
+                OutputElement::ShrunkCropped(element) => AreaElement::ShrunkCropped(element),
                 OutputElement::Solid(element) => AreaElement::Solid(element),
                 OutputElement::Memory(element) => AreaElement::Memory(element),
                 OutputElement::Shape(element) => AreaElement::Shape(element),
@@ -1104,7 +1134,7 @@ fn plain_touches_corners(
     let corners = crate::rounded::corners(physical(frame, scale), radius * scale as f32);
     let clip = area.map(|area| physical(&area, scale));
     surfaces.iter().any(|surface| {
-        if !matches!(surface, OutputElement::Live(_) | OutputElement::Scaled(_)) {
+        if !matches!(surface, OutputElement::Live(_) | OutputElement::Scaled(_) | OutputElement::ShrunkCropped(_)) {
             return false;
         }
         let geometry = surface.geometry(1.0.into());

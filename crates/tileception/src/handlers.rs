@@ -418,6 +418,16 @@ impl XdgShellHandler for Tileception {
         self.remove_window(surface.wl_surface());
     }
 
+    /// Other programs' window lists show the new title.
+    fn title_changed(&mut self, _surface: ToplevelSurface) {
+        self.mark_toplevels_dirty();
+    }
+
+    /// Other programs' window lists show the new app id.
+    fn app_id_changed(&mut self, _surface: ToplevelSurface) {
+        self.mark_toplevels_dirty();
+    }
+
     fn parent_changed(&mut self, surface: ToplevelSurface) {
         if let Some(window_id) = self.window_id(surface.wl_surface()) {
             self.window_parent_changed(window_id);

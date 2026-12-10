@@ -66,6 +66,8 @@ pub struct ResizeDrag {
     pub window: WindowId,
     pub side_x: tileception_core::Side,
     pub side_y: tileception_core::Side,
+    /// Only this edge moves, as when a pinned window's edge is dragged.
+    pub edge: Option<tileception_core::Side>,
     pub last: Point<f64, Logical>,
 }
 
@@ -91,6 +93,12 @@ pub struct Tileception {
     /// Windows that have been put where a dialog of their parent goes. A
     /// parent named again later leaves them where the user has them.
     settled_dialogs: std::collections::HashSet<WindowId>,
+    /// A dialog that made its parent's area the one in use as it opened,
+    /// and the area that was in use before: closing it goes back there.
+    dialog_return: Option<(WindowId, crate::outputs::AreaId)>,
+    /// When each window was placed, to tell a program that maximizes itself
+    /// as it opens from a click on its maximize button.
+    placed_at: HashMap<WindowId, f64>,
     _xdg_dialog_state: XdgDialogState,
     pub xdg_decoration_state: XdgDecorationState,
     pub shm_state: ShmState,
@@ -156,6 +164,8 @@ pub struct Tileception {
     /// Running as the desktop session (not nested or headless), so desktop
     /// services such as notifications may be started.
     pub session_services: bool,
+    /// Spawns apps in systemd scopes outside the session cgroup (full sessions only).
+    pub app_launcher: Option<crate::app_scope::Launcher>,
     pub fade_in: crate::render::FadeIn,
     /// XDG entries waiting for Xwayland startup to finish.
     pub pending_autostart: Vec<tileception_apps::AutostartEntry>,
@@ -164,6 +174,9 @@ pub struct Tileception {
     pub notification_bus: Option<String>,
     pub media_bus: Option<String>,
     pub gap_drag: Option<GapDrag>,
+    /// Windows shown at desktop size: told they are at least
+    /// `DESKTOP_WIDTH` wide and drawn scaled down into narrower slots.
+    pub desktop_size: std::collections::HashSet<WindowId>,
     pub move_drag: Option<MoveDrag>,
     pub resize_drag: Option<ResizeDrag>,
     /// A program's drag and drop in progress here.
@@ -207,15 +220,20 @@ pub struct Tileception {
     /// Set in `--greeter` mode.
     pub greeter: Option<Box<crate::greeter::Greeter>>,
     pub pending_captures: Vec<crate::capture::PendingCapture>,
-    /// The pointer image for captures that ask for it, loaded on first use.
-    pub capture_cursor: Option<crate::cursor::Cursor>,
+    /// The pointer image for captures that ask for it, for each scale, loaded
+    /// on first use.
+    pub capture_cursors: crate::cursor::Cursors,
     pub theme: crate::theme::Theme,
     pub text: std::cell::RefCell<crate::text::Text>,
     pub shapes: std::cell::OnceCell<crate::shapes::Shapes>,
-    /// The rounded corner shader for tiled windows; `None` if it did not compile.
+    /// Rounded-corner shader for tiled windows, or `None` if compilation failed.
     pub rounded: std::cell::OnceCell<Option<smithay::backend::renderer::gles::GlesTexProgram>>,
+    /// Box-filter downscaling shader for heavily scaled-down window previews, or `None` if compilation failed.
+    pub shrink: std::cell::OnceCell<Option<smithay::backend::renderer::gles::GlesTexProgram>>,
     /// Blurred backdrops for frosted panels.
     pub frost: std::cell::RefCell<crate::frost::Frost>,
+    /// The greeter's rain texture and shader.
+    pub rain: std::cell::RefCell<crate::greeter::rain_gl::RainCache>,
     /// The apps listening for whether blur behind windows is drawn.
     pub blur_managers: crate::blur::Managers,
     pub power_menu: Option<crate::power::PowerMenu>,
@@ -357,6 +375,8 @@ impl Tileception {
             xdg_shell_state,
             xdg_foreign_state,
             settled_dialogs: std::collections::HashSet::new(),
+            dialog_return: None,
+            placed_at: HashMap::new(),
             _xdg_dialog_state: xdg_dialog_state,
             xdg_decoration_state,
             shm_state,
@@ -411,6 +431,7 @@ impl Tileception {
             config,
             nested,
             gap_drag: None,
+            desktop_size: std::collections::HashSet::new(),
             move_drag: None,
             drag: None,
             resize_drag: None,
@@ -445,12 +466,14 @@ impl Tileception {
             pending_captures: Vec::new(),
             image_copy: Default::default(),
             sharing: Default::default(),
-            capture_cursor: None,
+            capture_cursors: Default::default(),
             theme,
             text: Default::default(),
             shapes: Default::default(),
             rounded: Default::default(),
+            shrink: Default::default(),
             frost: Default::default(),
+            rain: Default::default(),
             blur_managers: Default::default(),
             power_menu: None,
             feedback: None,
@@ -472,6 +495,7 @@ impl Tileception {
             doctor: Default::default(),
             duck: Default::default(),
             session_services: false,
+            app_launcher: None,
             fade_in: Default::default(),
             pending_autostart: Vec::new(),
             notification_bus: None,
@@ -593,13 +617,38 @@ impl Tileception {
         self.spawn("sh", &["-c".into(), command]);
     }
 
+    /// Spawns a program in its own systemd scope when available, or directly otherwise.
     pub fn spawn(&self, cmd: &str, args: &[String]) {
+        self.spawn_app(None, cmd, args);
+    }
+
+    /// Like [`Self::spawn`], for a command from the desktop entry with ID
+    /// `app_id` (such as `org.keepassxc.KeePassXC.desktop`). Its scope is
+    /// named after the entry, which is the app ID xdg-desktop-portal gives
+    /// the program.
+    pub fn spawn_app(&self, app_id: Option<&str>, cmd: &str, args: &[String]) {
+        let app_id = app_id.map(|app_id| app_id.strip_suffix(".desktop").unwrap_or(app_id));
+        let mut launch = self.launch_app(app_id, cmd, args);
+        launch.configure(|command| {
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+        });
+        let name = label(cmd, args);
+        launch.spawn_then(move |child| match child {
+            Ok(child) => watch_child(child, name),
+            Err(err) => tracing::warn!("could not start {name}: {err}"),
+        });
+    }
+
+    /// Spawns directly in the login session (for power/lock commands that polkit and logind check by session).
+    pub fn spawn_in_session(&self, cmd: &str, args: &[String]) {
         self.spawn_child(cmd, args, false);
     }
 
-    /// Like [`Self::spawn`], returning the process id. With `group` the
-    /// program leads a process group of its own, so it can be stopped with
-    /// everything it started.
+    /// Spawns a program directly in the login session and returns its PID.
+    /// With `group`, puts it in its own process group so the whole tree can be killed.
     pub fn spawn_child(&self, cmd: &str, args: &[String], group: bool) -> Option<u32> {
         let mut command = self.command(cmd, args);
         if group {
@@ -619,6 +668,24 @@ impl Tileception {
                 tracing::warn!("could not start {cmd}: {err}");
                 None
             }
+        }
+    }
+
+    /// Prepares a [`crate::app_scope::Launch`] from [`Self::command`], scoped when `app_launcher` is active.
+    pub fn launch(&self, cmd: &str, args: &[String]) -> crate::app_scope::Launch {
+        self.launch_app(None, cmd, args)
+    }
+
+    /// [`Self::launch`] with the app ID to name the scope after.
+    fn launch_app(&self, app_id: Option<&str>, cmd: &str, args: &[String]) -> crate::app_scope::Launch {
+        let direct = self.command(cmd, args);
+        match &self.app_launcher {
+            Some(launcher) => {
+                crate::app_scope::Launch::scoped(cmd, args, app_id, direct, launcher, |wrapper, wrapped| {
+                    self.command(wrapper, wrapped)
+                })
+            }
+            None => crate::app_scope::Launch::direct(direct),
         }
     }
 
@@ -674,11 +741,13 @@ impl Tileception {
         self.updates_client_window(&toplevel, window_id);
         self.doctor_client_window(&toplevel, window_id);
         self.windows.insert(window_id, Window::new_wayland_window(toplevel));
+        self.mark_toplevels_dirty();
     }
 
     pub fn new_x11_window(&mut self, surface: X11Surface) {
         let window_id = self.next_id();
         self.windows.insert(window_id, Window::new_x11_window(surface));
+        self.mark_toplevels_dirty();
         self.place_window(window_id);
     }
 
@@ -686,6 +755,8 @@ impl Tileception {
     /// float, everything else docks. Wayland windows call this on their first
     /// commit, once they have said what they are.
     pub fn place_window(&mut self, window_id: WindowId) {
+        // Window is now on an output and should appear in the foreign toplevel list.
+        self.mark_toplevels_dirty();
         if self.send_child_away(window_id) {
             return;
         }
@@ -697,7 +768,16 @@ impl Tileception {
         if let Some(area) = parent_area
             && self.context_area().as_ref() != Some(&area)
         {
-            self.with_area(&area, |state| state.place_window(window_id));
+            let shown = self.with_area(&area, |state| {
+                state.place_window(window_id);
+                state.world.contains_window(window_id)
+            });
+            // Like any new window it takes the keyboard, which only reaches
+            // the area in use: the dialog's area becomes that one.
+            let before = self.active_area();
+            if shown == Some(true) && self.activate_area(&area) {
+                self.dialog_return = before.filter(|before| *before != area).map(|before| (window_id, before));
+            }
             return;
         }
         let Some(window) = self.windows.get(&window_id) else { return };
@@ -709,6 +789,9 @@ impl Tileception {
                 || wants_float(window)
         });
         let placement = if float { Placement::Float } else { Placement::Dock };
+        if rule.desktop_size {
+            self.desktop_size.insert(window_id);
+        }
         tracing::info!(window = window_id.0, app = app_id(window), ?placement, "new window");
         // The new window takes the keyboard. Behind a fullscreen window it
         // would do so unseen, so that one returns to the layout first.
@@ -716,6 +799,7 @@ impl Tileception {
             self.set_fullscreen(full, false);
         }
         let now = self.now();
+        self.placed_at.insert(window_id, now);
         self.world.add_window(window_id, placement, now);
         self.restore_window_layout(window_id);
         if let Some([width, height]) = rule.size.filter(|_| float) {
@@ -857,6 +941,18 @@ impl Tileception {
     }
 
     pub fn forget_window(&mut self, window_id: WindowId) {
+        // A dialog that took the user to its parent's area, such as a
+        // password manager's unlock dialog: they go back to where they were,
+        // where what they asked for (typing a password) belongs. Unless they
+        // went to another area themselves in the meantime.
+        if let Some((_, before)) = self.dialog_return.take_if(|(dialog, _)| *dialog == window_id) {
+            let area = self.area_for_window(window_id);
+            self.forget_window(window_id);
+            if area.is_some() && area == self.active_area() {
+                self.activate_area(&before);
+            }
+            return;
+        }
         if let Some(area) = self.area_for_window(window_id)
             && self.context_area().as_ref() != Some(&area)
         {
@@ -865,9 +961,12 @@ impl Tileception {
         }
         self.selection.windows.remove(&window_id);
         self.settled_dialogs.remove(&window_id);
+        self.placed_at.remove(&window_id);
+        self.desktop_size.remove(&window_id);
         if self.windows.remove(&window_id).is_none() {
             return;
         }
+        self.mark_toplevels_dirty();
         self.window_forgotten(window_id);
         if self.move_drag.is_some_and(|drag| drag.window == window_id) {
             self.move_drag = None;
@@ -915,7 +1014,11 @@ impl Tileception {
                 if Some(placement.window) == self.fullscreen || self.world.float_needs_size(placement.window) {
                     continue;
                 }
-                let size = slot_size(&placement.rect);
+                let size = if self.desktop_size.contains(&placement.window) {
+                    desktop_size(&placement.rect, self.config.file.general.min_live_scale)
+                } else {
+                    slot_size(&placement.rect)
+                };
                 let Some(window) = self.windows.get(&placement.window) else {
                     // Another machine's window: its owner sizes it, and keeps
                     // its menus on this screen.
@@ -1069,7 +1172,14 @@ impl Tileception {
     /// fullscreen first.
     /// The maximize button in a program's own title bar: frames the window
     /// on its own, like the Maximize action, and a second press goes back.
+    /// A program's request to maximize: framing its window on its own, as
+    /// the maximize button does. Programs that remember being maximized
+    /// (Xviewer, for one) ask as they open; then the window stays a tile.
     pub fn maximize_window(&mut self, window_id: WindowId) {
+        if self.placed_at.get(&window_id).is_some_and(|placed| self.now() - placed < MAXIMIZE_AFTER) {
+            tracing::info!(window = window_id.0, "ignored a maximize request as the window opened");
+            return;
+        }
         let Some(area) = self.area_for_window(window_id) else { return };
         self.activate_area(&area);
         self.world.focus_window(window_id, self.now());
@@ -1199,6 +1309,21 @@ pub(crate) fn wants_float(window: &Window) -> bool {
 /// The size to ask of a window laid out in `slot`: the whole pixels it holds.
 /// Rounding up would make the window half a pixel too big, so it would be
 /// drawn a hair smaller than it is, resampled and blurry.
+/// The width a window at desktop size is told it has at least, wide
+/// enough for most programs to keep their desktop layout.
+pub(crate) const DESKTOP_WIDTH: f64 = 1280.0;
+
+/// The size to tell a window at desktop size: its slot enlarged to
+/// `DESKTOP_WIDTH` wide, keeping its shape, so drawing it into the slot
+/// scales it down. Never by more than to `min_scale`, below which the
+/// window would stop taking input; a slot that is wide enough stays as it is.
+pub(crate) fn desktop_size(slot: &Rect, min_scale: f64) -> Size<i32, Logical> {
+    let scale = (slot.w / DESKTOP_WIDTH).clamp(min_scale, 1.0);
+    // Rounded down, so the window drawn into the slot is at least `scale`.
+    let whole = |length: f64| (length / scale + 1e-6).floor().max(1.0) as i32;
+    (whole(slot.w), whole(slot.h)).into()
+}
+
 pub(crate) fn slot_size(slot: &Rect) -> Size<i32, Logical> {
     // A slot a rounding error short of a whole pixel still gets that pixel.
     let whole = |length: f64| (length + 1e-6).floor().max(1.0) as i32;
@@ -1264,7 +1389,7 @@ impl Tileception {
         if matches!(self.lock, crate::lock::LockState::BuiltIn)
             && std::mem::take(&mut self.builtin_locker.suspend_after_lock)
         {
-            self.spawn("systemctl", &["suspend".into()]);
+            self.spawn_in_session("systemctl", &["suspend".into()]);
         }
         for window in self.windows.values() {
             window.refresh();
@@ -1295,6 +1420,9 @@ fn label(cmd: &str, args: &[String]) -> String {
 /// Lines a started program may write to the log; the rest is dropped, so a
 /// chatty or broken program cannot fill the disk through our log.
 const CHILD_LOG_LINES: usize = 50;
+/// Seconds after a window is placed before a maximize request from its
+/// program counts as a click on its maximize button.
+const MAXIMIZE_AFTER: f64 = 2.0;
 
 /// Passes a started program's output to the log (up to a limit) and waits
 /// for it to exit, so it does not linger as a zombie.
@@ -1394,6 +1522,20 @@ impl ClientData for ClientState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_size_widens_narrow_slots_within_the_live_scale() {
+        // 640 wide is half of 1280: twice as large, keeping the shape.
+        assert_eq!(desktop_size(&Rect::new(0.0, 0.0, 640.0, 400.0), 0.5), (1280, 800).into());
+        // Narrower slots stop at the smallest scale that still takes input.
+        assert_eq!(desktop_size(&Rect::new(0.0, 0.0, 400.0, 300.0), 0.5), (800, 600).into());
+        // Wide enough already: the slot's own size.
+        assert_eq!(desktop_size(&Rect::new(0.0, 0.0, 1600.0, 900.0), 0.5), (1600, 900).into());
+        // Drawn back into the slot, it is never below the live scale.
+        let slot = Rect::new(0.0, 0.0, 333.3, 517.7);
+        let size = desktop_size(&slot, 0.5);
+        assert!(slot.w / f64::from(size.w) >= 0.5 && slot.h / f64::from(size.h) >= 0.5);
+    }
 
     #[test]
     fn a_modal_dialog_takes_its_parents_focus() {

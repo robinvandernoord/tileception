@@ -12,8 +12,7 @@
   website pages, website CI and release automation. For example,
   `chore(website): render changelog entries with Markdown`.
 - Use `docs` for user documentation such as `docs/` and the README. Vommit
-  includes `docs` in the changelog. Use `chore(plan)` for `PLAN.md` and
-  `chore(agents)` for `AGENTS.md`.
+  includes `docs` in the changelog. Use `chore(agents)` for `AGENTS.md`.
 
 ## Building and checking Tileception
 
@@ -145,14 +144,15 @@ target your own instances with `TILECEPTION_SOCKET`: without it, `tileception
 msg` reaches the user's running desktop. Say plainly what was only built and
 what was tried.
 
-## PLAN.md
+## Roadmap
 
-[PLAN.md](PLAN.md) tracks future work only: what is still to be built and the
-decisions about how. Never use it for progress or status: no "done",
-"implemented", ticked checkboxes, dates of completion, test results, or notes
-on what was or was not tried. Report those in the conversation, commit or pull
-request. When you finish a roadmap item, remove it from PLAN.md, keeping only
-any part still to come; the code and documentation describe what exists.
+Track future work in [GitHub Issues](https://github.com/robinvandernoord/tileception/issues?q=is%3Aissue+is%3Aopen+label%3Aroadmap).
+Use the `roadmap` label with a `horizon:`, `area:` and `status:` label.
+When you start working on a GitHub issue, add the `claimed` label and link
+your work in the issue. If it is already claimed, check who is working on
+it and coordinate before starting. Remove the label when you finish or
+release the issue for someone else to pick up.
+Keep lasting design decisions in [Architecture and design decisions](docs/architecture.md).
 
 ## Buttons
 

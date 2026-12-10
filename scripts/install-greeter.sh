@@ -1,10 +1,10 @@
 #!/bin/sh
 # Makes the Tileception greeter the login screen (with sudo), from a checkout:
 # installs tileception in /usr/local/bin where greetd's user can run it, the
-# greeter's state directory, /etc/tileception/greeter.toml (an existing one is
-# kept), and what sessions need to share their look with it: the
-# org.tileception.Greeter AccountsService extension and the wallpaper drop
-# folder. Then tileception-setup installs greetd if needed and makes it run
+# polkit policy for changing the greeter's settings, the greeter's state
+# directory, /etc/tileception/greeter.toml (an existing one is kept), and
+# what sessions need to share their look with it: the org.tileception.Greeter
+# AccountsService extension and the wallpaper drop folder. Then tileception-setup installs greetd if needed and makes it run
 # the greeter in place of the current login screen, which
 # uninstall-greeter.sh switches back to.
 #
@@ -37,6 +37,17 @@ else
     sudo install -D -m 755 "$build" /usr/local/bin/tileception
     echo "Installed /usr/local/bin/tileception"
 fi
+# `tileception greeter set` hands the new settings to this binary through
+# pkexec; the policy gives that password prompt a message of its own in
+# place of the command line.
+policy=/usr/share/polkit-1/actions/org.tileception.greeter.policy
+wanted=$(mktemp)
+sed 's|/usr/bin/tileception|/usr/local/bin/tileception|' resources/org.tileception.greeter.policy >"$wanted"
+if ! cmp -s "$wanted" "$policy"; then
+    sudo install -D -m 644 "$wanted" "$policy"
+    echo "Installed $policy"
+fi
+rm -f "$wanted"
 if getent passwd "$greeter_user" >/dev/null; then
     sudo install -d -o "$greeter_user" -g "$greeter_user" -m 0700 /var/lib/tileception-greeter
 fi

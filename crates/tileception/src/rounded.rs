@@ -1,13 +1,9 @@
-//! Tiled windows drawn with rounded corners: each of a window's surfaces is
-//! drawn through a texture shader that leaves out what lies outside the
-//! window's rounded rectangle, so the corners show whatever is behind the
-//! window (the wallpaper, a frost backdrop, the focus glow).
+//! Rounded-corner texture shader for tiled windows.
 //!
-//! The shader works out where a pixel lies on screen from its texture
-//! coordinates, which smithay normalises by the buffer's size after cropping
-//! to the element's source. Cropping a [`Rounded`] element, or moving it into
-//! an offscreen picture, keeps that mapping, so the corners stay in place.
-//! A surface whose buffer is rotated or flipped is drawn without rounding.
+//! Masks each window surface to a rounded rectangle so the wallpaper, blur
+//! backdrop, or focus glow shows through the corners. Screen coordinates are
+//! derived from normalized UVs, so cropping or rendering offscreen preserves
+//! corner placement. Rotated or flipped buffers fall back to unrounded rendering.
 
 use smithay::{
     backend::renderer::{
@@ -23,8 +19,7 @@ use smithay::{
     utils::{Buffer as BufferCoords, Physical, Point, Rectangle, Scale, Transform},
 };
 
-/// smithay's texture shader, its colour multiplied by how much of the pixel
-/// lies inside the rounded rectangle.
+/// Custom Smithay texture shader that masks pixels outside a rounded rectangle.
 const SHADER: &str = r#"#version 100
 
 //_DEFINES_
@@ -98,27 +93,25 @@ pub fn compile(renderer: &mut GlesRenderer) -> Result<GlesTexProgram, GlesError>
 
 type Surface = RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>;
 
-/// One surface of a window, drawn cut to the window's rounded rectangle.
+/// Render element wrapper that masks `E` to a rounded rectangle.
 #[derive(Debug)]
 pub struct Rounded<E> {
     inner: E,
     program: GlesTexProgram,
     uniforms: Vec<Uniform<'static>>,
     outline: Rectangle<i32, Physical>,
-    /// The squares at the rectangle's corners, which are not opaque.
+    /// Non-opaque corner squares subtracted from the element's opaque regions.
     corners: [Rectangle<i32, Physical>; 4],
 }
 
-/// A surface after [`round`]: cut to the rounded rectangle, or as it was
-/// when the shader cannot place it.
+/// Result of [`round`]: either wrapped in the rounding shader or left plain if unsupported.
 pub enum Cut {
     Rounded(Rounded<Surface>),
     Plain(Surface),
 }
 
-/// Rounds a client surface enlarged about `origin` by `scale`, as
-/// `render::enlarged` does, to `outline` (physical pixels) with corners of
-/// `radius` physical pixels.
+/// Rescales `surface` around `origin` by `scale` and masks it to `outline` with corner `radius`
+/// (in physical pixels).
 pub fn round(
     program: &GlesTexProgram,
     surface: WaylandSurfaceRenderElement<GlesRenderer>,
@@ -169,7 +162,7 @@ pub fn round(
     })
 }
 
-/// The squares a corner of `radius` cuts into, at each corner of `outline`.
+/// Returns the four corner squares of side `ceil(radius)` inside `outline`.
 pub(crate) fn corners(outline: Rectangle<i32, Physical>, radius: f32) -> [Rectangle<i32, Physical>; 4] {
     let side = (radius.ceil() as i32).min(outline.size.w).min(outline.size.h).max(0);
     let size = (side, side);
@@ -245,13 +238,13 @@ impl<E: RenderElement<GlesRenderer>> RenderElement<GlesRenderer> for Rounded<E> 
         drawn
     }
 
-    // Scanning the buffer out directly would skip the shader.
+    // Direct scanout would bypass the custom shader.
     fn underlying_storage(&self, _renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
         None
     }
 }
 
-/// A rounded surface cut to a window's picture, as `Tileception::picture` cuts.
+/// Rounded surface cropped to a window's preview rect.
 pub type CroppedRounded = CropRenderElement<Rounded<Surface>>;
 
 #[cfg(test)]

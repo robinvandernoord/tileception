@@ -45,9 +45,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install build dependencies
         # dbus-daemon: the notification service's tests run a private bus.
+        # fonts-dejavu-core: the text tests shape text with a real font.
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends $(scripts/deps.sh list build) dbus-daemon
+          sudo apt-get install -y -qq --no-install-recommends $(scripts/deps.sh list build) dbus-daemon fonts-dejavu-core
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

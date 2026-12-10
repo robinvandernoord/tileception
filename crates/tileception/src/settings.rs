@@ -261,6 +261,13 @@ const FIELDS: &[Field] = &[
         "The edge used by the built-in bar.",
         Control::Choice(&["top", "bottom"]),
     ),
+    field(
+        2,
+        "shell.bar_autohide",
+        "Auto-hide bar",
+        "Fold to a thin line while one window fills the screen. Hover the edge to show it.",
+        Control::Toggle,
+    ),
     field(2, "shell.bar_minimap", "Layout minimap", "A small map of your window tree in the bar.", Control::Toggle),
     field(
         11,
@@ -785,9 +792,12 @@ fn show(value: Option<&toml::Value>) -> String {
 /// empty group open the page without a heading.
 fn group(key: &str) -> &'static str {
     match key {
-        "shell.bar" | "shell.bar_position" | "shell.bar_minimap" | "shell.bar_network" | "shell.tray_max_icons" => {
-            "Bar"
-        }
+        "shell.bar"
+        | "shell.bar_position"
+        | "shell.bar_autohide"
+        | "shell.bar_minimap"
+        | "shell.bar_network"
+        | "shell.tray_max_icons" => "Bar",
         "shell.launcher"
         | "shell.notifications"
         | "shell.wizard"

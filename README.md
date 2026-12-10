@@ -123,6 +123,7 @@ place so your current desktop can keep its Super shortcuts.
 | Super+M           | Fill the screen with the focused window, or restore  |
 | Super+J           | Switch the current split between rows and columns    |
 | Super+V           | Switch the focused window between floating and tiled |
+| Super+P           | Pin the focused window to the screen's edge          |
 | Super+C           | Close the focused window                             |
 | Super+L           | Lock the screen                                      |
 | Super+X           | Open the power menu                                  |
@@ -188,8 +189,8 @@ you started them from. Check logs for personal information before sharing them.
   and logs.
 - [Development](docs/development.md): local and remote builds with cargo-plane,
   dependencies, tests and linting.
-- [Roadmap and architecture](PLAN.md): current direction and how the crates fit
-  together.
+- [Roadmap on GitHub](https://github.com/robinvandernoord/tileception/issues?q=is%3Aissue+is%3Aopen+label%3Aroadmap)
+- [Architecture and design decisions](docs/architecture.md)
 - [What's new](https://tileception.space/changelog/): what changed in each
   release, with screenshots. [CHANGELOG.md](CHANGELOG.md) is the plain list.
 

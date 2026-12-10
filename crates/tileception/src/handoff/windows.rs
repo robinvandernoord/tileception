@@ -555,6 +555,8 @@ impl Tileception {
         self.selection.windows.remove(&window);
         let now = self.now();
         self.world.remove_window(window, now);
+        // Shown elsewhere, it leaves this machine's window list.
+        self.mark_toplevels_dirty();
         placed.set_activated(false);
         self.apply_layout();
         self.persist_layout();
@@ -585,6 +587,7 @@ impl Tileception {
         let float = self.windows.get(&window).is_some_and(crate::state::wants_float);
         let now = self.now();
         self.world.add_window(window, if float { Placement::Float } else { Placement::Dock }, now);
+        self.mark_toplevels_dirty();
         self.world.focus_window(window, now);
         self.handoff.windows.arriving = arriving;
         self.apply_layout();

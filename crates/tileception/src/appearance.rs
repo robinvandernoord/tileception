@@ -150,10 +150,15 @@ impl Tileception {
         }
     }
 
-    /// Tells applications what changed with the theme.
+    /// Tells applications what changed with the theme: through the portal,
+    /// and in the desktop session, GTK3 applications through their theme's
+    /// name (`gtk_theme`).
     pub fn update_appearance(&self) {
         if let Some(service) = &self.appearance {
             service.update(&self.theme);
+        }
+        if self.session_services {
+            crate::gtk_theme::follow(self.theme.colour_scheme);
         }
     }
 }

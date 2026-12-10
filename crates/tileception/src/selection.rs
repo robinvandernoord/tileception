@@ -11,6 +11,7 @@ use crate::{
     render::{OutputElement, push_image, push_shape},
     shapes::Shape,
     theme::Colour,
+    ui::{Button, Look, Painter, PointerAction, PointerTarget, glyph},
 };
 
 #[derive(Default)]
@@ -48,6 +49,18 @@ impl Tileception {
         self.selection.windows = self.selection.additive.iter().copied().chain(selected).collect();
     }
 
+    /// Switches windows to desktop size, or all back when all are at it.
+    pub fn toggle_desktop_size(&mut self, windows: &[WindowId]) {
+        let enable = windows.iter().any(|window| !self.desktop_size.contains(window));
+        for window in windows {
+            if enable {
+                self.desktop_size.insert(*window);
+            } else {
+                self.desktop_size.remove(window);
+            }
+        }
+    }
+
     pub fn selection_action(&mut self, action: Action) -> bool {
         if self.selection.windows.is_empty() {
             return false;
@@ -70,6 +83,15 @@ impl Tileception {
                     }
                 }
             }
+            Action::TogglePin => {
+                let pin = windows.iter().any(|window| !self.world.is_pinned(*window));
+                for window in windows {
+                    if self.world.is_pinned(window) != pin {
+                        self.world.toggle_pin(window, now);
+                    }
+                }
+            }
+            Action::DesktopSize => self.toggle_desktop_size(&windows),
             Action::Move(dir) => {
                 self.world.move_windows(&windows, dir, now);
             }
@@ -100,6 +122,39 @@ impl Tileception {
         }
         self.apply_layout();
         true
+    }
+
+    /// Where each pinned window's pin button is: in its top right corner,
+    /// which the selection's check mark (top left) leaves free.
+    fn pin_buttons(&self) -> Vec<(WindowId, Rect)> {
+        if !self.is_active_output() {
+            return Vec::new();
+        }
+        self.drawn_windows(self.now())
+            .into_iter()
+            .filter(|drawn| self.world.is_pinned(drawn.window_id) && self.fullscreen != Some(drawn.window_id))
+            .map(|drawn| (drawn.window_id, Rect::new(drawn.slot.right() - 30.0, drawn.slot.y + 8.0, 22.0, 22.0)))
+            .collect()
+    }
+
+    /// The pin buttons, which unpin their windows.
+    pub fn pin_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
+        let buttons = self.pin_buttons();
+        if buttons.is_empty() {
+            return Vec::new();
+        }
+        let pointer = Point::new(self.pointer.x, self.pointer.y);
+        let mut painter = Painter::new(self, renderer);
+        for (_, rect) in buttons {
+            painter.button(rect, Button::glyph(glyph::PIN, Look::Plain).round().raised(), rect.contains(pointer));
+        }
+        painter.finish()
+    }
+
+    /// The pin button under a point, if any.
+    pub(crate) fn pin_pointer_target(&self, point: Point) -> Option<PointerTarget> {
+        let (window, rect) = self.pin_buttons().into_iter().find(|(_, rect)| rect.contains(point))?;
+        Some(PointerTarget::button(rect, Unpin(window)))
     }
 
     pub fn selection_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
@@ -160,5 +215,18 @@ impl Tileception {
             );
         }
         out
+    }
+}
+
+/// A pinned window's pin button, which unpins it.
+#[derive(PartialEq)]
+struct Unpin(WindowId);
+
+impl PointerAction for Unpin {
+    fn activate(&self, state: &mut Tileception, _rect: Rect, _point: Point) {
+        let now = state.now();
+        state.world.toggle_pin(self.0, now);
+        state.apply_layout();
+        state.persist_layout();
     }
 }

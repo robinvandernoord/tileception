@@ -29,6 +29,8 @@ html-escape = "0.2"
 libc = "0.2"
 zeroize = "1"
 tracing = "0.1"
+# Only for `HashTable`, which the caches look up with borrowed keys.
+hashbrown = { version = "0.17", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xcursor = "0.3"
 serde = { version = "1", features = ["derive"] }

@@ -16,10 +16,12 @@ mod accounts;
 mod card;
 mod draw;
 pub(crate) mod edit;
+mod field;
 mod greetd;
 pub(crate) mod keymap;
 mod layout;
 mod rain;
+pub(crate) mod rain_gl;
 mod readings;
 mod sessions;
 mod settings;
@@ -51,7 +53,13 @@ use self::{
     sessions::Session,
     settings::{Memory, Panel, UsersAs, WallpaperFallback},
 };
-use crate::{Tileception, config::Mods, lock::LockState, text_input::SecretField, theme::Colour};
+use crate::{
+    Tileception,
+    config::Mods,
+    lock::LockState,
+    text_input::{SecretField, TextInput},
+    theme::Colour,
+};
 
 /// The password `--greeter` accepts when there is no greetd to ask.
 const DEMO_PASSWORD: &str = "tide";
@@ -150,10 +158,15 @@ pub struct Greeter {
     /// someone who is not listed.
     user: usize,
     /// The typed username, for someone who is not listed.
-    name: SecretField,
+    name: TextInput,
+    /// Compose state for dead keys and compose sequences in the username field.
+    compose: Option<smithay::input::keyboard::xkb::compose::State>,
     /// Someone not listed has typed their name and now types the password.
     named: bool,
+    /// Password or PAM prompt response input.
     field: SecretField,
+    /// Whether the user is currently drag-selecting inside the login field.
+    selecting: bool,
     /// Sessions chosen this boot, by login.
     chosen: HashMap<String, usize>,
     focus: Panel,
@@ -257,9 +270,11 @@ impl Greeter {
             memory,
             memory_path,
             user,
-            name: SecretField::appending(),
+            name: TextInput::new(""),
+            compose: crate::ui::compose_state(),
             named: false,
-            field: SecretField::appending(),
+            field: SecretField::default(),
+            selecting: false,
             chosen: HashMap::new(),
             focus: Panel::Login,
             session_cursor: 0,
@@ -351,11 +366,6 @@ impl Greeter {
         self.user >= self.accounts.len()
     }
 
-    /// The field keys type into: the name of someone not listed, else the password.
-    fn typing_into(&mut self) -> &mut SecretField {
-        if self.other() && !self.named { &mut self.name } else { &mut self.field }
-    }
-
     /// How many tabs there are: everyone listed, and someone who is not;
     /// locked, only the signed-in person.
     fn people(&self) -> usize {
@@ -385,7 +395,7 @@ impl Greeter {
     fn login(&self) -> Option<String> {
         match self.selected() {
             Some(account) => Some(account.login.clone()),
-            None => Some(self.name.as_str().trim().to_string()).filter(|typed| !typed.is_empty()),
+            None => Some(self.name.text.trim().to_string()).filter(|typed| !typed.is_empty()),
         }
     }
 
@@ -859,6 +869,16 @@ impl Tileception {
         if let Some(dir) = dir
             && !choosing
         {
+            // Left/Right move the caret inside the login field and switch panels at either end.
+            let caret = matches!(dir, Dir::Left | Dir::Right) && greeter.focus == Panel::Login && !logo;
+            if caret {
+                let before = greeter.field_position();
+                let key = self.greeter_field_key(sym, mods);
+                let moved = self.greeter.as_deref().is_some_and(|greeter| greeter.field_position() != before);
+                if key.used && (moved || mods.shift) {
+                    return;
+                }
+            }
             self.move_greeter_focus(dir);
             return;
         }
@@ -871,22 +891,17 @@ impl Tileception {
             }
             return;
         }
-        if mods.ctrl {
-            match sym {
-                keysyms::KEY_u | keysyms::KEY_U => greeter.field.clear(),
-                // Words are not shown in a password, so Ctrl+Backspace takes all of it.
-                keysyms::KEY_BackSpace if !greeter.busy() => {
-                    greeter.typing_into().key(sym, mods);
-                }
-                keysyms::KEY_a | keysyms::KEY_A => {
-                    greeter.typing_into().key(sym, mods);
-                }
-                keysyms::KEY_space if greeter.layouts.len() > 1 && greeter.keymap.is_none() => {
-                    self.next_keyboard_layout();
-                }
-                keysyms::KEY_space => self.open_layout_picker(),
-                _ => {}
+        // Reserve Ctrl+Space for the greeter; pass all other Ctrl shortcuts to the active field.
+        if mods.ctrl && matches!(sym, keysyms::KEY_space) {
+            if greeter.layouts.len() > 1 && greeter.keymap.is_none() {
+                self.next_keyboard_layout();
+            } else {
+                self.open_layout_picker();
             }
+            return;
+        }
+        if mods.ctrl {
+            self.greeter_field_key(sym, mods);
             return;
         }
         match sym {
@@ -929,17 +944,10 @@ impl Tileception {
                 self.greeter_submit();
             }
             keysyms::KEY_Escape => greeter.escape(),
-            keysyms::KEY_BackSpace if !greeter.busy() => {
-                greeter.focus = Panel::Login;
-                greeter.typed_at = Instant::now();
-                greeter.typing_into().key(sym, mods);
+            // Route all other keys to the login field regardless of panel focus.
+            _ => {
+                self.greeter_field_key(sym, mods);
             }
-            _ if !greeter.busy() && greeter.typing_into().key(sym, mods).changed => {
-                greeter.focus = Panel::Login;
-                greeter.typed_at = Instant::now();
-                greeter.failed_at = None;
-            }
-            _ => {}
         }
     }
 
@@ -1178,7 +1186,7 @@ impl Tileception {
             self.submit_unlock(password);
             return;
         }
-        if greeter.other() && !greeter.named {
+        if greeter.naming() {
             if greeter.login().is_some() {
                 greeter.named = true;
                 greeter.session_cursor = greeter.session_of_selected();
@@ -1336,6 +1344,14 @@ impl Tileception {
             }
             return;
         }
+        // The field and its button are drawn as every other field and button.
+        let target = self.greeter_pointer_target(point);
+        match crate::ui::PointerTarget::button_event(&mut self.ui_pressed, target, true) {
+            crate::ui::PointerEvent::Press(target) => return target.activate(self, point),
+            crate::ui::PointerEvent::Captured => return,
+            crate::ui::PointerEvent::Release(_) | crate::ui::PointerEvent::Unrelated => {}
+        }
+        let Some(greeter) = self.greeter.as_deref_mut() else { return };
         match hit {
             Some(draw::Target::Person(person)) => self.select_person(person),
             Some(draw::Target::Session(session)) => {
@@ -1343,10 +1359,6 @@ impl Tileception {
                     greeter.choose_session(session);
                     greeter.focus = Panel::Session;
                 }
-            }
-            Some(draw::Target::Submit) => {
-                greeter.focus = Panel::Login;
-                self.greeter_submit();
             }
             Some(draw::Target::Run(action)) => self.run_greeter_action(action),
             Some(draw::Target::Aid(row)) => {
@@ -1371,6 +1383,9 @@ impl Tileception {
     /// Hovering the launcher highlights the row under the pointer.
     pub fn greeter_motion(&mut self, x_pos: f64, y_pos: f64) {
         let point = Point::new(x_pos, y_pos);
+        if self.greeter_drag(point) {
+            return;
+        }
         let targets = self.greeter_targets();
         let Some(palette) = self.greeter.as_deref_mut().and_then(|greeter| greeter.palette.as_mut()) else { return };
         if let Some(index) = targets.iter().find_map(|(rect, target)| match target {
@@ -1472,7 +1487,7 @@ impl Greeter {
             // Too late to take anything back.
         } else if self.other() && self.named && self.field.is_empty() {
             self.named = false;
-        } else if self.other() && !self.named {
+        } else if self.naming() {
             self.name.clear();
         } else {
             self.field.clear();

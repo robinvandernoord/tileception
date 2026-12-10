@@ -1,0 +1,53 @@
+version = "0.30.0"
+date = 2026-12-07
+lede = "The lock and login screen fields now support full text editing. Plugin commands accept aliases like `install` and `uninstall`, and the Wizard can uninstall agents it downloaded."
+
+[[features]]
+area = "plugins"
+issue = 121
+title = "Plugin commands accept aliases like `install` and `uninstall`"
+text = "Both `plugin` and `plugins` now work in the launcher and with `tileception msg`, with aliases for common subcommands: `install` (`add`), `uninstall`/`delete` (`remove`), and `upgrade` (`update`). These subcommand names are now reserved and cannot be used as plugin IDs. Launcher plugin rows also describe more clearly what Enter does, such as \"Press Enter to preview the plugin\"."
+
+[features.media]
+kind = "compare"
+before = "plugins-before.jpg"
+after = "plugins-after.jpg"
+alt = "The launcher with plugins install followed by a GitHub repository typed in its field"
+caption = "The same text typed in the launcher. In 0.29.0 the launcher only offers to ask the Wizard about it; in 0.30.0 it offers to look up the plugin on GitHub."
+
+[[features]]
+area = "greeter"
+issue = 123
+title = "Full text editing in the lock and login screen fields"
+text = "On the lock and login screens, you can click in the password field to place the caret, select text by dragging or with Shift+Arrow keys, and paste with Ctrl+V or middle-click (passwords are never copied to the clipboard). Left and Right move the caret and only switch panels once the caret reaches the start or end of the field. Manual username entry on the login screen works the same way."
+
+[[features]]
+area = "doctor"
+issue = 122
+title = "Uninstall Wizard-managed agents"
+text = "In the Wizard's agent picker, agents downloaded by Wizard now show **Managed installation** with their version and an **Uninstall** button. Clicking it asks for confirmation before removing anything. Uninstalling the active agent stops it and returns you to the picker. Externally installed agents and those run via `bunx`, `npx`, or `uvx` do not show this button."
+
+[[features]]
+area = "updates"
+title = "Show dependency updates for uvenv tools"
+text = "Under **Tools**, each uvenv tool row now shows how many environment packages will update alongside it (e.g. \"+2 dependencies\"), with their names and versions listed under **Notes**. Tools also appear when only their dependencies have updates. Older versions of uvenv that do not report dependencies behave as before."
+
+[[fixes]]
+area = "updates"
+text = "If uvenv fails to check a tool, the Updates window retains the last known update for it and keeps any skipped version skipped."
+
+[[fixes]]
+area = "dialogs"
+text = "On a split screen, opening a dialog in another area (such as a password manager unlock prompt) focuses that area; closing the dialog returns focus to your previous area unless you switched areas manually."
+
+[[fixes]]
+area = "minimap"
+text = "Hovering over the bar minimap now opens and closes the expanded map at tooltip speed, and renders the layout continuously during the animation instead of waiting until it is nearly open."
+
+[[fixes]]
+area = "render"
+text = "Downscaled previews in the minimized-window strip and bar now use box filtering so small text stays legible instead of aliasing or flickering."
+
+[[fixes]]
+area = "text"
+text = "Text and icon caches now evict unused entries in generations instead of flushing the entire cache at once, avoiding full-screen redraw spikes."

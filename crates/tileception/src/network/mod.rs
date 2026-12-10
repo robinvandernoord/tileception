@@ -377,8 +377,7 @@ impl Tileception {
         self.close_tray();
         self.close_updates_popover();
         self.close_notifications();
-        let duration = self.world.settings.animation;
-        self.network.zoom.set(true, duration);
+        self.network.zoom.set(true, self.card_zoom());
         self.network.selected = 0;
         self.network.focus = None;
         self.network.first = 0;
@@ -390,8 +389,7 @@ impl Tileception {
     /// Zooms the card back into the chip. Returns whether it was open.
     pub fn close_network(&mut self) -> bool {
         self.network.prompt = None;
-        let duration = self.world.settings.animation;
-        let closed = self.network.zoom.set(false, duration);
+        let closed = self.network.zoom.set(false, self.card_zoom());
         if closed {
             self.force_keyboard_focus_sync();
         }

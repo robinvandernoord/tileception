@@ -1,8 +1,9 @@
 //! The notification panel's mode switch: Sound, Silent and Do not disturb
 //! side by side, each with an arrow that opens how long it lasts. Clicking
 //! a mode keeps it until another is chosen; its menu offers a time, typed
-//! or from a few presets. Under the switch: what the mode does and, for one
-//! with an end, until when, with an x that drops the end.
+//! or from a few presets. The switch sits in a card like a panel block's,
+//! whose header says what the mode does and, for one with an end, until
+//! when, with an x that drops the end.
 //!
 //! Also here: the bell on a card in the panel, which opens the sound that
 //! app makes.
@@ -20,10 +21,11 @@ use crate::{
     wake,
 };
 
-/// The switch and the line under it.
-pub const SWITCH_H: f64 = TRACK_H + 6.0 + SUB_H;
+/// The card around the switch: a header like a panel block's, then the
+/// switch.
+pub const SWITCH_H: f64 = 4.0 + CARD_HEADER_H + 2.0 + TRACK_H + 10.0;
+const CARD_HEADER_H: f64 = 32.0;
 const TRACK_H: f64 = 40.0;
-const SUB_H: f64 = 24.0;
 const ARROW_W: f64 = 28.0;
 const MENU_W: f64 = 250.0;
 const PAD: f64 = 4.0;
@@ -79,9 +81,12 @@ pub(crate) struct Segment {
 }
 
 pub(crate) struct SwitchLayout {
+    /// The card, drawn like a panel block.
+    pub card: Rect,
+    /// Its header: the mode's glyph, title and what the mode does.
+    pub header: Rect,
     pub track: Rect,
     pub segments: Vec<Segment>,
-    pub summary: Rect,
     /// The x that drops the end, while the mode has one.
     pub clear: Option<Rect>,
 }
@@ -154,9 +159,11 @@ impl crate::ui::PointerAction for Hit {
 }
 
 impl Tileception {
-    /// The switch, filling `area`'s width from its top.
+    /// The card with the switch, filling `area`'s width from its top.
     pub(crate) fn switch_layout(&self, area: Rect) -> SwitchLayout {
-        let track = Rect::new(area.x, area.y, area.w, TRACK_H);
+        let card = Rect::new(area.x, area.y, area.w, SWITCH_H);
+        let header = Rect::new(area.x, area.y + 4.0, area.w, CARD_HEADER_H);
+        let track = Rect::new(area.x + 10.0, header.bottom() + 2.0, area.w - 20.0, TRACK_H);
         // Do not disturb has the longest name.
         let weights = [1.0, 1.0, 1.45];
         let total: f64 = weights.iter().sum();
@@ -172,10 +179,9 @@ impl Tileception {
                 Segment { mode: *mode, rect, arrow: Rect::new(rect.right() - ARROW_W, rect.y, ARROW_W, rect.h) }
             })
             .collect();
-        let sub = Rect::new(area.x + 2.0, track.bottom() + 6.0, area.w - 4.0, SUB_H);
         let clear = (self.notifications.mode.end != End::Off)
-            .then(|| Rect::new(sub.right() - 22.0, sub.y + (sub.h - 22.0) / 2.0, 22.0, 22.0));
-        SwitchLayout { track, segments, summary: sub, clear }
+            .then(|| Rect::new(header.right() - 10.0 - 22.0, header.y + (header.h - 22.0) / 2.0, 22.0, 22.0));
+        SwitchLayout { card, header, track, segments, clear }
     }
 
     /// The open mode menu, under its segment.
@@ -540,6 +546,31 @@ impl Tileception {
         let state = self.notifications.mode;
         let open = self.notifications.mode_menu.as_ref().map(|menu| menu.mode);
         painter.shape(
+            switch.card,
+            Shape { border_width: 1.0, border: theme.border, ..Shape::filled(theme.surface, theme.radius) },
+        );
+        let header = switch.header;
+        painter.glyph(state.mode.glyph(), Rect::new(header.x + 8.0, header.y, 24.0, header.h), 16, theme.accent);
+        let title = Style::new(theme.font_size, theme.text).bold();
+        let (title_w, _) = painter.text("Notifications", Rect::new(header.x + 38.0, header.y, 160.0, header.h), title);
+        let summary_x = header.x + 46.0 + title_w;
+        let mut summary_right = header.right() - 10.0;
+        if let Some(clear) = switch.clear {
+            let until = notification_mode::describe(state.end, wake::now());
+            let until_style = Style::new(theme.font_size * 0.88, theme.text);
+            let (width, _) = painter.measure(&until, header.w / 2.0, until_style);
+            let text = Rect::new(clear.x - 4.0 - width, header.y, width + 2.0, header.h);
+            painter.text(&until, text, until_style);
+            painter.glyph(glyph::CLOCK, Rect::new(text.x - 20.0, text.y, 16.0, text.h), 13, theme.muted);
+            painter.button(clear, Button::glyph(glyph::CLOSE, Look::Quiet).round(), clear.contains(pointer));
+            summary_right = text.x - 26.0;
+        }
+        painter.text(
+            state.mode.summary(),
+            Rect::new(summary_x, header.y, (summary_right - summary_x).max(10.0), header.h),
+            Style::new(theme.font_size * 0.88, theme.muted),
+        );
+        painter.shape(
             switch.track,
             Shape { border_width: 1.0, border: theme.border, ..Shape::filled(theme.background, theme.radius) },
         );
@@ -555,17 +586,6 @@ impl Tileception {
             let hover = segment.rect.contains(pointer) && !segment.arrow.contains(pointer);
             let button = Button::new(segment.mode.name(), look).icon(segment.mode.glyph()).split(split);
             painter.button(segment.rect, button, hover);
-        }
-        let style = Style::new(theme.font_size * 0.9, theme.muted);
-        painter.text(state.mode.summary(), switch.summary, style);
-        if let Some(clear) = switch.clear {
-            let until = notification_mode::describe(state.end, wake::now());
-            let text_style = Style::new(theme.font_size * 0.9, theme.text);
-            let (width, _) = painter.measure(&until, switch.summary.w, text_style);
-            let text = Rect::new(clear.x - 4.0 - width, switch.summary.y, width + 2.0, switch.summary.h);
-            painter.text(&until, text, text_style);
-            painter.glyph(glyph::CLOCK, Rect::new(text.x - 20.0, text.y, 16.0, text.h), 13, theme.muted);
-            painter.button(clear, Button::glyph(glyph::CLOSE, Look::Quiet).round(), clear.contains(pointer));
         }
     }
 

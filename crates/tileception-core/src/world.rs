@@ -77,6 +77,10 @@ pub enum DropTarget {
     Tab(NodeId),
     /// Float above the layout, where it was let go.
     Float,
+    /// Pin to an edge of the screen.
+    Pin(Side),
+    /// Pin beside a pinned window, on this side of it along its edge.
+    PinBeside(WindowId, Side),
 }
 
 /// The strip of tabs above a tile that holds several windows.
@@ -95,6 +99,40 @@ const MIN_FLOAT: f64 = 48.0;
 const EDGE_BAND: f64 = 0.25;
 /// Pixels from the edge of the framed space that dock beside all of it.
 const SCREEN_EDGE_BAND: f64 = 16.0;
+
+/// Narrowest a pinned window's strip gets, in pixels.
+const MIN_PIN: f64 = 160.0;
+/// Share of the screen, across a pin's edge, that pins leave to the layout.
+const LAYOUT_KEEPS: f64 = 0.35;
+
+/// A window pinned to an edge of the screen. It fills a strip there that
+/// the layout leaves free, so it stays on screen while the layout zooms
+/// and pans in the rest. In the tree it is a floating window whose
+/// rectangle the strip decides.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Pin {
+    pub window: WindowId,
+    pub side: Side,
+    /// The strip's width (or height, at the top or bottom), in pixels.
+    pub size: f64,
+    /// Where it floated before it was pinned; `None` when it was tiled.
+    pub float: Option<Rect>,
+    /// Its strip's size on the other axis, kept for when it moves to an
+    /// edge there: its height while it is pinned to the left or right.
+    #[serde(default)]
+    pub across: Option<f64>,
+    /// Its part of the edge, against the other windows pinned there.
+    #[serde(default = "whole_share")]
+    pub share: f64,
+    /// How it was shown when it was pinned, for Super+V to float it at
+    /// that height (or, at the top or bottom, width).
+    #[serde(default)]
+    pub before: Option<Rect>,
+}
+
+fn whole_share() -> f64 {
+    1.0
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Float {
@@ -204,6 +242,9 @@ pub struct World {
     minimized: Vec<Minimized>,
     /// Set while Super+D has cleared the desk.
     cleared: Option<ClearedDesk>,
+    /// Windows pinned to the screen's edges, in order along each edge.
+    /// Kept while minimized.
+    pins: Vec<Pin>,
     /// The output area the framed space fills, in pixels.
     screen: Rect,
     /// Where floating windows may hang, when wider than `screen`: the whole
@@ -218,6 +259,9 @@ pub struct LayoutSnapshot {
     pub floats: Vec<(WindowId, Rect)>,
     pub framed: Vec<WindowId>,
     pub saved: Vec<Vec<WindowId>>,
+    /// Absent in layouts saved before windows could be pinned.
+    #[serde(default)]
+    pub pins: Vec<Pin>,
 }
 
 impl World {
@@ -231,6 +275,7 @@ impl World {
                 .iter()
                 .map(|slot| slot.as_ref().map(|saved| saved.windows.clone()).unwrap_or_default())
                 .collect(),
+            pins: self.pins.clone(),
         }
     }
 
@@ -276,6 +321,13 @@ impl World {
                 (!windows.is_empty()).then(|| SavedView { node: common(&windows), windows })
             })
         });
+        // Minimized windows are not in the snapshot and keep their pins.
+        self.pins.retain(|pin| self.minimized.iter().any(|minimized| minimized.window == pin.window));
+        for pin in &snapshot.pins {
+            if let Some(window) = remap.get(&pin.window).filter(|window| self.tree.is_floating(**window)) {
+                self.pins.push(Pin { window: *window, ..*pin });
+            }
+        }
         self.focus = None;
         self.mru.clear();
         self.history = vec![self.framed];
@@ -307,6 +359,7 @@ impl World {
             last_float: HashMap::new(),
             minimized: Vec::new(),
             cleared: None,
+            pins: Vec::new(),
             screen,
             float_room: None,
         }
@@ -339,8 +392,10 @@ impl World {
     /// Changes the room the world fills. Floating windows that no longer fit
     /// their room move and shrink onto it.
     pub fn set_screen(&mut self, screen: Rect) {
+        let before = self.float_room();
         self.screen = screen;
-        self.fit_floats();
+        self.fit_floats(before);
+        self.layout_pins();
     }
 
     /// Where floating windows may hang: `screen` unless a wider room is set.
@@ -353,26 +408,501 @@ impl World {
     /// `None`) only on `screen`. New floating windows still open on `screen`.
     /// Floats outside their room move onto it.
     pub fn set_rooms(&mut self, screen: Rect, float_room: Option<Rect>) {
+        let before = self.float_room();
         self.screen = screen;
         self.float_room = float_room;
-        self.fit_floats();
+        self.fit_floats(before);
+        self.layout_pins();
     }
 
     /// Where a window in `role` may be drawn: its float room or the screen.
     pub fn room_for(&self, role: WindowRole) -> Rect {
         match role {
             WindowRole::Floating => self.float_room(),
-            WindowRole::Tiled => self.screen,
+            WindowRole::Tiled => self.layout_room(),
         }
     }
 
-    fn fit_floats(&mut self) {
+    // ----- pins -----
+
+    pub fn is_pinned(&self, win: WindowId) -> bool {
+        self.pin_of(win).is_some()
+    }
+
+    pub fn pin_of(&self, win: WindowId) -> Option<Pin> {
+        self.pins.iter().find(|pin| pin.window == win).copied()
+    }
+
+    /// The part of the screen the layout fills: what the pins leave.
+    pub fn layout_room(&self) -> Rect {
+        let mut room = self.screen;
+        for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+            let Some(size) = self.strip_size(side) else { continue };
+            match side {
+                Side::Left => {
+                    room.x += size;
+                    room.w -= size;
+                }
+                Side::Right => room.w -= size,
+                Side::Top => {
+                    room.y += size;
+                    room.h -= size;
+                }
+                Side::Bottom => room.h -= size,
+            }
+        }
+        room
+    }
+
+    /// How wide the strip along an edge is, when a shown window is pinned there.
+    fn strip_size(&self, side: Side) -> Option<f64> {
+        self.pins
+            .iter()
+            .filter(|pin| pin.side == side && self.tree.is_floating(pin.window))
+            .map(|pin| pin.size)
+            .reduce(f64::max)
+    }
+
+    /// The strip's size kept within bounds: at least `MIN_PIN`, and the
+    /// layout keeps its share of the screen beside the strip on the other side.
+    /// The window being placed does not count against itself.
+    fn clamp_pin_size(&self, side: Side, size: f64, window: WindowId) -> f64 {
+        let (across, opposite) = match side {
+            Side::Left => (self.screen.w, Side::Right),
+            Side::Right => (self.screen.w, Side::Left),
+            Side::Top => (self.screen.h, Side::Bottom),
+            Side::Bottom => (self.screen.h, Side::Top),
+        };
+        let other =
+            self.pins.iter().find(|pin| pin.side == opposite && pin.window != window).map_or(0.0, |pin| pin.size);
+        let most = (across * (1.0 - LAYOUT_KEEPS) - other).max(MIN_PIN);
+        size.clamp(MIN_PIN, most)
+    }
+
+    /// The pinned windows shown along an edge, in order.
+    fn shown_pins(&self, side: Side) -> Vec<Pin> {
+        self.pins.iter().filter(|pin| pin.side == side && self.tree.is_floating(pin.window)).copied().collect()
+    }
+
+    /// The strip along an edge, gaps included, sized `size`. Strips at the
+    /// left and right run the screen's full height; those at the top and
+    /// bottom fit between them.
+    fn strip_rect(&self, side: Side, size: f64) -> Rect {
+        let screen = self.screen;
+        let left = self.strip_size(Side::Left).unwrap_or(0.0);
+        let right = self.strip_size(Side::Right).unwrap_or(0.0);
+        match side {
+            Side::Left => Rect::new(screen.x, screen.y, size, screen.h),
+            Side::Right => Rect::new(screen.right() - size, screen.y, size, screen.h),
+            Side::Top => Rect::new(screen.x + left, screen.y, screen.w - left - right, size),
+            Side::Bottom => Rect::new(screen.x + left, screen.bottom() - size, screen.w - left - right, size),
+        }
+    }
+
+    /// How long the strip along an edge is, in pixels.
+    fn strip_length(&self, side: Side) -> f64 {
+        let strip = self.strip_rect(side, 0.0);
+        match side.axis() {
+            Axis::Horizontal => strip.h,
+            Axis::Vertical => strip.w,
+        }
+    }
+
+    /// Where a pinned window goes: its share of the strip along its edge,
+    /// a gap from the screen's edges.
+    fn pin_rect(&self, pin: &Pin) -> Option<Rect> {
+        let shown = self.shown_pins(pin.side);
+        let index = shown.iter().position(|other| other.window == pin.window)?;
+        let strip = self.strip_rect(pin.side, self.strip_size(pin.side)?);
+        let total: f64 = shown.iter().map(|other| other.share).sum();
+        let start = shown[..index].iter().map(|other| other.share).sum::<f64>() / total;
+        let length = shown[index].share / total;
+        let part = match pin.side.axis() {
+            Axis::Horizontal => Rect::new(strip.x, strip.y + strip.h * start, strip.w, strip.h * length),
+            Axis::Vertical => Rect::new(strip.x + strip.w * start, strip.y, strip.w * length, strip.h),
+        };
+        // A gap from the screen's edges, as tiles have, and half a gap
+        // between pins; the layout's own inset makes the gap on the inside.
+        let gap = self.settings.gap;
+        let first = index == 0;
+        let last = index + 1 == shown.len();
+        let along = |is_end: bool| if is_end { gap } else { gap / 2.0 };
+        let (mut inset_left, mut inset_top, mut inset_right, mut inset_bottom) = match pin.side.axis() {
+            Axis::Horizontal => (gap, along(first), gap, along(last)),
+            Axis::Vertical => (along(first), gap, along(last), gap),
+        };
+        match pin.side {
+            Side::Left => inset_right = 0.0,
+            Side::Right => inset_left = 0.0,
+            Side::Top => inset_bottom = 0.0,
+            Side::Bottom => inset_top = 0.0,
+        }
+        Some(Rect::new(
+            part.x + inset_left,
+            part.y + inset_top,
+            (part.w - inset_left - inset_right).max(MIN_FLOAT),
+            (part.h - inset_top - inset_bottom).max(MIN_FLOAT),
+        ))
+    }
+
+    /// Forgets pins of windows that left the screen for good (closed, or
+    /// moved into the layout) and puts the others in their strips.
+    fn layout_pins(&mut self) {
+        let tree = &self.tree;
+        let minimized = &self.minimized;
+        self.pins.retain(|pin| {
+            tree.is_floating(pin.window) || minimized.iter().any(|minimized| minimized.window == pin.window)
+        });
+        for pin in self.pins.clone() {
+            if let Some(rect) = self.pin_rect(&pin)
+                && let Some(float) = self.floats.get_mut(&pin.window)
+            {
+                float.rect = rect;
+                float.sized = true;
+            }
+        }
+    }
+
+    /// Pins a window to the nearest edge of the screen, out of the layout,
+    /// or unpins it: into the layout where it is, or floating where it
+    /// floated before. Either way it keeps the size it has across that
+    /// edge. Returns whether it is pinned now.
+    pub fn toggle_pin(&mut self, win: WindowId, now: f64) -> bool {
+        if self.is_pinned(win) {
+            self.unpin(win, false);
+            self.after_pin_change(win, now);
+            return false;
+        }
+        if !self.contains_window(win) {
+            return false;
+        }
+        let float = self.float_rect(win);
+        let shown = float.or_else(|| {
+            let view = self.target_view();
+            self.placements(view).into_iter().find(|placement| placement.window == win).map(|placement| placement.rect)
+        });
+        let rect = shown.unwrap_or(self.screen);
+        let side = self.pin_side_for(rect);
+        // As wide (or, at the top or bottom, as tall) as it is: the strip
+        // adds the gap to the screen's edge.
+        let gap = self.settings.gap;
+        let (along, across) = match side.axis() {
+            Axis::Horizontal => (rect.w, rect.h),
+            Axis::Vertical => (rect.h, rect.w),
+        };
+        let size = self.strip_size(side).unwrap_or(along + gap);
+        if float.is_none() {
+            self.tree.detach(win);
+            self.relayout();
+            self.floats.insert(win, Float { rect, sized: true });
+            self.tree.float(win);
+        }
+        let size = self.clamp_pin_size(side, size, win);
+        self.pins.push(Pin {
+            window: win,
+            side,
+            size,
+            float,
+            across: Some(across + gap),
+            share: 1.0,
+            before: Some(rect),
+        });
+        self.after_pin_change(win, now);
+        true
+    }
+
+    /// Takes a window off its edge without moving it: floating
+    /// (`keep_floating`, or when it floated before it was pinned) where it
+    /// floated before, keeping the size it has across the edge, or else a
+    /// tile where it is, beside what is on screen.
+    fn unpin(&mut self, win: WindowId, keep_floating: bool) {
+        let Some(index) = self.pins.iter().position(|pin| pin.window == win) else { return };
+        let pin = self.pins.remove(index);
+        // Minimized, it comes back where it was minimized from.
+        let Some(pinned) = self.float_rect(win) else { return };
+        if pin.float.is_some() || keep_floating {
+            let rect = unpinned_rect(&pin, pinned);
+            self.set_float_rect(win, fit_on(rect, self.float_room()));
+            return;
+        }
+        // The framed space and the strip beside it become one split, framed
+        // together, so the screen stays as it was: its old place in the
+        // layout may be elsewhere, or a different shape.
+        let room = self.layout_room();
+        let across = match pin.side.axis() {
+            Axis::Horizontal => room.w,
+            Axis::Vertical => room.h,
+        };
+        self.tree.detach(win);
+        self.floats.remove(&win);
+        self.relayout();
+        let tile = self.tree.dock_local(win, self.framed, pin.side);
+        self.tree.set_share(tile, pin.size / across.max(1.0));
+        self.relayout();
+        if let Some(group) = self.tree.parent(tile) {
+            self.push_frame(group);
+        }
+    }
+
+    /// A pin moved to another edge, after the windows pinned there. Across
+    /// a change of axis, it takes back the size it last had on the new one.
+    fn moved_pin(&self, mut pin: Pin, side: Side) -> Pin {
+        if pin.side.axis() != side.axis() {
+            let across = match side.axis() {
+                Axis::Horizontal => self.screen.w,
+                Axis::Vertical => self.screen.h,
+            };
+            let size = pin.across.unwrap_or(across / 3.0);
+            pin.across = Some(pin.size);
+            pin.size = size;
+        }
+        pin.side = side;
+        pin.share = 1.0;
+        pin.size = self.clamp_pin_size(side, self.strip_size(side).unwrap_or(pin.size), pin.window);
+        pin
+    }
+
+    /// Moves a pinned window to another edge of the screen, after the
+    /// windows pinned there. Returns whether it moved.
+    pub fn move_pin(&mut self, win: WindowId, side: Side, now: f64) -> bool {
+        let Some(index) = self.pins.iter().position(|pin| pin.window == win) else { return false };
+        if self.pins[index].side == side {
+            return false;
+        }
+        let pin = self.pins.remove(index);
+        let pin = self.moved_pin(pin, side);
+        self.pins.push(pin);
+        self.after_pin_change(win, now);
+        true
+    }
+
+    /// The shown pinned window under a point.
+    fn pinned_at(&self, point: Point) -> Option<WindowId> {
+        self.pins
+            .iter()
+            .filter(|pin| self.tree.is_floating(pin.window))
+            .find(|pin| self.float_rect(pin.window).is_some_and(|rect| rect.contains(point)))
+            .map(|pin| pin.window)
+    }
+
+    /// Pins a window to the edge `target` is pinned to, beside it on `side`,
+    /// in half of its part of that edge.
+    fn pin_beside(&mut self, win: WindowId, target: WindowId, side: Side, now: f64) {
+        let Some(edge) = self.pin_of(target).map(|pin| pin.side) else { return };
+        if win == target {
+            return;
+        }
+        if !self.is_pinned(win) {
+            // A minimized window comes back to be pinned.
+            if !self.contains_window(win) {
+                self.add_float(win, None);
+            }
+            if !self.toggle_pin(win, now) {
+                return;
+            }
+        }
+        let Some(index) = self.pins.iter().position(|pin| pin.window == win) else { return };
+        let pin = self.pins.remove(index);
+        let mut pin = if pin.side == edge { pin } else { self.moved_pin(pin, edge) };
+        let Some(neighbour) = self.pins.iter().position(|other| other.window == target) else { return };
+        let half = self.pins[neighbour].share / 2.0;
+        self.pins[neighbour].share = half;
+        pin.share = half;
+        let insert = if side.is_leading() { neighbour } else { neighbour + 1 };
+        self.pins.insert(insert, pin);
+        self.after_pin_change(win, now);
+    }
+
+    /// The window pinned next to `win` along its edge, on `side` of it:
+    /// its index in `pins`.
+    fn pin_neighbour(&self, win: WindowId, side: Side) -> Option<usize> {
+        let pin = self.pin_of(win)?;
+        if side.axis() == pin.side.axis() {
+            return None;
+        }
+        let shown: Vec<usize> = (0..self.pins.len())
+            .filter(|index| self.pins[*index].side == pin.side && self.tree.is_floating(self.pins[*index].window))
+            .collect();
+        let place = shown.iter().position(|index| self.pins[*index].window == win)?;
+        let next = if side.is_leading() { place.checked_sub(1)? } else { place + 1 };
+        shown.get(next).copied()
+    }
+
+    /// Moves a pinned window past its neighbour along its edge, as a tile
+    /// moves past its neighbour. Returns whether it moved.
+    fn swap_pin(&mut self, win: WindowId, side: Side, now: f64) -> bool {
+        let Some(neighbour) = self.pin_neighbour(win, side) else { return false };
+        let Some(index) = self.pins.iter().position(|pin| pin.window == win) else { return false };
+        self.pins.swap(index, neighbour);
+        self.after_pin_change(win, now);
+        true
+    }
+
+    /// The edge a window is pinned to: the one nearest its centre, measured
+    /// as `nearest_side` does. A tie goes to the sides, the right first.
+    fn pin_side_for(&self, rect: Rect) -> Side {
+        let screen = self.screen;
+        let centre = rect.center();
+        [
+            ((screen.right() - centre.x) / screen.w.max(1.0), Side::Right),
+            ((centre.x - screen.x) / screen.w.max(1.0), Side::Left),
+            ((screen.bottom() - centre.y) / screen.h.max(1.0), Side::Bottom),
+            ((centre.y - screen.y) / screen.h.max(1.0), Side::Top),
+        ]
+        .into_iter()
+        .min_by(|first, second| first.0.total_cmp(&second.0))
+        .map_or(Side::Right, |(_, side)| side)
+    }
+
+    /// The screen edge nearest a point, for a pinned window dragged there.
+    fn nearest_side(&self, point: Point) -> Side {
+        let screen = self.screen;
+        // Measured in halves of the screen, so a wide screen does not favour the top and bottom.
+        [
+            ((point.x - screen.x) / screen.w.max(1.0), Side::Left),
+            ((screen.right() - point.x) / screen.w.max(1.0), Side::Right),
+            ((point.y - screen.y) / screen.h.max(1.0), Side::Top),
+            ((screen.bottom() - point.y) / screen.h.max(1.0), Side::Bottom),
+        ]
+        .into_iter()
+        .min_by(|first, second| first.0.total_cmp(&second.0))
+        .map_or(Side::Right, |(_, side)| side)
+    }
+
+    /// The strip a pinned window takes at an edge: where it is, or where it
+    /// would go if moved there.
+    fn pin_strip(&self, win: WindowId, side: Side) -> Option<Rect> {
+        let pin = self.pin_of(win)?;
+        let size = if pin.side == side { pin.size } else { self.moved_pin(pin, side).size };
+        Some(self.strip_rect(side, size))
+    }
+
+    /// The strip a pinned window would take at an edge, to preview a drop there.
+    fn pin_preview(&self, win: WindowId, side: Side) -> Option<Rect> {
+        self.pin_strip(win, side).map(|strip| strip.inset(self.settings.gap / 2.0))
+    }
+
+    /// Resizes a pinned window as the edges on `side_x` and `side_y` move.
+    /// Across its edge, its strip's inner edge follows the pointer from
+    /// either side; along it, the edge moves the boundary with the window
+    /// pinned beside it there. Positive deltas move right or down.
+    fn resize_pin(&mut self, win: WindowId, side_x: Side, delta_x: f64, side_y: Side, delta_y: f64) -> bool {
+        let Some(pin) = self.pin_of(win) else { return false };
+        let (across, along_side, along) = match pin.side.axis() {
+            Axis::Horizontal => (delta_x, side_y, delta_y),
+            Axis::Vertical => (delta_y, side_x, delta_x),
+        };
+        let grow = match pin.side {
+            Side::Left | Side::Top => across,
+            Side::Right | Side::Bottom => -across,
+        };
+        let mut changed = false;
+        if grow != 0.0 {
+            let size = self.clamp_pin_size(pin.side, self.strip_size(pin.side).unwrap_or(pin.size) + grow, win);
+            if size != pin.size {
+                for other in &mut self.pins {
+                    if other.side == pin.side {
+                        other.size = size;
+                    }
+                }
+                changed = true;
+            }
+        }
+        if along != 0.0
+            && let Some(neighbour) = self.pin_neighbour(win, along_side)
+            && let Some(index) = self.pins.iter().position(|other| other.window == win)
+        {
+            // In order along the edge: the first grows as the boundary moves on.
+            let (first, second) = if along_side.is_leading() { (neighbour, index) } else { (index, neighbour) };
+            let total: f64 = self.shown_pins(pin.side).iter().map(|other| other.share).sum();
+            let per_pixel = total / self.strip_length(pin.side).max(1.0);
+            let together = self.pins[first].share + self.pins[second].share;
+            let least = (MIN_PIN * per_pixel).min(together / 2.0);
+            let share = (self.pins[first].share + along * per_pixel).clamp(least, together - least);
+            if share != self.pins[first].share {
+                self.pins[first].share = share;
+                self.pins[second].share = together - share;
+                changed = true;
+            }
+        }
+        if changed {
+            self.layout_pins();
+        }
+        changed
+    }
+
+    /// The edge of a pinned window under a point, to resize it by dragging
+    /// there: its inner edge (the gap beside the layout), or the gap between
+    /// it and the next window pinned along the same edge.
+    pub fn pin_edge_at(&self, point: Point) -> Option<(WindowId, Side)> {
+        let reach = self.settings.gap / 2.0 + 4.0;
+        let room = self.layout_room();
+        let near = |coordinate: f64, line: f64| (coordinate - line).abs() <= reach;
+        for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+            let shown: Vec<(WindowId, Rect)> = self
+                .shown_pins(side)
+                .iter()
+                .filter_map(|pin| self.float_rect(pin.window).map(|rect| (pin.window, rect)))
+                .collect();
+            for (index, (window, rect)) in shown.iter().enumerate() {
+                let (inner, hit) = match side {
+                    Side::Left => (Side::Right, near(point.x, room.x)),
+                    Side::Right => (Side::Left, near(point.x, room.right())),
+                    Side::Top => (Side::Bottom, near(point.y, room.y)),
+                    Side::Bottom => (Side::Top, near(point.y, room.bottom())),
+                };
+                let (along, start, end) = match side.axis() {
+                    Axis::Horizontal => (point.y, rect.y, rect.bottom()),
+                    Axis::Vertical => (point.x, rect.x, rect.right()),
+                };
+                if hit && along >= start && along < end {
+                    return Some((*window, inner));
+                }
+                // The gap after it, between it and the next one.
+                let Some((_, next)) = shown.get(index + 1) else { continue };
+                let hit = match side.axis() {
+                    Axis::Horizontal => {
+                        near(point.y, (rect.bottom() + next.y) / 2.0) && point.x >= rect.x && point.x < rect.right()
+                    }
+                    Axis::Vertical => {
+                        near(point.x, (rect.right() + next.x) / 2.0) && point.y >= rect.y && point.y < rect.bottom()
+                    }
+                };
+                if hit {
+                    let trailing = if side.axis() == Axis::Horizontal { Side::Bottom } else { Side::Right };
+                    return Some((*window, trailing));
+                }
+            }
+        }
+        None
+    }
+
+    fn after_pin_change(&mut self, win: WindowId, now: f64) {
+        self.relayout();
+        // Back in the layout: in view, as a window docked anew.
+        if let Some(tile) = self.tree.tile_of(win)
+            && !self.tree.is_ancestor_or_self(self.framed, tile)
+        {
+            let common = self.tree.common_ancestor(self.framed, tile);
+            self.push_frame(common);
+        }
+        self.set_focus(Some(win));
+        self.retarget(now);
+    }
+
+    /// Fits floats onto their room after it changed from `before`: those
+    /// that were wholly in it, and those now wholly outside it. A float
+    /// moved partly off the screen on purpose stays there, also when the
+    /// bar comes or goes as the camera moves.
+    fn fit_floats(&mut self, before: Rect) {
         let room = self.float_room();
         if room.w <= 0.0 || room.h <= 0.0 {
             return;
         }
         for float in self.floats.values_mut() {
-            float.rect = fit_on(float.rect, room);
+            if before.contains_rect(&float.rect) || !room.intersects(&float.rect) {
+                float.rect = fit_on(float.rect, room);
+            }
         }
     }
 
@@ -453,7 +983,7 @@ impl World {
     /// The area the framed space fills: the screen less the outer half gap.
     /// Each tile then insets another half gap, so every gap is `gap` wide.
     fn frame_area(&self) -> Rect {
-        self.screen.inset(self.settings.gap / 2.0)
+        self.layout_room().inset(self.settings.gap / 2.0)
     }
 
     pub fn xform(&self, view: Rect) -> Xform {
@@ -563,6 +1093,9 @@ impl World {
     /// Grows a floating window's rectangle to a size its program insists on
     /// (a dialog that grew), keeping its centre and staying in its room.
     pub fn grow_float(&mut self, win: WindowId, width: f64, height: f64) {
+        if self.is_pinned(win) {
+            return;
+        }
         let screen = self.float_room();
         if let Some(float) = self.floats.get_mut(&win) {
             let (width, height) = (width.max(float.rect.w).min(screen.w), height.max(float.rect.h).min(screen.h));
@@ -576,6 +1109,9 @@ impl World {
     /// Moves a floating window wholly into its room, shrinking it if it is
     /// larger. Returns whether it changed.
     pub fn fit_float(&mut self, win: WindowId) -> bool {
+        if self.is_pinned(win) {
+            return false;
+        }
         let screen = self.float_room();
         let Some(float) = self.floats.get_mut(&win) else { return false };
         let fitted = fit_on(float.rect, screen);
@@ -584,7 +1120,12 @@ impl World {
         changed
     }
 
+    /// Sets a floating window's rectangle. A pinned window's strip decides
+    /// its rectangle, so it keeps that.
     pub fn set_float_rect(&mut self, win: WindowId, rect: Rect) {
+        if self.is_pinned(win) {
+            return;
+        }
         if let Some(float) = self.floats.get_mut(&win) {
             float.rect = Rect::new(rect.x, rect.y, rect.w.max(MIN_FLOAT), rect.h.max(MIN_FLOAT));
             float.sized = true;
@@ -615,6 +1156,22 @@ impl World {
 
     /// Where `dragged` would land if let go at screen `point`.
     pub fn drop_target(&self, point: Point, dragged: WindowId, view: Rect) -> Option<DropTarget> {
+        // Onto a pinned window: pinned beside it, before or after it along its edge.
+        if let Some(target) = self.pinned_at(point).filter(|window| *window != dragged)
+            && let (Some(pin), Some(rect)) = (self.pin_of(target), self.float_rect(target))
+        {
+            let side = match pin.side.axis() {
+                Axis::Horizontal if point.y < rect.center().y => Side::Top,
+                Axis::Horizontal => Side::Bottom,
+                Axis::Vertical if point.x < rect.center().x => Side::Left,
+                Axis::Vertical => Side::Right,
+            };
+            return Some(DropTarget::PinBeside(target, side));
+        }
+        // A pinned window stays pinned, to the edge nearest where it is let go.
+        if self.is_pinned(dragged) {
+            return Some(DropTarget::Pin(self.nearest_side(point)));
+        }
         let area = self.frame_area();
         let transform = self.xform(view);
         // Right at the edge of the framed space: dock beside all of it.
@@ -663,7 +1220,7 @@ impl World {
     }
 
     /// The screen area a drop would fill, to preview it while dragging.
-    pub fn drop_preview(&self, target: DropTarget, view: Rect) -> Option<Rect> {
+    pub fn drop_preview(&self, target: DropTarget, dragged: WindowId, view: Rect) -> Option<Rect> {
         let half_gap = self.settings.gap / 2.0;
         match target {
             DropTarget::Edge(node, side) => {
@@ -678,6 +1235,17 @@ impl World {
             }
             DropTarget::Tab(tile) => self.node_rect(tile, view).map(|rect| rect.inset(half_gap)),
             DropTarget::Float => self.node_rect(self.tree.desktop(), view).map(|rect| rect.inset(half_gap)),
+            DropTarget::Pin(side) => self.pin_preview(dragged, side),
+            DropTarget::PinBeside(target, side) => {
+                let rect = self.float_rect(target)?;
+                let part = match side {
+                    Side::Left => Rect::new(rect.x, rect.y, rect.w / 2.0, rect.h),
+                    Side::Right => Rect::new(rect.x + rect.w / 2.0, rect.y, rect.w / 2.0, rect.h),
+                    Side::Top => Rect::new(rect.x, rect.y, rect.w, rect.h / 2.0),
+                    Side::Bottom => Rect::new(rect.x, rect.y + rect.h / 2.0, rect.w, rect.h / 2.0),
+                };
+                Some(part.inset(half_gap))
+            }
         }
     }
 
@@ -700,6 +1268,13 @@ impl World {
                 self.tree.tab(win, tile);
                 self.after_move(win, now);
             }
+            DropTarget::Pin(side) => {
+                if !self.is_pinned(win) && !self.toggle_pin(win, now) {
+                    return;
+                }
+                self.move_pin(win, side, now);
+            }
+            DropTarget::PinBeside(target, side) => self.pin_beside(win, target, side, now),
             DropTarget::Float => {
                 if !self.tree.is_floating(win) {
                     self.tree.detach(win);
@@ -715,6 +1290,13 @@ impl World {
     /// edge of the whole layout when there is no neighbour.
     pub fn move_focused(&mut self, dir: Dir, now: f64) {
         let Some(win) = self.focus else { return };
+        if self.is_pinned(win) {
+            // Past its neighbour along its edge, or else to that edge.
+            if !self.swap_pin(win, dir_side(dir), now) {
+                self.move_pin(win, dir_side(dir), now);
+            }
+            return;
+        }
         let Some(leaf) = self.tree.tile_of(win) else { return };
         let Some(cur) = self.layout.rect(leaf) else { return };
         let side = match dir {
@@ -761,7 +1343,9 @@ impl World {
         };
         let mut tiled = Vec::new();
         for window_id in windows {
-            if let Some(mut rect) = self.float_rect(*window_id) {
+            if self.is_pinned(*window_id) {
+                self.move_pin(*window_id, side, now);
+            } else if let Some(mut rect) = self.float_rect(*window_id) {
                 match dir {
                     Dir::Left => rect.x -= 40.0,
                     Dir::Right => rect.x += 40.0,
@@ -841,6 +1425,7 @@ impl World {
     fn relayout(&mut self) {
         self.layout = Layout::compute(&self.tree);
         self.framed = self.visible_ancestor(self.tree.resolve(self.framed));
+        self.layout_pins();
     }
 
     fn visible_ancestor(&self, mut node_id: NodeId) -> NodeId {
@@ -913,12 +1498,20 @@ impl World {
 
     pub fn remove_window(&mut self, win: WindowId, now: f64) {
         self.minimized.retain(|minimized| minimized.window != win);
+        // Framed on its own, as maximized: closing it goes back to the view
+        // before, not on to the window that takes its place.
+        let framed_alone = !self.overview
+            && self.tree.leaf_of(win) == Some(self.framed)
+            && self.tree.windows_in(self.framed).len() == 1;
         if !self.tree.detach(win) {
             return;
         }
         self.floats.remove(&win);
         self.last_float.remove(&win);
         self.left_layout(win, now);
+        if framed_alone {
+            self.back(now);
+        }
     }
 
     /// After a window left the tree: forget it in focus history, lay out the
@@ -1086,6 +1679,12 @@ impl World {
     }
 
     pub fn toggle_float(&mut self, win: WindowId, now: f64) {
+        // A pinned window floats on, unpinned.
+        if self.is_pinned(win) {
+            self.unpin(win, true);
+            self.after_pin_change(win, now);
+            return;
+        }
         if self.tree.is_floating(win) {
             self.tree.detach(win);
             if let Some(float) = self.floats.remove(&win) {
@@ -1384,6 +1983,9 @@ impl World {
         delta_y: f64,
         now: f64,
     ) -> bool {
+        if self.is_pinned(win) {
+            return self.resize_pin(win, side_x, delta_x, side_y, delta_y);
+        }
         if let Some(float) = self.floats.get(&win).copied() {
             let mut rect = float.rect;
             match side_x {
@@ -1425,6 +2027,19 @@ impl World {
     /// points; whether the window grows or shrinks follows from that.
     pub fn resize_focused(&mut self, delta_width: f64, delta_height: f64, now: f64) -> bool {
         let Some(win) = self.focus else { return false };
+        if let Some(pin) = self.pin_of(win) {
+            // Along its edge, as a tile: the boundary after it, or else the one before.
+            let (trailing, leading) = match pin.side.axis() {
+                Axis::Horizontal => (Side::Bottom, Side::Top),
+                Axis::Vertical => (Side::Right, Side::Left),
+            };
+            let along = if self.pin_neighbour(win, trailing).is_none() && self.pin_neighbour(win, leading).is_some() {
+                leading
+            } else {
+                trailing
+            };
+            return self.resize_pin(win, along, delta_width, along, delta_height);
+        }
         let leaf = self.tree.tile_of(win);
         let pick = |trailing: Side, leading: Side, distance: f64| match leaf {
             Some(tile)
@@ -1756,6 +2371,7 @@ impl World {
             root,
             floats: mine.floats.iter().chain(&theirs_snapshot.floats).copied().collect(),
             framed: Vec::new(),
+            pins: mine.pins.iter().chain(&theirs_snapshot.pins).copied().collect(),
             saved: (0..self.saved.len())
                 .map(|index| {
                     let own = mine.saved.get(index).filter(|windows| !windows.is_empty());
@@ -1779,6 +2395,8 @@ impl World {
                 self.add_window(window, placement, now);
             }
         }
+        // Minimized windows are out of the tree, so the snapshot left their pins out.
+        self.pins.extend(other.pins.iter().filter(|pin| other.is_minimized(pin.window)));
         self.last_float.extend(other.last_float);
         self.minimized.extend(other.minimized);
         self.mru = mru.into_iter().filter(|window| self.tree.leaf_of(*window).is_some()).collect();
@@ -1790,6 +2408,25 @@ impl World {
         self.history_index = 0;
         self.overview = false;
         self.retarget(now);
+    }
+}
+
+fn dir_side(dir: Dir) -> Side {
+    match dir {
+        Dir::Left => Side::Left,
+        Dir::Right => Side::Right,
+        Dir::Up => Side::Top,
+        Dir::Down => Side::Bottom,
+    }
+}
+
+/// Where a pinned window floats once unpinned: where it floated (or was
+/// shown) before it was pinned, with the size it has now across its edge.
+fn unpinned_rect(pin: &Pin, pinned: Rect) -> Rect {
+    let base = pin.float.or(pin.before).unwrap_or(pinned);
+    match pin.side.axis() {
+        Axis::Horizontal => Rect::new(base.x, base.y, pinned.w, base.h),
+        Axis::Vertical => Rect::new(base.x, base.y, base.w, pinned.h),
     }
 }
 
@@ -2171,6 +2808,23 @@ mod tests {
         world.set_rooms(half, Some(screen));
         world.set_rooms(screen, None);
         assert_eq!(world.float_rect(WindowId(1)), Some(wide));
+    }
+
+    #[test]
+    fn a_float_partly_off_screen_stays_there_when_the_room_changes() {
+        let mut world = world();
+        let screen = world.screen();
+        world.add_window(WindowId(1), Placement::Float, 0.0);
+        let hanging = Rect::new(screen.x - 50.0, screen.y + 100.0, 200.0, 100.0);
+        world.set_float_rect(WindowId(1), hanging);
+        // The bar takes the top edge, then gives it up again.
+        world.set_screen(Rect::new(screen.x, screen.y + 34.0, screen.w, screen.h - 34.0));
+        world.set_screen(screen);
+        assert_eq!(world.float_rect(WindowId(1)), Some(hanging));
+        // A room it no longer reaches at all brings it back.
+        world.set_screen(Rect::new(screen.x + 400.0, screen.y, screen.w - 400.0, screen.h));
+        let fitted = world.float_rect(WindowId(1)).unwrap();
+        assert!(world.screen().contains_rect(&fitted), "{fitted:?}");
     }
 
     #[test]
@@ -2830,5 +3484,273 @@ mod tests {
         let remap = [WindowId(4), WindowId(5)].into_iter().map(|window| (window, window)).collect();
         assert!(again.restore_layout(&theirs, &remap, 0.0));
         assert_eq!(format!("{:?}", again.tree().snapshot()), format!("{:?}", theirs.root));
+    }
+
+    /// Windows 1 | 2 side by side on a 1600x900 screen, with 2 pinned.
+    fn pinned_right() -> World {
+        let mut world = world();
+        world.add_window(WindowId(1), Placement::Dock, 0.0);
+        world.add_window(WindowId(2), Placement::Dock, 0.0);
+        assert!(world.toggle_pin(WindowId(2), 0.0));
+        world
+    }
+
+    #[test]
+    fn a_pinned_window_takes_a_strip_and_the_layout_the_rest() {
+        let world = pinned_right();
+        assert!(world.tree().is_floating(WindowId(2)));
+        assert_eq!(world.pin_of(WindowId(2)).map(|pin| pin.side), Some(Side::Right));
+        // As wide as it was.
+        assert!(rect_of(&world, WindowId(2)).approx_eq(&Rect::new(800.0, 0.0, 800.0, 900.0), 1e-6));
+        assert!(rect_of(&world, WindowId(1)).approx_eq(&Rect::new(0.0, 0.0, 800.0, 900.0), 1e-6));
+    }
+
+    #[test]
+    fn a_pinned_window_stays_on_screen_while_the_layout_zooms() {
+        let mut world = pinned_right();
+        world.add_window(WindowId(3), Placement::Dock, 0.0);
+        let pinned = rect_of(&world, WindowId(2));
+        world.step_in(None, 0.0);
+        assert!(rect_of(&world, WindowId(2)).approx_eq(&pinned, 1e-6));
+        world.toggle_overview(0.0);
+        assert!(rect_of(&world, WindowId(2)).approx_eq(&pinned, 1e-6));
+    }
+
+    #[test]
+    fn a_pinned_window_moves_to_another_edge_and_resizes() {
+        let mut world = pinned_right();
+        world.move_focused(Dir::Left, 0.0);
+        assert_eq!(world.pin_of(WindowId(2)).map(|pin| pin.side), Some(Side::Left));
+        let before = rect_of(&world, WindowId(2)).w;
+        world.resize_focused(100.0, 0.0, 0.0);
+        assert!((rect_of(&world, WindowId(2)).w - before - 100.0).abs() < 1e-6);
+        assert!(rect_of(&world, WindowId(1)).x > rect_of(&world, WindowId(2)).right() - 1e-6);
+        // Not past what the layout keeps, nor below the narrowest strip.
+        world.resize_focused(10_000.0, 0.0, 0.0);
+        assert!((rect_of(&world, WindowId(2)).w - 1600.0 * (1.0 - LAYOUT_KEEPS)).abs() < 1e-6);
+        world.resize_focused(-10_000.0, 0.0, 0.0);
+        assert!((rect_of(&world, WindowId(2)).w - MIN_PIN).abs() < 1e-6);
+        assert_eq!(world.nearest_side(Point::new(800.0, 880.0)), Side::Bottom);
+        assert!(world.move_pin(WindowId(2), Side::Bottom, 0.0));
+        assert!((rect_of(&world, WindowId(2)).w - 1600.0).abs() < 1e-6);
+        // As tall as it was, within what the layout keeps.
+        assert!((rect_of(&world, WindowId(2)).h - 900.0 * (1.0 - LAYOUT_KEEPS)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_pin_keeps_its_width_through_a_move_to_the_top_and_back() {
+        let mut world = pinned_right();
+        world.resize_focused(200.0, 0.0, 0.0);
+        let width = rect_of(&world, WindowId(2)).w;
+        assert!((width - 600.0).abs() < 1e-6);
+        assert!(world.move_pin(WindowId(2), Side::Top, 0.0));
+        assert!(world.move_pin(WindowId(2), Side::Right, 0.0));
+        assert!((rect_of(&world, WindowId(2)).w - width).abs() < 1e-6);
+    }
+
+    #[test]
+    fn unpinning_keeps_a_resize_made_while_pinned() {
+        // Tiled: back in its place, as wide as its strip was.
+        let mut world = pinned_right();
+        world.resize_focused(200.0, 0.0, 0.0);
+        world.toggle_pin(WindowId(2), 0.0);
+        assert!(rect_of(&world, WindowId(2)).approx_eq(&Rect::new(1000.0, 0.0, 600.0, 900.0), 1e-6));
+        assert!(rect_of(&world, WindowId(1)).approx_eq(&Rect::new(0.0, 0.0, 1000.0, 900.0), 1e-6));
+        // Floating: where it floated, as tall as it was and as wide as its strip.
+        world.toggle_float(WindowId(2), 0.0);
+        let floated = world.float_rect(WindowId(2)).unwrap();
+        world.toggle_pin(WindowId(2), 0.0);
+        world.resize_focused(100.0, 0.0, 0.0);
+        world.toggle_pin(WindowId(2), 0.0);
+        let unpinned = world.float_rect(WindowId(2)).unwrap();
+        assert!(!world.is_pinned(WindowId(2)));
+        assert!((unpinned.w - floated.w + 100.0).abs() < 1e-6, "{unpinned:?} from {floated:?}");
+        assert!((unpinned.h - floated.h).abs() < 1e-6 && (unpinned.y - floated.y).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_dragged_pin_stays_pinned_to_the_nearest_edge() {
+        let mut world = pinned_right();
+        let view = world.view(0.0);
+        let target = |world: &World, left: f64, top: f64| world.drop_target(Point::new(left, top), WindowId(2), view);
+        assert_eq!(target(&world, 300.0, 450.0), Some(DropTarget::Pin(Side::Left)));
+        assert_eq!(target(&world, 1300.0, 450.0), Some(DropTarget::Pin(Side::Right)));
+        assert_eq!(target(&world, 800.0, 20.0), Some(DropTarget::Pin(Side::Top)));
+        // Over the layout too: moving it does not unpin it.
+        assert_eq!(target(&world, 500.0, 450.0), Some(DropTarget::Pin(Side::Left)));
+        let preview = world.drop_preview(DropTarget::Pin(Side::Left), WindowId(2), view).unwrap();
+        assert!(preview.approx_eq(&Rect::new(0.0, 0.0, 800.0, 900.0), 1e-6));
+        world.apply_drop(WindowId(2), DropTarget::Pin(Side::Left), 0.0);
+        assert_eq!(world.pin_of(WindowId(2)).map(|pin| pin.side), Some(Side::Left));
+        assert!((rect_of(&world, WindowId(2)).w - 800.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_window_below_another_pins_to_the_bottom_and_back() {
+        let mut world = world();
+        world.add_window(WindowId(1), Placement::Dock, 0.0);
+        world.add_window(WindowId(2), Placement::Dock, 0.0);
+        world.move_window(WindowId(2), world.tree().tile_of(WindowId(1)).unwrap(), Side::Bottom, 0.0);
+        let before = rect_of(&world, WindowId(2));
+        assert!(world.toggle_pin(WindowId(2), 0.0));
+        assert_eq!(world.pin_of(WindowId(2)).map(|pin| pin.side), Some(Side::Bottom));
+        assert!(rect_of(&world, WindowId(2)).approx_eq(&before, 1e-6));
+        // Made taller while pinned, it comes back taller.
+        world.resize_focused(0.0, -100.0, 0.0);
+        world.toggle_pin(WindowId(2), 0.0);
+        assert!(rect_of(&world, WindowId(2)).approx_eq(&Rect::new(0.0, 350.0, 1600.0, 550.0), 1e-6));
+    }
+
+    #[test]
+    fn unpinning_beside_a_framed_window_keeps_the_screen_as_it_was() {
+        let mut world = world();
+        for window in 1..=3 {
+            world.add_window(WindowId(window), Placement::Dock, 0.0);
+        }
+        world.toggle_pin(WindowId(3), 0.0);
+        // Zoomed in on window 1; its old neighbour 2 is off screen.
+        world.frame(world.tree().tile_of(WindowId(1)).unwrap(), 0.0);
+        let (pinned, framed) = (rect_of(&world, WindowId(3)), rect_of(&world, WindowId(1)));
+        world.toggle_pin(WindowId(3), 0.0);
+        assert!(world.tree().tile_of(WindowId(3)).is_some());
+        assert!(
+            rect_of(&world, WindowId(3)).approx_eq(&pinned, 1e-6),
+            "{:?} was {pinned:?}",
+            rect_of(&world, WindowId(3))
+        );
+        assert!(
+            rect_of(&world, WindowId(1)).approx_eq(&framed, 1e-6),
+            "{:?} was {framed:?}",
+            rect_of(&world, WindowId(1))
+        );
+        assert!(!world.screen().intersects(&rect_of(&world, WindowId(2))));
+    }
+
+    #[test]
+    fn a_window_dropped_on_a_pinned_one_is_pinned_beside_it() {
+        let mut world = pinned_right();
+        let view = world.view(0.0);
+        let pinned = rect_of(&world, WindowId(2));
+        let below = Point::new(pinned.center().x, pinned.y + pinned.h * 0.75);
+        let target = world.drop_target(below, WindowId(1), view);
+        assert_eq!(target, Some(DropTarget::PinBeside(WindowId(2), Side::Bottom)));
+        let preview = world.drop_preview(target.unwrap(), WindowId(1), view).unwrap();
+        assert!(preview.approx_eq(&Rect::new(800.0, 450.0, 800.0, 450.0), 1e-6));
+        world.apply_drop(WindowId(1), target.unwrap(), 0.0);
+        assert_eq!(world.pin_of(WindowId(1)).map(|pin| pin.side), Some(Side::Right));
+        assert!(rect_of(&world, WindowId(2)).approx_eq(&Rect::new(800.0, 0.0, 800.0, 450.0), 1e-6));
+        assert!(rect_of(&world, WindowId(1)).approx_eq(&Rect::new(800.0, 450.0, 800.0, 450.0), 1e-6));
+    }
+
+    #[test]
+    fn closing_a_maximized_window_goes_back_to_the_view_before() {
+        let mut world = world();
+        world.add_window(WindowId(1), Placement::Dock, 0.0);
+        world.add_window(WindowId(2), Placement::Dock, 0.0);
+        let before = (rect_of(&world, WindowId(1)), world.framed);
+        world.maximize(0.0);
+        assert_eq!(Some(world.framed), world.tree().tile_of(WindowId(2)));
+        world.remove_window(WindowId(2), 0.0);
+        // Window 1 fills the screen as the only one left, but from the view
+        // that held both, not framed on its own.
+        assert_eq!(world.framed, world.tree().resolve(before.1));
+        assert_ne!(Some(world.framed), world.tree().tile_of(WindowId(1)));
+    }
+
+    #[test]
+    fn windows_pinned_to_one_edge_resize_and_move_past_each_other() {
+        let mut world = pinned_right();
+        world.add_window(WindowId(3), Placement::Dock, 0.0);
+        world.toggle_pin(WindowId(3), 0.0);
+        world.move_pin(WindowId(3), Side::Right, 0.0);
+        // The boundary between them moves, as between tiles.
+        world.focus_window(WindowId(2), 0.0);
+        assert!(world.resize_focused(0.0, 100.0, 0.0));
+        assert!((rect_of(&world, WindowId(2)).h - 550.0).abs() < 1e-6);
+        assert!((rect_of(&world, WindowId(3)).y - 550.0).abs() < 1e-6);
+        let top = rect_of(&world, WindowId(2));
+        assert_eq!(world.pin_edge_at(Point::new(top.center().x, top.bottom())), Some((WindowId(2), Side::Bottom)));
+        // Moving down passes the window below, along the edge.
+        world.move_focused(Dir::Down, 0.0);
+        assert_eq!(world.pin_of(WindowId(2)).map(|pin| pin.side), Some(Side::Right));
+        assert!(rect_of(&world, WindowId(2)).y > rect_of(&world, WindowId(3)).y);
+    }
+
+    #[test]
+    fn unpinning_leaves_every_window_where_it_is() {
+        // A wide window over a row of three; the first of the row pinned left.
+        let mut world = world();
+        for window in 1..=4 {
+            world.add_window(WindowId(window), Placement::Dock, 0.0);
+        }
+        let top = world.tree().tile_of(WindowId(1)).unwrap();
+        world.move_window(WindowId(2), top, Side::Bottom, 0.0);
+        world.move_window(WindowId(3), world.tree().tile_of(WindowId(2)).unwrap(), Side::Right, 0.0);
+        world.move_window(WindowId(4), world.tree().tile_of(WindowId(3)).unwrap(), Side::Right, 0.0);
+        world.toggle_pin(WindowId(2), 0.0);
+        assert_eq!(world.pin_of(WindowId(2)).map(|pin| pin.side), Some(Side::Left));
+        let pinned: Vec<_> = (1..=4).map(|window| rect_of(&world, WindowId(window))).collect();
+        world.toggle_pin(WindowId(2), 0.0);
+        assert!(world.tree().tile_of(WindowId(2)).is_some());
+        for (window, rect) in (1..=4).zip(pinned) {
+            assert!(
+                rect_of(&world, WindowId(window)).approx_eq(&rect, 1e-6),
+                "window {window}: {:?} was {rect:?}",
+                rect_of(&world, WindowId(window))
+            );
+        }
+    }
+
+    #[test]
+    fn pins_on_one_edge_share_its_strip() {
+        let mut world = pinned_right();
+        world.add_window(WindowId(3), Placement::Dock, 0.0);
+        world.toggle_pin(WindowId(3), 0.0);
+        world.move_pin(WindowId(3), Side::Right, 0.0);
+        let (top, bottom) = (rect_of(&world, WindowId(2)), rect_of(&world, WindowId(3)));
+        assert!((top.h - 450.0).abs() < 1e-6 && (bottom.y - 450.0).abs() < 1e-6);
+        assert!((top.x - bottom.x).abs() < 1e-6);
+    }
+
+    #[test]
+    fn unpinning_puts_a_window_back_where_it_came_from() {
+        let mut world = pinned_right();
+        assert!(!world.toggle_pin(WindowId(2), 0.0));
+        assert!(world.tree().tile_of(WindowId(2)).is_some());
+        assert!(rect_of(&world, WindowId(1)).approx_eq(&Rect::new(0.0, 0.0, 800.0, 900.0), 1e-6));
+        world.toggle_float(WindowId(2), 0.0);
+        let floated = world.float_rect(WindowId(2)).unwrap();
+        world.toggle_pin(WindowId(2), 0.0);
+        // Super+V unpins and leaves it floating where it floated before.
+        world.toggle_float(WindowId(2), 0.0);
+        assert!(!world.is_pinned(WindowId(2)));
+        assert_eq!(world.float_rect(WindowId(2)), Some(floated));
+    }
+
+    #[test]
+    fn a_pin_survives_minimizing_and_a_saved_layout_but_not_closing() {
+        let mut world = pinned_right();
+        let pinned = rect_of(&world, WindowId(2));
+        world.minimize(WindowId(2), 0.0);
+        assert!(world.is_pinned(WindowId(2)));
+        assert!(rect_of(&world, WindowId(1)).approx_eq(&Rect::new(0.0, 0.0, 1600.0, 900.0), 1e-6));
+        world.restore(WindowId(2), 0.0);
+        assert!(rect_of(&world, WindowId(2)).approx_eq(&pinned, 1e-6));
+        let snapshot = world.snapshot();
+        let remap = [1, 2].into_iter().map(|window| (WindowId(window), WindowId(window + 10))).collect();
+        let mut again = World::new(world.settings.clone(), world.screen());
+        assert!(again.restore_layout(&snapshot, &remap, 0.0));
+        assert!(rect_of(&again, WindowId(12)).approx_eq(&pinned, 1e-6));
+        again.remove_window(WindowId(12), 0.0);
+        assert!(!again.is_pinned(WindowId(12)));
+        assert!(rect_of(&again, WindowId(11)).approx_eq(&Rect::new(0.0, 0.0, 1600.0, 900.0), 1e-6));
+    }
+
+    #[test]
+    fn the_gap_beside_a_pin_is_its_border() {
+        let world = pinned_right();
+        let left = rect_of(&world, WindowId(2)).x;
+        assert_eq!(world.pin_edge_at(Point::new(left, 450.0)), Some((WindowId(2), Side::Left)));
+        assert_eq!(world.pin_edge_at(Point::new(left - 50.0, 450.0)), None);
     }
 }

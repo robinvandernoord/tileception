@@ -177,7 +177,7 @@ Each block switches on a place:
 
 Without `prefixes`, the plugin's own from `launcher_info` apply. An empty list
 switches its launcher source off. A prefix is a nonempty word other than
-`plugins`, matched case-sensitively at the start of the query and followed by
+`plugin` and `plugins`, matched case-sensitively at the start of the query and followed by
 whitespace: `echo` alone still searches apps, while `echo hello` asks the
 plugin. Plugins never see queries without their prefix.
 
@@ -232,7 +232,8 @@ Options go before the command:
 Adding is refused when:
 
 - the ID is already in `config.toml`, used by a manifest or a bundled plugin,
-  or reserved (`add`, `plugins`);
+  or reserved (`plugin`, `plugins`, and their management subcommands such as
+  `add`, `install`, `remove`, `update`, and `list`);
 - the same command and arguments are already set up under another ID;
 - the command is not on the compositor's `PATH` and not an absolute path;
 - a relative script path does not exist (the shell expands `~/`, so use that
@@ -596,15 +597,21 @@ limit because each holds a picture of up to 4096 pixels a side in memory, so
 the limit keeps one plugin from taking a large share of it. A seventh
 surface's `get_item` is a `too_many` protocol error.
 
-`size` sets the height of an image or surface: `small`, `medium` or `large`.
-Every item is as wide as a dashboard column. Tileception frames images and
-surfaces with their `title` and the plugin's name.
+`size` sets the initial height of an image or surface: `small`, `medium` or
+`large` (3, 6 or 9 cells on the dashboard's 44-pixel grid). Every item starts
+one dashboard column wide, up to eight cells. Users can resize items a cell at
+a time, overriding `size`; surfaces receive the new size in a `configure`
+event. Tileception frames images and surfaces with their `title` and the
+plugin's name.
+
+An invalid item, such as one with an unknown `size`, is skipped with a warning
+in the log; the plugin's other items still show.
 
 Give each item a stable, unique `id`. Tileception remembers where the user
 put an item, and whether they removed it, by `<plugin id>/<item id>`, which is
 also the name `tileception msg dashboard` uses. New items fill the first free
-places, down the left of the welcome screen and then the right, in plugin
-order; items that do not fit are left out.
+spaces in plugin order: down the left of the welcome screen, then the right,
+and finally above the clock. Items that do not fit are left out.
 
 An installed plugin whose `[dashboard]` block is switched off, or which is
 itself switched off, is offered under the **+** in the welcome screen's

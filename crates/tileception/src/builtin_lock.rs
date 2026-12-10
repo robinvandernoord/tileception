@@ -54,7 +54,7 @@ impl Tileception {
                 tracing::warn!("locking is switched off in [shell]");
                 // Suspending still happens, without a lock.
                 if suspend {
-                    self.spawn("systemctl", &["suspend".into()]);
+                    self.spawn_in_session("systemctl", &["suspend".into()]);
                 }
                 return;
             }
@@ -63,7 +63,7 @@ impl Tileception {
         };
         if let Some(lock) = command {
             let command = if suspend { format!("{lock} && systemctl suspend") } else { lock };
-            self.spawn("sh", &["-c".into(), command]);
+            self.spawn_in_session("sh", &["-c".into(), command]);
         } else {
             self.begin_builtin_lock();
             self.builtin_locker.suspend_after_lock = suspend;

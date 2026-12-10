@@ -57,6 +57,8 @@ pub struct ShellConfig {
     /// The built-in bar or its replacement.
     pub bar: String,
     pub bar_position: BarPosition,
+    /// Fold the built-in bar to a thin line while one window fills the screen.
+    pub bar_autohide: bool,
     /// The minimap chip in the built-in bar.
     pub bar_minimap: bool,
     /// The network chip in the built-in bar.
@@ -78,6 +80,7 @@ impl Default for ShellConfig {
             polkit: builtin(),
             bar: builtin(),
             bar_position: BarPosition::Top,
+            bar_autohide: true,
             bar_minimap: true,
             bar_network: true,
             tray_max_icons: 3,

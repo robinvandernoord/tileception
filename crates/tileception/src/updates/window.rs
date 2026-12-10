@@ -1999,10 +1999,7 @@ impl Tileception {
                         let title = if update.source == apt::Source::Apt { update.group() } else { update.label() };
                         let top = Rect::new(rect.x + 106.0, rect.y, name_w - 8.0, 30.0);
                         painter.text(title, top, body);
-                        let versions = match &update.old {
-                            Some(old) => format!("{old} \u{2192} {}", update.new),
-                            None => format!("new \u{2192} {}", update.new),
-                        };
+                        let versions = update.versions();
                         painter.text_font(
                             &versions,
                             Rect::new(rect.x + 106.0 + name_w, rect.y, rect.w - 190.0 - name_w, 30.0),
@@ -2017,8 +2014,9 @@ impl Tileception {
                             _ => "cached".into(),
                         };
                         text_right(painter, &bytes, Rect::new(rect.right() - 80.0, rect.y, 72.0, 30.0), muted);
-                        // What it is, and the packages it brings.
-                        let mut about = Vec::new();
+                        // Secondary line: dependency count, package names, and summary.
+                        // Put the dependency count first since narrow widths truncate from the end.
+                        let mut about: Vec<String> = update.along().into_iter().collect();
                         if members.len() > 1 || update.name != title {
                             about
                                 .push(members.iter().map(|update| update.name.as_str()).collect::<Vec<_>>().join(", "));
@@ -2049,7 +2047,7 @@ impl Tileception {
                             if held { "Held" } else { "Skipped" },
                             theme.muted,
                         );
-                        let versions = format!("{} \u{2192} {}", update.old.as_deref().unwrap_or("new"), update.new);
+                        let versions = update.versions();
                         painter.text_font(
                             &versions,
                             Rect::new(rect.x + 106.0 + name_w, rect.y, rect.w - 190.0 - name_w, rect.h),
@@ -2387,6 +2385,9 @@ impl Tileception {
                         let origin = if update.origin.is_empty() { "unknown source" } else { &update.origin };
                         let note = match (waits, update.source) {
                             (Some(true), _) => format!("Held with apt-mark \u{b7} from {origin}"),
+                            (Some(false), _) if update.only_dependencies() => {
+                                "Dependency updates skipped \u{b7} newer versions will still appear".to_string()
+                            }
                             (Some(false), _) => {
                                 format!("Version {} skipped \u{b7} newer versions will still appear", update.new)
                             }
