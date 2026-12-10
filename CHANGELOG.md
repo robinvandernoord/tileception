@@ -4,6 +4,28 @@ The release notes with screenshots are on [tileception.space/changelog](https://
 
 <!-- next-version-placeholder -->
 
+## v0.31.0 (2026-12-10)
+
+### Features
+* **portal:** preserve desktop app IDs in launch scopes
+* **outputs:** match output settings by monitor identity (#159)
+* **bar:** add auto-hide option for the built-in bar
+* **desktop:** follow appearance and use Thunar on the ISO
+* **memory:** protect the compositor from app memory pressure
+
+### Fixes
+* **notifications:** hide buttons of closed notifications in the history
+* **cursor:** share cursor cache across outputs and evict unused scales
+* **outputs:** disambiguate twin monitors, align display order, and clamp cross-screen drags
+* **portal:** key interpreted portal callers by script path
+* **gtk_theme:** coalesce theme updates and keep restore records on failure
+* **portal:** avoid truncating long app IDs in launch scopes
+* **cursor:** keep cursor themes loaded per output scale
+* **bar:** cap card zoom duration
+
+### Documentation
+* **displays:** explain monitor identity settings
+
 ## v0.30.0 (2026-12-07)
 
 ### Features
