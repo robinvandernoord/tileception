@@ -361,7 +361,8 @@ Those rows say so too.
 pixelating redaction. **Save** there puts `photo edited.png` beside the
 original; **Copy** puts it on the clipboard. It takes one PNG, JPEG or WebP
 picture at a time; convert others first. A picture larger than the screen is
-edited and saved at the size that fits the screen.
+shown at the size that fits and saved at its own size. See-through parts are
+saved on the dark backdrop they are shown on.
 
 **Protect with a password** and **Remove the password** ask in Tileception's
 password prompt and need `qpdf`. The password reaches qpdf through a file only
