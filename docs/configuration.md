@@ -259,9 +259,8 @@ the port row is labelled **For other monitors**.
 `mirror` and `[touchscreens.*].output` also accept monitor identities. If a
 monitor disconnects while another stays active, its windows return to it when
 it reconnects on any port, rather than to a different monitor on the old port.
-Identical monitors without serial numbers get their windows back when they
-reconnect on the port they left; on another port Tileception cannot tell them
-apart, so their windows stay where they are.
+Identical monitors without serial numbers only restore their windows when
+reconnected to the same port; on a different port they cannot be distinguished.
 
 ### Full-edge pointer crossing
 

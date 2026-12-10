@@ -388,9 +388,8 @@ impl Tileception {
         Scene { elements, ..scene }
     }
 
-    /// The pointer as Tileception draws it on the context screen, when that
-    /// is where the pointer is: for the screen itself, its mirrors and its
-    /// captures, all from one cursor cache.
+    /// Renders the pointer for the current output (screen, mirrors, and captures)
+    /// using the shared cursor cache, or returns empty if the pointer is elsewhere.
     pub(crate) fn drawn_pointer(&mut self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
         if !self.is_active_output() {
             return Vec::new();

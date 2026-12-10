@@ -220,8 +220,7 @@ pub struct Tileception {
     /// Set in `--greeter` mode.
     pub greeter: Option<Box<crate::greeter::Greeter>>,
     pub pending_captures: Vec<crate::capture::PendingCapture>,
-    /// The pointer image for each screen scale, loaded on first use: for the
-    /// screens Tileception draws the pointer on and for captures.
+    /// Lazily loaded cursor cache per output scale, shared by rendering, mirrors, and captures.
     pub cursors: crate::cursor::Cursors,
     pub theme: crate::theme::Theme,
     pub text: std::cell::RefCell<crate::text::Text>,

@@ -135,16 +135,13 @@ fn frame_at(frames: &Frames, elapsed: Duration) -> (Frame, Option<Duration>) {
     (first.0.clone(), Some(Duration::from_millis(u64::from(first.1))))
 }
 
-/// A cursor for each output scale in use, loaded the first time a screen of
-/// that scale draws the pointer. Moving between screens of different scales
-/// then keeps the theme and the named shapes already read. Scales no screen
-/// has any more are dropped, with their shapes and animation frames.
+/// Lazy cache of loaded cursors keyed by output scale bits. Unused scales are
+/// evicted on lookup.
 #[derive(Default)]
 pub struct Cursors(HashMap<u64, Cursor>);
 
 impl Cursors {
-    /// The cursor for `scale`, after dropping those for scales not in
-    /// `in_use` (the screens' scales, of which `scale` is one).
+    /// Returns the cursor for `scale`, evicting any cached scales not in `in_use`.
     pub fn for_scale(&mut self, scale: f64, in_use: &[f64]) -> &mut Cursor {
         self.0.retain(|kept, _| *kept == scale.to_bits() || in_use.iter().any(|used| used.to_bits() == *kept));
         self.0.entry(scale.to_bits()).or_insert_with(|| Cursor::load(scale))

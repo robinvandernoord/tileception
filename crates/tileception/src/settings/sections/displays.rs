@@ -91,7 +91,7 @@ impl Screen {
                 row.name != "*" && enabled(row) && !mirroring(row) && !self.row_for_other_monitors(*index)
             })
             .collect();
-        // Connected screens in the desktop's order, by connector; the others by name after them.
+        // Order connected screens by connector (matching desktop arrangement), then disconnected by name.
         let place = |index: &usize| {
             let row = &self.rows[*index];
             (!self.is_connected(*index), self.row_monitor(*index).map_or(row.name.as_str(), |monitor| &monitor.name))

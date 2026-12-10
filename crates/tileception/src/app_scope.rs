@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-/// The longest unit name systemd accepts, in bytes.
+/// Maximum systemd unit name length in bytes.
 const UNIT_NAME_MAX: usize = 255;
 /// Timeout for the startup `systemd-run` probe.
 const PROBE_LIMIT: Duration = Duration::from_millis(500);
@@ -252,10 +252,9 @@ pub fn wrap(cmd: &str, args: &[String], app_id: Option<&str>) -> (String, Vec<St
 /// variable assignment. A shell line such as `sleep 2 && exec keepassxc`
 /// (a delayed autostart entry) is named after `keepassxc`, not `sleep`.
 ///
-/// An app ID whose escaped form would make the name longer than systemd
-/// allows is not cut short, which could name another desktop entry: the
-/// scope is named after the program instead, as for a command without an
-/// entry, so it still starts.
+/// If the escaped app ID would exceed [`UNIT_NAME_MAX`], falls back to the
+/// program name rather than truncating (which could collide with another
+/// desktop entry).
 fn unit_name(cmd: &str, args: &[String], app_id: Option<&str>, invocation: &str, serial: u64) -> String {
     let unit = |name: &str| format!("app-tileception-{name}-{invocation}x{serial}.scope");
     if let Some(app_id) = app_id.filter(|app_id| !app_id.is_empty()) {
@@ -360,16 +359,15 @@ mod tests {
     #[test]
     fn a_long_app_id_is_not_cut_short() {
         let shell = strings(&["-c", "exec keepassxc"]);
-        // Longer than the 128 bytes it used to be cut to, but fits whole.
+        // Fits within UNIT_NAME_MAX without truncation (previously capped at 128 bytes).
         let long = format!("org.example.{}", "a".repeat(150));
         let name = unit_name("sh", &shell, Some(&long), "1", 2);
         assert_eq!(name, format!("app-tileception-{long}-1x2.scope"));
-        // Too long for systemd once escaped (a hyphen is \x2d): the program
-        // names it, so the scope still starts, and never another entry's ID.
+        // Exceeds UNIT_NAME_MAX after escaping ('-' becomes \x2d): falls back to program name.
         let hyphens = format!("org.example.{}", "a-".repeat(60));
         let name = unit_name("sh", &shell, Some(&hyphens), "1", 2);
         assert_eq!(name, "app-tileception-keepassxc-1x2.scope");
-        // The longest invocation and serial still fit.
+        // Worst-case invocation and serial still stay within UNIT_NAME_MAX.
         let longest = unit_name("sh", &shell, Some(&"b".repeat(255)), &"f".repeat(20), u64::MAX);
         assert!(longest.len() <= UNIT_NAME_MAX, "{longest}");
         let fits = "c".repeat(UNIT_NAME_MAX - "app-tileception--1x2.scope".len());

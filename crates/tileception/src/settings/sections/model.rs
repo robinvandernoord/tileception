@@ -1471,7 +1471,7 @@ mod tests {
 
     #[test]
     fn the_map_orders_screens_as_the_desktop_does() {
-        // Rows named after the monitors sort the other way round from their connectors.
+        // Monitor names sort opposite to connector names (DEL < SAM vs DP-1 < DP-2).
         let mut screen =
             displays("[outputs.\"SAM Odyssey G5\"]\nscale = 1\n[outputs.\"DEL DELL U2720Q 8XYZ123\"]\nscale = 1\n");
         screen.monitors.push(monitor("DP-1", Some("SAM Odyssey G5")));
@@ -1481,7 +1481,7 @@ mod tests {
         let rects = screen.display_rects();
         let place =
             |row: usize| rects.iter().find(|(index, _)| *index == row).map(|(_, rect)| (rect.x, rect.y)).unwrap();
-        // DP-1 first, on the left, as on the desktop.
+        // DP-1 is placed left of DP-2, matching desktop arrangement.
         assert_eq!(place(samsung), (0., 0.));
         assert_eq!(place(dell), (1920., 0.));
         let mut desktop = ["DP-2".to_string(), "DP-1".into()];

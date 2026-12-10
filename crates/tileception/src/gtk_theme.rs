@@ -33,14 +33,13 @@ const DARK: &str = "-dark";
 /// Themes that GTK3 carries inside itself, without a folder.
 const BUILT_IN: [&str; 3] = ["Adwaita", "HighContrast", "HighContrastInverse"];
 
-/// Changes go through one worker, which applies only the newest.
+/// Single-worker coalescer for theme updates.
 static CHANGES: Latest<ColourScheme> = Latest::new();
 
-/// One worker thread for a series of requests that may come faster than
-/// they are carried out: the worker carries out the newest waiting request,
-/// so the last one wins, then stops when none is left. [`Self::finish`]
-/// waits for the worker and carries out a last request after everything
-/// else; requests after it are dropped.
+/// Serializes requests onto a single on-demand worker thread, coalescing
+/// queued updates so only the latest pending value runs. [`Self::finish`]
+/// drains the in-flight item, runs a final value synchronously, and ignores
+/// subsequent requests.
 struct Latest<T> {
     state: Mutex<Requests<T>>,
     idle: Condvar,
@@ -58,12 +57,11 @@ impl<T: Send + 'static> Latest<T> {
     }
 
     fn lock(&self) -> MutexGuard<'_, Requests<T>> {
-        // Plain data: a panic elsewhere cannot leave it half written.
+        // Plain state; recover from poison rather than panicking.
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Carries out `value` with `apply` on the worker, after what it is
-    /// carrying out now and instead of what was waiting.
+    /// Enqueues `value` for the worker, replacing any pending unstarted value.
     fn request(&'static self, value: T, apply: fn(T)) {
         let mut state = self.lock();
         if state.finished {
@@ -98,8 +96,7 @@ impl<T: Send + 'static> Latest<T> {
         }
     }
 
-    /// Drops what waits, lets the worker finish what it is doing, then
-    /// carries out `value` here, last.
+    /// Drops any pending value, waits for the worker to go idle, and runs `value` synchronously.
     fn finish(&self, value: T, apply: fn(T)) {
         let mut state = self.lock();
         state.finished = true;
@@ -178,7 +175,7 @@ fn load(path: &Path) -> Option<Saved> {
     toml::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-/// Remembers `saved`; false when it could not be written.
+/// Persists `saved` to `path`; returns `false` on error.
 fn store(path: &Path, saved: &Saved) -> bool {
     let written = toml::to_string(saved).map_err(|err| err.to_string()).and_then(|text| {
         if let Some(parent) = path.parent() {
@@ -217,7 +214,7 @@ fn set(name: &str) -> bool {
     gsettings(&["set", SCHEMA, KEY, name]).is_some()
 }
 
-/// The GSettings steps a restore takes, so tests can stand in for them.
+/// GSettings operations abstracted for testing.
 trait Settings {
     fn current(&mut self) -> Option<String>;
     fn set(&mut self, name: &str) -> bool;
@@ -240,12 +237,10 @@ impl Settings for GSettings {
     }
 }
 
-/// Puts back the replaced name: a reset when that gives it, so a name that
-/// was a default stays one, and otherwise the name itself. True only when
-/// the name is then seen to be the replaced one. When it is not, the name
-/// Tileception wrote is put back where possible, so the record of what it
-/// replaced still matches and a later try (such as the next login) can
-/// restore it.
+/// Restores `saved.previous` via `reset` (preserving schema defaults) or `set`.
+/// Returns `true` only if the resulting value matches `saved.previous`; on
+/// failure, re-applies `saved.wrote` so the saved record stays consistent for
+/// a later retry.
 fn restore(settings: &mut impl Settings, saved: &Saved) -> bool {
     if !settings.reset() {
         return false;
@@ -267,33 +262,32 @@ fn apply(scheme: ColourScheme) {
     apply_to(&mut GSettings, &saved_path(), scheme, |name| installed(name, &roots));
 }
 
-/// [`apply`] with these settings, the record at `path` and these themes.
+/// Testable core of [`apply`].
 fn apply_to(settings: &mut impl Settings, path: &Path, scheme: ColourScheme, installed: impl Fn(&str) -> bool) {
     let Some(current) = settings.current() else { return };
     let saved = load(path).filter(|saved| saved.wrote == current);
     if saved.is_none() {
-        // Gone, or the person chose a theme since: theirs now.
+        // Missing record, or user changed the theme externally.
         forget(path);
     }
     match plan(&current, scheme, saved.as_ref(), installed) {
         Step::Keep => {}
         Step::Restore => {
-            // Forgotten only once it is back.
+            // Only remove the record after restore succeeds.
             if saved.as_ref().is_some_and(|saved| restore(settings, saved)) {
                 forget(path);
             }
         }
         Step::Set(name) => {
             let previous = saved.as_ref().map_or_else(|| current.clone(), |saved| saved.previous.clone());
-            // Remembered first: a crash right after still finds it. Without
-            // a record, the person's theme could not be put back.
+            // Persist before mutating GSettings so a crash can still restore the original theme.
             if !store(path, &Saved { previous, wrote: name.clone() }) {
                 return;
             }
             if settings.set(&name) {
                 tracing::info!("GTK theme {name}, for {scheme:?} applications");
             } else if let Some(saved) = &saved {
-                // Still what it wrote before.
+                // Revert record to previous written state.
                 store(path, saved);
             } else {
                 forget(path);
@@ -302,15 +296,12 @@ fn apply_to(settings: &mut impl Settings, path: &Path, scheme: ColourScheme, ins
     }
 }
 
-/// Follows the colour scheme, in the background: gsettings may wait for the
-/// session bus. Changes are applied in order, skipping any that a newer one
-/// replaced while it waited.
+/// Updates the GTK theme asynchronously to match `scheme`, coalescing rapid changes.
 pub fn follow(scheme: ColourScheme) {
     CHANGES.request(scheme, apply);
 }
 
-/// Puts back what Tileception replaced, before the session ends: after any
-/// change under way, instead of any waiting.
+/// Restores the original GTK theme synchronously on session exit, after any in-flight update.
 pub fn end_session() {
     CHANGES.finish(ColourScheme::Default, apply);
 }
@@ -380,8 +371,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// GSettings standing in: the name, with a default, and whether a
-    /// reset or a write works.
+    /// In-memory GSettings stub with injectable failures.
     struct Fake {
         name: String,
         default: String,
@@ -432,7 +422,7 @@ mod tests {
         assert_eq!(load(&path), Some(saved("Adwaita", "Adwaita-dark")));
         settings.reset_works = true;
         settings.set_works = true;
-        // At the next login it works.
+        // Succeeds on next login.
         apply_to(&mut settings, &path, ColourScheme::Default, &installed);
         assert_eq!(settings.name, "Adwaita");
         assert_eq!(load(&path), None);
@@ -440,9 +430,8 @@ mod tests {
 
     #[test]
     fn a_reset_that_gives_another_name_is_undone_when_writing_fails() {
-        // Reset gives the default, Yaru, not the replaced Adwaita, and the
-        // write after it fails once: the wrote name goes back, so the record
-        // still matches.
+        // Reset yields default ("Yaru"), then set("Adwaita") fails once; restore
+        // reverts to "Adwaita-dark" so the record stays valid.
         struct Once(Fake, usize);
         impl Settings for Once {
             fn current(&mut self) -> Option<String> {
@@ -468,7 +457,7 @@ mod tests {
 
     #[test]
     fn no_record_no_change() {
-        // A record that cannot be written: the theme stays the person's.
+        // Unwritable record path leaves the existing theme untouched.
         let file = record("not-a-folder");
         std::fs::write(&file, "").unwrap();
         let mut settings = fake("Adwaita");
@@ -477,7 +466,6 @@ mod tests {
         std::fs::remove_file(file).unwrap();
     }
 
-    /// A flag to wait for.
     struct Signal(Mutex<bool>, Condvar);
 
     impl Signal {
@@ -506,7 +494,7 @@ mod tests {
         static RESUME: Signal = Signal::new();
         fn apply(value: u32) {
             if value == 1 {
-                // The first change is slow, so the others wait.
+                // Block first update so subsequent ones coalesce.
                 STARTED.raise();
                 RESUME.wait();
             }
@@ -514,7 +502,7 @@ mod tests {
         }
         LATEST.request(1, apply);
         STARTED.wait();
-        // Dark, then Default, while the first is under way.
+        // Queued while update 1 is in flight; 2 should be dropped.
         LATEST.request(2, apply);
         LATEST.request(3, apply);
         RESUME.raise();
@@ -544,7 +532,7 @@ mod tests {
         while !LATEST.lock().finished {
             std::thread::yield_now();
         }
-        // Waiting for the change under way, and nothing after logout.
+        // Blocked on update 1; updates requested after finish are ignored.
         LATEST.request(3, apply);
         assert!(APPLIED.lock().unwrap().is_empty());
         RESUME.raise();

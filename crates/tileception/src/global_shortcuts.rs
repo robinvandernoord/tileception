@@ -323,8 +323,7 @@ impl Shortcuts {
         &mut self.kept
     }
 
-    /// The keys kept for a shortcut of the program known as `program`, a
-    /// [`Program::key`]. A program without one has nothing kept.
+    /// Returns the saved trigger for `program` ([`Program::key`]) and `shortcut_id`, if any.
     fn kept_trigger(&mut self, program: Option<&str>, shortcut_id: &str) -> Option<Trigger> {
         let program = program?;
         self.kept()
@@ -679,10 +678,10 @@ mod tests {
         shortcuts.kept = vec![Kept { program: first.key().unwrap(), shortcut_id: "autotype".into(), trigger }];
         assert_eq!(shortcuts.kept_trigger(first.key().as_deref(), "autotype"), Some(trigger));
         assert_eq!(shortcuts.kept_trigger(second.key().as_deref(), "autotype"), None);
-        // Started under the first one's app ID, but running something else.
+        // Same app ID, but unknown script.
         let unknown = python("org.example.First", Runs::Unknown);
         assert_eq!(shortcuts.kept_trigger(unknown.key().as_deref(), "autotype"), None);
-        // Keys kept under the bare interpreter, as before, reach neither.
+        // Legacy entry keyed by bare interpreter matches neither.
         shortcuts.kept[0].program = "/usr/bin/python3.12".into();
         assert_eq!(shortcuts.kept_trigger(first.key().as_deref(), "autotype"), None);
         assert_eq!(shortcuts.kept_trigger(second.key().as_deref(), "autotype"), None);
