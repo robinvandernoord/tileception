@@ -3676,6 +3676,7 @@ version = "0.30.0"
 dependencies = [
  "async-channel",
  "async-lock",
+ "base64 0.22.1",
  "cosmic-text",
  "getrandom 0.3.4",
  "hashbrown",
@@ -3704,6 +3705,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-plasma",

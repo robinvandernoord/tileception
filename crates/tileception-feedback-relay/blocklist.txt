@@ -1,0 +1,2 @@
+# Words and phrases that mark feedback as spam, one per line. Upper and
+# lower case and spacing do not matter. The relay reads this when it starts.

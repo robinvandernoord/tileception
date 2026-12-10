@@ -273,7 +273,8 @@ Shell:
   wizard mode <mode>        set permission mode: ask, config, or yolo
   duck                      let the rubber duck out, or put it away
   feedback [title]          preview and confirm a new GitHub feedback issue
-                            then edit in the browser (needs a GitHub account)
+                            then edit in the browser (needs a GitHub account),
+                            or send it through the relay set in [feedback]
   handoff                   machines sharing this mouse and keyboard
   handoff edge [machine] <output> <side>
                             place a machine at an edge (left, right, top,
