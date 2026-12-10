@@ -334,7 +334,7 @@ enum How {
     /// By the compositor, which first asks the person for something.
     Ask(Asks),
     /// Not at all, and why.
-    No(&'static str),
+    Cannot(&'static str),
 }
 
 /// What the compositor asks before an action can run.
@@ -395,7 +395,7 @@ impl Spec {
         let mut asks = None;
         let (status, recipe) = match self.how {
             How::Builtin => (Status::Ready, None),
-            How::No(why) => (Status::Unavailable(why.into()), None),
+            How::Cannot(why) => (Status::Unavailable(why.into()), None),
             How::Ask(Asks::Editor(editing)) => {
                 asks = Some(Asks::Editor(editing));
                 let status = if several {
@@ -560,7 +560,7 @@ fn conversions(selection: &Selection) -> Vec<Spec> {
             pdf_text("rtf", "Rich text", "RTF"),
             pdf_text("html", "Web page", "HTML"),
             pdf_text("docx", "Word document", "DOCX"),
-            format("xlsx", "Spreadsheet", "XLSX", How::No("Needs table recognition, which is not built yet")),
+            format("xlsx", "Spreadsheet", "XLSX", How::Cannot("Needs table recognition, which is not built yet")),
             pdf_text("epub", "E-book", "EPUB"),
         ],
         Some(Kind::Document) => vec![
@@ -573,7 +573,7 @@ fn conversions(selection: &Selection) -> Vec<Spec> {
             document("html", "Web page", "HTML"),
             document("epub", "E-book", "EPUB"),
             convert_to("png", "Pages as PNG", "PNG", Folder("pages"), pages("png", 150)),
-            format("pages", "Apple Pages", "PAGES", How::No(NO_WRITER)),
+            format("pages", "Apple Pages", "PAGES", How::Cannot(NO_WRITER)),
         ],
         Some(Kind::Slides) => vec![
             format("pdf", "PDF", "PDF", office("pdf:impress_pdf_Export")),
@@ -581,7 +581,7 @@ fn conversions(selection: &Selection) -> Vec<Spec> {
             format("odp", "OpenDocument slides", "ODP", office("odp:impress8")),
             convert_to("jpg", "Slides as JPEG", "JPG", Folder("slides"), pages("jpeg", 150)),
             convert_to("png", "Slides as PNG", "PNG", Folder("slides"), pages("png", 150)),
-            format("key", "Apple Keynote", "KEY", How::No(NO_WRITER)),
+            format("key", "Apple Keynote", "KEY", How::Cannot(NO_WRITER)),
         ],
         Some(Kind::Spreadsheet) => vec![
             format("xlsx", "Excel workbook", "XLSX", office("xlsx:Calc MS Excel 2007 XML")),
@@ -597,7 +597,7 @@ fn conversions(selection: &Selection) -> Vec<Spec> {
             format("html", "Web page", "HTML", office("html:HTML (StarCalc)")),
             format("json", "JSON", "JSON", How::Make(Recipe::Sheet("json"))),
             format("pdf", "PDF", "PDF", office("pdf:calc_pdf_Export")),
-            format("numbers", "Apple Numbers", "NUMBERS", How::No(NO_WRITER)),
+            format("numbers", "Apple Numbers", "NUMBERS", How::Cannot(NO_WRITER)),
         ],
         Some(Kind::Subtitles) => vec![
             format("srt", "SubRip", "SRT", ffmpeg(&[], &[])),
@@ -651,7 +651,7 @@ fn conversions(selection: &Selection) -> Vec<Spec> {
 /// as a few rows, one per choice.
 fn tools(selection: &Selection) -> Vec<Spec> {
     use Naming::{Copy, Folder, Says};
-    let editor = || How::No(NEEDS_EDITOR);
+    let editor = || How::Cannot(NEEDS_EDITOR);
     let metadata = || {
         [
             tool("strip", "Remove metadata", "No metadata", icon::CLEAN, Copy("clean", None), How::Make(Recipe::Strip)),
@@ -1115,8 +1115,15 @@ fn actions(selection: &Selection) -> Vec<Spec> {
         ready("terminal", "Open a terminal here", "Terminal", icon::TERMINAL, "Starts in the folder it is in"),
         ready("copy_files", "Copy to the clipboard", "Copy", icon::COPY, "Paste the files in a file manager"),
         ready("move", "Move to a folder", "Move", icon::MOVE, "Asks where to"),
-        tool("send", "Send to a nearby device", "Send", icon::SEND, Says("Over the local network"), How::No(NOT_BUILT)),
-        tool("shelf", "Keep on a shelf", "Shelf", icon::SHELF, Says("Drag it out again later"), How::No(NOT_BUILT)),
+        tool(
+            "send",
+            "Send to a nearby device",
+            "Send",
+            icon::SEND,
+            Says("Over the local network"),
+            How::Cannot(NOT_BUILT),
+        ),
+        tool("shelf", "Keep on a shelf", "Shelf", icon::SHELF, Says("Drag it out again later"), How::Cannot(NOT_BUILT)),
         tool(
             "trash",
             "Move to Trash",

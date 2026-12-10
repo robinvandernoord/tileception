@@ -213,8 +213,8 @@ impl Tileception {
         if self.file_jobs.results.is_none() {
             let (sender, receiver) = channel::channel::<(u64, Outcome)>();
             let registered = self.loop_handle.insert_source(receiver, |event, _, state| {
-                if let channel::Event::Msg((id, outcome)) = event {
-                    state.file_job_finished(id, outcome);
+                if let channel::Event::Msg((number, outcome)) = event {
+                    state.file_job_finished(number, outcome);
                 }
             });
             match registered {
@@ -224,44 +224,45 @@ impl Tileception {
             prune_stages();
         }
         self.file_jobs.next += 1;
-        let id = self.file_jobs.next;
+        let number = self.file_jobs.next;
         let title = format!("{}: {}", job.label, subject(&job.inputs));
         let done = match &job.recipe {
             Recipe::Trash => "Moved to the Trash".to_string(),
             Recipe::MoveTo(folder) => format!("Moved to {}", folder.display()),
             _ => "Done".to_string(),
         };
-        let stage = stage_root().join(format!("{}-{id}", std::process::id()));
+        let stage = stage_root().join(format!("{}-{number}", std::process::id()));
         let results = self.file_jobs.results.clone();
-        tracing::info!("file actions: job {id} starts: {title}");
+        tracing::info!("file actions: job {number} starts: {title}");
         let handle = file_jobs::start(job, stage, move |outcome| {
             if let Some(results) = results {
-                let _ = results.send((id, outcome));
+                let _ = results.send((number, outcome));
             }
         });
-        self.file_jobs.running.insert(id, Running { handle, title, done, notification: None, target });
+        self.file_jobs.running.insert(number, Running { handle, title, done, notification: None, target });
         let slow = self.loop_handle.insert_source(Timer::from_duration(SLOW), move |_, _, state| {
-            state.file_job_is_slow(id);
+            state.file_job_is_slow(number);
             TimeoutAction::Drop
         });
         if let Err(error) = slow {
             tracing::warn!("file actions: cannot time a job: {error}");
         }
-        id
+        number
     }
 
-    fn file_job_is_slow(&mut self, id: u64) {
-        let Some(title) = self.file_jobs.running.get(&id).map(|running| running.title.clone()) else { return };
-        let buttons = vec![("Cancel", Some(Command::FileActionCancel(id)))];
+    fn file_job_is_slow(&mut self, number: u64) {
+        let Some(title) = self.file_jobs.running.get(&number).map(|running| running.title.clone()) else { return };
+        let buttons = vec![("Cancel", Some(Command::FileActionCancel(number)))];
         let notification = self.notify_locally_with(&title, "Working on it", Urgency::Low, buttons);
-        if let Some(running) = self.file_jobs.running.get_mut(&id) {
+        if let Some(running) = self.file_jobs.running.get_mut(&number) {
             running.notification = Some(notification);
         }
     }
 
     /// Stops a running job; what it made so far is removed.
-    pub(crate) fn cancel_file_job(&mut self, id: u64) -> Result<(), String> {
-        let running = self.file_jobs.running.get(&id).ok_or_else(|| format!("no file action {id} is running"))?;
+    pub(crate) fn cancel_file_job(&mut self, number: u64) -> Result<(), String> {
+        let running =
+            self.file_jobs.running.get(&number).ok_or_else(|| format!("no file action {number} is running"))?;
         running.handle.cancel();
         Ok(())
     }
@@ -269,28 +270,28 @@ impl Tileception {
     /// The running jobs, for `tileception msg file-action`.
     pub(crate) fn file_jobs_status(&self) -> String {
         let mut lines: Vec<String> =
-            self.file_jobs.running.iter().map(|(id, running)| format!("{id}\t{}", running.title)).collect();
+            self.file_jobs.running.iter().map(|(number, running)| format!("{number}\t{}", running.title)).collect();
         lines.sort();
         if lines.is_empty() { "no file actions are running".into() } else { lines.join("\n") }
     }
 
-    fn file_job_finished(&mut self, id: u64, outcome: Outcome) {
-        let Some(running) = self.file_jobs.running.remove(&id) else { return };
+    fn file_job_finished(&mut self, number: u64, outcome: Outcome) {
+        let Some(running) = self.file_jobs.running.remove(&number) else { return };
         if let Some(notification) = running.notification {
             self.close_local_notification(notification);
         }
         match outcome {
-            Outcome::Cancelled => tracing::info!("file actions: job {id} was cancelled"),
+            Outcome::Cancelled => tracing::info!("file actions: job {number} was cancelled"),
             Outcome::Failed(reason) => {
-                tracing::warn!("file actions: job {id} failed: {reason}");
+                tracing::warn!("file actions: job {number} failed: {reason}");
                 self.notify_locally(&format!("{} failed", running.title), &reason, Urgency::Normal);
             }
             Outcome::Done(outputs) if outputs.is_empty() => {
-                tracing::info!("file actions: job {id} is done");
+                tracing::info!("file actions: job {number} is done");
                 self.notify_locally(&running.title, &running.done, Urgency::Low);
             }
             Outcome::Done(outputs) => {
-                tracing::info!("file actions: job {id} made {} result(s)", outputs.len());
+                tracing::info!("file actions: job {number} made {} result(s)", outputs.len());
                 match running.target {
                     Some(target) => self.deliver_results(running.title, outputs, target),
                     None => self.save_results(&running.title, &outputs),

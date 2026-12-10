@@ -603,8 +603,8 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "file-actions" if rest.is_empty() => return Ok(Command::FileActions),
         "file-actions" => return Err(format!("file-actions takes no arguments, not {rest:?}")),
         "file-action-cancel" => {
-            let id = rest.parse().map_err(|_| format!("file-action-cancel needs a job number, not {rest:?}"))?;
-            return Ok(Command::FileActionCancel(id));
+            let number = rest.parse().map_err(|_| format!("file-action-cancel needs a job number, not {rest:?}"))?;
+            return Ok(Command::FileActionCancel(number));
         }
         "file-action" => {
             let mut words = rest.split_whitespace();
@@ -779,7 +779,7 @@ impl Tileception {
             Command::PickColour => self.pick_colour(),
             Command::FileAction(action, files) => return self.file_action_command(action.as_deref(), files),
             Command::FileActions => return Ok(self.file_jobs_status()),
-            Command::FileActionCancel(id) => self.cancel_file_job(id)?,
+            Command::FileActionCancel(number) => self.cancel_file_job(number)?,
             Command::AnswerNotification => self.answer_notification(),
             Command::NotificationKey(sym, mods) => self.notification_key(sym, mods),
             Command::ColourPickKey(sym, mods) => self.colour_pick_key(sym, mods),
