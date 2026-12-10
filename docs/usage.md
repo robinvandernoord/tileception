@@ -27,7 +27,12 @@ If you close Settings with unapplied changes, you'll be asked to **Apply**
 **Cancel** (or press **Escape** to stay open). Drafts aren't kept after
 closing, so Settings always opens with the current `config.toml`.
 
-While Settings is open it follows `config.toml`: when the file changes on disk,
+Settings shows the settings in effect on this computer: `config.toml` with
+this computer's [host file and the secrets file](configuration.md#files-and-what-to-sync)
+over it. Applying writes each setting to the file it belongs to; screens and
+touchscreens go to the host file.
+
+While Settings is open it follows `config.toml` and those files: when one changes on disk,
 settings you have not touched show the new values. Edited settings keep your
 changes; Settings warns you if the file also changed that value, and applying
 overwrites the file with your version.

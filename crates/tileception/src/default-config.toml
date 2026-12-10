@@ -3,6 +3,11 @@
 # This file was written with the defaults on first run. Delete it to get the
 # defaults back. Commented examples can differ from the defaults; their
 # comments explain what happens when the setting is left unset.
+#
+# This file can be shared between your computers. Settings for one computer
+# go in hosts/<its host name>.toml beside this file, which overrides this
+# one setting by setting; Settings keeps screens and touchscreens there.
+# `tileception config --host path` prints its path.
 
 [general]
 # Command for the `terminal` action. Unset: the first of ghostty, foot,
@@ -229,8 +234,9 @@ osd_timeout_ms = 1500
 # `tileception home import`, once to fetch your devices, rooms and local keys
 # from the Tuya IoT Platform; importing switches this on.
 enabled = false
-# Where the import saved them (this is the default).
-# devices = "~/.config/tileception/home-devices.json"
+# Where the import saved them (this is the default). The file holds device
+# keys: keep it out of folders you sync or share.
+# devices = "~/.local/share/tileception/private/home-devices.json"
 
 [battery]
 # Only on computers with a battery; desktops are left alone. The bar shows

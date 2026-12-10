@@ -27,16 +27,16 @@ const PLUGIN: &str = "home";
 pub struct HomeConfig {
     /// Show the smart home block in the notification panel.
     pub enabled: bool,
-    /// The device file; `~/.config/tileception/home-devices.json` by default.
+    /// The device file; `home-devices.json` in the private folder
+    /// (`~/.local/share/tileception/private`) by default.
     pub devices: Option<String>,
 }
 
 impl HomeConfig {
+    /// The device file. The old default beside config.toml, which the
+    /// default config used to show, means the default (`store::resolve`).
     pub(crate) fn path(&self) -> Option<PathBuf> {
-        match &self.devices {
-            Some(path) => Some(crate::wallpaper::expand_home(path)),
-            None => store::default_path(),
-        }
+        store::resolve(self.devices.as_deref().map(crate::wallpaper::expand_home))
     }
 }
 
@@ -268,11 +268,29 @@ Usage: tileception home <command>
               for them (--file PATH); runs until interrupted
 ";
 
+/// Moves a device file from before out of the config directory, into the
+/// private folder (`store::migrate`). Run wherever the default device file
+/// is about to be used; `report` gets what happened, and whether it needs
+/// the user's attention.
+pub(crate) fn move_device_file(report: impl FnOnce(&str, bool)) {
+    if let Some((migration, old, new)) = store::migrate_default()
+        && let Some(line) = migration.describe(&old, &new)
+    {
+        report(&line, migration.needs_attention());
+    }
+}
+
 /// `tileception home ...`.
 pub fn run(args: &[String]) -> Result<(), String> {
     let flag = |name: &str| args.iter().position(|arg| arg == name).and_then(|index| args.get(index + 1)).cloned();
     let has = |name: &str| args.iter().any(|arg| arg == name);
-    let file = flag("--file").map(PathBuf::from).or_else(store::default_path).ok_or("no config directory")?;
+    // The default file, also by its old place, is moved first, as at startup.
+    let mut file = store::resolve(flag("--file").map(PathBuf::from));
+    if file == store::resolve(None) {
+        move_device_file(|line, _| eprintln!("{line}"));
+        file = store::resolve(None);
+    }
+    let file = file.ok_or("no config directory")?;
     match args.first().map(String::as_str) {
         Some("import") => import(
             &file,

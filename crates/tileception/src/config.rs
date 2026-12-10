@@ -1,4 +1,5 @@
-//! `~/.config/tileception/config.toml`: settings and key bindings.
+//! `~/.config/tileception/config.toml`: settings and key bindings. The file
+//! for this computer alone and the private one override it (`config_layers`).
 
 use std::{
     collections::BTreeMap,
@@ -18,6 +19,7 @@ use smithay::{
 use crate::{
     Tileception,
     commands::{self, Command},
+    config_layers::Files,
 };
 
 pub const DEFAULT: &str = include_str!("default-config.toml");
@@ -571,8 +573,11 @@ pub fn describe(problems: &[Problem]) -> String {
     problems.iter().map(Problem::to_string).collect::<Vec<_>>().join("; ")
 }
 
-/// A copy of the last config file that loaded without problems, used at
-/// startup when the file is not TOML at all.
+/// A copy of the last `config.toml` that loaded without problems, used at
+/// startup when the file is not TOML at all. The files that override it are
+/// read as they are then. It never holds a secret setting (`SECRETS`): the
+/// Wizard's agent may read the state directory, and a secret from it would
+/// come back after it was taken out of the files.
 fn last_good_path() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -581,22 +586,36 @@ fn last_good_path() -> PathBuf {
 }
 
 fn remember_good(text: &str) {
+    keep_good(&last_good_path(), &crate::config_layers::hide_secrets(text));
+}
+
+/// Takes the secret settings out of a copy kept by an earlier version.
+fn scrub_last_good(path: &Path) {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        let scrubbed = crate::config_layers::hide_secrets(&text);
+        if scrubbed != text {
+            keep_good(path, &scrubbed);
+            tracing::info!("config: took the secret settings out of {}", path.display());
+        }
+    }
+}
+
+fn keep_good(path: &Path, text: &str) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let path = last_good_path();
-    if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+    if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
         return;
     }
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    // The config can hold passphrases and tokens.
+    // The config can hold tokens in addresses.
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(&path)
+        .open(path)
         .and_then(|mut file| file.write_all(text.as_bytes()));
     if let Err(error) = written {
         tracing::warn!("could not keep a copy of the config in {}: {error}", path.display());
@@ -611,8 +630,34 @@ pub fn path() -> PathBuf {
     base.join("tileception").join("config.toml")
 }
 
-/// Reads the config file, writing the defaults there first if it is missing.
-pub fn load(path: &Path) -> Config {
+/// The files as one config, with what was left out of them (an upper file
+/// that is not TOML, and each setting that is wrong) and their combined text.
+/// No message quotes a value from the secrets file or a secret setting.
+fn parse_files(files: &Files, shared: &str) -> Result<(Config, Vec<Problem>, String), String> {
+    let combined = files.combine(shared)?;
+    let redactor = &combined.redactor;
+    let (config, mistakes) = Config::parse_lenient(&combined.text).map_err(|error| redactor.apply(&error))?;
+    let mut problems: Vec<Problem> = combined
+        .problems
+        .into_iter()
+        .map(|(path, message)| Problem { path: path.display().to_string(), message })
+        .collect();
+    problems.extend(mistakes);
+    for problem in &mut problems {
+        problem.message = redactor.apply(&problem.message);
+    }
+    Ok((config, problems, combined.text))
+}
+
+/// Reads the config files, writing the defaults to `config.toml` first if it
+/// is missing.
+pub fn load(files: &Files) -> Config {
+    load_with(files, &last_good_path())
+}
+
+fn load_with(files: &Files, last_good: &Path) -> Config {
+    let path = &files.shared;
+    scrub_last_good(last_good);
     if !path.exists() {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -622,6 +667,11 @@ pub fn load(path: &Path) -> Config {
             Err(err) => tracing::warn!("could not write {}: {err}", path.display()),
         }
     }
+    for path in [&files.host, &files.secret] {
+        if path.exists() {
+            tracing::info!("config: {} overrides {}", path.display(), files.shared.display());
+        }
+    }
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) => {
@@ -629,10 +679,10 @@ pub fn load(path: &Path) -> Config {
             return Config::default_config();
         }
     };
-    match Config::parse_lenient(&text) {
-        Ok((config, problems)) => {
+    match parse_files(files, &text) {
+        Ok((config, problems, _)) => {
             if problems.is_empty() {
-                remember_good(&text);
+                keep_good(last_good, &crate::config_layers::hide_secrets(&text));
             }
             for problem in &problems {
                 tracing::warn!("config {}: left out {problem}", path.display());
@@ -641,12 +691,13 @@ pub fn load(path: &Path) -> Config {
         }
         Err(error) => {
             tracing::error!("config {}: {error}", path.display());
-            let last_good = last_good_path();
-            match std::fs::read_to_string(&last_good)
+            // Without secrets even if it could not be scrubbed: they come
+            // from the secrets file alone.
+            match std::fs::read_to_string(last_good)
                 .map_err(|error| error.to_string())
-                .and_then(|text| Config::parse_lenient(&text))
+                .and_then(|text| parse_files(files, &crate::config_layers::hide_secrets(&text)))
             {
-                Ok((config, _)) => {
+                Ok((config, _, _)) => {
                     tracing::warn!("config: using the last one that loaded, kept in {}", last_good.display());
                     config
                 }
@@ -663,11 +714,16 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
 }
 
-/// Reloads the config whenever the file changes.
-pub fn watch(handle: &LoopHandle<'static, Tileception>, path: PathBuf) {
-    let mut last = modified(&path);
+/// When each config file was last written; `None` for one that is not there.
+fn stamps(files: &Files) -> [Option<SystemTime>; 3] {
+    files.paths().map(modified)
+}
+
+/// Reloads the config whenever one of its files changes, appears or goes.
+pub fn watch(handle: &LoopHandle<'static, Tileception>, files: Files) {
+    let mut last = stamps(&files);
     let _ = handle.insert_source(Timer::from_duration(Duration::from_secs(1)), move |_, _, state| {
-        let now = modified(&path);
+        let now = stamps(&files);
         if now != last {
             last = now;
             if let Err(err) = state.reload_config() {
@@ -680,19 +736,21 @@ pub fn watch(handle: &LoopHandle<'static, Tileception>, path: PathBuf) {
 
 impl Tileception {
     pub fn reload_config(&mut self) -> Result<(), String> {
-        let path = path();
-        let text = std::fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let files = Files::standard();
+        let path = &files.shared;
+        let shared = std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
         // Not TOML at all: the config that is running stays, and an open
         // Settings shows the file as it is, to be repaired there.
-        let (config, problems) = Config::parse_lenient(&text).inspect_err(|_| self.settings_config_changed(&text))?;
+        let (config, problems, text) =
+            parse_files(&files, &shared).inspect_err(|_| self.settings_config_changed(&shared))?;
         let result = self.apply_config(config);
-        // An open Settings follows the file, keeping what was edited there.
+        // An open Settings follows the files, keeping what was edited there.
         self.settings_config_changed(&text);
         result?;
         if !problems.is_empty() {
             return Err(format!("reloaded, leaving out {}", describe(&problems)));
         }
-        remember_good(&text);
+        remember_good(&shared);
         tracing::info!("config reloaded");
         Ok(())
     }
@@ -909,6 +967,103 @@ mod tests {
         let (config, problems) = Config::parse_lenient(DEFAULT).unwrap();
         assert!(problems.is_empty());
         assert_eq!(config.binds.len(), Config::default_config().binds.len());
+    }
+
+    #[test]
+    fn the_files_load_as_one_config_and_each_is_watched() {
+        let root = std::env::temp_dir().join(format!("tileception-config-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = Files {
+            shared: root.join("config.toml"),
+            host: root.join("hosts/desk.toml"),
+            secret: root.join("private/secrets.toml"),
+        };
+        std::fs::create_dir_all(root.join("hosts")).unwrap();
+        let shared = "[general]\ngap = 4\ntab_height = 20\n";
+        std::fs::write(&files.shared, shared).unwrap();
+        let (config, problems, text) = parse_files(&files, shared).unwrap();
+        assert!(problems.is_empty());
+        assert_eq!((config.world_settings().gap, text.as_str()), (4.0, shared));
+        let alone = stamps(&files);
+        assert_eq!(alone[1], None);
+
+        // The host file appears: seen by the watcher, and it wins.
+        std::fs::write(&files.host, "[general]\ngap = 9\nbogus = 1\n").unwrap();
+        assert_ne!(stamps(&files), alone);
+        let (config, problems, _) = parse_files(&files, shared).unwrap();
+        assert_eq!(config.world_settings().gap, 9.0);
+        assert_eq!(config.world_settings().tab_height, 20.0);
+        // A mistake in it costs only itself, as in config.toml.
+        assert_eq!(problems.iter().map(|problem| problem.path.as_str()).collect::<Vec<_>>(), ["general.bogus"]);
+
+        // Not TOML at all: left out and named, and config.toml still loads.
+        std::fs::write(&files.host, "[general\ngap = 9\n").unwrap();
+        let (config, problems, _) = parse_files(&files, shared).unwrap();
+        assert_eq!(config.world_settings().gap, 4.0);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].path, files.host.display().to_string());
+        // A config.toml that is not TOML is still an error.
+        assert!(parse_files(&files, "[general\n").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_last_good_copy_never_brings_a_secret_back() {
+        let root = std::env::temp_dir().join(format!("tileception-config-last-good-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = Files {
+            shared: root.join("config.toml"),
+            host: root.join("hosts/desk.toml"),
+            secret: root.join("private/secrets.toml"),
+        };
+        let last_good = root.join("state/config.last-good.toml");
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        // Kept by an earlier version, passphrase and all.
+        std::fs::write(&last_good, "[general]\ngap = 7\n\n[handoff]\npassphrase = \"stale words here\"\n").unwrap();
+        // The first start of this version, with a config.toml that is not
+        // TOML: the passphrase in it cannot be moved.
+        std::fs::write(&files.shared, "[general\n[handoff]\npassphrase = \"current words here\"\n").unwrap();
+        let config = load_with(&files, &last_good);
+        assert_eq!(config.world_settings().gap, 7.0, "the copy is used");
+        assert_eq!(config.file.handoff.passphrase, None, "without the secret it held");
+        let kept = std::fs::read_to_string(&last_good).unwrap();
+        assert!(!kept.contains("words") && kept.contains("gap = 7"), "scrubbed: {kept}");
+
+        // A config.toml that loads is kept without its secrets, which
+        // still load from where they are.
+        std::fs::write(&files.shared, "[general]\ngap = 5\n\n[handoff]\npassphrase = \"current words here\"\n")
+            .unwrap();
+        let config = load_with(&files, &last_good);
+        assert_eq!(config.file.handoff.passphrase.as_deref(), Some("current words here"));
+        let kept = std::fs::read_to_string(&last_good).unwrap();
+        assert_eq!(kept, "[general]\ngap = 5\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_message_about_the_files_quotes_the_secrets_file() {
+        let root = std::env::temp_dir().join(format!("tileception-config-redact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = Files {
+            shared: root.join("config.toml"),
+            host: root.join("hosts/desk.toml"),
+            secret: root.join("private/secrets.toml"),
+        };
+        std::fs::create_dir_all(root.join("private")).unwrap();
+        std::fs::write(&files.shared, "[general]\ngap = 4\n").unwrap();
+        // A token moved into the secrets file by hand, under a setting that
+        // takes a number.
+        std::fs::write(&files.secret, "[general]\ngap = \"token-in-a-wrong-place\"\n").unwrap();
+        let (config, problems, _) = parse_files(&files, "[general]\ngap = 4\n").unwrap();
+        assert_eq!(config.world_settings().gap, crate::config::Config::default_config().world_settings().gap);
+        let said = describe(&problems);
+        assert!(said.contains("general.gap") && !said.contains("token"), "{said}");
+        // Not TOML at all: where, only.
+        std::fs::write(&files.secret, "[handoff]\npassphrase = \"private words here\" stray\n").unwrap();
+        let (_, problems, _) = parse_files(&files, "[general]\ngap = 4\n").unwrap();
+        let said = describe(&problems);
+        assert!(said.contains("line 2") && !said.contains("words"), "{said}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
