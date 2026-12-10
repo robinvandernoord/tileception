@@ -91,6 +91,9 @@ pub struct Outputs {
     /// Saved desktops of disconnected outputs, by [`Tileception::screen_key`],
     /// so their windows return to the same layout on reconnect.
     departed: Vec<(ScreenKey, Departed)>,
+    /// Every screen seen this session, so twin monitors are not treated as a
+    /// moved one.
+    seen: Vec<ScreenKey>,
     /// Screens that show another instead of a desktop of their own.
     pub mirroring: crate::mirroring::Mirroring,
 }
@@ -107,9 +110,6 @@ impl ScreenKey {
     /// Finds the index of the matching entry in `saved`:
     /// 1. Exact `(connector, monitor)` match.
     /// 2. Unique `monitor` match on a different connector (when `self.monitor` is `Some`).
-    ///
-    /// Matches against `saved` rather than currently connected screens, since
-    /// twin monitors may disconnect and reconnect at different times.
     fn find<'a>(&self, saved: impl IntoIterator<Item = &'a ScreenKey>) -> Option<usize> {
         let saved: Vec<&ScreenKey> = saved.into_iter().collect();
         if let Some(index) = saved.iter().position(|key| *key == self) {
@@ -640,6 +640,7 @@ impl Tileception {
     /// desktop starts as a mirror, so programs never see it come and go;
     /// `configure_outputs` settles the rest.
     pub fn connect_output(&mut self, output: Output) {
+        self.screen_arrives(&output);
         let outputs = &self.config.file.outputs;
         let source = crate::scale::validate(outputs)
             .ok()
@@ -731,8 +732,39 @@ impl Tileception {
         ScreenKey { connector: output.name(), monitor: crate::edid::identity(output) }
     }
 
+    /// Records `output` in `seen` and rekeys saved state if an unplugged
+    /// monitor moved to another connector.
+    fn screen_arrives(&mut self, output: &Output) {
+        let key = self.screen_key(output);
+        let Some(index) = key.find(&self.outputs.seen) else {
+            self.outputs.seen.push(key);
+            return;
+        };
+        let known = self.outputs.seen[index].clone();
+        if known == key {
+            return;
+        }
+        let elsewhere = self.outputs.connected.values().any(|other| other != output && self.screen_key(other) == known);
+        if elsewhere {
+            // Record the twin so `find` will not treat either as moved.
+            self.outputs.seen.push(key);
+            return;
+        }
+        tracing::info!("{} is the monitor that was on {}", key.connector, known.connector);
+        for (saved, _) in &mut self.outputs.departed {
+            if *saved == known {
+                *saved = key.clone();
+            }
+        }
+        if let Some(remembered) = self.outputs.remembered.as_mut().filter(|remembered| remembered.name == known) {
+            remembered.name = key.clone();
+        }
+        self.outputs.seen[index] = key;
+    }
+
     /// Adds a fresh desktop, retaining the current desktop on first connection.
     pub fn add_output(&mut self, output: Output) {
+        self.screen_arrives(&output);
         // The first screen puts the windows back on one.
         self.mark_toplevels_dirty();
         self.outputs.connected.insert(output.name(), output.clone());
@@ -813,7 +845,7 @@ impl Tileception {
     /// longer has give their windows to the first.
     fn restore_departed(&mut self, output: &Output) {
         let key = self.screen_key(output);
-        let Some(index) = key.find(self.outputs.departed.iter().map(|(saved, _)| saved)) else {
+        let Some(index) = self.outputs.departed.iter().position(|(saved, _)| *saved == key) else {
             return;
         };
         let (_, Departed { active: was_active, mut desktops }) = self.outputs.departed.remove(index);
@@ -1489,8 +1521,7 @@ impl Tileception {
     /// many areas, its windows go back to the areas they were in, in the
     /// layout they had there. Windows opened meanwhile stay in the first.
     fn restore_remembered_areas(&mut self, key: &ScreenKey) {
-        let Some(remembered) = self.outputs.remembered.take_if(|remembered| key.find([&remembered.name]).is_some())
-        else {
+        let Some(remembered) = self.outputs.remembered.take_if(|remembered| remembered.name == *key) else {
             return;
         };
         if remembered.areas.len() != self.area_count() || self.area_index() != 0 {

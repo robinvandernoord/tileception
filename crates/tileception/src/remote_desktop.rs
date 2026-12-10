@@ -174,78 +174,228 @@ pub(crate) fn caller(session: &str) -> Option<String> {
 /// from the same user. Its command line stays readable, so the executable is
 /// then found from the command it was started as. A program can start itself
 /// under another name, so this identifies, it does not authenticate.
+///
+/// Offloaded to its own thread so slow filesystems cannot stall the D-Bus executor.
 pub(crate) async fn program(connection: &zbus::Connection, session: &str, app_id: String) -> Program {
-    let pid = caller_pid(connection, session).await;
-    // Readable even for non-dumpable processes.
-    let cmdline = pid.and_then(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).ok()).unwrap_or_default();
-    let path = pid.and_then(|pid| {
-        std::fs::read_link(format!("/proc/{pid}/exe"))
-            .ok()
-            .or_else(|| command_path(&cmdline, std::env::var_os("PATH").as_deref()))
+    let unknown = |app_id| Program { app_id, path: None, runs: Runs::Unknown, sandboxed: false };
+    let Some(pid) = caller_pid(connection, session).await else {
+        return unknown(app_id);
+    };
+    let search = std::env::var_os("PATH");
+    let (sender, receiver) = async_channel::bounded(1);
+    let spawned = std::thread::Builder::new().name("portal-caller".into()).spawn(move || {
+        let _ = sender.send_blocking(inspect(pid, search.as_deref()));
     });
-    let cwd = pid.and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok());
-    let runs = path.as_deref().map(|path| runs(path, &cmdline, cwd.as_deref())).unwrap_or_default();
-    let cgroup = pid.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok());
-    Program { app_id, path, runs, sandboxed: cgroup.as_deref().is_some_and(sandboxed) }
+    if let Err(error) = spawned {
+        tracing::warn!("could not look at the portal caller: {error}");
+        return unknown(app_id);
+    }
+    let Ok((path, runs, sandboxed)) = receiver.recv().await else {
+        return unknown(app_id);
+    };
+    Program { app_id, path, runs, sandboxed }
 }
 
-/// Unversioned executable names of interpreters/runtimes that cannot identify
-/// an app by binary path alone.
-const INTERPRETERS: &[&str] = &[
-    "python",
-    "pypy",
-    "perl",
-    "ruby",
-    "node",
-    "nodejs",
-    "bun",
-    "deno",
-    "java",
-    "gjs",
-    "cjs",
-    "lua",
-    "luajit",
-    "php",
-    "tclsh",
-    "wish",
-    "guile",
-    "julia",
-    "Rscript",
-    "dart",
-    "mono",
-    "dotnet",
-    "electron",
-    "sh",
-    "bash",
-    "dash",
-    "zsh",
-    "ksh",
-    "mksh",
-    "fish",
-    "wine",
-    "wine-preloader",
-    "wine64-preloader",
-    "ld-linux-x86-64.so",
-    "ld-linux-aarch64.so",
-];
+fn inspect(pid: u32, search: Option<&std::ffi::OsStr>) -> (Option<PathBuf>, Runs, bool) {
+    // Readable even for non-dumpable processes.
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok().or_else(|| command_path(&cmdline, search));
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+    let runs = path.as_deref().map(|path| runs(path, &cmdline, cwd.as_deref())).unwrap_or_default();
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
+    (path, runs, cgroup.as_deref().is_some_and(sandboxed))
+}
 
-/// Interpreter flags whose argument is inline code, a module, or a value rather than a script path.
-const NOT_A_SCRIPT: &[&str] = &[
-    "-c",
-    "-m",
-    "-e",
-    "-E",
-    "-p",
-    "-r",
-    "--eval",
-    "--print",
-    "--require",
-    "--import",
-    "-cp",
-    "-classpath",
-    "--class-path",
-    "--module",
-    "--command",
+/// Allowlist for finding an interpreter's script argument; unrecognized options
+/// yield `None` so an option value or inline code cannot impersonate a script.
+struct Grammar {
+    names: &'static [&'static str],
+    flags: &'static [&'static str],
+    /// Combinable short flags (e.g. `-sB`).
+    letters: &'static str,
+    /// Options taking a separate value, `-Wval`, or `--opt=val`.
+    valued: &'static [&'static str],
+    /// Prefixes whose value is always attached in the same argument.
+    attached: &'static [&'static str],
+    script: &'static [&'static str],
+    commands: &'static [&'static str],
+    plus: bool,
+    operand: fn(&str) -> bool,
+}
+
+impl Grammar {
+    const fn new(names: &'static [&'static str]) -> Grammar {
+        Grammar {
+            names,
+            flags: &[],
+            letters: "",
+            valued: &[],
+            attached: &[],
+            script: &[],
+            commands: &[],
+            plus: false,
+            operand: |_| true,
+        }
+    }
+
+    fn operand<'a>(&self, mut args: impl Iterator<Item = &'a std::ffi::OsStr>) -> Option<&'a std::ffi::OsStr> {
+        let mut commanded = false;
+        while let Some(arg) = args.next() {
+            let text = arg.to_str();
+            match text {
+                Some("--") => return args.next().filter(|arg| self.is_operand(arg)),
+                Some("-") => return None,
+                Some(text) if self.script.contains(&text) => return args.next().filter(|arg| is_script_path(arg)),
+                Some(text) if text.starts_with('-') || (self.plus && text.starts_with('+')) => {
+                    if self.valued.contains(&text) {
+                        args.next()?;
+                    } else if !self.takes_alone(text) {
+                        return None;
+                    }
+                }
+                None if arg.as_encoded_bytes().first().is_some_and(|byte| matches!(byte, b'-' | b'+')) => return None,
+                Some(text) if !commanded && self.commands.contains(&text) => commanded = true,
+                _ => return Some(arg).filter(|arg| self.is_operand(arg)),
+            }
+        }
+        None
+    }
+
+    fn takes_alone(&self, text: &str) -> bool {
+        let letters = text.get(1..).unwrap_or_default();
+        self.flags.contains(&text)
+            || (!self.letters.is_empty()
+                && !letters.is_empty()
+                && !text.starts_with("--")
+                && letters.chars().all(|letter| self.letters.contains(letter)))
+            || self.attached.iter().any(|&prefix| text.len() > prefix.len() && text.starts_with(prefix))
+            || self.valued.iter().any(|&option| {
+                if option.starts_with("--") {
+                    text.strip_prefix(option).is_some_and(|rest| rest.starts_with('='))
+                } else {
+                    option.len() == 2 && text.len() > 2 && text.starts_with(option)
+                }
+            })
+    }
+
+    fn is_operand(&self, arg: &std::ffi::OsStr) -> bool {
+        is_script_path(arg) && arg.to_str().is_none_or(|text| (self.operand)(text))
+    }
+}
+
+fn is_script_path(arg: &std::ffi::OsStr) -> bool {
+    !arg.is_empty() && arg != "-"
+}
+
+/// Distinguishes a script path from a subcommand.
+fn path_like(word: &str) -> bool {
+    word.contains(['/', '.'])
+}
+
+/// Omits `-c`, `-s`, and `-i` (inline commands and stdin).
+const SHELL: Grammar = Grammar {
+    flags: &["--norc", "--noprofile", "--posix", "--login", "--noediting", "--restricted"],
+    letters: "aefhklmnprtuvxBCEHPT",
+    valued: &["-o", "+o", "-O", "+O", "--rcfile", "--init-file"],
+    plus: true,
+    ..Grammar::new(&["sh", "bash", "dash", "zsh", "ksh", "mksh"])
+};
+
+/// Interpreters/runtimes that cannot identify an app by binary path alone.
+const INTERPRETERS: &[Grammar] = &[
+    Grammar {
+        letters: "bBdEiIOPqRsSuvx",
+        valued: &["-W", "-X", "--check-hash-based-pycs"],
+        ..Grammar::new(&["python", "pypy"])
+    },
+    Grammar { letters: "sTtUwWX", ..Grammar::new(&["perl"]) },
+    Grammar { flags: &["--verbose"], letters: "dvwW", attached: &["-W"], ..Grammar::new(&["ruby"]) },
+    Grammar {
+        flags: &[
+            "--no-warnings",
+            "--no-deprecation",
+            "--trace-warnings",
+            "--trace-deprecation",
+            "--throw-deprecation",
+            "--enable-source-maps",
+        ],
+        attached: &["--max-old-space-size=", "--max-semi-space-size=", "--stack-size=", "--title="],
+        ..Grammar::new(&["node", "nodejs"])
+    },
+    Grammar {
+        flags: &["--bun", "--smol", "--watch", "--hot"],
+        commands: &["run"],
+        operand: path_like,
+        ..Grammar::new(&["bun"])
+    },
+    Grammar {
+        flags: &["-A", "--allow-all", "-q", "--quiet"],
+        attached: &["--allow-", "--deny-"],
+        commands: &["run"],
+        operand: path_like,
+        ..Grammar::new(&["deno"])
+    },
+    Grammar {
+        flags: &["-ea", "-da", "-esa", "-dsa", "-server", "-client"],
+        attached: &["-D", "-X", "-ea:", "-da:"],
+        script: &["-jar"],
+        // Non-.java operands are class names, not script files.
+        operand: |word| word.ends_with(".java"),
+        ..Grammar::new(&["java"])
+    },
+    Grammar { script: &["-m", "--module"], ..Grammar::new(&["gjs", "cjs"]) },
+    Grammar { flags: &["-E", "-W", "-i"], ..Grammar::new(&["lua", "luajit"]) },
+    Grammar { flags: &["-n", "-q", "-H"], script: &["-f"], ..Grammar::new(&["php"]) },
+    Grammar { valued: &["-encoding"], ..Grammar::new(&["tclsh"]) },
+    Grammar {
+        flags: &["-sync"],
+        valued: &["-encoding", "-display", "-geometry", "-name", "-use", "-visual", "-colormap"],
+        ..Grammar::new(&["wish"])
+    },
+    Grammar {
+        flags: &["--auto-compile", "--no-auto-compile", "--debug", "--no-debug", "-q"],
+        // `\` is the meta switch a `#!` line gives guile before the script.
+        script: &["-s", "\\"],
+        ..Grammar::new(&["guile"])
+    },
+    Grammar {
+        flags: &["-q", "--quiet", "--project"],
+        valued: &["-t", "--threads"],
+        attached: &["--project=", "--startup-file=", "--color=", "--history-file=", "--banner=", "-O", "--optimize="],
+        ..Grammar::new(&["julia"])
+    },
+    Grammar {
+        flags: &[
+            "--vanilla",
+            "--verbose",
+            "--slave",
+            "--no-echo",
+            "--quiet",
+            "--silent",
+            "--no-environ",
+            "--no-site-file",
+            "--no-init-file",
+            "--no-restore",
+            "--no-save",
+        ],
+        attached: &["--default-packages="],
+        ..Grammar::new(&["Rscript"])
+    },
+    Grammar { commands: &["run"], operand: path_like, ..Grammar::new(&["dart"]) },
+    Grammar {
+        flags: &["--debug", "--server", "--desktop"],
+        attached: &["--debug=", "--gc=", "--runtime=", "--optimize="],
+        ..Grammar::new(&["mono"])
+    },
+    Grammar { commands: &["exec"], operand: path_like, ..Grammar::new(&["dotnet"]) },
+    // Options omitted conservatively: Chromium flags can take separate values.
+    Grammar::new(&["electron"]),
+    SHELL,
+    Grammar {
+        flags: &["-l", "--login", "-P", "--private", "-N", "--no-config", "-n", "--no-execute"],
+        ..Grammar::new(&["fish"])
+    },
+    Grammar::new(&["wine", "wine-preloader", "wine64-preloader", "ld-linux-x86-64.so", "ld-linux-aarch64.so"]),
 ];
 
 /// Strips trailing version characters from an executable name (e.g. `python3.12` -> `python`).
@@ -256,65 +406,92 @@ fn unversioned(name: &std::ffi::OsStr) -> &str {
 }
 
 /// Classifies `exe` from its `/proc/<pid>/cmdline` and `cwd`.
-/// Treats `exe` as an interpreter if it is in [`INTERPRETERS`] or if its
-/// script argument has a `#!` shebang naming `exe`.
 fn runs(exe: &std::path::Path, cmdline: &[u8], cwd: Option<&std::path::Path>) -> Runs {
     use std::os::unix::ffi::OsStrExt;
     let name = exe.file_name().map(unversioned).unwrap_or_default();
-    let mut args = cmdline.split(|&byte| byte == 0).skip(1).map(std::ffi::OsStr::from_bytes);
-    // Find the first positional argument unless preceded by a non-script flag.
-    let mut operand = None;
-    while let Some(arg) = args.next() {
-        let text = arg.to_string_lossy();
-        if text == "--" {
-            operand = args.next();
-            break;
-        }
-        if text.starts_with('-') && text.len() > 1 {
-            if NOT_A_SCRIPT.contains(&text.as_ref()) {
-                break;
-            }
-            continue;
-        }
-        operand = Some(arg);
-        break;
-    }
-    let script = operand.filter(|operand| !operand.is_empty()).and_then(|operand| {
+    let args: Vec<_> = cmdline.split(|&byte| byte == 0).skip(1).map(std::ffi::OsStr::from_bytes).collect();
+    let args = args.strip_suffix(&[std::ffi::OsStr::new("")]).unwrap_or(&args);
+    let resolve = |operand: &std::ffi::OsStr| {
         let operand = std::path::Path::new(operand);
         let full = if operand.is_absolute() { operand.to_path_buf() } else { cwd?.join(operand) };
         std::fs::canonicalize(full).ok()
-    });
-    let named = INTERPRETERS.contains(&name);
-    if !named && !script.as_deref().is_some_and(|script| shebang_names(script, name)) {
-        return Runs::Itself;
+    };
+    if let Some(grammar) = INTERPRETERS.iter().find(|grammar| grammar.names.contains(&name)) {
+        let script = grammar
+            .operand(args.iter().copied())
+            .and_then(resolve)
+            .filter(|script| std::fs::metadata(script).is_ok_and(|metadata| metadata.is_file() || metadata.is_dir()));
+        return script.map_or(Runs::Unknown, Runs::Script);
     }
-    script.map_or(Runs::Unknown, Runs::Script)
+    if !name.is_empty() {
+        // Kernel passes at most 1 `#!` arg; allow up to 2 for `env -S`.
+        for (index, operand) in args.iter().enumerate().take(3) {
+            let Some(script) = resolve(operand) else { continue };
+            let started = |(program, options): (String, Vec<String>)| {
+                program == name
+                    && options.len() == index
+                    && options.iter().zip(args).all(|(option, arg)| std::ffi::OsStr::new(option) == *arg)
+            };
+            if shebang(&script).is_some_and(started) {
+                return Runs::Script(script);
+            }
+        }
+    }
+    Runs::Itself
 }
 
-/// Returns `true` if `script`'s `#!` shebang invokes `name` (directly or via `env`).
-fn shebang_names(script: &std::path::Path, name: &str) -> bool {
-    use std::io::Read;
-    if name.is_empty() {
-        return false;
+/// Parses a regular file's `#!` interpreter (unversioned) and preceding options.
+fn shebang(script: &std::path::Path) -> Option<(String, Vec<String>)> {
+    use std::{
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let before = std::fs::metadata(script).ok().filter(std::fs::Metadata::is_file)?;
+    // Guard against a FIFO or device swap between stat and read.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+        .open(script)
+        .ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
+        return None;
     }
     let mut head = [0; 256];
-    let Ok(read) = std::fs::File::open(script).and_then(|mut file| file.read(&mut head)) else {
-        return false;
-    };
-    let Some(line) = head[..read].strip_prefix(b"#!") else {
-        return false;
-    };
-    let line = line.split(|&byte| byte == b'\n').next().unwrap_or_default();
-    let line = String::from_utf8_lossy(line);
-    let mut words = line.split_whitespace();
+    let read = file.read(&mut head).ok()?;
+    let line = head[..read].strip_prefix(b"#!")?;
+    // Reject `#!` lines exceeding the 256-byte kernel limit.
+    let line = &line[..line.iter().position(|&byte| byte == b'\n')?];
+    let line = std::str::from_utf8(line).ok()?.trim_matches([' ', '\t']);
+    let (interpreter, argument) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+    let argument = argument.trim_matches([' ', '\t']);
     let base = |word: &str| unversioned(std::path::Path::new(word).file_name().unwrap_or_default()).to_owned();
-    match words.next().map(base) {
-        Some(first) if first == "env" => {
-            words.find(|word| !word.starts_with('-')).is_some_and(|word| base(word) == name)
-        }
-        Some(first) => first == name,
-        None => false,
+    if base(interpreter) != "env" {
+        let options = if argument.is_empty() { Vec::new() } else { vec![argument.to_owned()] };
+        return Some((base(interpreter), options));
     }
+    // Conservative: reject other `env` flags and `-S` quoting/expansion.
+    let mut words = argument.split_whitespace();
+    let first = words.next()?;
+    let program = if first == "-S" {
+        words.next()?
+    } else if let Some(program) = first.strip_prefix("-S") {
+        program
+    } else {
+        if first.starts_with('-') || words.next().is_some() {
+            return None;
+        }
+        first
+    };
+    let options: Vec<String> = words.map(str::to_owned).collect();
+    if program.starts_with('-')
+        || std::iter::once(program)
+            .chain(options.iter().map(String::as_str))
+            .any(|word| word.contains(['"', '\'', '\\', '$']))
+    {
+        return None;
+    }
+    Some((base(program), options))
 }
 
 async fn caller_pid(connection: &zbus::Connection, session: &str) -> Option<u32> {
