@@ -264,7 +264,7 @@ impl Tileception {
 
     /// Whether keys go to the open panel.
     pub fn notifications_keyboard(&self) -> bool {
-        self.notifications.open && self.notifications.focused
+        panel_has_keyboard(self.notifications.open, self.notifications.focused)
     }
 
     /// A left press anywhere while the panel is open, before anything takes
@@ -1660,4 +1660,23 @@ pub(crate) fn plain_body(markup: &str) -> String {
         }
     }
     html_escape::decode_html_entities(&out).into_owned()
+}
+
+/// Whether keys go to the notification panel: it is open and was the last
+/// thing clicked. An open panel left for a window does not have them.
+fn panel_has_keyboard(open: bool, focused: bool) -> bool {
+    open && focused
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::panel_has_keyboard;
+
+    #[test]
+    fn an_open_panel_that_lost_the_keyboard_to_a_window_does_not_have_it() {
+        assert!(panel_has_keyboard(true, true));
+        assert!(!panel_has_keyboard(true, false));
+        assert!(!panel_has_keyboard(false, true));
+        assert!(!panel_has_keyboard(false, false));
+    }
 }

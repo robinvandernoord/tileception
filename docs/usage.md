@@ -345,6 +345,24 @@ binding, use `tileception msg game-mode` (`on`, `off`, or `status`, which says
 why a window counts as a game). Switching consoles with **Ctrl+Alt+F1** to
 **F12** keeps working in game mode.
 
+X11 games that grab the keyboard get Super and every Super combination
+without game mode, while their window has the keyboard: the window only has
+to count as a game, as above, and need not be fullscreen or hold the pointer.
+Clicking another window gives the shortcuts back, and so does
+**Super+Caps Lock**, until the game lets go of the keyboard and grabs it
+again. One press is enough whether game mode is on, the game grabbed the
+keyboard or both. Pressing Super on its own shows a notice that says so.
+Pressing Super+Caps Lock once more switches game mode on for the window.
+Switching consoles keeps working here too. Other X11 programs that grab the
+keyboard, such as a menu while it is open, do not take Super.
+
+The grab itself is the game's and belongs to the X server: Tileception cannot
+lift it. While a game holds it, the X server sends the keys typed into any
+other X11 window to the game too, even after you click that window, and
+Super+Caps Lock only gives the Super shortcuts back. Wayland windows are not
+affected. Games normally let go of the grab when they lose focus; for one
+that does not, switch back to it or close it before typing elsewhere.
+
 ## Desktop controls
 
 | Shortcut        | Action                                   |

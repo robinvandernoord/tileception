@@ -119,6 +119,7 @@ mod updates;
 mod wake;
 mod wallpaper;
 mod winit;
+mod x11_keyboard_grab;
 mod x11_paste;
 mod xwayland;
 mod zones;
