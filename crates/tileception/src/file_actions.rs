@@ -17,7 +17,10 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::file_jobs::{Caps, Job, Naming, Recipe, extension};
+use crate::{
+    file_jobs::{Caps, Job, Naming, Recipe, extension},
+    shot::Editing,
+};
 
 /// The three groups of actions, in the order the wheel goes through them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,7 +195,21 @@ pub struct Entry {
     pub makes: bool,
     /// How the result is made, for actions that run a job.
     recipe: Option<Recipe>,
+    /// What the compositor is asked for first, for actions that need it.
+    asks: Option<Asks>,
     naming: Naming,
+}
+
+impl Entry {
+    /// What happens first, for an action that asks the person for
+    /// something before it makes its result.
+    pub fn asks_first(&self) -> Option<&'static str> {
+        Some(match self.asks? {
+            Asks::Editor(_) => "Opens it in the screenshot editor. Save there puts the copy beside the original",
+            Asks::Password { protect: true } => "Asks for a new password. The copy is saved beside the original",
+            Asks::Password { protect: false } => "Asks for its password. The copy is saved beside the original",
+        })
+    }
 }
 
 /// What the compositor should do to carry out a chosen action.
@@ -211,6 +228,11 @@ pub enum Effect {
     MoveTo { files: Vec<PathBuf>, from: Option<PathBuf> },
     /// Run this in the background (see `file_jobs.rs`).
     Run(Job),
+    /// Open this picture in the screenshot picker's editor.
+    Edit { file: PathBuf, editing: Editing },
+    /// Ask for a password, then protect these PDFs with it or open them
+    /// with it for copies without one.
+    AskPassword { files: Vec<PathBuf>, protect: bool, label: String },
     /// Nothing at all: the action is not available.
     Nothing,
 }
@@ -270,6 +292,13 @@ impl ActionProvider for LocalProvider {
                 label: entry.label.clone(),
             });
         }
+        match (entry.asks, selection.paths.first()) {
+            (Some(Asks::Editor(editing)), Some(file)) => return Effect::Edit { file: file.clone(), editing },
+            (Some(Asks::Password { protect }), _) => {
+                return Effect::AskPassword { files: selection.paths.clone(), protect, label: entry.label.clone() };
+            }
+            _ => {}
+        }
         if entry.family != Family::Actions {
             return Effect::Nothing;
         }
@@ -302,12 +331,26 @@ enum How {
     /// By the compositor itself (see [`ActionProvider::run`]).
     Builtin,
     Make(Recipe),
+    /// By the compositor, which first asks the person for something.
+    Ask(Asks),
     /// Not at all, and why.
     No(&'static str),
 }
 
+/// What the compositor asks before an action can run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asks {
+    /// The picture is opened in the screenshot picker, which can crop,
+    /// draw and redact.
+    Editor(Editing),
+    /// A password, in the password prompt.
+    Password { protect: bool },
+}
+
+/// The pictures the screenshot picker can open.
+const EDITOR_OPENS: [&str; 3] = ["png", "jpg", "webp"];
+
 const NEEDS_EDITOR: &str = "Needs an editor, which is not built yet";
-const NEEDS_PASSWORD: &str = "Needs a password prompt, which is not built yet";
 const NO_WRITER: &str = "No Linux program writes this format";
 const NOT_BUILT: &str = "Not built yet";
 
@@ -349,9 +392,26 @@ impl Spec {
             }
             Naming::Folder(word) => format!("A “{word}” folder for each of {}", selection.subject()),
         };
+        let mut asks = None;
         let (status, recipe) = match self.how {
             How::Builtin => (Status::Ready, None),
             How::No(why) => (Status::Unavailable(why.into()), None),
+            How::Ask(Asks::Editor(editing)) => {
+                asks = Some(Asks::Editor(editing));
+                let status = if several {
+                    Status::Unavailable("The editor takes one picture at a time".into())
+                } else if !EDITOR_OPENS.contains(&extension(first).as_str()) {
+                    Status::Unavailable("The editor opens PNG, JPEG and WebP; convert it first".into())
+                } else {
+                    Status::Ready
+                };
+                (status, None)
+            }
+            How::Ask(Asks::Password { protect }) => {
+                asks = Some(Asks::Password { protect });
+                let status = if caps.has("qpdf") { Status::Ready } else { Status::Unavailable("Needs qpdf".into()) };
+                (status, None)
+            }
             How::Make(recipe) => {
                 let status =
                     recipe.missing(&selection.paths, self.naming, caps).map_or(Status::Ready, Status::Unavailable);
@@ -369,6 +429,7 @@ impl Spec {
             outcome,
             makes: !matches!(self.naming, Naming::Says(_)),
             recipe,
+            asks,
             naming: self.naming,
         }
     }
@@ -674,8 +735,15 @@ fn tools(selection: &Selection) -> Vec<Spec> {
             tool("flip_down", "Mirror top to bottom", "Flip", icon::FLIP, Copy("flipped", None), magick(&["-flip"])),
             tool("gray", "Black and white", "B&W", icon::GRAY, Copy("bw", None), magick(&["-colorspace", "Gray"])),
             tool("adjust", "Adjust colour and light", "Adjust", icon::GRAY, Copy("adjusted", None), editor()),
-            tool("crop", "Crop", "Crop", icon::CROP, Copy("cropped", None), editor()),
-            tool("annotate", "Annotate", "Annotate", icon::TEXT, Copy("annotated", None), editor()),
+            tool("crop", "Crop", "Crop", icon::CROP, Copy("edited", None), How::Ask(Asks::Editor(Editing::Crop))),
+            tool(
+                "annotate",
+                "Annotate",
+                "Annotate",
+                icon::TEXT,
+                Copy("edited", None),
+                How::Ask(Asks::Editor(Editing::Annotate)),
+            ),
             tool(
                 "background",
                 "Add a white background",
@@ -692,7 +760,14 @@ fn tools(selection: &Selection) -> Vec<Spec> {
                 Copy("cutout", Some("png")),
                 How::Make(Recipe::Cutout),
             ),
-            tool("redact", "Redact faces and text", "Redact", icon::REDACT, Copy("redacted", None), editor()),
+            tool(
+                "redact",
+                "Redact parts",
+                "Redact",
+                icon::REDACT,
+                Copy("edited", None),
+                How::Ask(Asks::Editor(Editing::Redact)),
+            ),
             tool("ocr", "Text from picture", "Text", icon::TEXT, Copy("text", Some("txt")), How::Make(Recipe::Ocr)),
             needs(
                 tool(
@@ -804,7 +879,7 @@ fn tools(selection: &Selection) -> Vec<Spec> {
                     "Password",
                     icon::LOCK,
                     Copy("protected", None),
-                    How::No(NEEDS_PASSWORD),
+                    How::Ask(Asks::Password { protect: true }),
                 ),
                 tool(
                     "unlock",
@@ -812,7 +887,7 @@ fn tools(selection: &Selection) -> Vec<Spec> {
                     "Unlock",
                     icon::UNLOCK,
                     Copy("unlocked", None),
-                    How::No(NEEDS_PASSWORD),
+                    How::Ask(Asks::Password { protect: false }),
                 ),
             ]
         }
@@ -1191,6 +1266,32 @@ mod tests {
         assert_eq!(LocalProvider.run(&photo, action("path")), Effect::CopyText("/p/photo.png".into()));
         assert!(matches!(LocalProvider.run(&photo, action("trash")), Effect::Run(Job { recipe: Recipe::Trash, .. })));
         assert_eq!(LocalProvider.run(&photo, action("shelf")), Effect::Nothing);
+    }
+
+    #[test]
+    fn editing_and_passwords_go_through_what_tileception_has() {
+        let caps = Caps::everything();
+        let tool = |files: &Selection, key: &str| {
+            LocalProvider::entries(files, Family::Tools, &caps).into_iter().find(|entry| entry.key == key).unwrap()
+        };
+        let photo = selection(&["/p/photo.jpeg"]);
+        let crop = tool(&photo, "crop");
+        assert_eq!(crop.status, Status::Ready);
+        assert!(crop.asks_first().is_some());
+        let expected = Effect::Edit { file: "/p/photo.jpeg".into(), editing: Editing::Crop };
+        assert_eq!(LocalProvider.run(&photo, &crop), expected);
+        // The picker opens one picture, in a format it reads.
+        assert!(matches!(tool(&selection(&["/p/a.png", "/p/b.png"]), "redact").status, Status::Unavailable(_)));
+        assert!(matches!(tool(&selection(&["/p/scan.tiff"]), "annotate").status, Status::Unavailable(_)));
+        let report = selection(&["/d/report.pdf"]);
+        let protect = tool(&report, "password");
+        assert!(matches!(
+            LocalProvider.run(&report, &protect),
+            Effect::AskPassword { protect: true, ref files, .. } if *files == report.paths
+        ));
+        let bare = LocalProvider::entries(&report, Family::Tools, &Caps::nothing());
+        let unlock = bare.iter().find(|entry| entry.key == "unlock").unwrap();
+        assert_eq!(unlock.status, Status::Unavailable("Needs qpdf".into()));
     }
 
     /// Runs every entry that is ready on this machine against a small file

@@ -24,6 +24,9 @@ pub(crate) enum Purpose {
     Sudo(Task),
     /// Polkit, for the authentication with this cookie.
     Polkit(String),
+    /// A file action: the password to protect PDFs with, or to open them
+    /// with so a copy without one can be made.
+    Pdf { files: Vec<std::path::PathBuf>, protect: bool, label: String },
 }
 
 pub(crate) struct Prompt {
@@ -121,7 +124,8 @@ impl Tileception {
             return;
         }
         if prompt.secret.is_empty() {
-            prompt.error = Some("Type your password.".into());
+            let pdf = matches!(prompt.purpose, Purpose::Pdf { .. });
+            prompt.error = Some(if pdf { "Type a password." } else { "Type your password." }.into());
             return self.schedule_render();
         }
         let password = prompt.secret.take();
@@ -132,7 +136,7 @@ impl Tileception {
                 prompt.checking = true;
                 prompt.error = None;
             }
-            Purpose::Sudo(_) => {
+            Purpose::Sudo(_) | Purpose::Pdf { .. } => {
                 self.password_prompt = None;
                 self.force_keyboard_focus_sync();
             }
@@ -155,6 +159,12 @@ impl Tileception {
                 self.polkit_next();
             }
             (Purpose::Polkit(cookie), password) => self.polkit_answer(&cookie, password),
+            (Purpose::Pdf { files, protect, label }, password) => {
+                if let Some(password) = password {
+                    self.pdf_password_given(files, protect, label, &password);
+                }
+                self.polkit_next();
+            }
         }
     }
 
@@ -224,8 +234,12 @@ impl Tileception {
             painter.text(line, Rect::new(inner.x, top, inner.w, 20.0), Style::new(theme.font_size * 0.9, theme.text));
             top += 20.0;
         }
-        let ask =
-            if prompt.user.is_empty() { "Your password".to_string() } else { format!("Password for {}", prompt.user) };
+        let ask = match &prompt.purpose {
+            Purpose::Pdf { protect: true, .. } => "New password".to_string(),
+            Purpose::Pdf { protect: false, .. } => "The PDF's password".to_string(),
+            _ if prompt.user.is_empty() => "Your password".to_string(),
+            _ => format!("Password for {}", prompt.user),
+        };
         painter.text(
             &ask,
             Rect::new(inner.x, top + 2.0, inner.w, 20.0),
@@ -258,6 +272,7 @@ impl Tileception {
             (None, true, _) => "Checking...",
             (None, false, Purpose::Sudo(_)) => "Used by sudo for this task only, never stored.",
             (None, false, Purpose::Polkit(_)) => "Checked by polkit. Tileception never stores it.",
+            (None, false, Purpose::Pdf { .. }) => "Used by qpdf for this copy only, never stored.",
         };
         painter.text(
             note,
