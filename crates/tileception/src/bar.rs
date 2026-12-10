@@ -200,7 +200,11 @@ impl Bar {
     }
 }
 
-/// A card that zooms out of a bar element and back into it.
+/// Seconds a bar card takes to zoom open or closed: quick, like a tooltip,
+/// and never slower than the animation setting.
+const CARD_ZOOM: f64 = 0.12;
+
+/// Tracks the open/close animation of a bar popup card.
 pub(crate) struct Zoom {
     pub(crate) open: bool,
     changed: Instant,
@@ -214,7 +218,7 @@ impl Default for Zoom {
 }
 
 impl Zoom {
-    /// How far open, from 0 to 1, for a zoom taking `duration` seconds.
+    /// Returns the linear open progress in `[0.0, 1.0]` for an animation of `duration` seconds.
     pub(crate) fn level(&self, duration: f64) -> f64 {
         let progress =
             if duration <= 0.0 { 1.0 } else { (self.changed.elapsed().as_secs_f64() / duration).clamp(0.0, 1.0) };
@@ -225,7 +229,7 @@ impl Zoom {
         }
     }
 
-    /// Starts zooming open or closed. Returns whether that changed anything.
+    /// Starts animating open or closed. Returns `true` if the target state changed.
     pub(crate) fn set(&mut self, open: bool, duration: f64) -> bool {
         if open == self.open {
             return false;
@@ -387,7 +391,7 @@ impl Tileception {
         if self.fullscreen.is_some() {
             return Mode::Covered;
         }
-        if self.single_framed() { Mode::Hairline } else { Mode::Full }
+        if self.shell().bar_autohide && self.single_framed() { Mode::Hairline } else { Mode::Full }
     }
 
     /// Whether the built-in bar is on screen or can slide out.
@@ -1080,8 +1084,7 @@ impl Tileception {
         self.close_tray();
         self.close_minimap();
         self.close_network();
-        let duration = self.world.settings.animation;
-        if self.bar.calendar.zoom.set(true, duration) {
+        if self.bar.calendar.zoom.set(true, self.card_zoom()) {
             self.bar.calendar.offset = 0;
             self.bar.calendar.selected = None;
         }
@@ -1105,8 +1108,12 @@ impl Tileception {
 
     /// Zooms the calendar back into the clock. Returns whether it was open.
     pub fn close_calendar(&mut self) -> bool {
-        let duration = self.world.settings.animation;
-        self.bar.calendar.zoom.set(false, duration)
+        self.bar.calendar.zoom.set(false, self.card_zoom())
+    }
+
+    /// Seconds a bar card takes to zoom open or closed.
+    pub(crate) fn card_zoom(&self) -> f64 {
+        self.world.settings.animation.min(CARD_ZOOM)
     }
 
     /// Where the updates chip is, or the clock while the chip is not shown.
@@ -1295,7 +1302,7 @@ impl Tileception {
         if let Some(layout) = &layout {
             self.draw_bar(&mut painter, layout, mode, feedback);
         }
-        let duration = self.world.settings.animation;
+        let duration = self.card_zoom();
         // The cards go with the tooltips, over the Wizard and the
         // notifications: each opens from the bar, beside them.
         let level = ease_out(self.bar.calendar.zoom.level(duration));
@@ -1307,7 +1314,7 @@ impl Tileception {
         if level > 0.001 {
             painter.tooltip(|painter| self.draw_updates_popover(painter, level));
         }
-        let level = ease_out(self.bar.minimap.zoom.level(duration));
+        let level = ease_out(self.minimap_level());
         if level > 0.001 {
             let chip = layout.as_ref().and_then(|placed| placed.minimap).unwrap_or_else(|| {
                 let out = self.output_rect();

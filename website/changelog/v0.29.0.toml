@@ -1,0 +1,37 @@
+version = "0.29.0"
+date = 2026-12-03
+lede = "Windows can be pinned to an edge of the screen, where they stay in view while you zoom and pan. A window can also be shown 1280 pixels wide, scaled down to fit a narrower tile."
+
+[[features]]
+area = "pinning"
+issue = 151
+title = "Windows can be pinned to an edge of the screen"
+text = "Press Super+P to pin the focused window, or the selected windows, to the nearest edge of the screen. The window fills a strip along that edge and the layout fills the rest of the screen, so the pinned window stays in view while you zoom, pan or open the overview. To unpin it, press Super+P again or click the pin button in its top right corner. Unpinning leaves the window where it is on screen."
+
+[features.media]
+kind = "image"
+src = "pin-after.gif"
+alt = "A website pinned to the right half of the screen while the window on the left fills the rest of the screen and then shrinks back to its tile"
+caption = "A window pinned to the right edge, with its pin button in the top right corner. The layout on the left zooms in on one window and back out, and the pinned window stays where it is."
+
+[[features]]
+area = "pinning"
+title = "Pinned windows can be moved and resized"
+text = "Alt-drag a pinned window to another edge to pin it there. To pin a second window beside it, Alt-drag that window onto it. To make a pinned window's strip wider or narrower, drag the gap between it and the layout or press Super+Alt+Arrow keys."
+
+[[features]]
+area = "windows"
+title = "Windows can be shown at desktop size"
+text = "Press Super+Shift+M to show the focused window, or the selected windows, 1280 pixels wide. The window is scaled down to fit a narrower tile, so programs and websites keep their desktop layout instead of switching to a narrow one. Press Super+Shift+M again to turn it off. You can also run `tileception msg desktop-size` or choose \"Desktop size for window\" in the launcher."
+
+[[fixes]]
+area = "windows"
+text = "Apps that restore a maximized state on launch (such as Xviewer) now open as a tile instead; their maximize button still behaves like Super+M."
+
+[[fixes]]
+area = "windows"
+text = "Closing a window you zoomed into now returns to your previous view instead of zooming to the replacement window."
+
+[[fixes]]
+area = "notifications"
+text = "In the notification panel, the switch for Sound, Silent and Do not disturb now sits in a **Notifications** card. The card's header describes the current mode and shows when it ends."

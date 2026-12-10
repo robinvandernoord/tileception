@@ -1,12 +1,9 @@
-//! `tileception greeter`: reads and changes the login screen's settings in
-//! `/etc/tileception/greeter.toml`, keeping the file's comments, as
-//! `tileception config` does for a session's settings.
+//! CLI for reading and updating `/etc/tileception/greeter.toml` while preserving
+//! comments and formatting (analogous to `tileception config`).
 //!
-//! The file belongs to root. Run by anyone else, `set` works out the new file
-//! and checks it, then hands it to `pkexec tileception greeter write`, so an
-//! administrator authenticates first (Tileception asks, as the session's
-//! polkit agent). That privileged part takes the file on standard input,
-//! checks it again the way the greeter reads it, and writes only that file.
+//! Because the system file is owned by root, unprivileged `set` invocations validate
+//! the edited file locally and pass it via stdin to `pkexec tileception greeter write`,
+//! which re-validates and writes `/etc/tileception/greeter.toml` atomically.
 
 use std::{
     io::{Read, Write},
@@ -20,33 +17,30 @@ use toml_edit::{DocumentMut, Item, Value};
 use super::GreeterFile;
 use crate::config_edit::{show, table, typed};
 
-/// The commented defaults, which also tell the type of a setting.
+/// Commented default config, also used to infer setting types.
 const DEFAULTS: &str = include_str!("../../../../resources/greeter.toml");
-/// The file the privileged `write` changes.
+/// Target file written by the privileged `write` subcommand.
 const SYSTEM_FILE: &str = "/etc/tileception/greeter.toml";
-/// The largest file `write` takes.
+/// Maximum input size accepted by `write`.
 const MAX_BYTES: u64 = 1 << 20;
 
-/// What `tileception greeter --help` prints.
+/// Help text printed by `tileception greeter --help`.
 pub const HELP: &str = "\
 Usage: tileception greeter <command>
 
-Reads or changes one of the login screen's settings in
-/etc/tileception/greeter.toml, keeping comments and the rest of the file. A
-change that would make the file invalid is refused. The file belongs to root,
-so a change asks for an administrator's password first. The login screen reads
-its settings when it starts.
+Reads or edits login screen settings in /etc/tileception/greeter.toml while
+preserving comments and formatting. Invalid changes are rejected. Because the
+file is owned by root, modifying it prompts for administrator authentication.
+Changes take effect the next time the login screen starts.
 
 Commands:
-  show                        print the file, or the commented defaults when
-                              there is none
-  get <key>                   print the value in effect: the file's, else the
-                              default
-  set <key> <value>           set a value, checked as the greeter reads it
-  path                        print the file's path
+  show                        print the file, or the default config if missing
+  get <key>                   print the effective value (from file or default)
+  set <key> <value>           validate and update a setting
+  path                        print the config file path
 
-Keys are a name at the top of the file, such as users_as, or section.name,
-such as per_user.wallpaper_fallback.
+Keys are top-level names (such as users_as) or section.name (such as
+per_user.wallpaper_fallback).
 
 Examples:
   tileception greeter get users_as
@@ -87,9 +81,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             if after == before && exists {
                 return Ok(());
             }
-            // As root, or a file of one's own (as in tests), it is written
-            // here. pkexec starts the privileged part with a clean
-            // environment, so it only ever writes the system's file.
+            // Write directly when already root or targeting a non-system path (e.g. tests).
+            // pkexec runs with a sanitized environment and only ever writes SYSTEM_FILE.
             let read = fingerprint(exists.then_some(before.as_str()));
             if is_root() || path != Path::new(SYSTEM_FILE) {
                 commit(&path, &read, &after)
@@ -99,7 +92,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         [cmd, read] if cmd == "write" => {
             if !is_root() {
-                return Err("write takes the file from `greeter set` as root; use `greeter set`".into());
+                return Err("`greeter write` is an internal root helper; use `tileception greeter set` instead".into());
             }
             let mut after = String::new();
             std::io::stdin()
@@ -108,7 +101,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 .read_to_string(&mut after)
                 .map_err(|error| format!("standard input: {error}"))?;
             if after.len() as u64 > MAX_BYTES {
-                return Err("not changed: the file is too large".into());
+                return Err("not saved: input exceeds maximum file size".into());
             }
             check(&after)?;
             commit(Path::new(SYSTEM_FILE), read, &after)
@@ -117,8 +110,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// Tells one version of the file from another (FNV-1a), or that there was
-/// none, for `write` to check that nothing changed it meanwhile.
+/// FNV-1a fingerprint of file contents (or `"none"` if missing) used for optimistic concurrency checks.
 fn fingerprint(text: Option<&str>) -> String {
     let Some(text) = text else { return "none".into() };
     let hash = text
@@ -127,7 +119,7 @@ fn fingerprint(text: Option<&str>) -> String {
     format!("{hash:016x}")
 }
 
-/// The file's text, else the commented defaults; and whether the file exists.
+/// Reads `path` (falling back to [`DEFAULTS`] if missing) and returns `(contents, existed)`.
 fn text(path: &Path) -> Result<(String, bool), String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok((text, true)),
@@ -140,19 +132,18 @@ fn parse(text: &str) -> Result<DocumentMut, String> {
     text.parse().map_err(|error| format!("{}: {error}", GreeterFile::path().display()))
 }
 
-/// Refuses a file the greeter would not take: it would fall back to its
-/// defaults, which is not what anyone asked for.
+/// Validates `text` with [`GreeterFile::parse`] so invalid edits cannot force a fallback to defaults.
 fn check(text: &str) -> Result<(), String> {
-    GreeterFile::parse(text).map(|_| ()).map_err(|error| format!("not changed, the result would be invalid: {error}"))
+    GreeterFile::parse(text).map(|_| ()).map_err(|error| format!("not saved: invalid config: {error}"))
 }
 
-/// A key's section (`None` at the top of the file) and name.
+/// Splits `key` into `(section, name)`, with `section == None` for top-level keys.
 fn split(key: &str) -> Result<(Option<&str>, &str), String> {
     let valid = |part: &str| !part.is_empty() && !part.contains('.');
     match key.split_once('.') {
         None if valid(key) => Ok((None, key)),
         Some((section, name)) if valid(section) && valid(name) => Ok((Some(section), name)),
-        _ => Err(format!("{key:?} is not a key, such as users_as or per_user.wallpaper_fallback")),
+        _ => Err(format!("invalid key {key:?} (expected a name like users_as or per_user.wallpaper_fallback)")),
     }
 }
 
@@ -169,10 +160,10 @@ fn get(doc: &DocumentMut, key: &str) -> Result<String, String> {
     lookup(doc, section, name)
         .or_else(|| lookup(&defaults, section, name))
         .map(show)
-        .ok_or_else(|| format!("{key} is not set; the greeter's default applies (see tileception greeter show)"))
+        .ok_or_else(|| format!("{key} is not set (default applies; see `tileception greeter show`)"))
 }
 
-/// Sets one value, keeping the comments around it.
+/// Updates a single key while preserving surrounding comments and formatting.
 fn set(doc: &mut DocumentMut, key: &str, text: &str) -> Result<(), String> {
     let (section, name) = split(key)?;
     let defaults = parse(DEFAULTS)?;
@@ -185,7 +176,7 @@ fn set(doc: &mut DocumentMut, key: &str, text: &str) -> Result<(), String> {
         Some(section) => table(doc, section)?[name] = Item::Value(value),
         None => {
             if doc.get(name).is_some_and(|item| !item.is_value()) {
-                return Err(format!("[{name}] is a section; give one of its keys, such as {name}.<key>"));
+                return Err(format!("[{name}] is a section; specify a key such as {name}.<key>"));
             }
             doc[name] = Item::Value(value);
         }
@@ -199,9 +190,8 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// Writes `after` if the file is still the `read` one. Two changes at once
-/// would each replace the whole file, the second undoing the first, so the
-/// check and the write hold a lock on the file's folder between them.
+/// Atomically writes `after` if the file still matches `read`, holding an exclusive
+/// directory lock across the check and write to prevent concurrent overwrites.
 fn commit(path: &Path, read: &str, after: &str) -> Result<(), String> {
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
@@ -209,9 +199,9 @@ fn commit(path: &Path, read: &str, after: &str) -> Result<(), String> {
     lock(&folder).map_err(|error| format!("{}: {error}", dir.display()))?;
     let (now, exists) = text(path)?;
     if fingerprint(exists.then_some(now.as_str())) != read {
-        return Err("not changed: the file changed meanwhile; run the command again".into());
+        return Err("not saved: file was modified concurrently; please retry".into());
     }
-    // The lock goes with `folder` when it closes.
+    // Lock is released when `folder` is dropped.
     write(path, after)
 }
 
@@ -226,13 +216,12 @@ fn lock(file: &std::fs::File) -> std::io::Result<()> {
     }
 }
 
-/// Writes through a temporary file beside it, so the greeter never reads
-/// half a file, readable by everyone as the greeter's user must.
+/// Writes `text` to a world-readable temp file in the same directory and renames it into place.
 fn write(path: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     }
-    // A name of its own, so two writes at once never share one file.
+    // Include the PID so concurrent writes do not collide on the temp filename.
     let tmp = path.with_extension(format!("toml.{}.new", std::process::id()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -253,29 +242,35 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
-/// Has `pkexec` run this program's `greeter write` with `text`, after an
-/// administrator authenticated, if the file is still the `read` one.
+/// System install paths referenced by the polkit policy (package and `install-greeter.sh`).
+const GREETER_BINARIES: [&str; 2] = ["/usr/bin/tileception", "/usr/local/bin/tileception"];
+
+/// Invokes `pkexec <tileception> greeter write <read>` with `text` on stdin.
+/// Prefers the system-installed binary so it matches the installed polkit policy.
 fn write_as_admin(read: &str, text: &str) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|error| format!("cannot find this program: {error}"))?;
+    let exe = match GREETER_BINARIES.iter().map(Path::new).find(|path| path.is_file()) {
+        Some(path) => path.to_path_buf(),
+        None => std::env::current_exe().map_err(|error| format!("could not locate the tileception binary: {error}"))?,
+    };
     let mut child =
         Command::new("pkexec").arg(&exe).args(["greeter", "write", read]).stdin(Stdio::piped()).spawn().map_err(
             |error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
-                    "not changed: pkexec is not installed; run this with sudo instead".to_string()
+                    "not saved: pkexec is not installed; run with sudo instead".to_string()
                 } else {
-                    format!("not changed: cannot run pkexec: {error}")
+                    format!("not saved: failed to start pkexec: {error}")
                 }
             },
         )?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes()).map_err(|error| format!("not changed: pkexec: {error}"))?;
+        stdin.write_all(text.as_bytes()).map_err(|error| format!("not saved: pkexec failed: {error}"))?;
     }
-    let status = child.wait().map_err(|error| format!("not changed: pkexec: {error}"))?;
+    let status = child.wait().map_err(|error| format!("not saved: pkexec failed: {error}"))?;
     match status.code() {
         Some(0) => Ok(()),
-        // pkexec's own: not authorized, or the dialog was dismissed.
-        Some(126 | 127) => Err("not changed: an administrator's password is needed".into()),
-        _ => Err(format!("not changed: the privileged write failed ({status})")),
+        // pkexec exits 126 (dismissed) or 127 (not authorized).
+        Some(126 | 127) => Err("not saved: administrator authentication required".into()),
+        _ => Err(format!("not saved: privileged write failed ({status})")),
     }
 }
 

@@ -188,7 +188,7 @@ impl GlobalShortcuts {
         #[zbus(object_server)] server: &ObjectServer,
     ) -> (u32, Results) {
         let path = session_handle.to_string();
-        let program = Program { app_id, path: crate::remote_desktop::program_path(connection, &path).await };
+        let program = crate::remote_desktop::program(connection, &path, app_id).await;
         self.shared.programs().insert(path.clone(), program);
         let served = ShortcutSession { path: path.clone(), shared: self.shared.clone() };
         if !server.at(path.as_str(), served).await.unwrap_or(false) {
@@ -280,6 +280,7 @@ fn kept_path() -> PathBuf {
 }
 
 struct Session {
+    /// What its keys are kept under: [`Program::key`].
     program: Option<String>,
     /// What to call the program, and its desktop entry for an icon.
     name: String,
@@ -322,12 +323,13 @@ impl Shortcuts {
         &mut self.kept
     }
 
-    fn kept_trigger(&mut self, program: Option<&str>, shortcut_id: &str) -> Option<Trigger> {
-        let program = program?;
-        self.kept()
-            .iter()
-            .find(|kept| kept.program == program && kept.shortcut_id == shortcut_id)
-            .map(|kept| kept.trigger)
+    /// The keys kept for a shortcut under any of the program's `keys`,
+    /// preferring the first.
+    fn kept_trigger(&mut self, keys: &[String], shortcut_id: &str) -> Option<Trigger> {
+        let kept = self.kept();
+        keys.iter().find_map(|key| {
+            kept.iter().find(|kept| &kept.program == key && kept.shortcut_id == shortcut_id).map(|kept| kept.trigger)
+        })
     }
 
     fn keep(&mut self, program: Option<&str>, shortcut_id: &str, trigger: Trigger) {
@@ -335,7 +337,11 @@ impl Shortcuts {
             return;
         };
         let kept = self.kept();
-        kept.retain(|kept| !(kept.program == program && kept.shortcut_id == shortcut_id));
+        let same = |kept: &Kept| kept.program == program && kept.shortcut_id == shortcut_id;
+        if kept.iter().any(|kept| same(kept) && kept.trigger == trigger) {
+            return;
+        }
+        kept.retain(|kept| !same(kept));
         kept.push(Kept { program: program.to_owned(), shortcut_id: shortcut_id.to_owned(), trigger });
         let file = KeptFile { shortcut: kept.clone() };
         let path = kept_path();
@@ -389,11 +395,16 @@ impl Tileception {
         match message {
             Message::Bind { session, program, shortcuts, reply } => {
                 let key = program.key();
+                let keys = program.keys();
                 let (name, desktop_entry) = self.program_name(&program);
                 let shortcuts: Vec<Shortcut> = shortcuts
                     .into_iter()
                     .map(|(shortcut_id, description)| {
-                        let trigger = self.shortcuts.kept_trigger(key.as_deref(), &shortcut_id);
+                        let trigger = self.shortcuts.kept_trigger(&keys, &shortcut_id);
+                        if let Some(trigger) = trigger {
+                            // Under the name it is known by now, if it was kept under another.
+                            self.shortcuts.keep(key.as_deref(), &shortcut_id, trigger);
+                        }
                         Shortcut { shortcut_id, description, trigger }
                     })
                     .collect();
@@ -408,14 +419,21 @@ impl Tileception {
                 let listed = match self.shortcuts.sessions.get(&session) {
                     Some(bound) => bound.shortcuts.clone(),
                     None => {
-                        let key = program.key();
-                        let kept = self.shortcuts.kept().iter().filter(|kept| Some(&kept.program) == key.as_ref());
-                        kept.map(|kept| Shortcut {
-                            shortcut_id: kept.shortcut_id.clone(),
-                            description: kept.shortcut_id.clone(),
-                            trigger: Some(kept.trigger),
-                        })
-                        .collect()
+                        let keys = program.keys();
+                        let mut listed: Vec<Shortcut> = Vec::new();
+                        // By the first of its names that has a shortcut's keys.
+                        for key in &keys {
+                            for kept in self.shortcuts.kept().iter().filter(|kept| &kept.program == key) {
+                                if !listed.iter().any(|shortcut| shortcut.shortcut_id == kept.shortcut_id) {
+                                    listed.push(Shortcut {
+                                        shortcut_id: kept.shortcut_id.clone(),
+                                        description: kept.shortcut_id.clone(),
+                                        trigger: Some(kept.trigger),
+                                    });
+                                }
+                            }
+                        }
+                        listed
                     }
                 };
                 let _ = reply.try_send(listed);
@@ -653,6 +671,24 @@ mod tests {
         let list = shortcut_list(&shortcuts);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].1["trigger_description"], Value::from("Ctrl+Alt+A"));
+    }
+
+    #[test]
+    fn kept_keys_are_found_under_any_name_of_the_program() {
+        let trigger = Trigger::new(Mods { ctrl: true, alt: true, ..Default::default() }, 'a' as u32);
+        let other = Trigger::new(Mods { logo: true, ..Default::default() }, 'a' as u32);
+        let kept = |program: &str, trigger| Kept { program: program.into(), shortcut_id: "autotype".into(), trigger };
+        let mut shortcuts = Shortcuts {
+            kept: vec![kept("org.keepassxc.KeePassXC", other), kept("/usr/bin/keepassxc", trigger)],
+            loaded: true,
+            ..Default::default()
+        };
+        // Its executable first, then the app ID it was started with.
+        let keys = ["/usr/bin/keepassxc".to_string(), "org.keepassxc.KeePassXC".into()];
+        assert_eq!(shortcuts.kept_trigger(&keys, "autotype"), Some(trigger));
+        assert_eq!(shortcuts.kept_trigger(&keys[1..], "autotype"), Some(other));
+        assert_eq!(shortcuts.kept_trigger(&["sleep".into()], "autotype"), None);
+        assert_eq!(shortcuts.kept_trigger(&keys, "other"), None);
     }
 
     #[test]

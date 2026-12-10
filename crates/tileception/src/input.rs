@@ -50,6 +50,10 @@ pub enum Action {
     Maximize,
     ToggleDesk,
     ToggleFloat,
+    /// Pin the focused window to its place in the layout, or unpin it.
+    TogglePin,
+    /// Show the focused window at desktop size, or at the size of its tile.
+    DesktopSize,
     NextTab,
     PrevTab,
     SaveView(usize),
@@ -118,10 +122,12 @@ impl Tileception {
         if let Some(mapping) = touchscreen.as_ref().and_then(|name| self.config.file.touchscreens.get(name)) {
             // An explicitly mapped touchscreen never falls through to another
             // screen when its display is disconnected.
-            let output = match self.output_named(&mapping.output) {
+            // The display may be named by connector or monitor identity.
+            let Some(mapped) = self.connected_referred(&mapping.output) else { return };
+            let output = match self.output_named(&mapped.name()) {
                 Some(output) => output,
                 None => {
-                    let Some(mirror) = self.outputs.connected_named(&mapping.output) else { return };
+                    let mirror = mapped;
                     let Some(source) = self.mirror_source(&mirror).cloned() else { return };
                     via_mirror = Some(mirror);
                     source
@@ -745,6 +751,16 @@ impl Tileception {
                     self.world.toggle_float(focused, now);
                 }
             }
+            Action::TogglePin => {
+                if let Some(focused) = self.world.focus() {
+                    self.world.toggle_pin(focused, now);
+                }
+            }
+            Action::DesktopSize => {
+                if let Some(focused) = self.world.focus() {
+                    self.toggle_desktop_size(&[focused]);
+                }
+            }
             Action::NextTab => self.world.cycle_tab(1),
             Action::PrevTab => self.world.cycle_tab(-1),
             // On a split screen, a saved view holds every area's view.
@@ -790,6 +806,7 @@ impl Tileception {
             Action::Move(_)
                 | Action::Resize(..)
                 | Action::ToggleFloat
+                | Action::TogglePin
                 | Action::ToggleSplit
                 | Action::SaveView(_)
                 | Action::RecallView(_)
@@ -947,7 +964,12 @@ impl Tileception {
             }
         }
         if let Some(mut drag) = self.resize_drag {
-            let (mut delta_x, delta_y) = (pos.x - drag.last.x, pos.y - drag.last.y);
+            let (mut delta_x, mut delta_y) = (pos.x - drag.last.x, pos.y - drag.last.y);
+            match drag.edge.map(|side| side.axis()) {
+                Some(LayoutAxis::Horizontal) => delta_y = 0.0,
+                Some(LayoutAxis::Vertical) => delta_x = 0.0,
+                None => {}
+            }
             // Against the gap between areas, the window moves that gap.
             if let Some(index) = self.area_boundary_beside(drag.window, drag.side_x) {
                 self.move_area_boundary(index, delta_x);
@@ -1033,7 +1055,8 @@ impl Tileception {
             // A tab that is not on show: a picture of a typical size.
             _ => ((0.5, 0.1), (DRAG_PICTURE * screen.w, DRAG_PICTURE * screen.h)),
         };
-        let free = self.world.tree().is_floating(window) && !self.world.in_overview();
+        // A pinned window moves as a picture, as a tiled one does, to drop it anywhere.
+        let free = self.world.tree().is_floating(window) && !self.world.in_overview() && !self.world.is_pinned(window);
         self.move_drag = Some(MoveDrag { window, grab, size, target: None, free, last: position });
     }
 
@@ -1118,8 +1141,11 @@ impl Tileception {
             return;
         }
         if self.draws_lock_screen() {
-            if button == BTN_LEFT && state == ButtonState::Pressed {
-                self.greeter_click(self.pointer.x, self.pointer.y);
+            match (button, state) {
+                (BTN_LEFT, ButtonState::Pressed) => self.greeter_click(self.pointer.x, self.pointer.y),
+                (BTN_LEFT, ButtonState::Released) => self.greeter_release(),
+                (BTN_MIDDLE, ButtonState::Pressed) => self.greeter_middle_click(),
+                _ => {}
             }
             return;
         }
@@ -1314,7 +1340,8 @@ impl Tileception {
                 let centre = shown.content.center();
                 let side_x = if point.x < centre.x { Side::Left } else { Side::Right };
                 let side_y = if point.y < centre.y { Side::Top } else { Side::Bottom };
-                self.resize_drag = Some(ResizeDrag { window: shown.window_id, side_x, side_y, last: self.pointer });
+                self.resize_drag =
+                    Some(ResizeDrag { window: shown.window_id, side_x, side_y, edge: None, last: self.pointer });
                 return;
             }
         }
@@ -1358,6 +1385,13 @@ impl Tileception {
             // A click during an animation ends it.
             if self.world.is_animating(now) {
                 self.world.finish_animation();
+            }
+            // The gap beside a pinned window resizes its strip; the gap
+            // between two pinned along an edge moves their boundary.
+            if let Some((window, side)) = self.world.pin_edge_at(point) {
+                self.resize_drag =
+                    Some(ResizeDrag { window, side_x: side, side_y: side, edge: Some(side), last: self.pointer });
+                return;
             }
             if let Some(drag) = self.gap_at(self.pointer) {
                 self.gap_drag = Some(drag);

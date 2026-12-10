@@ -4,6 +4,57 @@ The release notes with screenshots are on [tileception.space/changelog](https://
 
 <!-- next-version-placeholder -->
 
+## v0.30.0 (2026-12-07)
+
+### Features
+* **wizard:** uninstall Wizard-managed agent downloads directly from the agent picker with inline confirmation
+* **greeter:** support full text editing (caret movement, selection, and clipboard paste) and consistent button styling in the login and lock screens
+* **plugins:** accept `plugin` alongside `plugins` and command aliases (`install`, `uninstall`, `delete`, `upgrade`), with clearer launcher hints
+* **updates:** show packages updated alongside uvenv tools
+
+### Fixes
+* **render:** downscale minimized window and saved-view previews with box filtering so small thumbnails and text stay legible
+* **minimap:** open and close the bar minimap faster on hover (matching tooltip speed)
+* **dialogs:** return focus to the previous split-screen area when a dialog closes
+* **updates:** keep unchecked uvenv app updates in the list instead of dropping them
+
+### Performance
+* **text:** bound text and icon caches with two-generation eviction to cap memory growth without full-cache redraw spikes
+* **windows:** refresh the foreign toplevel list only when windows open, close, move outputs, or change metadata
+
+## v0.29.0 (2026-12-03)
+
+### Features
+* **pinning:** support edge moves, adjacent pins, and resizing
+* allow pinning windows in place during zoom (#151)
+
+### Fix
+* **notifications:** style mode switch as a card
+
+## v0.28.1 (2026-11-30)
+
+### Fix
+* **dashboard:** place media and launcher cards below the panel by default again
+
+### Documentation
+* **usage:** explain dashboard placement and hiding
+
+## v0.28.0 (2026-11-30)
+
+### Features
+* **doctor:** export architecture documentation
+* **dashboard:** add media cards and align items to the home grid
+* **dashboard:** add resizable items and improve layout
+
+### Fixes
+* **portals:** start each backend independently
+* **greeter:** install and remove the settings polkit policy
+* **portals:** recover portal backends at session startup
+
+### Documentation
+* **architecture:** move design decisions out of the roadmap
+* **troubleshooting:** explain dialogs that fail to open
+
 ## v0.27.0 (2026-11-29)
 
 ### Features

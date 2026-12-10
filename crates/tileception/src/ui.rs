@@ -2,7 +2,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -23,6 +22,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     Tileception,
+    generations::TwoGen,
     render::{OutputElement, push_image},
     shapes::{Shape, Shapes},
     theme::{ButtonStyle, Colour},
@@ -185,7 +185,7 @@ impl Tileception {
         if self.strip_takes(point) {
             return self.strip_pointer_target(point);
         }
-        None
+        self.pin_pointer_target(point)
     }
 
     pub(crate) fn shell_pointer_button(&mut self, pressed: bool) -> bool {
@@ -222,14 +222,23 @@ impl Tileception {
             return Some(cursor);
         }
         let point = tileception_core::Point::new(self.pointer.x, self.pointer.y);
+        if self.draws_lock_screen() {
+            return self.greeter_pointer_target(point).map(|target| target.cursor);
+        }
         if self.is_locked() || (self.feedback.is_none() && self.overlay_under(point)) {
             return None;
+        }
+        if self.dashboard_resizing() {
+            return Some(smithay::input::pointer::CursorIcon::NwseResize);
         }
         if self.panel_reordering() || self.dashboard_dragging() {
             return Some(smithay::input::pointer::CursorIcon::Grabbing);
         }
         if let Some(target) = self.shell_pointer_target(point) {
             return Some(target.cursor);
+        }
+        if self.dashboard_resizable(point) {
+            return Some(smithay::input::pointer::CursorIcon::NwseResize);
         }
         if self.dashboard_grabbable(point) {
             return Some(smithay::input::pointer::CursorIcon::Grab);
@@ -312,6 +321,7 @@ pub mod glyph {
     pub const DOWNLOAD: &str = r#"<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>"#;
     pub const COPY: &str = r#"<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/>"#;
     pub const CHECK: &str = r#"<path d="M5 12.5l4.5 4.5L19 7.5"/>"#;
+    pub const PIN: &str = r#"<path d="M9 3h6M10 3v6l-3 4h10l-3-4V3M12 13v8"/>"#;
     pub const ARROW_RIGHT: &str = r#"<path d="M5 12h14M13 6l6 6-6 6"/>"#;
     pub const CAPS: &str = r#"<path d="M12 4l8 8h-4v5H8v-5H4z"/><path d="M8 21h8"/>"#;
     pub const CLEAR: &str = r#"<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>"#;
@@ -375,6 +385,7 @@ pub mod glyph {
     pub const WIDTH_MEDIUM: &str = r#"<path d="M5 12h14" stroke-width="3.5"/>"#;
     pub const WIDTH_THICK: &str = r#"<path d="M5 12h14" stroke-width="6"/>"#;
     pub const DUCK: &str = r#"<circle cx="10" cy="8" r="3.5"/><path d="M13.5 8.5l3 .5-3 1.2M7 11.5C4.5 11.5 3 13 3 14.8 3 18 6.5 20 11 20s8.5-2.5 9-7c-2 1-4.5 1-6.5-.6"/>"#;
+    pub const RESIZE: &str = r#"<path d="M14 20h6v-6M20 20l-7-7M10 4H4v6M4 4l7 7"/>"#;
 
     /// The symbol for a plugin icon named `glyph:<name>`; the plug for an
     /// unknown name, none for a name without the prefix.
@@ -423,16 +434,48 @@ pub mod glyph {
     }
 }
 
-/// App and file icons, rasterised at the output's scale and cached by path
-/// and size in physical pixels.
+/// Maximum cached icons per generation (see [`TwoGen`]).
+const ICONS_LIMIT: usize = 512;
+/// Maximum cached line glyphs per generation.
+const GLYPHS_LIMIT: usize = 256;
+
+/// App and file icons, rasterized at the output scale and cached by source
+/// and physical pixel size.
 pub struct Icons {
-    cache: RefCell<HashMap<(PathBuf, u32), Option<MemoryRenderBuffer>>>,
+    cache: RefCell<TwoGen<IconKey<PathBuf>, Option<MemoryRenderBuffer>>>,
     scale: Cell<f64>,
 }
 
 impl Default for Icons {
     fn default() -> Self {
-        Icons { cache: Default::default(), scale: Cell::new(1.0) }
+        Icons { cache: RefCell::new(TwoGen::new(ICONS_LIMIT)), scale: Cell::new(1.0) }
+    }
+}
+
+/// Cache key for icons (source and physical pixel size): stored as `IconKey<PathBuf>`
+/// and queried as `IconKey<&Path>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum IconKey<Source> {
+    File(Source, u32),
+    /// Built-in SVG icon, identified by name.
+    Embedded(&'static str, u32),
+}
+
+impl<Source> IconKey<Source> {
+    fn size(&self) -> u32 {
+        match *self {
+            IconKey::File(_, size) | IconKey::Embedded(_, size) => size,
+        }
+    }
+}
+
+impl PartialEq<IconKey<PathBuf>> for IconKey<&Path> {
+    fn eq(&self, other: &IconKey<PathBuf>) -> bool {
+        let other = match *other {
+            IconKey::File(ref path, size) => IconKey::File(path.as_path(), size),
+            IconKey::Embedded(name, size) => IconKey::Embedded(name, size),
+        };
+        *self == other
     }
 }
 
@@ -479,7 +522,7 @@ pub fn square_stats<'a>(images: impl Iterator<Item = (u32, Option<&'a MemoryRend
 impl Icons {
     /// Entries and texture bytes, for `tileception msg caches`.
     pub fn stats(&self) -> (usize, usize) {
-        square_stats(self.cache.borrow().iter().map(|(key, image)| (key.1, image.as_ref())))
+        square_stats(self.cache.borrow().iter().map(|(key, image)| (key.size(), image.as_ref())))
     }
 
     pub fn set_scale(&self, scale: f64) {
@@ -494,46 +537,37 @@ impl Icons {
     /// The icon at `path`, `size` logical pixels square.
     pub fn image(&self, path: &Path, size: u32) -> Option<MemoryRenderBuffer> {
         let size = self.pixels(size);
-        let key = (path.to_path_buf(), size);
-        if let Some(image) = self.cache.borrow().get(&key) {
+        if let Some(image) = self.cache.borrow_mut().get(&IconKey::File(path, size)) {
             return image.clone();
         }
         let image = load_icon(path, size);
-        let mut cache = self.cache.borrow_mut();
-        if cache.len() >= 512 {
-            cache.clear();
-        }
-        cache.insert(key, image.clone());
+        self.cache.borrow_mut().insert(IconKey::File(path.to_path_buf(), size), image.clone());
         image
     }
 
     /// An SVG built into the program, `size` logical pixels square; `name`
     /// keys it in the cache.
-    pub fn embedded(&self, name: &str, svg: &[u8], size: u32) -> Option<MemoryRenderBuffer> {
+    pub fn embedded(&self, name: &'static str, svg: &[u8], size: u32) -> Option<MemoryRenderBuffer> {
         let size = self.pixels(size);
-        let key = (PathBuf::from(format!("embedded:{name}")), size);
-        if let Some(image) = self.cache.borrow().get(&key) {
+        let key = IconKey::Embedded(name, size);
+        if let Some(image) = self.cache.borrow_mut().get(&key) {
             return image.clone();
         }
         let image = render_svg(svg, None, size).map(|pixels| square_buffer(&pixels, size));
-        let mut cache = self.cache.borrow_mut();
-        if cache.len() >= 512 {
-            cache.clear();
-        }
-        cache.insert(key, image.clone());
+        self.cache.borrow_mut().insert(key, image.clone());
         image
     }
 }
 
 /// Line icons rasterised once per size and colour, at the output's scale.
 pub struct Glyphs {
-    cache: RefCell<HashMap<GlyphKey, Option<MemoryRenderBuffer>>>,
+    cache: RefCell<TwoGen<GlyphKey, Option<MemoryRenderBuffer>>>,
     scale: Cell<f64>,
 }
 
 impl Default for Glyphs {
     fn default() -> Self {
-        Glyphs { cache: Default::default(), scale: Cell::new(1.0) }
+        Glyphs { cache: RefCell::new(TwoGen::new(GLYPHS_LIMIT)), scale: Cell::new(1.0) }
     }
 }
 
@@ -554,15 +588,11 @@ impl Glyphs {
     pub fn image(&self, glyph: &'static str, size: u32, colour: Colour) -> Option<MemoryRenderBuffer> {
         let size = (f64::from(size) * self.scale.get()).round().max(1.0) as u32;
         let key = (glyph, size, colour.straight_rgba8());
-        if let Some(image) = self.cache.borrow().get(&key) {
+        if let Some(image) = self.cache.borrow_mut().get(&key) {
             return image.clone();
         }
         let image = render_glyph(glyph, size, colour);
-        let mut cache = self.cache.borrow_mut();
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(key, image.clone());
+        self.cache.borrow_mut().insert(key, image.clone());
         image
     }
 }
@@ -748,6 +778,9 @@ pub struct Button<'a> {
     enabled: bool,
     focused: bool,
     round: bool,
+    /// Over a window's content rather than one of Tileception's surfaces:
+    /// an accent edge and a shadow, so it shows on any background.
+    raised: bool,
 }
 
 /// The arrow part of a split button: a button and, joined to its right
@@ -777,6 +810,7 @@ impl<'a> Button<'a> {
             enabled: true,
             focused: false,
             round: false,
+            raised: false,
         }
     }
     pub fn primary(label: &'a str) -> Button<'a> {
@@ -819,6 +853,10 @@ impl<'a> Button<'a> {
     /// Fully rounded ends, for icon buttons.
     pub fn round(self) -> Button<'a> {
         Button { round: true, ..self }
+    }
+    /// Drawn over a window's content, such as a pinned window's pin.
+    pub fn raised(self) -> Button<'a> {
+        Button { raised: true, ..self }
     }
 }
 
@@ -900,6 +938,16 @@ impl<'a> Painter<'a> {
         if let Some(image) = image {
             self.image(&image.buffer, (rect.x, rect.y + (rect.h - image.height) / 2.0));
         }
+    }
+
+    /// The renderer, for an element the painter has no method for.
+    pub fn renderer(&mut self) -> &mut GlesRenderer {
+        self.renderer
+    }
+
+    /// A ready-made element above what is painted so far.
+    pub fn element(&mut self, element: OutputElement) {
+        self.layers.push(element);
     }
 
     /// The elements, topmost first as the renderer wants them, with any
@@ -1111,7 +1159,7 @@ impl<'a> Painter<'a> {
     /// a badge: digits have no descenders, so their line box leaves them off
     /// centre. Returns its size, like [`Painter::text`].
     pub fn text_on_ink(&mut self, label: &str, rect: Rect, style: Style) -> (f64, f64) {
-        let image = self.state.text.borrow_mut().styled(
+        let image = self.state.text.borrow_mut().styled_with(
             label,
             &self.state.theme.font,
             style.size,
@@ -1119,6 +1167,7 @@ impl<'a> Painter<'a> {
             rect.w.max(1.0) as f32,
             style.weight,
             0,
+            crate::text::Detail::INK,
         );
         let Some(image) = image else { return (0.0, 0.0) };
         let (centre_x, centre_y) = image.ink.map(|ink| ink.centre()).unwrap_or((image.width / 2.0, image.height / 2.0));
@@ -1177,7 +1226,7 @@ impl<'a> Painter<'a> {
 
     pub fn button(&mut self, rect: Rect, button: Button<'_>, hover: bool) {
         let theme = self.theme();
-        let Button { label, glyph, swatch, split, detail, look, enabled, focused, round } = button;
+        let Button { label, glyph, swatch, split, detail, look, enabled, focused, round, raised } = button;
         let hover = hover && enabled;
         let radius = if round { rect.h as f32 / 2.0 } else { theme.radius };
         let outlined = |fill: Colour| Shape { border_width: 1.0, border: theme.border, ..Shape::filled(fill, radius) };
@@ -1214,6 +1263,16 @@ impl<'a> Painter<'a> {
             }),
             (shape, false) => shape,
         };
+        // Over a window, any background: an accent edge and a shadow.
+        let shape = shape.map(|shape| match raised {
+            true => Shape {
+                border: theme.accent.alpha(0.6),
+                glow_radius: 10.0,
+                glow: Colour([0.0, 0.0, 0.0, 0.4]),
+                ..shape
+            },
+            false => shape,
+        });
         if let Some(shape) = shape {
             self.shape(rect, shape);
         }
@@ -1237,7 +1296,7 @@ impl<'a> Painter<'a> {
                 self.glyph(glyph, Rect::new(left, main.y, icon, main.h), 15, ink);
                 self.text(label, Rect::new(left + icon + space, main.y, text_w + 2.0, main.h), style);
             }
-            (Some(glyph), None) => self.glyph(glyph, rect, if primary { 14 } else { 15 }, ink),
+            (Some(glyph), None) => self.glyph(glyph, rect, if primary || raised { 14 } else { 15 }, ink),
             (None, None) => {
                 let main = Rect::new(rect.x, rect.y, rect.w - split.map_or(0.0, |split| split.width), rect.h);
                 let style = Style::new(theme.font_size * 0.88, colour).weight(if primary { 600 } else { 500 });

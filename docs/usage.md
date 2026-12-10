@@ -72,6 +72,11 @@ error appears in Settings.
 
 Each zoom step moves one level through the tree.
 
+A program's own maximize button does what Super+M does. A program that opens
+maximized because it remembers being so (Xviewer, for one) opens as a tile
+instead. Closing a window you zoomed to on its own takes you back to the view
+before, rather than zooming to the window that takes its place.
+
 The overview shows the whole layout. Click a window to zoom to it, or press
 Escape to leave the overview and return to your previous view.
 
@@ -92,9 +97,10 @@ of every area: recalling it restores each area that has a view saved there.
 
 ## Minimap
 
-The minimap in the bar is a small outline of the whole layout, with the part on
-screen outlined. Hover it to open a larger map, or click it to keep the map open
-until you click it again, click elsewhere or press **Escape**. On the map:
+The minimap in the bar shows a small overview of the full layout with the
+current viewport highlighted. Hover over it to open a larger map, or click it to
+pin the map open until you click it again, click elsewhere, or press **Escape**.
+On the map:
 
 - Click a window to zoom to it.
 - Drag to pan to another part of the layout at the current zoom level.
@@ -150,6 +156,7 @@ group where the first selected window was. Use **Super+U** to zoom back out, or
 | Super+G                     | Combine selected windows into tabs                             |
 | Super+Tab / Super+Shift+Tab | Switch to the next / previous tab                              |
 | Super+V / Super+Shift+F     | Switch windows between floating and tiled                      |
+| Super+P                     | Pin windows to the screen's edge, or unpin them                |
 | Super+D                     | Clear the desk, or restore the cleared windows                 |
 | Super+H                     | Minimize windows                                               |
 | Super+Shift+H               | Restore the most recently minimized window                     |
@@ -178,6 +185,39 @@ in a tile. Drag a tab to another tile's edge to separate it into its own tile.
 
 **Super+V** switches a window between floating above the layout and being tiled.
 Floating windows can be moved and resized with the same Alt-drag controls.
+
+### Pinning windows
+
+**Super+P** pins the focused window, or the selected windows, to the edge of
+the screen nearest to it, so a window below another pins to the bottom; press
+it again to unpin. A pinned window keeps its width (at the top or bottom, its
+height) and fills a strip along that edge, and the layout fills the rest of the screen, so the window
+stays in view while you zoom, pan or open the overview. A pin button shows in
+its top right corner; click it to unpin the window. You can also type **Pin** in the launcher, or run
+`tileception msg pin`.
+
+To move a pinned window to another edge, Alt-drag it there: it stays pinned,
+to the edge nearest where you let go, which is outlined while you drag.
+**Super+Shift+Arrow keys** move it past the window pinned beside it, or to
+the edge the arrow points to. A window keeps the width it had at the left or
+right and the height it had at the top or bottom, so moving it to the top and
+back leaves it as wide as it was.
+
+To make its strip wider or narrower, drag the gap between it and the layout,
+Alt+right-drag the window, or press **Super+Alt+Arrow keys**. The strip is at
+least 160 pixels wide and leaves the layout at least a third of the screen.
+Windows pinned to the same edge share its strip; drag the gap between them,
+or resize along the edge, to give one more of it. To pin another window
+beside a pinned one, Alt-drag it onto that window: onto its top or bottom
+half (at the top or bottom of the screen, its left or right half) to pin it
+above or below.
+
+Unpinning does not move the window. One that was tiled becomes a tile where
+it is, beside what the screen shows and as wide (or tall) as its strip, so
+the screen looks the same; one that floated floats where it floated before,
+keeping the width (or height) you gave it while pinned. **Super+V** unpins a
+window and leaves it floating. A pin lasts while its window is minimized and
+in a restored layout.
 
 Dialogs float by themselves. A dialog opens centred over the window it belongs
 to, in that window's area on a split screen; this includes the file chooser
@@ -215,14 +255,33 @@ dashboard behind them. The dashboard needs room beside the welcome screen; on a 
 show. Tap **Super** to put the welcome screen and dashboard away for a plain
 desktop, and tap it again to bring them back.
 
-Drag an item on the welcome screen's dashboard to put it anywhere beside the
-welcome screen. It snaps to an 8-pixel grid, and an item dropped on another
-moves to the nearest free place; the others stay where they are. Drag a
-picture or plugin surface by its title, anything else from anywhere but its
-buttons. Item positions are saved in
-`~/.local/state/tileception/dashboard-layout.toml` relative to the nearest
-screen corner, so they stay in place on different screen sizes. Delete this
-file to reset to the default layout.
+Drag a dashboard item to place it anywhere beside or below the welcome screen,
+or above the clock. A grid appears while you drag so items snap neatly into
+alignment. If you drop an item on top of another, it moves to the nearest free
+spot while the rest stay put. Drag a picture or plugin surface by its title,
+and other items from anywhere except their buttons.
+
+The dashboard keeps clear only the welcome screen's panel as it is with nothing
+typed, so items can go directly below it. When typing makes the list of results
+longer, the panel grows down over any items there. They hide until the list is
+short again, for example when you clear the field.
+
+By default, the media player card and plugins' cards for the launcher (such as
+timers) go directly under the panel, as wide as it is, until you move them.
+Other items fill beside the panel first. You can still drag those cards
+elsewhere and resize them like other items, and where you put them is saved.
+
+To resize an item, hover over it and drag the resize handle in its bottom-right
+corner. It resizes one grid cell at a time, keeping its top-left corner fixed.
+Pictures and plugin surfaces can be resized in both width and height;
+notifications and plugin cards resize only in width, since their height adjusts
+automatically to their content. Resizing stops before overlapping another item
+or the welcome screen.
+
+Item positions and sizes are saved in
+`~/.local/state/tileception/dashboard-layout.toml`. Positions are stored
+relative to the nearest screen corner so items stay in place across different
+screen sizes. Delete this file to reset to the default layout.
 
 To remove an item, point at it and click the round **x** on its corner. It
 stays away, also after a restart, until you bring it back with the **+** beside
@@ -428,8 +487,8 @@ off** keeps it across restarts. You can also choose **1 hour**, the next
 evening or morning, or **Until restart**. Choose **Other time...** to type a
 time such as `45m`, `1h30`, `18:00`, `6pm`, `tomorrow 9`, `evening` or
 `restart`. When a temporary mode ends, the last mode chosen without an end
-time comes back. Below the switch, the panel describes the current mode and
-shows its end, such as **until 18:00**. Click the **x** to keep the mode and
+time comes back. The switch sits in a **Notifications** card whose header
+describes the current mode and shows its end, such as **until 18:00**. Click the **x** to keep the mode and
 remove its end.
 
 The bar shows a bell for Sound, a crossed-out bell for Silent or a moon for
@@ -874,13 +933,13 @@ everything else asks for an administrator. To change who may do what, add a
 polkit rule for `org.tileception.updates.refresh` or
 `org.tileception.updates.change`.
 
-Tileception is the session's polkit agent, so the same prompt answers other
-programs that ask polkit for an administrator, such as `pkexec`. The password
-goes to polkit's own checker and nowhere else. To use another agent, set
-`[shell] polkit = "none"` and start that agent yourself.
+Tileception acts as the session's polkit agent, so the same prompt handles
+authentication requests from other programs such as `pkexec`. The password is sent
+directly to polkit. To use a different agent, set `[shell] polkit = "none"` and
+start that agent yourself.
 
-Where polkit or an agent is missing, the helper runs through `sudo` instead,
-and Tileception's prompt passes what you type to `sudo` for that one task.
+If polkit or an agent is unavailable, the helper falls back to `sudo`, and
+Tileception passes your password to `sudo` for that command.
 
 Flatpaks of your own installation and uvenv tools are updated as you,
 without the helper.

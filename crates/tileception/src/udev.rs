@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::frame_timing::FrameDone;
-use crate::{Tileception, cursor::Cursor, mirror::Mirror};
+use crate::{Tileception, cursor::Cursors, mirror::Mirror};
 use smithay::{
     backend::{
         allocator::{
@@ -98,7 +98,8 @@ const STILL_POLL: Duration = Duration::from_millis(100);
 pub struct Udev {
     pub session: LibSeatSession,
     pub renderer: GlesRenderer,
-    pub cursor: Cursor,
+    /// The pointer, loaded for each screen scale in use.
+    pub cursors: Cursors,
     gpus: Vec<Gpu>,
     render_pending: bool,
     /// The timer that looks again for changes while frames come out empty.
@@ -475,7 +476,7 @@ pub fn init(
     state.udev = Some(Box::new(Udev {
         session: session.clone(),
         renderer,
-        cursor: Cursor::load(state.scale),
+        cursors: Cursors::default(),
         gpus,
         render_pending: false,
         poll: None,
@@ -762,15 +763,20 @@ impl Tileception {
         };
         let wl_mode = WlMode::from(mode);
         let (width_mm, height_mm) = connector.size().unwrap_or((0, 0));
+        let identity = crate::edid::for_connector(manager.device(), connector.handle());
         let output = Output::new(
             name.clone(),
             PhysicalProperties {
                 size: (width_mm as i32, height_mm as i32).into(),
                 subpixel: connector.subpixel().into(),
-                make: "Unknown".into(),
-                model: "Unknown".into(),
+                make: identity.as_ref().map_or_else(|| "Unknown".into(), |identity| identity.make.clone()),
+                model: identity.as_ref().map_or_else(|| "Unknown".into(), |identity| identity.model.clone()),
             },
         );
+        if let Some(identity) = &identity {
+            tracing::info!("{name}: monitor {:?}", identity.key());
+        }
+        crate::edid::remember(&output, identity.as_ref());
         output.set_preferred(wl_mode);
         for mode in connector.modes() {
             output.add_mode(WlMode::from(*mode));
@@ -1147,7 +1153,7 @@ impl Tileception {
                         state.draw_for_mirrors(&mut udev.renderer, &scene);
                         let renderer = gpu.renderer.as_mut().unwrap_or(&mut udev.renderer);
                         let mut elements = if state.is_active_output() {
-                            state.cursor_elements(renderer, &mut udev.cursor)
+                            state.cursor_elements(renderer, &mut udev.cursors)
                         } else {
                             Vec::new()
                         };
