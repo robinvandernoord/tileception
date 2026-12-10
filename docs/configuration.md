@@ -355,7 +355,7 @@ cannot make MP4, and an ImageMagick without HEIC support cannot write HEIC.
 Those rows say so too.
 
 **Crop**, **Annotate** and **Redact parts** open the picture in the
-[area screenshot](usage.md)'s editor, with its handles, drawing tools and
+[area screenshot](usage.md#screenshots)'s editor, with its handles, drawing tools and
 pixelating redaction. **Save** there puts `photo edited.png` beside the
 original; **Copy** puts it on the clipboard. It takes one PNG, JPEG or WebP
 picture at a time; convert others first. A picture larger than the screen is
