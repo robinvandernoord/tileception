@@ -174,6 +174,10 @@ pub struct Source<'a> {
     pub rgba: &'a [u8],
     pub width: u32,
     pub height: u32,
+    /// Where its first pixel is, in the pixels the marks are drawn in:
+    /// nothing for the screen, which starts where they do.
+    pub left: i32,
+    pub top: i32,
 }
 
 /// Draws text, `size` pixels high, as premultiplied RGBA: the pixels and
@@ -375,8 +379,8 @@ fn redact(pixmap: &mut Pixmap, origin: (i32, i32), scale: f64, rect: Rect, sourc
 /// The average colour of the source's pixels from `start` up to `end`.
 fn average(source: &Source<'_>, start: (i32, i32), end: (i32, i32)) -> Option<[u8; 3]> {
     let (width, height) = (source.width as i32, source.height as i32);
-    let (left, top) = (start.0.clamp(0, width), start.1.clamp(0, height));
-    let (right, bottom) = (end.0.clamp(0, width), end.1.clamp(0, height));
+    let (left, top) = ((start.0 - source.left).clamp(0, width), (start.1 - source.top).clamp(0, height));
+    let (right, bottom) = ((end.0 - source.left).clamp(0, width), (end.1 - source.top).clamp(0, height));
     let mut sum = [0u64; 3];
     let mut count = 0u64;
     for row in top..bottom {
@@ -463,7 +467,7 @@ mod tests {
         // Ten by ten pixels: the left half black, the right half white.
         let rgba: Vec<u8> =
             (0..100).flat_map(|offset| if offset % 10 < 5 { [0, 0, 0, 255] } else { [255; 4] }).collect();
-        let source = Source { rgba: &rgba, width: 10, height: 10 };
+        let source = Source { rgba: &rgba, width: 10, height: 10, left: 0, top: 0 };
         let mut pixmap = crop(&source, (0, 0, 10, 10)).unwrap();
         // One block of ten points across the middle averages to grey.
         let mark = Mark::Redact { start: Point::new(0.0, 0.0), end: Point::new(10.0, 10.0) };
@@ -475,7 +479,7 @@ mod tests {
     #[test]
     fn crops_are_opaque_and_in_place() {
         let rgba: Vec<u8> = (0..16u8).flat_map(|offset| [offset, offset, offset, 0]).collect();
-        let source = Source { rgba: &rgba, width: 4, height: 4 };
+        let source = Source { rgba: &rgba, width: 4, height: 4, left: 0, top: 0 };
         let pixmap = crop(&source, (1, 2, 2, 2)).unwrap();
         assert_eq!((pixmap.width(), pixmap.height()), (2, 2));
         assert_eq!(pixel(&pixmap, 0, 0), [9, 9, 9, 255]);
@@ -495,7 +499,7 @@ mod tests {
     #[test]
     fn pngs_decode_to_the_same_pixels() {
         let rgba: Vec<u8> = (0..4u8).flat_map(|offset| [offset * 60, 0, 0, 255]).collect();
-        let source = Source { rgba: &rgba, width: 2, height: 2 };
+        let source = Source { rgba: &rgba, width: 2, height: 2, left: 0, top: 0 };
         let pixmap = crop(&source, (0, 0, 2, 2)).unwrap();
         let bytes = png(&pixmap).unwrap();
         let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
