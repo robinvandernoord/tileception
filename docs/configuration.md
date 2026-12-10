@@ -309,10 +309,74 @@ from, so its own copy or move choice keeps working, and Super shortcuts are
 left alone. **Esc** closes the list again; releasing then drops as usual.
 
 With an action chosen, releasing the button calls the drop off and carries the
-action out instead. **Copy path** (one path per line for several files),
-**Show in file manager** and **Open a terminal here** work. Every other entry
-is marked as not available yet: releasing on it changes nothing and drops
-nothing.
+action out instead. The original files are never changed.
+
+A conversion or tool runs in the background. If it takes more than a moment,
+a notification appears with a **Cancel** button. Where you let go decides
+where the result goes:
+
+- Over a program's window, the result is dropped on that window once it is
+  ready, as if you had dragged the finished file there: a file manager copies
+  it into the open folder, a chat or mail window attaches it. Until a program
+  takes it away, the dropped file lives under `~/.cache/tileception/file-actions`
+  and is cleared after a day.
+- Over the desktop, or when the program does not take files (X11 programs
+  included), or its window closed meanwhile, the result is saved beside the
+  original: `photo.webp`, or `photo 2.webp` if that name is taken. The
+  notification then has **Show in folder** and **Open** buttons.
+
+Tools that would need a setting come as a few fixed choices instead, such as
+**Rotate left** and **Rotate right**, **Resize to half**, or **Compress to
+720p**. Type part of a name to find one.
+
+The actions run helper programs, which are optional. An action whose helper is
+missing stays in the list, dimmed, and says what it needs; releasing on it
+changes nothing and drops nothing. On Debian, Ubuntu and Mint the package
+suggests them, and `make deps` offers them:
+
+| For | Install |
+| --- | --- |
+| Audio, video, subtitles | `ffmpeg` |
+| Images, collages | `imagemagick` |
+| PDF pages, text, merge, split | `poppler-utils` |
+| PDF rotation, lossless compression | `qpdf` |
+| PDF compression | `ghostscript` |
+| Documents, spreadsheets, slides | `libreoffice-writer`, `libreoffice-calc`, `libreoffice-impress` |
+| Documents, Markdown, HTML, e-books | `pandoc` |
+| Text from pictures, searchable PDFs | `tesseract-ocr`, `ocrmypdf` |
+| Removing metadata | `libimage-exiftool-perl` (and `qpdf` for PDFs) |
+| Pictures into one PDF | `img2pdf`, or `imagemagick` |
+| Archives | `zip`, `unzip`, `tar`, `p7zip-full` for RAR and 7z |
+| Removing a picture's background | [`rembg`](https://github.com/danielgatis/rembg), installed with `pip` |
+| Moving to the Trash | `libglib2.0-bin` |
+
+Formats also depend on how a helper was built: an FFmpeg without `libx264`
+cannot make MP4, and an ImageMagick without HEIC support cannot write HEIC.
+Those rows say so too.
+
+Some limits to know about. Text taken from a PDF keeps its words but not its
+layout, tables or pictures. **Join clips** expects clips of the same size and
+kind, such as from one camera. Tools that need an editor (crop, trim, annotate,
+redact, organize pages, edit tags), a password prompt (protect or unlock a
+PDF), **Send to a nearby device** and **Keep on a shelf** are listed but not
+built. Apple's Pages, Keynote and Numbers can be read by LibreOffice but not
+written.
+
+Under **Alt**, **Copy path** (one path per line for several files), **Show in
+file manager**, **Open a terminal here**, **Copy to the clipboard** (paste the
+files in a file manager), **Move to a folder** (asks where through the desktop
+portal's file chooser) and **Move to Trash** work.
+
+The same actions run without a drag through `tileception msg`, for scripts and
+file manager menus. Results are saved beside the originals:
+
+```sh
+tileception msg file-action list /home/you/photo.png
+tileception msg file-action convert:webp /home/you/photo.png
+tileception msg file-action tools:rotate_left /home/you/photo.png
+tileception msg file-actions          # what is running
+tileception msg file-action-cancel 3
+```
 
 Completed browser downloads work when the browser offers their saved local
 paths. A webpage link or image offered as a URL does not have a local file
