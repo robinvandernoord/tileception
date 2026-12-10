@@ -307,6 +307,25 @@ logind's `HandleLidSwitch` and `HandleLidSwitchDocked` (in
 `/etc/systemd/logind.conf`), which by default suspend only when no other
 screen is connected.
 
+logind decides from the hardware whether the laptop counts as docked
+(`HandleLidSwitchDocked`): a docking station, or an external connector the
+graphics card drives. Tileception counts the screens that `[outputs]` turns
+on, so the two can differ. When logind counts the laptop as docked but
+Tileception sees no other screen on, for example with a docking station and
+no monitor, the panel stays on, the session locks and the laptop stays
+awake. When Tileception counts a screen that logind does not, the panel
+turns off and logind suspends anyway; the session locks before it sleeps
+(`[idle] lock_before_sleep`).
+
+libinput reports a lid that is already closed only for switches it knows to
+be reliable, so Tileception also reads the lid from ACPI
+(`/proc/acpi/button/lid`) when it starts, when you return to its virtual
+terminal and after sleep. Starting docked with the lid closed, the panel is
+then turned off before anything is drawn on it. A laptop without that file
+has its lid count as open until it is next closed, and a lid that cannot be
+read when you return to Tileception's virtual terminal counts as open, so
+the session never locks on a state from before you left.
+
 ### Touchscreen mapping
 
 Map an exact touchscreen device name from **Settings > Displays** to a connector
