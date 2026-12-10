@@ -37,6 +37,26 @@ pkexec                  # installing updates as root through polkit (tileception
 playerctl               # media keys (play, pause, next, previous)
 wireplumber             # volume keys through wpctl
 
+# Helpers for the file actions shown while dragging files (general.file_actions).
+# An action whose helper is missing is listed with what it needs.
+ffmpeg                  # audio, video and subtitle conversions and tools
+imagemagick             # image conversions and tools, collages
+poppler-utils           # PDF pages, text, merging and splitting
+qpdf                    # PDF rotation, lossless compression, metadata removal
+ghostscript             # PDF compression
+libreoffice-writer      # documents to and from PDF and Word
+libreoffice-calc        # spreadsheets
+libreoffice-impress     # slides, and PDF to slides
+pandoc                  # documents, Markdown, HTML and e-books
+tesseract-ocr           # text from pictures
+ocrmypdf                # searchable PDFs
+libimage-exiftool-perl  # metadata removal
+img2pdf                 # pictures into one PDF without re-encoding
+zip                     # ZIP archives
+unzip                   # unpacking ZIP archives
+p7zip-full              # unpacking RAR and 7z archives
+libglib2.0-bin          # gio, for moving files to the Trash
+
 # Only for `make video`, the promo video (scripts/promo); not in the default
 # groups. On Ubuntu, chromium is a snap: install it with snap instead.
 [video]
