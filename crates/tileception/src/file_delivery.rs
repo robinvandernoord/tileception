@@ -166,10 +166,30 @@ impl Tileception {
             Effect::Run(job) => {
                 self.start_file_job(job, target);
             }
+            Effect::Edit { file, editing } => self.edit_picture(file, editing),
+            Effect::AskPassword { files, protect, label } => {
+                let title = format!("{label}: {}", subject(&files));
+                let message = if protect {
+                    "The copy will ask for this password when it is opened. The original stays as it is."
+                } else {
+                    "A copy without a password is made with it. The original stays as it is."
+                };
+                let purpose = crate::password::Purpose::Pdf { files, protect, label };
+                self.open_password_prompt(crate::password::Prompt::new(purpose, &title, message, ""));
+            }
             Effect::Nothing => {
                 tracing::info!("file actions: {label} is not available; the drop was called off");
             }
         }
+    }
+
+    /// The password prompt was answered for PDFs: make the copies.
+    pub(crate) fn pdf_password_given(&mut self, files: Vec<PathBuf>, protect: bool, label: String, password: &str) {
+        let secret = file_jobs::Secret(password.to_string());
+        let (recipe, word) =
+            if protect { (Recipe::PdfProtect(secret), "protected") } else { (Recipe::PdfUnlock(secret), "unlocked") };
+        let job = Job { recipe, naming: file_jobs::Naming::Copy(word, None), inputs: files, label };
+        self.start_file_job(job, None);
     }
 
     /// Puts files on the clipboard the way file managers do, so they paste

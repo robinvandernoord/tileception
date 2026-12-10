@@ -354,13 +354,24 @@ Formats also depend on how a helper was built: an FFmpeg without `libx264`
 cannot make MP4, and an ImageMagick without HEIC support cannot write HEIC.
 Those rows say so too.
 
+**Crop**, **Annotate** and **Redact parts** open the picture in the
+[area screenshot](usage.md)'s editor, with its handles, drawing tools and
+pixelating redaction. **Save** there puts `photo edited.png` beside the
+original; **Copy** puts it on the clipboard. It takes one PNG, JPEG or WebP
+picture at a time; convert others first. A picture larger than the screen is
+edited and saved at the size that fits the screen.
+
+**Protect with a password** and **Remove the password** ask in Tileception's
+password prompt and need `qpdf`. The password reaches qpdf through a file only
+you can read, removed when the copy is made, and is never stored.
+
 Some limits to know about. Text taken from a PDF keeps its words but not its
 layout, tables or pictures. **Join clips** expects clips of the same size and
-kind, such as from one camera. Tools that need an editor (crop, trim, annotate,
-redact, organize pages, edit tags), a password prompt (protect or unlock a
-PDF), **Send to a nearby device** and **Keep on a shelf** are listed but not
-built. Apple's Pages, Keynote and Numbers can be read by LibreOffice but not
-written.
+kind, such as from one camera. Trimming, cropping and redacting video, trimming
+and bleeping audio, adjusting colour, organizing PDF pages and editing tags
+need editors Tileception does not have; they are listed but not built, as are
+**Send to a nearby device** and **Keep on a shelf**. Apple's Pages, Keynote and
+Numbers can be read by LibreOffice but not written.
 
 Under **Alt**, **Copy path** (one path per line for several files), **Show in
 file manager**, **Open a terminal here**, **Copy to the clipboard** (paste the

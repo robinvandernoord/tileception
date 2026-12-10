@@ -272,6 +272,10 @@ pub enum Recipe {
     PdfRotate(&'static str),
     /// A text layer over a scanned PDF.
     PdfSearchable,
+    /// A copy that needs this password to open.
+    PdfProtect(Secret),
+    /// A copy without the password, opened with it.
+    PdfUnlock(Secret),
     /// A copy without metadata.
     Strip,
     /// Clips one after another.
@@ -281,6 +285,16 @@ pub enum Recipe {
     Trash,
     /// The files themselves into this folder.
     MoveTo(PathBuf),
+}
+
+/// A password on its way to a helper. It is never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Secret")
+    }
 }
 
 /// What kind of file a recipe is asked to work on, as far as it matters to
@@ -366,7 +380,9 @@ impl Recipe {
             Recipe::PdfMerge => Some("Needs poppler-utils or qpdf".into()),
             Recipe::PdfSplit if caps.has("pdfseparate") || caps.has("qpdf") => None,
             Recipe::PdfSplit => Some("Needs poppler-utils or qpdf".into()),
-            Recipe::PdfCompress("lossless") | Recipe::PdfRotate(_) => need("qpdf", "qpdf"),
+            Recipe::PdfCompress("lossless") | Recipe::PdfRotate(_) | Recipe::PdfProtect(_) | Recipe::PdfUnlock(_) => {
+                need("qpdf", "qpdf")
+            }
             Recipe::PdfCompress(_) => need("gs", "Ghostscript"),
             Recipe::PdfSearchable => need("ocrmypdf", "OCRmyPDF"),
             Recipe::Strip => inputs.iter().find_map(|input| match Media::of(input) {
@@ -464,6 +480,15 @@ pub enum Step {
         to: PathBuf,
         delimiter: u8,
         json: bool,
+    },
+    /// qpdf's arguments in a file only this user can read, so the password
+    /// is in no command line; run as `qpdf @file`.
+    QpdfArguments {
+        to: PathBuf,
+        password: Secret,
+        protect: bool,
+        input: PathBuf,
+        out: PathBuf,
     },
     /// The list FFmpeg's concat reader wants.
     ConcatList {
@@ -779,6 +804,21 @@ fn one(recipe: &Recipe, input: &Path, out: &Path, scratch: &Path, caps: &Caps) -
             vec![run_on("qpdf", &[&rotate], &[input, out])]
         }
         Recipe::PdfSearchable => vec![run_on("ocrmypdf", &["--skip-text"], &[input, out])],
+        Recipe::PdfProtect(password) | Recipe::PdfUnlock(password) => {
+            let arguments = scratch.join("qpdf-arguments");
+            let mut at = OsString::from("@");
+            at.push(&arguments);
+            vec![
+                Step::QpdfArguments {
+                    to: arguments,
+                    password: password.clone(),
+                    protect: matches!(recipe, Recipe::PdfProtect(_)),
+                    input: input.into(),
+                    out: out.into(),
+                },
+                run("qpdf", [at]),
+            ]
+        }
         Recipe::Strip => match Media::of(input) {
             Media::Sound => {
                 vec![ffmpeg(input, &["-map", "0", "-map_metadata", "-1", "-map_chapters", "-1", "-c", "copy"], out)]
@@ -1042,6 +1082,19 @@ fn take(step: &Step, log: &Path, handle: &Handle) -> Result<(), String> {
             let text = std::fs::read_to_string(from).map_err(io)?;
             let rows = parse_table(&text, *delimiter);
             std::fs::write(to, if *json { table_json(&rows) } else { table_markdown(&rows) }).map_err(io)
+        }
+        Step::QpdfArguments { to, password, protect, input, out } => {
+            use std::os::unix::fs::OpenOptionsExt;
+            let (input, out) = (input.to_string_lossy(), out.to_string_lossy());
+            let Secret(password) = password;
+            // One argument to a line.
+            let lines = if *protect {
+                format!("--encrypt\n{password}\n{password}\n256\n--\n{input}\n{out}\n")
+            } else {
+                format!("--password={password}\n--decrypt\n{input}\n{out}\n")
+            };
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to).map_err(io)?;
+            file.write_all(lines.as_bytes()).map_err(io)
         }
         Step::ConcatList { inputs, to } => {
             let mut list = String::new();
@@ -1445,6 +1498,16 @@ mod tests {
             if caps.has("pdfseparate") || caps.has("qpdf") {
                 let split = finish(Recipe::PdfSplit, Naming::Folder("split"), &[&pdf[0]]);
                 assert_eq!(std::fs::read_dir(&split[0]).unwrap().count(), 2);
+            }
+            if caps.has("qpdf") {
+                let secret = || Secret("open sesame".into());
+                let locked = finish(Recipe::PdfProtect(secret()), Naming::Copy("protected", None), &[&pdf[0]]);
+                let asks = Command::new("qpdf").arg("--requires-password").arg(&locked[0]).status().unwrap();
+                assert_eq!(asks.code(), Some(0), "the copy opens without a password");
+                let open = finish(Recipe::PdfUnlock(secret()), Naming::Copy("unlocked", None), &[&locked[0]]);
+                let asks = Command::new("qpdf").arg("--requires-password").arg(&open[0]).status().unwrap();
+                assert_eq!(asks.code(), Some(2), "the copy still asks for a password");
+                assert_eq!(format!("{:?}", Recipe::PdfProtect(secret())), "PdfProtect(Secret)");
             }
             if caps.has("pdfunite") || caps.has("qpdf") {
                 let merged = finish(Recipe::PdfMerge, Naming::Copy("merged", None), &[&pdf[0], &pdf[0]]);

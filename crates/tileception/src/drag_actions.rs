@@ -553,6 +553,7 @@ fn describe(entry: &Entry, selection: &Selection) -> (String, String) {
     match &entry.status {
         Status::Ready => {
             let headline = match entry.key {
+                _ if entry.asks_first().is_some() => format!("Release: {}", entry.label),
                 _ if entry.makes => format!("Release to make {}", entry.outcome),
                 "path" if selection.count() > 1 => format!("Release to copy the paths of {}", selection.subject()),
                 "path" => format!("Release to copy the path of {}", selection.subject()),
@@ -564,7 +565,9 @@ fn describe(entry: &Entry, selection: &Selection) -> (String, String) {
                 }
                 _ => format!("Release: {}", entry.label),
             };
-            let detail = if entry.makes {
+            let detail = if let Some(first) = entry.asks_first() {
+                format!("{first}. Nothing is dropped. Esc for a normal drop.")
+            } else if entry.makes {
                 "Over a window, it is dropped there; otherwise it is saved beside the original. \
                  Esc for a normal drop."
                     .to_string()
