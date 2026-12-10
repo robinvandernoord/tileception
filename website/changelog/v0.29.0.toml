@@ -26,11 +26,11 @@ text = "Press Super+Shift+M to show the focused window, or the selected windows,
 
 [[fixes]]
 area = "windows"
-text = "A program that opens maximized because it remembers being maximized, such as Xviewer, now opens as a tile. Its own maximize button still does what Super+M does."
+text = "Apps that restore a maximized state on launch (such as Xviewer) now open as a tile instead; their maximize button still behaves like Super+M."
 
 [[fixes]]
 area = "windows"
-text = "When you close a window you zoomed to on its own, you go back to the view you had before, instead of zooming to the window that takes its place."
+text = "Closing a window you zoomed into now returns to your previous view instead of zooming to the replacement window."
 
 [[fixes]]
 area = "notifications"

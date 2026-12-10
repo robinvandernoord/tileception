@@ -95,9 +95,46 @@ pub struct Update {
     pub kind: Kind,
     /// Bytes still to download.
     pub size: u64,
+    /// Other packages updated alongside this one, such as plugins and libraries
+    /// in a uvenv tool's environment.
+    pub dependencies: Vec<Dependency>,
+}
+
+/// A package updated alongside the main update.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Dependency {
+    pub name: String,
+    /// Installed version, or `None` if newly installed.
+    pub old: Option<String>,
+    pub new: String,
 }
 
 impl Update {
+    /// True when only `dependencies` have updates, not the package itself.
+    pub fn only_dependencies(&self) -> bool {
+        !self.dependencies.is_empty() && self.old.as_deref() == Some(self.new.as_str())
+    }
+
+    /// Version string to display: `1.0 → 1.1`, or `1.0` when only dependencies
+    /// change.
+    pub fn versions(&self) -> String {
+        if self.only_dependencies() {
+            self.new.clone()
+        } else {
+            format!("{} \u{2192} {}", self.old.as_deref().unwrap_or("new"), self.new)
+        }
+    }
+
+    /// Summary of additional dependency updates (e.g. `+2 dependencies`), or
+    /// `None` if there are none.
+    pub fn along(&self) -> Option<String> {
+        match self.dependencies.len() {
+            0 => None,
+            1 => Some("+1 dependency".to_string()),
+            count => Some(format!("+{count} dependencies")),
+        }
+    }
+
     /// What a skip matches, independently of the version shown to people.
     pub fn skip_identity(&self) -> &str {
         if self.identity.is_empty() { &self.new } else { &self.identity }

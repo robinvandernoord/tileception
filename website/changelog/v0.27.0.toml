@@ -5,7 +5,7 @@ lede = "The lock screen and login screen can show digital rain, and one screen c
 [[features]]
 area = "lock"
 title = "The lock screen and login screen can show digital rain"
-text = "Set `backdrop = \"rain\"` under `[lock]` in `config.toml` to replace the dimmed wallpaper with tile glyphs falling in your accent colours. The clock is drawn in the rain, with the password card below it. Under the card, a strip shows notifications and the media player when there are any. A wrong password turns the rain the danger colour for a moment. With `animation_ms = 0`, the rain holds still. The login screen can have rain too, coloured from the selected person's accent: set `per_user.wallpaper_fallback` to `rain` in `greeter.toml`, and `per_user.wallpaper` to `false` so a shared wallpaper doesn't cover it."
+text = "Set `backdrop = \"rain\"` under `[lock]` in `config.toml` to replace the dimmed wallpaper with tile glyphs falling in your accent colours. The clock is drawn in the rain, with the password card below it. Under the card, a strip shows notifications and the media player when there are any. An incorrect password briefly flashes the rain in the danger colour. With `animation_ms = 0`, the rain stays still. The login screen also supports rain, tinted with the selected user's accent colour: set `per_user.wallpaper_fallback` to `rain` in `greeter.toml`, and `per_user.wallpaper` to `false` so a shared wallpaper doesn't cover it."
 
 [features.media]
 kind = "image"
@@ -46,12 +46,12 @@ text = "Two new commands for `[binds]` in `config.toml` let a wheel binding pres
 area = "tray"
 issue = 112
 title = "Scrolling over a tray icon reaches the app"
-text = "Scrolling up or down over a tray icon now sends the scroll to its app, so tray icons that react to the wheel work, such as Variety's for switching wallpapers. This also works in the list behind **...** when that list is short enough not to scroll itself."
+text = "Scrolling over a tray icon now forwards wheel events to the app (for example, switching wallpapers in Variety). This also works in the list behind **...** when that list is short enough not to scroll itself."
 
 [[features]]
 area = "split"
 title = "Floating windows can reach over the area beside them"
-text = "On a split screen, a floating window can now hang over the neighbouring area instead of being squeezed inside its own. It belongs to the area the pointer was in when you let go, and clicking it makes that area active. It stays where you put it when an area's width changes."
+text = "On a split screen, a floating window can now extend across neighbouring areas instead of being clipped to its own. It belongs to whichever area the pointer is in when you release it, and clicking it makes that area active. It stays where you put it when an area's width changes."
 
 [[features]]
 area = "greeter"
@@ -74,7 +74,7 @@ text = "When saved screen positions overlap or leave a gap, for example after ch
 
 [[fixes]]
 area = "apps"
-text = "With Steam installed, fullscreen programs started from the launcher no longer turn on game mode, because Tileception no longer takes the shell that starts them for Steam."
+text = "With Steam installed, fullscreen apps started from the launcher no longer trigger game mode, as Tileception no longer mistakes the wrapper shell for Steam."
 
 [[fixes]]
 area = "apps"
@@ -86,4 +86,4 @@ text = "The desktop keeps responding while a wallpaper loads, and reloading `con
 
 [[fixes]]
 area = "render"
-text = "A lock screen where nothing changes is no longer drawn again at every screen refresh."
+text = "An idle lock screen is no longer redrawn on every refresh."

@@ -52,6 +52,15 @@ remove_gnome_shell() {
     apt-mark showauto | xargs -r apt-mark manual >/dev/null
     apt_get purge gdm3 gnome-shell ubuntu-session gnome-initial-setup ubuntu-desktop-minimal \
         yaru-theme-gnome-shell 'gnome-shell-extension-*' || true
+    # Purge packages only GNOME's own session used, and Nautilus because Thunar
+    # from tileception-desktop is the file manager. Look up which are installed
+    # first, as the Mutter library names change with each Ubuntu release.
+    # Evolution Data Server stays because GNOME Calendar keeps its events there.
+    leftovers=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' mutter-common 'libmutter-*' \
+        'gir1.2-mutter-*' gnome-shell-common gnome-session-bin gnome-settings-daemon gnome-control-center \
+        nautilus 2>/dev/null | awk '$1 == "ii" { print $2 }')
+    # shellcheck disable=SC2086 # one package name per word
+    [ -z "$leftovers" ] || apt_get purge $leftovers || true
     # There is no GDM left to go back to.
     rm -f /etc/tileception/previous-display-manager
 }

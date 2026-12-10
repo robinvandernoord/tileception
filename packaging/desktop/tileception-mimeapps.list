@@ -5,7 +5,7 @@
 # default", ~/.config/mimeapps.list) come first. Browsers and mail are left to
 # whichever browser or mail app you make the default.
 [Default Applications]
-inode/directory=org.gnome.Nautilus.desktop;
+inode/directory=thunar.desktop;org.gnome.Nautilus.desktop;
 
 text/plain=org.gnome.TextEditor.desktop;
 text/markdown=org.gnome.TextEditor.desktop;

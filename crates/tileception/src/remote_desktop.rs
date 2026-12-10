@@ -49,16 +49,31 @@ pub struct Program {
     pub app_id: String,
     /// The executable, while the caller's process can be found.
     pub path: Option<PathBuf>,
+    /// Runs in a Flatpak or Snap sandbox, which gave it its app ID.
+    pub sandboxed: bool,
 }
 
 impl Program {
-    /// What to remember the program by: its app ID, or else its executable.
-    /// None when neither is known.
+    /// What to remember the program by. A sandboxed program by its app ID,
+    /// which the sandbox gives it. Any other program by its executable,
+    /// because xdg-desktop-portal takes such a program's app ID from how it
+    /// was started (the systemd scope it was started in), which changes with
+    /// the launcher, the shortcut or the autostart entry used. None when
+    /// neither is known.
     pub fn key(&self) -> Option<String> {
-        if !self.app_id.is_empty() {
-            return Some(self.app_id.clone());
+        self.keys().into_iter().next()
+    }
+
+    /// Every name the program may have been remembered by, [`Self::key`]
+    /// first. A program that is not sandboxed may have been remembered by an
+    /// app ID before, so that one counts too.
+    pub fn keys(&self) -> Vec<String> {
+        let app_id = (!self.app_id.is_empty()).then(|| self.app_id.clone());
+        if self.sandboxed {
+            return app_id.into_iter().collect();
         }
-        self.path.as_ref().and_then(|path| path.to_str()).map(str::to_owned)
+        let path = self.path.as_ref().and_then(|path| path.to_str()).map(str::to_owned);
+        path.into_iter().chain(app_id).collect()
     }
 }
 
@@ -146,13 +161,32 @@ pub(crate) fn caller(session: &str) -> Option<String> {
 /// from the same user. Its command line stays readable, so the executable is
 /// then found from the command it was started as. A program can start itself
 /// under another name, so this identifies, it does not authenticate.
-pub(crate) async fn program_path(connection: &zbus::Connection, session: &str) -> Option<PathBuf> {
+pub(crate) async fn program(connection: &zbus::Connection, session: &str, app_id: String) -> Program {
+    let pid = caller_pid(connection, session).await;
+    let path = pid.and_then(|pid| {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok().or_else(|| {
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            command_path(&cmdline, std::env::var_os("PATH").as_deref())
+        })
+    });
+    // Readable even for a program that is not dumpable.
+    let cgroup = pid.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok());
+    Program { app_id, path, sandboxed: cgroup.as_deref().is_some_and(sandboxed) }
+}
+
+async fn caller_pid(connection: &zbus::Connection, session: &str) -> Option<u32> {
     let name = zbus::names::BusName::try_from(caller(session)?).ok()?;
-    let pid = zbus::fdo::DBusProxy::new(connection).await.ok()?.get_connection_unix_process_id(name).await.ok()?;
-    std::fs::read_link(format!("/proc/{pid}/exe")).ok().or_else(|| {
-        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-        command_path(&cmdline, std::env::var_os("PATH").as_deref())
-    })
+    zbus::fdo::DBusProxy::new(connection).await.ok()?.get_connection_unix_process_id(name).await.ok()
+}
+
+/// Whether a process with this `/proc/<pid>/cgroup` runs in a Flatpak or Snap
+/// sandbox: their scopes are `app-flatpak-<app ID>-<n>.scope` and
+/// `snap.<name>.<app>-<id>.scope`.
+fn sandboxed(cgroup: &str) -> bool {
+    cgroup
+        .lines()
+        .flat_map(|line| line.rsplit('/'))
+        .any(|unit| unit.starts_with("app-flatpak-") || (unit.starts_with("snap.") && unit.ends_with(".scope")))
 }
 
 /// The executable a command line was started as: its first word when that is
@@ -242,7 +276,7 @@ impl RemoteDesktop {
         #[zbus(object_server)] server: &ObjectServer,
     ) -> (u32, Results) {
         let path = session_handle.to_string();
-        let program = Program { app_id, path: program_path(connection, &path).await };
+        let program = program(connection, &path, app_id).await;
         let session = Session { program, types: KEYBOARD, persist: 0, restored: false, typing: false };
         self.shared.sessions().insert(path.clone(), session);
         let served = PortalSession { path: path.clone(), shared: self.shared.clone() };
@@ -498,9 +532,12 @@ impl Tileception {
             return;
         }
         let key = program.key();
-        if let Some(key) = &key
-            && self.typing.always().contains(key)
-        {
+        let keys = program.keys();
+        if self.typing.always().iter().any(|always| keys.contains(always)) {
+            // Under the name it is known by now, if it was allowed under another.
+            if let Some(key) = &key {
+                self.typing.allow_always(key.clone());
+            }
             let _ = reply.try_send(if persist > 0 { Answer::Remember } else { Answer::Allow });
             return;
         }
@@ -667,13 +704,37 @@ mod tests {
 
     #[test]
     fn programs_are_known_by_app_id_or_path() {
-        let keepassxc = Program { app_id: String::new(), path: Some("/usr/bin/keepassxc".into()) };
+        let keepassxc = Program { app_id: String::new(), path: Some("/usr/bin/keepassxc".into()), sandboxed: false };
         assert_eq!(keepassxc.key().as_deref(), Some("/usr/bin/keepassxc"));
-        let flatpak = Program { app_id: "org.keepassxc.KeePassXC".into(), path: Some("/app/bin/keepassxc".into()) };
+        let flatpak = Program {
+            app_id: "org.keepassxc.KeePassXC".into(),
+            path: Some("/app/bin/keepassxc".into()),
+            sandboxed: true,
+        };
         assert_eq!(flatpak.key().as_deref(), Some("org.keepassxc.KeePassXC"));
-        assert_eq!(Program { app_id: String::new(), path: None }.key(), None);
+        assert_eq!(flatpak.keys(), ["org.keepassxc.KeePassXC"]);
+        assert_eq!(Program { app_id: String::new(), path: None, sandboxed: false }.key(), None);
+        // Started from a scope, so with an app ID that depends on how.
+        let scoped = Program { app_id: "sleep".into(), path: Some("/usr/bin/keepassxc".into()), sandboxed: false };
+        assert_eq!(scoped.key().as_deref(), Some("/usr/bin/keepassxc"));
+        assert_eq!(scoped.keys(), ["/usr/bin/keepassxc", "sleep"]);
+        let unknown = Program { app_id: "org.chromium.Chromium".into(), path: None, sandboxed: false };
+        assert_eq!(unknown.key().as_deref(), Some("org.chromium.Chromium"));
         let file: AlwaysFile = toml::from_str("always = [\"/usr/bin/keepassxc\"]").unwrap();
         assert_eq!(file.always, ["/usr/bin/keepassxc"]);
+    }
+
+    #[test]
+    fn sandboxes_are_found_from_the_cgroup() {
+        let flatpak = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.keepassxc.KeePassXC-4242.scope\n";
+        assert!(sandboxed(flatpak));
+        assert!(sandboxed(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/snap.keepassxc.keepassxc-1a2b.scope\n"
+        ));
+        let scoped = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-tileception-sleep-1x6.scope\n";
+        assert!(!sandboxed(scoped));
+        assert!(!sandboxed("0::/user.slice/user-1000.slice/session-3.scope\n"));
+        assert!(!sandboxed(""));
     }
 
     #[test]

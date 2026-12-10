@@ -97,9 +97,10 @@ of every area: recalling it restores each area that has a view saved there.
 
 ## Minimap
 
-The minimap in the bar is a small outline of the whole layout, with the part on
-screen outlined. Hover it to open a larger map, or click it to keep the map open
-until you click it again, click elsewhere or press **Escape**. On the map:
+The minimap in the bar shows a small overview of the full layout with the
+current viewport highlighted. Hover over it to open a larger map, or click it to
+pin the map open until you click it again, click elsewhere, or press **Escape**.
+On the map:
 
 - Click a window to zoom to it.
 - Drag to pan to another part of the layout at the current zoom level.
@@ -932,13 +933,13 @@ everything else asks for an administrator. To change who may do what, add a
 polkit rule for `org.tileception.updates.refresh` or
 `org.tileception.updates.change`.
 
-Tileception is the session's polkit agent, so the same prompt answers other
-programs that ask polkit for an administrator, such as `pkexec`. The password
-goes to polkit's own checker and nowhere else. To use another agent, set
-`[shell] polkit = "none"` and start that agent yourself.
+Tileception acts as the session's polkit agent, so the same prompt handles
+authentication requests from other programs such as `pkexec`. The password is sent
+directly to polkit. To use a different agent, set `[shell] polkit = "none"` and
+start that agent yourself.
 
-Where polkit or an agent is missing, the helper runs through `sudo` instead,
-and Tileception's prompt passes what you type to `sudo` for that one task.
+If polkit or an agent is unavailable, the helper falls back to `sudo`, and
+Tileception passes your password to `sudo` for that command.
 
 Flatpaks of your own installation and uvenv tools are updated as you,
 without the helper.

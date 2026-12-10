@@ -20,6 +20,7 @@ xwayland                # X11 programs
 dbus-bin                # dbus-update-activation-environment at session start
 openssh-client          # session SSH agent, shared by graphical applications
 dbus-daemon             # the notification service's tests run a private bus
+fonts-dejavu-core       # a font for drawing text; the text tests shape real text
 xdg-desktop-portal-wlr  # screen sharing and screenshots for apps (tileception-portals.conf)
 xdg-desktop-portal-gtk  # file pickers and other portals (the portal config's default)
 xdg-utils               # xdg-open and xdg-settings: default apps and screenshot actions

@@ -54,7 +54,9 @@ pub fn program(agent: &Agent, report: &dyn Fn(&str)) -> Result<Program, String> 
             env: env.clone(),
         }),
         Launch::Binary { archive, sha256, cmd, args, env } => {
-            let dir = crate::data_dir().join("agents").join(safe(&agent.agent_id)).join(safe(&agent.version));
+            let dir = kept_dir(&agents_dir(), &agent.agent_id)
+                .ok_or_else(|| format!("invalid agent ID from registry: {}", agent.agent_id))?
+                .join(safe(&agent.version));
             let command = inside(&dir, cmd)?;
             if !command.is_file() {
                 report(&format!("Downloading {} {}\u{2026}", agent.name, agent.version));
@@ -73,7 +75,45 @@ pub fn program(agent: &Agent, report: &dyn Fn(&str)) -> Result<Program, String> 
 /// one folder `program` left with the program in it.
 pub fn kept_version(agent: &Agent) -> Option<String> {
     let Launch::Binary { cmd, .. } = &agent.launch else { return None };
-    kept_in(&crate::data_dir().join("agents").join(safe(&agent.agent_id)), cmd)
+    kept_in(&kept_dir(&agents_dir(), &agent.agent_id)?, cmd)
+}
+
+/// Removes all Tileception-downloaded versions of `agent`.
+///
+/// Only removes the agent's own subdirectory under the managed agents directory;
+/// externally installed agents are left untouched.
+pub fn uninstall(agent: &Agent) -> Result<(), String> {
+    if !matches!(agent.launch, Launch::Binary { .. }) {
+        return Err(format!("{} is not a managed installation", agent.name));
+    }
+    remove_kept(&agents_dir(), &agent.agent_id)
+}
+
+/// Root directory for Tileception-downloaded agents (one subdirectory per agent).
+fn agents_dir() -> PathBuf {
+    crate::data_dir().join("agents")
+}
+
+/// Returns the agent's managed subdirectory directly under `agents`, rejecting
+/// empty or traversal-only names.
+fn kept_dir(agents: &Path, agent_id: &str) -> Option<PathBuf> {
+    let name = safe(agent_id);
+    let mut components = Path::new(&name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(name)), None) => Some(agents.join(name)),
+        _ => None,
+    }
+}
+
+/// Removes an agent's directory under `agents`, refusing symlinks.
+fn remove_kept(agents: &Path, agent_id: &str) -> Result<(), String> {
+    let dir = kept_dir(agents, agent_id).ok_or_else(|| format!("invalid agent directory {agent_id:?}"))?;
+    match std::fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", dir.display())),
+        Ok(metadata) if !metadata.is_dir() => Err(format!("{} is not a managed agent directory", dir.display())),
+        Ok(_) => std::fs::remove_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display())),
+    }
 }
 
 fn kept_in(dir: &Path, cmd: &str) -> Option<String> {
@@ -233,6 +273,42 @@ mod tests {
         std::fs::write(agent.join("1.0/goose"), "").expect("program");
         assert_eq!(kept_in(&agent, "./goose").as_deref(), Some("1.0"));
         let _ = std::fs::remove_dir_all(agent);
+    }
+
+    #[test]
+    fn agent_folders_stay_inside() {
+        let agents = Path::new("/data/agents");
+        assert_eq!(kept_dir(agents, "goose"), Some(PathBuf::from("/data/agents/goose")));
+        assert_eq!(kept_dir(agents, "../../etc"), Some(PathBuf::from("/data/agents/.._.._etc")));
+        assert_eq!(kept_dir(agents, "/etc"), Some(PathBuf::from("/data/agents/_etc")));
+        for agent_id in ["", ".", ".."] {
+            assert_eq!(kept_dir(agents, agent_id), None, "{agent_id:?}");
+        }
+    }
+
+    #[test]
+    fn uninstalls_only_the_agents_folder() {
+        let root = std::env::temp_dir().join(format!("tileception-acp-uninstall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let agents = root.join("agents");
+        std::fs::create_dir_all(agents.join("goose/1.0")).expect("version dir");
+        std::fs::write(agents.join("goose/1.0/goose"), "").expect("program");
+        std::fs::create_dir_all(agents.join("kilo/2.0")).expect("other agent");
+        std::fs::write(root.join("keep"), "").expect("beside");
+        // Neither the agents folder nor what is beside it.
+        for agent_id in ["", ".", ".."] {
+            assert!(remove_kept(&agents, agent_id).is_err(), "{agent_id:?}");
+        }
+        // A link in an agent's place is not followed.
+        std::os::unix::fs::symlink(&root, agents.join("linked")).expect("link");
+        assert!(remove_kept(&agents, "linked").is_err());
+        assert!(root.join("keep").is_file());
+        assert_eq!(remove_kept(&agents, "goose"), Ok(()));
+        assert!(!agents.join("goose").exists());
+        assert!(agents.join("kilo/2.0").is_dir() && root.join("keep").is_file());
+        // Already gone is fine.
+        assert_eq!(remove_kept(&agents, "goose"), Ok(()));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

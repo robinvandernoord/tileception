@@ -35,12 +35,14 @@ if [ "$mode" = list ]; then
 fi
 
 # With other architectures added (cross builds), a package can be installed
-# once per architecture; only this machine's own copy counts.
+# once per architecture; only this machine's own copy counts. A held
+# package ("hold ok installed") is installed too: asking apt for it again
+# would try to upgrade it past the hold.
 native=$(dpkg --print-architecture)
 missing=""
 for p in $(packages); do
     if ! dpkg-query -W -f='${Status} ${Architecture}\n' "$p" 2>/dev/null \
-        | grep -qxE "install ok installed ($native|all)"; then
+        | grep -qxE "(install|hold) ok installed ($native|all)"; then
         missing="$missing $p"
     fi
 done

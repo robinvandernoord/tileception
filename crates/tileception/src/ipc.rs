@@ -266,12 +266,14 @@ pub fn client(args: &[String]) -> std::io::Result<()> {
 /// set up a different command than the one typed: refuse it here, where
 /// the arguments are still whole.
 fn unsendable(args: &[String]) -> Option<String> {
-    if args.first().map(String::as_str) != Some("plugin") || args.get(1).map(String::as_str) != Some("add") {
+    let noun = args.first().filter(|noun| matches!(noun.as_str(), "plugin" | "plugins"))?;
+    let word = args.get(1)?;
+    if crate::plugins::Verb::parse(word) != Some(crate::plugins::Verb::Add) {
         return None;
     }
     let argument = args[2..].iter().find(|argument| argument.is_empty() || argument.contains(char::is_whitespace))?;
     Some(format!(
-        "plugin add cannot pass the argument {argument:?}: an argument that is empty or contains spaces \
+        "{noun} {word} cannot pass the argument {argument:?}: an argument that is empty or contains spaces \
          would be split; edit config.toml instead"
     ))
 }
@@ -307,6 +309,10 @@ mod tests {
         assert!(unsendable(&words(&["plugin", "add", "--id", "", "/bin/true"])).is_some());
         assert!(unsendable(&words(&["plugin", "add", "tool", "a\tb"])).is_some());
         assert_eq!(unsendable(&words(&["plugin", "add", "python3", "/tmp/weather.py"])), None);
+        // Works for every `add` alias under both `plugin` and `plugins`.
+        let error = unsendable(&words(&["plugins", "install", "tool", "a b"])).unwrap();
+        assert!(error.starts_with("plugins install cannot pass"), "{error}");
+        assert_eq!(unsendable(&words(&["plugin", "list", "a b"])), None);
         // Other commands join their words on purpose: `msg type "two words"`.
         assert_eq!(unsendable(&words(&["type", "two words"])), None);
     }

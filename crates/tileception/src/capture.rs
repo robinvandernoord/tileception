@@ -392,9 +392,9 @@ impl Tileception {
         if !self.is_active_output() {
             return Vec::new();
         }
-        let mut cursor = self.capture_cursor.take().unwrap_or_else(|| crate::cursor::Cursor::load(self.scale));
-        let elements = self.cursor_elements(renderer, &mut cursor);
-        self.capture_cursor = Some(cursor);
+        let mut cursors = std::mem::take(&mut self.capture_cursors);
+        let elements = self.cursor_elements(renderer, &mut cursors);
+        self.capture_cursors = cursors;
         elements
     }
 

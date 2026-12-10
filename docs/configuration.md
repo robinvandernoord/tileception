@@ -97,6 +97,13 @@ Set `theme.colour_scheme` to `"dark"` or `"light"` to tell applications which
 appearance you prefer, or `"default"` for no preference. The compositor's own
 colours are controlled by the other theme settings.
 
+In a Tileception session, GTK3 apps such as Thunar follow `theme.colour_scheme`
+through the GTK theme name. `"dark"` switches `Adwaita` to `Adwaita-dark` (from
+`gnome-themes-extra`) and themes such as `Yaru-blue` to `Yaru-blue-dark`, if
+the dark variant is installed. Themes without one stay as they are. Because the
+GTK theme is an account setting, Tileception restores the previous theme when
+you choose `"default"` or log out.
+
 Set `theme.frost = true` for frosted panels: the bar, launcher, notifications,
 power menu, cards and lock screen turn translucent and blur what is behind
 them. Windows stay solid. The login screen has its own `[theme]` in
@@ -170,7 +177,8 @@ This overrides the output settings for that instance.
 
 ## Display modes, rotation and arrangement
 
-Configure each monitor by its connector name from `tileception msg outputs`:
+Configure each monitor by its connector name or monitor identity from
+`tileception msg outputs` (see [Per-monitor settings](#per-monitor-settings)):
 
 ```toml
 [outputs."DP-2"]
@@ -202,6 +210,55 @@ restore the previous configuration. An expired preview or a failed save also
 restores the previous runtime state. Reloading configuration or changing the
 connected monitor set invalidates a pending preview. Nested mode explicitly
 rejects mode, rotation and enable/disable changes it cannot support.
+
+### Per-monitor settings
+
+A connector entry such as `[outputs."DP-1"]` applies to whatever is plugged
+into that port. To match a specific monitor on any port, use the quoted
+identity from `tileception msg outputs`:
+
+```text
+DP-1 active 3840x2160 at 0,0 scale 2 monitor "DEL DELL U2720Q 8XYZ123"
+eDP-1 1920x1200 at 1920,0 scale 1.25 monitor "BOE 0x0BCA"
+```
+
+```toml
+# Matches this monitor on any port.
+[outputs."DEL DELL U2720Q 8XYZ123"]
+scale = 2
+position = [0, 0]
+
+# Fallback for any other display plugged into DP-1 (e.g. a projector).
+[outputs."DP-1"]
+scale = 1
+```
+
+An identity is `<make> <model>[ <serial>]`, parsed from the monitor's EDID.
+The make is the three-letter PNP manufacturer ID (`DEL`, `GSM`, `SAM`), not
+the full vendor name used by sway or niri; copy the identity from
+`tileception msg outputs`. The model is the EDID display name, or the hex
+product code (such as `0x0BCA`) if absent. The serial is the EDID serial
+string, or the hex numeric serial (such as `0x0000ABCD`), and is omitted if
+the monitor reports neither.
+
+Tileception picks the first matching entry in order: monitor identity,
+connector name, then `[outputs."*"]`. Entries do not merge, so a monitor entry
+without `scale` uses automatic scaling even if the connector entry or `"*"`
+sets one.
+
+If two connected monitors share an identity (such as identical models without
+serial numbers), Tileception ignores it and both fall back to connector
+entries until one is unplugged.
+
+In **Settings > Displays**, a connected monitor with a unique identity has a
+**Settings apply to** selector to switch between **This monitor: `<identity>`**
+and **Any monitor on `<port>`**. The selector is hidden while the monitor
+already has both an identity entry and a connector entry. When a port's active monitor has its own entry,
+the port row is labelled **For other monitors**.
+
+`mirror` and `[touchscreens.*].output` also accept monitor identities. If a
+monitor disconnects while another stays active, its windows return to it when
+it reconnects on any port, rather than to a different monitor on the old port.
 
 ### Full-edge pointer crossing
 
@@ -252,8 +309,8 @@ screen is connected.
 
 ### Touchscreen mapping
 
-Map an exact touchscreen device name from **Settings > Displays** to an output
-connector from `tileception msg outputs`:
+Map an exact touchscreen device name from **Settings > Displays** to a connector
+name or monitor identity from `tileception msg outputs`:
 
 ```toml
 [touchscreens."Example touchscreen"]
@@ -278,8 +335,8 @@ split = 2
 ```
 
 `split` takes a number of equal areas, from 1 to 8, or their relative widths,
-such as `split = [0.6, 0.4]` or `split = [2, 1]`. Use the connector name from
-`tileception msg outputs`; `"*"` cannot be split. Areas are named from the
+such as `split = [0.6, 0.4]` or `split = [2, 1]`. Use the connector name or
+monitor identity from `tileception msg outputs`; `"*"` cannot be split. Areas are named from the
 left, such as `DP-2.1` and `DP-2.2`, in `tileception msg outputs`,
 `focus-output` and `move-output`.
 
@@ -357,6 +414,18 @@ bottom, above the bar, and bar menus and previews open upwards. Use `"top"` to
 restore the default.
 External bars such as Waybar use their own position settings.
 
+While one window fills the screen (Super+M, or zoomed in on a single window),
+the built-in bar folds to a thin line along its edge and slides open when the
+pointer touches that edge. To keep it from folding:
+
+```toml
+[shell]
+bar_autohide = false
+```
+
+The bar then stays fully shown and keeps its space. Fullscreen windows (Super+F)
+still cover it.
+
 The built-in bar shows a small minimap of the whole layout next to the back and
 forward buttons; [Using Tileception](usage.md#minimap) describes it. To hide it:
 
@@ -374,10 +443,11 @@ has the same switch on its Network page. To hide it:
 bar_network = false
 ```
 
-Tileception answers polkit when a program needs an administrator's password,
-as installing updates does ([Using Tileception](usage.md#administrator-rights)).
-`shell.polkit` accepts only `"builtin"` or `"none"`; with `"none"`, start
-another polkit agent through autostart.
+Tileception acts as the polkit agent when a program requests administrator
+privileges, such as installing updates
+([Using Tileception](usage.md#administrator-rights)). `shell.polkit` accepts
+only `"builtin"` or `"none"`; with `"none"`, start another polkit agent through
+autostart.
 
 `shell.media` accepts only `"builtin"` or `"none"`. To replace the media controls,
 set it to `"none"` and bind volume, brightness and playback keys to your own
@@ -679,12 +749,12 @@ Set `disable_on_external_mouse = true` to turn the touchpad off while an
 external mouse is plugged in; it comes back when the mouse is unplugged.
 
 `speed` accepts values from -1 to 1; positive values make the pointer faster.
-`swipe_distance` is the distance in pixels before a swipe binding runs and must
-be greater than zero. Swipes and pinches that move around move the view with
-your fingers, and letting go early cancels them. Swipes bound to `resize` drag
-the divider as far as your fingers go, whatever amount the binding gives; the
-amount only says which way. Set `follow_fingers = false` to have all of them
-run all at once instead, a resize then moving the divider by its amount.
+`swipe_distance` is the distance in pixels before a swipe binding triggers and
+must be greater than zero. Navigation swipes and pinches track your fingers live
+and cancel if released early. Swipes bound to `resize` drag the divider in step
+with your fingers, using the binding's amount only for direction. Set
+`follow_fingers = false` to trigger gestures all at once instead, with `resize`
+moving the divider by the configured amount.
 
 For physical clicks, set `click_method = "areas"` to use button areas, or
 `click_method = "clickfinger"` to choose the button by finger count. Leaving it

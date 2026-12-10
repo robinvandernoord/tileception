@@ -18,18 +18,40 @@ pub struct Toplevels {
     pub state: ForeignToplevelListState,
     /// Each listed window's handle, with the title and app id last sent.
     listed: HashMap<WindowId, (ForeignToplevelHandle, String, String)>,
+    /// Set when windows open, close, move across outputs, or change title/app ID,
+    /// so the foreign toplevel list is refreshed only on frames after a change.
+    dirty: bool,
 }
 
 impl Toplevels {
     pub fn new(display: &smithay::reexports::wayland_server::DisplayHandle) -> Self {
-        Self { state: ForeignToplevelListState::new::<Tileception>(display), listed: HashMap::new() }
+        Self { state: ForeignToplevelListState::new::<Tileception>(display), listed: HashMap::new(), dirty: true }
+    }
+
+    /// Schedules a foreign toplevel list refresh after the next frame.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Returns and clears the dirty flag.
+    fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
     }
 }
 
 impl Tileception {
-    /// Brings the list in line with the windows, once per frame: new windows
-    /// appear, renamed ones update and closed ones go.
+    /// Marks the foreign toplevel list dirty so it refreshes after the next frame.
+    /// Call whenever a window opens, closes, changes output visibility, or updates
+    /// its title or app ID.
+    pub fn mark_toplevels_dirty(&mut self) {
+        self.toplevels.mark_dirty();
+    }
+
+    /// Syncs the foreign toplevel list with current windows when marked dirty.
     pub fn update_toplevels(&mut self) {
+        if !self.toplevels.take_dirty() {
+            return;
+        }
         // Minimized windows are still open, so they stay listed.
         let open: std::collections::HashSet<_> =
             self.windows.keys().copied().filter(|window_id| self.output_for_window(*window_id).is_some()).collect();
@@ -91,3 +113,22 @@ impl ForeignToplevelListHandler for Tileception {
 }
 
 delegate_foreign_toplevel_list!(Tileception);
+
+#[cfg(test)]
+mod tests {
+    use smithay::reexports::wayland_server::Display;
+
+    use super::*;
+
+    #[test]
+    fn the_list_is_built_once_then_only_when_asked() {
+        let display = Display::<Tileception>::new().expect("a Wayland display");
+        let mut toplevels = Toplevels::new(&display.handle());
+        assert!(toplevels.take_dirty(), "the first frame builds the list");
+        assert!(!toplevels.take_dirty(), "later frames leave it alone");
+        toplevels.mark_dirty();
+        toplevels.mark_dirty();
+        assert!(toplevels.take_dirty());
+        assert!(!toplevels.take_dirty());
+    }
+}
