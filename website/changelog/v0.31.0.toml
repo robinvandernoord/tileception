@@ -1,0 +1,60 @@
+version = "0.31.0"
+date = 2026-12-10
+lede = "Display settings can now be saved per monitor instead of per port, so they apply wherever you plug it in. GTK3 apps like Thunar also switch to dark mode with the desktop."
+
+[[features]]
+area = "outputs"
+issue = 140
+title = "Per-monitor display settings"
+text = "An `[outputs]` entry can now match a monitor identity instead of a port, such as `[outputs.\"DEL DELL U2720Q 8XYZ123\"]` (run `tileception msg outputs` to list them). Tileception picks the first matching entry in order: monitor identity, port name, then `\"*\"`, without merging entries. In **Settings > Displays**, **Settings apply to** switches a display's settings between the monitor and its port. Reconnecting a monitor on any port restores its windows."
+
+[features.media]
+kind = "image"
+src = "displays-after.jpg"
+alt = "Settings > Displays with the Settings apply to menu open, offering Any monitor on headless and This monitor: DEL DELL U2720Q 8XYZ123"
+caption = "**Settings apply to** in **Settings > Displays**, switching between the port (`headless`) and the connected monitor."
+
+[[features]]
+area = "desktop"
+title = "GTK3 apps switch to dark mode"
+text = "With `theme.colour_scheme = \"dark\"`, GTK3 apps like Thunar switch to the dark variant of their theme (such as `Adwaita-dark` or `Yaru-blue-dark`) when installed. Tileception restores your previous GTK theme when you switch back to `\"default\"` or log out."
+
+[[features]]
+area = "desktop"
+issue = 118
+title = "Thunar is now the file manager on the ISO"
+text = "The ISO and `tileception-desktop` now ship Thunar instead of Nautilus, which pulls in GNOME Shell and GNOME's login screen on Ubuntu 26.04. Folders open in Thunar, or fall back to Nautilus if only Nautilus is installed."
+
+[[features]]
+area = "bar"
+title = "Keep the built-in bar visible with maximized windows"
+text = "When a single window fills the screen (Super+M or zoomed in), the built-in bar normally collapses to a thin line and slides out when the pointer hits the edge. Turn off **Auto-hide bar** in Settings, or set `bar_autohide = false` under `[shell]`, to keep it visible. Fullscreen windows (Super+F) still cover it."
+
+[features.media]
+kind = "compare"
+before = "bar-before.jpg"
+after = "bar-after.jpg"
+alt = "A maximized browser window with bar_autohide = false in config.toml"
+caption = "A maximized window with `bar_autohide = false`. In 0.30.0 the bar still collapses; in 0.31.0 it stays visible."
+
+[[features]]
+area = "memory"
+issue = 161
+title = "Keep the desktop responsive under memory pressure"
+text = "The login session now protects up to 256 MB of its memory from being swapped out, so the compositor stays responsive when RAM runs low. Apps launched through Tileception run in their own systemd scopes without this protection, and keep their desktop entry's app ID so the desktop portal still recognises them. This takes effect on your next login."
+
+[[fixes]]
+area = "portal"
+text = "Auto-type approvals for a script (such as a Python program) now apply only to that script, so other scripts run by the same interpreter still prompt for permission. Apps outside Flatpak and Snap approved with **Always** in 0.30.0 or earlier will ask once more."
+
+[[fixes]]
+area = "bar"
+text = "The bar's calendar, network and updates cards now open and close at tooltip speed instead of using the window animation duration."
+
+[[fixes]]
+area = "notifications"
+text = "Closed notifications in the history no longer show action buttons, since apps do not respond to them after dismissal."
+
+[[fixes]]
+area = "cursor"
+text = "Moving the pointer between screens with different scales no longer reloads the cursor theme on every crossing."
