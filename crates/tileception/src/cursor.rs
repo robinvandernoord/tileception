@@ -135,6 +135,18 @@ fn frame_at(frames: &Frames, elapsed: Duration) -> (Frame, Option<Duration>) {
     (first.0.clone(), Some(Duration::from_millis(u64::from(first.1))))
 }
 
+/// A cursor for each output scale in use, loaded the first time a screen of
+/// that scale draws the pointer. Moving between screens of different scales
+/// then keeps the theme and the named shapes already read.
+#[derive(Default)]
+pub struct Cursors(HashMap<u64, Cursor>);
+
+impl Cursors {
+    pub fn for_scale(&mut self, scale: f64) -> &mut Cursor {
+        self.0.entry(scale.to_bits()).or_insert_with(|| Cursor::load(scale))
+    }
+}
+
 /// The first of `names` the theme has: every frame at the image size closest
 /// to `size`.
 fn load_theme(name: &str, size: u32, names: &[&str]) -> Option<Frames> {
@@ -197,5 +209,18 @@ mod tests {
         assert_eq!(shown(130), (1, Some(50)));
         // A still shape asks for no further frames.
         assert_eq!(frame_at(&frames(&[0]), Duration::from_secs(5)).1, None);
+    }
+
+    #[test]
+    fn each_scale_loads_its_cursor_once() {
+        let mut cursors = Cursors::default();
+        let first = cursors.for_scale(1.0).started;
+        let (scale, size) = (cursors.for_scale(2.0).scale, cursors.for_scale(2.0).size);
+        assert_eq!(scale, 2.0);
+        assert!(size >= cursors.for_scale(1.0).size);
+        // Back on the first screen: the cursor loaded for it, not a new one.
+        assert_eq!(cursors.for_scale(1.0).started, first);
+        assert_eq!(cursors.for_scale(1.0).scale, 1.0);
+        assert_eq!(cursors.0.len(), 2);
     }
 }

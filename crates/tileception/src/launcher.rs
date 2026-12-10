@@ -181,6 +181,8 @@ pub enum Paste {
     Shot,
     /// The time typed in the notification mode menu.
     NotificationMode,
+    /// Active greeter/lock-screen input field (`true` for username, `false` for password).
+    Greeter(bool),
 }
 
 /// One row of results.
@@ -223,6 +225,9 @@ enum Entry {
     /// Something the update manager can do, under `up`.
     Update(UpdateRow),
 }
+
+/// Subtitle shown on plugin rows while an install/update task is running.
+const FINISH_NOTIFICATION: &str = "You'll get a notification when it finishes";
 
 /// What `plugins` and its words offer for installed plugins.
 #[derive(Debug, Clone, PartialEq)]
@@ -778,6 +783,12 @@ impl Tileception {
                 self.schedule_render();
                 return;
             }
+            (Paste::Greeter(name), Clip::Text(mut text)) => {
+                self.greeter_insert_paste(name, &text);
+                zeroize::Zeroize::zeroize(&mut text);
+                self.schedule_render();
+                return;
+            }
             other => other,
         };
         match (target, clip) {
@@ -1028,18 +1039,17 @@ impl Tileception {
         if let Some(rows) = self.manage_rows(text) {
             return rows;
         }
-        if text == "plugins" {
+        if text == "plugins" || text == "plugin" {
             let Some(plugins) = &self.plugins else {
                 return Vec::new();
             };
             let installed = &self.installer.record.plugins;
             // What the installer does now, so a long install is not a mystery.
-            let busy = self.installer.busy.as_ref().map(|busy| {
-                Entry::Manage(Manage::Note(
-                    format!("{busy}\u{2026}"),
-                    "Wait for it to finish; you'll get a notification when it's done".into(),
-                ))
-            });
+            let busy = self
+                .installer
+                .busy
+                .as_ref()
+                .map(|busy| Entry::Manage(Manage::Note(format!("{busy}\u{2026}"), FINISH_NOTIFICATION.into())));
             let manage = std::iter::once(Manage::Add)
                 .chain(installed.keys().map(|plugin_id| Manage::Configure(plugin_id.clone())))
                 .chain((!installed.is_empty()).then_some(Manage::Update(None)));
@@ -1294,6 +1304,7 @@ impl Tileception {
             | Paste::Prompt(..)
             | Paste::Network
             | Paste::NotificationMode
+            | Paste::Greeter(_)
             | Paste::Shot => false,
         };
         if let Some(clip) = owned.as_ref().filter(|clip| !matches!(clip, Clip::Remote(_))) {
@@ -1540,10 +1551,10 @@ impl Tileception {
         }
     }
 
-    /// `plugins add`, `plugins configure`, `plugins update` and `plugins
-    /// remove`, each with what follows it.
+    /// Builds launcher rows for `plugins` / `plugin` management subcommands and their aliases.
     fn manage_rows(&self, text: &str) -> Option<Vec<Entry>> {
-        let rest = text.strip_prefix("plugins ")?.trim_start();
+        use crate::plugins::Verb;
+        let rest = text.strip_prefix("plugins ").or_else(|| text.strip_prefix("plugin "))?.trim_start();
         let (verb, argument) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         let argument = argument.trim();
         let installed = |make: fn(String) -> Manage| -> Vec<Entry> {
@@ -1555,18 +1566,18 @@ impl Tileception {
                 .map(|plugin_id| Entry::Manage(make(plugin_id.clone())))
                 .collect()
         };
-        let rows = match verb {
-            "add" if argument.is_empty() => vec![Entry::Manage(Manage::Add)],
-            "add" => vec![Entry::Manage(Manage::Source(argument.to_string()))],
-            "list" => self.installed_rows(),
-            "configure" => installed(Manage::Configure),
-            "update" => {
+        let rows = match Verb::parse(verb)? {
+            Verb::Add if argument.is_empty() => vec![Entry::Manage(Manage::Add)],
+            Verb::Add => vec![Entry::Manage(Manage::Source(argument.to_string()))],
+            Verb::List => self.installed_rows(),
+            Verb::Configure => installed(Manage::Configure),
+            Verb::Update => {
                 let all = (argument.is_empty() && !self.installer.record.plugins.is_empty())
                     .then_some(Entry::Manage(Manage::Update(None)));
                 all.into_iter().chain(installed(|plugin_id| Manage::Update(Some(plugin_id)))).collect()
             }
-            "remove" => installed(Manage::Remove),
-            _ => return None,
+            Verb::Remove => installed(Manage::Remove),
+            Verb::Reload => return None,
         };
         if !rows.is_empty() {
             return Some(rows);
@@ -1578,7 +1589,7 @@ impl Tileception {
         } else {
             let ids: Vec<&str> = self.installer.record.plugins.keys().map(String::as_str).collect();
             Entry::Manage(Manage::Note(
-                format!("No installed plugin starts with {argument}"),
+                format!("No installed plugin ID starts with \"{argument}\""),
                 format!("Installed: {}", ids.join(", ")),
             ))
         }])
@@ -1596,14 +1607,8 @@ impl Tileception {
     /// Why there is nothing to configure, update or remove.
     fn nothing_installed(&self) -> Entry {
         let (title, detail) = match &self.installer.busy {
-            Some(busy) => (
-                "No plugin is installed yet".into(),
-                format!("{busy}\u{2026} You'll get a notification when it finishes"),
-            ),
-            None => (
-                "No plugins were installed from a repository".into(),
-                "Type plugins add owner/repo to install one".into(),
-            ),
+            Some(busy) => (format!("{busy}\u{2026}"), FINISH_NOTIFICATION.into()),
+            None => ("No plugins installed from GitHub".into(), "Type plugins add owner/repo to install one".into()),
         };
         Entry::Manage(Manage::Note(title, detail))
     }
@@ -1680,23 +1685,17 @@ impl Tileception {
         let source_of =
             |plugin_id: &str| installer.record.plugins.get(plugin_id).map(|installed| installed.source.clone());
         match manage {
-            Manage::Add => (
-                glyph::PLUS,
-                "Add a plugin from GitHub".into(),
-                "Type plugins add owner/repo, such as robinvandernoord/tileception-2fas".into(),
-            ),
+            Manage::Add => (glyph::PLUS, "Add a plugin from GitHub".into(), "Type plugins add owner/repo".into()),
             Manage::Source(text) => match Source::parse(text) {
                 Err(error) => (glyph::ALERT, "Not a GitHub repository".into(), error),
                 Ok(_) if installer.busy.is_some() => (
                     glyph::CLOCK,
                     format!("{}\u{2026}", installer.busy.as_deref().unwrap_or_default()),
-                    "Wait for it to finish; you'll get a notification when it's done".into(),
+                    FINISH_NOTIFICATION.into(),
                 ),
-                Ok(source) if installer.looking.as_ref() == Some(&source) => (
-                    glyph::GLOBE,
-                    format!("Reading {source}\u{2026}"),
-                    "Finding its commit and reading its pyproject.toml from GitHub".into(),
-                ),
+                Ok(source) if installer.looking.as_ref() == Some(&source) => {
+                    (glyph::GLOBE, format!("Reading {source}\u{2026}"), "Getting plugin details from GitHub".into())
+                }
                 Ok(source) => match &installer.looked {
                     Some((looked, Ok(lookup))) if *looked == source => {
                         let package = &lookup.package;
@@ -1707,7 +1706,7 @@ impl Tileception {
                         if !package.needs.is_empty() {
                             detail.push(format!("needs {}", package.needs.join(", ")));
                         }
-                        detail.push("runs its code as you".into());
+                        detail.push("Runs with your permissions".into());
                         let version =
                             if package.version.is_empty() { String::new() } else { format!(" {}", package.version) };
                         let commit = crate::plugin_install::short(&lookup.commit);
@@ -1716,17 +1715,13 @@ impl Tileception {
                     Some((looked, Err(error))) if *looked == source => {
                         (glyph::ALERT, format!("Cannot add {source}"), error.clone())
                     }
-                    _ => (
-                        glyph::GLOBE,
-                        format!("Look up {source}"),
-                        "Reads its pyproject.toml from GitHub; nothing is installed yet".into(),
-                    ),
+                    _ => (glyph::GLOBE, format!("Look up {source}"), "Press Enter to preview the plugin".into()),
                 },
             },
             Manage::Configure(plugin_id) => (
                 glyph::SETTINGS,
                 format!("Configure {}", self.plugin_name(plugin_id)),
-                format!("Runs its setup \u{b7} {}", source_of(plugin_id).unwrap_or_default()),
+                "Press Enter to run setup again".into(),
             ),
             Manage::Update(None) => (
                 glyph::RESTART,
@@ -1736,7 +1731,7 @@ impl Tileception {
             Manage::Update(Some(plugin_id)) => (
                 glyph::RESTART,
                 format!("Update {}", self.plugin_name(plugin_id)),
-                format!("From {}", source_of(plugin_id).unwrap_or_default()),
+                format!("Checks {} for updates", source_of(plugin_id).unwrap_or_default()),
             ),
             Manage::Installed(plugin_id) => {
                 let installed = installer.record.plugins.get(plugin_id);
@@ -1747,14 +1742,14 @@ impl Tileception {
                 (
                     glyph::PLUG,
                     if name == *plugin_id { name } else { format!("{name} ({plugin_id})") },
-                    format!("{}{commit} \u{b7} Enter to configure", source_of(plugin_id).unwrap_or_default()),
+                    format!("{}{commit}. Press Enter to configure", source_of(plugin_id).unwrap_or_default()),
                 )
             }
             Manage::Note(title, detail) => (glyph::PLUG, title.clone(), detail.clone()),
             Manage::Remove(plugin_id) => (
                 glyph::CLOSE,
                 format!("Remove {}", self.plugin_name(plugin_id)),
-                "Runs the plugin's uninstall script, then removes the package and manifest".into(),
+                "Runs the plugin's uninstall step, then removes the package".into(),
             ),
         }
     }
@@ -2039,7 +2034,7 @@ impl Tileception {
             self.launcher.quiet_until = Some(Instant::now() + HOME_QUIET);
         }
         self.close_launcher();
-        self.spawn("sh", &["-c".into(), command]);
+        self.spawn_app(Some(app_id), "sh", &["-c".into(), command]);
         let entry = self.launcher.usage.entry(app_id.to_string()).or_insert(Usage { count: 0, last_used: UNIX_EPOCH });
         entry.count = entry.count.saturating_add(1);
         entry.last_used = SystemTime::now();
@@ -2128,15 +2123,17 @@ impl Tileception {
     /// launcher if it is still open for the same command.
     fn start_run(&mut self, line: String) {
         let Some(sender) = self.launcher.finished.clone() else { return };
-        let mut command = self.command("sh", &["-c".into(), line.clone()]);
+        let mut launch = self.launch("sh", &["-c".into(), line.clone()]);
         if let Some(home) = std::env::var_os("HOME") {
-            command.current_dir(home);
+            launch.configure(|command| {
+                command.current_dir(&home);
+            });
         }
         let epoch = self.launcher.epoch;
         self.launcher.run = Some(Run { line: line.clone(), started: Instant::now(), output: None });
         self.launcher.output_scroll = 0;
         std::thread::spawn(move || {
-            let output = capture(command, RUN_LIMIT, RUN_TIMEOUT);
+            let output = capture(launch, RUN_LIMIT, RUN_TIMEOUT);
             let _ = sender.send((epoch, line, output));
         });
     }
@@ -3114,7 +3111,7 @@ fn key_label(key: u32) -> String {
 
 /// Runs a command with its output piped back, at most `limit` bytes of it,
 /// and stops it (with everything it started) after `timeout`.
-fn capture(mut command: std::process::Command, limit: usize, timeout: Duration) -> RunOutput {
+fn capture(mut launch: crate::app_scope::Launch, limit: usize, timeout: Duration) -> RunOutput {
     use std::{
         io::Read,
         os::unix::process::{CommandExt, ExitStatusExt},
@@ -3122,8 +3119,10 @@ fn capture(mut command: std::process::Command, limit: usize, timeout: Duration) 
         sync::{Arc, Mutex},
     };
     // A process group of its own, so a timeout can stop what it started too.
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
-    let mut child = match command.spawn() {
+    launch.configure(|command| {
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    });
+    let mut child = match launch.spawn() {
         Ok(child) => child,
         Err(error) => {
             return RunOutput { text: String::new(), status: RunStatus::Failed(error.to_string()), truncated: false };
@@ -3488,7 +3487,7 @@ mod tests {
         let run = |line: &str, limit: usize, timeout: Duration| {
             let mut command = std::process::Command::new("sh");
             command.args(["-c", line]);
-            capture(command, limit, timeout)
+            capture(crate::app_scope::Launch::direct(command), limit, timeout)
         };
         let out = run("echo out; echo err >&2; exit 3", 1024, Duration::from_secs(5));
         assert!(matches!(out.status, RunStatus::Exited(3)), "{:?}", out.status);

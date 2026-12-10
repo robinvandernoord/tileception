@@ -50,7 +50,7 @@ CODESPACE_ARGS ?= --ram 16 --idle-timeout 30
 
 codespace: tools
 	cargo plane --remote codespace setup codespace -y $(CODESPACE_ARGS)
-	cargo plane --remote codespace exec sh -c 'set -eu; sudo apt-get update; sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y $$(scripts/deps.sh list build) dbus-daemon; scripts/deps.sh check build'
+	cargo plane --remote codespace exec sh -c 'set -eu; sudo apt-get update; sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y $$(scripts/deps.sh list build) dbus-daemon fonts-dejavu-core; scripts/deps.sh check build'
 	@echo "Codespace server is fully prepared and ready to build Tileception."
 
 # A Docker or Podman build container on your own SSH host. The build
@@ -67,7 +67,7 @@ container: tools
 		exit 1; \
 	fi
 	cargo plane --remote container setup container $(CONTAINER_HOST) -y \
-		--packages "$$(scripts/deps.sh list build | paste -sd, -),dbus-daemon" $(CONTAINER_ARGS)
+		--packages "$$(scripts/deps.sh list build | paste -sd, -),dbus-daemon,fonts-dejavu-core" $(CONTAINER_ARGS)
 	cargo plane --remote container exec scripts/deps.sh check build
 	@echo "Build container is fully prepared and ready to build Tileception."
 

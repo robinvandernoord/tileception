@@ -2,7 +2,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -23,6 +22,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     Tileception,
+    generations::TwoGen,
     render::{OutputElement, push_image},
     shapes::{Shape, Shapes},
     theme::{ButtonStyle, Colour},
@@ -222,6 +222,9 @@ impl Tileception {
             return Some(cursor);
         }
         let point = tileception_core::Point::new(self.pointer.x, self.pointer.y);
+        if self.draws_lock_screen() {
+            return self.greeter_pointer_target(point).map(|target| target.cursor);
+        }
         if self.is_locked() || (self.feedback.is_none() && self.overlay_under(point)) {
             return None;
         }
@@ -431,16 +434,48 @@ pub mod glyph {
     }
 }
 
-/// App and file icons, rasterised at the output's scale and cached by path
-/// and size in physical pixels.
+/// Maximum cached icons per generation (see [`TwoGen`]).
+const ICONS_LIMIT: usize = 512;
+/// Maximum cached line glyphs per generation.
+const GLYPHS_LIMIT: usize = 256;
+
+/// App and file icons, rasterized at the output scale and cached by source
+/// and physical pixel size.
 pub struct Icons {
-    cache: RefCell<HashMap<(PathBuf, u32), Option<MemoryRenderBuffer>>>,
+    cache: RefCell<TwoGen<IconKey<PathBuf>, Option<MemoryRenderBuffer>>>,
     scale: Cell<f64>,
 }
 
 impl Default for Icons {
     fn default() -> Self {
-        Icons { cache: Default::default(), scale: Cell::new(1.0) }
+        Icons { cache: RefCell::new(TwoGen::new(ICONS_LIMIT)), scale: Cell::new(1.0) }
+    }
+}
+
+/// Cache key for icons (source and physical pixel size): stored as `IconKey<PathBuf>`
+/// and queried as `IconKey<&Path>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum IconKey<Source> {
+    File(Source, u32),
+    /// Built-in SVG icon, identified by name.
+    Embedded(&'static str, u32),
+}
+
+impl<Source> IconKey<Source> {
+    fn size(&self) -> u32 {
+        match *self {
+            IconKey::File(_, size) | IconKey::Embedded(_, size) => size,
+        }
+    }
+}
+
+impl PartialEq<IconKey<PathBuf>> for IconKey<&Path> {
+    fn eq(&self, other: &IconKey<PathBuf>) -> bool {
+        let other = match *other {
+            IconKey::File(ref path, size) => IconKey::File(path.as_path(), size),
+            IconKey::Embedded(name, size) => IconKey::Embedded(name, size),
+        };
+        *self == other
     }
 }
 
@@ -487,7 +522,7 @@ pub fn square_stats<'a>(images: impl Iterator<Item = (u32, Option<&'a MemoryRend
 impl Icons {
     /// Entries and texture bytes, for `tileception msg caches`.
     pub fn stats(&self) -> (usize, usize) {
-        square_stats(self.cache.borrow().iter().map(|(key, image)| (key.1, image.as_ref())))
+        square_stats(self.cache.borrow().iter().map(|(key, image)| (key.size(), image.as_ref())))
     }
 
     pub fn set_scale(&self, scale: f64) {
@@ -502,46 +537,37 @@ impl Icons {
     /// The icon at `path`, `size` logical pixels square.
     pub fn image(&self, path: &Path, size: u32) -> Option<MemoryRenderBuffer> {
         let size = self.pixels(size);
-        let key = (path.to_path_buf(), size);
-        if let Some(image) = self.cache.borrow().get(&key) {
+        if let Some(image) = self.cache.borrow_mut().get(&IconKey::File(path, size)) {
             return image.clone();
         }
         let image = load_icon(path, size);
-        let mut cache = self.cache.borrow_mut();
-        if cache.len() >= 512 {
-            cache.clear();
-        }
-        cache.insert(key, image.clone());
+        self.cache.borrow_mut().insert(IconKey::File(path.to_path_buf(), size), image.clone());
         image
     }
 
     /// An SVG built into the program, `size` logical pixels square; `name`
     /// keys it in the cache.
-    pub fn embedded(&self, name: &str, svg: &[u8], size: u32) -> Option<MemoryRenderBuffer> {
+    pub fn embedded(&self, name: &'static str, svg: &[u8], size: u32) -> Option<MemoryRenderBuffer> {
         let size = self.pixels(size);
-        let key = (PathBuf::from(format!("embedded:{name}")), size);
-        if let Some(image) = self.cache.borrow().get(&key) {
+        let key = IconKey::Embedded(name, size);
+        if let Some(image) = self.cache.borrow_mut().get(&key) {
             return image.clone();
         }
         let image = render_svg(svg, None, size).map(|pixels| square_buffer(&pixels, size));
-        let mut cache = self.cache.borrow_mut();
-        if cache.len() >= 512 {
-            cache.clear();
-        }
-        cache.insert(key, image.clone());
+        self.cache.borrow_mut().insert(key, image.clone());
         image
     }
 }
 
 /// Line icons rasterised once per size and colour, at the output's scale.
 pub struct Glyphs {
-    cache: RefCell<HashMap<GlyphKey, Option<MemoryRenderBuffer>>>,
+    cache: RefCell<TwoGen<GlyphKey, Option<MemoryRenderBuffer>>>,
     scale: Cell<f64>,
 }
 
 impl Default for Glyphs {
     fn default() -> Self {
-        Glyphs { cache: Default::default(), scale: Cell::new(1.0) }
+        Glyphs { cache: RefCell::new(TwoGen::new(GLYPHS_LIMIT)), scale: Cell::new(1.0) }
     }
 }
 
@@ -562,15 +588,11 @@ impl Glyphs {
     pub fn image(&self, glyph: &'static str, size: u32, colour: Colour) -> Option<MemoryRenderBuffer> {
         let size = (f64::from(size) * self.scale.get()).round().max(1.0) as u32;
         let key = (glyph, size, colour.straight_rgba8());
-        if let Some(image) = self.cache.borrow().get(&key) {
+        if let Some(image) = self.cache.borrow_mut().get(&key) {
             return image.clone();
         }
         let image = render_glyph(glyph, size, colour);
-        let mut cache = self.cache.borrow_mut();
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(key, image.clone());
+        self.cache.borrow_mut().insert(key, image.clone());
         image
     }
 }
@@ -1116,7 +1138,7 @@ impl<'a> Painter<'a> {
     /// a badge: digits have no descenders, so their line box leaves them off
     /// centre. Returns its size, like [`Painter::text`].
     pub fn text_on_ink(&mut self, label: &str, rect: Rect, style: Style) -> (f64, f64) {
-        let image = self.state.text.borrow_mut().styled(
+        let image = self.state.text.borrow_mut().styled_with(
             label,
             &self.state.theme.font,
             style.size,
@@ -1124,6 +1146,7 @@ impl<'a> Painter<'a> {
             rect.w.max(1.0) as f32,
             style.weight,
             0,
+            crate::text::Detail::INK,
         );
         let Some(image) = image else { return (0.0, 0.0) };
         let (centre_x, centre_y) = image.ink.map(|ink| ink.centre()).unwrap_or((image.width / 2.0, image.height / 2.0));

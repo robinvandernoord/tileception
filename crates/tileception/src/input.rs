@@ -135,10 +135,12 @@ impl Tileception {
         if let Some(mapping) = touchscreen.as_ref().and_then(|name| self.config.file.touchscreens.get(name)) {
             // An explicitly mapped touchscreen never falls through to another
             // screen when its display is disconnected.
-            let output = match self.output_named(&mapping.output) {
+            // The display may be named by connector or monitor identity.
+            let Some(mapped) = self.connected_referred(&mapping.output) else { return };
+            let output = match self.output_named(&mapped.name()) {
                 Some(output) => output,
                 None => {
-                    let Some(mirror) = self.outputs.connected_named(&mapping.output) else { return };
+                    let mirror = mapped;
                     let Some(source) = self.mirror_source(&mirror).cloned() else { return };
                     via_mirror = Some(mirror);
                     source
@@ -1140,8 +1142,11 @@ impl Tileception {
             return;
         }
         if self.draws_lock_screen() {
-            if button == BTN_LEFT && state == ButtonState::Pressed {
-                self.greeter_click(self.pointer.x, self.pointer.y);
+            match (button, state) {
+                (BTN_LEFT, ButtonState::Pressed) => self.greeter_click(self.pointer.x, self.pointer.y),
+                (BTN_LEFT, ButtonState::Released) => self.greeter_release(),
+                (BTN_MIDDLE, ButtonState::Pressed) => self.greeter_middle_click(),
+                _ => {}
             }
             return;
         }

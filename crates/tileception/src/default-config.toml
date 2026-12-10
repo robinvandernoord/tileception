@@ -334,6 +334,11 @@ bar = "builtin"
 # The built-in bar's edge: top or bottom. The minimized-window strip stays at
 # the bottom, above a bottom bar. External bars choose their own position.
 bar_position = "top"
+# While one window fills the screen (Super+M, or zoomed in on a single
+# window), fold the built-in bar to a thin line along its edge and slide it
+# open when the pointer touches that edge. With false, the bar stays fully
+# shown and keeps its space. Fullscreen (Super+F) always covers it.
+bar_autohide = true
 # A small outline of the whole tree in the built-in bar, with the part on
 # screen marked. Click it to open a larger map: click a window there to fly
 # to it, drag to pan at the current zoom level. Also the `minimap` command.
@@ -385,6 +390,13 @@ tray_max_icons = 3
 # scale = 1
 # position = [1280, 0]          # right of a 1920-wide panel at scale 1.5
 # Without positions, screens form a row in connector-name order.
+#
+# To apply settings to a specific monitor regardless of port, use its identity
+# from `tileception msg outputs` (make code, model, serial). This overrides
+# connector settings for that monitor only.
+#
+# [outputs."DEL DELL U2720Q 8XYZ123"]
+# scale = 2
 #
 # A wide screen can be split into side-by-side areas, each with its own
 # windows, camera and Overview, as if they were screens of their own

@@ -34,6 +34,8 @@ pub struct ConnectedMonitor {
     pub transform: Transform,
     /// The screen this one shows instead of a desktop, while it does.
     pub mirror: Option<String>,
+    /// Unique EDID monitor identity, or `None` if absent or duplicated among connected outputs.
+    pub identity: Option<String>,
 }
 
 /// A monotonic deadline, shared by Settings and the backend's timeout source.
@@ -86,8 +88,8 @@ pub struct Outputs {
     /// The areas of the last screen, from when it went, so they come back
     /// with it.
     remembered: Option<Remembered>,
-    /// The desktops of screens that went while another stayed, by connector
-    /// name, so their windows go back as they were when the screen returns.
+    /// Saved desktops of disconnected outputs, keyed by [`Tileception::screen_key`],
+    /// so their windows return to the same layout on reconnect.
     departed: BTreeMap<String, Departed>,
     /// Screens that show another instead of a desktop of their own.
     pub mirroring: crate::mirroring::Mirroring,
@@ -104,6 +106,7 @@ struct Departed {
 /// A split screen's areas while no screen is there: their windows wait in
 /// one world, and this says where each goes back.
 struct Remembered {
+    /// The screen's `screen_key`.
     name: String,
     active: usize,
     areas: Vec<RememberedArea>,
@@ -235,6 +238,7 @@ impl Tileception {
                 preferred_mode: output.preferred_mode(),
                 transform: output.current_transform(),
                 mirror: self.mirror_source(output).map(Output::name),
+                identity: self.output_identity(output),
             })
             .collect()
     }
@@ -265,7 +269,7 @@ impl Tileception {
         let lid = self.lid_plan(proposed);
         let mut runtime = Vec::new();
         for output in self.outputs.connected.values() {
-            let explicit = proposed.get(&output.name());
+            let explicit = self.output_entry(proposed, output);
             let mut setting = explicit.or_else(|| proposed.get("*")).cloned().unwrap_or_default();
             // The closed lid turns the panel off as `enabled = false` would.
             if lid.panels_off.contains(&output.name()) {
@@ -289,11 +293,7 @@ impl Tileception {
                 }
             } else if !output.name().starts_with("headless") && !output.modes().contains(&mode) {
                 let unchanged_mode = self
-                    .config
-                    .file
-                    .outputs
-                    .get(&output.name())
-                    .or_else(|| self.config.file.outputs.get("*"))
+                    .output_setting(&self.config.file.outputs, output)
                     .is_some_and(|saved| saved.mode == setting.mode);
                 if (allow_fallback || unchanged_mode)
                     && let Some(fallback) = [output.preferred_mode(), output.current_mode()]
@@ -330,18 +330,21 @@ impl Tileception {
                 mirror: None,
             });
         }
-        // A screen mirrors another only while that one is on and is a
-        // desktop itself; otherwise it is a desktop of its own.
+        // Mirror only when the target output is enabled and not itself mirroring;
+        // both outputs may be referenced by connector name or monitor identity.
         let shown: Vec<Option<Output>> = runtime
             .iter()
             .map(|target| {
-                let source = proposed.get(&target.output.name())?.mirror.as_ref()?;
+                let source = self.output_entry(proposed, &target.output)?.mirror.as_ref()?;
                 runtime
                     .iter()
                     .find(|candidate| {
                         candidate.enabled
-                            && candidate.output.name() == *source
-                            && proposed.get(source).is_none_or(|setting| setting.mirror.is_none())
+                            && candidate.output != target.output
+                            && self.refers_to(source, &candidate.output)
+                            && self
+                                .output_entry(proposed, &candidate.output)
+                                .is_none_or(|setting| setting.mirror.is_none())
                     })
                     .filter(|_| target.enabled)
                     .map(|candidate| candidate.output.clone())
@@ -541,6 +544,7 @@ impl Tileception {
     }
 
     fn restore_preview_desktops(&mut self, desktops: Vec<PreviewDesktop>, active: Option<AreaId>) {
+        self.mark_toplevels_dirty();
         for saved in desktops {
             self.with_area(&saved.area, |state| {
                 let now = state.now();
@@ -615,10 +619,10 @@ impl Tileception {
         let outputs = &self.config.file.outputs;
         let source = crate::scale::validate(outputs)
             .ok()
-            .and_then(|()| outputs.get(&output.name()))
+            .and_then(|()| self.output_entry(outputs, &output))
             .filter(|setting| setting.enabled)
             .and_then(|setting| setting.mirror.as_deref())
-            .and_then(|source| self.output_named(source));
+            .and_then(|source| self.all_outputs().into_iter().find(|candidate| self.refers_to(source, candidate)));
         if let Some(source) = source {
             tracing::info!("{} mirrors {}", output.name(), source.name());
             self.outputs.connected.insert(output.name(), output.clone());
@@ -656,8 +660,52 @@ impl Tileception {
         self.all_outputs().into_iter().find(|output| output.name() == name)
     }
 
+    /// Returns `output`'s EDID identity if no other connected output shares it.
+    pub fn output_identity(&self, output: &Output) -> Option<String> {
+        let identity = crate::edid::identity(output)?;
+        let others = self.outputs.connected.values().filter(|other| *other != output).map(crate::edid::identity);
+        crate::scale::unique_identity(Some(&identity), others).map(str::to_string)
+    }
+
+    /// Looks up `output`'s explicit `[outputs]` entry (monitor identity first, then connector).
+    pub fn output_entry<'a>(
+        &self,
+        outputs: &'a BTreeMap<String, OutputConfig>,
+        output: &Output,
+    ) -> Option<&'a OutputConfig> {
+        crate::scale::own_entry(outputs, &output.name(), self.output_identity(output).as_deref())
+    }
+
+    /// Looks up the effective `[outputs]` entry for `output` (own entry, falling back to `"*"`).
+    pub fn output_setting<'a>(
+        &self,
+        outputs: &'a BTreeMap<String, OutputConfig>,
+        output: &Output,
+    ) -> Option<&'a OutputConfig> {
+        crate::scale::entry(outputs, &output.name(), self.output_identity(output).as_deref())
+    }
+
+    /// Returns whether a config reference (e.g. `mirror` or touchscreen `output`) matches `output`.
+    pub fn refers_to(&self, reference: &str, output: &Output) -> bool {
+        crate::scale::names(reference, &output.name(), self.output_identity(output).as_deref())
+    }
+
+    /// Finds the connected output (desktop or mirror) matching a config reference.
+    pub fn connected_referred(&self, reference: &str) -> Option<Output> {
+        self.outputs
+            .connected_named(reference)
+            .or_else(|| self.outputs.connected.values().find(|output| self.refers_to(reference, output)).cloned())
+    }
+
+    /// Key used to remember a disconnected output's desktops (monitor identity, else connector name).
+    fn screen_key(&self, output: &Output) -> String {
+        self.output_identity(output).unwrap_or_else(|| output.name())
+    }
+
     /// Adds a fresh desktop, retaining the current desktop on first connection.
     pub fn add_output(&mut self, output: Output) {
+        // The first screen puts the windows back on one.
+        self.mark_toplevels_dirty();
         self.outputs.connected.insert(output.name(), output.clone());
         if self.output.is_none() {
             // A picture still loading for the screen that went is dropped
@@ -724,9 +772,11 @@ impl Tileception {
             })
             .collect();
         if desktops.iter().any(|desktop| !world_windows(&desktop.world).is_empty()) {
-            self.outputs.departed.insert(output.name(), Departed { active, desktops });
+            let key = self.screen_key(output);
+            self.outputs.departed.insert(key, Departed { active, desktops });
         } else {
-            self.outputs.departed.remove(&output.name());
+            let key = self.screen_key(output);
+            self.outputs.departed.remove(&key);
         }
     }
 
@@ -734,7 +784,8 @@ impl Tileception {
     /// the screens that took them in, in the layout they had. Areas it no
     /// longer has give their windows to the first.
     fn restore_departed(&mut self, output: &Output) {
-        let Some(Departed { active: was_active, mut desktops }) = self.outputs.departed.remove(&output.name()) else {
+        let key = self.screen_key(output);
+        let Some(Departed { active: was_active, mut desktops }) = self.outputs.departed.remove(&key) else {
             return;
         };
         let count = self.outputs.areas.get(&output.name()).map_or(1, |areas| areas.shares.len());
@@ -1293,12 +1344,12 @@ impl Tileception {
     /// trees side by side, and its camera shows the result. The caller lays
     /// the screen out again (`apply_output_scale`).
     fn apply_split(&mut self) {
+        self.mark_toplevels_dirty();
         let Some(name) = self.output.as_ref().map(Output::name) else { return };
         let shares = self
-            .config
-            .file
-            .outputs
-            .get(&name)
+            .output
+            .as_ref()
+            .and_then(|output| self.output_entry(&self.config.file.outputs, output))
             .and_then(|entry| entry.split.as_ref())
             .map_or_else(|| vec![1.0], crate::scale::SplitSetting::shares);
         let old = self.area_count();
@@ -1315,7 +1366,9 @@ impl Tileception {
         tracing::info!("{name} in {} areas", shares.len());
         if shares.len() > old {
             self.add_areas(&name, shares);
-            self.restore_remembered_areas(&name);
+            if let Some(key) = self.output.as_ref().map(|output| self.screen_key(output)) {
+                self.restore_remembered_areas(&key);
+            }
         } else {
             self.combine_areas(shares);
         }
@@ -1345,6 +1398,7 @@ impl Tileception {
     /// are taken in by the last one kept, their trees side by side from the
     /// left, and its camera shows the result.
     fn combine_areas(&mut self, shares: Vec<f64>) {
+        self.mark_toplevels_dirty();
         let Some(name) = self.output.as_ref().map(Output::name) else { return };
         let Some((old_shares, active)) = self.split().map(|areas| (areas.shares.clone(), areas.active)) else {
             return;
@@ -1387,7 +1441,7 @@ impl Tileception {
     /// is, so `restore_remembered_areas` can put them back, then combines
     /// the areas so every window stays reachable meanwhile.
     fn remember_and_combine_areas(&mut self) {
-        let Some(name) = self.output.as_ref().map(Output::name) else { return };
+        let Some(name) = self.output.as_ref().map(|output| self.screen_key(output)) else { return };
         let Some(active) = self.split().map(|areas| areas.active) else { return };
         let areas = self
             .area_worlds()
@@ -1405,8 +1459,8 @@ impl Tileception {
     /// When the screen whose areas were remembered is split again into as
     /// many areas, its windows go back to the areas they were in, in the
     /// layout they had there. Windows opened meanwhile stay in the first.
-    fn restore_remembered_areas(&mut self, name: &str) {
-        let Some(remembered) = self.outputs.remembered.take_if(|remembered| remembered.name == name) else {
+    fn restore_remembered_areas(&mut self, key: &str) {
+        let Some(remembered) = self.outputs.remembered.take_if(|remembered| remembered.name == key) else {
             return;
         };
         if remembered.areas.len() != self.area_count() || self.area_index() != 0 {
@@ -1448,7 +1502,8 @@ impl Tileception {
         if let Some(focus) = remembered.areas[0].focus.filter(|window| self.world.contains_window(*window)) {
             self.world.focus_window(focus, now);
         }
-        if let Some(areas) = self.outputs.areas.get_mut(name)
+        let name = self.output.as_ref().map(Output::name).unwrap_or_default();
+        if let Some(areas) = self.outputs.areas.get_mut(&name)
             && remembered.active < areas.shares.len()
         {
             areas.active = remembered.active;
@@ -1541,7 +1596,7 @@ impl Tileception {
         let specs: Vec<(Option<[i32; 2]>, [i32; 2])> = outputs
             .iter()
             .map(|output| {
-                let configured = self.config.file.outputs.get(&output.name()).and_then(|entry| entry.position);
+                let configured = self.output_entry(&self.config.file.outputs, output).and_then(|entry| entry.position);
                 let size = output.current_mode().map_or([0, 0], |mode| {
                     let transformed = output.current_transform().transform_size(mode.size);
                     let scale = output.current_scale().fractional_scale();
@@ -1709,6 +1764,7 @@ impl Tileception {
     /// when it stays on the same screen; minimized windows stay minimized.
     /// Fullscreen is left on moving to another screen.
     pub fn move_window_to_area(&mut self, window: WindowId, target: &AreaId, keep_float: bool) -> Result<(), String> {
+        self.mark_toplevels_dirty();
         let source = self.area_for_window(window).ok_or("window has no output")?;
         if source == *target {
             return Ok(());
@@ -1775,6 +1831,8 @@ impl Tileception {
     }
 
     pub fn remove_output(&mut self, output: &Output) {
+        // Windows move to another screen, or are on none while the last is gone.
+        self.mark_toplevels_dirty();
         // A mirror has no desktop to take apart.
         if self.output_named(&output.name()).is_none() {
             self.outputs.mirroring.sources.remove(&output.name());
@@ -1874,12 +1932,28 @@ impl Tileception {
             return position;
         };
         if target != current {
+            // Where the pointer holds a window moving as itself, so it stays
+            // under the pointer on the new screen.
+            let held = self.move_drag.filter(|drag| drag.free).and_then(|drag| {
+                let rect = self.world.float_rect(drag.window)?;
+                Some((drag.last.x - rect.x, drag.last.y - rect.y))
+            });
             if let Some(drag) = self.move_drag {
                 let _ = self.move_window_to_output(drag.window, &target);
             }
             self.activate_output(&target);
             if let Some(drag) = self.move_drag.as_mut() {
                 drag.target = None;
+                // The last point was on the screen it left.
+                drag.last = position;
+            }
+            if let Some(drag) = self.move_drag
+                && let Some((x_held, y_held)) = held
+                && let Some(rect) = self.world.float_rect(drag.window)
+            {
+                let placed = Rect::new(position.x - x_held, position.y - y_held, rect.w, rect.h);
+                self.world.set_float_rect(drag.window, placed);
+                self.apply_layout();
             }
         }
         // A window dragged over another area of a split screen goes along.
@@ -1999,8 +2073,8 @@ impl Tileception {
         bounds.unwrap_or_else(|| self.output_rect())
     }
 
-    /// One line per screen, or per area of a split screen: name, whether
-    /// input goes there, size in pixels, logical position and scale.
+    /// Formats one line per output (or split area): name, active flag, pixel size,
+    /// logical position, scale, and quoted EDID monitor identity if available.
     pub fn outputs_status(&self) -> String {
         let active = self.active_area();
         self.all_areas()
@@ -2019,26 +2093,26 @@ impl Tileception {
                     width = (room.w * scale).round() as i32;
                 }
                 format!(
-                    "{}{} {}x{} at {},{} scale {}\n",
+                    "{}{} {}x{} at {},{} scale {}{}\n",
                     self.area_name(area),
                     if active.as_ref() == Some(area) { " active" } else { "" },
                     width,
                     height,
                     left,
                     position.y,
-                    scale
+                    scale,
+                    monitor_suffix(output)
                 )
             })
             .chain(self.outputs.mirroring.sources.iter().map(|(name, source)| {
-                let size = self
-                    .outputs
-                    .connected
-                    .get(name)
+                let mirror = self.outputs.connected.get(name);
+                let size = mirror
                     .and_then(|output| {
                         output.current_mode().map(|mode| output.current_transform().transform_size(mode.size))
                     })
                     .unwrap_or_default();
-                format!("{name} mirrors {} {}x{}\n", source.name(), size.w, size.h)
+                let monitor = mirror.map(monitor_suffix).unwrap_or_default();
+                format!("{name} mirrors {} {}x{}{monitor}\n", source.name(), size.w, size.h)
             }))
             .chain(
                 self.lid_plan(&self.config.file.outputs)
@@ -2066,6 +2140,11 @@ impl Tileception {
 /// Every window of a world: tiled, floating and minimized.
 fn world_windows(world: &World) -> Vec<WindowId> {
     remembered_windows(&world.snapshot().root).into_iter().chain(world.minimized()).collect()
+}
+
+/// Formats the ` monitor "<identity>"` suffix for `outputs_status`.
+fn monitor_suffix(output: &Output) -> String {
+    crate::edid::identity(output).map(|identity| format!(" monitor {identity:?}")).unwrap_or_default()
 }
 
 fn remembered_windows(node: &tileception_core::tree::LayoutNode) -> Vec<WindowId> {

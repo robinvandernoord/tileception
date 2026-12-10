@@ -49,7 +49,7 @@ the first boot with an internet connection.
 ## What you get
 
 - Tileception, with its login screen in place of Ubuntu's.
-- Ghostty as the terminal (GNOME Terminal on Ubuntu 24.04), Nautilus for
+- Ghostty as the terminal (GNOME Terminal on Ubuntu 24.04), Thunar for
   files, Text Editor, Loupe for images, Papers for documents, File Roller for
   archives, Showtime and VLC for video, Amberol for music, LibreOffice, and
   GNOME's calculator, calendar, clocks, weather, maps, disk and system tools.
@@ -62,9 +62,9 @@ the first boot with an internet connection.
 - Command-line tools: git, gh, htop, btop, ripgrep, bat, fd, fzf, jq, tree,
   ncdu, duf, tldr, fastfetch, tmux, neovim and zoxide.
 
-GNOME Shell, Ubuntu's GNOME session, and snapd with Ubuntu's snaps (the
-Firefox snap, the App Center and the firmware updater) are removed; `sudo apt
-install snapd` brings snaps back. The apps are
+GNOME Shell, Ubuntu's GNOME session, GNOME Settings, Nautilus, and snapd with
+Ubuntu's snaps (the Firefox snap, the App Center and the firmware updater) are
+removed; `sudo apt install snapd` brings snaps back. The apps are
 recommendations of the `tileception-desktop` package, so you can remove any of
 them. On a system you already have, `sudo apt install tileception-desktop`
 installs the same set once [Tileception's repository](installation.md#install)

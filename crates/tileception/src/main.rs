@@ -10,6 +10,7 @@
 //! (`WAYLAND_DISPLAY` or `DISPLAY` is set) and as the session otherwise.
 
 mod answers;
+mod app_scope;
 mod appearance;
 mod bar;
 mod battery;
@@ -36,15 +37,18 @@ mod doctor_mcp;
 mod doctor_policy;
 mod drag;
 mod duck;
+mod edid;
 mod feedback;
 mod file_chooser;
 mod focus;
 mod frame_timing;
 mod frost;
 mod game;
+mod generations;
 mod gestures;
 mod global_shortcuts;
 mod greeter;
+mod gtk_theme;
 mod handlers;
 mod handoff;
 mod headless;
@@ -63,6 +67,7 @@ mod lid;
 mod lock;
 mod markdown;
 mod media;
+mod memory;
 mod minimap;
 mod minimized;
 mod mirror;
@@ -97,6 +102,7 @@ mod share_pick;
 mod shell;
 mod shortcuts_inhibit;
 mod shot;
+mod shrink;
 mod sleep;
 mod sound;
 mod state;
@@ -343,6 +349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         udev::init(&mut event_loop, &mut state)?;
     }
     config::watch(&event_loop.handle(), config_path);
+    memory::watch(&event_loop.handle());
     wallpaper::watch(&event_loop.handle());
     let socket = ipc::socket_path(&state.socket_name.to_string_lossy());
     ipc::listen(&mut event_loop, &socket)?;
@@ -356,10 +363,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.init_clipboard();
     state.start_handoff();
     state.session_services = !nested && !headless;
+    // Isolate launched apps into app.slice scopes (see app_scope).
+    if state.session_services {
+        state.app_launcher = Some(app_scope::Launcher::start());
+    }
     if !nested && !headless {
         state.fade_in = render::FadeIn::Waiting;
         state.publish_greeter_card();
         state.start_portal();
+        gtk_theme::follow(state.theme.colour_scheme);
         state.start_sleep_watch();
         state.start_screensaver();
         export_session_environment(&state);
@@ -447,6 +459,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.stop_plugins();
     if state.restart {
         return Err(restart_in_place().into());
+    }
+    if state.session_services {
+        gtk_theme::end_session();
     }
     Ok(())
 }

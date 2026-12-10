@@ -93,6 +93,9 @@ pub struct Tileception {
     /// Windows that have been put where a dialog of their parent goes. A
     /// parent named again later leaves them where the user has them.
     settled_dialogs: std::collections::HashSet<WindowId>,
+    /// A dialog that made its parent's area the one in use as it opened,
+    /// and the area that was in use before: closing it goes back there.
+    dialog_return: Option<(WindowId, crate::outputs::AreaId)>,
     /// When each window was placed, to tell a program that maximizes itself
     /// as it opens from a click on its maximize button.
     placed_at: HashMap<WindowId, f64>,
@@ -161,6 +164,8 @@ pub struct Tileception {
     /// Running as the desktop session (not nested or headless), so desktop
     /// services such as notifications may be started.
     pub session_services: bool,
+    /// Spawns apps in systemd scopes outside the session cgroup (full sessions only).
+    pub app_launcher: Option<crate::app_scope::Launcher>,
     pub fade_in: crate::render::FadeIn,
     /// XDG entries waiting for Xwayland startup to finish.
     pub pending_autostart: Vec<tileception_apps::AutostartEntry>,
@@ -215,13 +220,16 @@ pub struct Tileception {
     /// Set in `--greeter` mode.
     pub greeter: Option<Box<crate::greeter::Greeter>>,
     pub pending_captures: Vec<crate::capture::PendingCapture>,
-    /// The pointer image for captures that ask for it, loaded on first use.
-    pub capture_cursor: Option<crate::cursor::Cursor>,
+    /// The pointer image for captures that ask for it, for each scale, loaded
+    /// on first use.
+    pub capture_cursors: crate::cursor::Cursors,
     pub theme: crate::theme::Theme,
     pub text: std::cell::RefCell<crate::text::Text>,
     pub shapes: std::cell::OnceCell<crate::shapes::Shapes>,
-    /// The rounded corner shader for tiled windows; `None` if it did not compile.
+    /// Rounded-corner shader for tiled windows, or `None` if compilation failed.
     pub rounded: std::cell::OnceCell<Option<smithay::backend::renderer::gles::GlesTexProgram>>,
+    /// Box-filter downscaling shader for heavily scaled-down window previews, or `None` if compilation failed.
+    pub shrink: std::cell::OnceCell<Option<smithay::backend::renderer::gles::GlesTexProgram>>,
     /// Blurred backdrops for frosted panels.
     pub frost: std::cell::RefCell<crate::frost::Frost>,
     /// The greeter's rain texture and shader.
@@ -367,6 +375,7 @@ impl Tileception {
             xdg_shell_state,
             xdg_foreign_state,
             settled_dialogs: std::collections::HashSet::new(),
+            dialog_return: None,
             placed_at: HashMap::new(),
             _xdg_dialog_state: xdg_dialog_state,
             xdg_decoration_state,
@@ -457,11 +466,12 @@ impl Tileception {
             pending_captures: Vec::new(),
             image_copy: Default::default(),
             sharing: Default::default(),
-            capture_cursor: None,
+            capture_cursors: Default::default(),
             theme,
             text: Default::default(),
             shapes: Default::default(),
             rounded: Default::default(),
+            shrink: Default::default(),
             frost: Default::default(),
             rain: Default::default(),
             blur_managers: Default::default(),
@@ -485,6 +495,7 @@ impl Tileception {
             doctor: Default::default(),
             duck: Default::default(),
             session_services: false,
+            app_launcher: None,
             fade_in: Default::default(),
             pending_autostart: Vec::new(),
             notification_bus: None,
@@ -606,13 +617,38 @@ impl Tileception {
         self.spawn("sh", &["-c".into(), command]);
     }
 
+    /// Spawns a program in its own systemd scope when available, or directly otherwise.
     pub fn spawn(&self, cmd: &str, args: &[String]) {
+        self.spawn_app(None, cmd, args);
+    }
+
+    /// Like [`Self::spawn`], for a command from the desktop entry with ID
+    /// `app_id` (such as `org.keepassxc.KeePassXC.desktop`). Its scope is
+    /// named after the entry, which is the app ID xdg-desktop-portal gives
+    /// the program.
+    pub fn spawn_app(&self, app_id: Option<&str>, cmd: &str, args: &[String]) {
+        let app_id = app_id.map(|app_id| app_id.strip_suffix(".desktop").unwrap_or(app_id));
+        let mut launch = self.launch_app(app_id, cmd, args);
+        launch.configure(|command| {
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+        });
+        let name = label(cmd, args);
+        launch.spawn_then(move |child| match child {
+            Ok(child) => watch_child(child, name),
+            Err(err) => tracing::warn!("could not start {name}: {err}"),
+        });
+    }
+
+    /// Spawns directly in the login session (for power/lock commands that polkit and logind check by session).
+    pub fn spawn_in_session(&self, cmd: &str, args: &[String]) {
         self.spawn_child(cmd, args, false);
     }
 
-    /// Like [`Self::spawn`], returning the process id. With `group` the
-    /// program leads a process group of its own, so it can be stopped with
-    /// everything it started.
+    /// Spawns a program directly in the login session and returns its PID.
+    /// With `group`, puts it in its own process group so the whole tree can be killed.
     pub fn spawn_child(&self, cmd: &str, args: &[String], group: bool) -> Option<u32> {
         let mut command = self.command(cmd, args);
         if group {
@@ -632,6 +668,24 @@ impl Tileception {
                 tracing::warn!("could not start {cmd}: {err}");
                 None
             }
+        }
+    }
+
+    /// Prepares a [`crate::app_scope::Launch`] from [`Self::command`], scoped when `app_launcher` is active.
+    pub fn launch(&self, cmd: &str, args: &[String]) -> crate::app_scope::Launch {
+        self.launch_app(None, cmd, args)
+    }
+
+    /// [`Self::launch`] with the app ID to name the scope after.
+    fn launch_app(&self, app_id: Option<&str>, cmd: &str, args: &[String]) -> crate::app_scope::Launch {
+        let direct = self.command(cmd, args);
+        match &self.app_launcher {
+            Some(launcher) => {
+                crate::app_scope::Launch::scoped(cmd, args, app_id, direct, launcher, |wrapper, wrapped| {
+                    self.command(wrapper, wrapped)
+                })
+            }
+            None => crate::app_scope::Launch::direct(direct),
         }
     }
 
@@ -687,11 +741,13 @@ impl Tileception {
         self.updates_client_window(&toplevel, window_id);
         self.doctor_client_window(&toplevel, window_id);
         self.windows.insert(window_id, Window::new_wayland_window(toplevel));
+        self.mark_toplevels_dirty();
     }
 
     pub fn new_x11_window(&mut self, surface: X11Surface) {
         let window_id = self.next_id();
         self.windows.insert(window_id, Window::new_x11_window(surface));
+        self.mark_toplevels_dirty();
         self.place_window(window_id);
     }
 
@@ -699,6 +755,8 @@ impl Tileception {
     /// float, everything else docks. Wayland windows call this on their first
     /// commit, once they have said what they are.
     pub fn place_window(&mut self, window_id: WindowId) {
+        // Window is now on an output and should appear in the foreign toplevel list.
+        self.mark_toplevels_dirty();
         if self.send_child_away(window_id) {
             return;
         }
@@ -710,7 +768,16 @@ impl Tileception {
         if let Some(area) = parent_area
             && self.context_area().as_ref() != Some(&area)
         {
-            self.with_area(&area, |state| state.place_window(window_id));
+            let shown = self.with_area(&area, |state| {
+                state.place_window(window_id);
+                state.world.contains_window(window_id)
+            });
+            // Like any new window it takes the keyboard, which only reaches
+            // the area in use: the dialog's area becomes that one.
+            let before = self.active_area();
+            if shown == Some(true) && self.activate_area(&area) {
+                self.dialog_return = before.filter(|before| *before != area).map(|before| (window_id, before));
+            }
             return;
         }
         let Some(window) = self.windows.get(&window_id) else { return };
@@ -874,6 +941,18 @@ impl Tileception {
     }
 
     pub fn forget_window(&mut self, window_id: WindowId) {
+        // A dialog that took the user to its parent's area, such as a
+        // password manager's unlock dialog: they go back to where they were,
+        // where what they asked for (typing a password) belongs. Unless they
+        // went to another area themselves in the meantime.
+        if let Some((_, before)) = self.dialog_return.take_if(|(dialog, _)| *dialog == window_id) {
+            let area = self.area_for_window(window_id);
+            self.forget_window(window_id);
+            if area.is_some() && area == self.active_area() {
+                self.activate_area(&before);
+            }
+            return;
+        }
         if let Some(area) = self.area_for_window(window_id)
             && self.context_area().as_ref() != Some(&area)
         {
@@ -887,6 +966,7 @@ impl Tileception {
         if self.windows.remove(&window_id).is_none() {
             return;
         }
+        self.mark_toplevels_dirty();
         self.window_forgotten(window_id);
         if self.move_drag.is_some_and(|drag| drag.window == window_id) {
             self.move_drag = None;
@@ -1309,7 +1389,7 @@ impl Tileception {
         if matches!(self.lock, crate::lock::LockState::BuiltIn)
             && std::mem::take(&mut self.builtin_locker.suspend_after_lock)
         {
-            self.spawn("systemctl", &["suspend".into()]);
+            self.spawn_in_session("systemctl", &["suspend".into()]);
         }
         for window in self.windows.values() {
             window.refresh();
