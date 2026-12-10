@@ -279,6 +279,53 @@ of the other. Only the part of an edge that no other screen of the same
 machine lies beyond is shared. It applies
 when you save and does not require a special build.
 
+### Laptop lid
+
+When the lid of a laptop closes while another screen is on, the laptop's own
+panel (a connector whose name starts with `eDP`, `LVDS` or `DSI`) turns off as
+if it were unplugged: its windows move to the other screens, and programs no
+longer see it. When the lid opens, the panel comes back as a reconnected
+screen does, with its windows where they were. A screen that mirrors the
+panel shows a desktop of its own while the panel is off. Plugging a screen in
+while the lid is closed turns the panel off then; unplugging the last one
+turns it back on. To leave the panel on with the lid closed:
+
+```toml
+[general]
+lid = "ignore"   # "panel-off" | "ignore"
+```
+
+The default is `"panel-off"`. A panel that `[outputs]` disables stays off
+when the lid opens, and a screen that `[outputs]` disables does not count as
+another screen. `tileception msg outputs` lists a panel the lid has turned off.
+
+When the lid closes with no other screen on, the panel stays on and the
+session locks at once, as `tileception msg lock` does, whatever `lid` is set
+to. This also happens when the last other screen is unplugged while the lid
+is closed. Tileception never suspends on its own when the lid closes; that is
+logind's `HandleLidSwitch` and `HandleLidSwitchDocked` (in
+`/etc/systemd/logind.conf`), which by default suspend only when no other
+screen is connected.
+
+logind decides from the hardware whether the laptop counts as docked
+(`HandleLidSwitchDocked`): a docking station, or an external connector the
+graphics card drives. Tileception counts the screens that `[outputs]` turns
+on, so the two can differ. When logind counts the laptop as docked but
+Tileception sees no other screen on, for example with a docking station and
+no monitor, the panel stays on, the session locks and the laptop stays
+awake. When Tileception counts a screen that logind does not, the panel
+turns off and logind suspends anyway; the session locks before it sleeps
+(`[idle] lock_before_sleep`).
+
+libinput reports a lid that is already closed only for switches it knows to
+be reliable, so Tileception also reads the lid from ACPI
+(`/proc/acpi/button/lid`) when it starts, when you return to its virtual
+terminal and after sleep. Starting docked with the lid closed, the panel is
+then turned off before anything is drawn on it. A laptop without that file
+has its lid count as open until it is next closed, and a lid that cannot be
+read when you return to Tileception's virtual terminal counts as open, so
+the session never locks on a state from before you left.
+
 ### Touchscreen mapping
 
 Map an exact touchscreen device name from **Settings > Displays** to a connector

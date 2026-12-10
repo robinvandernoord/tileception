@@ -4,7 +4,7 @@ use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device as _, Event, GestureBeginEvent, GestureEndEvent,
         GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
-        PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, TouchEvent,
+        PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, Switch, SwitchState, SwitchToggleEvent, TouchEvent,
     },
     input::{
         keyboard::{FilterResult, keysyms},
@@ -101,8 +101,21 @@ impl Tileception {
         {
             self.touch.devices.push(device.name());
         }
+        if let InputEvent::DeviceAdded { device } = &event
+            && device.has_capability(smithay::backend::input::DeviceCapability::Switch)
+        {
+            self.lid_device_added(&device.id());
+        }
         if let InputEvent::DeviceRemoved { device } = &event {
             self.touch.devices.retain(|name| name != &device.name());
+            self.lid_device_removed(&device.id());
+        }
+        // The lid is no input for programs, nor for another machine.
+        if let InputEvent::SwitchToggle { event } = &event {
+            if event.switch() == Some(Switch::Lid) {
+                self.lid_switched(event.device().id(), event.state() == SwitchState::On);
+            }
+            return;
         }
         let touchscreen = match &event {
             InputEvent::TouchDown { event } => Some(event.device().name()),

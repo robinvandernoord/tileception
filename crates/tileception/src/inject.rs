@@ -1,4 +1,4 @@
-//! Pretend input for scripted tests: `tileception msg pointer/click/scroll/key/keydown/type/gesture/touch`.
+//! Pretend input for scripted tests: `tileception msg pointer/click/scroll/key/keydown/type/gesture/touch/lid`.
 //! Keys and clicks take the same path as real ones. Only headless or nested,
 //! so a script can never drive a real session.
 
@@ -48,6 +48,9 @@ pub enum Inject {
     GestureLift,
     /// One finger on the touchscreen: a tap, or a drag to a second point.
     Touch { from: (f64, f64), target: (f64, f64) },
+    /// Closes the laptop lid, or opens it. Headless, the first screen is
+    /// the built-in panel.
+    Lid { closed: bool },
 }
 
 pub fn parse(verb: &str, rest: &str) -> Result<Inject, String> {
@@ -116,6 +119,11 @@ pub fn parse(verb: &str, rest: &str) -> Result<Inject, String> {
                 target: (number(target_x_arg)?, number(target_y_arg)?),
             }),
             _ => Err("touch takes x y, or x y x2 y2 to drag".into()),
+        },
+        "lid" => match args[..] {
+            ["close"] => Ok(Inject::Lid { closed: true }),
+            ["open"] => Ok(Inject::Lid { closed: false }),
+            _ => Err("lid takes close or open".into()),
         },
         "gesture" if args[..] == ["lift"] => Ok(Inject::GestureLift),
         "gesture" => {
@@ -288,6 +296,7 @@ impl Tileception {
             Inject::Gesture { gesture, .. } => self.inject_touch_gesture(gesture, time),
             Inject::GestureLift => self.gesture_end(false, time),
             Inject::Touch { from, target } => self.inject_touch(from, target, time),
+            Inject::Lid { closed } => self.pretend_lid(closed),
             // As a wheel reports it: 120ths of a notch, and 15 pixels a notch.
             Inject::Scroll(notches) => self.on_axis(&crate::input::AxisInput {
                 source: smithay::backend::input::AxisSource::Wheel,
@@ -404,6 +413,10 @@ mod tests {
         assert!(parse("gesture", "Swipe3Left 1 2").is_err());
         assert_eq!(parse("touch", "1 2"), Ok(Inject::Touch { from: (1.0, 2.0), target: (1.0, 2.0) }));
         assert!(parse("touch", "1 2 3").is_err());
+        assert_eq!(parse("lid", "close"), Ok(Inject::Lid { closed: true }));
+        assert_eq!(parse("lid", "open"), Ok(Inject::Lid { closed: false }));
+        assert!(parse("lid", "").is_err());
+        assert!(parse("lid", "shut").is_err());
     }
 
     #[test]

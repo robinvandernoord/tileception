@@ -74,7 +74,7 @@ struct PreviewDesktop {
 
 #[derive(Default)]
 pub struct Outputs {
-    connected: BTreeMap<String, Output>,
+    pub(crate) connected: BTreeMap<String, Output>,
     globals: BTreeMap<String, GlobalId>,
     preview: Option<OutputPreview>,
     generation: u64,
@@ -93,6 +93,8 @@ pub struct Outputs {
     departed: BTreeMap<String, Departed>,
     /// Screens that show another instead of a desktop of their own.
     pub mirroring: crate::mirroring::Mirroring,
+    /// The laptop lid, which can turn the built-in panel off.
+    pub lid: crate::lid::Lid,
 }
 
 /// What a screen that went had: its areas' desktops and which was active.
@@ -264,10 +266,15 @@ impl Tileception {
         allow_fallback: bool,
     ) -> Result<Vec<RuntimeOutput>, String> {
         crate::scale::validate(proposed)?;
+        let lid = self.lid_plan(proposed);
         let mut runtime = Vec::new();
         for output in self.outputs.connected.values() {
             let explicit = self.output_entry(proposed, output);
-            let mut setting = explicit.or_else(|| proposed.get("*")).cloned().unwrap_or_default();
+            let mut setting = self.configured_setting(proposed, output);
+            // The closed lid turns the panel off as `enabled = false` would.
+            if lid.panels_off.contains(&output.name()) {
+                setting.enabled = false;
+            }
             if output.name() == "winit" && explicit.is_none() {
                 if setting.mode.parse()?.is_some() || setting.transform != Default::default() {
                     tracing::debug!("ignoring wildcard mode and transform for nested output");
@@ -350,10 +357,8 @@ impl Tileception {
             if !allow_fallback {
                 return Err("cannot disable every connected monitor".into());
             }
-            let index = runtime
-                .iter()
-                .position(|target| ["eDP", "LVDS", "DSI"].iter().any(|prefix| target.output.name().starts_with(prefix)))
-                .unwrap_or(0);
+            let index =
+                runtime.iter().position(|target| crate::lid::is_builtin_panel(&target.output.name())).unwrap_or(0);
             runtime[index].enabled = true;
             tracing::warn!(output = %runtime[index].output.name(), "configuration disables every connected monitor; enabling fallback");
         }
@@ -678,6 +683,12 @@ impl Tileception {
         output: &Output,
     ) -> Option<&'a OutputConfig> {
         crate::scale::entry(outputs, &output.name(), self.output_identity(output).as_deref())
+    }
+
+    /// What `proposed` sets for `output` before the lid has its say; see
+    /// [`configured`].
+    pub fn configured_setting(&self, proposed: &BTreeMap<String, OutputConfig>, output: &Output) -> OutputConfig {
+        configured(proposed, &output.name(), self.output_identity(output).as_deref())
     }
 
     /// Returns whether a config reference (e.g. `mirror` or touchscreen `output`) matches `output`.
@@ -1634,7 +1645,16 @@ impl Tileception {
         // A config reload supersedes any preview; its old timer must do nothing.
         self.outputs.preview = None;
         let proposed = self.config.file.outputs.clone();
-        let runtime = self.proposed_outputs(&proposed, true)?;
+        let result = self.apply_configured_outputs(&proposed);
+        // Whether the screens changed or not, a closed lid with no other
+        // screen on hides everything.
+        let plan = self.lid_plan(&proposed);
+        self.settle_lid_lock(&plan);
+        result
+    }
+
+    fn apply_configured_outputs(&mut self, proposed: &BTreeMap<String, OutputConfig>) -> Result<(), String> {
+        let runtime = self.proposed_outputs(proposed, true)?;
         let previous = self.runtime_outputs();
         if let Err(error) = self.apply_runtime_outputs(&runtime) {
             return match self.apply_runtime_outputs(&previous) {
@@ -2085,6 +2105,15 @@ impl Tileception {
                 let monitor = mirror.map(monitor_suffix).unwrap_or_default();
                 format!("{name} mirrors {} {}x{}{monitor}\n", source.name(), size.w, size.h)
             }))
+            .chain(
+                self.lid_plan(&self.config.file.outputs)
+                    .panels_off
+                    .into_iter()
+                    .filter(|name| {
+                        self.output_named(name).is_none() && !self.outputs.mirroring.sources.contains_key(name)
+                    })
+                    .map(|name| format!("{name} off while the lid is closed\n")),
+            )
             .collect()
     }
 
@@ -2102,6 +2131,14 @@ impl Tileception {
 /// Every window of a world: tiled, floating and minimized.
 fn world_windows(world: &World) -> Vec<WindowId> {
     remembered_windows(&world.snapshot().root).into_iter().chain(world.minimized()).collect()
+}
+
+/// What `proposed` sets for a screen before the lid has its say: its own
+/// entry (monitor identity first, then connector), else `"*"`, else the
+/// defaults. Whether a screen is on comes from here for the display code
+/// and the lid alike, so they always agree.
+pub fn configured(proposed: &BTreeMap<String, OutputConfig>, connector: &str, identity: Option<&str>) -> OutputConfig {
+    crate::scale::entry(proposed, connector, identity).cloned().unwrap_or_default()
 }
 
 /// Formats the ` monitor "<identity>"` suffix for `outputs_status`.
