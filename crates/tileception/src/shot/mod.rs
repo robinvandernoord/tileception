@@ -130,6 +130,8 @@ struct Original {
     pixels: image::RgbaImage,
     /// Where the picker shows it, in the screen's pixels.
     shown: PixelArea,
+    /// Where the file was let go of, which gets the edited picture.
+    target: Option<crate::file_delivery::Target>,
 }
 
 /// What an edited picture is saved from: its pixels, the part of them to
@@ -164,6 +166,27 @@ impl Original {
         let origin = (screen.0 + left as i32, screen.1 + top as i32);
         Some((source, (left, top, right - left, bottom - top), origin, scale * grow))
     }
+}
+
+/// Opens a picture file: the formats Tileception reads by itself, and any
+/// other through ImageMagick, which hands over its first frame as a PNG.
+fn open_picture(path: &Path) -> Result<image::DynamicImage, String> {
+    let own = match image::open(path) {
+        Ok(picture) => return Ok(picture),
+        Err(error) => error.to_string(),
+    };
+    let Some(magick) = crate::file_jobs::Caps::current().magick() else { return Err(own) };
+    let converted = std::process::Command::new(magick)
+        .arg(path)
+        .args(["-auto-orient", "-delete", "1--1", "png:-"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("cannot run {magick}: {error}"))?;
+    if !converted.status.success() || converted.stdout.is_empty() {
+        return Err(own);
+    }
+    image::load_from_memory_with_format(&converted.stdout, image::ImageFormat::Png).map_err(|error| error.to_string())
 }
 
 /// Puts a picture on the backdrop, so see-through parts are saved as they
@@ -841,19 +864,25 @@ impl Tileception {
     /// frozen screen, on a dark backdrop, with all of it selected. One
     /// larger than the screen is shown at the size that fits and saved at
     /// its own.
-    pub(crate) fn edit_picture(&mut self, path: PathBuf, editing: Editing) {
+    pub(crate) fn edit_picture(
+        &mut self,
+        path: PathBuf,
+        editing: Editing,
+        target: Option<crate::file_delivery::Target>,
+    ) {
         if self.is_locked() || self.shot.is_some() {
             return;
         }
         let (sender, receiver) = smithay::reexports::calloop::channel::channel::<Result<image::RgbaImage, String>>();
         let opened = path.clone();
-        let mut path = Some(path);
+        let mut path = Some((path, target));
         let registered = self.loop_handle.insert_source(receiver, move |event, _, state| {
-            let (smithay::reexports::calloop::channel::Event::Msg(loaded), Some(path)) = (event, path.take()) else {
+            let (smithay::reexports::calloop::channel::Event::Msg(loaded), Some((path, target))) = (event, path.take())
+            else {
                 return;
             };
             match loaded {
-                Ok(picture) => state.edit_loaded_picture(path, picture, editing),
+                Ok(picture) => state.edit_loaded_picture(path, picture, editing, target),
                 Err(error) => state.notify_locally("Could not open the picture", &error, Urgency::Normal),
             }
         });
@@ -861,7 +890,7 @@ impl Tileception {
             return tracing::error!("picture editor: {error}");
         }
         let started = std::thread::Builder::new().name("tileception-picture-open".into()).spawn(move || {
-            let loaded = image::open(&opened).map_err(|error| error.to_string()).map(|picture| {
+            let loaded = open_picture(&opened).map(|picture| {
                 let mut picture = picture.to_rgba8();
                 flatten(&mut picture);
                 picture
@@ -873,7 +902,13 @@ impl Tileception {
         }
     }
 
-    fn edit_loaded_picture(&mut self, path: PathBuf, picture: image::RgbaImage, editing: Editing) {
+    fn edit_loaded_picture(
+        &mut self,
+        path: PathBuf,
+        picture: image::RgbaImage,
+        editing: Editing,
+        target: Option<crate::file_delivery::Target>,
+    ) {
         if self.is_locked() || self.shot.is_some() {
             return;
         }
@@ -901,7 +936,7 @@ impl Tileception {
             Editing::Annotate => Tool::Arrow,
             Editing::Redact => Tool::Redact,
         };
-        shot.picture = Some(Original { path, pixels: picture, shown: area });
+        shot.picture = Some(Original { path, pixels: picture, shown: area, target });
         shot.changed();
         self.shot = Some(shot);
         self.force_keyboard_focus_sync();
@@ -1609,15 +1644,13 @@ impl Tileception {
                 self.close_notification_later(notification_id);
             }
             Finish::Save(export) if shot.picture.is_some() => {
-                // An edited picture goes beside its original, which is kept.
-                let Some(original) = shot.picture.as_ref().map(|original| original.path.as_path()) else { return };
-                let name = format!("{} edited.{}", crate::file_jobs::stem_of(original), export.format.extension());
-                let folder = original.parent().unwrap_or(Path::new("/"));
-                let path = crate::file_jobs::unique_in(folder, &name, &mut std::collections::HashSet::new());
-                match std::fs::write(&path, &file) {
-                    Ok(()) => self.notify_saved("Edited picture saved", &path, preview),
-                    Err(error) => self.notify_locally("Picture not saved", &error.to_string(), Urgency::Normal),
-                }
+                // An edited picture goes where a job's result would; its
+                // original is kept.
+                let Some(original) = shot.picture.take() else { return };
+                let name =
+                    format!("{} edited.{}", crate::file_jobs::stem_of(&original.path), export.format.extension());
+                let folder = original.path.parent().unwrap_or(Path::new("/")).to_path_buf();
+                self.deliver_made("Edited picture saved", &name, &file, &folder, original.target, preview);
             }
             Finish::Save(export) => {
                 let Some(path) = stamped(&screenshots_dir(), "screenshot", export.format.extension()) else {
@@ -2396,7 +2429,8 @@ mod tests {
     fn an_edited_picture_is_cut_from_its_own_pixels() {
         // 4000 x 1000, shown 800 x 200 at 100, 300 of a 1000 x 800 screen.
         let pixels = image::RgbaImage::from_pixel(4000, 1000, image::Rgba([0, 255, 0, 255]));
-        let original = Original { path: PathBuf::from("/tmp/wide.png"), pixels, shown: (100, 300, 800, 200) };
+        let original =
+            Original { path: PathBuf::from("/tmp/wide.png"), pixels, shown: (100, 300, 800, 200), target: None };
         // All of it, with backdrop around: the whole picture and none of the backdrop.
         let (source, area, origin, scale) = original.place((0, 0, 1000, 800), 1.0).unwrap();
         assert_eq!(area, (0, 0, 4000, 1000));
@@ -2417,7 +2451,8 @@ mod tests {
         let pixels = image::RgbaImage::from_fn(40, 40, |column, _| {
             image::Rgba(if column < 20 { [255, 0, 0, 255] } else { [0, 0, 255, 255] })
         });
-        let original = Original { path: PathBuf::from("/tmp/halves.png"), pixels, shown: (10, 10, 20, 20) };
+        let original =
+            Original { path: PathBuf::from("/tmp/halves.png"), pixels, shown: (10, 10, 20, 20), target: None };
         let (source, area, origin, scale) = original.place((10, 10, 20, 20), 1.0).unwrap();
         let mut pixmap = marks::crop(&source, area).unwrap();
         // Over the right half, in the screen's points.
@@ -2426,6 +2461,21 @@ mod tests {
         let pixel = |column: u32, row: u32| pixmap.pixel(column, row).map(|colour| (colour.red(), colour.blue()));
         assert_eq!(pixel(5, 5), Some((255, 0)));
         assert_eq!(pixel(30, 20), Some((0, 255)));
+    }
+
+    #[test]
+    fn a_picture_in_another_format_opens_through_imagemagick() {
+        let Some(magick) = crate::file_jobs::Caps::current().magick() else { return };
+        let folder = std::env::temp_dir().join(format!("tileception-open-picture-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let scan = folder.join("scan [1].tiff");
+        let made = std::process::Command::new(magick).args(["-size", "30x20", "xc:red"]).arg(&scan).status().unwrap();
+        assert!(made.success());
+        let picture = open_picture(&scan).unwrap().to_rgba8();
+        assert_eq!(picture.dimensions(), (30, 20));
+        assert_eq!(picture.get_pixel(5, 5).0, [255, 0, 0, 255]);
+        assert!(open_picture(&folder.join("missing.tiff")).is_err());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

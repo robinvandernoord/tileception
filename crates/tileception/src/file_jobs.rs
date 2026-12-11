@@ -287,7 +287,7 @@ pub enum Recipe {
     /// The files themselves into this folder.
     MoveTo(PathBuf),
     /// The files themselves to a nearby device (`local_send.rs`).
-    Send(crate::local_send::Peer),
+    Send(crate::local_send::Peer, Option<Secret>),
 }
 
 /// A password on its way to a helper. It is never printed.
@@ -398,7 +398,7 @@ impl Recipe {
             Recipe::Join | Recipe::Segments(_) => need("ffmpeg", "FFmpeg"),
             Recipe::Trash => need("gio", "gio (libglib2.0-bin)"),
             Recipe::MoveTo(_) => None,
-            Recipe::Send(_) => need("curl", "curl"),
+            Recipe::Send(..) => need("curl", "curl"),
         }
     }
 }
@@ -502,6 +502,8 @@ pub enum Step {
     /// Sends the files to a device, which asks its user first.
     Send {
         peer: crate::local_send::Peer,
+        /// The PIN the device asks for, once it has asked.
+        pin: Option<Secret>,
         inputs: Vec<PathBuf>,
         scratch: PathBuf,
     },
@@ -618,8 +620,13 @@ pub fn plan(job: &Job, stage: &Path, caps: &Caps) -> Result<Plan, String> {
             plan.steps.push(run("ffmpeg", args));
         }
         Recipe::Trash => plan.steps.push(run_on("gio", &["trash", "--"], &inputs)),
-        Recipe::Send(peer) => {
-            plan.steps.push(Step::Send { peer: peer.clone(), inputs: job.inputs.clone(), scratch: scratch.clone() });
+        Recipe::Send(peer, pin) => {
+            plan.steps.push(Step::Send {
+                peer: peer.clone(),
+                pin: pin.clone(),
+                inputs: job.inputs.clone(),
+                scratch: scratch.clone(),
+            });
         }
         Recipe::MoveTo(folder) => {
             let mut taken = HashSet::new();
@@ -867,7 +874,7 @@ fn one(recipe: &Recipe, input: &Path, out: &Path, scratch: &Path, caps: &Caps) -
         | Recipe::PdfMerge
         | Recipe::Join
         | Recipe::Trash
-        | Recipe::Send(_)
+        | Recipe::Send(..)
         | Recipe::MoveTo(_) => return Err("this action works on everything dragged at once".into()),
     })
 }
@@ -1118,10 +1125,11 @@ fn take(step: &Step, log: &Path, handle: &Handle) -> Result<(), String> {
             }
             std::fs::write(into, list).map_err(failed)
         }
-        Step::Send { peer, inputs, scratch } => {
+        Step::Send { peer, pin, inputs, scratch } => {
             let mut curl =
                 |args: Vec<OsString>, printed: &Path| run_program("curl", &args, None, Some(printed), log, handle);
-            crate::local_send::send(peer, inputs, scratch, &mut curl).map(|_| ())
+            let pin = pin.as_ref().map(|pin| pin.0.as_str());
+            crate::local_send::send(peer, pin, inputs, scratch, &mut curl).map(|_| ())
         }
         Step::Run { program, args, dir, stdout } => {
             run_program(program, args, dir.as_deref(), stdout.as_deref(), log, handle)

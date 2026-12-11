@@ -372,10 +372,14 @@ fn accepted(answer: &str) -> Result<(String, HashMap<String, String>), String> {
     Ok((session.to_string(), tokens))
 }
 
+/// The failure of a send to a device that wants a PIN first, or another
+/// one than it was given. Tileception then asks for it and sends again.
+pub const PIN_ASKED: &str = "the device asks for a PIN";
+
 /// Why a device did not take what it was asked to.
 fn refusal(code: u32, alias: &str) -> String {
     match code {
-        401 => format!("{alias} asks for a PIN, which Tileception cannot give yet; turn the PIN off there"),
+        401 => PIN_ASKED.to_string(),
         403 => format!("{alias} declined"),
         409 => format!("{alias} is busy with another transfer"),
         429 => format!("{alias} was asked too often; try again in a moment"),
@@ -416,7 +420,13 @@ fn request(address: String, rest: &[&std::ffi::OsStr]) -> Vec<OsString> {
 
 /// Sends what was dragged to a device, which first asks its user. The
 /// number of files it took: it may take only some, or have them all.
-pub fn send(peer: &Peer, inputs: &[PathBuf], scratch: &Path, curl: &mut Curl<'_>) -> Result<usize, String> {
+pub fn send(
+    peer: &Peer,
+    pin: Option<&str>,
+    inputs: &[PathBuf],
+    scratch: &Path,
+    curl: &mut Curl<'_>,
+) -> Result<usize, String> {
     let items = items(inputs)?;
     if items.is_empty() {
         return Err("there are no files in it to send".into());
@@ -427,19 +437,34 @@ pub fn send(peer: &Peer, inputs: &[PathBuf], scratch: &Path, curl: &mut Curl<'_>
     std::fs::write(&asked, prepare_body(&Sender::new(), &items)).map_err(|error| error.to_string())?;
     let mut body = OsString::from("@");
     body.push(&asked);
+    // The address goes to curl in a file only this user reads: with a PIN
+    // in it, it is not for the list of running programs.
+    let address = match pin {
+        Some(pin) => format!("{}?pin={}", peer.api("prepare-upload"), in_query(pin)),
+        None => peer.api("prepare-upload"),
+    };
+    let settings = scratch.join("send-address.txt");
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&settings)
+            .map_err(|error| error.to_string())?;
+        file.write_all(format!("url = \"{address}\"\n").as_bytes()).map_err(|error| error.to_string())?;
+    }
     // No time limit: the device waits for its user to say yes.
-    let prepare = request(
-        peer.api("prepare-upload"),
-        &[
-            "-o".as_ref(),
-            answer.as_os_str(),
-            "-H".as_ref(),
-            "Content-Type: application/json".as_ref(),
-            "--data-binary".as_ref(),
-            &body,
-        ],
-    );
-    curl(prepare, &code)?;
+    let mut prepare: Vec<OsString> =
+        ["-sS", "-k", "-g", "--connect-timeout", "6", "-w", "%{http_code}"].map(OsString::from).to_vec();
+    prepare.extend(["-H", "Content-Type: application/json", "--data-binary"].map(OsString::from));
+    prepare.push(body);
+    prepare.extend([OsString::from("-o"), answer.clone().into_os_string(), OsString::from("-K")]);
+    prepare.push(settings.clone().into_os_string());
+    let asked_device = curl(prepare, &code);
+    let _ = std::fs::remove_file(&settings);
+    asked_device?;
     match answer_code(&code)? {
         200 => {}
         204 => return Ok(0),
@@ -628,7 +653,7 @@ mod tests {
         assert_eq!(in_query("s 1&t=0"), "s%201%26t%3D0");
         assert!(accepted("{}").is_err());
         assert_eq!(refusal(403, "Phone"), "Phone declined");
-        assert!(refusal(401, "Phone").contains("PIN"));
+        assert_eq!(refusal(401, "Phone"), PIN_ASKED);
     }
 
     /// The requests a receiver got: their first line and what came with it.
@@ -661,6 +686,8 @@ mod tests {
                     body.extend_from_slice(&chunk[..read]);
                 }
                 let first = head.lines().next().unwrap().to_string();
+                // One that answers 401 wants the PIN 4821.
+                let answers = if answers == 401 && first.contains("?pin=4821 ") { 200 } else { answers };
                 let reply = if first.contains("/prepare-upload") && answers != 200 {
                     String::new()
                 } else if first.contains("/prepare-upload") {
@@ -721,7 +748,7 @@ mod tests {
             model: None,
             fingerprint: String::new(),
         };
-        let sent = send(&peer, &[odd, big, skipped], &folder.join("tmp"), &mut real_curl).unwrap();
+        let sent = send(&peer, None, &[odd, big, skipped], &folder.join("tmp"), &mut real_curl).unwrap();
         assert_eq!(sent, 2);
         let taken = taken.lock().unwrap();
         assert_eq!(taken.len(), 2);
@@ -732,6 +759,37 @@ mod tests {
         );
         assert_eq!(taken[0].1, b"the report");
         assert_eq!(taken[1].1.len(), 300_000);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_receiver_with_a_pin_takes_files_sent_with_it() {
+        if !has_curl() {
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("tileception-send-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let scratch = folder.join("tmp");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let file = folder.join("a.txt");
+        std::fs::write(&file, b"a").unwrap();
+        let taken = Taken::default();
+        let port = receiver(taken.clone(), 401);
+        let peer = Peer {
+            alias: "Phone".into(),
+            address: local(),
+            port,
+            https: false,
+            model: None,
+            fingerprint: String::new(),
+        };
+        let files = [file];
+        assert_eq!(send(&peer, None, &files, &scratch, &mut real_curl).unwrap_err(), PIN_ASKED);
+        assert_eq!(send(&peer, Some("0000"), &files, &scratch, &mut real_curl).unwrap_err(), PIN_ASKED);
+        assert_eq!(send(&peer, Some("4821"), &files, &scratch, &mut real_curl), Ok(1));
+        assert_eq!(taken.lock().unwrap().len(), 1);
+        // The address with the PIN in it is not left behind.
+        assert!(!scratch.join("send-address.txt").exists());
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -754,7 +812,7 @@ mod tests {
             model: None,
             fingerprint: String::new(),
         };
-        let refused = send(&peer, &[file], &folder.join("tmp"), &mut real_curl).unwrap_err();
+        let refused = send(&peer, None, &[file], &folder.join("tmp"), &mut real_curl).unwrap_err();
         assert_eq!(refused, "Phone declined");
         let _ = std::fs::remove_dir_all(&folder);
     }

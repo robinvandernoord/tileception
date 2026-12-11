@@ -75,6 +75,8 @@ pub struct FileJobs {
     served: Option<Vec<PathBuf>>,
     /// Searches for nearby devices that wait for one to be picked.
     sends: HashMap<u64, Asked>,
+    /// Where the files were let go of whose password is being asked for.
+    asked_target: Option<Target>,
 }
 
 /// Files that wait for the device they go to.
@@ -92,6 +94,9 @@ struct Running {
     done: String,
     notification: Option<u32>,
     target: Option<Target>,
+    /// For a send to a nearby device: the device, the files and whether a
+    /// PIN went along, to ask for the PIN when the device wants one.
+    send: Option<(Peer, Vec<PathBuf>, bool)>,
 }
 
 struct Delivery {
@@ -178,7 +183,7 @@ impl Tileception {
             Effect::Run(job) => {
                 self.start_file_job(job, target);
             }
-            Effect::Edit { file, editing } => self.edit_picture(file, editing),
+            Effect::Edit { file, editing } => self.edit_picture(file, editing, target),
             Effect::AskPassword { files, protect, label } => {
                 let title = format!("{label}: {}", subject(&files));
                 let message = if protect {
@@ -186,6 +191,7 @@ impl Tileception {
                 } else {
                     "A copy without a password is made with it. The original stays as it is."
                 };
+                self.file_jobs.asked_target = target;
                 let purpose = crate::password::Purpose::Pdf { files, protect, label };
                 self.open_password_prompt(crate::password::Prompt::new(purpose, &title, message, ""));
             }
@@ -249,10 +255,52 @@ impl Tileception {
         let Some(peer) = waiting.peers.get(device).cloned() else {
             return Err(format!("search {asked} found {} device(s), counted from 0", waiting.peers.len()));
         };
-        let label = format!("Send to {}", peer.alias);
-        let job = Job { recipe: Recipe::Send(peer), naming: file_jobs::Naming::Says(""), inputs: waiting.files, label };
-        self.start_file_job(job, None);
+        self.send_to_device(peer, waiting.files, None);
         Ok(())
+    }
+
+    fn send_to_device(&mut self, peer: Peer, files: Vec<PathBuf>, pin: Option<file_jobs::Secret>) {
+        let label = format!("Send to {}", peer.alias);
+        let job = Job { recipe: Recipe::Send(peer, pin), naming: file_jobs::Naming::Says(""), inputs: files, label };
+        self.start_file_job(job, None);
+    }
+
+    /// The password prompt was answered with a device's PIN: send again.
+    pub(crate) fn send_pin_given(&mut self, peer: Peer, files: Vec<PathBuf>, pin: &str) {
+        self.send_to_device(peer, files, Some(file_jobs::Secret(pin.trim().to_string())));
+    }
+
+    /// A file Tileception made itself, such as an edited picture, goes
+    /// where a job's result would: onto the window the original was let go
+    /// of over, or beside the original.
+    pub(crate) fn deliver_made(
+        &mut self,
+        title: &str,
+        name: &str,
+        bytes: &[u8],
+        beside: &std::path::Path,
+        target: Option<Target>,
+        preview: Option<tileception_notify::Image>,
+    ) {
+        let Some(target) = target else {
+            let path = file_jobs::unique_in(beside, name, &mut std::collections::HashSet::new());
+            return match std::fs::write(&path, bytes) {
+                Ok(()) => self.notify_saved(title, &path, preview),
+                Err(error) => self.notify_locally(&format!("{title}: not saved"), &error.to_string(), Urgency::Normal),
+            };
+        };
+        self.file_jobs.next += 1;
+        let folder = stage_root().join(format!("{}-{}", std::process::id(), self.file_jobs.next)).join("0");
+        let staged = folder.join(name);
+        let written = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&staged, bytes));
+        match written {
+            Ok(()) => {
+                let outputs = vec![Output { staged, beside: beside.to_path_buf() }];
+                self.deliver_results(title.to_string(), outputs, target);
+            }
+            // Without the staging folder there is still the original's.
+            Err(_) => self.deliver_made(title, name, bytes, beside, None, preview),
+        }
     }
 
     /// The password prompt was answered for PDFs: make the copies.
@@ -261,7 +309,8 @@ impl Tileception {
         let (recipe, word) =
             if protect { (Recipe::PdfProtect(secret), "protected") } else { (Recipe::PdfUnlock(secret), "unlocked") };
         let job = Job { recipe, naming: file_jobs::Naming::Copy(word, None), inputs: files, label };
-        self.start_file_job(job, None);
+        let target = self.file_jobs.asked_target.take();
+        self.start_file_job(job, target);
     }
 
     /// Puts files on the clipboard the way file managers do, so they paste
@@ -301,8 +350,12 @@ impl Tileception {
         let done = match &job.recipe {
             Recipe::Trash => "Moved to the Trash".to_string(),
             Recipe::MoveTo(folder) => format!("Moved to {}", folder.display()),
-            Recipe::Send(_) => "Sent".to_string(),
+            Recipe::Send(..) => "Sent".to_string(),
             _ => "Done".to_string(),
+        };
+        let send = match &job.recipe {
+            Recipe::Send(peer, pin) => Some((peer.clone(), job.inputs.clone(), pin.is_some())),
+            _ => None,
         };
         let stage = stage_root().join(format!("{}-{number}", std::process::id()));
         let results = self.file_jobs.results.clone();
@@ -312,7 +365,7 @@ impl Tileception {
                 let _ = results.send((number, outcome));
             }
         });
-        self.file_jobs.running.insert(number, Running { handle, title, done, notification: None, target });
+        self.file_jobs.running.insert(number, Running { handle, title, done, notification: None, target, send });
         let slow = self.loop_handle.insert_source(Timer::from_duration(SLOW), move |_, _, state| {
             state.file_job_is_slow(number);
             TimeoutAction::Drop
@@ -355,6 +408,13 @@ impl Tileception {
         }
         match outcome {
             Outcome::Cancelled => tracing::info!("file actions: job {number} was cancelled"),
+            Outcome::Failed(reason) if reason == local_send::PIN_ASKED && running.send.is_some() => {
+                let Some((peer, files, wrong)) = running.send else { return };
+                let title = format!("{}: {}", running.title, if wrong { "that PIN was not accepted" } else { "PIN" });
+                let message = "The device only takes files with the PIN set in its LocalSend settings.";
+                let purpose = crate::password::Purpose::SendPin { peer, files };
+                self.open_password_prompt(crate::password::Prompt::new(purpose, &title, message, ""));
+            }
             Outcome::Failed(reason) => {
                 tracing::warn!("file actions: job {number} failed: {reason}");
                 self.notify_locally(&format!("{} failed", running.title), &reason, Urgency::Normal);
