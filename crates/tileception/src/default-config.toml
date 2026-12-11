@@ -63,15 +63,15 @@ autostart = []
 # it also maps this machine's shared edge onto the whole edge of the other;
 # off, the two edges meet centred, pixel for pixel.
 # stretch_screen_edges = false
-# While dragging files, show what Shift, Ctrl and Alt hold for them beside
-# the drag's card: conversions, tools and file actions. Tap a key to open its
-# list, type to search, scroll or press Up and Down to browse, Esc for a normal drop. Only
-# Copy path, Show in file manager and Open a terminal here work so far;
-# the others are listed as not available yet and do nothing.
+# While dragging files, tapping Shift, Ctrl or Alt opens what it holds for
+# them beside the drag's card: conversions, tools and file actions. Tap the
+# key again or scroll to browse, type to search, Esc for a normal drop.
+# Conversions and tools run installed programs such as FFmpeg; a row whose
+# program is missing says which one it needs.
 # file_actions = false
-# Show a preview as soon as a file drag starts. Set to false to wait for
-# a Shift, Ctrl or Alt tap before showing the panel.
-# file_actions_preview = true
+# Also show a preview of the three groups as soon as a file drag starts,
+# before any key is tapped.
+# file_actions_preview = false
 
 [clipboard]
 # Keep the regular copy/paste clipboard after its source application closes.
