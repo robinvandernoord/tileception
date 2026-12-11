@@ -919,6 +919,27 @@ impl<'a> Painter<'a> {
         &self.state.theme
     }
 
+    /// An active single-line field, with its selection and caret.
+    pub fn field(&mut self, rect: Rect, input: &crate::text_input::TextInput, style: Style) {
+        let theme = self.theme();
+        let image = self.state.text.borrow_mut().field(
+            &input.text,
+            &theme.font,
+            style.size,
+            style.colour,
+            rect.w as f32,
+            crate::text::Field {
+                cursor: input.cursor,
+                anchor: input.anchor,
+                visible: true,
+                accent: theme.accent.straight_rgba8(),
+            },
+        );
+        if let Some(image) = image {
+            self.image(&image.buffer, (rect.x, rect.y + (rect.h - image.height) / 2.0));
+        }
+    }
+
     /// The renderer, for an element the painter has no method for.
     pub fn renderer(&mut self) -> &mut GlesRenderer {
         self.renderer

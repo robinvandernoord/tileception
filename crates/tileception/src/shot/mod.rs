@@ -118,7 +118,104 @@ pub struct Shot {
     sources: record::Sources,
     /// The feedback dialog this picks a picture for, waiting meanwhile.
     feedback: Option<Box<crate::feedback::Feedback>>,
+    /// The picture file this edits instead of the screen (a file action):
+    /// Save puts the result beside it.
+    picture: Option<Original>,
 }
+
+/// A picture file that is edited: the picker shows it at a size that fits
+/// the screen, and what is saved is cut from these pixels, at their size.
+struct Original {
+    path: PathBuf,
+    pixels: image::RgbaImage,
+    /// Where the picker shows it, in the screen's pixels.
+    shown: PixelArea,
+    /// Where the file was let go of, which gets the edited picture.
+    target: Option<crate::file_delivery::Target>,
+}
+
+/// What an edited picture is saved from: its pixels, the part of them to
+/// keep, and where that part starts and how many pixels a point is when
+/// the marks are drawn into it.
+type Placed<'a> = (marks::Source<'a>, PixelArea, (i32, i32), f64);
+
+impl Original {
+    /// The picture's own pixels under `area` of the screen, whose `scale`
+    /// is pixels to a point. None when the area misses the picture; the
+    /// backdrop around it is left out.
+    fn place(&self, area: PixelArea, scale: f64) -> Option<Placed<'_>> {
+        let (shown_left, shown_top, shown_width, shown_height) = self.shown;
+        let (width, height) = self.pixels.dimensions();
+        let grow = f64::from(width) / f64::from(shown_width.max(1));
+        let left = area.0.max(shown_left);
+        let top = area.1.max(shown_top);
+        let right = (area.0 + area.2).min(shown_left + shown_width);
+        let bottom = (area.1 + area.3).min(shown_top + shown_height);
+        if right <= left || bottom <= top {
+            return None;
+        }
+        let own = |edge: u32, start: u32, most: u32| ((f64::from(edge - start) * grow).round() as u32).min(most);
+        let (left, right) = (own(left, shown_left, width), own(right, shown_left, width));
+        let (top, bottom) = (own(top, shown_top, height), own(bottom, shown_top, height));
+        if right <= left || bottom <= top {
+            return None;
+        }
+        // The screen's first pixel, counted in the picture's.
+        let screen = ((f64::from(shown_left) * grow).round() as i32, (f64::from(shown_top) * grow).round() as i32);
+        let source = marks::Source { rgba: self.pixels.as_raw(), width, height, left: screen.0, top: screen.1 };
+        let origin = (screen.0 + left as i32, screen.1 + top as i32);
+        Some((source, (left, top, right - left, bottom - top), origin, scale * grow))
+    }
+}
+
+/// Opens a picture file: the formats Tileception reads by itself, and any
+/// other through ImageMagick, which hands over its first frame as a PNG.
+fn open_picture(path: &Path) -> Result<image::DynamicImage, String> {
+    let own = match image::open(path) {
+        Ok(picture) => return Ok(picture),
+        Err(error) => error.to_string(),
+    };
+    let Some(magick) = crate::file_jobs::Caps::current().magick() else { return Err(own) };
+    let converted = std::process::Command::new(magick)
+        .arg(path)
+        .args(["-auto-orient", "-delete", "1--1", "png:-"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("cannot run {magick}: {error}"))?;
+    if !converted.status.success() || converted.stdout.is_empty() {
+        return Err(own);
+    }
+    image::load_from_memory_with_format(&converted.stdout, image::ImageFormat::Png).map_err(|error| error.to_string())
+}
+
+/// Puts a picture on the backdrop, so see-through parts are saved as they
+/// are shown.
+fn flatten(picture: &mut image::RgbaImage) {
+    for pixel in picture.pixels_mut() {
+        let alpha = u32::from(pixel[3]);
+        if alpha < 255 {
+            for channel in 0..3 {
+                let mixed = u32::from(pixel[channel]) * alpha + u32::from(BACKDROP[channel]) * (255 - alpha);
+                pixel[channel] = ((mixed + 127) / 255) as u8;
+            }
+            pixel[3] = 255;
+        }
+    }
+}
+
+/// What a file action opens a picture in the picker for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Editing {
+    Crop,
+    Annotate,
+    Redact,
+}
+
+/// The backdrop around a picture that is edited.
+const BACKDROP: [u8; 4] = [0x14, 0x16, 0x1a, 0xff];
+/// The part of the screen a picture may fill, leaving room for the tools.
+const PICTURE_FILL: f64 = 0.8;
 
 /// A picture attached to feedback, kept so Edit can reopen it: the frozen
 /// screen, the area and the marks on it.
@@ -145,7 +242,7 @@ struct Still {
 
 impl Still {
     fn source(&self) -> marks::Source<'_> {
-        marks::Source { rgba: &self.rgba, width: self.width as u32, height: self.height as u32 }
+        marks::Source { rgba: &self.rgba, width: self.width as u32, height: self.height as u32, left: 0, top: 0 }
     }
 
     /// The colour at a pixel, or none outside the screen.
@@ -167,6 +264,28 @@ impl Still {
         let bottom = (rect.loc.y + rect.size.h).clamp(0, self.height);
         (right > left && bottom > top).then(|| (left as u32, top as u32, (right - left) as u32, (bottom - top) as u32))
     }
+}
+
+/// An area in pixels: left, top, width, height.
+type PixelArea = (u32, u32, u32, u32);
+
+/// A picture in the middle of a screen-sized backdrop, as RGBA, and where
+/// it is on it: left, top, width, height. One too large is made to fit.
+fn picture_on_backdrop(picture: &image::RgbaImage, screen: (u32, u32)) -> (Vec<u8>, PixelArea) {
+    let room = (f64::from(screen.0) * PICTURE_FILL, f64::from(screen.1) * PICTURE_FILL);
+    let fit = (room.0 / f64::from(picture.width())).min(room.1 / f64::from(picture.height())).min(1.0);
+    let width = ((f64::from(picture.width()) * fit).round() as u32).clamp(1, screen.0);
+    let height = ((f64::from(picture.height()) * fit).round() as u32).clamp(1, screen.1);
+    let shown = if (width, height) == picture.dimensions() {
+        std::borrow::Cow::Borrowed(picture)
+    } else {
+        std::borrow::Cow::Owned(image::imageops::resize(picture, width, height, image::imageops::FilterType::Triangle))
+    };
+    let (left, top) = ((screen.0 - width) / 2, (screen.1 - height) / 2);
+    let mut canvas = image::RgbaImage::from_pixel(screen.0, screen.1, image::Rgba(BACKDROP));
+    // Over the backdrop, so a see-through picture shows it.
+    image::imageops::overlay(&mut canvas, shown.as_ref(), i64::from(left), i64::from(top));
+    (canvas.into_raw(), (left, top, width, height))
 }
 
 /// A picture file's bytes.
@@ -376,6 +495,7 @@ impl Shot {
             generation: 0,
             sources: record::Sources::load(),
             feedback: None,
+            picture: None,
         }
     }
 
@@ -739,6 +859,90 @@ impl Tileception {
         self.schedule_render();
     }
 
+    /// Opens a picture file in the picker, to crop it, draw on it or
+    /// redact parts of it (a file action). The picture stands in for the
+    /// frozen screen, on a dark backdrop, with all of it selected. One
+    /// larger than the screen is shown at the size that fits and saved at
+    /// its own.
+    pub(crate) fn edit_picture(
+        &mut self,
+        path: PathBuf,
+        editing: Editing,
+        target: Option<crate::file_delivery::Target>,
+    ) {
+        if self.is_locked() || self.shot.is_some() {
+            return;
+        }
+        let (sender, receiver) = smithay::reexports::calloop::channel::channel::<Result<image::RgbaImage, String>>();
+        let opened = path.clone();
+        let mut path = Some((path, target));
+        let registered = self.loop_handle.insert_source(receiver, move |event, _, state| {
+            let (smithay::reexports::calloop::channel::Event::Msg(loaded), Some((path, target))) = (event, path.take())
+            else {
+                return;
+            };
+            match loaded {
+                Ok(picture) => state.edit_loaded_picture(path, picture, editing, target),
+                Err(error) => state.notify_locally("Could not open the picture", &error, Urgency::Normal),
+            }
+        });
+        if let Err(error) = registered {
+            return tracing::error!("picture editor: {error}");
+        }
+        let started = std::thread::Builder::new().name("tileception-picture-open".into()).spawn(move || {
+            let loaded = open_picture(&opened).map(|picture| {
+                let mut picture = picture.to_rgba8();
+                flatten(&mut picture);
+                picture
+            });
+            let _ = sender.send(loaded);
+        });
+        if let Err(error) = started {
+            tracing::error!("picture editor: {error}");
+        }
+    }
+
+    fn edit_loaded_picture(
+        &mut self,
+        path: PathBuf,
+        picture: image::RgbaImage,
+        editing: Editing,
+        target: Option<crate::file_delivery::Target>,
+    ) {
+        if self.is_locked() || self.shot.is_some() {
+            return;
+        }
+        let (screen_w, screen_h) = self.output_pixels();
+        if screen_w <= 0 || screen_h <= 0 || picture.width() == 0 || picture.height() == 0 {
+            return;
+        }
+        let (rgba, area) = picture_on_backdrop(&picture, (screen_w as u32, screen_h as u32));
+        self.cancel_colour_pick();
+        let scale = self.scale;
+        let buffer =
+            MemoryRenderBuffer::from_slice(&rgba, Fourcc::Abgr8888, (screen_w, screen_h), 1, Transform::Normal, None);
+        let mut shot = Shot::new(self.output.clone());
+        shot.still =
+            Some(Rc::new(Still { rgba, width: screen_w, height: screen_h, scale, buffer, includes_wizard: false }));
+        let (left, top, width, height) = area;
+        shot.selection = Some(Rect::new(
+            f64::from(left) / scale,
+            f64::from(top) / scale,
+            f64::from(width) / scale,
+            f64::from(height) / scale,
+        ));
+        shot.tool = match editing {
+            Editing::Crop => Tool::Select,
+            Editing::Annotate => Tool::Arrow,
+            Editing::Redact => Tool::Redact,
+        };
+        shot.picture = Some(Original { path, pixels: picture, shown: area, target });
+        shot.changed();
+        self.shot = Some(shot);
+        self.force_keyboard_focus_sync();
+        self.schedule_render();
+    }
+
     /// Queues a still of the screen under the picker, which leaves itself out.
     fn take_shot_still(&mut self) {
         let region = smithay::utils::Rectangle::from_size(self.output_pixels().into());
@@ -816,7 +1020,7 @@ impl Tileception {
         let Some(shot) = self.shot.as_ref() else { return };
         if shot.output != self.output {
             // Before anything is picked, the picker follows the pointer to another screen.
-            if shot.selection.is_none() && shot.drag.is_none() {
+            if shot.selection.is_none() && shot.drag.is_none() && shot.picture.is_none() {
                 let output = self.output.clone();
                 if let Some(shot) = self.shot.as_mut() {
                     shot.output = output;
@@ -1156,7 +1360,8 @@ impl Tileception {
 
     /// Freezes the screen again (with a new still) or shows it live.
     fn toggle_shot_live(&mut self) {
-        let Some(shot) = self.shot.as_mut() else { return };
+        // A picture file has no live screen behind it.
+        let Some(shot) = self.shot.as_mut().filter(|shot| shot.picture.is_none()) else { return };
         shot.live = !shot.live;
         let live = shot.live;
         shot.changed();
@@ -1166,7 +1371,8 @@ impl Tileception {
     }
 
     fn record_shot(&mut self) {
-        let Some(shot) = self.shot.as_ref().filter(|shot| shot.feedback.is_none()) else { return };
+        let waits = |shot: &&Shot| shot.feedback.is_none() && shot.picture.is_none();
+        let Some(shot) = self.shot.as_ref().filter(waits) else { return };
         let Some(selection) = shot.selection else { return };
         let sources = shot.sources;
         self.cancel_shot();
@@ -1437,6 +1643,15 @@ impl Tileception {
                 }
                 self.close_notification_later(notification_id);
             }
+            Finish::Save(export) if shot.picture.is_some() => {
+                // An edited picture goes where a job's result would; its
+                // original is kept.
+                let Some(original) = shot.picture.take() else { return };
+                let name =
+                    format!("{} edited.{}", crate::file_jobs::stem_of(&original.path), export.format.extension());
+                let folder = original.path.parent().unwrap_or(Path::new("/")).to_path_buf();
+                self.deliver_made("Edited picture saved", &name, &file, &folder, original.target, preview);
+            }
             Finish::Save(export) => {
                 let Some(path) = stamped(&screenshots_dir(), "screenshot", export.format.extension()) else {
                     self.notify_locally(
@@ -1467,18 +1682,16 @@ impl Tileception {
         let still = shot.still.as_ref().ok_or("the screen was not captured")?;
         let selection = shot.selection.ok_or("nothing was selected")?;
         let area = still.pixels(selection).ok_or("the area is off the screen")?;
-        let source = still.source();
+        let (source, area, origin, scale) = match &shot.picture {
+            Some(original) => original.place(area, still.scale).ok_or("the area is outside the picture")?,
+            None => (still.source(), area, (area.0 as i32, area.1 as i32), still.scale),
+        };
         let mut pixmap = marks::crop(&source, area).ok_or("the area is off the screen")?;
         let font = self.theme.font.clone();
         let mut text = self.text.borrow_mut();
-        marks::draw(
-            &mut pixmap,
-            (area.0 as i32, area.1 as i32),
-            still.scale,
-            &shot.marks,
-            Some(&source),
-            &mut |words, size, colour| text.pixels(words, &font, size, colour, true),
-        );
+        marks::draw(&mut pixmap, origin, scale, &shot.marks, Some(&source), &mut |words, size, colour| {
+            text.pixels(words, &font, size, colour, true)
+        });
         let (width, height) = (pixmap.width(), pixmap.height());
         Ok((pixmap.take(), width, height))
     }
@@ -2189,5 +2402,86 @@ impl Tileception {
             let [hex, ..] = crate::answers::colour_notations(rgb);
             painter.text(&hex, Rect::new(card.x, card.y + 6.0 + side + 19.0, card.w, 18.0), style.colour(theme.muted));
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_is_centred_on_the_backdrop_and_made_to_fit() {
+        let small = image::RgbaImage::from_pixel(100, 50, image::Rgba([255, 0, 0, 255]));
+        let (rgba, area) = picture_on_backdrop(&small, (1000, 800));
+        assert_eq!(area, (450, 375, 100, 50));
+        assert_eq!(rgba.len(), 1000 * 800 * 4);
+        let pixel = |column: usize, row: usize| &rgba[(row * 1000 + column) * 4..][..4];
+        assert_eq!(pixel(0, 0), BACKDROP);
+        assert_eq!(pixel(500, 400), [255, 0, 0, 255]);
+        // Larger than the screen: shrunk into the part left for it, in proportion.
+        let large = image::RgbaImage::from_pixel(4000, 1000, image::Rgba([0, 255, 0, 255]));
+        let (_, area) = picture_on_backdrop(&large, (1000, 800));
+        assert_eq!(area, (100, 300, 800, 200));
+    }
+
+    #[test]
+    fn an_edited_picture_is_cut_from_its_own_pixels() {
+        // 4000 x 1000, shown 800 x 200 at 100, 300 of a 1000 x 800 screen.
+        let pixels = image::RgbaImage::from_pixel(4000, 1000, image::Rgba([0, 255, 0, 255]));
+        let original =
+            Original { path: PathBuf::from("/tmp/wide.png"), pixels, shown: (100, 300, 800, 200), target: None };
+        // All of it, with backdrop around: the whole picture and none of the backdrop.
+        let (source, area, origin, scale) = original.place((0, 0, 1000, 800), 1.0).unwrap();
+        assert_eq!(area, (0, 0, 4000, 1000));
+        assert_eq!((source.left, source.top), (500, 1500));
+        assert_eq!(origin, (500, 1500));
+        assert!((scale - 5.0).abs() < 1e-9);
+        // A part: five of its pixels to one of the screen's.
+        let (_, area, origin, _) = original.place((300, 350, 100, 50), 1.0).unwrap();
+        assert_eq!(area, (1000, 250, 500, 250));
+        assert_eq!(origin, (1500, 1750));
+        // Beside the picture there is nothing to save.
+        assert!(original.place((0, 0, 50, 50), 1.0).is_none());
+    }
+
+    #[test]
+    fn a_redaction_of_a_large_picture_hides_its_own_pixels() {
+        // Left half red, right half blue, shown at half size from 10, 10.
+        let pixels = image::RgbaImage::from_fn(40, 40, |column, _| {
+            image::Rgba(if column < 20 { [255, 0, 0, 255] } else { [0, 0, 255, 255] })
+        });
+        let original =
+            Original { path: PathBuf::from("/tmp/halves.png"), pixels, shown: (10, 10, 20, 20), target: None };
+        let (source, area, origin, scale) = original.place((10, 10, 20, 20), 1.0).unwrap();
+        let mut pixmap = marks::crop(&source, area).unwrap();
+        // Over the right half, in the screen's points.
+        let mark = Mark::Redact { start: Point::new(20.0, 10.0), end: Point::new(30.0, 30.0) };
+        marks::draw(&mut pixmap, origin, scale, &[mark], Some(&source), &mut |_, _, _| None);
+        let pixel = |column: u32, row: u32| pixmap.pixel(column, row).map(|colour| (colour.red(), colour.blue()));
+        assert_eq!(pixel(5, 5), Some((255, 0)));
+        assert_eq!(pixel(30, 20), Some((0, 255)));
+    }
+
+    #[test]
+    fn a_picture_in_another_format_opens_through_imagemagick() {
+        let Some(magick) = crate::file_jobs::Caps::current().magick() else { return };
+        let folder = std::env::temp_dir().join(format!("tileception-open-picture-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let scan = folder.join("scan [1].tiff");
+        let made = std::process::Command::new(magick).args(["-size", "30x20", "xc:red"]).arg(&scan).status().unwrap();
+        assert!(made.success());
+        let picture = open_picture(&scan).unwrap().to_rgba8();
+        assert_eq!(picture.dimensions(), (30, 20));
+        assert_eq!(picture.get_pixel(5, 5).0, [255, 0, 0, 255]);
+        assert!(open_picture(&folder.join("missing.tiff")).is_err());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_see_through_picture_is_saved_on_the_backdrop() {
+        let mut picture = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 255, 255, 0]));
+        flatten(&mut picture);
+        assert_eq!(picture.get_pixel(0, 0).0, BACKDROP);
     }
 }

@@ -1,0 +1,1458 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tileception · Primer</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --page: #121418; --sheet: #181b20; --sheet-line: #23262c;
+    --wallpaper: #1c1f24; --surface: #24272e; --raised: #2e323a; --popup: #292d34; --border: #343842;
+    --well: #1f2228;
+    --text: #e8eaee; --muted: #8b919c; --faint: #616772; --line: #3a3f48;
+    --teal: #2bd4a7; --blue: #5c8ff2; --on-accent: #0d1117; --danger: #f0646a; --warning: #f2b04c;
+    --accent-fill: linear-gradient(135deg, var(--teal), var(--blue));
+    --accent-line: linear-gradient(90deg, var(--teal), var(--blue));
+    --selected: linear-gradient(90deg, #2bd4a738, #5c8ff21c);
+    --glow: 0 0 0 1px var(--teal), 0 0 18px #2bd4a744;
+    --lift: 0 0 18px #00000059;
+    --sans: "Noto Sans", Cantarell, Ubuntu, "Segoe UI", system-ui, sans-serif;
+    --mono: "Noto Sans Mono", "DejaVu Sans Mono", ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--page); color: #b9bfc8; font: 14px/1.5 var(--sans);
+    padding: 24px max(16px, env(safe-area-inset-right, 0px)) 48px max(16px, env(safe-area-inset-left, 0px));
+  }
+  button { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+  .page { max-width: 1280px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+
+  /* ---------- quiet page chrome ---------- */
+  .head { display: flex; flex-wrap: wrap; gap: 12px 32px; align-items: flex-end; justify-content: space-between; }
+  .head h1 { font-size: 20px; line-height: 1.25; font-weight: 600; color: var(--text); }
+  .head p { max-width: 70ch; color: var(--muted); font-size: 13px; margin-top: 4px; }
+  kbd {
+    display: inline-block; min-width: 1.9em; padding: 3px 6px 2px; border-radius: 4px; text-align: center; color: var(--text);
+    background: var(--raised); border: 1px solid #454b56; border-bottom-width: 2px; font: 600 11px/1 var(--sans);
+  }
+
+  .bench { display: grid; grid-template-columns: minmax(0, 960px) minmax(240px, 1fr); gap: 16px; align-items: start; }
+  .stage-wrap { position: relative; width: 100%; border-radius: 10px; overflow: hidden; background: #0d0f12; }
+  .caption { font-size: 12px; color: var(--faint); margin-top: 7px; }
+
+  .panel { display: flex; flex-direction: column; gap: 14px; font-size: 13px; padding-top: 2px; }
+  .panel h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+  .pick { display: flex; gap: 4px; }
+  .pick button {
+    flex: 1; display: flex; align-items: center; gap: 7px; padding: 5px 8px; border-radius: 7px; cursor: pointer;
+    background: transparent; border: 1px solid var(--sheet-line); font-size: 12px; color: var(--muted);
+  }
+  .pick button i { width: 20px; height: 16px; border-radius: 3px; position: relative; flex: none; }
+  .pick button i::after { display: none; }
+  .pick button[aria-pressed="true"] { border-color: var(--line); color: var(--text); background: var(--sheet); }
+  .how { list-style: none; display: flex; flex-direction: column; gap: 5px; color: #9ea4ae; font-size: 12.5px; }
+  .how li { padding-left: 12px; position: relative; }
+  .how li::before { content: ""; position: absolute; left: 0; top: 0.6em; width: 4px; height: 4px; border-radius: 50%; background: var(--faint); }
+  .how kbd { font-size: 10px; padding: 2px 4px 1px; min-width: 0; }
+  .status { min-height: 4.5em; padding: 9px 11px; border-radius: 8px; background: var(--sheet); color: var(--muted); font-size: 12px; }
+  .status b { color: var(--text); font-weight: 600; }
+  .again {
+    align-self: flex-start; padding: 6px 12px; border-radius: 7px; border: 1px solid var(--sheet-line); background: transparent;
+    color: var(--muted); cursor: pointer; font-size: 12.5px;
+  }
+  .again:hover { color: var(--text); border-color: var(--line); }
+
+  .notes { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr); gap: 16px; font-size: 13px; color: #9ea4ae; }
+  .notes h3 { font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 4px; }
+  .notes p + p { margin-top: 6px; }
+  .notes ul { list-style: none; display: flex; flex-direction: column; gap: 4px; }
+  .notes li { padding-left: 12px; position: relative; }
+  .notes li::before { content: ""; position: absolute; left: 0; top: 0.6em; width: 4px; height: 4px; border-radius: 50%; background: var(--teal); }
+  .notes .cost li::before { background: var(--warning); }
+  details.iface { font-size: 13px; color: #9ea4ae; border-top: 1px solid var(--sheet-line); padding-top: 12px; }
+  details.iface summary { cursor: pointer; color: var(--muted); }
+  details.iface p { margin-top: 8px; max-width: 76ch; }
+  details.iface pre { margin-top: 8px; padding: 12px 14px; border-radius: 8px; background: #0e1013; color: #c9d1d9; font: 12px/1.55 var(--mono); overflow-x: auto; }
+
+  @media (max-width: 1120px) {
+    .bench { grid-template-columns: minmax(0, 1fr); }
+    .notes { grid-template-columns: minmax(0, 1fr); }
+  }
+
+  /* =====================================================================
+     The screen: Tide at 1:1. Everything inside is in desktop pixels.
+     ===================================================================== */
+  .screen {
+    position: absolute; left: 0; top: 0; width: 960px; height: 600px; transform-origin: 0 0;
+    background: var(--wallpaper); color: var(--text); font: 13px/1.35 var(--sans);
+    overflow: hidden; cursor: none; user-select: none; -webkit-user-select: none; touch-action: none;
+    transition: background .6s ease;
+  }
+  .screen.papered { background: radial-gradient(circle at 78% 22%, #ffe3a333 0 6%, transparent 7%), linear-gradient(180deg, #4a3040 0%, #2e2438 46%, #1c1f24 100%); }
+  .bar {
+    position: absolute; left: 0; right: 0; top: 0; height: 28px; display: flex; align-items: center; gap: 14px;
+    padding: 0 12px; font-size: 12px; color: var(--muted); background: #17191d;
+  }
+  .bar .ws { display: flex; gap: 5px; }
+  .bar .ws i { width: 7px; height: 7px; border-radius: 50%; background: var(--line); }
+  .bar .ws i.on { background: var(--teal); box-shadow: 0 0 6px var(--teal); }
+  .bar .clock { margin-left: auto; color: var(--text); font-variant-numeric: tabular-nums; }
+  .tile {
+    position: absolute; top: 36px; bottom: 8px; border-radius: 6px; background: var(--surface); border: 1px solid var(--border);
+    overflow: hidden;
+  }
+  .tile.focused { border-color: var(--teal); box-shadow: var(--glow); }
+  .tile .title {
+    display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; font-weight: 600; font-size: 13px;
+    border-bottom: 1px solid var(--border); white-space: nowrap;
+  }
+  .tile .title span { color: var(--muted); font-weight: 400; }
+  .tile.focused .title::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--teal); box-shadow: 0 0 8px var(--teal); }
+  .files { left: 8px; width: 560px; }
+  .chat { left: 576px; right: -120px; }
+
+  .grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px 8px; padding: 16px 14px; }
+  .item { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 6px 4px; border-radius: 6px; min-width: 0; }
+  .item .thumb { width: 80px; height: 64px; border-radius: 4px; position: relative; }
+  .item .name { font-size: 12px; color: var(--text); text-align: center; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .meta { font-size: 11px; color: var(--muted); margin-top: -5px; }
+  .item[data-hit="file"]:hover, .item.hot { background: #ffffff0a; }
+  .item.lifted .thumb { opacity: 0.35; outline: 1px dashed var(--line); outline-offset: 2px; }
+  .item.lifted .name { color: var(--muted); }
+  .item.target { background: #2bd4a71a; box-shadow: inset 0 0 0 1px #2bd4a766; }
+  .item.putback { background: #f0646a14; box-shadow: inset 0 0 0 1px #f0646a55; }
+  .item.fresh { animation: arrive 1.4s ease-out; }
+  .item.fresh .name { color: var(--teal); }
+  .item.gone { display: none; }
+  .item.reveal { animation: reveal 1.2s ease-out 2; }
+  .item .badge {
+    position: absolute; right: -6px; top: -6px; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 10px;
+    background: var(--accent-fill); color: var(--on-accent); font: 700 11px/20px var(--sans); text-align: center;
+  }
+  @keyframes arrive { from { background: #2bd4a740; box-shadow: 0 0 0 1px var(--teal), 0 0 18px #2bd4a755; } to { background: transparent; box-shadow: none; } }
+  @keyframes reveal { 0%, 100% { box-shadow: none; } 40% { box-shadow: 0 0 0 1px var(--teal), 0 0 16px #2bd4a766; } }
+
+  /* thumbnails, drawn so the page works offline */
+  .t-photo { background: radial-gradient(circle at 70% 34%, #ffe3a3 0 6%, transparent 7%), linear-gradient(180deg, #f2a65e 0%, #d8636f 46%, #4d3567 47%, #2b2a4a 100%); }
+  .t-photo2 { background: linear-gradient(170deg, #a7d8e6, #3a7ca5 60%, #1f3a4d); }
+  .t-shot { background: linear-gradient(#2e323a 0 18%, #24272e 18%); box-shadow: inset 0 0 0 1px #3a3f48; }
+  .t-pdf { background: linear-gradient(#e9ebef 0 22%, #c4c9d1 22% 27%, #e9ebef 27% 40%, #c4c9d1 40% 45%, #e9ebef 45% 58%, #c4c9d1 58% 63%, #e9ebef 63%); }
+  .t-pdf::after { content: "PDF"; position: absolute; left: 4px; bottom: 4px; padding: 1px 4px; border-radius: 3px; background: #d6453d; color: #fff; font: 700 9px/1.3 var(--sans); }
+  .t-video { background: linear-gradient(180deg, #7fc4d8 0 40%, #2f7fa3 40% 70%, #e6cf9b 70%); }
+  .t-video::after { content: ""; position: absolute; left: 50%; top: 50%; width: 0; height: 0; transform: translate(-35%, -50%); border-left: 13px solid #ffffffdd; border-top: 8px solid transparent; border-bottom: 8px solid transparent; }
+  .t-frame { background: linear-gradient(180deg, #7fc4d8 0 40%, #2f7fa3 40% 70%, #e6cf9b 70%); }
+  .t-folder { background: linear-gradient(#5c8ff2 0 0) 0 0 / 40% 18% no-repeat, linear-gradient(#4a78d0, #3c63b0); border-radius: 4px 6px 6px 6px; clip-path: inset(0 0 0 0 round 4px); }
+  .t-doc { background: linear-gradient(#f1f2f4 0 0); box-shadow: inset 0 0 0 1px #c4c9d1; }
+  .t-doc::after { content: "TXT"; position: absolute; left: 4px; bottom: 4px; padding: 1px 4px; border-radius: 3px; background: #616772; color: #fff; font: 700 9px/1.3 var(--sans); }
+  .t-word { background: linear-gradient(#f1f2f4 0 0); box-shadow: inset 0 0 0 1px #c4c9d1; }
+  .t-word::after { content: "DOC"; position: absolute; left: 4px; bottom: 4px; padding: 1px 4px; border-radius: 3px; background: #3c6fd6; color: #fff; font: 700 9px/1.3 var(--sans); }
+  .t-audio { background: linear-gradient(135deg, #8a63d2, #4a3a8c); }
+  .t-audio::after { content: ""; position: absolute; inset: 22px 18px; background: repeating-linear-gradient(90deg, #ffffffcc 0 3px, transparent 3px 7px); clip-path: polygon(0 40%, 10% 10%, 20% 50%, 30% 0, 40% 60%, 50% 20%, 60% 70%, 70% 10%, 80% 45%, 90% 25%, 100% 50%, 100% 100%, 0 100%); }
+  .t-zip { background: repeating-linear-gradient(180deg, #c9a85e 0 6px, #b18e45 6px 12px); }
+  .t-cutout { background: radial-gradient(circle at 70% 34%, #ffe3a3 0 9%, transparent 10%), repeating-conic-gradient(#d9dce1 0 25%, #f4f5f7 0 50%) 0 0 / 10px 10px; }
+
+  .chat .bubbles { display: flex; flex-direction: column; gap: 8px; padding: 16px 14px; }
+  .bubble { max-width: 230px; padding: 7px 10px; border-radius: 10px; background: var(--raised); font-size: 13px; }
+  .bubble.mine { align-self: flex-start; margin-left: 110px; background: #2bd4a726; }
+  .bubble small { display: block; color: var(--muted); font-size: 11px; margin-top: 2px; }
+  .composer {
+    position: absolute; left: 12px; width: 356px; bottom: 12px; min-height: 40px; padding: 9px 12px; border-radius: 8px;
+    background: var(--wallpaper); border: 1px solid var(--border); color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  }
+  .composer.target { border-color: var(--teal); box-shadow: 0 0 12px #2bd4a733; }
+  .attach { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px 3px 3px; border-radius: 6px; background: var(--raised); color: var(--text); font-size: 12px; animation: arrive 1.4s ease-out; }
+  .attach i { width: 22px; height: 18px; border-radius: 3px; position: relative; }
+  .attach i::after { display: none; }
+  .files.target { border-color: #2bd4a788; }
+
+  /* the drag card, which previews the result of what is chosen */
+  .card {
+    position: absolute; z-index: 30; pointer-events: none; border-radius: 10px; background: #2e323af0; border: 1px solid var(--border);
+    box-shadow: var(--lift); display: none;
+  }
+  .card.show { display: block; }
+  .card.pic { width: 112px; padding: 8px 8px 0; text-align: center; }
+  .card.pic .thumb { width: 80px; height: 60px; border-radius: 3px; margin: 0 auto; position: relative; transition: transform .18s ease, filter .18s ease; }
+  .card.pic .label { height: 20px; line-height: 20px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 4px; }
+  .card.pic .size { height: 18px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .card.row { display: none; align-items: center; gap: 8px; height: 40px; width: 190px; padding: 0 12px 0 8px; font-size: 12px; white-space: nowrap; }
+  .card.row.show { display: flex; }
+  .card.row .thumb { width: 26px; height: 22px; border-radius: 3px; flex: none; position: relative; }
+  .card.row .thumb::after { display: none; }
+  .card.row .text { min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+  .card.row .label { overflow: hidden; text-overflow: ellipsis; }
+  .card.row .size { font-size: 11px; color: var(--muted); }
+  .card .tag {
+    position: absolute; right: 4px; top: 4px; padding: 1px 5px; border-radius: 4px; font: 700 9.5px/1.4 var(--sans);
+    background: var(--accent-fill); color: var(--on-accent); display: none;
+  }
+  .card.changed .tag { display: block; }
+  .card.changed .label { color: var(--teal); }
+  .card .act {
+    position: absolute; right: -8px; top: -8px; width: 24px; height: 24px; border-radius: 50%; display: none; place-items: center;
+    background: var(--accent-fill); color: var(--on-accent);
+  }
+  .card .act .ico { width: 14px; height: 14px; stroke-width: 2; }
+  .card.acting .act { display: grid; }
+  .card.warn .act { background: var(--danger); }
+  .fx-gray { filter: grayscale(1); }
+  .fx-rotr { transform: rotate(90deg) scale(.78); }
+  .fx-rotl { transform: rotate(-90deg) scale(.78); }
+  .fx-flip { transform: scaleX(-1); }
+  .fx-small { transform: scale(.62); }
+  .fx-tiny { transform: scale(.78); }
+
+  .cursor { position: absolute; z-index: 40; width: 18px; height: 22px; pointer-events: none; margin: -1px 0 0 -1px; }
+  .cursor.hide { display: none; }
+
+
+  .toast {
+    position: absolute; z-index: 25; right: 12px; bottom: 20px; width: 330px; padding: 12px 14px 12px 17px; border-radius: 10px;
+    background: var(--popup); border: 1px solid var(--border); box-shadow: 0 8px 24px #0007; overflow: hidden; display: none; cursor: default;
+  }
+  .toast.show { display: block; animation: toast-in .18s ease-out; }
+  .toast::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--accent-line); }
+  .toast.quiet::before { background: var(--line); }
+  .toast b { display: block; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+  .toast span { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; overflow-wrap: anywhere; }
+  .toast span kbd { font-size: 10px; padding: 1px 4px; min-width: 0; }
+  .toast .bar-p { height: 3px; border-radius: 2px; margin-top: 10px; background: var(--line); overflow: hidden; }
+  .toast .bar-p i { display: block; height: 100%; width: 0; background: var(--accent-line); }
+  .toast .acts { display: flex; gap: 6px; margin-top: 10px; }
+  .toast .acts button { padding: 4px 10px; border-radius: 5px; border: 0; background: var(--surface); color: var(--text); font-size: 12px; cursor: pointer; }
+  .toast .acts button:first-child { background: #2bd4a71f; color: var(--teal); }
+  @keyframes toast-in { from { transform: translateY(8px); opacity: 0; } }
+
+  /* =====================================================================
+     Shared reel pieces
+     ===================================================================== */
+  .ov { position: absolute; z-index: 20; pointer-events: none; transition: top .12s ease-out; }
+  .pop { background: #292d34f5; border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 10px 30px #0008, var(--lift); }
+  .ico { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .fmt {
+    flex: none; min-width: 38px; padding: 1px 0; border-radius: 4px; border: 1px solid #4a505b; color: #c9ced6;
+    font: 700 10px/14px var(--sans); text-align: center; letter-spacing: 0.02em;
+  }
+  .cap { font: 600 9.5px/1 var(--sans); padding: 2px 4px 1px; min-width: 0; color: var(--muted); }
+  .cap.on { color: var(--on-accent); background: var(--accent-fill); border-color: transparent; }
+  .off { opacity: 0.45; }
+  .still, .still * { transition: none !important; }
+  .dest { margin: 5px; padding: 6px 9px; border-radius: 7px; font-size: 11.5px; color: var(--muted); background: var(--well); line-height: 1.4; }
+  .dest b { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+  .dest.bad { color: var(--warning); }
+  .dest .where { color: var(--teal); }
+  .row-est { font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+  /* ---------- Primer: every key previewed, the open one becomes a reel ---------- */
+  .pr { width: 270px; padding: 3px 0; }
+  .pr-fam { margin: 2px 5px; border-radius: 7px; transition: background .14s; }
+  .pr-fam.on { background: var(--well); }
+  .pr-line { display: flex; align-items: center; gap: 7px; height: 28px; padding: 0 8px; font-size: 12px; white-space: nowrap; }
+  .pr-line .name { width: 50px; flex: none; color: var(--text); font-weight: 600; }
+  .pr-line .peek { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11.5px; }
+  .pr-line .more { color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .pr-fam.on .peek { display: none; }
+  .pr-fam.on .more { margin-left: auto; }
+  .pr-reel { position: relative; height: 0; overflow: hidden; transition: height .16s ease-out;
+    -webkit-mask-image: linear-gradient(#0000, #000 24%, #000 76%, #0000); mask-image: linear-gradient(#0000, #000 24%, #000 76%, #0000); }
+  .pr-fam.on .pr-reel { height: 140px; }
+  .pr-sel { position: absolute; left: 4px; right: 4px; top: 56px; height: 28px; border-radius: 6px; background: var(--selected); box-shadow: inset 2px 0 0 var(--teal); }
+  .pr-drum { list-style: none; position: absolute; left: 4px; right: 4px; top: 0; transition: transform .14s ease-out; }
+  .pr-drum li { height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 8px; color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+  .pr-drum li .lab { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .pr-drum li.cur { color: #fff; }
+  .pr-drum li.cur .ico, .pr-drum li.cur .row-est { color: var(--teal); }
+  .pr-foot { padding: 3px 13px 4px; font-size: 11px; color: var(--faint); }
+  .pr.idle .dest { display: none; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="head">
+    <div>
+      <h1>Primer</h1>
+      <p>The demo opens with a PDF in hand. Scroll or press <kbd>Up</kbd> <kbd>Down</kbd> to browse, tap <kbd>Shift</kbd> <kbd>Ctrl</kbd> <kbd>Alt</kbd> to jump, release where the result should go. Move the mouse onto the desktop to take over.</p>
+    </div>
+  </header>
+
+  <div class="bench">
+    <div>
+      <div class="stage-wrap" id="stage-wrap">
+        <div class="screen" id="screen" aria-label="Tileception desktop, shown at actual size">
+          <div class="bar"><div class="ws"><i class="on"></i><i></i><i></i></div><span>Pictures</span><span class="clock">14:32</span></div>
+          <section class="tile files focused" data-hit="dest" data-dest="pictures">
+            <div class="title">Files <span>~/Pictures</span></div>
+            <div class="grid" id="grid"></div>
+          </section>
+          <section class="tile chat" data-hit="dest" data-dest="messages">
+            <div class="title">Messages <span>Family</span></div>
+            <div class="bubbles">
+              <div class="bubble">Did anyone get a good one of the sunset?<small>Noor, 14:20</small></div>
+              <div class="bubble">Mine are all blurry<small>Daan, 14:24</small></div>
+              <div class="bubble mine">One sec, sending it<small>You, 14:31</small></div>
+            </div>
+            <div class="composer" id="composer" data-hit="dest" data-dest="messages"><span id="composer-text">Message</span></div>
+          </section>
+          <div id="overlay"></div>
+          <div class="card" id="card"></div>
+          <div class="toast" id="toast" role="status" aria-live="polite"></div>
+          <svg class="cursor" id="cursor" viewBox="0 0 18 22" aria-hidden="true"><path d="M1.5 1.5v16.2l4.3-4.1 2.8 6.4 3-1.3-2.8-6.3h6z" fill="#fff" stroke="#111" stroke-width="1.4" stroke-linejoin="round"/></svg>
+        </div>
+      </div>
+      <p class="caption">A 960 by 600 corner of a Tide desktop at actual size. Drag a file with the button held, or click it to pick it up and click again to drop.</p>
+    </div>
+
+    <aside class="panel" aria-label="Controls">
+      <div>
+        <h2>File in hand</h2>
+        <div class="pick" id="pick">
+          <button type="button" data-file="photo"><i class="t-photo"></i>Photo</button>
+          <button type="button" data-file="pdf"><i class="t-pdf"></i>PDF</button>
+          <button type="button" data-file="video"><i class="t-video"></i>Video</button>
+        </div>
+      </div>
+      <div>
+        <h2>Using Primer</h2>
+        <ul class="how" id="how"></ul>
+      </div>
+      <div class="status" id="status" aria-live="polite"></div>
+      <button type="button" class="again" id="again">Start over</button>
+    </aside>
+  </div>
+
+  <div class="notes" id="notes"></div>
+
+  <details class="iface">
+    <summary>The provider the reel asks</summary>
+    <p>Primer uses a simulated local provider. A future Citrus adapter can supply the same actions. See the <a href="https://github.com/robinvandernoord/tileception/issues/148">feature checklist</a> for the Linux implementation gaps.</p>
+<pre>interface ActionProvider {
+  families(): Family[]                       // Shift, Ctrl, Alt: Convert, Tools, Actions
+  actions(file: FileInfo, family): Action[]  // only what fits this kind of file;
+                                             // unavailable ones carry a reason
+  preview(file: FileInfo, action): FileInfo  // cheap guess: name, size, look
+  run(file, action, place, signal): Promise&lt;Result&gt;  // local; signal stops it
+}</pre>
+  </details>
+</div>
+
+<script>
+'use strict';
+
+/* =====================================================================
+   The simulated local provider. Everything the reels know about a file
+   comes from here, so a real provider can replace this object.
+   ===================================================================== */
+
+const ICONS = {
+  compress: 'M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7',
+  resize: 'M4 14v6h6M20 10V4h-6M4 20l7-7M20 4l-7 7',
+  rotate: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7',
+  rotate_left: 'M4 11a8 8 0 1 1 2.3 5.7M4 4v7h7',
+  flip: 'M12 3v18M8 7l-5 5 5 5zM16 7l5 5-5 5z',
+  gray: 'M12 3a9 9 0 1 0 0 18zM12 3a9 9 0 0 1 0 18',
+  cutout: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21c1-4 4-6 8-6s7 2 8 6',
+  text: 'M4 6h16M4 12h10M4 18h13',
+  clean: 'M12 21s-7-6-7-11a7 7 0 0 1 14 0c0 5-7 11-7 11zM9 10h6',
+  crop: 'M6 2v16h16M2 6h16v16',
+  merge: 'M8 4h10v13M4 8h10v12H4z',
+  split: 'M4 4h7v16H4zM13 4h7v16h-7z',
+  lock: 'M6 11h12v9H6zM8 11V8a4 4 0 0 1 8 0v3',
+  unlock: 'M6 11h12v9H6zM8 11V8a4 4 0 0 1 7.5-2',
+  audio: 'M9 18V5l11-2v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM20 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0z',
+  mute: 'M11 5 6 9H3v6h3l5 4zM22 9l-6 6M16 9l6 6',
+  image: 'M3 5h18v14H3zM3 16l5-5 4 4 3-3 6 6',
+  trim: 'M6 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM8.5 7.5 20 18M8.5 16.5 20 6',
+  send: 'M3 11 21 3l-8 18-2-8z',
+  copy: 'M8 8h12v12H8zM4 16V4h12',
+  move: 'M3 6h6l2 2h10v11H3zM10 14h7M14 11l3 3-3 3',
+  path: 'M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1',
+  terminal: 'M4 5h16v14H4zM7 9l3 3-3 3M12 15h5',
+  reveal: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
+  trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',
+  clip: 'M9 4h6v3H9zM6 6H5v15h14V6h-1',
+  wallpaper: 'M3 4h18v13H3zM8 21h8M12 17v4M6 14l4-4 3 3 2-2 3 3',
+  print: 'M6 9V3h12v6M6 18H4v-7h16v7h-2M7 14h10v7H7z',
+  frame: 'M3 5h18v14H3zM7 5v14M17 5v14',
+  file: 'M6 2h8l4 4v16H6zM14 2v4h4',
+};
+
+const FILES = {
+  photo: { id: 'photo', stem: 'IMG_2041', ext: 'heic', kind: 'image', width: 4032, height: 3024, size: 2.1e6, thumb: 't-photo' },
+  pdf: { id: 'pdf', stem: 'Lease 2026', ext: 'pdf', kind: 'pdf', size: 2.1e6, pages: 14, thumb: 't-pdf' },
+  video: { id: 'video', stem: 'beach', ext: 'mov', kind: 'video', size: 61e6, seconds: 42, height: 2160, thumb: 't-video' },
+};
+
+const FAMILIES = [
+  { id: 'convert', key: 'Shift', cap: 'Shift', label: 'Convert' },
+  { id: 'tools', key: 'Control', cap: 'Ctrl', label: 'Tools' },
+  { id: 'actions', key: 'Alt', cap: 'Alt', label: 'Actions' },
+];
+const FAMILY_BY_KEY = { Shift: 'convert', Control: 'tools', Alt: 'actions' };
+
+function format_size(bytes) {
+  if (bytes < 1e3) {
+    return Math.round(bytes) + ' B';
+  }
+  if (bytes < 1e6) {
+    return Math.round(bytes / 1e3) + ' KB';
+  }
+  if (bytes < 1e9) {
+    const megabytes = bytes / 1e6;
+    return (megabytes < 10 ? megabytes.toFixed(1) : Math.round(megabytes)) + ' MB';
+  }
+  return (bytes / 1e9).toFixed(1) + ' GB';
+}
+
+function file_name(file) {
+  const stem = [file.stem, ...(file.suffixes || [])].join(' ');
+  return file.kind === 'folder' ? stem + '/' : stem + '.' + file.ext;
+}
+
+/* A result is the file with changes and a word added to its name. */
+function made(file, suffix, changes) {
+  return { ...file, ...changes, suffixes: [...(file.suffixes || []), ...(suffix ? [suffix] : [])] };
+}
+
+const IMAGE_RATIO = { jpg: 1.7, png: 8.2, webp: 1.05, avif: 0.72, pdf: 1.8, tiff: 17, gif: 2.6 };
+
+function convert(id, label, tag, apply) {
+  return { id: 'to_' + id, label, tag, short: tag, apply };
+}
+
+function tool(id, label, short, icon, apply, extra) {
+  return { id, label, short, icon, apply, ...extra };
+}
+
+function unavailable(id, label, short, icon, reason) {
+  return { id, label, short, icon, unavailable: reason };
+}
+
+/* Terminal actions do something with the file instead of making a new one. */
+function act(id, label, short, icon, extra) {
+  return { id, label, short, icon, terminal: true, ...extra };
+}
+
+const CATALOGUE = {
+  image: {
+    convert: [
+      convert('jpg', 'JPEG', 'JPG', (file) => made(file, '', { ext: 'jpg', size: file.size * IMAGE_RATIO.jpg })),
+      convert('png', 'PNG', 'PNG', (file) => made(file, '', { ext: 'png', size: file.size * IMAGE_RATIO.png })),
+      convert('webp', 'WebP', 'WEBP', (file) => made(file, '', { ext: 'webp', size: file.size * IMAGE_RATIO.webp })),
+      convert('avif', 'AVIF', 'AVIF', (file) => made(file, '', { ext: 'avif', size: file.size * IMAGE_RATIO.avif })),
+      convert('pdf', 'PDF', 'PDF', (file) => made(file, '', { ext: 'pdf', kind: 'pdf', pages: 1, thumb: 't-pdf', size: file.size * IMAGE_RATIO.pdf })),
+      convert('tiff', 'TIFF', 'TIFF', (file) => made(file, '', { ext: 'tiff', size: file.size * IMAGE_RATIO.tiff })),
+      convert('gif', 'GIF', 'GIF', (file) => made(file, '', { ext: 'gif', size: file.size * IMAGE_RATIO.gif })),
+    ],
+    tools: [
+      tool('half', 'Resize to half', 'Half size', 'resize', (file) => made(file, 'half', { width: file.width / 2, height: file.height / 2, size: file.size * 0.27, fx: 'fx-small' })),
+      tool('w1920', 'Resize to 1920 px wide', '1920 px', 'resize', (file) => made(file, '1920', { width: 1920, height: 1440, size: file.size * 0.24, fx: 'fx-tiny' })),
+      tool('compress', 'Compress', 'Compress', 'compress', (file) => made(file, 'compressed', { size: file.size * 0.45 })),
+      tool('strip', 'Remove location and camera', 'No location', 'clean', (file) => made(file, 'clean', { size: file.size * 0.99 })),
+      tool('rotr', 'Rotate right', 'Rotate right', 'rotate', (file) => made(file, 'rotated', { fx: 'fx-rotr' })),
+      tool('rotl', 'Rotate left', 'Rotate left', 'rotate_left', (file) => made(file, 'rotated', { fx: 'fx-rotl' })),
+      tool('flip', 'Mirror', 'Mirror', 'flip', (file) => made(file, 'mirrored', { fx: 'fx-flip' })),
+      tool('gray', 'Black and white', 'B&W', 'gray', (file) => made(file, 'bw', { size: file.size * 0.8, fx: 'fx-gray' })),
+      tool('cutout', 'Remove background', 'Cut out', 'cutout', (file) => made(file, 'cutout', { ext: 'png', size: file.size * 3.1, thumb: 't-cutout' })),
+      tool('ocr', 'Text from picture', 'Text', 'text', (file) => made(file, 'text', { ext: 'txt', kind: 'text', thumb: 't-doc', size: 1.4e3 })),
+      unavailable('crop', 'Crop', 'Crop', 'crop', 'Coming later'),
+      unavailable('combine', 'Combine into a PDF', 'Combine', 'merge', 'Needs two pictures'),
+    ],
+    actions: [
+      act('clip', 'Copy picture', 'Copy picture', 'clip', { note: 'Paste anywhere' }),
+      act('wallpaper', 'Set as wallpaper', 'Wallpaper', 'wallpaper'),
+    ],
+  },
+  pdf: {
+    convert: [
+      convert('docx', 'Word document', 'DOCX', (file) => made(file, '', { ext: 'docx', kind: 'document', thumb: 't-word', size: file.size * 0.4 })),
+      convert('odt', 'OpenDocument', 'ODT', (file) => made(file, '', { ext: 'odt', kind: 'document', thumb: 't-word', size: file.size * 0.38 })),
+      convert('txt', 'Plain text', 'TXT', (file) => made(file, '', { ext: 'txt', kind: 'text', thumb: 't-doc', size: file.pages * 2800 })),
+      convert('md', 'Markdown', 'MD', (file) => made(file, '', { ext: 'md', kind: 'text', thumb: 't-doc', size: file.pages * 3000 })),
+      convert('png', 'Pages as PNG', 'PNG', (file) => made(file, 'pages', { kind: 'folder', thumb: 't-folder', count: file.pages, size: file.pages * 1.2e6 })),
+      convert('jpg', 'Pages as JPEG', 'JPG', (file) => made(file, 'pages', { kind: 'folder', thumb: 't-folder', count: file.pages, size: file.pages * 0.4e6 })),
+      convert('html', 'Web page', 'HTML', (file) => made(file, '', { ext: 'html', kind: 'text', thumb: 't-doc', size: file.size * 0.3 })),
+      convert('epub', 'E-book', 'EPUB', (file) => made(file, '', { ext: 'epub', kind: 'document', thumb: 't-word', size: file.size * 0.6 })),
+    ],
+    tools: [
+      tool('compress', 'Compress', 'Compress', 'compress', (file) => made(file, 'compressed', { size: file.size * 0.35 })),
+      tool('split', 'Split into pages', 'Split', 'split', (file) => made(file, 'pages', { kind: 'folder', thumb: 't-folder', count: file.pages, size: file.size * 1.1 })),
+      tool('extract', 'Extract text', 'Extract text', 'text', (file) => made(file, 'text', { ext: 'txt', kind: 'text', thumb: 't-doc', size: file.pages * 2800 })),
+      tool('ocr', 'Make searchable', 'Searchable', 'text', (file) => made(file, 'searchable', { size: file.size * 1.08 })),
+      tool('rotr', 'Rotate pages right', 'Rotate', 'rotate', (file) => made(file, 'rotated', { fx: 'fx-rotr' })),
+      tool('password', 'Protect with a password', 'Password', 'lock', (file) => made(file, 'protected', {}), { note: 'Asks after the drop' }),
+      tool('strip', 'Remove author data', 'No author', 'clean', (file) => made(file, 'clean', {})),
+      unavailable('merge', 'Merge PDFs', 'Merge', 'merge', 'Needs two PDFs'),
+      unavailable('unlock', 'Remove password', 'Unlock', 'unlock', 'Not protected'),
+    ],
+    actions: [
+      act('print', 'Print', 'Print', 'print', { note: 'Office printer' }),
+    ],
+  },
+  video: {
+    convert: [
+      convert('mp4', 'MP4', 'MP4', (file) => made(file, '', { ext: 'mp4', size: file.size * 0.6 })),
+      convert('webm', 'WebM', 'WEBM', (file) => made(file, '', { ext: 'webm', size: file.size * 0.45 })),
+      convert('mkv', 'MKV', 'MKV', (file) => made(file, '', { ext: 'mkv', size: file.size })),
+      convert('gif', 'GIF, first 10 s', 'GIF', (file) => made(file, '', { ext: 'gif', kind: 'image', thumb: 't-frame', size: 16e6 })),
+      convert('mp3', 'MP3 audio', 'MP3', (file) => made(file, '', { ext: 'mp3', kind: 'audio', thumb: 't-audio', size: file.seconds * 24e3 })),
+    ],
+    tools: [
+      tool('chat', 'Shrink for chat, 720p', 'For chat', 'compress', (file) => made(file, '720p', { size: file.size * 0.18, height: 720 })),
+      tool('p1080', 'Compress to 1080p', '1080p', 'compress', (file) => made(file, '1080p', { size: file.size * 0.35, height: 1080 })),
+      tool('audio', 'Extract audio', 'Audio', 'audio', (file) => made(file, 'audio', { ext: 'm4a', kind: 'audio', thumb: 't-audio', size: file.seconds * 20e3 })),
+      tool('frame', 'Save a frame', 'Frame', 'frame', (file) => made(file, 'frame', { ext: 'jpg', kind: 'image', thumb: 't-frame', size: 0.9e6 })),
+      tool('mute', 'Remove sound', 'Mute', 'mute', (file) => made(file, 'muted', { size: file.size * 0.97 })),
+      tool('rotr', 'Rotate right', 'Rotate', 'rotate', (file) => made(file, 'rotated', { fx: 'fx-rotr' })),
+      tool('strip', 'Remove location', 'No location', 'clean', (file) => made(file, 'clean', {})),
+      unavailable('trim', 'Trim', 'Trim', 'trim', 'Coming later'),
+    ],
+    actions: [],
+  },
+};
+
+/* Actions every file gets, after the ones for its kind. */
+const COMMON_ACTIONS = [
+  act('send_phone', 'Send to Pixel 8', 'Pixel 8', 'send', { note: 'LocalSend' }),
+  act('send_laptop', 'Send to Work laptop', 'Laptop', 'send', { note: 'LocalSend' }),
+  act('copy', 'Copy here', 'Copy here', 'copy', { place_aware: true }),
+  act('move', 'Move here', 'Move here', 'move', { place_aware: true }),
+  act('path', 'Copy path', 'Path', 'path'),
+  act('terminal', 'Open a terminal here', 'Terminal', 'terminal'),
+  act('reveal', 'Show in Files', 'Show', 'reveal'),
+  act('trash', 'Move to Trash', 'Trash', 'trash'),
+];
+
+const local_provider = {
+  families() {
+    return FAMILIES;
+  },
+  actions(file, family) {
+    const own = (CATALOGUE[file.kind] || {})[family] || [];
+    const list = family === 'actions' ? [...own, ...COMMON_ACTIONS] : own;
+    return list.map((action) => ({ ...action, family }));
+  },
+  preview(file, action) {
+    if (action.unavailable || action.terminal) {
+      return file;
+    }
+    return action.apply(file);
+  },
+  run(file, action, place, signal) {
+    const result = { created: [], effects: {}, title: '', body: '' };
+    const where = { pictures: 'beside the original', holiday: 'in Holiday', messages: 'in the message' }[place || 'pictures'];
+    const name = file_name(file);
+    if (!action.terminal) {
+      const after = action.apply(file);
+      result.created.push({ name: file_name(after), size: after.size, file: after, place: place || 'pictures' });
+      result.title = (place === 'messages' ? 'Attached ' : 'Saved ') + file_name(after) + (place === 'messages' ? '' : ' ' + where);
+      result.body = format_size(after.size) + (place === 'messages' ? ', ready to send' : ', the original is untouched');
+    } else {
+      switch (action.id) {
+        case 'send_phone':
+        case 'send_laptop':
+          result.title = 'Sent ' + name + ' to ' + action.short;
+          result.body = 'Over LocalSend, on this network';
+          break;
+        case 'copy':
+          result.created.push({ name, size: file.size, file, place });
+          result.title = (place === 'messages' ? 'Attached ' : 'Copied ') + name + (place === 'messages' ? '' : ' to Holiday');
+          result.body = 'The original stays in Pictures';
+          break;
+        case 'move':
+          result.effects.moved = place;
+          result.title = 'Moved ' + name + ' to Holiday';
+          result.body = 'Undo puts it back in Pictures';
+          break;
+        case 'clip':
+          result.title = 'Copied the picture';
+          result.body = 'Paste it into any app';
+          break;
+        case 'wallpaper':
+          result.effects.wallpaper = true;
+          result.title = 'Set ' + name + ' as the wallpaper';
+          result.body = 'On every workspace';
+          break;
+        case 'print':
+          result.title = 'Sent ' + name + ' to the Office printer';
+          result.body = file.pages + ' pages, both sides';
+          break;
+        case 'path':
+          result.title = 'Copied the path';
+          result.body = '~/Pictures/' + name;
+          break;
+        case 'terminal':
+          result.title = 'Opened a terminal in ~/Pictures';
+          result.body = 'It starts beside ' + name;
+          break;
+        case 'reveal':
+          result.effects.reveal = true;
+          result.title = 'Here it is';
+          result.body = name + ' in ~/Pictures';
+          break;
+        case 'trash':
+          result.effects.trash = true;
+          result.title = 'Moved ' + name + ' to the Trash';
+          result.body = 'Undo brings it back';
+          break;
+        default:
+          result.title = 'Done';
+      }
+    }
+    const duration = action.terminal ? 650 : 1500;
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => resolve({ ...result, duration }), duration);
+      signal.addEventListener('abort', () => {
+        window.clearTimeout(timer);
+        reject(new DOMException('Stopped', 'AbortError'));
+      });
+    });
+  },
+};
+
+/* Replace this with a provider backed by the real Citrus. */
+const provider = local_provider;
+
+/* =====================================================================
+   Desktop model and drag handling.
+   ===================================================================== */
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+
+const $screen = $('#screen');
+const $stage_wrap = $('#stage-wrap');
+const $grid = $('#grid');
+const $overlay = $('#overlay');
+const $card = $('#card');
+const $cursor = $('#cursor');
+const $toast = $('#toast');
+const $status = $('#status');
+const $composer_text = $('#composer-text');
+
+const BASE_ITEMS = [
+  { id: 'holiday', name: 'Holiday', meta: '38 items', thumb: 't-folder', hit: 'dest', dest: 'holiday' },
+  { id: 'photo', name: 'IMG_2041.heic', meta: '2.1 MB', thumb: 't-photo', hit: 'file' },
+  { id: 'pdf', name: 'Lease 2026.pdf', meta: '14 pages', thumb: 't-pdf', hit: 'file' },
+  { id: 'video', name: 'beach.mov', meta: '0:42', thumb: 't-video', hit: 'file' },
+  { id: 'old1', name: 'IMG_1988.jpg', meta: '3.4 MB', thumb: 't-photo2' },
+  { id: 'old2', name: 'Screenshot 1128.png', meta: '412 KB', thumb: 't-shot' },
+];
+
+const state = {
+  file: 'photo',
+  held: false,
+  latched: false,
+  press: null,
+  pressing: false,
+  family: null,
+  index: { convert: 0, tools: 0, actions: 0 },
+  pointer: { x: 300, y: 260 },
+  hover: null,
+  busy: null,
+  scale: 1,
+  wheel_rest: 0,
+  built: '',
+};
+
+const desktop = { created: [], trashed: false, moved: null, holiday_new: 0, composer: [], reveal: false, wallpaper: false };
+
+function esc(text) {
+  return String(text).replace(/[&<>"]/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[character]);
+}
+
+function icon(name) {
+  return '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="' + (ICONS[name] || ICONS.file) + '"/></svg>';
+}
+
+function lead(action) {
+  return action.tag ? '<span class="fmt">' + esc(action.tag) + '</span>' : icon(action.icon);
+}
+
+function clamp(value, low, high) {
+  return Math.max(low, Math.min(high, value));
+}
+
+function held_file() {
+  return { ...FILES[state.file], suffixes: [] };
+}
+
+/* ---------- the browsing model: one position per family, wheel crosses families ---------- */
+
+function entries(family) {
+  return provider.actions(held_file(), family);
+}
+
+function current() {
+  if (!state.family) {
+    return null;
+  }
+  const list = entries(state.family);
+  return list[clamp(state.index[state.family], 0, list.length - 1)];
+}
+
+function step(direction) {
+  if (!state.family) {
+    state.family = 'convert';
+    return;
+  }
+  const order = FAMILIES.map((family) => family.id);
+  let next = state.index[state.family] + direction;
+  const length = entries(state.family).length;
+  if (next >= length || next < 0) {
+    const family_at = order.indexOf(state.family);
+    const family = order[(family_at + (next < 0 ? -1 : 1) + order.length) % order.length];
+    state.family = family;
+    next = next < 0 ? entries(family).length - 1 : 0;
+  }
+  state.index[state.family] = next;
+}
+
+/* A modifier jumps to its family; tapping it again steps inside it. */
+function jump(family) {
+  if (state.family === family) {
+    const length = entries(family).length;
+    state.index[family] = (state.index[family] + 1) % length;
+  } else {
+    state.family = family;
+  }
+}
+
+function estimate(entry) {
+  const action = entry;
+  if (action.unavailable) {
+    return action.unavailable;
+  }
+  if (action.terminal) {
+    return action.note || '';
+  }
+  const after = provider.preview(held_file(), action);
+  if (after.kind === 'folder') {
+    return after.count + ' files';
+  }
+  return format_size(after.size);
+}
+
+/* ---------- desktop drawing ---------- */
+
+function thumb_for(file) {
+  return file.thumb || 't-doc';
+}
+
+function render_grid() {
+  const items = BASE_ITEMS.map((item) => {
+    const classes = ['item'];
+    if (item.id === state.file && state.held) {
+      classes.push('lifted');
+    }
+    if (item.id === state.file && (desktop.trashed || desktop.moved)) {
+      classes.push('gone');
+    }
+    if (item.id === state.file && desktop.reveal) {
+      classes.push('reveal');
+    }
+    const hit = item.hit === 'file' ? ' data-hit="file" data-file="' + item.id + '"' : (item.hit === 'dest' ? ' data-hit="dest" data-dest="' + item.dest + '"' : '');
+    const badge = item.id === 'holiday' && desktop.holiday_new ? '<span class="badge">+' + desktop.holiday_new + '</span>' : '';
+    return '<div class="' + classes.join(' ') + '" data-item="' + item.id + '"' + hit + '><div class="thumb ' + item.thumb + '">' + badge + '</div><div class="name">' + esc(item.name) + '</div><div class="meta">' + item.meta + '</div></div>';
+  });
+  for (const created of desktop.created) {
+    items.push('<div class="item fresh"><div class="thumb ' + thumb_for(created.file) + '"></div><div class="name">' + esc(created.name) + '</div><div class="meta">' + (created.file.kind === 'folder' ? created.file.count + ' files' : format_size(created.size)) + '</div></div>');
+  }
+  $grid.innerHTML = items.join('');
+  $screen.classList.toggle('papered', desktop.wallpaper);
+}
+
+function render_composer() {
+  $$('.attach', $('#composer')).forEach(($attach) => $attach.remove());
+  $composer_text.hidden = desktop.composer.length > 0;
+  for (const created of desktop.composer) {
+    const $attach = document.createElement('span');
+    $attach.className = 'attach';
+    $attach.innerHTML = '<i class="' + thumb_for(created.file) + '"></i>' + esc(created.name);
+    $('#composer').append($attach);
+  }
+}
+
+function reset_desktop() {
+  Object.assign(desktop, { created: [], trashed: false, moved: null, holiday_new: 0, composer: [], reveal: false, wallpaper: false });
+  render_composer();
+}
+
+/* ---------- the drag card shows what the release would make ---------- */
+
+function render_card() {
+  const original = held_file();
+  const entry = state.family ? current() : null;
+  let shown = original;
+  let changed = false;
+  if (entry && !entry.terminal && !entry.unavailable) {
+    shown = provider.preview(original, entry);
+    changed = true;
+  }
+  const line = entry ? destination_line(entry, place_of(state.hover)) : null;
+  const classes = ['card', FILES[state.file].kind === 'image' ? 'pic' : 'row'];
+  if (changed) {
+    classes.push('changed');
+  }
+  if (entry && (entry.terminal || entry.unavailable)) {
+    classes.push('acting');
+  }
+  if (line && line.bad) {
+    classes.push('warn');
+  }
+  if ($card.classList.contains('show')) {
+    classes.push('show');
+  }
+  $card.className = classes.join(' ');
+  const tag = shown.kind === 'folder' ? 'DIR' : String(shown.ext).toUpperCase();
+  const size = shown.kind === 'folder' ? shown.count + ' files' : format_size(shown.size);
+  const act_icon = entry && (entry.terminal || entry.unavailable) ? '<span class="act">' + icon(entry.unavailable ? entry.icon : entry.icon) + '</span>' : '';
+  if (FILES[state.file].kind === 'image') {
+    $card.innerHTML = '<div class="thumb ' + thumb_for(shown) + ' ' + (shown.fx || '') + '"></div><span class="tag">' + esc(tag) + '</span><div class="label">' + esc(file_name(shown)) + '</div><div class="size">' + esc(size) + '</div>' + act_icon;
+  } else {
+    $card.innerHTML = '<div class="thumb ' + thumb_for(shown) + ' ' + (shown.fx || '') + '"></div><div class="text"><span class="label">' + esc(file_name(shown)) + '</span><span class="size">' + esc(size) + '</span></div>' + act_icon;
+  }
+}
+
+function card_size() {
+  return FILES[state.file].kind === 'image' ? { w: 112, h: 112 } : { w: 190, h: 40 };
+}
+
+function card_box() {
+  const size = card_size();
+  const left = state.pointer.x + 18;
+  let top = state.pointer.y + 20;
+  if (top + size.h > 596) {
+    top = state.pointer.y - 12 - size.h;
+  }
+  return { left, top, w: size.w, h: size.h };
+}
+
+/* ---------- positions ---------- */
+
+function screen_point(event) {
+  const rect = $screen.getBoundingClientRect();
+  return { x: (event.clientX - rect.left) / state.scale, y: (event.clientY - rect.top) / state.scale };
+}
+
+function inside_screen(point) {
+  return point.x >= 0 && point.y >= 0 && point.x <= 960 && point.y <= 600;
+}
+
+function hit_at_point(point) {
+  const rect = $screen.getBoundingClientRect();
+  const $element = document.elementFromPoint(rect.left + point.x * state.scale, rect.top + point.y * state.scale);
+  const $hit = $element && $element.closest('[data-hit]');
+  if (!$hit || !$screen.contains($hit)) {
+    return null;
+  }
+  return { type: $hit.dataset.hit, ...$hit.dataset, $el: $hit };
+}
+
+function place_of(hit) {
+  if (hit && hit.type === 'dest') {
+    return hit.dest;
+  }
+  if (hit && hit.type === 'file' && hit.file === state.file) {
+    return 'putback';
+  }
+  return 'pictures';
+}
+
+/* What a release here would do, in one line. */
+function destination_line(entry, place) {
+  const name = esc(file_name(held_file()));
+  if (place === 'putback') {
+    return { cancel: true, html: 'Release on its own spot to put it back. Nothing changes.' };
+  }
+  if (entry.unavailable) {
+    return { bad: true, html: esc(entry.label) + ': ' + esc(entry.unavailable.toLowerCase()) + '. Scroll on.' };
+  }
+  const where = { pictures: 'beside the original', holiday: 'into <span class="where">Holiday</span>', messages: 'into the <span class="where">Family</span> message' }[place];
+  if (!entry.terminal) {
+    const after = provider.preview(held_file(), entry);
+    return { html: 'Release to save <b>' + esc(file_name(after)) + '</b> ' + where };
+  }
+  switch (entry.id) {
+    case 'move':
+      return place === 'holiday'
+        ? { html: 'Release to move <b>' + name + '</b> ' + where }
+        : { bad: true, html: 'Move needs a folder. Hold it over Holiday.' };
+    case 'copy':
+      return place === 'pictures'
+        ? { bad: true, html: 'Copy needs another place: Holiday or the chat.' }
+        : { html: 'Release to copy <b>' + name + '</b> ' + where };
+    case 'send_phone':
+    case 'send_laptop':
+      return { html: 'Release to send <b>' + name + '</b> to ' + esc(entry.short) };
+    case 'trash':
+      return { html: 'Release to move <b>' + name + '</b> to the Trash' };
+    case 'clip':
+      return { html: 'Release to copy the picture, to paste anywhere' };
+    case 'wallpaper':
+      return { html: 'Release to make <b>' + name + '</b> the wallpaper' };
+    case 'print':
+      return { html: 'Release to print <b>' + name + '</b>, 14 pages' };
+    case 'path':
+      return { html: 'Release to copy the path of <b>' + name + '</b>' };
+    case 'terminal':
+      return { html: 'Release to open a terminal in ~/Pictures' };
+    case 'reveal':
+      return { html: 'Release to show <b>' + name + '</b> in Files' };
+    default:
+      return { html: 'Release to ' + esc(entry.label.toLowerCase()) };
+  }
+}
+
+function dest_html() {
+  const entry = current();
+  if (!entry) {
+    return '';
+  }
+  const line = destination_line(entry, place_of(state.hover));
+  return '<div class="dest' + (line.bad ? ' bad' : '') + '" data-role="dest">' + line.html + '</div>';
+}
+
+function place_pointer() {
+  $cursor.style.left = state.pointer.x + 'px';
+  $cursor.style.top = state.pointer.y + 'px';
+  const card_visible = state.held && !state.busy;
+  $card.classList.toggle('show', card_visible);
+  if (card_visible) {
+    const box = card_box();
+    $card.style.left = box.left + 'px';
+    $card.style.top = box.top + 'px';
+  }
+  place_overlay();
+}
+
+/* The reel sits beside the card, its chosen row level with the card. */
+function place_overlay() {
+  const $root = $overlay.firstElementChild;
+  if (!$root || !state.held) {
+    return;
+  }
+  const box = card_box();
+  const width = $root.offsetWidth;
+  let left = box.left + box.w + 8;
+  if (left + width > 954) {
+    left = state.pointer.x - width - 14;
+  }
+  const height = $root.offsetHeight;
+  const $anchor = $('[data-anchor]', $root);
+  let anchor_y = 30;
+  if ($anchor) {
+    const anchor_rect = $anchor.getBoundingClientRect();
+    anchor_y = (anchor_rect.top + anchor_rect.height / 2 - $root.getBoundingClientRect().top) / state.scale;
+  }
+  const target = box.top + Math.min(box.h, 60) / 2 - anchor_y;
+  $root.style.left = left + 'px';
+  $root.style.top = clamp(target, 32, 596 - height) + 'px';
+}
+
+/* ---------- drawing the reel: build once, then only update ---------- */
+
+function render_overlay() {
+  if (!state.held || state.busy) {
+    $overlay.innerHTML = '';
+    state.built = '';
+    return;
+  }
+  const key = state.file;
+  const fresh = state.built !== key;
+  if (fresh) {
+    $overlay.innerHTML = primer.build();
+    state.built = key;
+    $overlay.firstElementChild.classList.add('still');
+  }
+  primer.update($overlay.firstElementChild);
+  if (fresh) {
+    void $overlay.offsetHeight;
+    $overlay.firstElementChild.classList.remove('still');
+  }
+  const $dest = $('[data-role="dest"]', $overlay);
+  if ($dest) {
+    $dest.outerHTML = dest_html() || '<div data-role="dest"></div>';
+  }
+  const entry = current();
+  $overlay.dataset.current = entry ? state.family + ':' + entry.id : '';
+}
+
+function refresh() {
+  render_overlay();
+  render_card();
+  place_pointer();
+}
+
+/* ---------- picking up, keys, releasing ---------- */
+
+function pick_up(file_id, latched) {
+  state.file = file_id;
+  state.held = true;
+  state.latched = latched;
+  state.family = null;
+  state.index = { convert: 0, tools: 0, actions: 0 };
+  state.hover = null;
+  state.built = '';
+  hide_toast();
+  reset_desktop();
+  render_grid();
+  refresh();
+  say('<b>Holding ' + esc(file_name(held_file())) + '.</b> Scroll, or tap Shift, Ctrl or Alt.');
+}
+
+function browse(kind, value) {
+  const first = !state.family;
+  if (kind === 'jump') {
+    jump(value);
+  } else {
+    step(value);
+  }
+  refresh();
+  const entry = current();
+  const family = FAMILIES.find((item) => item.id === state.family);
+  if (first) {
+    say('<b>' + family.label + ' is open.</b> Keep scrolling: past the last one it carries on into the next family.');
+  } else {
+    say('<b>' + esc(entry.label) + '</b> under ' + family.label + '. ' + destination_line(entry, place_of(state.hover)).html.replace(/<[^>]+>/g, '') + '.');
+  }
+}
+
+function press_key(key) {
+  if (state.busy) {
+    if (key === 'Escape') {
+      state.busy.abort();
+      return true;
+    }
+    return false;
+  }
+  if (!state.held) {
+    return false;
+  }
+  if (FAMILY_BY_KEY[key]) {
+    browse('jump', FAMILY_BY_KEY[key]);
+    return true;
+  }
+  if (key === 'ArrowDown' || key === 'ArrowUp') {
+    browse('step', key === 'ArrowDown' ? 1 : -1);
+    return true;
+  }
+  if (key === 'Escape') {
+    cancel('Cancelled with Esc. Nothing changed.');
+    return true;
+  }
+  if (key === 'Enter') {
+    release(state.hover);
+    return true;
+  }
+  return false;
+}
+
+function release(hit) {
+  if (!state.held || state.busy) {
+    return;
+  }
+  const place = place_of(hit);
+  if (place === 'putback') {
+    cancel('Put back on its own spot. Nothing changed.');
+    return;
+  }
+  if (!state.family) {
+    cancel('Dropped without choosing anything, so nothing ran.');
+    return;
+  }
+  const entry = current();
+  const line = destination_line(entry, place);
+  if (line.bad) {
+    state.latched = true;
+    say('<b>Still holding it.</b> ' + line.html.replace(/<[^>]+>/g, '') + ' Click to drop when ready.');
+    return;
+  }
+  run(entry, entry.terminal && !entry.place_aware ? null : place);
+}
+
+async function run(entry, place) {
+  const file = held_file();
+  const controller = new AbortController();
+  state.busy = controller;
+  state.held = false;
+  state.family = null;
+  refresh();
+  render_grid();
+  const verb = entry.family === 'convert' ? 'Converting ' : (entry.terminal ? '' : 'Working on ');
+  const title = verb ? verb + file_name(file) : entry.label;
+  show_toast('<b>' + esc(title) + '</b><span>' + esc(entry.label) + '. <kbd>Esc</kbd> stops it.</span><div class="bar-p"><i></i></div>', false);
+  const $progress = $('.bar-p i', $toast);
+  const promise = provider.run(file, entry, place, controller.signal);
+  requestAnimationFrame(() => {
+    $progress.style.transition = 'width ' + (entry.terminal ? 0.6 : 1.4) + 's linear';
+    $progress.style.width = '96%';
+  });
+  let result;
+  try {
+    result = await promise;
+  } catch (error) {
+    state.busy = null;
+    show_toast('<b>Stopped</b><span>' + esc(entry.label) + ' was stopped. Nothing was written.</span><div class="acts"><button type="button" data-again>Try again</button></div>', true);
+    say('<b>Stopped.</b> Nothing was written. Try again, or pick up another file.');
+    render_grid();
+    return;
+  }
+  for (const created of result.created) {
+    if (created.place === 'holiday') {
+      desktop.holiday_new += 1;
+    } else if (created.place === 'messages') {
+      desktop.composer.push(created);
+    } else {
+      desktop.created.push(created);
+    }
+  }
+  desktop.trashed = Boolean(result.effects.trash);
+  desktop.moved = result.effects.moved || null;
+  if (desktop.moved) {
+    desktop.holiday_new += 1;
+  }
+  desktop.reveal = Boolean(result.effects.reveal);
+  desktop.wallpaper = Boolean(result.effects.wallpaper);
+  state.busy = null;
+  render_grid();
+  render_composer();
+  const undo = desktop.trashed || desktop.moved || desktop.wallpaper;
+  show_toast('<b>' + esc(result.title) + '</b><span>' + esc(result.body) + '</span><div class="acts"><button type="button" data-again>Try again</button>' + (undo ? '<button type="button" data-undo>Undo</button>' : '') + '</div>', false);
+  say('<b>' + esc(result.title) + '.</b> ' + esc(result.body) + '. Try again, or pick up another file.');
+}
+
+function cancel(message) {
+  state.held = false;
+  state.family = null;
+  state.hover = null;
+  refresh();
+  render_grid();
+  show_toast('<b>Cancelled</b><span>' + esc(message) + '</span><div class="acts"><button type="button" data-again>Try again</button></div>', true);
+  say('<b>Cancelled.</b> ' + esc(message));
+}
+
+function show_toast(html, quiet) {
+  $toast.innerHTML = html;
+  $toast.classList.toggle('quiet', quiet);
+  $toast.classList.remove('show');
+  void $toast.offsetWidth;
+  $toast.classList.add('show');
+}
+
+function hide_toast() {
+  $toast.classList.remove('show');
+}
+
+function say(html) {
+  $status.innerHTML = html;
+}
+
+function set_hover(hit) {
+  const before = state.hover ? hover_key(state.hover) : '';
+  const after = hit ? hover_key(hit) : '';
+  state.hover = hit;
+  $$('.target, .putback', $screen).forEach(($target) => $target.classList.remove('target', 'putback'));
+  if (state.held && hit && hit.type === 'dest' && state.family) {
+    hit.$el.classList.add('target');
+  }
+  if (state.held && hit && hit.type === 'file' && hit.file === state.file) {
+    hit.$el.classList.add('putback');
+  }
+  if (before !== after && state.held) {
+    render_overlay();
+    render_card();
+  }
+}
+
+function hover_key(hit) {
+  return [hit.type, hit.dest || '', hit.file || ''].join(':');
+}
+
+/* ---------- pointer ---------- */
+
+$screen.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0 || event.target.closest('.toast')) {
+    return;
+  }
+  event.preventDefault();
+  const point = screen_point(event);
+  state.pointer = point;
+  if (state.busy) {
+    return;
+  }
+  if (state.held) {
+    state.pressing = true;
+    return;
+  }
+  const hit = hit_at_point(point);
+  if (hit && hit.type === 'file') {
+    state.press = { file: hit.file, x: point.x, y: point.y };
+  }
+});
+
+window.addEventListener('pointermove', (event) => {
+  const point = screen_point(event);
+  const inside = inside_screen(point);
+  if (!inside && !state.press && !(state.held && !state.latched)) {
+    $cursor.classList.toggle('hide', !state.held);
+    return;
+  }
+  $cursor.classList.toggle('hide', !inside);
+  state.pointer = { x: clamp(point.x, 0, 960), y: clamp(point.y, 0, 600) };
+  if (state.press && !state.held && Math.hypot(point.x - state.press.x, point.y - state.press.y) > 4) {
+    pick_up(state.press.file, false);
+    state.press = null;
+  }
+  if (state.held) {
+    set_hover(inside ? hit_at_point(state.pointer) : null);
+  } else {
+    const hit = inside ? hit_at_point(state.pointer) : null;
+    $$('.item.hot', $screen).forEach(($item) => $item.classList.remove('hot'));
+    if (hit && hit.type === 'file') {
+      hit.$el.classList.add('hot');
+    }
+  }
+  place_pointer();
+});
+
+window.addEventListener('pointerup', (event) => {
+  const point = screen_point(event);
+  if (state.press && !state.held) {
+    const file = state.press.file;
+    state.press = null;
+    pick_up(file, true);
+    return;
+  }
+  if (!state.held) {
+    return;
+  }
+  if (!state.latched || state.pressing) {
+    state.pressing = false;
+    release(inside_screen(point) ? hit_at_point(point) : null);
+  }
+});
+
+$screen.addEventListener('contextmenu', (event) => event.preventDefault());
+$screen.addEventListener('pointerleave', () => {
+  if (!state.held) {
+    $cursor.classList.add('hide');
+  }
+});
+
+/* Smooth wheel: deltas add up, one step per notch, touchpads step as they travel. */
+$screen.addEventListener('wheel', (event) => {
+  if (!state.held || state.busy) {
+    return;
+  }
+  event.preventDefault();
+  const unit = event.deltaMode === 1 ? 40 : (event.deltaMode === 2 ? 400 : 1);
+  const delta = (Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX) * unit;
+  const now = performance.now();
+  if (now - (state.wheel_at || 0) > 260) {
+    state.wheel_rest = 0;
+  }
+  state.wheel_at = now;
+  let steps = 0;
+  if (Math.abs(delta) >= 50) {
+    /* A mouse notch: exactly one step, however large the reported delta. */
+    steps = Math.sign(delta);
+    state.wheel_rest = 0;
+  } else {
+    state.wheel_rest += delta;
+    if (Math.abs(state.wheel_rest) >= 60) {
+      steps = Math.sign(state.wheel_rest);
+      state.wheel_rest = 0;
+    }
+  }
+  for (let count = 0; count < Math.abs(steps); count += 1) {
+    browse('step', Math.sign(steps));
+  }
+}, { passive: false });
+
+/* ---------- keyboard ---------- */
+
+const PAGE_KEYS = ['Shift', 'Control', 'Alt', 'Escape', 'Enter', 'ArrowDown', 'ArrowUp'];
+
+window.addEventListener('keydown', (event) => {
+  if (!PAGE_KEYS.includes(event.key)) {
+    return;
+  }
+  if (!state.held && !state.busy) {
+    return;
+  }
+  event.preventDefault();
+  /* Holding Up or Down keeps browsing; holding a modifier only counts once. */
+  if (event.repeat && !event.key.startsWith('Arrow')) {
+    return;
+  }
+  press_key(event.key);
+});
+
+window.addEventListener('keyup', (event) => {
+  if (event.key === 'Alt' && (state.held || state.busy)) {
+    event.preventDefault();
+  }
+});
+
+
+const primer = {
+  how: [
+    'As soon as you hold a file, three lines preview what <kbd>Shift</kbd> <kbd>Ctrl</kbd> <kbd>Alt</kbd> hold for it.',
+    'Scroll or tap a key and that line opens into a reel; the other two stay as previews.',
+    'Scroll past the end and the next line opens. Holding <kbd>Down</kbd> rolls on.',
+    'Release on the file\'s own spot or press <kbd>Esc</kbd> to cancel.',
+  ],
+  notes: {
+    idea: '<p>Discovery starts before the first key. The usual "Shift, Ctrl, Alt" hint becomes a preview with real examples for this file: a newcomer reads "Ctrl: Half size, 1920 px, Compress, and 9 more" and knows what the key is for.</p><p>Opening a key turns its line into the familiar reel; the other lines stay put as previews and as a map of where the wheel goes next.</p>',
+    good: ['Teaches the keys before any is pressed', 'Compact: about 270 by 240 px open, 110 px idle', 'The open reel keeps the original feel'],
+    cost: ['Shows on every drag, even when you just want to move a file', 'The previews pick a few examples, so the order matters', 'One more line of reading before the first action'],
+  },
+  build() {
+    let html = '<div class="ov pop pr">';
+    for (const family of FAMILIES) {
+      const list = entries(family.id);
+      const peek = list.filter((entry) => !entry.unavailable).slice(0, 3).map((entry) => entry.short || entry.label);
+      html += '<div class="pr-fam" data-family="' + family.id + '"><div class="pr-line"><kbd class="cap">' + family.cap + '</kbd><span class="name">' + family.label + '</span><span class="peek">' + esc(peek.join(', ')) + '</span><span class="more">' + (list.length > 3 ? '+' + (list.length - 3) : '') + '</span></div>';
+      html += '<div class="pr-reel"><div class="pr-sel"></div><ul class="pr-drum">';
+      for (const entry of list) {
+        html += '<li class="' + (entry.unavailable ? 'off' : '') + '">' + lead(entry) + '<span class="lab">' + esc(entry.label) + '</span><span class="row-est">' + esc(estimate(entry)) + '</span></li>';
+      }
+      html += '</ul></div></div>';
+    }
+    html += '<div class="pr-foot" data-role="foot"></div><div data-role="dest"></div></div>';
+    return html;
+  },
+  update($root) {
+    $root.classList.toggle('idle', !state.family);
+    for (const $fam of $$('.pr-fam', $root)) {
+      const family = $fam.dataset.family;
+      const on = family === state.family;
+      $fam.classList.toggle('on', on);
+      $('kbd', $fam).classList.toggle('on', on);
+      const index = state.index[family];
+      $$('.pr-drum li', $fam).forEach(($li, position) => $li.classList.toggle('cur', on && position === index));
+      $('.pr-drum', $fam).style.transform = 'translateY(' + ((2 - index) * 28) + 'px)';
+      const length = entries(family).length;
+      $('.more', $fam).textContent = on ? (index + 1) + ' of ' + length : (length > 3 ? '+' + (length - 3) : '');
+      $('.pr-sel', $fam).toggleAttribute('data-anchor', on);
+    }
+    $('[data-role="foot"]', $root).textContent = state.family ? '' : 'Scroll, or tap a key to open its list';
+    $('[data-role="foot"]', $root).hidden = Boolean(state.family);
+  },
+  start() {
+    pick_up('pdf', true);
+    point_at($('[data-item="holiday"] .thumb', $grid));
+    browse('jump', 'convert');
+    for (let count = 0; count < 9; count += 1) {
+      browse('step', 1);
+    }
+    say('<b>Holding Lease 2026.pdf over Holiday, scrolled past the formats.</b> The Convert line folded back into a preview and Tools opened: "Split into pages" is chosen. Click to save the pages into Holiday.');
+  },
+};
+
+
+function point_at($element) {
+  if (!$element) {
+    return;
+  }
+  const rect = $element.getBoundingClientRect();
+  const screen_rect = $screen.getBoundingClientRect();
+  state.pointer = {
+    x: (rect.left + rect.width * 0.5 - screen_rect.left) / state.scale,
+    y: (rect.top + rect.height * 0.5 - screen_rect.top) / state.scale,
+  };
+  set_hover(hit_at_point(state.pointer));
+  place_pointer();
+}
+
+/* =====================================================================
+   Page controls.
+   ===================================================================== */
+
+function render_notes() {
+  const list = (items) => '<ul>' + items.map((item) => '<li>' + esc(item) + '</li>').join('') + '</ul>';
+  $('#notes').innerHTML = '<div><h3>The idea</h3>' + primer.notes.idea + '</div><div class="good"><h3>Good at</h3>' + list(primer.notes.good) + '</div><div class="cost"><h3>Costs</h3>' + list(primer.notes.cost) + '</div>';
+  $('#how').innerHTML = primer.how.map((item) => '<li>' + item + '</li>').join('');
+}
+
+function sync_panel() {
+  $$('#pick button').forEach(($button) => $button.setAttribute('aria-pressed', String($button.dataset.file === state.file)));
+}
+
+function start_over() {
+  if (state.busy) {
+    state.busy.abort();
+    state.busy = null;
+  }
+  state.press = null;
+  state.pressing = false;
+  state.built = '';
+  hide_toast();
+  reset_desktop();
+  primer.start();
+  $cursor.classList.remove('hide');
+  sync_panel();
+}
+
+$$('#pick button').forEach(($button) => {
+  $button.addEventListener('click', () => {
+    if (state.busy) {
+      return;
+    }
+    pick_up($button.dataset.file, true);
+    point_at($('[data-item="' + $button.dataset.file + '"] .thumb', $grid));
+    state.pointer.y += 50;
+    set_hover(hit_at_point(state.pointer));
+    $cursor.classList.remove('hide');
+    place_pointer();
+    sync_panel();
+  });
+});
+
+$('#again').addEventListener('click', start_over);
+
+$toast.addEventListener('click', (event) => {
+  if (event.target.closest('[data-again]')) {
+    start_over();
+  }
+  if (event.target.closest('[data-undo]')) {
+    desktop.trashed = false;
+    desktop.moved = null;
+    desktop.holiday_new = 0;
+    desktop.wallpaper = false;
+    render_grid();
+    show_toast('<b>Undone</b><span>' + esc(file_name(held_file())) + ' is as it was</span><div class="acts"><button type="button" data-again>Try again</button></div>', true);
+  }
+});
+$toast.addEventListener('pointerdown', (event) => event.stopPropagation());
+
+function fit() {
+  const width = $stage_wrap.clientWidth;
+  state.scale = Math.min(1, width / 960);
+  $screen.style.transform = 'scale(' + state.scale + ')';
+  $stage_wrap.style.height = (600 * state.scale) + 'px';
+}
+
+/* Rows that grow or fold move the anchor; settle the reel once they stop. */
+$overlay.addEventListener('transitionend', (event) => {
+  if (event.target !== $overlay.firstElementChild) {
+    place_overlay();
+  }
+});
+
+new ResizeObserver(() => {
+  fit();
+  place_pointer();
+}).observe($stage_wrap);
+fit();
+render_notes();
+start_over();
+</script>
+</body>
+</html>

@@ -44,6 +44,15 @@ pub enum Command {
     PickSource(String),
     /// Picks a colour from the screen with a magnifier and copies it.
     PickColour,
+    /// Lists the file actions for some files, or carries one out on them.
+    FileAction(Option<String>, Vec<std::path::PathBuf>),
+    /// Lists the file actions that are running.
+    FileActions,
+    /// Stops a running file action.
+    FileActionCancel(u64),
+    /// Send the files a search for nearby devices was made for to one of
+    /// the devices it found: the search's number and the device's place.
+    FileSendTo(u64, usize),
     /// Gives the newest popup with buttons the keyboard, or gives it back.
     AnswerNotification,
     /// A key pressed while a popup has the keyboard (not available as text).
@@ -260,6 +269,12 @@ Shell:
   power-menu                lock, log out, suspend, restart or power off
   copy-image <file.png>     put a PNG on the clipboard
   copy-text <text>          put text on the clipboard
+  file-action list <file>...  list the file actions for some files (full paths, no spaces)
+  file-action <family>:<key> <file>...  carry one out, such as convert:webp or tools:rotate_left
+  file-actions              list the file actions that are running
+  file-action-cancel <n>    stop a running file action
+  file-send-to <n> <device> send the files of search <n> for nearby devices
+                            to the device at that place in its list (from 0)
   pick-colour               pick a colour from the screen and copy it as hex
                             (also: pick-color)
   snip                      pick an area to copy, save, draw on or record;
@@ -590,6 +605,28 @@ pub fn parse(line: &str) -> Result<Command, String> {
         }
         "answer-notification" if rest.is_empty() => return Ok(Command::AnswerNotification),
         "answer-notification" => return Err(format!("answer-notification takes no arguments, not {rest:?}")),
+        "file-actions" if rest.is_empty() => return Ok(Command::FileActions),
+        "file-actions" => return Err(format!("file-actions takes no arguments, not {rest:?}")),
+        "file-action-cancel" => {
+            let number = rest.parse().map_err(|_| format!("file-action-cancel needs a job number, not {rest:?}"))?;
+            return Ok(Command::FileActionCancel(number));
+        }
+        "file-send-to" => {
+            let usage = || format!("file-send-to needs a search number and a device number, not {rest:?}");
+            let (asked, device) = rest.split_once(' ').ok_or_else(usage)?;
+            let asked = asked.parse().map_err(|_| usage())?;
+            let device = device.trim().parse().map_err(|_| usage())?;
+            return Ok(Command::FileSendTo(asked, device));
+        }
+        "file-action" => {
+            let mut words = rest.split_whitespace();
+            let action = words.next().ok_or("file-action needs `list` or an action, then files")?;
+            let files: Vec<std::path::PathBuf> = words.map(Into::into).collect();
+            if files.is_empty() {
+                return Err("file-action needs at least one file".into());
+            }
+            return Ok(Command::FileAction((action != "list").then(|| action.to_string()), files));
+        }
         "pick-colour" | "pick-color" if rest.is_empty() => return Ok(Command::PickColour),
         "pick-colour" | "pick-color" => return Err(format!("pick-colour takes no arguments, not {rest:?}")),
         "snip" if rest.is_empty() => return Ok(Command::Capture),
@@ -752,6 +789,10 @@ impl Tileception {
             Command::CopyText(text) => self.copy_text(text),
             Command::PickSource(choices) => return self.pick_source(&choices),
             Command::PickColour => self.pick_colour(),
+            Command::FileAction(action, files) => return self.file_action_command(action.as_deref(), files),
+            Command::FileActions => return Ok(self.file_jobs_status()),
+            Command::FileActionCancel(number) => self.cancel_file_job(number)?,
+            Command::FileSendTo(asked, device) => self.send_files_to(asked, device)?,
             Command::AnswerNotification => self.answer_notification(),
             Command::NotificationKey(sym, mods) => self.notification_key(sym, mods),
             Command::ColourPickKey(sym, mods) => self.colour_pick_key(sym, mods),

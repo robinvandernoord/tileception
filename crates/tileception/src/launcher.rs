@@ -181,6 +181,8 @@ pub enum Paste {
     Shot,
     /// The time typed in the notification mode menu.
     NotificationMode,
+    /// A search during a file drag. A late paste must match that search.
+    DragActions(smithay::utils::Serial),
     /// Active greeter/lock-screen input field (`true` for username, `false` for password).
     Greeter(bool),
 }
@@ -807,6 +809,7 @@ impl Tileception {
                 self.mode_field_insert_paste(&text)
             }
             (Paste::Feedback(epoch, title), Clip::Text(text)) => self.feedback_insert_paste(epoch, title, &text),
+            (Paste::DragActions(serial), Clip::Text(text)) => self.drag_reel_paste(serial, &text),
             _ => return,
         }
         self.schedule_render();
@@ -1304,6 +1307,7 @@ impl Tileception {
             | Paste::Prompt(..)
             | Paste::Network
             | Paste::NotificationMode
+            | Paste::DragActions(_)
             | Paste::Greeter(_)
             | Paste::Shot => false,
         };
