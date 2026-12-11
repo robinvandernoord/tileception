@@ -43,6 +43,7 @@ use crate::{
     file_chooser::Pick,
     file_jobs::{self, Handle, Job, Outcome, Output, Recipe},
     launcher::Clip,
+    local_send::{self, Peer},
 };
 
 /// A job still running after this gets a notification with a way to stop it.
@@ -52,6 +53,8 @@ const ANSWER: Duration = Duration::from_millis(160);
 /// Staged results older than this are removed.
 const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 const BTN_LEFT: u32 = 0x110;
+/// The most devices offered to send to.
+const SEND_CHOICES: usize = 6;
 
 /// Where files were let go of with an action chosen.
 #[derive(Debug, Clone)]
@@ -70,6 +73,15 @@ pub struct FileJobs {
     /// What the last delivery hands to the program that took it, which
     /// reads it after the drop.
     served: Option<Vec<PathBuf>>,
+    /// Searches for nearby devices that wait for one to be picked.
+    sends: HashMap<u64, Asked>,
+}
+
+/// Files that wait for the device they go to.
+struct Asked {
+    files: Vec<PathBuf>,
+    peers: Vec<Peer>,
+    notification: u32,
 }
 
 struct Running {
@@ -177,10 +189,70 @@ impl Tileception {
                 let purpose = crate::password::Purpose::Pdf { files, protect, label };
                 self.open_password_prompt(crate::password::Prompt::new(purpose, &title, message, ""));
             }
+            Effect::Send { files } => self.find_send_devices(files),
             Effect::Nothing => {
                 tracing::info!("file actions: {label} is not available; the drop was called off");
             }
         }
+    }
+
+    /// Looks for nearby devices that take files, then asks which one.
+    fn find_send_devices(&mut self, files: Vec<PathBuf>) {
+        let (sender, receiver) = channel::channel::<Vec<Peer>>();
+        let mut files = Some(files);
+        let registered = self.loop_handle.insert_source(receiver, move |event, _, state| {
+            if let (channel::Event::Msg(peers), Some(files)) = (event, files.take()) {
+                state.send_devices_found(files, peers);
+            }
+        });
+        if let Err(error) = registered {
+            return tracing::error!("file actions: cannot hear from the device search: {error}");
+        }
+        let started = std::thread::Builder::new().name("tileception-send-search".into()).spawn(move || {
+            let _ = sender.send(local_send::discover(local_send::SEARCH));
+        });
+        if let Err(error) = started {
+            tracing::error!("file actions: cannot search for devices: {error}");
+        }
+    }
+
+    fn send_devices_found(&mut self, files: Vec<PathBuf>, mut peers: Vec<Peer>) {
+        let what = subject(&files);
+        if peers.is_empty() {
+            let body = "Open LocalSend on the other device, on the same network, and try again.";
+            self.notify_locally(&format!("No device found to send {what} to"), body, Urgency::Normal);
+            return;
+        }
+        // As many as a notification has room for buttons.
+        peers.truncate(SEND_CHOICES);
+        self.file_jobs.next += 1;
+        let asked = self.file_jobs.next;
+        let labels: Vec<String> = peers.iter().map(Peer::label).collect();
+        let buttons =
+            labels.iter().enumerate().map(|(place, label)| (label.as_str(), Some(Command::FileSendTo(asked, place))));
+        let body = "It asks there whether to accept them.";
+        let notification =
+            self.notify_locally_with(&format!("Send {what} to"), body, Urgency::Normal, buttons.collect());
+        // Searches nobody answered are forgotten once newer ones wait.
+        if self.file_jobs.sends.len() >= SEND_CHOICES
+            && let Some(oldest) = self.file_jobs.sends.keys().min().copied()
+        {
+            self.file_jobs.sends.remove(&oldest);
+        }
+        self.file_jobs.sends.insert(asked, Asked { files, peers, notification });
+    }
+
+    /// A device was picked for the files of a search: send them.
+    pub(crate) fn send_files_to(&mut self, asked: u64, device: usize) -> Result<(), String> {
+        let waiting = self.file_jobs.sends.remove(&asked).ok_or_else(|| format!("no files wait for search {asked}"))?;
+        self.close_local_notification(waiting.notification);
+        let Some(peer) = waiting.peers.get(device).cloned() else {
+            return Err(format!("search {asked} found {} device(s), counted from 0", waiting.peers.len()));
+        };
+        let label = format!("Send to {}", peer.alias);
+        let job = Job { recipe: Recipe::Send(peer), naming: file_jobs::Naming::Says(""), inputs: waiting.files, label };
+        self.start_file_job(job, None);
+        Ok(())
     }
 
     /// The password prompt was answered for PDFs: make the copies.
@@ -229,6 +301,7 @@ impl Tileception {
         let done = match &job.recipe {
             Recipe::Trash => "Moved to the Trash".to_string(),
             Recipe::MoveTo(folder) => format!("Moved to {}", folder.display()),
+            Recipe::Send(_) => "Sent".to_string(),
             _ => "Done".to_string(),
         };
         let stage = stage_root().join(format!("{}-{number}", std::process::id()));

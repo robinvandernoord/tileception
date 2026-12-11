@@ -29,7 +29,7 @@ use std::{
 const CAPS_AGE: Duration = Duration::from_secs(20);
 
 /// The helper programs looked for in `PATH`.
-const TOOLS: [&str; 26] = [
+const TOOLS: [&str; 27] = [
     "ffmpeg",
     "magick",
     "convert",
@@ -56,6 +56,7 @@ const TOOLS: [&str; 26] = [
     "xz",
     "7z",
     "gio",
+    "curl",
 ];
 
 /// What this machine can run.
@@ -285,6 +286,8 @@ pub enum Recipe {
     Trash,
     /// The files themselves into this folder.
     MoveTo(PathBuf),
+    /// The files themselves to a nearby device (`local_send.rs`).
+    Send(crate::local_send::Peer),
 }
 
 /// A password on its way to a helper. It is never printed.
@@ -395,6 +398,7 @@ impl Recipe {
             Recipe::Join | Recipe::Segments(_) => need("ffmpeg", "FFmpeg"),
             Recipe::Trash => need("gio", "gio (libglib2.0-bin)"),
             Recipe::MoveTo(_) => None,
+            Recipe::Send(_) => need("curl", "curl"),
         }
     }
 }
@@ -494,6 +498,12 @@ pub enum Step {
     ConcatList {
         inputs: Vec<PathBuf>,
         into: PathBuf,
+    },
+    /// Sends the files to a device, which asks its user first.
+    Send {
+        peer: crate::local_send::Peer,
+        inputs: Vec<PathBuf>,
+        scratch: PathBuf,
     },
 }
 
@@ -608,6 +618,9 @@ pub fn plan(job: &Job, stage: &Path, caps: &Caps) -> Result<Plan, String> {
             plan.steps.push(run("ffmpeg", args));
         }
         Recipe::Trash => plan.steps.push(run_on("gio", &["trash", "--"], &inputs)),
+        Recipe::Send(peer) => {
+            plan.steps.push(Step::Send { peer: peer.clone(), inputs: job.inputs.clone(), scratch: scratch.clone() });
+        }
         Recipe::MoveTo(folder) => {
             let mut taken = HashSet::new();
             for input in &inputs {
@@ -854,6 +867,7 @@ fn one(recipe: &Recipe, input: &Path, out: &Path, scratch: &Path, caps: &Caps) -
         | Recipe::PdfMerge
         | Recipe::Join
         | Recipe::Trash
+        | Recipe::Send(_)
         | Recipe::MoveTo(_) => return Err("this action works on everything dragged at once".into()),
     })
 }
@@ -1104,41 +1118,60 @@ fn take(step: &Step, log: &Path, handle: &Handle) -> Result<(), String> {
             }
             std::fs::write(into, list).map_err(failed)
         }
+        Step::Send { peer, inputs, scratch } => {
+            let mut curl =
+                |args: Vec<OsString>, printed: &Path| run_program("curl", &args, None, Some(printed), log, handle);
+            crate::local_send::send(peer, inputs, scratch, &mut curl).map(|_| ())
+        }
         Step::Run { program, args, dir, stdout } => {
-            use std::os::unix::process::CommandExt;
-            let errors = std::fs::File::create(log).map_err(failed)?;
-            let mut command = Command::new(program);
-            command.args(args).stdin(Stdio::null()).stderr(errors).process_group(0);
-            match stdout {
-                Some(path) => command.stdout(std::fs::File::create(path).map_err(failed)?),
-                None => command.stdout(Stdio::null()),
-            };
-            if let Some(dir) = dir {
-                command.current_dir(dir);
-            }
-            let child = command.spawn().map_err(|error| format!("cannot run {program}: {error}"))?;
-            *handle.child.lock().map_err(|_| "the job's state is broken")? = Some(child);
-            let status = loop {
-                std::thread::sleep(Duration::from_millis(30));
-                let mut slot = handle.child.lock().map_err(|_| "the job's state is broken")?;
-                let Some(child) = slot.as_mut() else { return Err("the program went missing".into()) };
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        *slot = None;
-                        break status;
-                    }
-                    Ok(None) => {}
-                    Err(error) => return Err(error.to_string()),
-                }
-            };
-            if status.success() {
-                return Ok(());
-            }
-            let said = std::fs::read_to_string(log).unwrap_or_default();
-            let said = last_line(&said);
-            Err(if said.is_empty() { format!("{program} failed") } else { format!("{program}: {said}") })
+            run_program(program, args, dir.as_deref(), stdout.as_deref(), log, handle)
         }
     }
+}
+
+/// Runs a program to its end, where a cancelled job can end it. What it
+/// says on standard error is the reason when it fails.
+fn run_program(
+    program: &str,
+    args: &[OsString],
+    dir: Option<&Path>,
+    stdout: Option<&Path>,
+    log: &Path,
+    handle: &Handle,
+) -> Result<(), String> {
+    let failed = |error: std::io::Error| error.to_string();
+    use std::os::unix::process::CommandExt;
+    let errors = std::fs::File::create(log).map_err(failed)?;
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null()).stderr(errors).process_group(0);
+    match stdout {
+        Some(path) => command.stdout(std::fs::File::create(path).map_err(failed)?),
+        None => command.stdout(Stdio::null()),
+    };
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let child = command.spawn().map_err(|error| format!("cannot run {program}: {error}"))?;
+    *handle.child.lock().map_err(|_| "the job's state is broken")? = Some(child);
+    let status = loop {
+        std::thread::sleep(Duration::from_millis(30));
+        let mut slot = handle.child.lock().map_err(|_| "the job's state is broken")?;
+        let Some(child) = slot.as_mut() else { return Err("the program went missing".into()) };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                *slot = None;
+                break status;
+            }
+            Ok(None) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let said = std::fs::read_to_string(log).unwrap_or_default();
+    let said = last_line(&said);
+    Err(if said.is_empty() { format!("{program} failed") } else { format!("{program}: {said}") })
 }
 
 fn display_name(path: &Path) -> String {

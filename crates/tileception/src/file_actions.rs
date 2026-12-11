@@ -208,6 +208,7 @@ impl Entry {
             Asks::Editor(_) => "Opens it in the screenshot editor. Save there puts the copy beside the original",
             Asks::Password { protect: true } => "Asks for a new password. The copy is saved beside the original",
             Asks::Password { protect: false } => "Asks for its password. The copy is saved beside the original",
+            Asks::Device => "Looks for devices with LocalSend open, then asks which one",
         })
     }
 }
@@ -233,6 +234,8 @@ pub enum Effect {
     /// Ask for a password, then protect these PDFs with it or open them
     /// with it for copies without one.
     AskPassword { files: Vec<PathBuf>, protect: bool, label: String },
+    /// Look for nearby devices and ask which one gets these files.
+    Send { files: Vec<PathBuf> },
     /// Nothing at all: the action is not available.
     Nothing,
 }
@@ -297,6 +300,7 @@ impl ActionProvider for LocalProvider {
             (Some(Asks::Password { protect }), _) => {
                 return Effect::AskPassword { files: selection.paths.clone(), protect, label: entry.label.clone() };
             }
+            (Some(Asks::Device), _) => return Effect::Send { files: selection.paths.clone() },
             _ => {}
         }
         if entry.family != Family::Actions {
@@ -345,6 +349,8 @@ enum Asks {
     Editor(Editing),
     /// A password, in the password prompt.
     Password { protect: bool },
+    /// Which nearby device to send to, once they have been looked for.
+    Device,
 }
 
 /// The pictures the screenshot picker can open.
@@ -410,6 +416,11 @@ impl Spec {
             How::Ask(Asks::Password { protect }) => {
                 asks = Some(Asks::Password { protect });
                 let status = if caps.has("qpdf") { Status::Ready } else { Status::Unavailable("Needs qpdf".into()) };
+                (status, None)
+            }
+            How::Ask(Asks::Device) => {
+                asks = Some(Asks::Device);
+                let status = if caps.has("curl") { Status::Ready } else { Status::Unavailable("Needs curl".into()) };
                 (status, None)
             }
             How::Make(recipe) => {
@@ -1120,8 +1131,8 @@ fn actions(selection: &Selection) -> Vec<Spec> {
             "Send to a nearby device",
             "Send",
             icon::SEND,
-            Says("Over the local network"),
-            How::Cannot(NOT_BUILT),
+            Says("To a device with LocalSend open"),
+            How::Ask(Asks::Device),
         ),
         tool("shelf", "Keep on a shelf", "Shelf", icon::SHELF, Says("Drag it out again later"), How::Cannot(NOT_BUILT)),
         tool(
