@@ -360,20 +360,28 @@ Those rows say so too.
 
 **Crop**, **Annotate** and **Redact parts** open the picture in the
 [area screenshot](usage.md#screenshots)'s editor, with its handles, drawing tools and
-pixelating redaction. **Save** there puts `photo edited.png` beside the
-original; **Copy** puts it on the clipboard. It takes one PNG, JPEG or WebP
-picture at a time; convert others first. A picture larger than the screen is
+pixelating redaction. **Save** there drops `photo edited.png` on the window
+you let the picture go of over, or puts it beside the original, like any other
+result; **Copy** puts it on the clipboard. It takes one picture at a time.
+PNG, JPEG and WebP open directly, and other formats such as TIFF or HEIC open
+through ImageMagick. A picture larger than the screen is
 shown at the size that fits and saved at its own size. See-through parts are
 saved on the dark backdrop they are shown on.
 
 **Protect with a password** and **Remove the password** ask in Tileception's
 password prompt and need `qpdf`. The password reaches qpdf through a file only
-you can read, removed when the copy is made, and is never stored.
+you can read, removed when the copy is made, and is never stored. The copy
+goes where other results go: onto the window you let the PDF go of over, or
+beside the original.
+
+Light and colour are presets under **Ctrl**: **Brighter**, **Darker**, **More
+contrast**, **Fix light automatically**, **More colour** and **Less colour**.
+Each makes a copy; run one on its result for a stronger effect.
 
 Some limits to know about. Text taken from a PDF keeps its words but not its
 layout, tables or pictures. **Join clips** expects clips of the same size and
 kind, such as from one camera. Trimming, cropping and redacting video, trimming
-and bleeping audio, adjusting colour, organizing PDF pages and editing tags
+and bleeping audio, organizing PDF pages and editing tags
 need editors Tileception does not have; they are listed but not built, as is
 **Keep on a shelf**. Apple's Pages, Keynote and Numbers can be read by
 LibreOffice but not written.
@@ -389,8 +397,8 @@ Tileception looks for devices for two seconds, then a notification asks which
 one, with a button for each. The device asks its own user whether to accept;
 after that the files go over, and the notification's **Cancel** stops them. A
 folder is sent as the files in it. Tileception only sends: it does not show up
-as a receiver on other devices, and a device that asks for a PIN is not
-supported yet. Devices are found by multicast, which guest networks and some
+as a receiver on other devices. A device with a PIN set makes Tileception's
+password prompt ask for it, and again when it was wrong. Devices are found by multicast, which guest networks and some
 VPNs block. As in LocalSend itself, the device's self-signed certificate is
 not checked, so use it on networks you trust.
 

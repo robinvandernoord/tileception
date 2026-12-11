@@ -353,7 +353,7 @@ enum Asks {
     Device,
 }
 
-/// The pictures the screenshot picker can open.
+/// The pictures the screenshot picker opens by itself.
 const EDITOR_OPENS: [&str; 3] = ["png", "jpg", "webp"];
 
 const NEEDS_EDITOR: &str = "Needs an editor, which is not built yet";
@@ -406,8 +406,9 @@ impl Spec {
                 asks = Some(Asks::Editor(editing));
                 let status = if several {
                     Status::Unavailable("The editor takes one picture at a time".into())
-                } else if !EDITOR_OPENS.contains(&extension(first).as_str()) {
-                    Status::Unavailable("The editor opens PNG, JPEG and WebP; convert it first".into())
+                } else if !EDITOR_OPENS.contains(&extension(first).as_str()) && caps.magick().is_none() {
+                    // Other pictures are opened through ImageMagick.
+                    Status::Unavailable("Needs ImageMagick to open this format".into())
                 } else {
                     Status::Ready
                 };
@@ -745,7 +746,26 @@ fn tools(selection: &Selection) -> Vec<Spec> {
             tool("flip", "Mirror left to right", "Mirror", icon::FLIP, Copy("mirrored", None), magick(&["-flop"])),
             tool("flip_down", "Mirror top to bottom", "Flip", icon::FLIP, Copy("flipped", None), magick(&["-flip"])),
             tool("gray", "Black and white", "B&W", icon::GRAY, Copy("bw", None), magick(&["-colorspace", "Gray"])),
-            tool("adjust", "Adjust colour and light", "Adjust", icon::GRAY, Copy("adjusted", None), editor()),
+            tool("brighter", "Brighter", "Brighter", icon::GRAY, Copy("brighter", None), magick(&["-modulate", "118"])),
+            tool("darker", "Darker", "Darker", icon::GRAY, Copy("darker", None), magick(&["-modulate", "85"])),
+            tool(
+                "contrast",
+                "More contrast",
+                "Contrast",
+                icon::GRAY,
+                Copy("contrast", None),
+                magick(&["-sigmoidal-contrast", "4x50%"]),
+            ),
+            tool(
+                "auto_levels",
+                "Fix light automatically",
+                "Auto",
+                icon::GRAY,
+                Copy("levelled", None),
+                magick(&["-normalize"]),
+            ),
+            tool("vivid", "More colour", "Vivid", icon::GRAY, Copy("vivid", None), magick(&["-modulate", "100,135"])),
+            tool("muted", "Less colour", "Muted", icon::GRAY, Copy("muted", None), magick(&["-modulate", "100,70"])),
             tool("crop", "Crop", "Crop", icon::CROP, Copy("edited", None), How::Ask(Asks::Editor(Editing::Crop))),
             tool(
                 "annotate",
@@ -1298,9 +1318,21 @@ mod tests {
         assert!(crop.asks_first().is_some());
         let expected = Effect::Edit { file: "/p/photo.jpeg".into(), editing: Editing::Crop };
         assert_eq!(LocalProvider.run(&photo, &crop), expected);
-        // The picker opens one picture, in a format it reads.
+        // The picker opens one picture. One it does not read by itself
+        // comes through ImageMagick.
         assert!(matches!(tool(&selection(&["/p/a.png", "/p/b.png"]), "redact").status, Status::Unavailable(_)));
-        assert!(matches!(tool(&selection(&["/p/scan.tiff"]), "annotate").status, Status::Unavailable(_)));
+        let scan = selection(&["/p/scan.tiff"]);
+        assert_eq!(tool(&scan, "annotate").status, Status::Ready);
+        let bare = LocalProvider::entries(&scan, Family::Tools, &Caps::nothing());
+        let annotate = bare.iter().find(|entry| entry.key == "annotate").unwrap();
+        assert_eq!(annotate.status, Status::Unavailable("Needs ImageMagick to open this format".into()));
+        // Light and colour are presets.
+        let brighter = tool(&photo, "brighter");
+        assert!(matches!(LocalProvider.run(&photo, &brighter), Effect::Run(Job { recipe: Recipe::Magick(_), .. })));
+        // A nearby device is asked for after looking for them.
+        let actions = LocalProvider::entries(&photo, Family::Actions, &caps);
+        let send = actions.iter().find(|entry| entry.key == "send").unwrap();
+        assert_eq!(LocalProvider.run(&photo, send), Effect::Send { files: photo.paths.clone() });
         let report = selection(&["/d/report.pdf"]);
         let protect = tool(&report, "password");
         assert!(matches!(
