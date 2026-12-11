@@ -50,6 +50,9 @@ pub enum Command {
     FileActions,
     /// Stops a running file action.
     FileActionCancel(u64),
+    /// Send the files a search for nearby devices was made for to one of
+    /// the devices it found: the search's number and the device's place.
+    FileSendTo(u64, usize),
     /// Gives the newest popup with buttons the keyboard, or gives it back.
     AnswerNotification,
     /// A key pressed while a popup has the keyboard (not available as text).
@@ -270,6 +273,8 @@ Shell:
   file-action <family>:<key> <file>...  carry one out, such as convert:webp or tools:rotate_left
   file-actions              list the file actions that are running
   file-action-cancel <n>    stop a running file action
+  file-send-to <n> <device> send the files of search <n> for nearby devices
+                            to the device at that place in its list (from 0)
   pick-colour               pick a colour from the screen and copy it as hex
                             (also: pick-color)
   snip                      pick an area to copy, save, draw on or record;
@@ -606,6 +611,13 @@ pub fn parse(line: &str) -> Result<Command, String> {
             let number = rest.parse().map_err(|_| format!("file-action-cancel needs a job number, not {rest:?}"))?;
             return Ok(Command::FileActionCancel(number));
         }
+        "file-send-to" => {
+            let usage = || format!("file-send-to needs a search number and a device number, not {rest:?}");
+            let (asked, device) = rest.split_once(' ').ok_or_else(usage)?;
+            let asked = asked.parse().map_err(|_| usage())?;
+            let device = device.trim().parse().map_err(|_| usage())?;
+            return Ok(Command::FileSendTo(asked, device));
+        }
         "file-action" => {
             let mut words = rest.split_whitespace();
             let action = words.next().ok_or("file-action needs `list` or an action, then files")?;
@@ -780,6 +792,7 @@ impl Tileception {
             Command::FileAction(action, files) => return self.file_action_command(action.as_deref(), files),
             Command::FileActions => return Ok(self.file_jobs_status()),
             Command::FileActionCancel(number) => self.cancel_file_job(number)?,
+            Command::FileSendTo(asked, device) => self.send_files_to(asked, device)?,
             Command::AnswerNotification => self.answer_notification(),
             Command::NotificationKey(sym, mods) => self.notification_key(sym, mods),
             Command::ColourPickKey(sym, mods) => self.colour_pick_key(sym, mods),
