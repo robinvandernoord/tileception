@@ -291,14 +291,15 @@ file_actions = true
 ```
 
 It is off by default, also for config files written before the setting
-existed. With it on, dragging local files from a program shows a small panel
-beside the drag's card with three lines: what **Shift** (Convert), **Ctrl**
-(Tools) and **Alt** (Actions) hold for those files. Only actions that fit the
-kind of file and the number of files are listed.
+existed. With it on, tapping **Shift** (Convert), **Ctrl** (Tools) or **Alt**
+(Actions) while dragging local files from a program opens a panel beside the
+drag's card with what that key holds for those files. Only actions that fit
+the kind of file and the number of files are listed. Until a key is tapped,
+the drag looks as it always does.
 
-Set `file_actions_preview = false` under `[general]` to keep the panel hidden
-until you tap **Shift**, **Ctrl** or **Alt**. The preview is on by default
-when file actions are enabled.
+Set `file_actions_preview = true` under `[general]` to also see a small
+preview of the three groups as soon as the drag starts, before any key is
+tapped. It is off by default.
 
 Tap one of those keys to open its list, and tap it again to step through it.
 Once the panel is visible, start typing to search all three groups by action
@@ -351,6 +352,7 @@ suggests them, and `make deps` offers them:
 | Archives | `zip`, `unzip`, `tar`, `p7zip-full` for RAR and 7z |
 | Removing a picture's background | [`rembg`](https://github.com/danielgatis/rembg), installed with `pip` |
 | Moving to the Trash | `libglib2.0-bin` |
+| Sending to a nearby device | `curl` |
 
 Formats also depend on how a helper was built: an FFmpeg without `libx264`
 cannot make MP4, and an ImageMagick without HEIC support cannot write HEIC.
@@ -372,14 +374,25 @@ Some limits to know about. Text taken from a PDF keeps its words but not its
 layout, tables or pictures. **Join clips** expects clips of the same size and
 kind, such as from one camera. Trimming, cropping and redacting video, trimming
 and bleeping audio, adjusting colour, organizing PDF pages and editing tags
-need editors Tileception does not have; they are listed but not built, as are
-**Send to a nearby device** and **Keep on a shelf**. Apple's Pages, Keynote and
-Numbers can be read by LibreOffice but not written.
+need editors Tileception does not have; they are listed but not built, as is
+**Keep on a shelf**. Apple's Pages, Keynote and Numbers can be read by
+LibreOffice but not written.
 
 Under **Alt**, **Copy path** (one path per line for several files), **Show in
 file manager**, **Open a terminal here**, **Copy to the clipboard** (paste the
 files in a file manager), **Move to a folder** (asks where through the desktop
 portal's file chooser) and **Move to Trash** work.
+
+**Send to a nearby device** sends the files to a phone, tablet or computer
+that has [LocalSend](https://localsend.org/) open on the same network.
+Tileception looks for devices for two seconds, then a notification asks which
+one, with a button for each. The device asks its own user whether to accept;
+after that the files go over, and the notification's **Cancel** stops them. A
+folder is sent as the files in it. Tileception only sends: it does not show up
+as a receiver on other devices, and a device that asks for a PIN is not
+supported yet. Devices are found by multicast, which guest networks and some
+VPNs block. As in LocalSend itself, the device's self-signed certificate is
+not checked, so use it on networks you trust.
 
 The same actions run without a drag through `tileception msg`, for scripts and
 file manager menus. Results are saved beside the originals:
@@ -390,6 +403,8 @@ tileception msg file-action convert:webp /home/you/photo.png
 tileception msg file-action tools:rotate_left /home/you/photo.png
 tileception msg file-actions          # what is running
 tileception msg file-action-cancel 3
+tileception msg file-action actions:send /home/you/photo.png
+tileception msg file-send-to 4 0      # search 4's first device
 ```
 
 Completed browser downloads work when the browser offers their saved local
