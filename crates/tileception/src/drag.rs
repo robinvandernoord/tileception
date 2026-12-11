@@ -73,12 +73,22 @@ pub struct LocalDrag {
     file_actions_preview: bool,
     /// The file-action reel, for local files with the setting on.
     pub reel: Option<Reel>,
+    /// A Shift, Ctrl or Alt pressed on its own, and when: let go of soon
+    /// after, it is a tap that opens its list.
+    pub tap: Option<(crate::file_actions::Family, std::time::Instant)>,
+    /// A list tapped for before the files were known, opened once they are.
+    pub wanted: Option<crate::file_actions::Family>,
 }
 
 /// What the background learned about a drag.
 type Described = (DragPreview, Option<Selection>);
 
 impl LocalDrag {
+    /// Whether the file-action reel is on for this drag.
+    pub fn offers_file_actions(&self) -> bool {
+        self.file_actions
+    }
+
     /// What is dragged, once known.
     pub fn preview(&mut self) -> Option<&DragPreview> {
         if self.card.is_none()
@@ -87,6 +97,9 @@ impl LocalDrag {
             self.card = Some(Card::new(preview));
             self.reel =
                 selection.filter(|_| self.file_actions).and_then(|files| Reel::new(files, self.file_actions_preview));
+            if let (Some(reel), Some(family)) = (self.reel.as_mut(), self.wanted.take()) {
+                reel.jump(family);
+            }
         }
         self.card.as_ref().map(|card| &card.preview)
     }
@@ -130,6 +143,8 @@ impl Tileception {
             file_actions,
             file_actions_preview: self.config.file.general.file_actions_preview,
             reel: None,
+            tap: None,
+            wanted: None,
         });
         // Started by another machine's pointer in a window shown there.
         self.drag_out_of_away();
@@ -293,6 +308,11 @@ fn describe(source: &WlDataSource, mime_types: &[String], files: bool, into: Arc
             // Only when every entry is a local file: links have no actions.
             let paths: Option<Vec<PathBuf>> = uris.iter().map(|uri| file_path(uri)).collect();
             let selection = paths.filter(|paths| files && !paths.is_empty()).map(Selection::new);
+            if selection.is_some() {
+                // Looking for the helper programs runs some of them: here,
+                // so the reel does not hold the compositor up for it.
+                let _ = crate::file_jobs::Caps::current();
+            }
             (preview_of_uris(&uris), selection)
         } else {
             (preview_of_text(&text), None)
