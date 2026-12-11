@@ -3,7 +3,7 @@
 //! and Alt hold for them (Convert, Tools, Actions; see `file_actions.rs`).
 //!
 //! Tapping one of those keys opens its list as a reel; the wheel and Up and
-//! Down browse it, running on into the next list past either end. Tapping
+//! Down browse it, going around within the open list. Tapping
 //! the same key again steps through its list. Held, the keys still reach
 //! the dragging program for its own copy or move choice, and Super is left
 //! alone. Esc closes the list again, back to a normal drop.
@@ -61,8 +61,6 @@ pub struct Reel {
     index: [usize; 3],
     wheel_rest: f64,
     wheel_at: Option<Instant>,
-    /// A modifier pressed on its own, and when.
-    tap: Option<(Family, Instant)>,
 }
 
 struct Search {
@@ -90,7 +88,6 @@ impl Reel {
             index: [0; 3],
             wheel_rest: 0.0,
             wheel_at: None,
-            tap: None,
         })
     }
 
@@ -142,7 +139,7 @@ impl Reel {
         self.list(family).get(self.index[family.index()])
     }
 
-    /// One row on; past either end into the next list that has any.
+    /// One row on, around from the last to the first within the open list.
     fn step(&mut self, direction: i64) {
         if let Some(search) = &mut self.search {
             if !search.results.is_empty() {
@@ -155,26 +152,13 @@ impl Reel {
             return;
         };
         let length = self.list(family).len() as i64;
-        let next = self.index[family.index()] as i64 + direction;
-        if (0..length).contains(&next) {
-            self.index[family.index()] = next as usize;
-            return;
-        }
-        let count = Family::ALL.len();
-        for turn in 1..=count {
-            let position = (family.index() as i64 + direction.signum() * turn as i64).rem_euclid(count as i64) as usize;
-            let other = Family::ALL[position];
-            let length = self.list(other).len();
-            if length > 0 {
-                self.open = Some(other);
-                self.index[position] = if direction < 0 { length - 1 } else { 0 };
-                return;
-            }
+        if length > 0 {
+            self.index[family.index()] = (self.index[family.index()] as i64 + direction).rem_euclid(length) as usize;
         }
     }
 
     /// A tapped key opens its list, or steps through it when already open.
-    fn jump(&mut self, family: Family) {
+    pub(crate) fn jump(&mut self, family: Family) {
         if self.search.take().is_none() && self.open == Some(family) {
             let length = self.list(family).len();
             if length > 0 {
@@ -220,22 +204,35 @@ impl Tileception {
 
     /// A key during a drag. True when the reel took it from the programs.
     pub(crate) fn drag_reel_key(&mut self, raw: u32, sym: u32, pressed: bool, held: Mods) -> bool {
-        let Some(reel) = self.drag_reel() else { return false };
         if let Some(family) = family_of(raw) {
+            let away = self.handoff.drags.sent_away();
+            let Some(drag) = self.drag.as_mut().filter(|drag| !away && drag.offers_file_actions()) else {
+                return false;
+            };
             if pressed {
                 // Only on its own: Super with it is a shortcut.
-                reel.tap = (!held.logo).then(|| (family, Instant::now()));
-            } else if let Some((tapped, since)) = reel.tap.take()
+                drag.tap = (!held.logo).then(|| (family, Instant::now()));
+            } else if let Some((tapped, since)) = drag.tap.take()
                 && tapped == family
                 && since.elapsed() < TAP
             {
-                reel.jump(family);
+                // The files may not be known yet, just after the drag
+                // began: the list then opens as soon as they are.
+                drag.preview();
+                match drag.reel.as_mut() {
+                    Some(reel) => reel.jump(family),
+                    None if drag.card.is_none() => drag.wanted = Some(family),
+                    None => {}
+                }
                 self.schedule_render();
             }
             // The program still sees its modifiers, for copy or move.
             return false;
         }
-        reel.tap = None;
+        if let Some(drag) = self.drag.as_mut() {
+            drag.tap = None;
+        }
+        let Some(reel) = self.drag_reel() else { return false };
         if !pressed || held.logo || !reel.visible() {
             return false;
         }
@@ -580,5 +577,35 @@ fn describe(entry: &Entry, selection: &Selection) -> (String, String) {
             format!("{}: not available here", entry.label),
             format!("{why}. Releasing changes nothing and drops nothing. Esc for a normal drop."),
         ),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browsing_stays_in_the_open_list_and_goes_around() {
+        let mut reel = Reel::new(Selection::new(vec!["/p/photo.png".into()]), false).unwrap();
+        assert!(!reel.visible());
+        reel.jump(Family::Actions);
+        assert!(reel.visible());
+        let length = reel.list(Family::Actions).len();
+        assert!(length > 1);
+        // Back from the first row is the last one, of the same list.
+        reel.step(-1);
+        assert_eq!((reel.open, reel.index[Family::Actions.index()]), (Some(Family::Actions), length - 1));
+        reel.step(1);
+        assert_eq!((reel.open, reel.index[Family::Actions.index()]), (Some(Family::Actions), 0));
+        for _ in 0..length {
+            reel.step(1);
+        }
+        assert_eq!((reel.open, reel.index[Family::Actions.index()]), (Some(Family::Actions), 0));
+        // Its key again steps on; another key opens that key's list.
+        reel.jump(Family::Actions);
+        assert_eq!(reel.index[Family::Actions.index()], 1);
+        reel.jump(Family::Tools);
+        assert_eq!(reel.open, Some(Family::Tools));
     }
 }

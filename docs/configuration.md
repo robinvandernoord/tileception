@@ -306,8 +306,8 @@ Once the panel is visible, start typing to search all three groups by action
 or format. For example, type `webp` or `copy path`. Use the wheel or **Up** and
 **Down** to choose a result, then release. A search with no matches leaves
 the normal drop available.
-When browsing by group, the wheel and arrow keys carry on into the next group
-past either end. Holding a key still reaches the program you drag
+When browsing a group, the wheel and arrow keys stay in it and go around from
+its last action to its first; tap another key for another group. Holding a key still reaches the program you drag
 from, so its own copy or move choice keeps working, and Super shortcuts are
 left alone. **Esc** closes the list again; releasing then drops as usual.
 
