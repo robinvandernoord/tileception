@@ -4,11 +4,17 @@
 //! of (from mDNS and from the config), and every secured connection gets a
 //! reader and a writer thread. When two machines dial each other at once, the
 //! connection dialled by the machine with the lower id is the one kept.
+//!
+//! Browsers come in over WebTransport (`bridge`) instead, with a key of
+//! their own from pairing (`web`), and are peers like machines once their
+//! handshake is done. They are never dialled.
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    io,
+    io::{self, Read, Write},
     net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    os::unix::net::UnixStream,
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -16,12 +22,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use snow::TransportState;
 use zeroize::Zeroizing;
 
 use crate::{
-    secure,
-    wire::{self, Features, Frame, Message, PROTOCOL},
+    secure::{self, Channel, Hello},
+    web::{self, ClientId, Paired},
+    wire::{Features, Frame, Message, PROTOCOL},
 };
 
 pub type PeerId = u64;
@@ -40,6 +46,8 @@ const LONGEST_BACKOFF: Duration = Duration::from_secs(300);
 /// Failed handshakes allowed per minute, all callers together. Each one is a
 /// guess at the passphrase.
 const FAILURES_PER_MINUTE: usize = 6;
+/// How long a pairing code shown on the machine is good for.
+const PAIRING: Duration = Duration::from_secs(120);
 
 pub struct Settings {
     /// What the other machines call this one.
@@ -55,6 +63,26 @@ pub struct Settings {
     pub machine: Option<PeerId>,
     /// What this machine can do beyond the protocol's basics.
     pub features: Features,
+    /// Let browsers connect, and where.
+    pub web: Option<WebSettings>,
+}
+
+/// Browsers as clients.
+pub struct WebSettings {
+    /// The UDP port for WebTransport.
+    pub port: u16,
+    /// Where the paired browsers are kept.
+    pub clients: PathBuf,
+}
+
+/// A paired browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebClient {
+    /// Its id among the peers.
+    pub peer: PeerId,
+    pub name: String,
+    key: ClientId,
+    secret: Zeroizing<[u8; web::SECRET]>,
 }
 
 #[derive(Debug)]
@@ -66,6 +94,8 @@ pub enum Event {
         address: SocketAddr,
         /// What it said it can do; nothing for a machine that does not say.
         features: Features,
+        /// A browser, not a machine.
+        browser: bool,
     },
     Received {
         peer: PeerId,
@@ -85,11 +115,24 @@ pub enum Event {
         name: String,
         protocol: u32,
     },
+    /// A browser asks to pair: whoever types this code there pairs it.
+    PairCode {
+        name: String,
+        code: String,
+    },
+    /// The pairing asked for ended, whether it worked or not.
+    PairEnded,
+    /// A browser is paired and may connect from now on.
+    Paired {
+        name: String,
+    },
 }
 
 pub struct Service {
     shared: Arc<Shared>,
     mdns: Option<mdns_sd::ServiceDaemon>,
+    #[cfg(feature = "web")]
+    bridge: Option<crate::bridge::Bridge>,
 }
 
 type Notify = Box<dyn Fn(Event) + Send + Sync>;
@@ -108,14 +151,83 @@ struct Shared {
     /// Wakes the dialler early when mDNS finds someone.
     dial_now: Condvar,
     failures: Mutex<VecDeque<Instant>>,
+    web: Option<Web>,
+}
+
+struct Web {
+    clients: Mutex<Vec<WebClient>>,
+    path: PathBuf,
+    /// A pairing is waiting for its code: only one at a time.
+    pairing: Mutex<bool>,
 }
 
 struct Link {
     serial: u64,
     /// Which machine dialled; decides which of two parallel links stays.
     dialler: PeerId,
-    stream: TcpStream,
+    stream: Socket,
     outbox: Arc<Outbox>,
+}
+
+/// A connection: TCP from a machine, or the service's end of a browser's
+/// WebTransport stream.
+enum Socket {
+    Tcp(TcpStream),
+    Bridged(UnixStream),
+}
+
+impl Socket {
+    fn try_clone(&self) -> io::Result<Socket> {
+        Ok(match self {
+            Socket::Tcp(stream) => Socket::Tcp(stream.try_clone()?),
+            Socket::Bridged(stream) => Socket::Bridged(stream.try_clone()?),
+        })
+    }
+
+    fn shutdown(&self) {
+        let _ = match self {
+            Socket::Tcp(stream) => stream.shutdown(Shutdown::Both),
+            Socket::Bridged(stream) => stream.shutdown(Shutdown::Both),
+        };
+    }
+
+    fn set_timeouts(&self, read: Duration, write: Option<Duration>) -> io::Result<()> {
+        match self {
+            Socket::Tcp(stream) => {
+                stream.set_read_timeout(Some(read))?;
+                write.map_or(Ok(()), |write| stream.set_write_timeout(Some(write)))
+            }
+            Socket::Bridged(stream) => {
+                stream.set_read_timeout(Some(read))?;
+                write.map_or(Ok(()), |write| stream.set_write_timeout(Some(write)))
+            }
+        }
+    }
+}
+
+impl Read for Socket {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Socket::Tcp(stream) => stream.read(buffer),
+            Socket::Bridged(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Socket::Tcp(stream) => stream.write(bytes),
+            Socket::Bridged(stream) => stream.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Socket::Tcp(stream) => stream.flush(),
+            Socket::Bridged(stream) => stream.flush(),
+        }
+    }
 }
 
 impl Drop for Link {
@@ -280,6 +392,11 @@ impl Service {
             candidates: Mutex::default(),
             dial_now: Condvar::new(),
             failures: Mutex::default(),
+            web: settings.web.as_ref().map(|web| Web {
+                clients: Mutex::new(load_clients(&web.clients)),
+                path: web.clients.clone(),
+                pairing: Mutex::new(false),
+            }),
         });
         {
             let mut candidates = lock(&shared.candidates);
@@ -310,11 +427,58 @@ impl Service {
         } else {
             None
         };
-        Ok(Service { shared, mdns })
+        #[cfg(feature = "web")]
+        let bridge = match &settings.web {
+            Some(web) => {
+                let shared = shared.clone();
+                Some(crate::bridge::Bridge::start(web.port, move |stream, address| {
+                    shared.clone().accept_browser(Socket::Bridged(stream), address);
+                })?)
+            }
+            None => None,
+        };
+        Ok(Service {
+            shared,
+            mdns,
+            #[cfg(feature = "web")]
+            bridge,
+        })
     }
 
     pub fn port(&self) -> u16 {
         self.shared.port
+    }
+
+    /// The UDP port browsers connect to, when they may.
+    pub fn web_port(&self) -> Option<u16> {
+        #[cfg(feature = "web")]
+        return self.bridge.as_ref().map(crate::bridge::Bridge::port);
+        #[cfg(not(feature = "web"))]
+        None
+    }
+
+    /// The paired browsers.
+    pub fn web_clients(&self) -> Vec<WebClient> {
+        self.shared.web.as_ref().map(|web| lock(&web.clients).clone()).unwrap_or_default()
+    }
+
+    /// Unpairs a browser, disconnecting it. False when there was none.
+    pub fn forget_web_client(&self, peer: PeerId) -> bool {
+        let Some(web) = &self.shared.web else { return false };
+        let mut clients = lock(&web.clients);
+        let before = clients.len();
+        clients.retain(|client| client.peer != peer);
+        if clients.len() == before {
+            return false;
+        }
+        if let Err(error) = save_clients(&web.path, &clients) {
+            tracing::warn!("handoff: cannot save the paired browsers: {error}");
+        }
+        drop(clients);
+        if let Some(link) = lock(&self.shared.links).get(&peer) {
+            link.stream.shutdown();
+        }
+        true
     }
 
     /// Queues control traffic without waiting; false when disconnected or
@@ -351,7 +515,7 @@ impl Drop for Service {
         self.shared.stopping.store(true, Ordering::SeqCst);
         self.shared.dial_now.notify_all();
         for (_, link) in lock(&self.shared.links).drain() {
-            let _ = link.stream.shutdown(Shutdown::Both);
+            link.stream.shutdown();
         }
         // Wakes the listener so it notices.
         let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], self.shared.port)), HANDSHAKE_TIMEOUT);
@@ -390,7 +554,7 @@ impl Shared {
         outbox.close();
         // Never shut down a replacement connection after an old worker wakes.
         if let Some(link) = lock(&self.links).get(&peer).filter(|link| link.serial == serial) {
-            let _ = link.stream.shutdown(Shutdown::Both);
+            link.stream.shutdown();
         }
         false
     }
@@ -410,10 +574,8 @@ impl Shared {
             }
             let shared = self.clone();
             let _ = spawn("tileception-handoff-accept", move || {
-                let address = stream.peer_addr().ok();
-                if let Err(error) = shared.clone().secure(stream, false)
-                    && let Some(address) = address
-                {
+                let Ok(address) = stream.peer_addr() else { return };
+                if let Err(error) = shared.clone().secure(Socket::Tcp(stream), address, false) {
                     shared.failed(address, &error);
                 }
             });
@@ -492,7 +654,7 @@ impl Shared {
                 return None;
             }
             let Ok(stream) = TcpStream::connect_timeout(address, HANDSHAKE_TIMEOUT) else { continue };
-            return match self.clone().secure(stream, true) {
+            return match self.clone().secure(Socket::Tcp(stream), *address, true) {
                 Ok(peer) => Some(peer),
                 Err(error) => {
                     self.failed(*address, &error);
@@ -505,19 +667,132 @@ impl Shared {
 
     /// Handshake, hello, then the connection's own threads. Returns the
     /// machine at the other end, which may turn out to be this one.
-    fn secure(self: Arc<Self>, mut stream: TcpStream, initiator: bool) -> Result<PeerId, secure::Error> {
-        let address = stream.peer_addr()?;
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        let mut transport = secure::handshake(&mut stream, &self.passphrase, initiator)?;
-        let hello = Frame::Hello { protocol: PROTOCOL, machine: self.machine, name: self.name.clone() };
-        let hello = wire::encode_hello(&hello, self.features).map_err(io::Error::other)?;
-        secure::write_frame(&mut stream, &secure::seal_bytes(&mut transport, &hello)?)?;
-        let answer = secure::open_bytes(&mut transport, &secure::read_frame(&mut stream)?)?;
-        let answer = wire::decode_hello(&answer).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let (Frame::Hello { protocol, machine: peer, name }, features) = answer else {
-            return Err(secure::Error::Refused);
+    fn secure(
+        self: Arc<Self>,
+        mut stream: Socket,
+        address: SocketAddr,
+        initiator: bool,
+    ) -> Result<PeerId, secure::Error> {
+        if let Socket::Tcp(tcp) = &stream {
+            tcp.set_nodelay(true)?;
+        }
+        stream.set_timeouts(HANDSHAKE_TIMEOUT, Some(HANDSHAKE_TIMEOUT))?;
+        let channel = secure::handshake(&mut stream, self.passphrase.as_bytes(), secure::MAGIC, initiator)?;
+        self.establish(stream, address, channel, initiator, None)
+    }
+
+    /// A browser's stream: a pairing request, or a paired browser's
+    /// handshake.
+    fn accept_browser(self: Arc<Self>, mut stream: Socket, address: SocketAddr) {
+        if self.stopping() || self.limited() {
+            stream.shutdown();
+            return;
+        }
+        let result = stream
+            .set_timeouts(HANDSHAKE_TIMEOUT, Some(HANDSHAKE_TIMEOUT))
+            .and_then(|()| secure::read_frame(&mut stream))
+            .map_err(secure::Error::from)
+            .and_then(|first| {
+                if let Some(name) = web::read_pair_request(&first) {
+                    self.pair(&mut stream, name).map(|()| None)
+                } else if let Some(client) = web::client_of(&first) {
+                    self.browser(stream.try_clone()?, address, client, &first).map(Some)
+                } else {
+                    Err(secure::Error::Refused)
+                }
+            });
+        match result {
+            // Connected: the connection's threads have the stream now.
+            Ok(Some(_)) => {}
+            // Paired: the browser connects again with its key.
+            Ok(None) => stream.shutdown(),
+            Err(error) => {
+                self.failed(address, &error);
+                stream.shutdown();
+            }
+        }
+    }
+
+    /// The handshake of a paired browser, from its first frame.
+    fn browser(
+        self: &Arc<Self>,
+        mut stream: Socket,
+        address: SocketAddr,
+        client: ClientId,
+        first: &[u8],
+    ) -> Result<PeerId, secure::Error> {
+        let web = self.web.as_ref().ok_or(secure::Error::Refused)?;
+        let known = lock(&web.clients).iter().find(|known| known.key == client).cloned();
+        // An unknown or unpaired browser goes through the same steps, with a
+        // secret nobody has, so it cannot tell which it is.
+        let secret = known.as_ref().map_or_else(|| Zeroizing::new(random_secret()), |known| known.secret.clone());
+        let (handshake, ours) = secure::Handshake::start(secret.as_slice(), &web::client_context(&client), false);
+        secure::write_frame(&mut stream, &ours)?;
+        let channel = secure::finish(&mut stream, handshake, first)?;
+        let known = known.ok_or(secure::Error::Refused)?;
+        self.establish(stream, address, channel, false, Some(known))
+    }
+
+    /// Pairs a browser: shows a code on this machine, and gives the browser
+    /// a key of its own once it proves it has the code.
+    fn pair(&self, stream: &mut Socket, name: String) -> Result<(), secure::Error> {
+        let web = self.web.as_ref().ok_or(secure::Error::Refused)?;
+        {
+            let mut pairing = lock(&web.pairing);
+            if *pairing {
+                return Err(secure::Error::Socket(io::Error::other("another pairing is waiting")));
+            }
+            *pairing = true;
+        }
+        let code = pairing_code();
+        tracing::info!("handoff: {name} asks to pair");
+        (self.notify)(Event::PairCode { name: name.clone(), code: code.clone() });
+        let result = (|| {
+            secure::write_frame(stream, web::PAIR_READY)?;
+            // The user reads the code here and types it there.
+            stream.set_timeouts(PAIRING, None)?;
+            secure::handshake(stream, code.as_bytes(), web::PAIR, false)
+        })();
+        *lock(&web.pairing) = false;
+        (self.notify)(Event::PairEnded);
+        let mut channel = result?;
+        let mut key = [0; web::CLIENT_ID];
+        let mut secret = Zeroizing::new([0; web::SECRET]);
+        getrandom::fill(&mut key).and_then(|()| getrandom::fill(secret.as_mut_slice())).map_err(io::Error::other)?;
+        let client = WebClient { peer: web::peer_of(&key), name: name.clone(), key, secret: secret.clone() };
+        {
+            let mut clients = lock(&web.clients);
+            clients.retain(|known| known.peer != client.peer);
+            clients.push(client);
+            save_clients(&web.path, &clients)?;
+        }
+        let paired = Zeroizing::new(
+            Paired { client: key, secret: *secret, machine: self.machine, name: self.name.clone() }.encode(),
+        );
+        secure::write_frame(stream, &channel.seal_bytes(&paired)?)?;
+        tracing::info!("handoff: paired with {name}");
+        (self.notify)(Event::Paired { name });
+        Ok(())
+    }
+
+    /// Hellos, then the connection's own threads.
+    fn establish(
+        self: &Arc<Self>,
+        mut stream: Socket,
+        address: SocketAddr,
+        mut channel: Channel,
+        initiator: bool,
+        browser: Option<WebClient>,
+    ) -> Result<PeerId, secure::Error> {
+        let hello =
+            Hello { protocol: PROTOCOL, machine: self.machine, name: self.name.clone(), features: self.features };
+        secure::write_frame(&mut stream, &channel.seal_hello(&hello)?)?;
+        let Hello { protocol, machine: peer, name, features } =
+            channel.open_hello(&secure::read_frame(&mut stream)?)?;
+        // A browser is known by its key, whatever it calls itself.
+        let (peer, name) = match &browser {
+            Some(client) => (client.peer, client.name.clone()),
+            None => (peer, name),
         };
         if protocol != PROTOCOL {
             (self.notify)(Event::Incompatible { address, name, protocol });
@@ -526,7 +801,7 @@ impl Shared {
         if peer == self.machine {
             return Ok(peer);
         }
-        stream.set_read_timeout(Some(SILENCE))?;
+        stream.set_timeouts(SILENCE, None)?;
         let dialler = if initiator { self.machine } else { peer };
         let serial = self.serials.fetch_add(1, Ordering::SeqCst);
         let outbox = Arc::new(Outbox::default());
@@ -539,12 +814,12 @@ impl Shared {
                 // one from the same dialler means it saw the old one die.
                 Some(existing) if existing.dialler == self.machine.min(peer) && dialler != existing.dialler => {
                     drop(links);
-                    let _ = stream.shutdown(Shutdown::Both);
+                    stream.shutdown();
                     return Ok(peer);
                 }
                 Some(existing) => {
                     let died = existing.dialler == dialler;
-                    let _ = existing.stream.shutdown(Shutdown::Both);
+                    existing.stream.shutdown();
                     links.insert(peer, link);
                     (died, died)
                 }
@@ -554,11 +829,11 @@ impl Shared {
                 }
             }
         };
-        let transport = Arc::new(Mutex::new(transport));
+        let channel = Arc::new(Mutex::new(channel));
         let writer_stream = stream.try_clone()?;
         spawn("tileception-handoff-write", {
-            let transport = transport.clone();
-            move || write_loop(writer_stream, &transport, &outbox)
+            let channel = channel.clone();
+            move || write_loop(writer_stream, &channel, &outbox)
         })?;
         if died {
             tracing::info!("handoff: {name} reconnected");
@@ -566,23 +841,23 @@ impl Shared {
         }
         if fresh {
             tracing::info!("handoff: connected to {name} at {address}");
-            (self.notify)(Event::Connected { peer, name, address, features });
+            (self.notify)(Event::Connected { peer, name, address, features, browser: browser.is_some() });
         }
         let shared = self.clone();
-        spawn("tileception-handoff-read", move || shared.read_loop(stream, &transport, peer, serial))?;
+        spawn("tileception-handoff-read", move || shared.read_loop(stream, &channel, peer, serial))?;
         Ok(peer)
     }
 
-    fn read_loop(&self, mut stream: TcpStream, transport: &Mutex<TransportState>, peer: PeerId, serial: u64) {
+    fn read_loop(&self, mut stream: Socket, channel: &Mutex<Channel>, peer: PeerId, serial: u64) {
         loop {
-            let frame = secure::read_frame(&mut stream).and_then(|sealed| secure::open(&mut lock(transport), &sealed));
+            let frame = secure::read_frame(&mut stream).and_then(|sealed| lock(channel).open_frame(&sealed));
             match frame {
                 Ok(Frame::App(message)) => (self.notify)(Event::Received { peer, message }),
                 Ok(Frame::Ping) => {}
                 Ok(Frame::Hello { .. }) | Err(_) => break,
             }
         }
-        let _ = stream.shutdown(Shutdown::Both);
+        stream.shutdown();
         let mut links = lock(&self.links);
         if links.get(&peer).is_some_and(|link| link.serial == serial) {
             links.remove(&peer);
@@ -648,22 +923,82 @@ impl Shared {
     }
 }
 
-fn write_loop(mut stream: TcpStream, transport: &Mutex<TransportState>, outbox: &Outbox) {
+fn write_loop(mut stream: Socket, channel: &Mutex<Channel>, outbox: &Outbox) {
     while let Some(frame) = outbox.next(PING_EVERY) {
         // Socket writes can block. Release the cipher lock first so the
         // reader can keep receiving input and acknowledgements meanwhile.
-        let sealed = secure::seal_bytes(&mut lock(transport), &frame);
+        let sealed = lock(channel).seal_bytes(&frame);
         let written = sealed.and_then(|sealed| secure::write_frame(&mut stream, &sealed));
         if written.is_err() {
             break;
         }
     }
     outbox.close();
-    let _ = stream.shutdown(Shutdown::Both);
+    stream.shutdown();
 }
 
 fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
     std::thread::Builder::new().name(name.into()).spawn(work).map(drop)
+}
+
+/// A secret nobody has.
+fn random_secret() -> [u8; web::SECRET] {
+    let mut secret = [0; web::SECRET];
+    if getrandom::fill(&mut secret).is_err() {
+        secret.iter_mut().zip(random_id().to_ne_bytes().iter().cycle()).for_each(|(byte, from)| *byte ^= from);
+    }
+    secret
+}
+
+/// A fresh pairing code of `web::CODE_DIGITS` digits.
+fn pairing_code() -> String {
+    let mut bytes = [0; 8];
+    let _ = getrandom::fill(&mut bytes);
+    // The bias of a 64-bit number modulo a million is negligible.
+    format!("{:06}", u64::from_ne_bytes(bytes) % 1_000_000)
+}
+
+/// The paired browsers, one per line: id, secret (both hex) and name.
+fn load_clients(path: &std::path::Path) -> Vec<WebClient> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, ' ');
+            let key: ClientId = unhex(fields.next()?)?.try_into().ok()?;
+            let secret: [u8; web::SECRET] = unhex(fields.next()?)?.try_into().ok()?;
+            let name = fields.next().unwrap_or_default().to_string();
+            Some(WebClient { peer: web::peer_of(&key), name, key, secret: Zeroizing::new(secret) })
+        })
+        .collect()
+}
+
+fn save_clients(path: &std::path::Path, clients: &[WebClient]) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut text = Zeroizing::new(String::new());
+    for client in clients {
+        let name: String = client.name.chars().map(|letter| if letter.is_control() { ' ' } else { letter }).collect();
+        text.push_str(&format!("{} {} {name}\n", hex(&client.key), hex(client.secret.as_slice())));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let partial = path.with_extension("partial");
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&partial)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&partial, path)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len()).step_by(2).map(|start| u8::from_str_radix(text.get(start..start + 2)?, 16).ok()).collect()
 }
 
 /// A fresh id: it only has to tell machines apart.
@@ -681,6 +1016,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+    use crate::secure::Incoming;
 
     #[test]
     fn bulk_frames_wait_for_everything_else() {
@@ -706,6 +1042,7 @@ mod tests {
             discovery: false,
             machine: None,
             features: Features::default(),
+            web: None,
         }
     }
 
@@ -735,6 +1072,129 @@ mod tests {
         );
         drop(second);
         assert!(matches!(next(&first_events), Event::Disconnected { peer } if peer == second_id));
+    }
+
+    /// A service that lets browsers in, keeping them in a fresh file.
+    fn start_web() -> (Service, mpsc::Receiver<Event>, PathBuf) {
+        let clients = std::env::temp_dir().join(format!("tileception-handoff-test-{:016x}", random_id()));
+        let mut settings = settings("machines only", Vec::new());
+        settings.name = "desk".into();
+        settings.web = Some(WebSettings { port: 0, clients: clients.clone() });
+        let (sender, receiver) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let service = Service::start(settings, move |event| {
+            let _ = lock(&sender).send(event);
+        })
+        .expect("starts");
+        (service, receiver, clients)
+    }
+
+    /// A browser's stream into the service, as the bridge hands it over.
+    fn browser_stream(service: &Service) -> UnixStream {
+        let (ours, theirs) = UnixStream::pair().expect("socket pair");
+        let shared = service.shared.clone();
+        std::thread::spawn(move || {
+            shared.accept_browser(Socket::Bridged(theirs), SocketAddr::from(([10, 0, 0, 2], 1)))
+        });
+        ours
+    }
+
+    /// Pairs as a browser would, typing the code `typed` gives.
+    fn pair(service: &Service, events: &mpsc::Receiver<Event>, typed: impl Fn(&str) -> String) -> Option<Paired> {
+        let mut stream = browser_stream(service);
+        secure::write_frame(&mut stream, &web::pair_request("Test browser")).expect("asks");
+        let Event::PairCode { name, code } = next(events) else { panic!("no code shown") };
+        assert_eq!(name, "Test browser");
+        assert_eq!(code.len(), web::CODE_DIGITS);
+        assert_eq!(secure::read_frame(&mut stream).expect("an answer"), web::PAIR_READY);
+        let channel = secure::handshake(&mut stream, typed(&code).as_bytes(), web::PAIR, true);
+        assert!(matches!(next(events), Event::PairEnded));
+        let mut channel = channel.ok()?;
+        let paired = Paired::decode(&channel.open_bytes(&secure::read_frame(&mut stream).ok()?).ok()?)?;
+        assert!(matches!(next(events), Event::Paired { name } if name == "Test browser"));
+        Some(paired)
+    }
+
+    /// Connects as a paired browser, returning its stream after the hellos.
+    fn connect_browser(service: &Service, paired: &Paired) -> Result<(UnixStream, Channel, Hello), secure::Error> {
+        let mut stream = browser_stream(service);
+        let context = web::client_context(&paired.client);
+        let mut channel = secure::handshake(&mut stream, &paired.secret, &context, true)?;
+        let hello = Hello { protocol: PROTOCOL, machine: 1, name: "ignored".into(), features: Features::VIDEO };
+        secure::write_frame(&mut stream, &channel.seal_hello(&hello)?)?;
+        let theirs = channel.open_hello(&secure::read_frame(&mut stream)?)?;
+        Ok((stream, channel, theirs))
+    }
+
+    #[test]
+    fn a_browser_pairs_with_the_code_and_connects_with_its_key() {
+        let (service, events, clients) = start_web();
+        assert!(service.web_port().is_some_and(|port| port != 0));
+        let paired = pair(&service, &events, str::to_string).expect("pairs");
+        assert_eq!(paired.name, "desk");
+        let (mut stream, mut channel, hello) = connect_browser(&service, &paired).expect("connects");
+        assert_eq!(hello.name, "desk");
+        let peer = web::peer_of(&paired.client);
+        let Event::Connected { peer: connected, name, browser, features, .. } = next(&events) else {
+            panic!("not connected")
+        };
+        assert_eq!((connected, name.as_str(), browser, features), (peer, "Test browser", true, Features::VIDEO));
+        // It talks like a machine.
+        secure::write_frame(&mut stream, &channel.seal(&Message::Arranged).expect("seals")).expect("sends");
+        assert!(matches!(next(&events), Event::Received { message: Message::Arranged, .. }));
+        assert!(service.send(peer, Message::Dismissed));
+        let incoming = loop {
+            match channel.open(&secure::read_frame(&mut stream).expect("a message")).expect("opens") {
+                Incoming::Ping => {}
+                Incoming::Message(message) => break message,
+            }
+        };
+        assert_eq!(incoming, Message::Dismissed);
+        // The machine keeps it until it is forgotten, which disconnects it.
+        assert_eq!(load_clients(&clients).len(), 1);
+        assert!(service.forget_web_client(peer));
+        assert!(matches!(next(&events), Event::Disconnected { peer: gone } if gone == peer));
+        assert!(load_clients(&clients).is_empty());
+        assert!(connect_browser(&service, &paired).is_err());
+        let _ = std::fs::remove_file(clients);
+    }
+
+    #[test]
+    fn a_wrong_code_pairs_nothing() {
+        let (service, events, clients) = start_web();
+        assert!(
+            pair(&service, &events, |code| format!("{:06}", (code.parse::<u32>().unwrap_or(0) + 1) % 1_000_000))
+                .is_none()
+        );
+        assert!(matches!(next(&events), Event::Refused { .. }));
+        assert!(service.web_clients().is_empty());
+        let _ = std::fs::remove_file(clients);
+    }
+
+    #[test]
+    fn a_stranger_is_refused_like_a_wrong_key() {
+        let (service, events, _) = start_web();
+        let stranger =
+            Paired { client: [3; web::CLIENT_ID], secret: [4; web::SECRET], machine: 0, name: String::new() };
+        assert!(connect_browser(&service, &stranger).is_err());
+        assert!(matches!(next(&events), Event::Refused { .. }));
+    }
+
+    #[test]
+    fn clients_are_kept_between_runs() {
+        let path = std::env::temp_dir().join(format!("tileception-handoff-test-{:016x}", random_id()));
+        let client = WebClient {
+            peer: web::peer_of(&[9; web::CLIENT_ID]),
+            name: "Tablet\nwith a newline".into(),
+            key: [9; web::CLIENT_ID],
+            secret: Zeroizing::new([8; web::SECRET]),
+        };
+        save_clients(&path, std::slice::from_ref(&client)).expect("saves");
+        let loaded = load_clients(&path);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!((loaded[0].peer, loaded[0].name.as_str()), (client.peer, "Tablet with a newline"));
+        assert_eq!(loaded[0].secret, client.secret);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

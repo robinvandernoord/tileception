@@ -393,7 +393,7 @@ impl Screen {
                     let Path::Key(key) = path else { return String::new() };
                     match key.as_str() {
                         "enabled" => "false",
-                        "discovery" => "true",
+                        "discovery" | "web" => "true",
                         "port" => return tileception_handoff::DEFAULT_PORT.to_string(),
                         _ => "",
                     }
@@ -736,11 +736,19 @@ impl Screen {
                     "Look for other Tileception computers on the local network.",
                     Form::Toggle,
                 ));
+                fields.push(Spec::key(
+                    "web",
+                    "Allow browsers",
+                    "Tablets and other computers can connect from web.tileception.space after pairing with a code \
+                     shown here.",
+                    Form::Toggle,
+                ));
                 if self.advanced {
                     fields.push(Spec::key(
                         "port",
                         "Network port",
-                        "Normally leave this unchanged. Manual peers may use host:port.",
+                        "TCP for computers and UDP for browsers. Normally leave this unchanged. Manual peers may use \
+                         host:port.",
                         Form::Number,
                     ));
                 }

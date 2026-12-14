@@ -360,6 +360,21 @@ pub enum Message {
     WindowVideoLost {
         window: u64,
     },
+    /// Only to browsers, which have no edges to choose: the edge of the
+    /// sender's screen it placed the browser at, sent once both are
+    /// placed. The pointer returns through the browser's opposite edge.
+    Placed {
+        side: Side,
+    },
+}
+
+/// An edge of a screen.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
 }
 
 /// A keyboard layout, by xkb's names, and which of its layouts is active
@@ -577,6 +592,8 @@ mod tests {
         let lost = encode(&Frame::App(Message::WindowVideoLost { window: 0 })).expect("encodes");
         assert_eq!(keymap[..2], [2, 44]);
         assert_eq!(lost[..2], [2, 46]);
+        let placed = encode(&Frame::App(Message::Placed { side: Side::Left })).expect("encodes");
+        assert_eq!(placed[..2], [2, 47]);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 use serde::{Deserialize, Serialize};
 use smithay::reexports::calloop::{RegistrationToken, channel};
 use tileception_handoff::{
-    DEFAULT_PORT, Event, Features, Held, Message, PeerId, Service, Settings, Source, video::codec::Codec,
+    DEFAULT_PORT, Event, Features, Held, Message, PeerId, Service, Settings, Source, WebSettings, video::codec::Codec,
 };
 use zeroize::Zeroizing;
 
@@ -51,6 +51,10 @@ pub struct HandoffConfig {
     pub peers: Vec<String>,
     /// Announce this machine and look for others on the local network.
     pub discovery: bool,
+    /// Let browsers on the local network connect (web.tileception.space),
+    /// over WebTransport on UDP `port`. Each pairs once with a code shown
+    /// here.
+    pub web: bool,
 }
 
 impl Default for HandoffConfig {
@@ -62,6 +66,7 @@ impl Default for HandoffConfig {
             port: DEFAULT_PORT,
             peers: Vec::new(),
             discovery: true,
+            web: true,
         }
     }
 }
@@ -132,6 +137,8 @@ pub(crate) struct Peer {
     pub link: Link,
     /// What it said it can do beyond the protocol's basics.
     pub features: Features,
+    /// A browser rather than a machine.
+    pub browser: bool,
 }
 
 #[derive(Default)]
@@ -167,6 +174,12 @@ pub struct Handoff {
     /// The video codec, where its library is installed: None means windows
     /// go and come as tiles only.
     pub(crate) codec: Option<Codec>,
+    /// The notification showing a pairing code, while a browser waits.
+    pairing: Option<u32>,
+    /// Where each browser was placed last, until this session ends: a
+    /// browser reconnects whenever its tab was asleep, and goes back there
+    /// instead of asking again.
+    browser_edges: BTreeMap<PeerId, Edge>,
 }
 
 impl Handoff {
@@ -245,6 +258,10 @@ pub enum HandoffCommand {
     Home,
     /// Brings this machine's windows back from other machines, or from one.
     Reclaim(Option<String>),
+    /// Lists the paired browsers.
+    Browsers,
+    /// Unpairs a browser, by name or hex id.
+    Forget(String),
 }
 
 pub fn parse(args: &[&str]) -> Result<HandoffCommand, String> {
@@ -267,7 +284,9 @@ pub fn parse(args: &[&str]) -> Result<HandoffCommand, String> {
         ["reclaim"] => Ok(HandoffCommand::Reclaim(None)),
         // A machine's name may have spaces.
         ["reclaim", name @ ..] => Ok(HandoffCommand::Reclaim(Some(name.join(" ")))),
-        _ => Err("handoff takes status, edge, dismiss, retry, resume, home or reclaim".into()),
+        ["browsers"] => Ok(HandoffCommand::Browsers),
+        ["forget", name @ ..] if !name.is_empty() => Ok(HandoffCommand::Forget(name.join(" "))),
+        _ => Err("handoff takes status, edge, dismiss, retry, resume, home, reclaim, browsers or forget".into()),
     }
 }
 
@@ -300,10 +319,7 @@ pub fn suggest_passphrase() -> Result<String, String> {
 /// instead of waiting for good. One per port, as instances on one machine
 /// (when trying things out) each listen on their own.
 fn machine_id(port: u16) -> PeerId {
-    let path = std::env::var_os("XDG_STATE_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"))
-        .join(format!("tileception/handoff-machine-{port}"));
+    let path = state_path(port, "machine");
     let kept = std::fs::read_to_string(&path).ok().and_then(|text| PeerId::from_str_radix(text.trim(), 16).ok());
     if let Some(machine) = kept.filter(|machine| *machine != 0) {
         return machine;
@@ -317,6 +333,14 @@ fn machine_id(port: u16) -> PeerId {
         tracing::warn!("handoff: cannot keep this machine's id in {}: {error}", path.display());
     }
     machine
+}
+
+/// A file of handoff's in the state directory, one per port.
+fn state_path(port: u16, what: &str) -> std::path::PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"))
+        .join(format!("tileception/handoff-{what}-{port}"))
 }
 
 /// What other machines call this one when the config does not say.
@@ -367,6 +391,7 @@ impl Tileception {
             }
         };
         let features = if self.handoff.codec.is_some() { Features::VIDEO } else { Features::default() };
+        let web = config.web.then(|| WebSettings { port: config.port, clients: state_path(config.port, "browsers") });
         let settings = Settings {
             name: config.name.unwrap_or_else(host_name),
             passphrase: Zeroizing::new(passphrase),
@@ -375,6 +400,7 @@ impl Tileception {
             discovery: config.discovery,
             machine: Some(machine_id(config.port)),
             features,
+            web,
         };
         let started = Service::start(settings, move |event| {
             let _ = sender.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(event);
@@ -382,6 +408,9 @@ impl Tileception {
         match started {
             Ok(service) => {
                 tracing::info!("handoff: listening on port {}", service.port());
+                if let Some(port) = service.web_port() {
+                    tracing::info!("handoff: browsers may connect on UDP port {port}");
+                }
                 self.handoff.service = Some(service);
                 self.handoff.token = Some(token);
             }
@@ -415,6 +444,9 @@ impl Tileception {
         self.handoff.prompt = prompt::Prompt::default();
         self.handoff.service = None;
         self.handoff.codec = None;
+        if let Some(notification) = self.handoff.pairing.take() {
+            self.close_local_notification(notification);
+        }
         if let Some(token) = self.handoff.token.take() {
             self.loop_handle.remove(token);
         }
@@ -441,7 +473,7 @@ impl Tileception {
                     self.notify_locally(&summary, &body, Urgency::Normal);
                 }
             }
-            Event::Connected { peer, name, features, .. } => {
+            Event::Connected { peer, name, features, browser, .. } => {
                 self.handoff.incompatible.remove(&name);
                 // A new connection is told everything again.
                 self.handoff.edges.forget(peer);
@@ -451,11 +483,19 @@ impl Tileception {
                     name: name.clone(),
                     link: Link::Dismissed,
                     features,
+                    browser,
                 });
                 entry.name = name;
                 entry.features = features;
-                if entry.link != Link::Dismissed || !self.handoff.prompt.dismissed.contains(&peer) {
+                entry.browser = browser;
+                let asking = entry.link != Link::Dismissed || !self.handoff.prompt.dismissed.contains(&peer);
+                if asking {
                     entry.link = Link::Asking { ours: None, theirs: false };
+                }
+                if let Some(edge) = self.handoff.browser_edges.get(&peer).cloned().filter(|_| browser && asking)
+                    && let Err(error) = self.place_peer(peer, edge)
+                {
+                    tracing::info!("handoff: {peer:016x} cannot go back to its edge: {error}");
                 }
             }
             Event::Received { peer, message } => self.handoff_message(peer, message),
@@ -474,6 +514,28 @@ impl Tileception {
                 }
             }
             Event::Refused { .. } => {}
+            Event::PairCode { name, code } => {
+                if let Some(old) = self.handoff.pairing.take() {
+                    self.close_local_notification(old);
+                }
+                let summary = format!("Pairing code: {} {}", &code[..3], &code[3..]);
+                let body = format!(
+                    "{name} asks to connect to this computer. To allow it, type this code there. If you did not \
+                     ask for this, ignore it."
+                );
+                let notification = self.notify_locally_with(&summary, &body, Urgency::Critical, vec![("Ignore", None)]);
+                self.handoff.pairing = Some(notification);
+            }
+            Event::PairEnded => {
+                if let Some(notification) = self.handoff.pairing.take() {
+                    self.close_local_notification(notification);
+                }
+            }
+            Event::Paired { name } => {
+                let body =
+                    format!("It can connect from now on. Remove it with `tileception msg handoff forget {name}`.");
+                self.notify_locally(&format!("Paired with {name}"), &body, Urgency::Normal);
+            }
         }
         self.schedule_render();
     }
@@ -604,6 +666,16 @@ impl Tileception {
         let body =
             format!("Move the pointer past the {} edge of {} to use {}.", edge.side.name(), edge.output, entry.name);
         let summary = format!("Sharing with {}", entry.name);
+        if entry.browser {
+            self.handoff.browser_edges.insert(peer, edge.clone());
+        }
+        // A browser has no edges to choose, so it is told where it is.
+        let placed = entry.browser.then_some(match edge.side {
+            Side::Left => tileception_handoff::Side::Left,
+            Side::Right => tileception_handoff::Side::Right,
+            Side::Top => tileception_handoff::Side::Top,
+            Side::Bottom => tileception_handoff::Side::Bottom,
+        });
         tracing::info!("handoff: linked with {} at {} {}", entry.name, edge.output, edge.side.name());
         self.notify_locally(&summary, &body, Urgency::Normal);
         // Older X programs learn the X screen's size once, as they start:
@@ -614,6 +686,9 @@ impl Tileception {
             peer,
             Message::ScreenSize { width: screen.w.round().max(1.0) as u32, height: screen.h.round().max(1.0) as u32 },
         );
+        if let Some(side) = placed {
+            self.handoff.send(peer, Message::Placed { side });
+        }
         // Where the pointer crosses, and what keys from here mean.
         self.handoff.edges.retell(peer);
         self.share_edges();
@@ -698,6 +773,7 @@ impl Tileception {
     }
 
     pub(crate) fn dismiss_peer(&mut self, peer: PeerId) {
+        self.handoff.browser_edges.remove(&peer);
         if let Some(entry) = self.handoff.peers.get_mut(&peer) {
             entry.link = Link::Dismissed;
         }
@@ -735,6 +811,16 @@ impl Tileception {
                 }
                 self.stop_forwarding(forward::Back::Home);
             }
+            HandoffCommand::Browsers => return Ok(self.handoff_browsers()),
+            HandoffCommand::Forget(name) => {
+                let service = self.handoff.service.as_ref().ok_or("handoff is off")?;
+                let client = service
+                    .web_clients()
+                    .into_iter()
+                    .find(|client| client.name.eq_ignore_ascii_case(&name) || format!("{:016x}", client.peer) == name)
+                    .ok_or_else(|| format!("no paired browser called {name:?}"))?;
+                service.forget_web_client(client.peer);
+            }
             HandoffCommand::Reclaim(machine) => {
                 if self.reclaim_windows(machine.as_deref()) == 0 {
                     return Err(match machine {
@@ -747,6 +833,17 @@ impl Tileception {
         Ok(String::new())
     }
 
+    fn handoff_browsers(&self) -> String {
+        let Some(service) = &self.handoff.service else { return "handoff is off\n".into() };
+        let Some(port) = service.web_port() else { return "browsers may not connect ([handoff] web)\n".into() };
+        let mut list = format!("browsers connect on UDP port {port}\n");
+        for client in service.web_clients() {
+            let connected = if self.handoff.peers.contains_key(&client.peer) { " (connected)" } else { "" };
+            list.push_str(&format!("{} {:016x}{connected}\n", client.name, client.peer));
+        }
+        list
+    }
+
     fn handoff_status(&self) -> String {
         if self.handoff.service.is_none() {
             return "handoff is off\n".into();
@@ -754,6 +851,9 @@ impl Tileception {
         let mut status = String::new();
         if let Some(service) = &self.handoff.service {
             status.push_str(&format!("listening on port {}\n", service.port()));
+            if let Some(port) = service.web_port() {
+                status.push_str(&format!("browsers on UDP port {port}\n"));
+            }
         }
         match &self.handoff.codec {
             Some(codec) => status.push_str(&format!("video: OpenH264 {}\n", codec.version())),
@@ -779,7 +879,8 @@ impl Tileception {
             };
             let input = if self.handoff.forwarding == Some(*peer) { ", has this machine's input" } else { "" };
             let video = if entry.features.has(Features::VIDEO) { "" } else { ", takes no video" };
-            status.push_str(&format!("{} {peer:016x} {state}{input}{video}\n", entry.name));
+            let browser = if entry.browser { ", a browser" } else { "" };
+            status.push_str(&format!("{} {peer:016x} {state}{input}{video}{browser}\n", entry.name));
         }
         for (name, protocol) in &self.handoff.incompatible {
             status.push_str(&format!(

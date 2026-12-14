@@ -446,9 +446,10 @@ tray_max_icons = 3
 # enabled = true
 # passphrase = "several random words go here"
 # name = "laptop"               # what others see; the host name by default
-# port = 24850                  # TCP, on every machine
+# port = 24850                  # TCP for machines, UDP for browsers
 # discovery = true              # find machines with mDNS
 # peers = ["192.168.1.20"]      # or fixed addresses (host or host:port)
+# web = true                    # browsers (web.tileception.space) may pair
 
 # Extra arguments for programs started from the launcher and the welcome
 # screen, by desktop file name (without .desktop; Snap and Flatpak entries
