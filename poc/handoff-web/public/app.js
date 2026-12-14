@@ -317,6 +317,22 @@ async function supported(acceleration) {
   }
 }
 
+// The real platform version and device: the user agent string of Chromium
+// on Android always says "Android 10; K".
+let platform = "";
+async function readPlatform() {
+  try {
+    const values = await navigator.userAgentData?.getHighEntropyValues(["platformVersion", "model", "fullVersionList"]);
+    if (!values) return;
+    const brands = (values.fullVersionList || []).filter((brand) => !/Not.A.Brand/i.test(brand.brand));
+    platform = [
+      `${values.platform} ${values.platformVersion}`,
+      values.model && `model ${values.model}`,
+      brands.map((brand) => `${brand.brand} ${brand.version}`).join(", "),
+    ].filter(Boolean).join("; ");
+  } catch {}
+}
+
 async function run() {
   const host = $("host").value.trim();
   if (!host) {
@@ -331,7 +347,9 @@ async function run() {
   steps.length = 0;
   log.length = 0;
   serverInfo = "";
+  await readPlatform();
   note(`browser ${navigator.userAgent}, page ${location.origin}`);
+  if (platform) note(`platform ${platform}`);
 
   try {
     await runSteps(host);
@@ -398,12 +416,13 @@ async function runSteps(host) {
   const tests = [
     { name: "Video, everything moving", content: 0, acceleration: "no-preference" },
     { name: "Video, scrolling text", content: 1, acceleration: "no-preference" },
-    { name: "Video in hardware", content: 0, acceleration: "prefer-hardware", needs: hardware },
+    { name: "Video in hardware", content: 0, acceleration: "prefer-hardware", needs: hardware, otherwise: "software" },
+    { name: "Video in software", content: 0, acceleration: "prefer-software", needs: software, otherwise: "hardware" },
   ];
   for (const test of tests) {
     const testing = step(test.name);
     if (test.needs === false) {
-      testing.skip("this browser decodes H.264 in software only");
+      testing.skip(`this browser decodes H.264 in ${test.otherwise} only`);
       continue;
     }
     testing.progress(`1920x1080 at 60 fps for ${VIDEO_SECONDS} s`);
@@ -432,6 +451,7 @@ async function runSteps(host) {
 function resultsText() {
   return [
     `browser: ${navigator.userAgent}`,
+    platform ? `platform: ${platform}` : null,
     `page: ${location.origin}`,
     serverInfo ? `server: ${serverInfo}` : null,
     "",

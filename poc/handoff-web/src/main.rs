@@ -52,7 +52,8 @@ const INFO: u8 = 5;
 const USAGE: &str = "\
 usage: handoff-web-poc serve [--port N]
        handoff-web-poc hashes [--weeks N]   the page's table of certificate hashes, as JavaScript
-       handoff-web-poc show                 this week's certificate, as base64 DER and its hash";
+       handoff-web-poc show                 this week's certificate, as base64 DER and its hash
+       handoff-web-poc frames <file>        a second of 1920x1080 H.264 (Annex B), to inspect";
 
 fn main() -> Res<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -71,6 +72,26 @@ fn main() -> Res<()> {
             let certificate = cert::for_week(cert::week_of(unix_seconds()));
             println!("{}", hex(&cert::hash(&certificate)));
             println!("{}", base64(&certificate.der));
+            Ok(())
+        }
+        Some("frames") => {
+            let path = args.get(1).ok_or(USAGE)?;
+            let codec = Codec::load().map_err(|error| error.to_string())?;
+            let (width, height) = (1920, 1080);
+            let bit_rate =
+                tileception_handoff::video::bit_rate(tileception_handoff::Area { left: 0, top: 0, width, height });
+            let mut encoder = Encoder::new(&codec, width, height, bit_rate, 60.0).map_err(|error| error.0)?;
+            let mut picture = Synthetic::new(width, height, 0);
+            let mut out = Vec::new();
+            for frame in 0..60u64 {
+                picture.draw(frame);
+                if let Some(encoded) =
+                    encoder.encode(&picture.luma, &picture.blue, &picture.red, frame * 16).map_err(|error| error.0)?
+                {
+                    out.extend_from_slice(encoded.bytes);
+                }
+            }
+            std::fs::write(path, out)?;
             Ok(())
         }
         _ => {

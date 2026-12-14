@@ -33,8 +33,12 @@ cargo plane build --release
 ```
 
 The firewall must let UDP 4433 in. Then open the page on the other device,
-type the machine's LAN address, press Connect, then Start video. "Copy
-results" copies a summary to paste into the issue.
+type the machine's LAN address (or open it as `#host=<address>`) and press
+Run tests. It checks the browser, connects, measures round trips, plays
+1920x1080 at 60 fps of moving content and of scrolling text (and once more
+in hardware and once in software, where the browser has both), and measures
+throughput. "Copy results"
+copies the outcome to paste into the issue.
 
 For a quick local check, serve `public/` from `localhost` (a secure context
 too) and connect to `127.0.0.1`:
@@ -64,11 +68,29 @@ weeks from when it was generated; regenerate it with
 | Browser | Connects | H.264 decodes | Notes |
 | --- | --- | --- | --- |
 | Chromium 152, Linux, page on localhost, server on the same machine | yes | yes, software | 1920x1080 at 60 fps: 58 to 60 fps shown, 8 Mbit/s for moving content and 1.6 Mbit/s for scrolling text, capture to screen median 16 ms (moving) and 7 ms (text), bulk 2.2 Gbit/s |
+| Chrome 159, Linux, page on `web.tileception.space`, server on the same machine through its LAN address | yes, 26 ms | yes, software | 1920x1080 at 60 fps: 59.8 fps for both kinds of content, 8.2 and 1.7 Mbit/s, capture to screen median 15.8 ms (moving) and 6.8 ms (text), round trip 1.2 ms, bulk 2.6 Gbit/s |
+| Vivaldi (Chromium 156), Android 17 phone on Wi-Fi, page on `web.tileception.space`, server on another machine on the LAN | yes, 2.7 s with a local network prompt from Vivaldi and one from Android | yes, hardware and software | 1920x1080 at 60 fps: 59.8 to 60 fps in every test, 8.3 and 1.7 Mbit/s, capture to screen median 44 ms (moving) and 37 ms (text), of which decoding 29 ms; round trip 22.6 ms, bulk 449 Mbit/s |
+| The same phone again, prompts already approved | yes, 43 ms | yes, hardware and software | every figure within 1 ms of the first run; bulk 561 Mbit/s |
+
+On the phone, decoding takes 29 ms a frame, most of its 44 ms. It is not
+the stream: OpenH264 already declares that it reorders nothing
+(`max_num_reorder_frames` 0, `max_dec_frame_buffering` 1, checked with
+`handoff-web-poc frames` and ffmpeg's `trace_headers`). Android 17 has the
+low-latency decoder mode (`KEY_LOW_LATENCY`), but the phone's decoder may
+not offer it, or Chromium may not ask for it; the "Video in software" test
+compares. (Chromium on Android reports every device as "Android 10; K" in
+its user agent; the page reads the real version through
+`navigator.userAgentData`.)
 
 Found on the way: Chromium refuses a pinned certificate without extensions
 (`CERTIFICATE_VERIFY_FAILED`), so the certificate carries a subjectAltName.
 
-Still to test, from `web.tileception.space` to a machine on the LAN: Chrome
-on Android, desktop Chrome, Firefox, and Safari on macOS and iPadOS 26.4 or
-later. For each: the local network prompt, whether the derived certificate is
+The second row is the first real check of the idea: a page from a public
+HTTPS origin reached a private address with the derived certificate, and
+WebCodecs decoded the stream. Browser and server were still the same
+machine, so the network itself is not measured yet.
+
+Still to test, from `web.tileception.space` to another machine on the LAN:
+Chrome on Android, Firefox, and Safari on macOS and iPadOS 26.4 or later.
+For each: the local network prompt, whether the derived certificate is
 accepted, and whether H.264 decodes in hardware.
