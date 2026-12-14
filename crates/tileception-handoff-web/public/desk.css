@@ -1,0 +1,128 @@
+/* What client.js draws in the desk: the machine's windows, its pointer and
+   the field that brings up an on-screen keyboard. Colours come from the
+   page's tokens (style.css), with fallbacks so the desk works on its own. */
+
+.handoff-desk {
+  /* Where windows start (client.js reads it): below the settings button
+     at the top right. Windows are placed absolutely, so it moves nothing
+     else. */
+  padding-top: calc(var(--pill-top, 8px) + var(--pill-h, 36px) + 8px);
+  box-sizing: border-box;
+  position: relative;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* A window from the machine, with Tileception's guest border. */
+.handoff-window {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface, #24272e);
+  border: 1px solid var(--guest, #a78bfa);
+  border-radius: var(--radius, 6px);
+  overflow: hidden;
+}
+
+.handoff-window.focused {
+  box-shadow: 0 0 var(--glow, 12px) color-mix(in srgb, var(--guest, #a78bfa) 28%, transparent);
+}
+
+.handoff-window-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  height: 28px;
+  padding: 0 4px 0 10px;
+  background: var(--surface-raised, #2e323a);
+  border-bottom: 1px solid var(--border, #343842);
+  font-size: 12px;
+  color: var(--muted, #9aa0ab);
+  white-space: nowrap;
+}
+
+.handoff-window.focused .handoff-window-bar {
+  color: var(--text, #e8eaee);
+}
+
+.handoff-window-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.handoff-window-button {
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius, 6px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.handoff-window-button:hover {
+  background: var(--hover, rgba(232, 234, 238, 0.06));
+  color: var(--text, #e8eaee);
+}
+
+.handoff-window-button:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring, 0 0 0 1px #2bd4a7);
+}
+
+/* The window itself fills this; its menus reach past it. */
+.handoff-window-content {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: visible;
+  touch-action: none;
+}
+
+.handoff-window-content canvas {
+  position: absolute;
+  image-rendering: auto;
+}
+
+/* The machine's pointer while it is on this device: an arrow unless the
+   window under it set a picture. */
+.handoff-pointer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 10;
+  width: 16px;
+  height: 24px;
+  pointer-events: none;
+  background-repeat: no-repeat;
+  background-size: 100% 100%;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 24'%3E%3Cpath d='M1 1v19l5-5 3.5 7.5 3-1.4L9 13.8h7z' fill='%23fff' stroke='%23000' stroke-width='1.2' stroke-linejoin='round'/%3E%3C/svg%3E");
+  will-change: transform;
+}
+
+.handoff-pointer[hidden],
+.handoff-pointer.hidden-cursor {
+  display: none;
+}
+
+/* Focused to bring up an on-screen keyboard; never seen. */
+.handoff-keyboard {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  border: 0;
+  padding: 0;
+  resize: none;
+  pointer-events: none;
+}
