@@ -1,0 +1,56 @@
+# tileception.space inside its container. The caddy-docker-proxy in front
+# terminates HTTPS, sends http and www to https://tileception.space (labels
+# in the root docker-compose.yml) and passes the rest here. This does what
+# public/.htaccess does on Apache.
+{
+	admin off
+	auto_https off
+}
+
+:80 {
+	root * /srv
+	encode zstd gzip
+
+	# The premade ISOs and their checksums live in an R2 bucket; links stay
+	# on this site, so the bucket's address can change. Temporary: the
+	# files change.
+	@iso path_regexp iso ^/download/(tileception-ubuntu-[A-Za-z0-9.+-]+\.iso|SHA256SUMS|SHA256SUMS\.gpg|manifest\.json)$
+	redir @iso https://iso.su6.nl/{re.iso.1} 302
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		X-Frame-Options SAMEORIGIN
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), interest-cohort=()"
+	}
+
+	# /install is a shell script meant for `curl | sh`, and /setup the one
+	# it fetches; serve them as plain text.
+	@scripts path /install /setup
+	header @scripts {
+		Content-Type "text/plain; charset=utf-8"
+		defer
+	}
+	@manifest path *.webmanifest
+	header @manifest {
+		Content-Type application/manifest+json
+		defer
+	}
+
+	# Pages and scripts are checked on every load; fonts and media are kept.
+	@fresh path / */ *.html /install /setup
+	header @fresh Cache-Control "max-age=0"
+	@fonts path *.woff2
+	header @fonts Cache-Control "max-age=31536000"
+	@media path *.mp4 *.jpg *.jpeg
+	header @media Cache-Control "max-age=2592000"
+	@rest not path / */ *.html /install /setup *.woff2 *.mp4 *.jpg *.jpeg
+	header @rest Cache-Control "max-age=3600"
+
+	file_server
+
+	handle_errors {
+		rewrite * /404.html
+		file_server
+	}
+}

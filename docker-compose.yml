@@ -1,0 +1,59 @@
+# tileception.space and the browser client at web.tileception.space, behind
+# the caddy-docker-proxy on the `gateway` network. HOSTINGDOMAIN (in .env)
+# serves them under another name, such as tileception.dev.su6.nl for a test:
+# the site there, www. redirecting to it and the client at web. Both images
+# are built from this checkout (website/Dockerfile and
+# crates/tileception-handoff-web/Dockerfile), so a `git pull` and an `up`
+# deploy them. Only static files: nothing here runs code for the pages.
+services:
+  website:
+    build:
+      context: website
+      # /setup, which public/setup links to.
+      additional_contexts:
+        resources: resources
+    image: tileception-website
+    # Build on every `up`: a pull or newly published ISOs are never missed,
+    # and what did not change comes from Docker's cache.
+    pull_policy: build
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - gateway
+    labels:
+      caddy: ${HOSTINGDOMAIN:-tileception.space}
+      caddy.reverse_proxy: "{{upstreams 80}}"
+      # One canonical origin: https, no www.
+      caddy_1: www.${HOSTINGDOMAIN:-tileception.space}
+      caddy_1.redir: "https://${HOSTINGDOMAIN:-tileception.space}{uri} 301"
+
+  handoff-web:
+    build:
+      context: .
+      dockerfile: crates/tileception-handoff-web/Dockerfile
+    image: tileception-handoff-web
+    # Build on every `up`, so a pull is never missed; unchanged sources
+    # come from Docker's cache in seconds.
+    pull_policy: build
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - gateway
+    labels:
+      caddy: web.${HOSTINGDOMAIN:-tileception.space}
+      caddy.reverse_proxy: "{{upstreams 80}}"
+      # Devices check for a changed file on every load, so a deploy shows
+      # up without clearing caches.
+      caddy.header.Cache-Control: "no-cache"
+
+networks:
+  gateway:
+    external: true

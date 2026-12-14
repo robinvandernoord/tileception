@@ -18,6 +18,9 @@ website/
     setup            a symlink to resources/tileception-setup, which install
                      fetches to ask its questions first (deploy uploads the file)
     .htaccess        Apache settings for OVH (HTTPS redirect, types, caching)
+  Caddyfile          the same settings for the VPS's Caddy
+  Dockerfile         the VPS's image, built by the root docker-compose.yml
+  .dockerignore      what the image leaves out (.htaccess)
   changelog/
     v<version>.toml  what changed in a release, written for the changelog page
     areas.toml       the colour and name of each area (commit scope)
@@ -94,6 +97,29 @@ node website/tools/render-images.js
 ```
 
 ## Deployment
+
+### On the VPS
+
+The root `docker-compose.yml` serves the site from a checkout behind the
+caddy-docker-proxy (`gateway` network), next to the browser handoff client
+at `web.tileception.space`:
+
+```sh
+git pull
+docker compose up -d   # or edwh setup up
+```
+
+`website/Dockerfile` copies `public/` and the real `setup` file into Caddy,
+and writes the download page from the published ISO manifest while it
+builds. `pull_policy: build` builds on every `up`, and Docker refetches the
+manifest each time, so newly published ISOs show after the next `up`.
+`Caddyfile` does what `.htaccess` does on Apache; change both together
+while OVH still serves the site. The proxy's labels send `http` and `www`
+to `https://tileception.space`. `HOSTINGDOMAIN` in `.env` serves the site
+and the browser client (at `web.`) under another name, for example
+`HOSTINGDOMAIN=tileception.dev.su6.nl` to try a change first.
+
+### On OVH
 
 `.github/workflows/website.yml` runs `check.sh` on pull requests and on pushes to
 `master`. Pushes to `master` that touch `website/` then upload `public/` to the
