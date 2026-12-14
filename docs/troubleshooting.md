@@ -144,6 +144,32 @@ If it never does, the part that changes is smaller than 256 by 144 pixels, or
 does not change as a whole often enough to count as video; that is sent
 exactly, as before.
 
+## A browser cannot connect
+
+A browser reaches your machine over UDP, on the handoff port (24850 unless
+you changed `port`). Run `tileception msg handoff` on the machine: `browsers
+on UDP port 24850` means it listens. If it does not say so, turn on **Allow
+browsers** in Settings, Sharing. A firewall must let that UDP port in as well
+as the TCP port; with ufw:
+
+```sh
+sudo ufw allow 24850/udp
+```
+
+The page says what went wrong:
+
+- **No answer**: the address is wrong, the device is on another network, a
+  firewall drops the UDP port, or the browser was refused access to the local
+  network. Allow that in the browser's site settings and connect again.
+- **Does not know this browser any more**: the machine forgot the browser,
+  or no longer allows browsers. Forget the machine in the page and connect
+  again to pair with a new code.
+- In Firefox, a machine's private address (such as `192.168.1.20`) cannot be
+  reached for now. Use a Chromium browser, or the machine's IPv6 address.
+
+No code shows up on the machine when another pairing is still waiting:
+only one browser pairs at a time, and a code expires after two minutes.
+
 ## Recover from a stuck session
 
 ### Switch to a text console

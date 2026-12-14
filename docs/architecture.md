@@ -123,6 +123,44 @@ with the wire format in `tileception-handoff`).
   compositor's main thread, which a large area at a high frame rate will
   feel; and the rate is not adapted to the link.
 
+### Browsers as handoff clients
+
+A tablet or another computer can take windows in a browser, from the static
+page at `web.tileception.space` (`crates/tileception-handoff-web`). The
+research behind this is in `poc/handoff-web/FINDINGS.md`.
+
+- The page is only files: the browser connects straight to the machine on
+  the local network, never through a relay. A page from a public HTTPS
+  origin is a secure context, which WebCodecs needs.
+- Browsers can do neither TCP nor mDNS, so the machine also listens for
+  WebTransport (HTTP/3 over QUIC) on UDP, on the same port number as its TCP
+  listener (`tileception-handoff/src/bridge.rs`). One bidirectional stream
+  carries the frames a TCP connection carries; the bridge copies it to a
+  Unix socket, so handshake, threads and queues are those of machines.
+- The certificate is derived on both sides from a public seed and the week
+  (`cert.rs`), ECDSA P-256 with deterministic signatures, valid nine days.
+  The page pins it with `serverCertificateHashes`, offering the previous,
+  current and next week's hash, so nothing is exchanged beforehand. It
+  authenticates nothing on purpose: the handshake inside the stream does.
+  The machine swaps in the next certificate as each week starts.
+- The page never gets the machines' passphrase, since whoever controls the
+  page's host could read it. A browser pairs once: the machine shows a
+  six-digit code, the user types it in the page, and the handshake runs with
+  the code as its password (one attempt per code, counted with the
+  passphrase failures). The machine then gives the browser an id and a key of
+  its own (`web.rs`), kept in `~/.local/state/tileception/handoff-browsers-<port>`
+  and removable with `tileception msg handoff forget`.
+- The page runs the same protocol code as machines: `tileception-handoff`
+  without its default features has no I/O and builds for wasm. Pictures are
+  put together in wasm; H.264 is decoded by WebCodecs, trying the hardware
+  and the software decoder and keeping the quicker.
+- A browser has no edges of its own to choose. It says it is arranged as soon
+  as it connects, so only the machine's user places it, and the machine tells
+  it which edge with `Placed`, a message sent only to browsers (so machines
+  read nothing new and the protocol number stays). A browser that reconnects
+  in the same session, as it does whenever its tab was asleep, goes back to
+  its edge without asking.
+
 ## Out of scope
 
 - App-matched layout restoration across logins.

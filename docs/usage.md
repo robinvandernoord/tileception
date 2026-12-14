@@ -679,6 +679,35 @@ each window shown elsewhere how much was sent as tiles and as video.
 [Troubleshooting](troubleshooting.md#video-in-a-window-on-another-machine-stutters)
 has more.
 
+### Windows on a tablet, in a browser
+
+A tablet, phone or another computer without Tileception can show windows of
+your machine in a browser, beside it like another machine. Handoff must be on, with a passphrase
+(see above), although the browser never needs it. Open
+[web.tileception.space](https://web.tileception.space) in Chrome, Edge,
+Vivaldi or another Chromium browser on the same network, type your
+machine's address and choose **Connect**. The first time, your machine shows
+a six-digit code: type it in the page to pair. The browser remembers the
+machine from then on, and your machine remembers the browser.
+
+Then drag the browser's card to the screen edge the device sits next to, as
+for another machine. The pointer crosses into the page there, and windows
+you drag past that edge open in the page. Touch, a mouse and a keyboard on
+the device work in those windows too. **Send back** returns a window.
+
+The page's files come from web.tileception.space, but the connection goes
+straight to your machine over your network: windows, typing and the
+clipboard never pass through Tileception's servers. Browsers ask once for
+access to devices on your local network; allow it. Your machine must let UDP
+port 24850 in (the TCP port for machines, as UDP). Turn browsers off in
+Settings, Sharing (**Allow browsers**), or with `web = false` under
+`[handoff]`. `tileception msg handoff browsers` lists the paired browsers,
+and `tileception msg handoff forget <name>` removes one.
+
+Firefox cannot connect to a machine's local address for now (Mozilla bug
+2093779); use the machine's IPv6 address if it has one, or a Chromium
+browser. Firefox on Android and Safari are not supported.
+
 ### Password manager auto-type
 
 KeePassXC 2.8 and newer can type usernames and passwords into other windows
