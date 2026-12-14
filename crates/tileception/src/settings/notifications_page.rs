@@ -134,7 +134,7 @@ impl Tileception {
             if *family == chosen {
                 let tag = Rect::new(card.x + 16. + name_w + 10., card.y + 15., 56., 18.);
                 painter.shape(tag, Shape::filled(theme.accent.alpha(0.18), 9.));
-                painter.text("In Use", tag, Style::new(10.5, theme.accent).align(Align::Centre));
+                painter.text("In use", tag, Style::new(10.5, theme.accent).align(Align::Centre));
             }
         }
     }

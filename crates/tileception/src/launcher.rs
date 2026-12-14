@@ -1049,7 +1049,7 @@ impl Tileception {
                 .installer
                 .busy
                 .as_ref()
-                .map(|busy| Entry::Manage(Manage::Note(format!("{busy}\u{2026}"), FINISH_NOTIFICATION.into())));
+                .map(|busy| Entry::Manage(Manage::Note(format!("{busy}..."), FINISH_NOTIFICATION.into())));
             let manage = std::iter::once(Manage::Add)
                 .chain(installed.keys().map(|plugin_id| Manage::Configure(plugin_id.clone())))
                 .chain((!installed.is_empty()).then_some(Manage::Update(None)));
@@ -1607,7 +1607,7 @@ impl Tileception {
     /// Why there is nothing to configure, update or remove.
     fn nothing_installed(&self) -> Entry {
         let (title, detail) = match &self.installer.busy {
-            Some(busy) => (format!("{busy}\u{2026}"), FINISH_NOTIFICATION.into()),
+            Some(busy) => (format!("{busy}..."), FINISH_NOTIFICATION.into()),
             None => ("No plugins installed from GitHub".into(), "Type plugins add owner/repo to install one".into()),
         };
         Entry::Manage(Manage::Note(title, detail))
@@ -1690,11 +1690,11 @@ impl Tileception {
                 Err(error) => (glyph::ALERT, "Not a GitHub repository".into(), error),
                 Ok(_) if installer.busy.is_some() => (
                     glyph::CLOCK,
-                    format!("{}\u{2026}", installer.busy.as_deref().unwrap_or_default()),
+                    format!("{}...", installer.busy.as_deref().unwrap_or_default()),
                     FINISH_NOTIFICATION.into(),
                 ),
                 Ok(source) if installer.looking.as_ref() == Some(&source) => {
-                    (glyph::GLOBE, format!("Reading {source}\u{2026}"), "Getting plugin details from GitHub".into())
+                    (glyph::GLOBE, format!("Reading {source}..."), "Getting plugin details from GitHub".into())
                 }
                 Ok(source) => match &installer.looked {
                     Some((looked, Ok(lookup))) if *looked == source => {
@@ -1906,7 +1906,15 @@ impl Tileception {
             UpdateRow::Restart => {
                 (glyph::RESTART, "Restart to finish updates".into(), "Opens the power menu to confirm".into())
             }
-            UpdateRow::Check => (glyph::RESTART, "Check for updates now".into(), format!("Last {}", updates.checked())),
+            UpdateRow::Check => (
+                glyph::RESTART,
+                "Check for updates now".into(),
+                if updates.snapshot.checked.is_some() {
+                    format!("Last {}", updates.checked())
+                } else {
+                    "Not checked yet".into()
+                },
+            ),
         }
     }
 
@@ -2583,7 +2591,7 @@ impl Tileception {
             } else if trimmed.starts_with(':') && trimmed.len() == 1 {
                 (glyph::SEARCH, "Type a name, such as :thumbs or :arrow".to_string())
             } else {
-                (glyph::SEARCH, format!("Nothing matches \u{201c}{}\u{201d}", input.text.trim()))
+                (glyph::SEARCH, format!("Nothing matches \"{}\"", input.text.trim()))
             };
             painter.glyph(icon, Rect::new(area.x + 12.0, area.y, 36.0, area.h), 24, theme.muted.alpha(0.7));
             painter.text(
@@ -2866,7 +2874,7 @@ impl Tileception {
             }
             Entry::PluginStatus(message) => {
                 glyph_box(painter, glyph::PLUG, theme.muted);
-                (message.clone(), Some("Launcher plugins; type plugins to see discovery diagnostics".into()))
+                (message.clone(), Some("Launcher plugins; type plugins to see status".into()))
             }
             Entry::Ask(question) => {
                 glyph_box(painter, glyph::CHAT, theme.accent);
@@ -2992,11 +3000,7 @@ impl Tileception {
             painter.text(line, line_rect, line_style);
         }
         let status = if lines.len() > room {
-            format!(
-                "{status} \u{b7} lines {}\u{2013}{end} of {} \u{b7} \u{2191}\u{2193} scroll",
-                start + 1,
-                lines.len()
-            )
+            format!("{status} \u{b7} lines {}-{end} of {} \u{b7} \u{2191}\u{2193} scroll", start + 1, lines.len())
         } else {
             status
         };

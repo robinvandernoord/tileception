@@ -1856,7 +1856,7 @@ impl Tileception {
                 Session::start_program("Test agent".into(), program, cwd, context, env, servers, emit)
             }
             (None, Some(agent)) => {
-                self.doctor.status = Status::Starting(format!("Starting {}\u{2026}", agent.name));
+                self.doctor.status = Status::Starting(format!("Starting {}...", agent.name));
                 self.doctor.running.outside = if configured.is_some() {
                     Some(Outside::Configured)
                 } else {
@@ -2847,9 +2847,7 @@ impl Tileception {
         }
         line += "; echo; echo 'Done: go back to the Wizard.'; read -r _";
         self.open_terminal(&line);
-        self.doctor
-            .messages
-            .push(Message::Note("Log in in the terminal, then choose \u{201c}I've logged in\u{201d}.".into()));
+        self.doctor.messages.push(Message::Note("Log in using the terminal, then choose \"I've logged in\".".into()));
         self.doctor.scroll = 0.0;
     }
 
@@ -4275,7 +4273,7 @@ impl Tileception {
         };
         if self.doctor.view == View::Picker {
             match &self.doctor.registry {
-                None => push_note(&mut blocks, &mut top, "Loading the ACP Registry\u{2026}"),
+                None => push_note(&mut blocks, &mut top, "Loading the ACP Registry..."),
                 Some(Err(error)) => {
                     push_note(&mut blocks, &mut top, error);
                     blocks.push(Block::Button {
@@ -4294,7 +4292,7 @@ impl Tileception {
                         |agent| agent.installed.is_some() || self.doctor.kept.contains_key(&agent.agent_id),
                     );
                     if groups.iter().all(|(_, agents)| agents.is_empty()) {
-                        push_note(&mut blocks, &mut top, &format!("No agent matches \u{201c}{search}\u{201d}."));
+                        push_note(&mut blocks, &mut top, &format!("No agent matches \"{search}\"."));
                     }
                     for (group, agents) in groups.into_iter().filter(|(_, agents)| !agents.is_empty()) {
                         blocks
@@ -4470,7 +4468,7 @@ impl Tileception {
             blocks.push(Block::Heading { rect: Rect::new(left + 4.0, top, width, 24.0), text: "LOGGING IN".into() });
             top += 28.0;
             let text = if terminal {
-                "Finish logging in in the terminal that opened, then choose \"I've logged in\"."
+                "Finish logging in using the terminal that opened, then choose \"I've logged in\"."
             } else {
                 "Finish logging in where the agent sent you, usually your browser."
             };
@@ -5358,7 +5356,9 @@ impl Tileception {
                     );
                 }
                 if lines.len() > DIFF_LINES {
-                    let more = format!("and {} more lines", lines.len() - DIFF_LINES);
+                    let hidden = lines.len() - DIFF_LINES;
+                    let noun = if hidden == 1 { "line" } else { "lines" };
+                    let more = format!("and {hidden} more {noun}");
                     let row = Rect::new(
                         rect.x + 24.0,
                         rect.y + 6.0 + DIFF_LINES as f64 * DIFF_LINE_H,

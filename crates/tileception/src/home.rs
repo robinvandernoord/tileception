@@ -81,7 +81,8 @@ impl Tileception {
         if let Some(problem) = resource["problem"].as_str() {
             problem.into()
         } else if resource["connected"] == true {
-            format!("Connected: {} devices", resource["devices"].as_array().map_or(0, Vec::len))
+            let count = resource["devices"].as_array().map_or(0, Vec::len);
+            format!("Connected: {count} {}", if count == 1 { "device" } else { "devices" })
         } else {
             "Disconnected".into()
         }
@@ -257,7 +258,7 @@ Usage: tileception home <command>
 
   import      fetch your Tuya devices (names, rooms, local keys) from the
               Tuya IoT Platform once; afterwards they are controlled on the
-              LAN only. Asks for the project's Access ID, data center and
+              LAN only. Asks for the project's Access ID, data centre and
               Access Secret. Options: --client-id ID, --region eu|we|us|ue|in|cn|sg,
               --secret-file PATH, --cloud-sensors / --no-cloud-sensors,
               --startup-refresh / --no-startup-refresh,
@@ -432,12 +433,12 @@ fn import(
     let region = match region {
         Some(region) => region,
         None => {
-            println!("Data centers: {}", tileception_home::cloud::REGIONS);
-            ask("Data center (shown on the project's overview): ")?
+            println!("Data centres: {}", tileception_home::cloud::REGIONS);
+            ask("Data centre (shown on the project's overview): ")?
         }
     };
     if tileception_home::cloud::host(&region).is_none() {
-        return Err(format!("unknown data center {region:?}; use {}", tileception_home::cloud::REGIONS));
+        return Err(format!("unknown data centre {region:?}; use {}", tileception_home::cloud::REGIONS));
     }
     let credentials = tileception_home::cloud::Credentials {
         client_id: client_id.clone(),
@@ -489,7 +490,8 @@ fn import(
     }
     store::save(file, &imported)?;
 
-    println!("\nSaved {} devices to {}:", imported.devices.len(), file.display());
+    let count = imported.devices.len();
+    println!("\nSaved {count} {} to {}:", if count == 1 { "device" } else { "devices" }, file.display());
     for device in &imported.devices {
         let place = [device.home.clone(), device.room.clone()].into_iter().flatten().collect::<Vec<_>>().join(", ");
         let found = match (&device.host, &device.version) {
@@ -533,7 +535,8 @@ fn status(file: &std::path::Path) -> Result<(), String> {
 fn simulate(file: &std::path::Path) -> Result<(), String> {
     let household = tileception_home::sim::household().map_err(|err| err.to_string())?;
     store::save(file, &household.file)?;
-    println!("Simulating {} devices; device file: {}", household.file.devices.len(), file.display());
+    let count = household.file.devices.len();
+    println!("Simulating {count} {}; device file: {}", if count == 1 { "device" } else { "devices" }, file.display());
     println!("Point [home] devices to this file in a test config. Press Ctrl+C to stop.");
     loop {
         std::thread::sleep(Duration::from_secs(3600));

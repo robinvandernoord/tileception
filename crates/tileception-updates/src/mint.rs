@@ -77,7 +77,10 @@ pub(crate) fn read(runner: &dyn Runner, files: &Files, unattended: automatic::Au
     let mut covers = covers(&files.read(OPTIONS).unwrap_or_default());
     let marked = files.exists(ENABLED);
     let enabled = if files.exists(ACTIVATING) {
-        covers.push("Update Manager's activation is incomplete; upgrades are blocked, turn on to retry".into());
+        covers.push(
+            "Update Manager's activation is incomplete and upgrades are blocked. Turn on automatic updates here to retry."
+                .into(),
+        );
         false
     } else if marked {
         match timer_matches(runner, true) {

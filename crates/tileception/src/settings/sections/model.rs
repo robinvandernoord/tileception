@@ -269,7 +269,8 @@ impl Screen {
         if self.changed() {
             self.original = excerpt;
             self.notice =
-                "config.toml changed on disk. Your edits here are kept; applying them replaces the file's.".into();
+                "config.toml changed on disk. Your edits here are kept and will overwrite the file's values when applied."
+                    .into();
             return Ok(Refresh::Kept);
         }
         Ok(Refresh::New(Box::new(Self::new(self.field, source)?)))
@@ -727,7 +728,7 @@ impl Screen {
                 fields.push(Spec::key(
                     "passphrase",
                     "Shared passphrase",
-                    "Use the same passphrase on both computers. Sharing stays off without one.",
+                    "Sharing needs a passphrase. Use the same one on both computers.",
                     Form::Secret,
                 ));
                 fields.push(Spec::key(
@@ -740,7 +741,7 @@ impl Screen {
                     fields.push(Spec::key(
                         "port",
                         "Network port",
-                        "Normally leave this unchanged. Manual peers may use host:port.",
+                        "Usually left as is. A manual computer can give its own port as host:port.",
                         Form::Number,
                     ));
                 }
@@ -773,7 +774,7 @@ impl Screen {
                     name(
                         "Connector or monitor",
                         "Connector name (e.g. DP-1) or monitor identity from tileception msg outputs. Connected \
-                         screens appear automatically; saved disconnected screens remain available.",
+                         screens appear automatically; disconnected ones stay saved.",
                     );
                 }
                 if row.name != "*" {
@@ -803,7 +804,7 @@ impl Screen {
                     fields.push(Spec::key(
                         "mirror",
                         "Mirror",
-                        "Show another screen here, scaled to fit, as for a projector. Mirror the smaller screen \
+                        "Show another screen here, scaled to fit, for example on a projector. Mirror the smaller screen \
                          from the larger one.",
                         Form::Choice(sources),
                     ));
@@ -827,7 +828,7 @@ impl Screen {
                 fields.push(Spec::key(
                     "mode",
                     "Resolution and refresh",
-                    "Choose an advertised mode. Apply previews it for 15 seconds.",
+                    "Choose a supported resolution and refresh rate. Apply previews it for 15 seconds.",
                     Form::Choice(modes),
                 ));
                 fields.push(Spec::key(
@@ -839,10 +840,10 @@ impl Screen {
                         ("90° counterclockwise", "90"),
                         ("180°", "180"),
                         ("90° clockwise", "270"),
-                        ("Mirrored", "flipped"),
-                        ("Mirrored, 90° counterclockwise", "flipped-90"),
-                        ("Mirrored, 180°", "flipped-180"),
-                        ("Mirrored, 90° clockwise", "flipped-270"),
+                        ("Flipped", "flipped"),
+                        ("Flipped, 90° counterclockwise", "flipped-90"),
+                        ("Flipped, 180°", "flipped-180"),
+                        ("Flipped, 90° clockwise", "flipped-270"),
                     ]),
                 ));
                 if mirroring {
@@ -1035,7 +1036,7 @@ impl Screen {
             }
             if self.kind == Kind::Shortcuts {
                 for command in row.value.as_array().map_or_else(|| vec![&row.value], |array| array.iter().collect()) {
-                    let command = command.as_str().ok_or("A shortcut action must be text")?;
+                    let command = command.as_str().ok_or("A shortcut action must be text.")?;
                     if command != "none" {
                         crate::commands::parse(command)?;
                     }
