@@ -22,10 +22,12 @@ in [README.md](README.md), the design work in [design/](design/README.md).
   over WebTransport with a certificate both sides derive from the week. No
   QR code, no certificate install, no DNS or router changes.
 - **Hosting:** the owner's VPS serves a git checkout behind caddy-docker-proxy
-  (`docker-compose.yml`, installed with `ew remote.install-omgeving`); the
+  (the root `docker-compose.yml`, which builds the wasm in Docker, installed
+  with `ew remote.install-omgeving`); the
   VPS pulls, nothing is uploaded. Manual pull for now; an edwh-based setup
-  was being built for this and should be used once it is ready. The main
-  site stays on OVH for now.
+  was being built for this and should be used once it is ready. The same
+  compose file serves tileception.space (`website/Dockerfile`), so the main
+  site can move from OVH to the VPS.
 - **Versions:** the site serves the client of the latest release, and the VPS
   follows release tags, so the client changes when a release is published.
   A mismatch shows the existing "different version" notice. No versioned
@@ -38,6 +40,28 @@ in [README.md](README.md), the design work in [design/](design/README.md).
   it has one; otherwise tell Firefox users to use a Chromium browser until
   Mozilla fixes it. Firefox on Android has no WebCodecs. Safari is out of
   scope.
+- **Page layout** (owner, after comparing the designs): the home screen of
+  `design/9-sheet.html` and the settings panel of `design/10-tile.html`, a
+  split tile beside the windows on wide screens and a bottom sheet on narrow
+  and touch screens.
+- **Same port number, both protocols:** browsers connect over UDP on the
+  handoff port (24850), machines over TCP. `[handoff] web = true` (Settings,
+  Sharing, **Allow browsers**) is the default; it listens only while handoff
+  runs.
+- **Pairing by a code on the desktop.** The machine shows a six-digit code in
+  a notification; the browser's user types it in the page. The browser then
+  has an id and key of its own, kept per port in
+  `~/.local/state/tileception/handoff-browsers-<port>` and removed with
+  `tileception msg handoff forget`. One pairing at a time, two minutes each.
+  **To rethink** (owner, after trying it): browsers pair with a code while
+  machines share a passphrase, which feels inconsistent. The code stays
+  for now; how machines pair (the normal handoff flow) is to be redesigned
+  so both work the same way.
+- **The machine places the browser.** A browser says it is arranged as soon
+  as it connects; the machine's user drags its card to an edge, and a
+  `Placed` message (sent only to browsers, so the protocol number stays)
+  tells the page which edge it sits on. In the same session a reconnecting
+  browser returns to that edge without asking.
 
 ## Proof of concept status
 
@@ -49,27 +73,53 @@ of their own, not handoff messages.
 
 ## Next steps for the real client
 
-1. **Protocol core for wasm.** A feature in `tileception-handoff` that builds
-   `wire`, `secure`, `picture` (and the video receiver) without `service.rs`
-   and `mdns-sd`, so the client runs the same SPAKE2, Noise and message code.
-2. **WebTransport listener in Tileception**, next to the TCP listener: QUIC on
-   a UDP port, the derived certificate rotated weekly (the POC server does
-   not rotate), one bidirectional stream carrying the existing frames. Expose
-   the port in Settings and the firewall notes.
-3. **Pairing for browser peers.** Instead of typing the machine's passphrase
-   into a web page, pair with a one-time code that the user approves on the
-   desktop; the client gets its own key, which the desktop can revoke.
-4. **Client application:** the chosen design (design/README.md), shared
-   windows from tiles and H.264, input (touch as trackpad or direct touch,
-   keyboard as evdev codes from `KeyboardEvent.code`), clipboard, files,
-   reconnect after the tab was suspended.
-5. **Decoder choice:** try hardware and software decoding on connect and keep
-   the quicker (on the test phone software was 17 ms faster).
+Steps 1 to 3 and 5 are done, step 4 mostly; the real client is in
+`crates/tileception-handoff-web` (see its README), the listener in
+`crates/tileception-handoff` (`bridge.rs`, `cert.rs`, `web.rs`).
+
+1. ~~**Protocol core for wasm.**~~ Done: `tileception-handoff` without default
+   features has no I/O (the handshake in `secure.rs` is sans-io) and builds
+   for wasm; `service` and `web` add the machine side.
+2. ~~**WebTransport listener in Tileception.**~~ Done: `bridge.rs` listens on
+   UDP beside the TCP listener and swaps in each week's certificate; one
+   bidirectional stream is bridged to a Unix socket that the service handles
+   like a TCP connection. The port is in Settings, the firewall note in
+   `docs/troubleshooting.md`.
+3. ~~**Pairing for browser peers.**~~ Done, see the decision above.
+4. **Client application.** Done: the page from designs 9 and 10, shared
+   windows from tiles and H.264, pointer and touch (trackpad or direct),
+   keys as evdev codes, wheel, typing through an on-screen keyboard, the
+   clipboard both ways (paste in the page, **Paste to machine**), reconnect
+   after a suspended tab with the windows resumed. Left:
+   - files (drag and drop either way);
+   - keyboard layouts other than US for typed text (`keys.js` `typed`);
+   - following the machine's light or dark theme;
+   - the switches the page shows but only stores: lower quality on slow
+     networks, sending keyboard shortcuts to the machine, the clipboard
+     directions;
+   - a window dragged over from an X client follows the pointer on arrival
+     as on machines (not checked yet);
+   - browsers need the handoff passphrase set on the machine although they
+     never use it, since handoff runs only with one;
+   - pairing: one flow for machines and browsers (see the decision above).
+   Tried in a headless Tileception with headless Chromium (pairing, linking,
+   windows, H.264, typing, close, reload and resume, forget). Not tried yet:
+   real tablets and phones, the on-screen keyboard, the clipboard, trackpad
+   mode.
+5. ~~**Decoder choice.**~~ Done: the page probes hardware and software
+   decoding, times both on the first frames and keeps the quicker (the
+   choice is kept per browser; Settings can force one).
 6. **Firefox:** offer the global IPv6 address where the machine has one;
-   watch Mozilla's Bug 2093779.
-7. **Release integration:** generate `hashes.js` (or compute the hashes in
-   wasm), build the client in the release workflow, and have the VPS follow
-   release tags, deploying only signed commits (`git verify-commit`).
+   watch Mozilla's Bug 2093779. The page already says so when Firefox fails
+   on a private address.
+7. **Release integration:** the hashes are computed in wasm now
+   (`certificateHashes`), so nothing is generated. The VPS builds the page
+   itself: the root `docker-compose.yml` builds
+   `crates/tileception-handoff-web/Dockerfile` from the checkout on each
+   `git pull; edwh setup up`, so no built files are in git and no CI job
+   publishes them (decided with the owner; see the crate's README). Left:
+   have the VPS follow release tags, deploying only signed commits
+   (`git verify-commit`).
 8. **Later, if needed:** a native Android shell (background connection,
    mDNS, clipboard on focus, notifications, low-latency Wi-Fi lock).
 
