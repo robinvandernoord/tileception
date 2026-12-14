@@ -1,0 +1,74 @@
+# Handoff in a browser: a proof of concept
+
+Not part of Tileception. This checks whether a browser client for handoff
+can work under these conditions:
+
+- the page is static files on a public HTTPS origin (`web.tileception.space`),
+  so it is a secure context and WebCodecs is available;
+- the browser connects straight to the Tileception machine on the LAN, with
+  no relay or tunnel;
+- the user installs nothing, changes no DNS, router or certificate settings,
+  and scans no QR code.
+
+The browser reaches the machine over WebTransport with
+`serverCertificateHashes`. The certificate is derived from a public seed and
+the current week on both sides (`src/cert.rs`), so the page knows its hash in
+advance (`public/hashes.js`, a table generated from the same code). The
+certificate authenticates nothing on purpose: in a real client the handoff
+passphrase handshake (SPAKE2 and Noise) runs inside the connection.
+
+The server sends H.264 of a synthetic moving picture from Tileception's own
+encoder (`tileception_handoff::video::codec`, the system's OpenH264), and the
+page decodes it with `VideoDecoder`. It also measures round trips and bulk
+throughput. The streams use a small format of their own, not handoff
+messages (see `src/main.rs`).
+
+## Running it
+
+On the Tileception machine, from this directory:
+
+```sh
+cargo plane build --release
+./target/release/handoff-web-poc serve          # UDP port 4433
+```
+
+The firewall must let UDP 4433 in. Then open the page on the other device,
+type the machine's LAN address, press Connect, then Start video. "Copy
+results" copies a summary to paste into the issue.
+
+For a quick local check, serve `public/` from `localhost` (a secure context
+too) and connect to `127.0.0.1`:
+
+```sh
+python3 -m http.server 8765 --bind 127.0.0.1 --directory public
+```
+
+## Hosting
+
+`public/` is the whole site: `index.html`, `app.js` and `hashes.js`, plain
+static files with no build step. `docker-compose.yml` serves it behind the
+caddy-docker-proxy on the `gateway` network, as `web.tileception.space`
+unless `HOSTINGDOMAIN` says otherwise:
+
+```sh
+ew -H <user>@<vps> remote.install-omgeving handoff-web -c robinvandernoord/tileception -b feature/handoff-web
+# then on the VPS:
+cd ~/handoff-web/poc/handoff-web && docker compose up -d
+git -C ~/handoff-web pull          # to update
+``` `hashes.js` covers about three years of
+weeks from when it was generated; regenerate it with
+`./target/release/handoff-web-poc hashes > public/hashes.js`.
+
+## Results so far
+
+| Browser | Connects | H.264 decodes | Notes |
+| --- | --- | --- | --- |
+| Chromium 152, Linux, page on localhost, server on the same machine | yes | yes, software | 1920x1080 at 60 fps: 58 to 60 fps shown, 8 Mbit/s for moving content and 1.6 Mbit/s for scrolling text, capture to screen median 16 ms (moving) and 7 ms (text), bulk 2.2 Gbit/s |
+
+Found on the way: Chromium refuses a pinned certificate without extensions
+(`CERTIFICATE_VERIFY_FAILED`), so the certificate carries a subjectAltName.
+
+Still to test, from `web.tileception.space` to a machine on the LAN: Chrome
+on Android, desktop Chrome, Firefox, and Safari on macOS and iPadOS 26.4 or
+later. For each: the local network prompt, whether the derived certificate is
+accepted, and whether H.264 decodes in hardware.

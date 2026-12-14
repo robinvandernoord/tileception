@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Handoff web test</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --fg: #1d1d1b; --muted: #6b6a64; --card: #ffffff; --line: #dedcd4;
+    --good: #1f7a3a; --bad: #b3261e; --warn: #8a5a00; --accent: #1f4fd1;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161614; --fg: #ecebe6; --muted: #9c9b94; --card: #20201d; --line: #33332f;
+      --good: #6cc785; --bad: #f08a80; --warn: #e0b45c; --accent: #8fb0ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.45 system-ui, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 20px 16px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0 0 10px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  p.lead { margin: 0 0 18px; color: var(--muted); }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin: 0 0 14px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+  label { display: flex; flex-direction: column; gap: 3px; font-size: 13px; color: var(--muted); }
+  input, select, button { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 7px 10px; }
+  input#host { width: 16em; }
+  input#port { width: 6em; }
+  button { cursor: pointer; background: var(--accent); color: #fff; border-color: transparent; }
+  button.plain { background: var(--bg); color: var(--fg); border-color: var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  td { padding: 4px 8px 4px 0; vertical-align: top; border-bottom: 1px solid var(--line); }
+  td:first-child { color: var(--muted); width: 40%; }
+  tr:last-child td { border-bottom: 0; }
+  .good { color: var(--good); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+  canvas { display: block; max-width: 100%; height: auto; background: #000; border-radius: 6px; margin-top: 10px; }
+  pre { white-space: pre-wrap; word-break: break-word; font-size: 12.5px; margin: 10px 0 0; max-height: 18em; overflow: auto; }
+  code { font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Handoff web test</h1>
+  <p class="lead">Checks whether this browser can reach a Tileception machine on the local network over
+    WebTransport and decode its H.264. Run <code>handoff-web-poc serve</code> on that machine, type its
+    address, and press Connect.</p>
+
+  <section>
+    <h2>This browser</h2>
+    <table id="browser"></table>
+  </section>
+
+  <section>
+    <h2>Connect</h2>
+    <div class="row">
+      <label>Machine address <input id="host" placeholder="192.168.1.20" autocomplete="off" spellcheck="false"></label>
+      <label>Port <input id="port" value="4433" inputmode="numeric"></label>
+      <button id="connect">Connect</button>
+      <button id="disconnect" class="plain" disabled>Disconnect</button>
+    </div>
+    <table id="link" style="margin-top:10px"></table>
+  </section>
+
+  <section>
+    <h2>Video</h2>
+    <div class="row">
+      <label>Size
+        <select id="size">
+          <option value="1280x720">1280 x 720</option>
+          <option value="1920x1080" selected>1920 x 1080</option>
+          <option value="2560x1600">2560 x 1600</option>
+        </select>
+      </label>
+      <label>Frames a second
+        <select id="rate"><option>30</option><option selected>60</option></select>
+      </label>
+      <label>Content
+        <select id="content"><option value="0">Everything moves</option><option value="1">Scrolling text</option></select>
+      </label>
+      <label>Decoder
+        <select id="acceleration">
+          <option value="no-preference">No preference</option>
+          <option value="prefer-hardware">Prefer hardware</option>
+          <option value="prefer-software">Prefer software</option>
+        </select>
+      </label>
+      <button id="start" disabled>Start video</button>
+      <button id="stop" class="plain" disabled>Stop</button>
+      <button id="bulk" class="plain" disabled>Measure throughput</button>
+    </div>
+    <table id="video" style="margin-top:10px"></table>
+    <canvas id="picture" width="640" height="360"></canvas>
+  </section>
+
+  <section>
+    <h2>Results</h2>
+    <div class="row">
+      <button id="copy" class="plain">Copy results</button>
+    </div>
+    <pre id="results"></pre>
+  </section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

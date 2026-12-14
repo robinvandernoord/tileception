@@ -1,0 +1,22 @@
+# Serves public/ for testing the browser client, behind the caddy-docker-proxy
+# on the `gateway` network. Only static files: nothing here runs code for the
+# page, and the checkout is mounted read-only.
+services:
+  handoff-web:
+    image: caddy:2-alpine
+    command: caddy file-server --root /srv --listen :80
+    restart: unless-stopped
+    volumes:
+      - ./public:/srv:ro
+    networks:
+      - gateway
+    labels:
+      caddy: ${HOSTINGDOMAIN:-web.tileception.space}
+      caddy.reverse_proxy: "{{upstreams 80}}"
+      # Devices check for a changed file on every load, so a pull shows up
+      # without clearing caches.
+      caddy.header.Cache-Control: "no-cache"
+
+networks:
+  gateway:
+    external: true

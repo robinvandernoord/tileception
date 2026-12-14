@@ -1,0 +1,24 @@
+# A proof of concept for a browser handoff client, not part of Tileception:
+# it checks whether a page served from a public HTTPS origin can reach a
+# machine on the LAN over WebTransport, pinned to a certificate both sides
+# derive on their own, and decode H.264 from Tileception's encoder with
+# WebCodecs. It has its own workspace so that its QUIC dependencies never
+# reach the shipped binary.
+[package]
+name = "handoff-web-poc"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+sha2 = "0.10"
+tileception-handoff = { path = "../../crates/tileception-handoff" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
+wtransport = { version = "0.7", default-features = false, features = ["ring"] }
+
+[profile.release]
+debug = false
