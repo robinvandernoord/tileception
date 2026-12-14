@@ -110,7 +110,8 @@ Chosen, on advice from Fable 5.2 and Astra 6.3 (asked independently):
   days).
 - **The certificate is derived on both sides** (Fable's idea), so no QR code or
   fingerprint is exchanged: key from a public seed, dates and serial from the
-  week, deterministic ECDSA (RFC 6979). See `src/cert.rs`. It authenticates
+  week, deterministic ECDSA (RFC 6979). See
+  `crates/tileception-handoff/src/cert.rs`. It authenticates
   nothing on purpose; the SPAKE2 and Noise handshake inside does.
 - Fallback for browsers without certificate hashes: signalling-free WebRTC
   ("WebRTC Direct", as libp2p does). Not needed so far.
@@ -143,8 +144,10 @@ likely Wi-Fi power saving, which only a native app can switch off
 
 Firefox desktop rejects the connection from `web.tileception.space` to a
 private address within milliseconds, without a prompt, even when the site's
-local network permission is granted. The tools are in
-[firefox-test/](firefox-test/README.md).
+local network permission is granted. The tools that showed it (a test page
+and a headless Firefox runner against the proof of concept's server) were
+removed with that server; they are in the git history under
+`poc/handoff-web/firefox-test/`.
 
 | Page counted as | Settings | 127.0.0.1 | 192.168.x.x |
 | --- | --- | --- | --- |
@@ -190,7 +193,8 @@ from the internet), or by setting `network.lna.defer_https_check` to false.
   limit"), so `web.tileception.space` runs on the owner's VPS behind
   caddy-docker-proxy, installed with `ew remote.install-omgeving`
   (`docker-compose.yml`). The VPS serves a git checkout; it pulls, nothing is
-  uploaded. The main site stays on OVH for now.
+  uploaded. The main site moved there later too (the root
+  `docker-compose.yml`).
 - Browsers cannot verify a signature on the page they load, so whoever
   controls `web.tileception.space` could serve JavaScript that reads the
   passphrase and the screen. Ideas that only partly help: subresource

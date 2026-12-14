@@ -26,8 +26,9 @@ in [README.md](README.md), the design work in [design/](design/README.md).
   with `ew remote.install-omgeving`); the
   VPS pulls, nothing is uploaded. Manual pull for now; an edwh-based setup
   was being built for this and should be used once it is ready. The same
-  compose file serves tileception.space (`website/Dockerfile`), so the main
-  site can move from OVH to the VPS.
+  compose file serves tileception.space (`website/Dockerfile`); the OVH
+  deploy is gone on this branch, so DNS for `tileception.space` and `www`
+  must point at the VPS when it is merged.
 - **Versions:** the site serves the client of the latest release, and the VPS
   follows release tags, so the client changes when a release is published.
   A mismatch shows the existing "different version" notice. No versioned
@@ -53,10 +54,10 @@ in [README.md](README.md), the design work in [design/](design/README.md).
   has an id and key of its own, kept per port in
   `~/.local/state/tileception/handoff-browsers-<port>` and removed with
   `tileception msg handoff forget`. One pairing at a time, two minutes each.
-  **To rethink** (owner, after trying it): browsers pair with a code while
-  machines share a passphrase, which feels inconsistent. The code stays
-  for now; how machines pair (the normal handoff flow) is to be redesigned
-  so both work the same way.
+  **Kept as it is** (owner, after weighing a redesign): machines pair by
+  the shared passphrase, browsers by a code. They are different situations:
+  machines are your own devices that find each other on the network, while
+  a browser is a web page that should never hold the passphrase.
 - **The machine places the browser.** A browser says it is arranged as soon
   as it connects; the machine's user drags its card to an edge, and a
   `Placed` message (sent only to browsers, so the protocol number stays)
@@ -68,8 +69,9 @@ in [README.md](README.md), the design work in [design/](design/README.md).
 Done and measured (README.md): the derived certificate, WebTransport from
 the public page to a LAN machine, H.264 from Tileception's encoder decoded
 with WebCodecs at 1080p60, round trips and throughput, on Linux Chrome and
-an Android 17 phone. The server and page in this folder use a small format
-of their own, not handoff messages.
+an Android 17 phone. Its server and page used a small format of their own,
+not handoff messages, and were removed once the real client existed (see
+README.md).
 
 ## Next steps for the real client
 
@@ -100,12 +102,18 @@ Steps 1 to 3 and 5 are done, step 4 mostly; the real client is in
    - a window dragged over from an X client follows the pointer on arrival
      as on machines (not checked yet);
    - browsers need the handoff passphrase set on the machine although they
-     never use it, since handoff runs only with one;
-   - pairing: one flow for machines and browsers (see the decision above).
+     never use it, since handoff runs only with one.
    Tried in a headless Tileception with headless Chromium (pairing, linking,
-   windows, H.264, typing, close, reload and resume, forget). Not tried yet:
-   real tablets and phones, the on-screen keyboard, the clipboard, trackpad
-   mode.
+   windows, H.264, typing, close, reload and resume, forget) and by the
+   owner on a laptop and an Android phone (pairing, windows, typing, the
+   clipboard both ways once paste keys let the browser paste first).
+   After the phone test, touch became gestures (direct touch, now the
+   default: tap clicks, drag scrolls, hold and drag selects, two fingers
+   right-click; trackpad: a finger moves the pointer, tap and hold drags),
+   a keyboard button sits across from the gear on touch screens, and the
+   windows slide up so the place being typed into stays above the
+   on-screen keyboard. These were tried in headless Chromium with phone
+   emulation (the keyboard's size simulated), not yet on the phone.
 5. ~~**Decoder choice.**~~ Done: the page probes hardware and software
    decoding, times both on the first frames and keeps the quicker (the
    choice is kept per browser; Settings can force one).
@@ -123,14 +131,132 @@ Steps 1 to 3 and 5 are done, step 4 mostly; the real client is in
 8. **Later, if needed:** a native Android shell (background connection,
    mDNS, clipboard on focus, notifications, low-latency Wi-Fi lock).
 
+## Mirror mode (investigated, December 2026)
+
+The request: besides today's "extend" mode (the device sits beside the
+machine and receives shared windows), a "mirror" mode that shows the
+machine's whole screen on the device and controls it from there, for
+example from a phone on the sofa or, over Tailscale, from elsewhere.
+Wanted from day 1 if it is doable.
+
+**It is doable, mostly from parts that exist.** What each half needs:
+
+- **The picture.** `mirroring.rs` already draws a screen's whole frame,
+  pointer, bar and lock screen included, into a texture every frame, for a
+  projector mirroring a screen. `handoff/stream.rs` already turns a
+  texture into pictures for another machine: it reads back what changed,
+  sends it as LZ4 tiles, finds the part that plays video and sends that as
+  H.264, and waits for each picture to arrive before the next (so a slow
+  network lowers the rate). A mirrored screen is one more source for that
+  stream, shown in the browser like a window that fills the page.
+  Pictures are limited to 16384 pixels a side, far above a screen.
+- **Input.** Input from another machine is already used as local input
+  (`handoff/forward.rs`: `remote_motion`, `remote_button`, `remote_key`,
+  `remote_scroll`), with the browser's keys as evdev codes and its own
+  keymap. What is missing is placing the pointer at a point of the screen
+  (today it enters at an edge and then moves relatively): one new message,
+  sent only to and from browsers like `Placed`.
+- **The page.** The windows' view already draws pictures, H.264 and the
+  pointer; mirror adds zooming and panning (a 2560x1440 screen on a phone is
+  unreadable without pinch-to-zoom), and touch that drives the machine's
+  pointer at the finger, as the direct touch mode now does for windows.
+
+**What is new, or harder than extend mode:**
+
+- **Bandwidth.** In extend mode only a window's damage travels; a mirrored
+  screen changes in bigger areas (scrolling a page, switching
+  workspaces). Tiles alone are too slow for that over Wi-Fi, so a mirrored
+  screen should go as H.264 whenever much of it changes, not only for
+  areas that play video. The encoder handled 1080p60 in the proof of
+  concept; a larger screen may need a lower rate or a scaled-down picture.
+- **Which screen.** A machine with several screens mirrors one at a time,
+  chosen in the page (the one the pointer is on to start with).
+- **Consent and visibility.** Mirror shows everything and controls
+  everything, including what was never shared. The machine has to show
+  that it is being watched for as long as it is (a mark in the bar, like
+  screen sharing), and the user must be able to end it from the machine.
+- **Remote use.** From elsewhere (Tailscale), nobody may be at the machine
+  to approve anything, and the screen may be locked: mirror shows the lock
+  screen and unlocking works by typing. Browsers already treat Tailscale
+  addresses as private, as LAN addresses.
+
+**Rough size:** the machine side (screen as a stream source, H.264 for
+large changes, absolute pointer, the watched mark and ending it) is about
+as much as the browser listener was; the page side (a mirror view with zoom
+and pan, picking a screen) is smaller than the windows' view was.
+
+**Decided by the owner:**
+
+1. Any paired browser may mirror; nothing has to be approved on the
+   machine each time, so it also works from elsewhere.
+2. Which mode a browser starts in (extend or mirror) is picked on the
+   machine in the pairing prompt, the notification that shows the code,
+   and can be changed later in the settings.
+3. Machines mirror each other too, not only browsers. On a machine, the
+   other machine's screen opens as a window (tile it, resize it, make it
+   full screen); while it has focus, the pointer and keys go to the other
+   machine, as in a remote desktop viewer.
+
+4. A mirrored screen shows it the whole time: a mark in the bar naming who
+   watches ("Pixel 9 is watching"; clicking it opens a menu with Stop) and
+   a thin coloured border around the mirrored screen.
+
+Mirror mode is wanted from day 1, so it is part of this branch's work.
+
+**Status: built (December 2026).**
+How it turned out, where it differs from the investigation above:
+
+- The screen is one more shared window with a reserved id (`MIRROR`,
+  2^53 - 1), so the stream, tiles, video, absolute pointer (`WindowPointer`,
+  in picture pixels) and input need no new message. The only new message is
+  `Mirror { wanted }` between machines, sent only to machines with
+  `Features::MIRROR`; browsers switch through the pairing mode the machine
+  keeps for them. The protocol number stays 10.
+- The picture is the screen drawn into a `zoom::Frame` and scaled to the
+  size the viewer asks for (its area in device pixels, times its zoom),
+  never larger than the screen. A phone gets a small picture until it zooms
+  in. Large changes go through the existing video detection; H.264 for
+  every large change was not added.
+- The screen mirrored is the one in use when the mirror starts; picking a
+  screen in the page is not built.
+- Pairing prompt: the notification says "It will extend this screen" or "It
+  will show this screen", with **Mirror instead** / **Extend instead**. The
+  mode is stored per browser (`extend|mirror` in the browsers file; old
+  lines load as extend). Settings, Sharing has a button per peer; the page
+  has an Extend/Mirror switch; `handoff mode <name> mirror|extend`.
+- Machines: `handoff mirror|unmirror <name>` or **Show its screen** in
+  Settings opens the other screen as a letterboxed window; closing it stops.
+  Mirroring does not depend on the edge card.
+- Watched: the bar mark ("X is watching", "2 are watching") opens a
+  notification with Stop and Keep; a 2px red line runs inside the screen.
+  `handoff unwatch [name]` stops from a terminal. A browser stopped this way
+  is dismissed until `handoff retry`, and the page says the machine stopped
+  showing its screen.
+- Page: the screen fills the page, letterboxed; pinch or Ctrl+wheel zooms
+  (up to 6x) with two-finger pan, and the page asks for a sharper picture
+  after a zoom.
+
+Tried in two headless instances linked over localhost and a headless
+Chromium page (with phone emulation): mirroring both ways between machines,
+clicks and typing through the mirror, pairing as mirror from the prompt,
+pinch zoom with a sharper picture, the keyboard button, switching between
+extend and mirror from the page, from Settings and by command, reload and
+reconnect, Stop from the bar mark, `unwatch` and `retry`, and the lock
+screen (shown, input ignored until unlocked). Not tried on a real phone or
+over Wi-Fi.
+
 ## Ideas, not investigated yet
+
+- **Mark what screen sharing shares** (owner, not part of this work):
+  sharing a screen or a window through the portal (ext-image-copy-capture,
+  Ubuntu 26.04 and later) shows nothing today. The mirror mark and border
+  could show it too: a mark naming the program that captures, and the
+  border around the shared window or screen.
 
 - **Remote use over Tailscale.** When both the machine and the client device
   are on the same tailnet, the client could connect to the machine's
-  Tailscale address from anywhere, not only on the same network. That needs
-  a "mirror" mode (show the machine's whole screen and control it) next to
-  today's "extend" mode (the device sits beside the machine and receives
-  shared windows). Already known from the Firefox tests: browsers treat
+  Tailscale address from anywhere, not only on the same network. It needs
+  mirror mode (above). Already known from the Firefox tests: browsers treat
   Tailscale addresses (100.64.0.0/10) as private, like LAN addresses.
 
 A roadmap issue for this work has not been filed yet.

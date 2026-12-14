@@ -1,12 +1,14 @@
-# Handoff in a browser: a proof of concept
+# Handoff in a browser: research
 
-Not part of Tileception. The plan and decisions are in [PLAN.md](PLAN.md),
-the research and test findings in [FINDINGS.md](FINDINGS.md), the design
-mockups in [design/](design/README.md), and the Firefox test tools in
-[firefox-test/](firefox-test/README.md).
+What was learned before the browser client was built, kept while the work
+goes on. The client itself is `crates/tileception-handoff-web` (see its
+README); the machine's side is in `crates/tileception-handoff` (`bridge.rs`,
+`cert.rs`, `web.rs`). The plan and decisions are in [PLAN.md](PLAN.md), the
+research and test findings in [FINDINGS.md](FINDINGS.md), and the design
+mockups in [design/](design/README.md).
 
-This checks whether a browser client for handoff can work under these
-conditions:
+The proof of concept checked whether a browser client for handoff can work
+under these conditions:
 
 - the page is static files on a public HTTPS origin (`web.tileception.space`),
   so it is a secure context and WebCodecs is available;
@@ -15,58 +17,12 @@ conditions:
 - the user installs nothing, changes no DNS, router or certificate settings,
   and scans no QR code.
 
-The browser reaches the machine over WebTransport with
-`serverCertificateHashes`. The certificate is derived from a public seed and
-the current week on both sides (`src/cert.rs`), so the page knows its hash in
-advance (`public/hashes.js`, a table generated from the same code). The
-certificate authenticates nothing on purpose: in a real client the handoff
-passphrase handshake (SPAKE2 and Noise) runs inside the connection.
-
-The server sends H.264 of a synthetic moving picture from Tileception's own
-encoder (`tileception_handoff::video::codec`, the system's OpenH264), and the
-page decodes it with `VideoDecoder`. It also measures round trips and bulk
-throughput. The streams use a small format of their own, not handoff
-messages (see `src/main.rs`).
-
-## Running it
-
-On the Tileception machine, from this directory:
-
-```sh
-cargo plane build --release
-./target/release/handoff-web-poc serve          # UDP port 4433
-```
-
-The firewall must let UDP 4433 in. Then open the page on the other device,
-type the machine's LAN address (or open it as `#host=<address>`) and press
-Run tests. It checks the browser, connects, measures round trips, plays
-1920x1080 at 60 fps of moving content and of scrolling text (and once more
-in hardware and once in software, where the browser has both), and measures
-throughput. "Copy results" copies the outcome to paste into the issue.
-
-For a quick local check, serve `public/` from `localhost` (a secure context
-too) and connect to `127.0.0.1`:
-
-```sh
-python3 -m http.server 8765 --bind 127.0.0.1 --directory public
-```
-
-## Hosting
-
-`public/` is the whole site: `index.html`, `app.js` and `hashes.js`, plain
-static files with no build step. `docker-compose.yml` serves it behind the
-caddy-docker-proxy on the `gateway` network, as `web.tileception.space`
-unless `HOSTINGDOMAIN` says otherwise:
-
-```sh
-ew -H <user>@<vps> remote.install-omgeving handoff-web -c robinvandernoord/tileception -b feature/handoff-web
-# then on the VPS:
-cd ~/handoff-web/poc/handoff-web && docker compose up -d
-git -C ~/handoff-web pull          # to update
-```
-
-`hashes.js` covers about three years of weeks from when it was generated;
-regenerate it with `./target/release/handoff-web-poc hashes > public/hashes.js`.
+It had a small server of its own that sent H.264 of a synthetic moving
+picture from Tileception's encoder over WebTransport, with the derived
+certificate, and a page that decoded it with `VideoDecoder` and measured
+round trips and throughput. Both were removed once the real client existed;
+they are in the git history under `poc/handoff-web/` (`src/`, `public/`),
+together with the Firefox test tools (`firefox-test/`).
 
 ## Results so far
 
