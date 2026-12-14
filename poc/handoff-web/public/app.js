@@ -373,7 +373,9 @@ async function runSteps(host) {
     !("VideoDecoder" in window) && "WebCodecs",
   ].filter(Boolean);
   if (missing.length) {
-    browser.fail(`missing ${missing.join(", ")}`);
+    const firefoxOnAndroid = /Android/.test(navigator.userAgent) && /Firefox/.test(navigator.userAgent);
+    const advice = firefoxOnAndroid ? ". Firefox on Android has no WebCodecs: use Chrome, Vivaldi, Edge or another Chromium browser" : "";
+    browser.fail(`missing ${missing.join(", ")}${advice}`);
     return;
   }
   const hardware = await supported("prefer-hardware");

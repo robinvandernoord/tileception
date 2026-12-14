@@ -1,0 +1,1093 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tileception web</title>
+<meta name="description" content="Use your Tileception machine from this device.">
+<meta name="theme-color" content="#121212">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@900&family=Familjen+Grotesk:wght@400..700&display=swap">
+<style>
+/* Design option 3: De Stijl. The page is a tiling: every block is a tile,
+   the black between them is the rule. Settings recomposes the same tiles. */
+
+@font-face {
+  font-family: "Big Shoulders Display";
+  font-weight: 900;
+  font-display: swap;
+  src: url("../../../website/public/assets/fonts/big-shoulders-display-900.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Familjen Grotesk";
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("../../../website/public/assets/fonts/familjen-grotesk.woff2") format("woff2");
+}
+/* Only for the machine's terminal window, never for labels. */
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-weight: 500;
+  font-display: swap;
+  src: url("../../../website/public/assets/fonts/ibm-plex-mono-500.woff2") format("woff2");
+}
+
+:root {
+  /* De Stijl fields: fixed, they are the composition. */
+  --red: #d42a1e;
+  --yellow: #f4c22f;
+  --blue: #1d4fa2;
+  --ink: #121212;
+  --canvas: #f4f3ee;
+
+  /* Host theme tokens: interactive things use these. */
+  --accent: #1d4fa2;
+  --accent-end: var(--accent);
+  --on-accent: #f4f3ee;
+  --background: #121212;
+  --surface: #f4f3ee;
+  --text: #121212;
+  --muted: #57544c;
+  --border: #121212;
+  --radius: 0px;
+  --popup-radius: 0px;
+
+  --f-display: "Big Shoulders Display", "Arial Narrow", Impact, sans-serif;
+  --f-body: "Familjen Grotesk", "Helvetica Neue", Arial, sans-serif;
+  --rule: 12px;
+  --ease: cubic-bezier(.7, 0, .15, 1);
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  --background: #000;
+  --surface: #1c1c1a;
+  --text: #f4f3ee;
+  --muted: #b7b3a8;
+  --border: #f4f3ee;
+  --accent: #82a8f2;
+  --on-accent: #121212;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="auto"] {
+    --background: #000;
+    --surface: #1c1c1a;
+    --text: #f4f3ee;
+    --muted: #b7b3a8;
+    --border: #f4f3ee;
+    --accent: #82a8f2;
+    --on-accent: #121212;
+    color-scheme: dark;
+  }
+}
+
+* { box-sizing: border-box; }
+html { background: var(--background); -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--text);
+  font: 17px/1.45 var(--f-body);
+}
+h1, h2, h3, p { margin: 0; }
+button, input { font: inherit; color: inherit; }
+[hidden] { display: none !important; }
+.vh {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+}
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+.display {
+  font-family: var(--f-display);
+  font-weight: 900;
+  text-transform: uppercase;
+  line-height: .86;
+  letter-spacing: -.005em;
+}
+
+/* ---------- the composition ---------- */
+.grid {
+  display: grid;
+  gap: var(--rule);
+  padding: var(--rule);
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--background);
+}
+.tile {
+  min-width: 0;
+  background: var(--surface);
+  color: var(--text);
+  padding: clamp(18px, 3vw, 32px);
+  position: relative;
+}
+.f-red { background: var(--red); padding: 0; }
+.f-yel { background: var(--yellow); padding: 0; }
+.f-blue { background: var(--blue); padding: 0; }
+.t-brand { grid-area: brand; }
+.t-gear { grid-area: gear; padding: 0; }
+.t-form { grid-area: form; }
+.t-m1 { grid-area: m1; padding: 0; }
+.t-m2 { grid-area: m2; padding: 0; }
+.t-c1 { grid-area: c1; }
+.t-c2 { grid-area: c2; }
+.t-c3 { grid-area: c3; }
+.f-red { grid-area: red; }
+.f-yel { grid-area: yel; }
+.f-blue { grid-area: blue; }
+
+/* Phone first: one column with thin colour bands. */
+.grid {
+  --rule: 8px;
+  grid-template-columns: 1fr 1fr 64px;
+}
+.grid[data-view="home"] {
+  grid-template-rows: auto 14px auto auto auto 56px;
+  grid-template-areas:
+    "brand brand gear"
+    "red   red   red"
+    "m1    m1    m1"
+    "m2    m2    blue"
+    "form  form  form"
+    "yel   yel   yel";
+}
+.grid[data-view="home"] .t-c1,
+.grid[data-view="home"] .t-c2,
+.grid[data-view="home"] .t-c3 { display: none; }
+.grid[data-view="settings"] {
+  grid-template-rows: auto 14px repeat(6, auto) 56px;
+  grid-template-areas:
+    "brand brand gear"
+    "red   red   red"
+    "m1    m1    m1"
+    "form  form  form"
+    "m2    m2    m2"
+    "c1    c1    c1"
+    "c2    c2    c2"
+    "c3    c3    c3"
+    "yel   yel   blue";
+}
+
+@media (min-width: 760px) {
+  .grid { --rule: 12px; }
+  .grid[data-view="home"] {
+    grid-template-columns: 2fr 1.1fr .9fr 80px;
+    grid-template-rows: auto auto 1fr 80px;
+    grid-template-areas:
+      "brand brand red  gear"
+      "form  m1    m1   blue"
+      "form  m2    c1   blue"
+      "yel   yel   c1   blue";
+  }
+  .grid[data-view="home"] .t-c1 { display: block; }
+  .grid[data-view="settings"] {
+    grid-template-columns: 1fr 1fr 72px;
+    grid-template-rows: auto auto auto auto 64px;
+    grid-template-areas:
+      "brand brand gear"
+      "m1    form  red"
+      "m2    c1    red"
+      "c2    c3    blue"
+      "yel   yel   blue";
+  }
+}
+@media (min-width: 1180px) {
+  .grid[data-view="home"] { grid-template-columns: 2fr 1.1fr .9fr 96px; }
+  .grid[data-view="settings"] {
+    grid-template-columns: 1fr 1fr 1fr 96px;
+    grid-template-rows: auto auto auto 1fr;
+    grid-template-areas:
+      "brand brand yel  gear"
+      "m1    form  m2   red"
+      "c1    c2    c3   blue"
+      "c1    c2    c3   blue";
+  }
+}
+
+/* While tiles move, their contents wait. */
+.grid.moving .face { opacity: 0; }
+
+/* ---------- brand ---------- */
+.brand-home { display: flex; flex-direction: column; gap: 14px; }
+.wordmark {
+  display: flex; align-items: center; gap: .14em;
+  font-size: clamp(36px, 10.5vw, 150px);
+}
+.mark { width: .5em; height: .5em; flex: none; }
+.tagline { font-size: clamp(18px, 2vw, 22px); max-width: 40ch; }
+.brand-set { display: flex; flex-direction: column; gap: 6px; }
+.brand-set .small-mark {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-family: var(--f-display); font-weight: 900; font-size: 22px;
+  text-transform: uppercase;
+}
+.brand-set .small-mark svg { width: 18px; height: 18px; }
+.brand-set h1 { font-size: clamp(52px, 8vw, 110px); }
+.brand-set h1:focus { outline: none; }
+
+/* ---------- gear and back ---------- */
+.square-btn {
+  width: 100%; height: 100%;
+  min-height: 64px;
+  display: grid; place-items: center;
+  background: transparent; border: 0; cursor: pointer;
+  color: var(--text);
+  transition: background-color .15s;
+}
+.square-btn:hover { background: var(--yellow); color: var(--ink); }
+.square-btn:focus-visible { outline-offset: -6px; }
+.square-btn svg { width: 32px; height: 32px; }
+@media (min-width: 760px) {
+  .square-btn { min-height: 80px; }
+  .square-btn svg { width: 36px; height: 36px; }
+}
+
+/* ---------- machine tiles ---------- */
+.machine {
+  width: 100%; height: 100%;
+  min-height: 112px;
+  display: flex; flex-direction: column; justify-content: flex-end;
+  gap: 2px;
+  padding: clamp(16px, 2.6vw, 28px);
+  text-align: left;
+  background: var(--surface);
+  border: 0; cursor: pointer;
+  position: relative;
+  overflow: hidden;
+  transition: transform .12s;
+}
+/* A tile presses in, showing more of the rule around it, like the website. */
+.machine:hover { transform: scale(.97); }
+@media (min-width: 760px) { .machine { min-height: 132px; } }
+.machine:focus-visible { outline-offset: -7px; }
+.machine .sq {
+  position: absolute; top: clamp(16px, 2.6vw, 28px); right: clamp(16px, 2.6vw, 28px);
+  width: 18px; height: 18px; background: var(--accent);
+  transition: transform .15s;
+}
+.machine:hover .sq { transform: scale(1.35); }
+.machine .name { font-weight: 700; font-size: clamp(19px, 2vw, 24px); line-height: 1.15; padding-right: 26px; }
+.machine .addr { font-size: 16px; overflow-wrap: anywhere; }
+.machine .seen { font-size: 15px; color: var(--muted); }
+.machine .bar {
+  position: absolute; left: 0; bottom: 0; height: 6px; width: 0;
+  background: linear-gradient(90deg, var(--accent), var(--accent-end));
+}
+.machine[aria-busy="true"] .bar { animation: fill 1.4s var(--ease) infinite; }
+@keyframes fill { 0% { width: 0; } 70%, 100% { width: 100%; } }
+.empty-face { height: 100%; }
+
+/* ---------- forms ---------- */
+.t-form { display: flex; }
+.form-home { width: 100%; display: flex; flex-direction: column; gap: 20px; max-width: 34rem; }
+h2.display { font-size: clamp(34px, 3.4vw, 46px); }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.field label { font-weight: 600; }
+.field input {
+  min-height: 48px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 2px solid var(--border);
+  border-radius: var(--radius);
+  width: 100%;
+}
+.field input::placeholder { color: var(--muted); opacity: 1; }
+.field input:focus-visible { outline-offset: 1px; }
+.field input[aria-invalid="true"] { border-color: var(--red); border-width: 3px; }
+.field .err { color: var(--red); font-weight: 600; font-size: 15px; }
+:root[data-theme="dark"] .field .err { color: #ff8a80; }
+.row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.btn {
+  min-height: 48px; padding: 10px 22px;
+  border-radius: var(--radius);
+  font-weight: 700; cursor: pointer;
+  border: 2px solid var(--border);
+  background: transparent;
+}
+.btn.primary {
+  background: linear-gradient(90deg, var(--accent), var(--accent-end));
+  color: var(--on-accent);
+  border-color: transparent;
+  min-width: 9rem;
+}
+.btn.primary:hover { filter: brightness(1.08); }
+.btn.plain:hover { background: color-mix(in srgb, var(--text) 8%, transparent); }
+.btn.quiet { border-color: transparent; padding-inline: 12px; text-decoration: underline; text-underline-offset: 3px; }
+.btn.quiet:hover { background: color-mix(in srgb, var(--text) 8%, transparent); }
+.btn:disabled { cursor: not-allowed; opacity: 1; background: transparent; color: var(--muted); border: 2px dashed var(--muted); filter: none; }
+.hint {
+  display: flex; gap: 12px; align-items: flex-start;
+  font-size: 15px; color: var(--muted); max-width: 52ch;
+}
+.hint::before { content: ""; flex: none; width: 12px; height: 12px; margin-top: 5px; background: var(--blue); }
+
+/* Status: a framed block inside the form tile. */
+#status-slot:empty { display: none; }
+.status {
+  border: 3px solid var(--border);
+  border-radius: var(--popup-radius);
+  padding: 14px 16px 14px 14px;
+  display: flex; gap: 14px; align-items: flex-start;
+}
+.status::before { content: ""; flex: none; width: 16px; height: 16px; margin-top: 4px; background: var(--accent); }
+.status.error::before { background: var(--red); }
+.status.busy::before { animation: blink 1s steps(2, jump-none) infinite; }
+@keyframes blink { 50% { opacity: .2; } }
+.status p + p { margin-top: 4px; }
+.status strong { display: block; }
+.status .row { margin-top: 10px; }
+
+/* ---------- settings sections ---------- */
+.section { display: flex; flex-direction: column; gap: 18px; }
+.section > p.lede { color: var(--muted); font-size: 15px; }
+.help { font-size: 15px; color: var(--muted); max-width: 60ch; }
+.mlist { list-style: none; margin: 0; padding: 0; border-top: 2px solid var(--border); }
+.mlist li {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  padding: 10px 0; border-bottom: 2px solid var(--border);
+}
+.mlist .who { min-width: 0; }
+.mlist .who b { display: block; }
+.mlist .who span { font-size: 15px; color: var(--muted); overflow-wrap: anywhere; }
+
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+legend { font-weight: 600; padding: 0; margin-bottom: 8px; }
+.options { display: flex; flex-direction: column; border: 2px solid var(--border); border-radius: var(--radius); }
+.opt {
+  display: flex; align-items: center; gap: 12px;
+  min-height: 48px; padding: 8px 12px; cursor: pointer;
+}
+.opt + .opt { border-top: 2px solid var(--border); }
+.opt input {
+  appearance: none; -webkit-appearance: none; margin: 0; flex: none;
+  width: 20px; height: 20px; border: 2px solid var(--border); background: var(--surface);
+  display: grid; place-items: center;
+}
+.opt input::after { content: ""; width: 10px; height: 10px; background: transparent; }
+.opt input:checked { border-color: var(--accent); }
+.opt input:checked::after { background: var(--accent); }
+.opt:has(input:checked) { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.opt input:focus-visible { outline-offset: 2px; }
+
+.switch {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  min-height: 48px; cursor: pointer;
+}
+.switch input {
+  appearance: none; -webkit-appearance: none; margin: 0; flex: none; cursor: pointer;
+  width: 52px; height: 30px;
+  border: 2px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); position: relative;
+  transition: background-color .15s;
+}
+.switch input::after {
+  content: ""; position: absolute; top: 3px; left: 3px;
+  width: 20px; height: 20px; background: var(--text);
+  border-radius: calc(var(--radius) * .7);
+  transition: transform .15s var(--ease);
+}
+.switch input:checked { background: linear-gradient(90deg, var(--accent), var(--accent-end)); border-color: var(--accent); }
+.switch input:checked::after { transform: translateX(22px); background: var(--on-accent); }
+.group { display: flex; flex-direction: column; gap: 6px; }
+.actions { display: flex; flex-direction: column; gap: 10px; }
+.actions .btn { width: 100%; text-align: left; }
+.note { font-weight: 600; display: flex; gap: 10px; align-items: center; }
+.note::before { content: ""; width: 12px; height: 12px; background: var(--yellow); outline: 2px solid var(--border); flex: none; }
+
+/* ---------- connected: the machine's windows fill the screen ----------
+   The windows belong to the machine (graphite, purple guest border).
+   The client keeps only a thin black frame and one small block. */
+.desk {
+  /* The machine's theme, sent by the machine; URL parameters stand in. */
+  --w-bg: var(--mt-background, #131418);
+  --w-surface: var(--mt-surface, #1f2127);
+  --w-bar: color-mix(in srgb, var(--w-surface) 82%, #000);
+  --w-text: var(--mt-text, #e3e3e8);
+  --w-muted: var(--mt-muted, #8e919b);
+  --w-line: var(--mt-border, #34373f);
+  --w-accent: var(--mt-accent, #8ab4f8);
+  --w-radius: var(--mt-radius, 6px);
+  --guest: #a78bfa;
+  position: fixed; inset: 0;
+  background: var(--ink);
+  padding: 6px;
+  padding: max(6px, env(safe-area-inset-top)) max(6px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-left));
+}
+.desk:focus { outline: none; }
+.screen {
+  height: 100%;
+  background: var(--w-bg);
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 8px; padding: 8px;
+  overflow: hidden;
+}
+@media (max-width: 640px) {
+  .screen { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
+}
+.win {
+  min-width: 0; min-height: 0;
+  display: flex; flex-direction: column;
+  background: var(--w-surface); color: var(--w-text);
+  border: 1px solid var(--guest);
+  border-radius: var(--w-radius);
+  overflow: hidden;
+  font: 14px/1.45 var(--f-body);
+}
+.wbar {
+  flex: none; height: 30px;
+  display: flex; align-items: center; gap: 8px;
+  padding: 0 10px;
+  background: var(--w-bar);
+  border-bottom: 1px solid var(--w-line);
+  font-size: 13px; color: var(--w-muted);
+  white-space: nowrap; overflow: hidden;
+}
+.wbar b { color: var(--w-text); font-weight: 600; }
+.wbar .wx { margin-left: auto; width: 10px; height: 10px; flex: none; }
+.term {
+  margin: 0; padding: 12px 14px; flex: 1; overflow: hidden;
+  font: 500 13px/1.55 "IBM Plex Mono", ui-monospace, "DejaVu Sans Mono", monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.term .p { color: var(--w-accent); }
+.term .m { color: var(--w-muted); }
+.term .ok { color: #8fd19e; }
+.term .cur { display: inline-block; width: .6em; height: 1.1em; vertical-align: -.2em; background: var(--w-text); }
+.files { flex: 1; display: flex; min-height: 0; }
+.places {
+  flex: none; width: 150px; padding: 10px 8px;
+  border-right: 1px solid var(--w-line);
+  display: flex; flex-direction: column; gap: 2px; color: var(--w-muted);
+}
+.places span { padding: 5px 8px; border-radius: calc(var(--w-radius) * .6); }
+.places .on { background: color-mix(in srgb, var(--w-accent) 22%, transparent); color: var(--w-text); }
+.icons {
+  flex: 1; padding: 14px; display: grid; align-content: start;
+  grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 14px 8px;
+}
+.icons figure { margin: 0; display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; font-size: 13px; overflow-wrap: anywhere; }
+.icons svg { width: 44px; height: 38px; }
+@media (max-width: 640px) { .places { display: none; } }
+
+/* The client's one block: a small De Stijl corner, quiet until wanted. */
+.corner {
+  position: fixed; z-index: 5;
+  right: max(14px, calc(env(safe-area-inset-right) + 8px));
+  bottom: max(14px, calc(env(safe-area-inset-bottom) + 8px));
+  width: 48px; height: 48px; padding: 0;
+  border: 3px solid var(--ink); outline: 1px solid rgba(244, 243, 238, .55);
+  background: var(--ink);
+  display: grid; grid-template-columns: 1.4fr 1fr; grid-template-rows: 1fr 1fr; gap: 3px;
+  cursor: pointer;
+  opacity: .38;
+  transition: opacity .15s, transform .15s;
+}
+.corner i { display: block; background: var(--red); grid-row: span 2; }
+.corner i + i { background: var(--yellow); grid-row: auto; }
+.corner i + i + i { background: var(--blue); }
+.corner:hover, .corner:focus-visible, .corner[aria-expanded="true"] { opacity: 1; }
+.corner:hover { transform: scale(1.06); }
+.corner:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+
+.qmenu {
+  position: fixed; z-index: 6;
+  right: max(14px, calc(env(safe-area-inset-right) + 8px));
+  bottom: calc(max(14px, calc(env(safe-area-inset-bottom) + 8px)) + 62px);
+  width: min(300px, calc(100vw - 28px));
+  background: var(--surface); color: var(--text);
+  border: 3px solid var(--ink);
+  border-radius: var(--popup-radius);
+  box-shadow: -8px 8px 0 var(--yellow);
+  transform-origin: 100% 100%;
+  animation: pop .16s var(--ease);
+}
+@keyframes pop { from { transform: scale(.92); opacity: 0; } }
+.qstatus {
+  display: flex; align-items: center; gap: 10px;
+  padding: 12px 14px; border-bottom: 3px solid var(--ink);
+  font-size: 15px;
+}
+.qstatus::before { content: ""; width: 12px; height: 12px; flex: none; background: var(--accent); }
+.qstatus b { font-weight: 700; }
+.qbtn {
+  display: flex; align-items: center; gap: 12px;
+  width: 100%; min-height: 48px; padding: 8px 14px;
+  background: transparent; border: 0; text-align: left; font-weight: 600; cursor: pointer;
+}
+.qbtn + .qbtn { border-top: 1px solid color-mix(in srgb, var(--text) 18%, transparent); }
+.qbtn:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.qbtn:focus-visible { outline-offset: -4px; }
+.qbtn svg { width: 20px; height: 20px; flex: none; }
+.qbtn.warn { color: #b3241a; }
+:root[data-theme="dark"] .qbtn.warn { color: #ff8a80; }
+.qset { border-top: 3px solid var(--ink); }
+
+.toast {
+  position: fixed; z-index: 7;
+  left: max(14px, calc(env(safe-area-inset-left) + 8px));
+  bottom: max(14px, calc(env(safe-area-inset-bottom) + 8px));
+  max-width: min(420px, calc(100vw - 100px));
+  background: var(--surface); color: var(--text);
+  border: 3px solid var(--ink); border-radius: var(--popup-radius);
+  padding: 10px 14px; font-size: 15px;
+}
+.kbd-sink { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; font-size: 16px; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+  .machine:hover { transform: none; }
+}
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="mark" viewBox="0 0 32 32"><rect width="32" height="32" fill="#121212"/><rect x="2" y="2" width="15" height="28" fill="#d42a1e"/><rect x="19" y="2" width="11" height="12" fill="#f4f3ee"/><rect x="19" y="16" width="5" height="5" fill="#f4c22f"/><rect x="19" y="23" width="5" height="7" fill="#f4f3ee"/><rect x="26" y="16" width="4" height="14" fill="#1d4fa2"/></symbol>
+</svg>
+
+<main class="grid" id="grid" data-view="home">
+
+  <div class="tile t-brand">
+    <header class="face brand-home" data-face="home">
+      <h1 class="display wordmark"><svg class="mark" aria-hidden="true"><use href="#mark"/></svg>Tileception</h1>
+      <p class="tagline">Use your Tileception machine from this device.</p>
+    </header>
+    <header class="face brand-set" data-face="settings" hidden>
+      <span class="small-mark"><svg aria-hidden="true"><use href="#mark"/></svg>Tileception</span>
+      <h1 class="display" id="settings-title" tabindex="-1">Settings</h1>
+    </header>
+  </div>
+
+  <div class="tile t-gear">
+    <div class="face" data-face="home" style="height:100%">
+      <button class="square-btn" id="open-settings" type="button" aria-label="Settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor">
+          <circle cx="12" cy="12" r="8.6" stroke-width="3.4" stroke-dasharray="3.38 3.38"/>
+          <circle cx="12" cy="12" r="6.4" stroke-width="3"/>
+        </svg>
+      </button>
+    </div>
+    <div class="face" data-face="settings" hidden style="height:100%">
+      <button class="square-btn" id="close-settings" type="button" aria-label="Close settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="square">
+          <path d="M5 5l14 14M19 5L5 19"/>
+        </svg>
+      </button>
+    </div>
+  </div>
+
+  <div class="tile f-red" aria-hidden="true"></div>
+
+  <!-- Machine one: a remembered machine on home, Machines in settings. -->
+  <div class="tile t-m1">
+    <div class="face empty-face" data-face="home">
+      <h2 class="vh">Your machines</h2>
+      <button class="machine" type="button" data-machine="desktop">
+        <span class="sq" aria-hidden="true"></span>
+        <span class="name">Robin's desktop</span>
+        <span class="addr">192.168.178.69</span>
+        <span class="seen">Connected today</span>
+        <span class="bar" aria-hidden="true"></span>
+      </button>
+    </div>
+    <section class="face section" data-face="settings" hidden aria-labelledby="h-machines" style="padding:clamp(18px,3vw,32px)">
+      <h2 class="display" id="h-machines">Machines</h2>
+      <ul class="mlist" id="mlist">
+        <li data-machine="desktop"><span class="who"><b>Robin's desktop</b><span>192.168.178.69</span></span><button class="btn quiet" type="button" data-forget="desktop" aria-label="Forget Robin's desktop">Forget</button></li>
+        <li data-machine="studio"><span class="who"><b>Studio laptop</b><span>studio.local</span></span><button class="btn quiet" type="button" data-forget="studio" aria-label="Forget Studio laptop">Forget</button></li>
+      </ul>
+      <p class="help" id="mlist-empty" hidden>No machines yet. Connect to one and it is kept here.</p>
+    </section>
+  </div>
+
+  <!-- Machine two: home tile, Input in settings. -->
+  <div class="tile t-m2">
+    <div class="face empty-face" data-face="home">
+      <button class="machine" type="button" data-machine="studio">
+        <span class="sq" aria-hidden="true"></span>
+        <span class="name">Studio laptop</span>
+        <span class="addr">studio.local</span>
+        <span class="seen">Last week</span>
+        <span class="bar" aria-hidden="true"></span>
+      </button>
+    </div>
+    <section class="face section" data-face="settings" hidden aria-labelledby="h-input" style="padding:clamp(18px,3vw,32px)">
+      <h2 class="display" id="h-input">Input</h2>
+      <fieldset>
+        <legend>Touch works as</legend>
+        <div class="options">
+          <label class="opt"><input type="radio" name="touch" value="trackpad" checked> Trackpad</label>
+          <label class="opt"><input type="radio" name="touch" value="direct"> Direct touch</label>
+        </div>
+      </fieldset>
+      <div class="group">
+        <label class="switch"><span>Send keyboard shortcuts to the machine</span><input type="checkbox" role="switch" checked aria-describedby="help-keys"></label>
+        <p class="help" id="help-keys">Shortcuts such as Ctrl+W go to Tileception instead of closing this tab, while in full screen.</p>
+      </div>
+    </section>
+  </div>
+
+  <!-- The form tile: connect on home, Video in settings. -->
+  <div class="tile t-form">
+    <form class="face form-home" data-face="home" id="connect" novalidate>
+      <div id="status-slot" aria-live="polite"></div>
+      <h2 class="display">Add a machine</h2>
+      <div class="field">
+        <label for="addr">Address</label>
+        <input id="addr" name="addr" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="192.168.1.20 or name.local" aria-describedby="addr-err">
+        <span class="err" id="addr-err" hidden>Enter the address of your machine.</span>
+      </div>
+      <div class="field">
+        <label for="pass">Passphrase</label>
+        <input id="pass" name="pass" type="password" autocomplete="current-password">
+      </div>
+      <div class="row">
+        <button class="btn primary" type="submit" id="connect-btn">Connect</button>
+      </div>
+      <p class="hint">Your browser asks once to allow access to devices on your local network. Allow it, or the connection is blocked.</p>
+    </form>
+    <section class="face section" data-face="settings" hidden aria-labelledby="h-video">
+      <h2 class="display" id="h-video">Video</h2>
+      <fieldset aria-describedby="help-decoder">
+        <legend>Decoder</legend>
+        <div class="options">
+          <label class="opt"><input type="radio" name="decoder" value="auto" checked> Automatic (recommended)</label>
+          <label class="opt"><input type="radio" name="decoder" value="hw"> Hardware</label>
+          <label class="opt"><input type="radio" name="decoder" value="sw"> Software</label>
+        </div>
+      </fieldset>
+      <p class="help" id="help-decoder">Automatic tries both when you connect and keeps the quicker one. Software can show frames sooner but uses more battery.</p>
+      <label class="switch"><span>Lower quality on slow networks</span><input type="checkbox" role="switch" checked></label>
+    </section>
+  </div>
+
+  <div class="tile t-c1">
+    <div class="face" data-face="home"></div>
+    <section class="face section" data-face="settings" hidden aria-labelledby="h-clip">
+      <h2 class="display" id="h-clip">Clipboard</h2>
+      <label class="switch"><span>Send what you copy here to the machine</span><input type="checkbox" role="switch" checked></label>
+      <label class="switch"><span>Copy from the machine to this device</span><input type="checkbox" role="switch" checked></label>
+    </section>
+  </div>
+
+  <div class="tile t-c2">
+    <div class="face" data-face="home"></div>
+    <section class="face section" data-face="settings" hidden aria-labelledby="h-look">
+      <h2 class="display" id="h-look">Appearance</h2>
+      <div class="group">
+        <label class="switch"><span>Follow the machine's theme</span><input type="checkbox" role="switch" id="follow" checked aria-describedby="help-follow" aria-controls="theme-pick"></label>
+        <p class="help" id="help-follow">Uses the colours of the machine you connect to.</p>
+      </div>
+      <fieldset id="theme-pick" hidden>
+        <legend>Use</legend>
+        <div class="options">
+          <label class="opt"><input type="radio" name="theme" value="light" checked> Light</label>
+          <label class="opt"><input type="radio" name="theme" value="dark"> Dark</label>
+          <label class="opt"><input type="radio" name="theme" value="auto"> Match this device</label>
+        </div>
+      </fieldset>
+    </section>
+  </div>
+
+  <div class="tile t-c3">
+    <div class="face" data-face="home"></div>
+    <section class="face section" data-face="settings" hidden aria-labelledby="h-act">
+      <h2 class="display" id="h-act">Actions</h2>
+      <p class="note" id="act-note">Connect to a machine first</p>
+      <div class="actions">
+        <button class="btn plain" type="button" disabled aria-describedby="act-note" data-act="fullscreen">Full screen</button>
+        <button class="btn plain" type="button" disabled aria-describedby="act-note" data-act="paste">Paste to machine</button>
+        <button class="btn plain" type="button" disabled aria-describedby="act-note" data-act="disconnect">Disconnect</button>
+      </div>
+    </section>
+  </div>
+
+  <div class="tile f-yel" aria-hidden="true"></div>
+  <div class="tile f-blue" aria-hidden="true"></div>
+</main>
+
+<!-- Connected: the machine's shared windows, with the client's corner block. -->
+<div class="desk" id="desk" hidden tabindex="-1">
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="folder" viewBox="0 0 44 38"><path d="M2 6a3 3 0 0 1 3-3h11l4 4h19a3 3 0 0 1 3 3v23a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3z" fill="#7c8cff"/><path d="M2 12h40v21a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3z" fill="#99a6ff"/></symbol>
+    <symbol id="doc" viewBox="0 0 44 38"><path d="M11 1h16l8 8v27a1 1 0 0 1-1 1H11a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1z" fill="#e3e3e8"/><path d="M27 1v8h8" fill="#b9bac2"/><path d="M14 16h16M14 21h16M14 26h11" stroke="#8e919b" stroke-width="2"/></symbol>
+    <symbol id="pic" viewBox="0 0 44 38"><rect x="4" y="4" width="36" height="30" rx="2" fill="#e3e3e8"/><path d="M8 30l9-11 7 8 5-5 7 8z" fill="#4c8f6a"/><circle cx="30" cy="12" r="3.5" fill="#f4c22f"/></symbol>
+  </svg>
+  <section class="screen" aria-label="Windows shared from Robin's desktop">
+    <div class="win">
+      <div class="wbar"><b>Terminal</b><span>~/werk/tileception</span>
+        <svg class="wx" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="1.5"/></svg></div>
+<pre class="term"><span class="p">robin@desktop</span> <span class="m">~/werk/tileception</span> $ cargo plane check --workspace
+<span class="m">   Syncing   project to codespace</span>
+    Checking tileception-core v0.9.0
+    Checking tileception-handoff v0.9.0
+    Checking tileception v0.9.0
+<span class="ok">    Finished</span> dev profile in 4.21s
+<span class="p">robin@desktop</span> <span class="m">~/werk/tileception</span> $ git status --short
+ M poc/handoff-web/public/app.js
+<span class="p">robin@desktop</span> <span class="m">~/werk/tileception</span> $ <span class="cur"></span></pre>
+    </div>
+    <div class="win">
+      <div class="wbar"><b>Files</b><span>werk</span>
+        <svg class="wx" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="1.5"/></svg></div>
+      <div class="files">
+        <div class="places"><span>Home</span><span>Documents</span><span>Pictures</span><span class="on">werk</span><span>Downloads</span></div>
+        <div class="icons">
+          <figure><svg aria-hidden="true"><use href="#folder"/></svg><figcaption>tileception</figcaption></figure>
+          <figure><svg aria-hidden="true"><use href="#folder"/></svg><figcaption>cargo-plane</figcaption></figure>
+          <figure><svg aria-hidden="true"><use href="#folder"/></svg><figcaption>website</figcaption></figure>
+          <figure><svg aria-hidden="true"><use href="#doc"/></svg><figcaption>notes.md</figcaption></figure>
+          <figure><svg aria-hidden="true"><use href="#pic"/></svg><figcaption>desk.png</figcaption></figure>
+          <figure><svg aria-hidden="true"><use href="#doc"/></svg><figcaption>handoff.md</figcaption></figure>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <button class="corner" id="corner" type="button" aria-label="Actions and settings" aria-expanded="false" aria-controls="qmenu"><i></i><i></i><i></i></button>
+
+  <div class="qmenu" id="qmenu" role="dialog" aria-label="Actions" hidden>
+    <p class="qstatus" id="q-status"><span><b>Robin's desktop</b>, 23 ms</span></p>
+    <button class="qbtn" type="button" data-act="fullscreen">
+      <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 7V2h5M13 2h5v5M18 13v5h-5M7 18H2v-5"/></svg><span>Full screen</span></button>
+    <button class="qbtn" type="button" data-act="paste">
+      <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="3" width="12" height="15"/><path d="M7 1h6v4H7z" fill="currentColor"/></svg><span>Paste to machine</span></button>
+    <button class="qbtn" type="button" data-act="keyboard">
+      <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect x="1" y="5" width="18" height="11"/><path d="M5 12h10M5 9h1M9 9h1M13 9h1"/></svg><span>Keyboard</span></button>
+    <button class="qbtn warn" type="button" data-act="disconnect">
+      <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4l12 12M16 4L4 16"/></svg><span>Disconnect</span></button>
+    <button class="qbtn qset" type="button" data-act="settings">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="8.6" stroke-width="3.4" stroke-dasharray="3.38 3.38"/><circle cx="12" cy="12" r="6.4" stroke-width="3"/></svg><span>All settings</span></button>
+  </div>
+
+  <input class="kbd-sink" id="kbd" type="text" aria-label="Type to Robin's desktop" autocomplete="off" autocapitalize="off" spellcheck="false">
+</div>
+
+<p class="toast" id="toast" role="status" hidden></p>
+
+<p class="vh" aria-live="polite" id="announce"></p>
+
+<script>
+(function () {
+  "use strict";
+  var root = document.documentElement;
+
+  /* Host theme from the URL: ?accent=2bd4a7&on_accent=121212&radius=8 */
+  var TOKENS = ["accent", "accent-end", "on-accent", "background", "surface",
+    "text", "muted", "border", "radius", "popup-radius"];
+  var machineTheme = {};
+  new URLSearchParams(location.search).forEach(function (value, key) {
+    var name = key.toLowerCase().replace(/_/g, "-").replace(/^-+/, "");
+    if (TOKENS.indexOf(name) < 0) return;
+    value = value.trim();
+    if (/radius$/.test(name)) {
+      if (/^\d+(\.\d+)?(px)?$/.test(value)) machineTheme["--" + name] = parseFloat(value) + "px";
+    } else {
+      var hex = value.replace(/^#/, "");
+      if (/^([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(hex)) machineTheme["--" + name] = "#" + hex;
+    }
+  });
+  function applyTheme() {
+    var follow = document.getElementById("follow").checked;
+    Object.keys(machineTheme).forEach(function (k) {
+      /* --mt-* colours the machine's windows; --* colours this client. */
+      var mt = k.replace(/^--/, "--mt-");
+      if (follow) { root.style.setProperty(k, machineTheme[k]); root.style.setProperty(mt, machineTheme[k]); }
+      else { root.style.removeProperty(k); root.style.removeProperty(mt); }
+    });
+    if (follow) root.removeAttribute("data-theme");
+    else root.setAttribute("data-theme", document.querySelector("input[name=theme]:checked").value);
+  }
+  applyTheme();
+
+  var grid = document.getElementById("grid");
+  var announce = document.getElementById("announce");
+  var reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  function say(text) { announce.textContent = ""; setTimeout(function () { announce.textContent = text; }, 30); }
+
+  /* ---------- the one orchestrated moment: tiles recompose ---------- */
+  function pageRects() {
+    var m = new Map();
+    Array.prototype.forEach.call(grid.children, function (t) {
+      var r = t.getBoundingClientRect();
+      m.set(t, { x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height });
+    });
+    return m;
+  }
+  function setView(view, animate) {
+    if (grid.dataset.view === view) return;
+    var first = animate && !reduced.matches ? pageRects() : null;
+    grid.dataset.view = view;
+    document.querySelectorAll("[data-face]").forEach(function (f) {
+      f.hidden = f.dataset.face !== view;
+    });
+    document.title = view === "settings" ? "Settings: Tileception web" : "Tileception web";
+    if (!first) { scrollTo(0, 0); return; }
+    var last = pageRects();
+    scrollTo(0, 0);
+    grid.classList.add("moving");
+    var i = 0, longest = 0;
+    last.forEach(function (b, t) {
+      var a = first.get(t);
+      if (!b.w) return;
+      var delay = i++ * 30, anim;
+      if (!a.w) {
+        anim = t.animate([{ opacity: 0, transform: "scale(.6)" }, { opacity: 1, transform: "none" }],
+          { duration: 420, delay: 220 + delay, easing: "cubic-bezier(.2,.8,.2,1)", fill: "backwards" });
+      } else {
+        var dx = a.x - b.x, dy = a.y - b.y, sx = a.w / b.w, sy = a.h / b.h;
+        if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && Math.abs(sx - 1) < .01 && Math.abs(sy - 1) < .01) return;
+        anim = t.animate([
+          { transformOrigin: "0 0", transform: "translate(" + dx + "px," + dy + "px) scale(" + sx + "," + sy + ")" },
+          { transformOrigin: "0 0", transform: "none" }
+        ], { duration: 620, delay: delay, easing: "cubic-bezier(.7,0,.15,1)", fill: "backwards" });
+      }
+      longest = Math.max(longest, delay + 620);
+    });
+    setTimeout(function () { grid.classList.remove("moving"); }, Math.max(longest - 120, 0));
+  }
+
+  var openBtn = document.getElementById("open-settings");
+  var closeBtn = document.getElementById("close-settings");
+  var desk = document.getElementById("desk");
+  var corner = document.getElementById("corner");
+  var qmenu = document.getElementById("qmenu");
+  var pushed = false;
+  var connected = null; /* { name, address } while connected */
+
+  /* Connected and not in settings: only the machine's windows show. */
+  function showDesk(on) {
+    desk.hidden = !on;
+    grid.hidden = on;
+    document.title = on ? connected.name + ": Tileception web"
+      : grid.dataset.view === "settings" ? "Settings: Tileception web" : "Tileception web";
+  }
+  function enterSettings() {
+    closeMenu(false);
+    showDesk(false);
+    setView("settings", !connected);
+    document.getElementById("settings-title").focus({ preventScroll: true });
+  }
+  function leaveSettings() {
+    setView("home", !connected);
+    if (connected) { showDesk(true); corner.focus({ preventScroll: true }); }
+    else openBtn.focus({ preventScroll: true });
+  }
+  function openSettings() {
+    history.pushState({ settings: true }, "", "#settings");
+    pushed = true;
+    enterSettings();
+  }
+  function closeSettings() {
+    if (pushed) { history.back(); return; }
+    history.replaceState(null, "", location.pathname + location.search);
+    leaveSettings();
+  }
+  openBtn.addEventListener("click", openSettings);
+  closeBtn.addEventListener("click", closeSettings);
+  addEventListener("popstate", function () {
+    if (location.hash === "#settings") enterSettings();
+    else { pushed = false; leaveSettings(); }
+  });
+  addEventListener("keydown", function (e) {
+    if (e.key !== "Escape") return;
+    if (!qmenu.hidden) closeMenu(true);
+    else if (grid.dataset.view === "settings" && !grid.hidden) closeSettings();
+  });
+
+  /* ---------- connecting, with one error state ---------- */
+  var slot = document.getElementById("status-slot");
+  var connectBtn = document.getElementById("connect-btn");
+  var addr = document.getElementById("addr");
+  var addrErr = document.getElementById("addr-err");
+  var timer = null, busyTile = null;
+  var DESKTOP = { name: "Robin's desktop", address: "192.168.178.69" };
+
+  function el(html) { var d = document.createElement("div"); d.innerHTML = html; return d.firstElementChild; }
+  function esc(s) { return s.replace(/[&<>"']/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; }); }
+  function stop() {
+    clearTimeout(timer);
+    connectBtn.disabled = false;
+    connectBtn.textContent = "Connect";
+    if (busyTile) { busyTile.removeAttribute("aria-busy"); busyTile.querySelector(".seen").textContent = busyTile.dataset.seen; busyTile = null; }
+  }
+  function connect(address, tile) {
+    stop();
+    connectBtn.disabled = true;
+    connectBtn.textContent = "Connecting";
+    if (tile) {
+      busyTile = tile;
+      tile.dataset.seen = tile.querySelector(".seen").textContent;
+      tile.setAttribute("aria-busy", "true");
+      tile.querySelector(".seen").textContent = "Connecting";
+    }
+    slot.replaceChildren(el(
+      '<div class="status busy"><div><strong>Connecting to ' + esc(address) + '</strong>' +
+      '<p>This takes a few seconds.</p>' +
+      '<div class="row"><button class="btn plain" type="button" data-cancel>Cancel</button></div></div></div>'));
+    var known = address.trim().toLowerCase() === DESKTOP.address;
+    if (known) {
+      timer = setTimeout(function () {
+        stop();
+        slot.replaceChildren();
+        connected = { name: DESKTOP.name, address: DESKTOP.address };
+        syncActions();
+        showDesk(true);
+        startPing();
+        desk.focus({ preventScroll: true });
+        say("Connected to " + connected.name + ". Actions and settings are in the block in the bottom right corner.");
+      }, 1000);
+      return;
+    }
+    timer = setTimeout(function () {
+      stop();
+      slot.replaceChildren(el(
+        '<div class="status error" role="alert"><div><strong>No answer from ' + esc(address) + '.</strong>' +
+        '<p>Check that Tileception is running there and that handoff is on.</p>' +
+        '<div class="row"><button class="btn plain" type="button" data-retry>Try again</button></div></div></div>'));
+      slot.dataset.address = address;
+    }, 2200);
+  }
+  slot.addEventListener("click", function (e) {
+    if (e.target.closest("[data-cancel]")) { stop(); slot.replaceChildren(); say("Stopped connecting."); }
+    if (e.target.closest("[data-retry]")) connect(slot.dataset.address);
+  });
+  document.getElementById("connect").addEventListener("submit", function (e) {
+    e.preventDefault();
+    var a = addr.value.trim();
+    var bad = !a;
+    addr.setAttribute("aria-invalid", bad ? "true" : "false");
+    addrErr.hidden = !bad;
+    if (bad) { addr.focus(); return; }
+    connect(a);
+  });
+  addr.addEventListener("input", function () {
+    if (addr.value.trim()) { addrErr.hidden = true; addr.setAttribute("aria-invalid", "false"); }
+  });
+  document.querySelectorAll("button.machine").forEach(function (b) {
+    b.addEventListener("click", function () { connect(b.querySelector(".addr").textContent, b); });
+  });
+
+  /* ---------- connected: corner block, quick actions ---------- */
+  var toast = document.getElementById("toast");
+  var toastTimer = null, pingTimer = null;
+  function showToast(text) {
+    toast.textContent = text;
+    toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toast.hidden = true; }, 3500);
+  }
+  function startPing() {
+    clearInterval(pingTimer);
+    function tick() {
+      document.getElementById("q-status").innerHTML =
+        "<span><b>" + esc(connected.name) + "</b>, " + (18 + Math.round(Math.random() * 12)) + " ms</span>";
+    }
+    tick();
+    pingTimer = setInterval(tick, 2000);
+  }
+  function openMenu() {
+    qmenu.hidden = false;
+    corner.setAttribute("aria-expanded", "true");
+    qmenu.querySelector("button").focus();
+  }
+  function closeMenu(refocus) {
+    if (qmenu.hidden) return;
+    qmenu.hidden = true;
+    corner.setAttribute("aria-expanded", "false");
+    if (refocus) corner.focus();
+  }
+  corner.addEventListener("click", function () {
+    if (qmenu.hidden) openMenu(); else closeMenu(true);
+  });
+  /* A tap or click outside the menu closes it. */
+  document.addEventListener("pointerdown", function (e) {
+    if (!qmenu.hidden && !qmenu.contains(e.target) && !corner.contains(e.target)) closeMenu(false);
+  });
+  function syncActions() {
+    document.querySelectorAll(".actions [data-act]").forEach(function (b) { b.disabled = !connected; });
+    document.getElementById("act-note").hidden = !!connected;
+  }
+  function syncFullscreen() {
+    var on = !!document.fullscreenElement;
+    document.querySelectorAll("[data-act=fullscreen]").forEach(function (b) {
+      (b.querySelector("span") || b).textContent = on ? "Exit full screen" : "Full screen";
+    });
+  }
+  document.addEventListener("fullscreenchange", syncFullscreen);
+  function disconnect() {
+    var name = connected.name;
+    connected = null;
+    clearInterval(pingTimer);
+    closeMenu(false);
+    syncActions();
+    if (document.fullscreenElement) document.exitFullscreen().catch(function () {});
+    toast.hidden = true;
+    if (grid.dataset.view === "settings" && pushed) { history.back(); }
+    else {
+      if (grid.dataset.view === "settings") history.replaceState(null, "", location.pathname + location.search);
+      showDesk(false);
+      setView("home", false);
+      var tile = document.querySelector("button.machine[data-machine=desktop]");
+      (tile || openBtn).focus({ preventScroll: true });
+    }
+    say("Disconnected from " + name + ".");
+  }
+  document.addEventListener("click", function (e) {
+    var b = e.target.closest("[data-act]");
+    if (!b || b.disabled || !connected) return;
+    var act = b.dataset.act;
+    if (act === "settings") { openSettings(); return; }
+    if (act === "disconnect") { disconnect(); return; }
+    if (act === "fullscreen") {
+      closeMenu(false);
+      var p = document.fullscreenElement ? document.exitFullscreen() : (root.requestFullscreen ? root.requestFullscreen() : Promise.reject());
+      p.catch(function () { showToast("This browser did not allow full screen."); });
+      if (!desk.hidden) corner.focus({ preventScroll: true });
+    }
+    if (act === "paste") {
+      closeMenu(!desk.hidden);
+      var read = navigator.clipboard && navigator.clipboard.readText ? navigator.clipboard.readText() : Promise.reject();
+      read.then(function (text) {
+        showToast(text ? "Pasted " + text.length + " characters to " + connected.name + "." : "The clipboard on this device is empty.");
+      }, function () {
+        showToast("This browser did not let the page read the clipboard. Allow clipboard access and try again.");
+      });
+    }
+    if (act === "keyboard") {
+      closeMenu(false);
+      document.getElementById("kbd").focus();
+      showToast("Typing goes to " + connected.name + ".");
+    }
+  });
+
+  if (location.hash === "#settings") setView("settings", false);
+
+  /* ---------- settings controls ---------- */
+  document.getElementById("mlist").addEventListener("click", function (e) {
+    var btn = e.target.closest("[data-forget]");
+    if (!btn) return;
+    var id = btn.dataset.forget;
+    var li = btn.closest("li");
+    var name = li.querySelector("b").textContent;
+    var next = li.nextElementSibling || li.previousElementSibling;
+    li.remove();
+    var tile = document.querySelector("button.machine[data-machine=" + id + "]");
+    if (tile) { if (tile === busyTile) stop(); tile.remove(); } /* its tile stays as an empty block */
+    var list = document.getElementById("mlist");
+    if (!list.children.length) { list.hidden = true; document.getElementById("mlist-empty").hidden = false; }
+    say("Forgot " + name + ".");
+    (next ? next.querySelector("button") : document.getElementById("settings-title")).focus();
+  });
+  var follow = document.getElementById("follow");
+  var pick = document.getElementById("theme-pick");
+  follow.addEventListener("change", function () { pick.hidden = follow.checked; applyTheme(); });
+  document.querySelectorAll("input[name=theme]").forEach(function (r) { r.addEventListener("change", applyTheme); });
+})();
+</script>
+</body>
+</html>

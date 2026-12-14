@@ -1,0 +1,1444 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tileception web</title>
+<meta name="description" content="Use your Tileception machine from this device.">
+<meta name="color-scheme" content="dark light">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:wght@400;500;600;700&family=Noto+Sans+Mono&display=swap" rel="stylesheet">
+<script>
+  /* Host theme: ?accent=f2b04c&accent_end=f0646a&radius=0 sets the matching custom
+     property on :root. Underscores or dashes, hex with or without '#'.
+     ?touch=1 forces the touch layout of the connected handle, for previews. */
+  (function () {
+    var names = ["background", "surface", "surface-raised", "border", "text", "muted", "accent",
+      "accent-end", "on-accent", "danger", "warning", "guest", "radius", "popup-radius", "glow"];
+    var lengths = { "radius": 1, "popup-radius": 1, "glow": 1 };
+    var params = new URLSearchParams(location.search);
+    var root = document.documentElement;
+    names.forEach(function (name) {
+      var raw = params.get(name);
+      if (raw === null) raw = params.get(name.replace(/-/g, "_"));
+      if (raw === null) return;
+      raw = raw.trim();
+      var value = null;
+      if (lengths[name]) {
+        var m = /^(\d+(?:\.\d+)?)(px|rem)?$/.exec(raw);
+        if (m) value = m[1] + (m[2] || "px");
+      } else if (/^#?([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(raw)) {
+        value = raw.charAt(0) === "#" ? raw : "#" + raw;
+      }
+      if (value) root.style.setProperty("--" + name, value);
+    });
+    var touch = params.get("touch");
+    if (touch === "1" || (touch === null && matchMedia("(pointer: coarse)").matches)) root.classList.add("touch");
+  })();
+</script>
+<style>
+/* Tide tokens, named like Tileception's theme file. A host theme overrides them on :root. */
+:root {
+  --background: #1c1f24;
+  --surface: #24272e;
+  --surface-raised: #2e323a;
+  --border: #343842;
+  --text: #e8eaee;
+  --muted: #8b919c;
+  --accent: #2bd4a7;
+  --accent-end: #5c8ff2;
+  --on-accent: #0d1117;
+  --danger: #f0646a;
+  --warning: #f2b04c;
+  --guest: #a78bfa;
+  --radius: 6px;
+  --popup-radius: 10px;
+  --glow: 18px;
+
+  /* Roomier surfaces, still derived from the host radii: a square theme squares them. */
+  --r-control: calc(var(--radius) * 2);
+  --r-surface: calc(var(--popup-radius) * 2);
+  --r-pill: calc(var(--radius) * 100);
+
+  --font: "Atkinson Hyperlegible Next", "Atkinson Hyperlegible", "Noto Sans", system-ui, sans-serif;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  --ease-move: cubic-bezier(.7, 0, .15, 1);
+  --target: 48px;
+  --sheet-w: clamp(360px, 34vw, 440px);
+  color-scheme: dark;
+  background: var(--background);
+}
+
+/* Derived treatments, recomputed wherever the palette changes. */
+.app, .sheet, .scrim, .toast, .float, .desk {
+  --line: linear-gradient(90deg, var(--accent), var(--accent-end));
+  --line-v: linear-gradient(180deg, var(--accent), var(--accent-end));
+  --accent-ink: var(--accent);
+  --row-selected: linear-gradient(90deg,
+    color-mix(in srgb, var(--accent) 20%, transparent),
+    color-mix(in srgb, var(--accent) 4%, transparent));
+  --focus-ring: 0 0 0 1px var(--accent),
+    0 0 var(--glow) color-mix(in srgb, var(--accent) 30%, transparent);
+  --hover: color-mix(in srgb, var(--text) 6%, transparent);
+  --dock-bg: color-mix(in srgb, var(--surface) 55%, var(--background));
+  --shade: rgba(0, 0, 0, .45);
+}
+
+/* Light palette: Appearance set to Light, or matching a light device. The accent stays the
+   host's, with a darker ink for text so it keeps its contrast. The desk keeps the machine's. */
+:root[data-scheme="light"] :is(.app, .sheet, .scrim, .toast, .float) {
+  --background: #eef0f3;
+  --surface: #ffffff;
+  --surface-raised: #f4f5f8;
+  --border: #d5d9e0;
+  --text: #1c1f24;
+  --muted: #5b626e;
+  --on-accent: #ffffff;
+  --accent-ink: color-mix(in srgb, var(--accent) 58%, #000);
+  --danger: #c8363d;
+  --dock-bg: #f6f7f9;
+  --shade: rgba(30, 40, 60, .18);
+  color-scheme: light;
+}
+:root[data-scheme="light"] { background: #eef0f3; }
+@media (prefers-color-scheme: light) {
+  :root:not([data-scheme]) :is(.app, .sheet, .scrim, .toast, .float) {
+    --background: #eef0f3;
+    --surface: #ffffff;
+    --surface-raised: #f4f5f8;
+    --border: #d5d9e0;
+    --text: #1c1f24;
+    --muted: #5b626e;
+    --on-accent: #ffffff;
+    --accent-ink: color-mix(in srgb, var(--accent) 58%, #000);
+    --danger: #c8363d;
+    --dock-bg: #f6f7f9;
+    --shade: rgba(30, 40, 60, .18);
+    color-scheme: light;
+  }
+  :root:not([data-scheme]) { background: #eef0f3; }
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; }
+body {
+  min-height: 100dvh;
+  font-family: var(--font);
+  font-size: 16px;
+  line-height: 1.5;
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+body.locked { overflow: hidden; }
+button, input, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+:focus { outline: none; }
+:focus-visible { box-shadow: var(--focus-ring); }
+[tabindex="-1"]:focus-visible { box-shadow: none; }
+svg { display: block; flex: none; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip: rect(0 0 0 0); white-space: nowrap;
+}
+
+/* ---------- Shared controls ---------- */
+.round {
+  display: inline-grid; place-items: center;
+  width: var(--target); height: var(--target); padding: 0;
+  border: 1px solid transparent; border-radius: var(--r-pill);
+  background: transparent; color: var(--muted);
+}
+.round:hover { background: var(--hover); color: var(--text); }
+.round:focus-visible { color: var(--text); }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 10px;
+  min-height: 52px; padding: 0 22px;
+  border: 1px solid var(--border); border-radius: var(--r-control);
+  background: var(--surface-raised); font-weight: 600;
+}
+.btn:hover { background: color-mix(in srgb, var(--surface-raised) 88%, var(--text)); }
+/* Primary: Tide's halo button, roomier */
+.btn.primary {
+  width: 100%;
+  border-color: var(--accent); color: var(--accent-ink);
+  background: color-mix(in srgb, var(--accent) 13%, var(--surface));
+  box-shadow: 0 0 var(--glow) color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.btn.primary:hover { background: color-mix(in srgb, var(--accent) 21%, var(--surface)); }
+.btn.primary:focus-visible { box-shadow: var(--focus-ring); }
+.btn.warning { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); background: color-mix(in srgb, var(--danger) 8%, var(--surface)); }
+.btn.warning:hover { background: color-mix(in srgb, var(--danger) 15%, var(--surface)); }
+.btn.quiet { background: transparent; border-color: transparent; color: var(--muted); }
+.btn.quiet:hover { background: var(--hover); color: var(--text); }
+.btn:disabled {
+  cursor: not-allowed; color: var(--muted); background: transparent;
+  border-color: var(--border); box-shadow: none; opacity: .65;
+}
+.btn.primary[data-busy]:disabled {
+  cursor: progress; opacity: 1; color: var(--accent-ink); border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+}
+.spinner {
+  display: none; width: 16px; height: 16px; border-radius: 50%;
+  border: 2px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-top-color: currentColor;
+}
+[data-busy] > .spinner { display: inline-block; }
+@media (prefers-reduced-motion: no-preference) { .spinner { animation: spin .8s linear infinite; } }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* ---------- Home ---------- */
+.app { min-height: 100dvh; background: var(--background); color: var(--text); }
+@media (prefers-reduced-motion: no-preference) {
+  .app { transition: transform 380ms var(--ease), filter 380ms var(--ease); transform-origin: 50% 0; }
+}
+.gear {
+  position: absolute; z-index: 6;
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+  border-color: var(--border);
+  background: color-mix(in srgb, var(--surface) 80%, transparent);
+  color: var(--text);
+}
+.gear:hover { background: var(--surface-raised); }
+.gear svg { transition: transform 420ms var(--ease); }
+.gear[aria-expanded="true"] svg { transform: rotate(60deg); }
+
+.home {
+  container: home / inline-size;
+  padding: max(84px, calc(env(safe-area-inset-top) + 72px)) max(16px, env(safe-area-inset-right))
+           max(40px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+@media (prefers-reduced-motion: no-preference) {
+  .home { transition: padding 0s; }
+}
+/* Wide screens: the side sheet takes the right side and the home stage moves over. */
+body.side-open .home { padding-right: calc(var(--sheet-w) + 24px); }
+
+.stage {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%; max-width: 900px; margin: 0 auto;
+}
+
+.card {
+  position: relative;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  border-radius: var(--r-surface) var(--r-surface) 0 0;
+  overflow: hidden;
+  padding: 32px 22px 28px;
+}
+/* Tide's line: the focused window border, drawn across the top of the card */
+.tide {
+  position: absolute; left: 0; right: 0; top: 0; height: 2px;
+  background: var(--line);
+  box-shadow: 0 0 var(--glow) color-mix(in srgb, var(--accent) 45%, transparent);
+  transform-origin: left center;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tide { animation: draw 900ms 120ms var(--ease-move) both; }
+}
+@keyframes draw { from { transform: scaleX(0); opacity: .2; } }
+
+.brand { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; }
+.logo {
+  display: grid; place-items: center; width: 48px; height: 48px;
+  border-radius: var(--r-control);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface-raised));
+  color: var(--accent-ink);
+}
+h1 { margin: 0; font-size: 30px; font-weight: 700; letter-spacing: -0.015em; line-height: 1.15; }
+.lede { margin: 10px 0 0; color: var(--muted); font-size: 17px; max-width: 46ch; }
+
+.notice {
+  position: relative; display: flex; gap: 12px; align-items: flex-start;
+  margin: 20px 0 0; padding: 14px 16px 14px 18px;
+  background: color-mix(in srgb, var(--danger) 9%, var(--surface-raised));
+  border-radius: var(--r-control); overflow: hidden; max-width: 60ch;
+}
+.notice::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--danger); }
+.notice svg { color: var(--danger); margin-top: 2px; }
+.notice p { margin: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .notice:not([hidden]) { animation: rise 220ms var(--ease); }
+}
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+
+form { margin-top: 26px; }
+h2 { margin: 0 0 14px; font-size: 19px; font-weight: 600; letter-spacing: -0.005em; }
+.field { display: grid; gap: 8px; margin-bottom: 16px; }
+label, .label { font-weight: 600; font-size: 15px; }
+.input {
+  width: 100%; min-height: 52px; padding: 12px 16px;
+  background: var(--background); border: 1px solid var(--border);
+  border-radius: var(--r-control); font-size: 16px;
+}
+.input::placeholder { color: color-mix(in srgb, var(--muted) 85%, transparent); }
+.input:hover { border-color: color-mix(in srgb, var(--muted) 50%, var(--border)); }
+.input:focus, .input:focus-visible { border-color: var(--accent); box-shadow: var(--focus-ring); }
+.input[aria-invalid="true"] { border-color: var(--danger); }
+.input:disabled { opacity: .6; }
+.secret { position: relative; }
+.secret .input { padding-right: 56px; }
+.secret .round { position: absolute; right: 2px; top: 2px; }
+.field-error { margin: 0; color: var(--danger); font-size: 14px; }
+.hint { display: flex; gap: 10px; margin: 4px 0 20px; color: var(--muted); font-size: 14px; max-width: 60ch; }
+.hint svg { margin-top: 3px; }
+
+/* Your machines: joined to the card's edge */
+.dock {
+  position: relative;
+  background: var(--dock-bg);
+  border: 1px solid var(--border);
+  border-top: 0;
+  border-radius: 0 0 var(--r-surface) var(--r-surface);
+  padding: 22px 12px 14px;
+  container: dock / inline-size;
+}
+.machine .seen-inline { display: none; }
+@container dock (max-width: 360px) {
+  .machine .seen { display: none; }
+  .machine .seen-inline { display: block; }
+  .machine[data-busy] .seen-inline { display: none; }
+}
+.dock h2 { padding: 0 10px; }
+/* The seam: the one border line card and machines share. It lights up on connect. */
+.seam {
+  position: absolute; z-index: 2; pointer-events: none;
+  left: -1px; right: -1px; top: 0; height: 1px;
+  background: var(--border);
+}
+.seam::after {
+  content: ""; position: absolute; inset: -1px 0;
+  background: linear-gradient(90deg, var(--accent), var(--accent-end) 60%, var(--guest));
+  box-shadow: 0 -6px var(--glow) color-mix(in srgb, var(--accent) 40%, transparent),
+              0 6px var(--glow) color-mix(in srgb, var(--guest) 40%, transparent);
+  opacity: 0; transform: scaleX(0); transform-origin: left center;
+}
+.stage[data-state="connected"] .seam::after { opacity: 1; transform: none; }
+.stage[data-state="connecting"] .seam::after {
+  opacity: 1; transform: none; box-shadow: none;
+  background: linear-gradient(90deg, transparent, var(--accent) 35%, var(--accent-end) 65%, transparent) 0 0 / 40% 100% no-repeat,
+              color-mix(in srgb, var(--accent) 25%, transparent);
+}
+.stage[data-state="error"] .seam::after {
+  opacity: 1; transform: none; background: var(--danger);
+  box-shadow: 0 0 var(--glow) color-mix(in srgb, var(--danger) 45%, transparent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .seam::after { transition: transform 700ms var(--ease-move), opacity 200ms; }
+  .stage[data-state="connecting"] .seam::after { animation: travel-x 1.2s linear infinite; }
+}
+@keyframes travel-x { from { background-position: -60% 0, 0 0; } to { background-position: 170% 0, 0 0; } }
+@keyframes travel-y { from { background-position: 0 -60%, 0 0; } to { background-position: 0 170%, 0 0; } }
+
+/* The chosen machine's own stretch of the seam, wide layout only */
+.spot { display: none; }
+
+.machines { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.machine {
+  position: relative;
+  display: flex; align-items: center; gap: 14px; width: 100%;
+  min-height: 72px; padding: 12px 14px;
+  border: 1px solid transparent; border-radius: var(--r-control);
+  background: transparent; text-align: left;
+}
+.machine:hover { background: var(--hover); }
+.machine[aria-current="true"] { background: var(--row-selected); }
+.machine:disabled { cursor: default; }
+.glyph {
+  display: grid; place-items: center; width: 44px; height: 44px; flex: none;
+  border-radius: var(--r-control); background: var(--surface-raised); color: var(--muted);
+}
+.machine[aria-current="true"] .glyph { color: var(--accent-ink); }
+.machine[data-failed] { background: linear-gradient(90deg, color-mix(in srgb, var(--danger) 16%, transparent), color-mix(in srgb, var(--danger) 3%, transparent)); }
+.machine[data-failed] .glyph { color: var(--danger); }
+.who { flex: 1; min-width: 0; }
+.name { display: block; font-weight: 600; font-size: 17px; }
+.sub { display: block; color: var(--muted); font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.machine .busy { display: none; color: var(--accent-ink); }
+.machine[data-busy] .busy { display: inline-flex; align-items: center; gap: 8px; }
+.machine[data-busy] .seen { display: none; }
+.machine[data-busy] .spinner { display: inline-block; }
+.chev { color: var(--muted); }
+.empty { margin: 0; padding: 8px 10px 12px; color: var(--muted); }
+
+/* Wide: machines become a column joined to the card's right edge */
+@container home (min-width: 640px) {
+  .stage { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
+  .card {
+    border-bottom: 1px solid var(--border); border-right: 0;
+    border-radius: var(--r-surface) 0 0 var(--r-surface);
+    padding: 44px 40px 40px;
+  }
+  h1 { font-size: 34px; }
+  .dock {
+    border-top: 1px solid var(--border); border-left: 0;
+    border-radius: 0 var(--r-surface) var(--r-surface) 0;
+    padding: 40px 16px 16px 18px;
+  }
+  .seam { left: 0; right: auto; top: -1px; bottom: -1px; width: 1px; height: auto; }
+  .seam::after {
+    inset: 0 -1px; transform: scaleY(0); transform-origin: center top;
+    background: linear-gradient(180deg, var(--accent), var(--accent-end) 60%, var(--guest));
+    box-shadow: -6px 0 var(--glow) color-mix(in srgb, var(--accent) 40%, transparent),
+                6px 0 var(--glow) color-mix(in srgb, var(--guest) 40%, transparent);
+  }
+  .stage[data-state="connecting"] .seam::after {
+    background: linear-gradient(180deg, transparent, var(--accent) 35%, var(--accent-end) 65%, transparent) 0 0 / 100% 40% no-repeat,
+                color-mix(in srgb, var(--accent) 25%, transparent);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .stage[data-state="connecting"] .seam::after { animation-name: travel-y; }
+  }
+  .spot {
+    display: block; position: absolute; z-index: 3; left: -2px; width: 3px;
+    border-radius: 2px; background: var(--line-v);
+    box-shadow: 0 0 var(--glow) color-mix(in srgb, var(--accent) 55%, transparent);
+    opacity: 0; pointer-events: none;
+  }
+  .spot.on { opacity: 1; }
+  .spot.failed { background: var(--danger); box-shadow: 0 0 var(--glow) color-mix(in srgb, var(--danger) 50%, transparent); }
+  @media (prefers-reduced-motion: no-preference) {
+    .spot { transition: top 320ms var(--ease), height 320ms var(--ease), opacity 200ms; }
+  }
+  /* Rows wait just off the seam; the chosen one moves up against it. */
+  .machine { width: calc(100% - 8px); margin-left: 8px; }
+  .machine[aria-current="true"] { width: 100%; margin-left: 0; border-radius: 0 var(--r-control) var(--r-control) 0; }
+  @media (prefers-reduced-motion: no-preference) {
+    .machine { transition: margin-left 280ms var(--ease), width 280ms var(--ease), background-color 160ms; }
+  }
+}
+@container home (max-width: 400px) {
+  .card { padding: 28px 18px 24px; }
+  h1 { font-size: 28px; }
+}
+
+/* ---------- Connected: the machine's windows fill the viewport ---------- */
+.desk {
+  position: fixed; inset: 0; z-index: 3;
+  display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 6px;
+  padding: max(6px, env(safe-area-inset-top)) max(6px, env(safe-area-inset-right))
+           max(6px, env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-left));
+  background: var(--background); color: var(--text);
+  font-family: "Noto Sans", system-ui, sans-serif;
+  transform-origin: 0 0;
+}
+@media (max-width: 720px), (max-aspect-ratio: 4/5) {
+  .desk { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 1.1fr); }
+}
+.win {
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  background: var(--surface);
+  border: 1px solid var(--guest); border-radius: var(--radius);
+  overflow: hidden;
+}
+.win.focused { box-shadow: 0 0 var(--glow) color-mix(in srgb, var(--guest) 30%, transparent); }
+.win-title {
+  display: flex; align-items: center; gap: 8px; flex: none;
+  height: 30px; padding: 0 10px;
+  background: var(--surface-raised); border-bottom: 1px solid var(--border);
+  font-size: 12.5px; color: var(--muted); white-space: nowrap;
+}
+.win.focused .win-title { color: var(--text); }
+.win-title .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.term {
+  flex: 1; min-height: 0; margin: 0; padding: 12px 14px; overflow: hidden;
+  background: color-mix(in srgb, var(--background) 72%, #000);
+  font: 13px/1.65 "Noto Sans Mono", ui-monospace, monospace; color: var(--text);
+  white-space: pre;
+}
+.term .p { color: var(--accent); }
+.term .d { color: var(--accent-end); }
+.term .o { color: var(--muted); }
+.term .w { color: var(--warning); }
+.caret { display: inline-block; width: .6em; height: 1.15em; vertical-align: -0.22em; background: var(--text); }
+@media (prefers-reduced-motion: no-preference) { .caret { animation: blink 1.1s steps(1) infinite; } }
+@keyframes blink { 50% { opacity: 0; } }
+.editor { flex: 1; min-height: 0; display: grid; grid-template-columns: 170px minmax(0, 1fr); }
+.tree { padding: 10px 6px; border-right: 1px solid var(--border); font-size: 12.5px; overflow: hidden; }
+.tree div { padding: 4px 8px; border-radius: var(--radius); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tree .dir { color: var(--text); }
+.tree .sel { background: var(--row-selected); color: var(--text); }
+.code {
+  margin: 0; padding: 10px 0; overflow: hidden; min-width: 0;
+  font: 12.5px/1.7 "Noto Sans Mono", ui-monospace, monospace; white-space: pre;
+  counter-reset: ln;
+}
+.code span.l { display: block; padding-right: 12px; }
+.code span.l::before {
+  counter-increment: ln; content: counter(ln);
+  display: inline-block; width: 3.2em; padding-right: 1em; text-align: right; color: color-mix(in srgb, var(--muted) 70%, transparent);
+}
+.code span.l.cur { background: color-mix(in srgb, var(--text) 5%, transparent); }
+.k { color: var(--accent-end); } .s { color: var(--accent); } .c { color: var(--muted); } .f { color: var(--warning); }
+@media (max-width: 720px), (max-aspect-ratio: 4/5) {
+  .editor { grid-template-columns: minmax(0, 1fr); }
+  .tree { display: none; }
+}
+
+/* The one control the client keeps over the windows */
+.float {
+  position: fixed; z-index: 8;
+  top: max(10px, env(safe-area-inset-top)); right: max(10px, env(safe-area-inset-right));
+  display: inline-flex; align-items: center; gap: 10px;
+  height: var(--target); padding: 0 8px 0 16px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+  color: var(--text); font-family: var(--font); font-weight: 600; font-size: 15px;
+  box-shadow: 0 6px 20px var(--shade), 0 0 var(--glow) color-mix(in srgb, var(--accent) 16%, transparent);
+  opacity: .92;
+}
+.float:hover, .float[aria-expanded="true"], .float:focus-visible { opacity: 1; border-color: var(--accent); }
+.float:focus-visible { box-shadow: var(--focus-ring); }
+.float .gear-ico { display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r-pill); background: var(--surface-raised); }
+.float .grip { display: none; }
+.dot {
+  width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--accent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .float { transition: opacity 200ms, border-color 200ms; }
+  .float.arrive { animation: arrive 420ms 120ms var(--ease) both; }
+}
+@keyframes arrive { from { opacity: 0; transform: translateY(-8px) scale(.94); } }
+/* Touch: a handle on the bottom edge, where thumbs are, that slides along it */
+.touch .float {
+  top: auto; right: auto;
+  left: var(--float-x, 50%);
+  bottom: max(8px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  height: 48px; padding: 0 14px 0 12px; gap: 10px;
+  touch-action: none;
+}
+.touch .float .grip { display: grid; gap: 3px; }
+.touch .float .grip i { display: block; width: 14px; height: 2px; border-radius: 1px; background: var(--muted); }
+.touch .float .lbl-wide { display: none; }
+.touch .float.dragging { cursor: grabbing; opacity: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  .touch .float.arrive { animation-name: arrive-up; }
+}
+@keyframes arrive-up { from { opacity: 0; transform: translate(-50%, 10px); } }
+@media (max-width: 480px) { .float .lbl-wide { display: none; } }
+
+.kbd-sink {
+  position: fixed; left: 0; bottom: 0; width: 1px; height: 1px;
+  opacity: 0; border: 0; padding: 0; resize: none; font-size: 16px; pointer-events: none;
+}
+
+/* ---------- Sheet: side sheet on wide screens, bottom sheet on phones and portrait tablets ---------- */
+.scrim {
+  position: fixed; inset: 0; z-index: 10;
+  background: rgba(8, 10, 14, .42);
+  opacity: 0;
+}
+body.sheet-open .scrim { opacity: 1; }
+body.sheet-open.side-open:not(.on-desk) .scrim { background: rgba(8, 10, 14, .14); }
+
+.sheet {
+  position: fixed; z-index: 11;
+  left: 0; right: 0; bottom: 0; margin: 0 auto;
+  width: min(100%, 720px);
+  max-height: min(88dvh, calc(100dvh - max(24px, env(safe-area-inset-top)) - 24px));
+  display: flex; flex-direction: column;
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--border); border-bottom: 0;
+  border-radius: var(--r-surface) var(--r-surface) 0 0;
+  box-shadow: 0 -24px 60px -24px var(--shade);
+  transform: translateY(calc(100% + 32px));
+  overflow: hidden;
+}
+.sheet::before {
+  content: ""; position: absolute; z-index: 1; left: 0; right: 0; top: 0; height: 2px;
+  background: var(--line);
+  box-shadow: 0 0 var(--glow) color-mix(in srgb, var(--accent) 40%, transparent);
+}
+body.sheet-open .sheet { transform: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .scrim { transition: opacity 320ms var(--ease); }
+  .sheet { transition: transform 420ms var(--ease); }
+  .sheet.dragging { transition: none; }
+  body.sheet-open:not(.side-open):not(.on-desk) .app { transform: scale(.965); filter: brightness(.8); }
+}
+.sheet-top {
+  flex: none; padding: 8px max(20px, env(safe-area-inset-right)) 10px max(20px, env(safe-area-inset-left));
+  touch-action: none; cursor: grab;
+  border-bottom: 1px solid transparent;
+}
+.sheet.scrolled .sheet-top { border-bottom-color: var(--border); }
+.grab { width: 40px; height: 5px; margin: 6px auto 8px; border-radius: 3px; background: var(--border); }
+.sheet-head { display: flex; align-items: center; gap: 4px; min-height: var(--target); }
+.sheet-head h2 { flex: 1; min-width: 0; margin: 0; font-size: 23px; font-weight: 700; letter-spacing: -0.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheet-head .back { margin-left: -10px; }
+.sheet-body {
+  overflow-y: auto; overscroll-behavior: contain;
+  padding: 4px max(20px, env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+}
+
+/* Wide landscape: a side sheet, full height, sharing the right edge */
+@media (min-width: 900px) and (min-aspect-ratio: 1/1) {
+  .sheet {
+    left: auto; top: 0; right: 0; bottom: 0; margin: 0;
+    width: var(--sheet-w); max-height: none;
+    border: 0; border-left: 1px solid var(--border);
+    border-radius: var(--r-surface) 0 0 var(--r-surface);
+    box-shadow: -24px 0 60px -24px var(--shade);
+    transform: translateX(calc(100% + 32px));
+  }
+  .sheet::before { left: 0; right: auto; top: 0; bottom: 0; width: 2px; height: auto; background: var(--line-v); }
+  .sheet-top { cursor: default; touch-action: auto; padding-top: max(10px, env(safe-area-inset-top)); }
+  .grab { display: none; }
+}
+
+.status {
+  display: flex; align-items: center; gap: 12px;
+  margin: 2px 0 18px; padding: 14px 16px;
+  border-radius: var(--r-control); background: var(--row-selected);
+  font-size: 15px;
+}
+.status strong { font-weight: 600; }
+.status .sub { margin-left: auto; }
+.tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.tile {
+  display: grid; align-content: start; gap: 10px; text-align: left;
+  min-height: 108px; padding: 16px;
+  border: 1px solid var(--border); border-radius: var(--r-surface);
+  background: var(--surface-raised);
+}
+.tile:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.tile .ico {
+  display: grid; place-items: center; width: 40px; height: 40px;
+  border-radius: var(--r-pill); background: color-mix(in srgb, var(--accent) 13%, var(--surface));
+  color: var(--accent-ink);
+}
+.tile .t { font-weight: 600; font-size: 16px; line-height: 1.25; }
+.tile .sub { white-space: normal; }
+.tile[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface-raised)); }
+.disconnect { width: 100%; margin-top: 12px; }
+@media (max-width: 360px) { .tiles { grid-template-columns: minmax(0, 1fr); } .tile { min-height: 0; grid-template-columns: auto 1fr; align-items: center; } .tile .sub { display: none; } }
+
+/* Settings groups */
+.group { padding: 18px 0 8px; }
+.group + .group { border-top: 1px solid var(--border); }
+.group h3 { display: flex; align-items: center; gap: 10px; margin: 0 0 8px; font-size: 18px; font-weight: 600; }
+.group h3 svg { color: var(--accent-ink); }
+.row { display: flex; align-items: center; gap: 16px; min-height: 60px; padding: 8px 0; }
+.row .text { flex: 1; min-width: 0; }
+.row .label { display: block; font-size: 16px; font-weight: 500; }
+.help { display: block; margin: 4px 0 0; color: var(--muted); font-size: 14px; max-width: 60ch; }
+.mrow .glyph { width: 40px; height: 40px; }
+.mrow .btn { min-height: var(--target); padding: 0 16px; }
+
+.switch {
+  position: relative; flex: none; width: 52px; height: 32px; padding: 0;
+  border: 1px solid var(--border); border-radius: var(--r-pill);
+  background: var(--surface-raised);
+}
+.switch::before { content: ""; position: absolute; inset: -8px; }
+.switch::after {
+  content: ""; position: absolute; top: 4px; left: 4px;
+  width: 22px; height: 22px; border-radius: var(--r-pill); background: var(--muted);
+}
+.switch[aria-checked="true"] { border-color: transparent; background: var(--line); }
+.switch[aria-checked="true"]::after { background: var(--on-accent); transform: translateX(20px); }
+@media (prefers-reduced-motion: no-preference) {
+  .switch::after { transition: transform 200ms var(--ease), background-color 200ms; }
+}
+
+/* Choices: radio rows for long labels, a segmented control for short ones */
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+legend { padding: 0; }
+.choices { display: grid; gap: 6px; margin-top: 8px; }
+.choice {
+  position: relative; display: flex; align-items: center; gap: 14px;
+  min-height: 52px; padding: 0 14px;
+  border: 1px solid var(--border); border-radius: var(--r-control);
+  cursor: pointer; font-weight: 500;
+}
+.choice:hover { background: var(--hover); }
+.choice input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.choice .radio { width: 20px; height: 20px; flex: none; border-radius: 50%; border: 2px solid var(--muted); display: grid; place-items: center; }
+.choice:has(input:checked) { border-color: var(--accent); background: var(--row-selected); }
+.choice:has(input:checked) .radio { border-color: var(--accent); }
+.choice:has(input:checked) .radio::after { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+.choice:has(input:focus-visible) { box-shadow: var(--focus-ring); }
+
+.seg {
+  display: flex; gap: 4px; padding: 4px; margin-top: 10px;
+  border: 1px solid var(--border); border-radius: var(--r-control);
+  background: var(--background);
+}
+.seg label {
+  flex: 1 1 0; position: relative; display: grid; place-items: center; text-align: center;
+  min-height: 44px; padding: 4px 10px; border-radius: calc(var(--r-control) - 4px);
+  color: var(--muted); font-weight: 600; font-size: 15px; cursor: pointer;
+}
+.seg label:hover { color: var(--text); }
+.seg input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.seg label:has(input:checked) { background: var(--surface-raised); color: var(--text); }
+.seg label:has(input:checked)::after {
+  content: ""; position: absolute; left: 14px; right: 14px; bottom: 4px; height: 2px;
+  border-radius: 1px; background: var(--line);
+}
+.seg label:has(input:focus-visible) { box-shadow: var(--focus-ring); }
+.reveal { padding-bottom: 6px; }
+@media (prefers-reduced-motion: no-preference) {
+  .reveal:not([hidden]) { animation: rise 200ms var(--ease); }
+}
+
+.act-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-top: 8px; }
+.act-grid .btn { min-height: 52px; padding: 0 14px; }
+.note { display: flex; gap: 8px; align-items: center; margin: 10px 0 0; color: var(--muted); font-size: 14px; }
+
+.view[hidden] { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .view.in-forward { animation: in-forward 260ms var(--ease); }
+  .view.in-back { animation: in-back 260ms var(--ease); }
+}
+@keyframes in-forward { from { opacity: 0; transform: translateX(24px); } }
+@keyframes in-back { from { opacity: 0; transform: translateX(-24px); } }
+
+/* Toast */
+.toast {
+  position: fixed; z-index: 20; left: 50%;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  display: flex; align-items: center; gap: 12px;
+  width: max-content; max-width: calc(100vw - 32px);
+  padding: 12px 18px 12px 20px;
+  background: var(--surface-raised); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--r-control);
+  box-shadow: 0 10px 30px var(--shade); overflow: hidden; font-size: 15px;
+}
+.toast::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--line-v); }
+.touch body.on-desk .toast { bottom: calc(max(8px, env(safe-area-inset-bottom)) + 60px); }
+@media (prefers-reduced-motion: no-preference) {
+  .toast:not([hidden]) { animation: toast-in 220ms var(--ease); }
+}
+@keyframes toast-in { from { opacity: 0; transform: translate(-50%, 10px); } }
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-gear" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3 1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8 1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></g></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="i-tiles" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3" y="3" width="10" height="18" rx="2.5"/><rect x="15" y="3" width="6" height="8" rx="2.5"/><rect x="15" y="13" width="6" height="8" rx="2.5"/></g></symbol>
+    <symbol id="i-desktop" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4" stroke-linecap="round"/></g></symbol>
+    <symbol id="i-laptop" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="5" y="5" width="14" height="10" rx="2"/><path d="M2.5 19h19l-2-4h-15z"/></g></symbol>
+    <symbol id="i-video" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3z"/></g></symbol>
+    <symbol id="i-input" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></g></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="2"/><rect x="9" y="2.5" width="6" height="3.5" rx="1"/></g></symbol>
+    <symbol id="i-paste" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="2"/><rect x="9" y="2.5" width="6" height="3.5" rx="1"/><path d="M12 10v7M9 14l3 3 3-3"/></g></symbol>
+    <symbol id="i-paint" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17A8.5 8.5 0 0 0 12 3.5z" fill="currentColor" stroke="none"/></g></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 3L5 13h6l-1 8 8-10h-6z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7"><path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></g></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></g></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5h.01"/></g></symbol>
+    <symbol id="i-full" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-kbd" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M7 14h10"/></g></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3v8"/><path d="M7 6.3a7.5 7.5 0 1 0 10 0"/></g></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></g></symbol>
+    <symbol id="i-term" viewBox="0 0 24 24"><path d="M5 7l5 5-5 5M12 18h7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-doc" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 15h6"/></g></symbol>
+  </defs>
+</svg>
+
+<div class="app" id="app">
+  <button class="round gear" id="gear" type="button" aria-label="Settings" aria-haspopup="dialog" aria-expanded="false" aria-controls="sheet">
+    <svg width="22" height="22" aria-hidden="true"><use href="#i-gear"/></svg>
+  </button>
+
+  <main class="home" id="home">
+    <div class="stage" id="stage" data-state="idle">
+      <section class="card" id="card" aria-labelledby="home-title">
+        <div class="tide" aria-hidden="true"></div>
+        <div class="brand">
+          <span class="logo" aria-hidden="true"><svg width="26" height="26"><use href="#i-tiles"/></svg></span>
+        </div>
+        <h1 id="home-title">Tileception</h1>
+        <p class="lede">Use your Tileception machine from this device.</p>
+        <div class="notice" id="error" role="alert" hidden>
+          <svg width="18" height="18" aria-hidden="true"><use href="#i-alert"/></svg>
+          <p id="error-text"></p>
+        </div>
+
+        <form id="add" novalidate aria-labelledby="add-title">
+          <h2 id="add-title">Add a machine</h2>
+          <div class="field">
+            <label for="address">Address</label>
+            <input class="input" id="address" name="address" type="text" inputmode="url"
+                   autocomplete="off" autocapitalize="off" spellcheck="false"
+                   placeholder="192.168.1.20 or name.local" aria-describedby="address-error">
+            <p class="field-error" id="address-error" hidden>Type the address of your Tileception machine.</p>
+          </div>
+          <div class="field">
+            <label for="passphrase">Passphrase</label>
+            <div class="secret">
+              <input class="input" id="passphrase" name="passphrase" type="password" autocomplete="current-password">
+              <button class="round" id="reveal" type="button" aria-label="Show passphrase" aria-pressed="false">
+                <svg width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg>
+              </button>
+            </div>
+          </div>
+          <p class="hint">
+            <svg width="17" height="17" aria-hidden="true"><use href="#i-info"/></svg>
+            <span>Your browser asks once to allow access to devices on your local network. Allow it, or the connection is blocked.</span>
+          </p>
+          <button class="btn primary" id="connect" type="submit">
+            <span class="spinner" aria-hidden="true"></span>
+            <span id="connect-label">Connect</span>
+          </button>
+        </form>
+      </section>
+
+      <section class="dock" id="dock" aria-labelledby="machines-title">
+        <div class="seam" aria-hidden="true"></div>
+        <div class="spot" id="spot" aria-hidden="true"></div>
+        <h2 id="machines-title">Your machines</h2>
+        <ul class="machines" id="machines"></ul>
+      </section>
+    </div>
+  </main>
+</div>
+
+<!-- Connected: windows shared from the machine -->
+<section class="desk" id="desk" aria-label="Windows from Robin's desktop" hidden>
+  <div class="win focused">
+    <div class="win-title">
+      <svg width="14" height="14" aria-hidden="true"><use href="#i-term"/></svg>
+      <span class="t">robin@desktop: ~/werk/tileception</span>
+    </div>
+<pre class="term" aria-label="Terminal"><span class="p">~/werk/tileception</span> <span class="d">feature/handoff-web</span>
+<span class="o">$</span> make test
+<span class="o">   Compiling tileception-core v0.9.0</span>
+<span class="o">   Compiling tileception v0.9.0</span>
+<span class="o">    Finished test profile in 41.2s</span>
+<span class="o">     Running unittests src/lib.rs</span>
+running 214 tests
+test handoff::video::pause_drops_queued ... ok
+test handoff::clipboard::round_trip ... ok
+test text_input::buffer::ctrl_w ... ok
+<span class="w">warning</span>: 1 test ignored (needs dbus)
+test result: ok. 213 passed; 0 failed; 1 ignored
+
+<span class="p">~/werk/tileception</span> <span class="d">feature/handoff-web</span>
+<span class="o">$</span> <span class="caret"></span></pre>
+  </div>
+  <div class="win">
+    <div class="win-title">
+      <svg width="14" height="14" aria-hidden="true"><use href="#i-doc"/></svg>
+      <span class="t">handoff.rs: Editor</span>
+    </div>
+    <div class="editor">
+      <div class="tree" aria-hidden="true">
+        <div class="dir">src</div>
+        <div>&nbsp;&nbsp;compositor.rs</div>
+        <div class="sel">&nbsp;&nbsp;handoff.rs</div>
+        <div>&nbsp;&nbsp;painter.rs</div>
+        <div>&nbsp;&nbsp;text_input.rs</div>
+        <div>&nbsp;&nbsp;ui.rs</div>
+        <div class="dir">docs</div>
+        <div>&nbsp;&nbsp;architecture.md</div>
+        <div>&nbsp;&nbsp;development.md</div>
+      </div>
+<pre class="code" aria-label="Code"><span class="l"><span class="c">/// Pause video when the guest hides its view.</span></span><span class="l"><span class="k">pub fn</span> <span class="f">pause</span>(&amp;<span class="k">mut</span> self) {</span><span class="l">    self.queue.clear();</span><span class="l">    self.capture = <span class="k">None</span>;</span><span class="l">    self.state = State::Paused;</span><span class="l">}</span><span class="l"></span><span class="l cur"><span class="k">pub fn</span> <span class="f">resume</span>(&amp;<span class="k">mut</span> self, peer: &amp;Peer) {</span><span class="l">    <span class="k">if</span> self.state != State::Paused {</span><span class="l">        <span class="k">return</span>;</span><span class="l">    }</span><span class="l">    log::info!(<span class="s">"resume for {}"</span>, peer.name);</span><span class="l">    self.request_keyframe(peer);</span><span class="l">    self.state = State::Live;</span><span class="l">}</span></pre>
+    </div>
+  </div>
+</section>
+
+<button class="float" id="float" type="button" aria-label="Robin's desktop, actions and settings" aria-haspopup="dialog" aria-expanded="false" aria-controls="sheet" hidden>
+  <span class="grip" aria-hidden="true"><i></i><i></i></span>
+  <span class="dot" aria-hidden="true"></span>
+  <span class="lbl-wide">Robin's desktop</span>
+  <span class="gear-ico" aria-hidden="true"><svg width="18" height="18"><use href="#i-gear"/></svg></span>
+</button>
+
+<div class="scrim" id="scrim" hidden></div>
+
+<aside class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" data-view="settings" hidden>
+  <div class="sheet-top" id="sheet-top">
+    <div class="grab" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <button class="round back" id="sheet-back" type="button" aria-label="Back to quick actions" hidden>
+        <svg width="22" height="22" aria-hidden="true"><use href="#i-back"/></svg>
+      </button>
+      <h2 id="sheet-title" tabindex="-1">Settings</h2>
+      <button class="round" id="sheet-close" type="button" aria-label="Close">
+        <svg width="22" height="22" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div class="sheet-body" id="sheet-body">
+    <!-- Quick actions, shown first while connected -->
+    <div class="view" id="view-quick" hidden>
+      <p class="status"><span class="dot" aria-hidden="true"></span><strong id="q-name">Robin's desktop</strong><span class="sub">23 ms</span></p>
+      <div class="tiles">
+        <button class="tile" type="button" data-act="full" aria-pressed="false">
+          <span class="ico" aria-hidden="true"><svg width="20" height="20"><use href="#i-full"/></svg></span>
+          <span><span class="t full-label">Full screen</span><span class="sub">Hide the browser around the windows</span></span>
+        </button>
+        <button class="tile" type="button" data-act="paste">
+          <span class="ico" aria-hidden="true"><svg width="20" height="20"><use href="#i-paste"/></svg></span>
+          <span><span class="t">Paste to machine</span><span class="sub">Send what this device copied</span></span>
+        </button>
+        <button class="tile" type="button" data-act="kbd">
+          <span class="ico" aria-hidden="true"><svg width="20" height="20"><use href="#i-kbd"/></svg></span>
+          <span><span class="t">Keyboard</span><span class="sub">Type into the focused window</span></span>
+        </button>
+        <button class="tile" type="button" id="all-settings">
+          <span class="ico" aria-hidden="true"><svg width="20" height="20"><use href="#i-sliders"/></svg></span>
+          <span><span class="t">All settings</span><span class="sub">Video, input, clipboard and more</span></span>
+        </button>
+      </div>
+      <button class="btn warning disconnect" type="button" data-act="disconnect">
+        <svg width="20" height="20" aria-hidden="true"><use href="#i-power"/></svg>Disconnect
+      </button>
+    </div>
+
+    <!-- All settings -->
+    <div class="view" id="view-settings">
+      <section class="group" aria-labelledby="g-machines">
+        <h3 id="g-machines"><svg width="20" height="20" aria-hidden="true"><use href="#i-desktop"/></svg>Machines</h3>
+        <div id="settings-machines"></div>
+      </section>
+
+      <section class="group" aria-labelledby="g-video">
+        <h3 id="g-video"><svg width="20" height="20" aria-hidden="true"><use href="#i-video"/></svg>Video</h3>
+        <fieldset aria-describedby="decoder-help">
+          <legend class="label">Decoder</legend>
+          <div class="choices">
+            <label class="choice"><input type="radio" name="decoder" value="auto" checked><span class="radio" aria-hidden="true"></span>Automatic (recommended)</label>
+            <label class="choice"><input type="radio" name="decoder" value="hw"><span class="radio" aria-hidden="true"></span>Hardware</label>
+            <label class="choice"><input type="radio" name="decoder" value="sw"><span class="radio" aria-hidden="true"></span>Software</label>
+          </div>
+          <p class="help" id="decoder-help">Automatic tries both when you connect and keeps the quicker one. Software can show frames sooner but uses more battery.</p>
+        </fieldset>
+        <div class="row">
+          <span class="text"><span class="label" id="l-lowq">Lower quality on slow networks</span></span>
+          <button class="switch" type="button" role="switch" aria-checked="true" aria-labelledby="l-lowq"></button>
+        </div>
+      </section>
+
+      <section class="group" aria-labelledby="g-input">
+        <h3 id="g-input"><svg width="20" height="20" aria-hidden="true"><use href="#i-input"/></svg>Input</h3>
+        <fieldset>
+          <legend class="label">Touch works as</legend>
+          <div class="seg">
+            <label><input type="radio" name="touchmode" value="trackpad" checked>Trackpad</label>
+            <label><input type="radio" name="touchmode" value="direct">Direct touch</label>
+          </div>
+        </fieldset>
+        <div class="row">
+          <span class="text">
+            <span class="label" id="l-keys">Send keyboard shortcuts to the machine</span>
+            <span class="help" id="h-keys">Shortcuts such as Ctrl+W go to Tileception instead of closing this tab, while in full screen.</span>
+          </span>
+          <button class="switch" type="button" role="switch" aria-checked="true" aria-labelledby="l-keys" aria-describedby="h-keys"></button>
+        </div>
+      </section>
+
+      <section class="group" aria-labelledby="g-clip">
+        <h3 id="g-clip"><svg width="20" height="20" aria-hidden="true"><use href="#i-clip"/></svg>Clipboard</h3>
+        <div class="row">
+          <span class="text"><span class="label" id="l-c1">Send what you copy here to the machine</span></span>
+          <button class="switch" type="button" role="switch" aria-checked="true" aria-labelledby="l-c1"></button>
+        </div>
+        <div class="row">
+          <span class="text"><span class="label" id="l-c2">Copy from the machine to this device</span></span>
+          <button class="switch" type="button" role="switch" aria-checked="true" aria-labelledby="l-c2"></button>
+        </div>
+      </section>
+
+      <section class="group" aria-labelledby="g-look">
+        <h3 id="g-look"><svg width="20" height="20" aria-hidden="true"><use href="#i-paint"/></svg>Appearance</h3>
+        <div class="row">
+          <span class="text">
+            <span class="label" id="l-follow">Follow the machine's theme</span>
+            <span class="help" id="h-follow">Uses the colours of the machine you connect to.</span>
+          </span>
+          <button class="switch" id="follow" type="button" role="switch" aria-checked="true" aria-labelledby="l-follow" aria-describedby="h-follow"></button>
+        </div>
+        <fieldset class="reveal" id="scheme-choice" hidden>
+          <legend class="sr-only">Colours</legend>
+          <div class="seg">
+            <label><input type="radio" name="scheme" value="light">Light</label>
+            <label><input type="radio" name="scheme" value="dark">Dark</label>
+            <label><input type="radio" name="scheme" value="device" checked>Match this device</label>
+          </div>
+        </fieldset>
+      </section>
+
+      <section class="group" aria-labelledby="g-actions">
+        <h3 id="g-actions"><svg width="20" height="20" aria-hidden="true"><use href="#i-bolt"/></svg>Actions</h3>
+        <div class="act-grid">
+          <button class="btn" type="button" data-act="full" disabled aria-describedby="act-note"><svg width="20" height="20" aria-hidden="true"><use href="#i-full"/></svg><span class="full-label">Full screen</span></button>
+          <button class="btn" type="button" data-act="paste" disabled aria-describedby="act-note"><svg width="20" height="20" aria-hidden="true"><use href="#i-paste"/></svg>Paste to machine</button>
+          <button class="btn warning" type="button" data-act="disconnect" disabled aria-describedby="act-note"><svg width="20" height="20" aria-hidden="true"><use href="#i-power"/></svg>Disconnect</button>
+        </div>
+        <p class="note" id="act-note"><svg width="17" height="17" aria-hidden="true"><use href="#i-info"/></svg><span>Connect to a machine first</span></p>
+      </section>
+    </div>
+  </div>
+</aside>
+
+<div class="toast" id="toast" role="status" hidden></div>
+<textarea class="kbd-sink" id="kbd" aria-label="Type to the machine" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var root = document.documentElement;
+  var reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  var sideMQ = matchMedia("(min-width: 900px) and (min-aspect-ratio: 1/1)");
+  var app = $("app"), stage = $("stage"), desk = $("desk"), sheet = $("sheet"), scrim = $("scrim");
+  var floatBtn = $("float"), gear = $("gear");
+
+  var machines = [
+    { id: "desk", name: "Robin's desktop", address: "192.168.178.69", seen: "Connected today", icon: "i-desktop" },
+    { id: "studio", name: "Studio laptop", address: "studio.local", seen: "Last week", icon: "i-laptop" }
+  ];
+  var GOOD = "192.168.178.69";
+  var state = { mode: "idle", target: null, from: null };
+  var connected = null;
+  var sheetOpen = false, opener = null;
+
+  function esc(s) { return String(s).replace(/[&<>"']/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; }); }
+
+  /* ---------- Toast ---------- */
+  var toastTimer = 0;
+  function toast(text) {
+    var t = $("toast");
+    t.textContent = text;
+    t.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.hidden = true; }, 3200);
+  }
+
+  /* ---------- Machines ---------- */
+  function render() {
+    var list = $("machines");
+    if (!machines.length) {
+      list.innerHTML = '<li><p class="empty">Machines you connect to appear here.</p></li>';
+    } else {
+      list.innerHTML = machines.map(function (m) {
+        var current = state.target && state.target.id === m.id && state.mode !== "idle";
+        var busy = current && state.mode === "connecting";
+        var failed = current && state.mode === "error";
+        return '<li><button class="machine" type="button" data-id="' + m.id + '"' +
+          (current ? ' aria-current="true"' : '') + (busy ? ' data-busy' : '') + (failed ? ' data-failed' : '') +
+          (state.mode === "connecting" || state.mode === "connected" ? ' disabled' : '') + '>' +
+          '<span class="glyph" aria-hidden="true"><svg width="22" height="22"><use href="#' + m.icon + '"/></svg></span>' +
+          '<span class="who"><span class="name">' + esc(m.name) + '</span>' +
+          '<span class="sub">' + esc(m.address) + '</span>' +
+          '<span class="sub seen-inline">' + esc(m.seen) + '</span></span>' +
+          '<span class="sub seen">' + esc(m.seen) + '</span>' +
+          '<span class="sub busy"><span class="spinner" aria-hidden="true"></span>Connecting</span>' +
+          '</button></li>';
+      }).join("");
+    }
+    var s = $("settings-machines");
+    s.innerHTML = machines.length ? machines.map(function (m) {
+      return '<div class="row mrow"><span class="glyph" aria-hidden="true"><svg width="20" height="20"><use href="#' + m.icon + '"/></svg></span>' +
+        '<span class="text"><span class="label">' + esc(m.name) + '</span><span class="sub">' + esc(m.address) + '</span></span>' +
+        '<button class="btn quiet" type="button" data-forget="' + m.id + '" aria-label="Forget ' + esc(m.name) + '"' +
+        (connected && connected.id === m.id ? ' disabled' : '') + '>Forget</button></div>';
+    }).join("") : '<p class="empty">No machines yet. Machines you connect to appear here.</p>';
+    placeSpot();
+  }
+
+  function placeSpot() {
+    var spot = $("spot");
+    var row = state.target && state.target.id ? document.querySelector('.machine[data-id="' + state.target.id + '"]') : null;
+    if (!row || state.mode === "idle") { spot.classList.remove("on", "failed"); return; }
+    spot.style.top = row.offsetTop + "px";
+    spot.style.height = row.offsetHeight + "px";
+    spot.classList.add("on");
+    spot.classList.toggle("failed", state.mode === "error");
+  }
+
+  /* ---------- Connecting ---------- */
+  var timer = 0;
+  function setMode(mode) {
+    state.mode = mode;
+    stage.dataset.state = mode;
+    var busy = mode === "connecting";
+    var btn = $("connect");
+    if (busy && !state.target.id) btn.setAttribute("data-busy", ""); else btn.removeAttribute("data-busy");
+    $("connect-label").textContent = busy && !state.target.id ? "Connecting" : "Connect";
+    btn.disabled = busy || mode === "connected";
+    $("address").disabled = $("passphrase").disabled = busy;
+    render();
+  }
+
+  function connect(target, from) {
+    clearTimeout(timer);
+    $("error").hidden = true;
+    $("address").removeAttribute("aria-invalid");
+    state.target = target;
+    state.from = from;
+    setMode("connecting");
+    timer = setTimeout(function () {
+      if (target.address === GOOD) {
+        setMode("connected");
+        var m = machines.find(function (x) { return x.address === GOOD; }) || target;
+        m.seen = "Connected today";
+        connected = { id: m.id, name: m.name || target.address, address: target.address };
+        setTimeout(openDesk, reduced.matches ? 0 : 650);
+      } else {
+        setMode("error");
+        $("error-text").textContent = "No answer from " + target.address + ". Check that Tileception is running there and that handoff is on.";
+        $("error").hidden = false;
+        if (!target.id) $("address").setAttribute("aria-invalid", "true");
+      }
+    }, 1100);
+  }
+
+  $("machines").addEventListener("click", function (e) {
+    var b = e.target.closest(".machine");
+    if (!b || b.disabled) return;
+    var m = machines.find(function (x) { return x.id === b.dataset.id; });
+    connect({ id: m.id, name: m.name, address: m.address }, b);
+  });
+
+  $("add").addEventListener("submit", function (e) {
+    e.preventDefault();
+    var addr = $("address").value.trim();
+    var err = $("address-error");
+    if (!addr) {
+      err.hidden = false;
+      $("address").setAttribute("aria-invalid", "true");
+      $("address").focus();
+      return;
+    }
+    err.hidden = true;
+    var known = machines.find(function (x) { return x.address === addr; });
+    connect({ id: null, name: known ? known.name : addr, address: addr }, $("card"));
+  });
+  $("address").addEventListener("input", function () {
+    $("address-error").hidden = true;
+    this.removeAttribute("aria-invalid");
+  });
+  $("reveal").addEventListener("click", function () {
+    var p = $("passphrase"), on = p.type === "password";
+    p.type = on ? "text" : "password";
+    this.setAttribute("aria-pressed", String(on));
+    this.setAttribute("aria-label", on ? "Hide passphrase" : "Show passphrase");
+  });
+
+  /* ---------- Motion helpers: the same blocks move and resize (FLIP) ---------- */
+  function rectOf(el) { var r = el.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; }
+  function flip(els, change) {
+    if (reduced.matches) { change(); return; }
+    var first = els.map(rectOf);
+    change();
+    els.forEach(function (el, i) {
+      var a = first[i], b = rectOf(el);
+      if (!b.w || !a.w) return;
+      var dx = a.x - b.x, dy = a.y - b.y, sx = a.w / b.w, sy = a.h / b.h;
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && Math.abs(sx - 1) < .01 && Math.abs(sy - 1) < .01) return;
+      el.animate([
+        { transformOrigin: "0 0", transform: "translate(" + dx + "px," + dy + "px) scale(" + sx + "," + sy + ")" },
+        { transformOrigin: "0 0", transform: "none" }
+      ], { duration: 560, delay: i * 40, easing: "cubic-bezier(.7,0,.15,1)", fill: "backwards" });
+    });
+  }
+  /* The desk grows out of the block that started the connection, and shrinks back into it. */
+  function zoom(fromRect, forward) {
+    var W = innerWidth, H = innerHeight;
+    var t = "translate(" + fromRect.x + "px," + fromRect.y + "px) scale(" + (fromRect.w / W) + "," + (fromRect.h / H) + ")";
+    var frames = [
+      { transform: t, opacity: 0, borderRadius: "40px" },
+      { opacity: 1, offset: .35 },
+      { transform: "none", opacity: 1, borderRadius: "0px" }
+    ];
+    return desk.animate(forward ? frames : frames.slice().reverse(),
+      { duration: forward ? 560 : 480, easing: "cubic-bezier(.7,0,.15,1)", fill: forward ? "backwards" : "forwards" });
+  }
+
+  function openDesk() {
+    var from = state.from && state.from.isConnected ? rectOf(state.from) : rectOf($("card"));
+    desk.hidden = false;
+    document.body.classList.add("on-desk", "locked");
+    document.title = connected.name + ": Tileception web";
+    var finish = function () {
+      app.hidden = true;
+      floatBtn.hidden = false;
+      floatBtn.classList.add("arrive");
+      setActions();
+      render();
+    };
+    if (reduced.matches) { finish(); return; }
+    zoom(from, true).finished.then(finish);
+  }
+
+  function disconnect() {
+    var name = connected.name;
+    closeSheet(true);
+    connected = null;
+    floatBtn.hidden = true;
+    floatBtn.classList.remove("arrive");
+    if (document.fullscreenElement) document.exitFullscreen().catch(function () {});
+    app.hidden = false;
+    document.body.classList.remove("on-desk", "locked");
+    var target = state.target;
+    state.mode = "idle";
+    stage.dataset.state = "idle";
+    setMode("idle");
+    setActions();
+    document.title = "Tileception web";
+    var row = target && target.id ? document.querySelector('.machine[data-id="' + target.id + '"]') : null;
+    var back = row || $("connect");
+    var done = function () { desk.hidden = true; desk.getAnimations().forEach(function (a) { a.cancel(); }); back.focus({ preventScroll: true }); };
+    toast("Disconnected from " + name);
+    if (reduced.matches) { done(); return; }
+    zoom(rectOf(row || $("card")), false).finished.then(done);
+  }
+
+  /* ---------- Sheet ---------- */
+  function setView(view, dir) {
+    var quick = view === "quick";
+    $("view-quick").hidden = !quick;
+    $("view-settings").hidden = quick;
+    $("sheet-title").textContent = quick ? "Connected" : "Settings";
+    if (connected) $("q-name").textContent = connected.name;
+    $("sheet-back").hidden = quick || !connected;
+    sheet.dataset.view = view;
+    $("sheet-body").scrollTop = 0;
+    var v = quick ? $("view-quick") : $("view-settings");
+    v.classList.remove("in-forward", "in-back");
+    if (dir) { void v.offsetWidth; v.classList.add(dir); }
+  }
+
+  function openSheet(view) {
+    if (sheetOpen) return;
+    sheetOpen = true;
+    opener = document.activeElement;
+    setView(view || (connected ? "quick" : "settings"));
+    sheet.hidden = false;
+    scrim.hidden = false;
+    sheet.style.transform = "";
+    void sheet.offsetWidth;
+    var side = sideMQ.matches && !connected;
+    var change = function () {
+      document.body.classList.add("sheet-open", "locked");
+      document.body.classList.toggle("side-open", sideMQ.matches);
+    };
+    if (side) flip([$("card"), $("dock")], change); else change();
+    app.inert = true; desk.inert = true; floatBtn.inert = true;
+    gear.setAttribute("aria-expanded", "true");
+    floatBtn.setAttribute("aria-expanded", "true");
+    $("sheet-title").focus({ preventScroll: true });
+  }
+
+  function closeSheet(keepFocus) {
+    if (!sheetOpen) return;
+    sheetOpen = false;
+    sheet.style.transform = "";
+    sheet.classList.remove("dragging");
+    var change = function () {
+      document.body.classList.remove("sheet-open", "side-open");
+      if (!connected) document.body.classList.remove("locked");
+    };
+    if (document.body.classList.contains("side-open") && !connected) flip([$("card"), $("dock")], change); else change();
+    app.inert = false; desk.inert = false; floatBtn.inert = false;
+    gear.setAttribute("aria-expanded", "false");
+    floatBtn.setAttribute("aria-expanded", "false");
+    var done = function () { if (sheetOpen) return; sheet.hidden = true; scrim.hidden = true; };
+    if (reduced.matches) done(); else setTimeout(done, 440);
+    if (keepFocus) return;
+    var back = opener && opener.isConnected && opener.offsetParent !== null ? opener : (connected ? floatBtn : gear);
+    back.focus({ preventScroll: true });
+  }
+
+  gear.addEventListener("click", function () { sheetOpen ? closeSheet() : openSheet(); });
+  $("sheet-close").addEventListener("click", function () { closeSheet(); });
+  scrim.addEventListener("click", function () { closeSheet(); });
+  $("all-settings").addEventListener("click", function () {
+    setView("settings", "in-forward");
+    $("sheet-title").focus({ preventScroll: true });
+  });
+  $("sheet-back").addEventListener("click", function () {
+    setView("quick", "in-back");
+    $("sheet-title").focus({ preventScroll: true });
+  });
+  $("sheet-body").addEventListener("scroll", function () {
+    sheet.classList.toggle("scrolled", this.scrollTop > 4);
+  }, { passive: true });
+
+  /* Keep the layout right if the window changes shape while the sheet is open. */
+  sideMQ.addEventListener("change", function () {
+    if (sheetOpen) document.body.classList.toggle("side-open", sideMQ.matches);
+  });
+
+  document.addEventListener("keydown", function (e) {
+    if (!sheetOpen) return;
+    if (e.key === "Escape") { e.preventDefault(); closeSheet(); return; }
+    if (e.key !== "Tab") return;
+    var items = Array.prototype.filter.call(sheet.querySelectorAll("button, input"), function (el) {
+      return !el.disabled && el.offsetParent !== null;
+    });
+    if (!items.length) return;
+    var first = items[0], last = items[items.length - 1];
+    if (e.shiftKey && (document.activeElement === first || document.activeElement === $("sheet-title"))) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+
+  /* Drag the grab area down to dismiss (bottom sheet only). */
+  (function () {
+    var grab = $("sheet-top"), startY = 0, dy = 0, t0 = 0, dragging = false;
+    grab.addEventListener("pointerdown", function (e) {
+      if (sideMQ.matches || e.target.closest("button")) return;
+      dragging = true; startY = e.clientY; dy = 0; t0 = performance.now();
+      sheet.classList.add("dragging");
+      grab.setPointerCapture(e.pointerId);
+    });
+    grab.addEventListener("pointermove", function (e) {
+      if (!dragging) return;
+      dy = Math.max(0, e.clientY - startY);
+      sheet.style.transform = "translateY(" + dy + "px)";
+    });
+    var end = function () {
+      if (!dragging) return;
+      dragging = false;
+      sheet.classList.remove("dragging");
+      var speed = dy / Math.max(1, performance.now() - t0);
+      if (dy > 120 || (dy > 30 && speed > 0.6)) closeSheet();
+      else sheet.style.transform = "";
+    };
+    grab.addEventListener("pointerup", end);
+    grab.addEventListener("pointercancel", end);
+  })();
+
+  /* ---------- The connected handle: tap to open; on touch, slide it along the bottom edge ---------- */
+  (function () {
+    var startX = 0, startLeft = 0, moved = false, down = false;
+    try { var saved = localStorage.getItem("tileception-web-handle-x"); if (saved) floatBtn.style.setProperty("--float-x", saved); } catch (e) {}
+    floatBtn.addEventListener("pointerdown", function (e) {
+      if (!root.classList.contains("touch")) return;
+      down = true; moved = false; startX = e.clientX;
+      var r = floatBtn.getBoundingClientRect();
+      startLeft = r.left + r.width / 2;
+      floatBtn.setPointerCapture(e.pointerId);
+    });
+    floatBtn.addEventListener("pointermove", function (e) {
+      if (!down) return;
+      var dx = e.clientX - startX;
+      if (!moved && Math.abs(dx) < 8) return;
+      moved = true;
+      floatBtn.classList.add("dragging");
+      var half = floatBtn.offsetWidth / 2 + 8;
+      var x = Math.min(innerWidth - half, Math.max(half, startLeft + dx));
+      floatBtn.style.setProperty("--float-x", x + "px");
+    });
+    var up = function () {
+      if (!down) return;
+      down = false;
+      floatBtn.classList.remove("dragging");
+      if (moved) {
+        var pct = (parseFloat(floatBtn.style.getPropertyValue("--float-x")) / innerWidth * 100).toFixed(1) + "%";
+        floatBtn.style.setProperty("--float-x", pct);
+        try { localStorage.setItem("tileception-web-handle-x", pct); } catch (e) {}
+      }
+    };
+    floatBtn.addEventListener("pointerup", up);
+    floatBtn.addEventListener("pointercancel", up);
+    floatBtn.addEventListener("click", function (e) {
+      if (moved) { moved = false; e.preventDefault(); return; }
+      openSheet("quick");
+    });
+  })();
+
+  /* ---------- Actions ---------- */
+  function setActions() {
+    document.querySelectorAll('#view-settings [data-act]').forEach(function (b) { b.disabled = !connected; });
+    $("act-note").hidden = !!connected;
+    var full = !!document.fullscreenElement;
+    document.querySelectorAll(".full-label").forEach(function (l) { l.textContent = full ? "Exit full screen" : "Full screen"; });
+    document.querySelectorAll('[data-act="full"]').forEach(function (b) { if (b.classList.contains("tile")) b.setAttribute("aria-pressed", String(full)); });
+    applyScheme();
+  }
+  document.addEventListener("fullscreenchange", setActions);
+
+  sheet.addEventListener("click", function (e) {
+    var b = e.target.closest("[data-act]");
+    if (!b || b.disabled) return;
+    var act = b.dataset.act;
+    if (act === "disconnect") { disconnect(); return; }
+    if (act === "full") {
+      if (document.fullscreenElement) document.exitFullscreen().catch(function () {});
+      else if (root.requestFullscreen) root.requestFullscreen().catch(function () { toast("This browser does not allow full screen here."); });
+      else toast("This browser does not allow full screen here.");
+      return;
+    }
+    if (act === "paste") {
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        navigator.clipboard.readText().then(function (text) {
+          closeSheet();
+          toast(text ? "Pasted " + text.length + " characters on " + connected.name : "The clipboard on this device is empty.");
+        }).catch(function () { toast("Allow clipboard access to paste on the machine."); });
+      } else {
+        toast("This browser cannot read the clipboard.");
+      }
+      return;
+    }
+    if (act === "kbd") {
+      closeSheet(true);
+      var k = $("kbd");
+      k.focus({ preventScroll: true });
+      if (!root.classList.contains("touch")) toast("Typing goes to the focused window.");
+    }
+  });
+  $("kbd").addEventListener("input", function () { this.value = ""; });
+
+  /* Forget */
+  $("settings-machines").addEventListener("click", function (e) {
+    var b = e.target.closest("[data-forget]");
+    if (!b || b.disabled) return;
+    var m = machines.find(function (x) { return x.id === b.dataset.forget; });
+    var idx = machines.indexOf(m);
+    machines = machines.filter(function (x) { return x !== m; });
+    if (state.target && state.target.id === m.id) { state.target = null; setMode("idle"); $("error").hidden = true; } else render();
+    toast(m.name + " forgotten");
+    var next = $("settings-machines").querySelectorAll("[data-forget]");
+    (next[Math.min(idx, next.length - 1)] || $("sheet-title")).focus();
+  });
+
+  /* Switches */
+  sheet.addEventListener("click", function (e) {
+    var s = e.target.closest(".switch");
+    if (!s) return;
+    s.setAttribute("aria-checked", String(s.getAttribute("aria-checked") !== "true"));
+    if (s.id === "follow") { $("scheme-choice").hidden = s.getAttribute("aria-checked") === "true"; applyScheme(); }
+  });
+  document.querySelectorAll('input[name="scheme"]').forEach(function (r) { r.addEventListener("change", applyScheme); });
+
+  /* Appearance: follow the machine (its theme while connected, this device before that),
+     or a fixed choice. The machine's windows always keep the machine's colours. */
+  function applyScheme() {
+    var follow = $("follow").getAttribute("aria-checked") === "true";
+    var choice = document.querySelector('input[name="scheme"]:checked').value;
+    var scheme = follow ? (connected ? "dark" : "") : (choice === "device" ? "" : choice);
+    if (scheme) root.dataset.scheme = scheme; else delete root.dataset.scheme;
+  }
+
+  render();
+  setActions();
+})();
+</script>
+</body>
+</html>
