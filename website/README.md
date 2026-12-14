@@ -4,7 +4,7 @@ The landing page: plain HTML, CSS and one script, no build step.
 
 ```
 website/
-  public/            everything that is uploaded to the web root
+  public/            everything the site serves
     index.html       the page; all content is in the markup
     assets/site.css  De Stijl look, stacked layout and zoom layout
     assets/zoom.js   the scroll-driven zoom
@@ -16,11 +16,11 @@ website/
                      asks how to set up, adds apt.tileception.space and installs
                      the package
     setup            a symlink to resources/tileception-setup, which install
-                     fetches to ask its questions first (deploy uploads the file)
-    .htaccess        Apache settings for OVH (HTTPS redirect, types, caching)
-  Caddyfile          the same settings for the VPS's Caddy
-  Dockerfile         the VPS's image, built by the root docker-compose.yml
-  .dockerignore      what the image leaves out (.htaccess)
+                     fetches to ask its questions first (the image holds the file)
+  Caddyfile          how the site is served: types, caching, headers, the 404
+                     page and the ISO links
+  Dockerfile         the site's image, built by the root docker-compose.yml
+  .dockerignore      what the image leaves out
   changelog/
     v<version>.toml  what changed in a release, written for the changelog page
     areas.toml       the colour and name of each area (commit scope)
@@ -28,7 +28,6 @@ website/
     changelog.py     writes public/changelog/index.html from changelog/
     changelog.html   the changelog page's template
     check.sh         sanity checks, run in CI
-    deploy.sh        mirrors public/ to OVH over FTP or SFTP
     og.html          source of og.png (the link preview image)
     render-images.js renders og.png and the PNG icons with Playwright
 ```
@@ -98,11 +97,9 @@ node website/tools/render-images.js
 
 ## Deployment
 
-### On the VPS
-
-The root `docker-compose.yml` serves the site from a checkout behind the
-caddy-docker-proxy (`gateway` network), next to the browser handoff client
-at `web.tileception.space`:
+The root `docker-compose.yml` serves the site on the VPS from a checkout,
+behind the caddy-docker-proxy (`gateway` network), next to the browser
+handoff client at `web.tileception.space`:
 
 ```sh
 git pull
@@ -112,31 +109,11 @@ docker compose up -d   # or edwh setup up
 `website/Dockerfile` copies `public/` and the real `setup` file into Caddy,
 and writes the download page from the published ISO manifest while it
 builds. `pull_policy: build` builds on every `up`, and Docker refetches the
-manifest each time, so newly published ISOs show after the next `up`.
-`Caddyfile` does what `.htaccess` does on Apache; change both together
-while OVH still serves the site. The proxy's labels send `http` and `www`
-to `https://tileception.space`. `HOSTINGDOMAIN` in `.env` serves the site
-and the browser client (at `web.`) under another name, for example
+manifest each time, so newly published ISOs show after the next `up`. The
+proxy sends `http` and `www` to `https://tileception.space`.
+`HOSTINGDOMAIN` in `.env` serves the site and the browser client (at
+`web.`) under another name, for example
 `HOSTINGDOMAIN=tileception.dev.su6.nl` to try a change first.
 
-### On OVH
-
-`.github/workflows/website.yml` runs `check.sh` on pull requests and on pushes to
-`master`. Pushes to `master` that touch `website/` then upload `public/` to the
-OVH web hosting with `lftp mirror` and fetch the live page as a smoke test.
-Files in the remote web root that are not in `public/` are deleted.
-
-Set these on GitHub under Settings → Environments → `website` (or as
-repository secrets and variables):
-
-| Name               | Kind     | Value                                                                        |
-| ------------------ | -------- | ---------------------------------------------------------------------------- |
-| `OVH_FTP_HOST`     | secret   | FTP server from the OVH control panel, e.g. `ftp.cluster0XX.hosting.ovh.net` |
-| `OVH_FTP_USER`     | secret   | FTP login                                                                    |
-| `OVH_FTP_PASSWORD` | secret   | its password                                                                 |
-| `OVH_FTP_PROTOCOL` | variable | `ftp` (default) or `sftp` on plans with SSH access                           |
-| `OVH_FTP_DIR`      | variable | remote web root, default `www`                                               |
-
-OVH lists the FTP server and login under Web Cloud → Hosting plans → your plan →
-FTP-SSH. Enable the free SSL certificate for `tileception.space` there as well;
-`.htaccess` redirects every request to `https://tileception.space`.
+`.github/workflows/website.yml` runs `check.sh` and builds the image on pull
+requests and on pushes to `master`. Nothing is uploaded from CI.

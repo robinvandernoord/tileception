@@ -165,7 +165,6 @@ jobs:
       url: https://tileception.space/download/
     permissions:
       contents: read
-      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -194,8 +193,3 @@ jobs:
           printf '%s\n' "$APT_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/apt ~/.ssh/known_hosts
           iso/publish.sh entries "$MANIFEST_URL"
-      - name: Update the download page
-        # The page is made from manifest.json when the website deploys.
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run website.yml --ref master

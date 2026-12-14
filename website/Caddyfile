@@ -1,7 +1,6 @@
 # tileception.space inside its container. The caddy-docker-proxy in front
 # terminates HTTPS, sends http and www to https://tileception.space (labels
-# in the root docker-compose.yml) and passes the rest here. This does what
-# public/.htaccess does on Apache.
+# in the root docker-compose.yml) and passes the rest here.
 {
 	admin off
 	auto_https off
