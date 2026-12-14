@@ -708,6 +708,36 @@ Firefox cannot connect to a machine's local address for now (Mozilla bug
 2093779); use the machine's IPv6 address if it has one, or a Chromium
 browser. Firefox on Android and Safari are not supported.
 
+### Showing a whole screen elsewhere
+
+Instead of taking windows, a browser or another machine can mirror your
+screen: it shows the whole screen, live, and its pointer, touch and keyboard
+work on it as if they were yours.
+
+- **A browser** chooses when it pairs. The notification with the code says
+  whether the browser will extend this screen or show it; **Mirror instead**
+  (or **Extend instead**) switches before you type the code. Change it later
+  with the **Extend** and **Mirror** switch at the top of the page, with the
+  browser's button in Settings, Sharing, or with
+  `tileception msg handoff mode <name> mirror` (or `extend`). On a phone or
+  tablet, pinch to zoom into the screen and drag with two fingers to move
+  around; with a mouse, Ctrl and the wheel zoom. The machine then sends a
+  sharper picture of the part you see. Three or four fingers swipe and pinch as on
+  the machine's own touchscreen (see [Touchscreen](#touchscreen)), or as on
+  its touchpad for a gesture the touchscreen has no binding for, such as
+  four fingers up for the overview.
+- **Another Tileception machine** opens your screen as a window: run
+  `tileception msg handoff mirror <name>` there, or choose **Show its screen**
+  for it in Settings, Sharing. Close the window, or run
+  `tileception msg handoff unmirror <name>`, to stop.
+
+While your screen is watched, a red mark in the bar names who is watching,
+and a thin red line runs around the screen. Click the mark to stop it; a
+browser stopped this way waits until `tileception msg handoff retry`.
+`tileception msg handoff unwatch [name]` does the same from a terminal. Nothing
+is sent and no input is taken while the screen is locked. The screen
+mirrored is the one in use when the mirror started.
+
 ### Password manager auto-type
 
 KeePassXC 2.8 and newer can type usernames and passwords into other windows

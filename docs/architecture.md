@@ -16,7 +16,7 @@ reimplementation: it copies behaviour, not code or assets (icons, copy text).
 | Shell components | Tide defaults for the launcher, top bar, notifications, power menu and lock screen. Each stays optional and swappable through `[shell]` for external tools such as fuzzel, waybar, swaync, wlogout and swaylock.                             |
 | Configuration    | One TOML file, `~/.config/tileception/config.toml`, reloaded on save; bindings are key combinations mapped to commands.                                                                                                                      |
 | Licensing        | Dropped. No trial or license code; updates use APT rather than an in-app updater.                                                                                                                                                            |
-| Distribution     | Native `.deb` packages through `apt.tileception.space`, with CI publishing to a separate APT host backed by object storage and a CDN. The website and `/install` script deploy separately to the small OVH host.                             |
+| Distribution     | Native `.deb` packages through `apt.tileception.space`, with CI publishing to a separate APT host backed by object storage and a CDN. The website, `/install` script and browser client are served from a checkout on a VPS (`docker-compose.yml`). |
 | File manager     | Thunar, recommended by `tileception-desktop`. On Ubuntu 26.04, Nautilus pulls in GNOME Shell and GDM, and GDM competes with greetd. The ISO removes Ubuntu's Nautilus along with GNOME Shell. Folders open in Thunar first, and in Nautilus where only Nautilus is installed. |
 | App appearance   | Tileception signals light or dark mode through its portal backend (`color-scheme`). GTK3 ignores that, so the session also switches the GSettings `gtk-theme` key to its installed `-dark` variant and restores the previous value (`gtk_theme.rs`). `GTK_USE_PORTAL=1` is not used because it also moves GTK3 file dialogs to the portal and GTK3 waits on the portal at startup. |
 | Memory           | Systemd drop-ins set `MemoryLow=256M` on `user.slice`, `user-.slice`, and `session-.scope` (shared across login sessions) to keep the compositor out of swap. Launched apps run in `app-tileception-*.scope` under `app.slice` (`systemd-run --user --scope`) so they don't consume that budget; the compositor, Xwayland, plugins, helpers, and power/lock commands stay in logind's session scope for polkit, session tracking, and backlight access. |
@@ -160,6 +160,34 @@ research behind this is in `poc/handoff-web/FINDINGS.md`.
   read nothing new and the protocol number stays). A browser that reconnects
   in the same session, as it does whenever its tab was asleep, goes back to
   its edge without asking.
+
+### Mirroring a screen
+
+A browser or a machine can show a whole screen of another machine instead of
+taking its windows (`crates/tileception/src/handoff/mirror.rs`).
+
+- The screen travels as one more shared window, with the reserved id `MIRROR`
+  (2^53 - 1, the largest id JavaScript holds exactly), through the same
+  stream, tiles, video and input messages as other windows. For that window,
+  sizes and pointer positions are in pixels of the picture. Only two
+  messages are new, both sent only to machines that said `Features::MIRROR`
+  in their hello: `Mirror`, with which a machine asks for (or stops
+  watching) the other's screen, and `ScreenGesture`. That one carries three
+  or more fingers on the viewer's touchscreen, recognised there with the
+  thresholds of `touch.rs`, which the watched machine runs as the same
+  gesture on its own touchscreen (`TouchSwipe3Left` and the others), or
+  on its touchpad (`Swipe4Up`) when the touchscreen has no binding for it.
+- The watched machine draws its screen, with the pointer, into an offscreen
+  buffer and scales it to the size the viewer asked for: the viewer's area,
+  in its own pixels, keeping the screen's shape and never larger than the
+  screen. A browser that zooms in asks for a larger picture.
+- Whether a browser extends or mirrors is chosen in the pairing prompt and
+  kept with the browser (`handoff-browsers-<port>`). A machine mirrors on
+  request and shows the picture letterboxed in an ordinary window.
+- Mirroring does not need an edge: watchers get input and the clipboard while
+  they watch, even with the edge card dismissed. The watched machine always
+  says so, with a bar mark naming the watchers and a red line around the
+  screen, and either side can stop it.
 
 ## Out of scope
 

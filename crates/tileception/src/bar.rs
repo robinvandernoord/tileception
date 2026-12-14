@@ -276,6 +276,7 @@ enum Hit {
     Slot(usize),
     Media,
     Plugin(usize),
+    Watched,
     Updates,
     Network,
     /// The calendar event's chip: the one on now, or the next today.
@@ -346,6 +347,8 @@ enum ChipKind {
     Updates,
     Media,
     Capture,
+    /// Machines or browsers see this machine's screen: offers to stop them.
+    Watched,
     /// A plugin's chip, by its place in [`Tileception::plugin_chips`].
     Plugin(usize),
     Network,
@@ -784,6 +787,9 @@ impl Tileception {
             let label = if sharing { "Sharing screen" } else { "Screen captured" };
             chips.push((ChipKind::Capture, label.to_string()));
         }
+        if let Some(label) = self.watchers_label() {
+            chips.push((ChipKind::Watched, label));
+        }
         if let Some(player) = self.media.snapshot.media.active() {
             let label = match (player.title.trim(), player.artist.trim()) {
                 ("", _) => player.identity.clone(),
@@ -857,6 +863,7 @@ impl Tileception {
                     ChipKind::Network => Hit::Network,
                     ChipKind::Event => Hit::Event,
                     ChipKind::Capture => Hit::Bar,
+                    ChipKind::Watched => Hit::Watched,
                 },
             )
         }));
@@ -1037,6 +1044,7 @@ impl Tileception {
                 }
             }
             Hit::Plugin(index) => self.plugin_chip_clicked(index),
+            Hit::Watched => self.offer_stop_watching(),
             Hit::Updates => self.toggle_updates_popover(),
             Hit::Network => self.toggle_network(),
             Hit::Clock | Hit::Event => self.open_calendar(),
@@ -1467,6 +1475,7 @@ impl Tileception {
                 (ChipKind::Network, _) if self.network.zoom.open => true,
                 (ChipKind::Network, Some(Hit::Network)) => true,
                 (ChipKind::Event, Some(Hit::Event)) => true,
+                (ChipKind::Watched, Some(Hit::Watched)) => true,
                 (ChipKind::Plugin(index), Some(Hit::Plugin(hovered))) => index == hovered,
                 _ => false,
             };
@@ -1490,7 +1499,7 @@ impl Tileception {
                     theme.accent,
                 ),
                 ChipKind::Network => (glyph::WIFI_DISABLED, theme.muted),
-                ChipKind::Capture => (SCREEN, theme.danger),
+                ChipKind::Capture | ChipKind::Watched => (SCREEN, theme.danger),
                 ChipKind::Event => (glyph::CALENDAR, theme.accent),
             };
             painter.shape(

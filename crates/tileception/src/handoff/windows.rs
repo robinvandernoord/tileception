@@ -37,8 +37,8 @@ use smithay::{
 };
 use tileception_core::{Placement, Rect, WindowId};
 use tileception_handoff::{
-    Area, Canvas, Message, PeerId, Picture, PointerImage, Resumed, Room, Scroll, Source, VideoPart, unpack_pointer,
-    video,
+    Area, Canvas, MIRROR, Message, PeerId, Picture, PointerImage, Resumed, Room, Scroll, Source, VideoPart,
+    unpack_pointer, video,
 };
 
 use super::stream::Stream;
@@ -176,6 +176,15 @@ impl Remote {
         self.asked = None;
         self.cursor = None;
         self.video = None;
+    }
+
+    /// Where a screen's picture shows in a window drawn at `content`: as
+    /// large as it fits with its shape kept, centred.
+    fn screen_rect(&self, content: &Rect) -> Rect {
+        if self.body.width == 0 || self.body.height == 0 {
+            return *content;
+        }
+        crate::zoom::shown(*content, Rect::new(0.0, 0.0, f64::from(self.body.width), f64::from(self.body.height)))
     }
 
     /// Keeps its current size for while it has no picture.
@@ -373,6 +382,24 @@ impl Windows {
     pub(crate) fn remote_app(&self, window: WindowId) -> Option<String> {
         self.remote.get(&window).map(|remote| remote.app_id.clone())
     }
+
+    /// The window here showing `peer`'s screen.
+    pub(crate) fn mirror_of(&self, peer: PeerId) -> Option<WindowId> {
+        self.remote_id(peer, MIRROR)
+    }
+
+    /// The machines whose screens are shown here.
+    pub(crate) fn mirrored_peers(&self) -> Vec<PeerId> {
+        self.remote.values().filter(|remote| remote.window == MIRROR).map(|remote| remote.peer).collect()
+    }
+}
+
+impl super::Handoff {
+    /// Whether another machine's window `window` may be shown and used here
+    /// now: while linked with it, or for its screen, while connected.
+    pub(crate) fn shows(&self, peer: PeerId, window: u64) -> bool {
+        self.active_edge(peer).is_some() || window == MIRROR && self.peers.contains_key(&peer)
+    }
 }
 
 impl Tileception {
@@ -497,8 +524,11 @@ impl Tileception {
     /// about to be typed or clicked into, so pasting there works: input to
     /// its windows never crosses an edge, where selections are offered too.
     fn share_with_owner(&mut self, window: WindowId) {
-        let Some(peer) = self.handoff.windows.remote.get(&window).map(|remote| remote.peer) else { return };
-        if self.handoff.active_edge(peer).is_some() && !self.is_locked() {
+        let Some((peer, owned)) = self.handoff.windows.remote.get(&window).map(|remote| (remote.peer, remote.window))
+        else {
+            return;
+        };
+        if self.handoff.shows(peer, owned) && !self.is_locked() {
             self.share_selections(peer);
         }
     }
@@ -506,7 +536,7 @@ impl Tileception {
     /// Sends a message about another machine's window to its owner.
     fn send_to_owner(&self, local: WindowId, message: impl FnOnce(u64) -> Message) -> bool {
         let Some(remote) = self.handoff.windows.remote.get(&local) else { return false };
-        self.handoff.active_edge(remote.peer).is_some() && self.handoff.send(remote.peer, message(remote.window))
+        self.handoff.shows(remote.peer, remote.window) && self.handoff.send(remote.peer, message(remote.window))
     }
 
     /// The window being dragged past an edge goes to the machine there, or
@@ -728,8 +758,12 @@ impl Tileception {
             windows.arriving = None;
         }
         let mut lost = Vec::new();
+        let mut screens = Vec::new();
         for (window, remote) in &mut windows.remote {
-            if remote.peer == peer {
+            if remote.peer == peer && remote.window == MIRROR {
+                // A screen is asked for again, not waited for.
+                screens.push(*window);
+            } else if remote.peer == peer {
                 remote.lost = true;
                 remote.clear();
                 lost.push(*window);
@@ -745,6 +779,9 @@ impl Tileception {
             if windows.remote_keyboard == Some(window) {
                 windows.remote_keyboard = None;
             }
+        }
+        for window in screens {
+            self.drop_remote(window);
         }
         if stranded > 0 {
             let name =
@@ -850,6 +887,11 @@ impl Tileception {
             .map(|(window, _)| *window)
             .collect();
         for window in remote {
+            // Its screen is shown apart from the edges: it goes when asked,
+            // or when the connection does.
+            if self.handoff.windows.remote.get(&window).is_some_and(|remote| remote.window == MIRROR) {
+                continue;
+            }
             self.drop_remote(window);
         }
         if self.handoff.windows.arriving.is_some_and(|arriving| arriving.peer == peer) {
@@ -892,7 +934,7 @@ impl Tileception {
         (grab, button): ((f64, f64), u32),
         float: bool,
     ) {
-        if self.handoff.active_edge(peer).is_none() || self.is_locked() {
+        if !self.handoff.shows(peer, window) || self.is_locked() {
             // Not now: it goes straight back.
             self.handoff.send(peer, Message::WindowBack { window, grab, button: 0 });
             return;
@@ -925,7 +967,7 @@ impl Tileception {
         let size = (f64::from(remote.shown.0), f64::from(remote.shown.1));
         self.handoff.windows.remote.insert(local, remote);
         let now = self.now();
-        if float {
+        if float && window != MIRROR {
             self.world.add_window(local, Placement::Float, now);
             self.world.size_float(local, size.0, size.1);
         } else {
@@ -978,7 +1020,7 @@ impl Tileception {
     /// Part of a video frame for one of another machine's windows: painted
     /// into its picture, which the tiles' last message then shows.
     fn window_video(&mut self, peer: PeerId, part: &VideoPart) {
-        let paused = self.handoff.active_edge(peer).is_none() || self.is_locked();
+        let paused = !self.handoff.shows(peer, part.window) || self.is_locked();
         let codec = self.handoff.codec.clone();
         let Some(local) = self.handoff.windows.remote_id(peer, part.window) else { return };
         let Some(remote) = self.handoff.windows.remote.get_mut(&local) else { return };
@@ -1003,9 +1045,10 @@ impl Tileception {
 
     fn window_picture(&mut self, peer: PeerId, picture: &Picture) {
         // Paused sharing takes no pictures, not even ones already on the way.
-        if self.handoff.active_edge(peer).is_none() || self.is_locked() {
+        if !self.handoff.shows(peer, picture.window) || self.is_locked() {
             return;
         }
+        let own_scale = self.scale;
         let Some(local) = self.handoff.windows.remote_id(peer, picture.window) else { return };
         let Some(remote) = self.handoff.windows.remote.get_mut(&local) else { return };
         if remote.lost {
@@ -1030,7 +1073,10 @@ impl Tileception {
         let size = (canvas.width as i32, canvas.height as i32);
         remote.buffer =
             Some(MemoryRenderBuffer::from_slice(&canvas.pixels, Fourcc::Abgr8888, size, 1, Transform::Normal, None));
-        if picture.scale.is_finite() && picture.scale > 0.0 {
+        if picture.window == MIRROR {
+            // A screen is sent at the size asked for, in this screen's pixels.
+            remote.scale = own_scale;
+        } else if picture.scale.is_finite() && picture.scale > 0.0 {
             remote.scale = picture.scale;
         }
         self.handoff.send(peer, Message::WindowAck { window: picture.window, serial: picture.serial });
@@ -1038,7 +1084,7 @@ impl Tileception {
     }
 
     /// Another machine's window stops being shown here.
-    fn drop_remote(&mut self, window: WindowId) {
+    pub(crate) fn drop_remote(&mut self, window: WindowId) {
         if let Some(area) = self.area_for_window(window)
             && self.context_area().as_ref() != Some(&area)
         {
@@ -1093,9 +1139,13 @@ impl Tileception {
             .windows
             .remote
             .get(&window)
-            .is_some_and(|remote| self.handoff.active_edge(remote.peer).is_some());
+            .is_some_and(|remote| self.handoff.shows(remote.peer, remote.window));
+        let own_scale = self.scale;
         let Some(remote) = self.handoff.windows.remote.get_mut(&window) else { return };
-        let wanted = (size.w.max(1) as u32, size.h.max(1) as u32);
+        // A screen's picture is measured in this screen's pixels.
+        let factor = if remote.window == MIRROR { own_scale } else { 1.0 };
+        let wanted =
+            ((f64::from(size.w.max(1)) * factor).round() as u32, (f64::from(size.h.max(1)) * factor).round() as u32);
         if remote.asked == Some((wanted, room)) || !linked {
             return;
         }
@@ -1152,8 +1202,32 @@ impl Tileception {
             elements.extend(plain());
             return elements;
         }
-        let paused = self.handoff.active_edge(remote.peer).is_none();
+        let paused = !self.handoff.shows(remote.peer, remote.window);
         let Some(buffer) = remote.buffer.as_ref().filter(|_| !paused) else { return plain() };
+        if remote.window == MIRROR {
+            // The whole screen, its shape kept, on black.
+            let fit = remote.screen_rect(content);
+            let area = physical(&fit, self.scale);
+            let location = physical_point((fit.x, fit.y), self.scale).to_f64();
+            let body = remote.body;
+            let source = Rectangle::<f64, Logical>::new(
+                (f64::from(body.left), f64::from(body.top)).into(),
+                (f64::from(body.width), f64::from(body.height)).into(),
+            );
+            let size: Size<i32, Logical> = (area.size.w, area.size.h).into();
+            let shown = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                location,
+                buffer,
+                (alpha < 1.0).then_some(alpha),
+                Some(source),
+                Some(size),
+                Kind::Unspecified,
+            );
+            let mut elements: Vec<OutputElement> = shown.into_iter().map(OutputElement::Memory).collect();
+            elements.push(solid(content, [0.0, 0.0, 0.0, alpha], self.scale));
+            return elements;
+        }
         let area = physical(content, self.scale);
         let location = physical_point((content.x, content.y), self.scale).to_f64();
         // The part of the picture shown: the window itself, unless cut off.
@@ -1189,7 +1263,7 @@ impl Tileception {
         scale: (f64, f64),
     ) -> Vec<OutputElement> {
         let Some(remote) = self.handoff.windows.remote.get(&window) else { return Vec::new() };
-        if remote.lost || self.handoff.active_edge(remote.peer).is_none() {
+        if remote.lost || !self.handoff.shows(remote.peer, remote.window) {
             return Vec::new();
         }
         let Some(buffer) = remote.buffer.as_ref() else { return Vec::new() };
@@ -1226,7 +1300,9 @@ impl Tileception {
         let windows = &self.handoff.windows;
         let window = windows.pressed.map(|(window, _)| window).or(windows.hovered)?;
         let remote = windows.remote.get(&window).filter(|remote| !remote.lost)?;
-        self.handoff.active_edge(remote.peer)?;
+        if !self.handoff.shows(remote.peer, remote.window) {
+            return None;
+        }
         match remote.cursor.as_ref()? {
             RemoteCursor::Hidden => Some(Vec::new()),
             RemoteCursor::Picture { buffer, size, hotspot, scale } => {
@@ -1299,9 +1375,18 @@ impl Tileception {
         open.into_iter().find(|window| drawn.iter().any(|drawn| drawn.window_id == *window))
     }
 
-    /// A point in another machine's window, in its logical pixels.
+    /// A point in another machine's window, in its logical pixels; in a
+    /// screen's, in its picture's pixels.
     fn remote_point(&self, window: WindowId, pos: Point<f64, Logical>) -> Option<(f64, f64)> {
         let drawn = self.drawn_windows(self.now()).into_iter().find(|drawn| drawn.window_id == window)?;
+        if let Some(remote) = self.handoff.windows.remote.get(&window).filter(|remote| remote.window == MIRROR) {
+            let fit = remote.screen_rect(&drawn.content);
+            let fraction = |offset: f64, start: f64, length: f64| ((offset - start) / length.max(1.0)).clamp(0.0, 1.0);
+            return Some((
+                fraction(pos.x, fit.x, fit.w) * f64::from(remote.body.width),
+                fraction(pos.y, fit.y, fit.h) * f64::from(remote.body.height),
+            ));
+        }
         let (scale_x, scale_y) = drawn.scale;
         (scale_x > 0.0 && scale_y > 0.0)
             .then(|| ((pos.x - drawn.content.x) / scale_x, (pos.y - drawn.content.y) / scale_y))

@@ -15,6 +15,7 @@ mod edges;
 mod files;
 mod forward;
 mod keymap;
+pub(crate) mod mirror;
 pub mod pair;
 mod prompt;
 mod screens;
@@ -130,6 +131,9 @@ pub(crate) enum Link {
     /// Someone said no; asked again only after `handoff retry` or when the
     /// other machine's user places this one.
     Dismissed,
+    /// A browser that shows this machine's whole screen instead of being
+    /// placed at an edge of it.
+    Mirror,
 }
 
 pub(crate) struct Peer {
@@ -139,6 +143,15 @@ pub(crate) struct Peer {
     pub features: Features,
     /// A browser rather than a machine.
     pub browser: bool,
+}
+
+/// A browser asking to pair, and how it is to share once paired.
+struct Pairing {
+    /// The notification showing its code.
+    notification: u32,
+    name: String,
+    code: String,
+    mirror: bool,
 }
 
 #[derive(Default)]
@@ -174,8 +187,10 @@ pub struct Handoff {
     /// The video codec, where its library is installed: None means windows
     /// go and come as tiles only.
     pub(crate) codec: Option<Codec>,
-    /// The notification showing a pairing code, while a browser waits.
-    pairing: Option<u32>,
+    /// The browser waiting to pair, while its code shows.
+    pairing: Option<Pairing>,
+    /// Machines and browsers that see this machine's screen.
+    pub(crate) watches: mirror::Watches,
     /// Where each browser was placed last, until this session ends: a
     /// browser reconnects whenever its tab was asleep, and goes back there
     /// instead of asking again.
@@ -205,6 +220,12 @@ impl Handoff {
         }
     }
 
+    /// Whether clipboards go between this machine and `peer` now: linked
+    /// at an edge, or one of them showing the other's screen.
+    pub(crate) fn shares_clipboard(&self, peer: PeerId) -> bool {
+        self.active_edge(peer).is_some() || self.watches.watching(peer) || self.windows.mirror_of(peer).is_some()
+    }
+
     /// The machine linked at this edge, when sharing with it is on.
     pub(crate) fn peer_at(&self, output: &str, side: Side) -> Option<PeerId> {
         self.peers.iter().find_map(|(peer, entry)| match &entry.link {
@@ -221,6 +242,20 @@ impl Handoff {
             }
             _ => false,
         })
+    }
+
+    /// A machine (not a browser) by name or hex id; the only one when none
+    /// is given.
+    fn find_machine(&self, name: Option<&str>) -> Result<PeerId, String> {
+        if name.is_some() {
+            return self.find(name);
+        }
+        let mut machines = self.peers.iter().filter(|(_, entry)| !entry.browser).map(|(peer, _)| *peer);
+        match (machines.next(), machines.next()) {
+            (Some(peer), None) => Ok(peer),
+            (None, _) => Err("no machine is connected".into()),
+            _ => Err("more than one machine is connected; name one".into()),
+        }
     }
 
     /// A peer by name (any case) or hex id; the only one when none is given.
@@ -262,6 +297,28 @@ pub enum HandoffCommand {
     Browsers,
     /// Unpairs a browser, by name or hex id.
     Forget(String),
+    /// Shows another machine's screen here, as a window.
+    Mirror(Option<String>),
+    /// Stops showing it.
+    Unmirror(Option<String>),
+    /// Stops a machine or browser (or all) seeing this machine's screen.
+    Unwatch(Option<String>),
+    /// Whether a paired browser mirrors this machine's screen or extends it.
+    Mode {
+        browser: String,
+        mirror: bool,
+    },
+    /// Whether the browser pairing now will mirror or extend.
+    Pairing(bool),
+}
+
+/// `mirror` or `extend`.
+fn parse_mode(word: &str) -> Option<bool> {
+    match word {
+        "mirror" => Some(true),
+        "extend" => Some(false),
+        _ => None,
+    }
 }
 
 pub fn parse(args: &[&str]) -> Result<HandoffCommand, String> {
@@ -286,7 +343,22 @@ pub fn parse(args: &[&str]) -> Result<HandoffCommand, String> {
         ["reclaim", name @ ..] => Ok(HandoffCommand::Reclaim(Some(name.join(" ")))),
         ["browsers"] => Ok(HandoffCommand::Browsers),
         ["forget", name @ ..] if !name.is_empty() => Ok(HandoffCommand::Forget(name.join(" "))),
-        _ => Err("handoff takes status, edge, dismiss, retry, resume, home, reclaim, browsers or forget".into()),
+        ["mirror"] => Ok(HandoffCommand::Mirror(None)),
+        ["mirror", name @ ..] => Ok(HandoffCommand::Mirror(Some(name.join(" ")))),
+        ["unmirror"] => Ok(HandoffCommand::Unmirror(None)),
+        ["unmirror", name @ ..] => Ok(HandoffCommand::Unmirror(Some(name.join(" ")))),
+        ["unwatch"] => Ok(HandoffCommand::Unwatch(None)),
+        ["unwatch", name @ ..] => Ok(HandoffCommand::Unwatch(Some(name.join(" ")))),
+        ["mode", name @ .., mode] if !name.is_empty() => {
+            let mirror = parse_mode(mode).ok_or("handoff mode needs <browser> <mirror|extend>")?;
+            Ok(HandoffCommand::Mode { browser: name.join(" "), mirror })
+        }
+        ["pairing", mode] => {
+            Ok(HandoffCommand::Pairing(parse_mode(mode).ok_or("handoff pairing needs mirror or extend")?))
+        }
+        _ => Err("handoff takes status, edge, dismiss, retry, resume, home, reclaim, browsers, forget, mirror, \
+                  unmirror, unwatch, mode or pairing"
+            .into()),
     }
 }
 
@@ -390,7 +462,8 @@ impl Tileception {
                 None
             }
         };
-        let features = if self.handoff.codec.is_some() { Features::VIDEO } else { Features::default() };
+        let features = Features::MIRROR;
+        let features = if self.handoff.codec.is_some() { features.with(Features::VIDEO) } else { features };
         let web = config.web.then(|| WebSettings { port: config.port, clients: state_path(config.port, "browsers") });
         let settings = Settings {
             name: config.name.unwrap_or_else(host_name),
@@ -429,6 +502,7 @@ impl Tileception {
         }
         let peers: Vec<PeerId> = self.handoff.peers.keys().copied().collect();
         for peer in peers {
+            self.stop_watch(peer, false);
             self.forget_input(peer);
             self.clipboard_peer_gone(peer);
             self.drags_peer_gone(peer);
@@ -436,6 +510,11 @@ impl Tileception {
         }
         // Including windows still waiting for a machine that went away.
         self.reclaim_windows(None);
+        for peer in self.handoff.windows.mirrored_peers() {
+            if let Some(window) = self.handoff.windows.mirror_of(peer) {
+                self.drop_remote(window);
+            }
+        }
         let waiting: Vec<PeerId> = self.handoff.windows.remote.values().map(|remote| remote.peer).collect();
         for peer in waiting {
             self.windows_peer_gone(peer);
@@ -444,8 +523,8 @@ impl Tileception {
         self.handoff.prompt = prompt::Prompt::default();
         self.handoff.service = None;
         self.handoff.codec = None;
-        if let Some(notification) = self.handoff.pairing.take() {
-            self.close_local_notification(notification);
+        if let Some(pairing) = self.handoff.pairing.take() {
+            self.close_local_notification(pairing.notification);
         }
         if let Some(token) = self.handoff.token.take() {
             self.loop_handle.remove(token);
@@ -489,6 +568,19 @@ impl Tileception {
                 entry.features = features;
                 entry.browser = browser;
                 let asking = entry.link != Link::Dismissed || !self.handoff.prompt.dismissed.contains(&peer);
+                // A browser paired to mirror is shown the screen straight away.
+                let mirror = browser
+                    && asking
+                    && self.handoff.service.as_ref().is_some_and(|service| {
+                        service.web_clients().iter().any(|client| client.peer == peer && client.mirror)
+                    });
+                if mirror {
+                    // A new connection: its picture starts over.
+                    self.stop_watch(peer, false);
+                    self.set_browser_mirror(peer, true);
+                    self.schedule_render();
+                    return;
+                }
                 if asking {
                     entry.link = Link::Asking { ours: None, theirs: false };
                 }
@@ -500,6 +592,7 @@ impl Tileception {
             }
             Event::Received { peer, message } => self.handoff_message(peer, message),
             Event::Disconnected { peer } => {
+                self.stop_watch(peer, false);
                 if self.handoff.forwarding == Some(peer) {
                     self.stop_forwarding(forward::Back::Gone);
                 }
@@ -516,19 +609,14 @@ impl Tileception {
             Event::Refused { .. } => {}
             Event::PairCode { name, code } => {
                 if let Some(old) = self.handoff.pairing.take() {
-                    self.close_local_notification(old);
+                    self.close_local_notification(old.notification);
                 }
-                let summary = format!("Pairing code: {} {}", &code[..3], &code[3..]);
-                let body = format!(
-                    "{name} asks to connect to this computer. To allow it, type this code there. If you did not \
-                     ask for this, ignore it."
-                );
-                let notification = self.notify_locally_with(&summary, &body, Urgency::Critical, vec![("Ignore", None)]);
-                self.handoff.pairing = Some(notification);
+                self.handoff.pairing = Some(Pairing { notification: 0, name, code, mirror: false });
+                self.show_pairing();
             }
             Event::PairEnded => {
-                if let Some(notification) = self.handoff.pairing.take() {
-                    self.close_local_notification(notification);
+                if let Some(pairing) = self.handoff.pairing.take() {
+                    self.close_local_notification(pairing.notification);
                 }
             }
             Event::Paired { name } => {
@@ -538,6 +626,31 @@ impl Tileception {
             }
         }
         self.schedule_render();
+    }
+
+    /// The notification with the code of the browser waiting to pair, and
+    /// a button that switches how it is to share.
+    fn show_pairing(&mut self) {
+        let Some(pairing) = self.handoff.pairing.as_ref() else { return };
+        let (name, code, mirror) = (pairing.name.clone(), pairing.code.clone(), pairing.mirror);
+        self.close_local_notification(pairing.notification);
+        let summary = format!("Pairing code: {} {}", &code[..3.min(code.len())], &code[3.min(code.len())..]);
+        let sharing = if mirror {
+            "It will show this screen, which it can use."
+        } else {
+            "It will extend this screen: you place it at an edge."
+        };
+        let body = format!(
+            "{name} asks to connect to this computer. To allow it, type this code there. {sharing} If you did not \
+             ask for this, ignore it."
+        );
+        let switch = if mirror { "Extend instead" } else { "Mirror instead" };
+        let command = crate::commands::Command::Handoff(HandoffCommand::Pairing(!mirror));
+        let buttons = vec![(switch, Some(command)), ("Ignore", None)];
+        let notification = self.notify_locally_with(&summary, &body, Urgency::Critical, buttons);
+        if let Some(pairing) = self.handoff.pairing.as_mut() {
+            pairing.notification = notification;
+        }
     }
 
     fn handoff_message(&mut self, peer: PeerId, message: Message) {
@@ -557,7 +670,7 @@ impl Tileception {
                     self.handoff.prompt.dismissed.remove(&peer);
                     entry.link = Link::Asking { ours: None, theirs: true };
                 }
-                Link::Linked { .. } => {}
+                Link::Linked { .. } | Link::Mirror => {}
             },
             Message::Dismissed => {
                 entry.link = Link::Dismissed;
@@ -566,6 +679,7 @@ impl Tileception {
                 self.windows_peer_gone(peer);
                 self.handoff.edges.forget(peer);
             }
+            Message::Mirror { wanted } => self.mirror_asked(peer, wanted),
             Message::Paused => {
                 if let Link::Linked { paused, .. } = &mut entry.link
                     && paused.is_none()
@@ -656,7 +770,11 @@ impl Tileception {
                 };
                 self.peer_screen(peer, room);
             }
-            message => self.window_message(peer, message),
+            message => {
+                if let Some(message) = self.watch_message(peer, message) {
+                    self.window_message(peer, message);
+                }
+            }
         }
     }
 
@@ -760,6 +878,7 @@ impl Tileception {
             Link::Asking { theirs, .. } => *theirs,
             Link::Dismissed => false,
             Link::Linked { .. } => return Err("already sharing with that machine".into()),
+            Link::Mirror => return Err("it shows this screen; switch it to extend first".into()),
         };
         self.handoff.prompt.dismissed.remove(&peer);
         entry.link =
@@ -781,6 +900,11 @@ impl Tileception {
         self.handoff.send(peer, Message::Dismissed);
         self.unlink(peer);
         self.windows_peer_gone(peer);
+        // Showing screens is apart from the edges, except for a browser,
+        // whose only link is mirroring.
+        if self.handoff.peers.get(&peer).is_some_and(|entry| entry.browser) {
+            self.stop_watch(peer, true);
+        }
         self.schedule_render();
     }
 
@@ -797,10 +921,27 @@ impl Tileception {
             }
             HandoffCommand::Retry => {
                 self.handoff.prompt.dismissed.clear();
-                for entry in self.handoff.peers.values_mut() {
+                let mirroring: Vec<PeerId> = self
+                    .handoff
+                    .service
+                    .as_ref()
+                    .map(|service| service.web_clients().into_iter().filter(|client| client.mirror))
+                    .into_iter()
+                    .flatten()
+                    .map(|client| client.peer)
+                    .collect();
+                let mut again = Vec::new();
+                for (peer, entry) in &mut self.handoff.peers {
                     if entry.link == Link::Dismissed {
-                        entry.link = Link::Asking { ours: None, theirs: false };
+                        entry.link = Link::Asking { ours: None, theirs: entry.browser };
+                        if mirroring.contains(peer) {
+                            again.push(*peer);
+                        }
                     }
+                }
+                // A browser paired to mirror is shown the screen again.
+                for peer in again {
+                    self.set_browser_mirror(peer, true);
                 }
                 self.schedule_render();
             }
@@ -821,6 +962,42 @@ impl Tileception {
                     .ok_or_else(|| format!("no paired browser called {name:?}"))?;
                 service.forget_web_client(client.peer);
             }
+            HandoffCommand::Mirror(machine) => {
+                let peer = self.handoff.find_machine(machine.as_deref())?;
+                self.mirror_peer(peer)?;
+            }
+            HandoffCommand::Unmirror(machine) => {
+                let peer = match machine {
+                    Some(name) => self.handoff.find(Some(&name))?,
+                    None => {
+                        self.handoff.windows.mirrored_peers().into_iter().next().ok_or("no screen is shown here")?
+                    }
+                };
+                self.unmirror_peer(peer)?;
+            }
+            HandoffCommand::Unwatch(name) => {
+                let peer = name.map(|name| self.handoff.find(Some(&name))).transpose()?;
+                self.unwatch(peer)?;
+            }
+            HandoffCommand::Mode { browser, mirror } => {
+                let service = self.handoff.service.as_ref().ok_or("handoff is off")?;
+                let client = service
+                    .web_clients()
+                    .into_iter()
+                    .find(|client| {
+                        client.name.eq_ignore_ascii_case(&browser) || format!("{:016x}", client.peer) == browser
+                    })
+                    .ok_or_else(|| format!("no paired browser called {browser:?}"))?;
+                self.switch_browser_mirror(client.peer, mirror);
+            }
+            HandoffCommand::Pairing(mirror) => {
+                let pairing = self.handoff.pairing.as_mut().ok_or("no browser is pairing")?;
+                pairing.mirror = mirror;
+                if let Some(service) = &self.handoff.service {
+                    service.set_pairing_mirror(mirror);
+                }
+                self.show_pairing();
+            }
             HandoffCommand::Reclaim(machine) => {
                 if self.reclaim_windows(machine.as_deref()) == 0 {
                     return Err(match machine {
@@ -839,7 +1016,8 @@ impl Tileception {
         let mut list = format!("browsers connect on UDP port {port}\n");
         for client in service.web_clients() {
             let connected = if self.handoff.peers.contains_key(&client.peer) { " (connected)" } else { "" };
-            list.push_str(&format!("{} {:016x}{connected}\n", client.name, client.peer));
+            let mode = if client.mirror { "mirrors" } else { "extends" };
+            list.push_str(&format!("{} {:016x} {mode}{connected}\n", client.name, client.peer));
         }
         list
     }
@@ -876,11 +1054,17 @@ impl Tileception {
                     }
                 ),
                 Link::Dismissed => "dismissed".to_string(),
+                Link::Mirror => "mirrors this screen".to_string(),
             };
             let input = if self.handoff.forwarding == Some(*peer) { ", has this machine's input" } else { "" };
             let video = if entry.features.has(Features::VIDEO) { "" } else { ", takes no video" };
             let browser = if entry.browser { ", a browser" } else { "" };
-            status.push_str(&format!("{} {peer:016x} {state}{input}{video}{browser}\n", entry.name));
+            let watching = match self.handoff.watches.by_peer.get(peer) {
+                Some(watch) => format!(", watches {}", watch.output),
+                None => String::new(),
+            };
+            let shown = if self.handoff.windows.mirror_of(*peer).is_some() { ", its screen is shown here" } else { "" };
+            status.push_str(&format!("{} {peer:016x} {state}{input}{video}{browser}{watching}{shown}\n", entry.name));
         }
         for (name, protocol) in &self.handoff.incompatible {
             status.push_str(&format!(
@@ -938,5 +1122,13 @@ mod tests {
             parse(&["reclaim", "Robin's", "laptop"]),
             Ok(HandoffCommand::Reclaim(Some("Robin's laptop".into())))
         );
+        assert_eq!(parse(&["mirror", "big", "desk"]), Ok(HandoffCommand::Mirror(Some("big desk".into()))));
+        assert_eq!(parse(&["unwatch"]), Ok(HandoffCommand::Unwatch(None)));
+        assert_eq!(
+            parse(&["mode", "Chrome", "on", "Android", "mirror"]),
+            Ok(HandoffCommand::Mode { browser: "Chrome on Android".into(), mirror: true })
+        );
+        assert!(parse(&["mode", "Chrome", "sideways"]).is_err());
+        assert_eq!(parse(&["pairing", "extend"]), Ok(HandoffCommand::Pairing(false)));
     }
 }

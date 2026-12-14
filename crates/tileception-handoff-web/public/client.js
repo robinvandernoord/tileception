@@ -15,10 +15,36 @@ const OPENING_MS = 8000;
 const PING_MS = 2000;
 // Linux input button codes.
 const BUTTONS = [0x110, 0x112, 0x111, 0x113, 0x114];
-// What this browser can do beyond the protocol's basics: H.264.
+// What this browser can do beyond the protocol's basics: H.264, and
+// showing the machine's whole screen.
 const VIDEO = 1;
+const MIRROR = 2;
+// The window that is the machine's whole screen (tileception_handoff::MIRROR).
+export const SCREEN = Number.MAX_SAFE_INTEGER;
+// How far a mirrored screen zooms in.
+const MOST_ZOOM = 6;
 const TEXT_TYPES = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"];
 const LARGEST_PASTE = 4 * 1024 * 1024;
+// Touch: how far a finger may move and still tap, in pixels; how long to
+// hold before a drag presses, and between taps for a trackpad drag, in
+// milliseconds; how much faster a trackpad finger moves the pointer.
+const TAP_SLOP = 10;
+const HOLD = 450;
+const DOUBLE_TAP = 300;
+const TRACKPAD_SPEED = 1.5;
+// Room kept between the place being typed into and the keyboard, in pixels.
+const KEYBOARD_MARGIN = 72;
+// How much an on-screen keyboard's field keeps before it starts afresh.
+const TYPED_KEPT = 200;
+// When three or more fingers on a machine's screen make a gesture there, as
+// its own touchscreen decides (touch.rs): how far they close or spread for a
+// pinch, and how far they travel, in CSS pixels, for a swipe.
+const MANY_PINCH_IN = 0.7;
+const MANY_PINCH_OUT = 1.4;
+const MANY_SWIPE = 80;
+const BACKSPACE = codeOf("Backspace");
+const ARROW_LEFT = codeOf("ArrowLeft");
+const ARROW_RIGHT = codeOf("ArrowRight");
 // How long a paste key waits for the browser's paste, in milliseconds.
 const PASTE_WAIT = 300;
 
@@ -66,6 +92,11 @@ export class Client extends EventTarget {
   state = "idle";
   machine = null;
   latency = null;
+  // The machine shows its whole screen here, instead of windows dragged
+  // to this device's edge.
+  mirroring = false;
+  // The machine can show its whole screen.
+  canMirror = false;
 
   #link = null;
   #desk = null;
@@ -197,8 +228,20 @@ export class Client extends EventTarget {
     this.#desk?.offer(text);
   }
 
+  // Asks the machine to show its whole screen here from now on, or to go
+  // back to extending its screen with this device. The machine remembers.
+  setMirror(on) {
+    if (!this.canMirror || (this.state !== "connected" && this.state !== "linked")) return false;
+    this.#switching = !on;
+    return this.send({ Mirror: { wanted: on } });
+  }
+
+  // The screen goes because this page asked.
+  #switching = false;
+
+  // Shows or hides the on-screen keyboard; true when it shows now.
   showKeyboard() {
-    this.#desk?.showKeyboard();
+    return this.#desk?.showKeyboard() ?? false;
   }
 
   // Sends one message; false once the connection is gone.
@@ -235,7 +278,7 @@ export class Client extends EventTarget {
       return;
     }
     const connection = record
-      ? Connection.connect(fromBase64(record.client), fromBase64(record.secret), browserName(), VIDEO)
+      ? Connection.connect(fromBase64(record.client), fromBase64(record.secret), browserName(), VIDEO | MIRROR)
       : Connection.pair(browserName());
     const link = { transport, connection, writer: null, record, address, ping: null };
     this.#link = link;
@@ -325,6 +368,7 @@ export class Client extends EventTarget {
         }
         this.#reconnects = 0;
         this.machine = { id: event.machine, name: event.name, address: link.address };
+        this.canMirror = (event.features & MIRROR) !== 0;
         this.#touch(event.machine, event.name);
         this.#state("connected");
         // A browser has no edges to choose: only the machine's user places it.
@@ -379,6 +423,21 @@ export class Client extends EventTarget {
     if (name === "Dismissed") {
       this.#state("connected");
       this.#desk?.dismissed();
+      return;
+    }
+    // The whole screen: shown here as long as it comes, used as if placed.
+    if (name === "WindowShown" && body.window === SCREEN) {
+      this.mirroring = true;
+      this.#desk?.message(name, body);
+      this.#state("linked");
+      return;
+    }
+    if (name === "WindowGone" && body.window === SCREEN) {
+      this.mirroring = false;
+      this.#desk?.message(name, body);
+      if (!this.#switching) this.toast(`${this.machine?.name ?? "The machine"} stopped showing its screen here.`);
+      this.#switching = false;
+      if (this.state === "linked") this.#state("connected");
       return;
     }
     this.#desk?.message(name, body);
@@ -453,6 +512,7 @@ export class Client extends EventTarget {
     } catch {}
     this.#closing = false;
     this.latency = null;
+    this.mirroring = false;
   }
 
   pixels(window, area) {
@@ -479,7 +539,6 @@ class Desk {
   #requests = 0;
   #keyboard;
   #resize;
-  #touch = null;
 
   constructor(element, client) {
     this.#element = element;
@@ -492,10 +551,27 @@ class Desk {
     this.#keyboard = document.createElement("textarea");
     this.#keyboard.className = "handoff-keyboard";
     this.#keyboard.setAttribute("aria-label", "Type into the focused window");
+    // Ask the on-screen keyboard for no suggestions or corrections. Some
+    // keyboards offer them anyway; #typedText then follows what they replace.
     this.#keyboard.autocapitalize = "off";
     this.#keyboard.spellcheck = false;
+    for (const [name, value] of [["autocomplete", "off"], ["autocorrect", "off"], ["writingsuggestions", "false"]]) {
+      this.#keyboard.setAttribute(name, value);
+    }
     element.append(this.#keyboard);
     this.#keyboard.addEventListener("input", () => this.#typedText());
+    this.#keyboard.addEventListener("compositionstart", () => (this.#composing = true));
+    this.#keyboard.addEventListener("compositionend", () => {
+      this.#composing = false;
+      this.#typedText();
+    });
+    document.addEventListener("selectionchange", () => this.#typedCaret());
+    this.#keyboard.addEventListener("blur", () => {
+      if (navigator.virtualKeyboard) navigator.virtualKeyboard.overlaysContent = false;
+      this.#keyboardTop = null;
+      this.#keyboardMoved();
+    });
+    navigator.virtualKeyboard?.addEventListener("geometrychange", () => this.#keyboardGeometry());
     // Pasting here offers the text to the machine, as Paste to machine does.
     this.#keyboard.addEventListener("paste", (event) => {
       // A paste key's paste is #paste's.
@@ -508,7 +584,7 @@ class Desk {
     this.#resize.observe(element);
     // A paste key lets the browser paste first: what this device copied
     // becomes the machine's clipboard, and then the key reaches the window.
-    document.addEventListener("paste", (event) => this.#paste(event));
+    document.addEventListener("paste", (event) => this.#paste(event), { capture: true });
     document.addEventListener("keydown", (event) => this.#key(event, true));
     document.addEventListener("keyup", (event) => this.#key(event, false));
     window.addEventListener("blur", () => this.#releaseKeys());
@@ -681,11 +757,28 @@ class Desk {
     this.#count();
   }
 
-  // Windows share the page side by side, each as wide as its share.
+  // Windows share the page side by side, each as wide as its share. The
+  // machine's whole screen fills the page.
   #layout() {
     const { width, height } = this.#size();
     const count = this.#order.length;
     if (this.#edge) this.#tellSize();
+    const screen = this.#windows.get(SCREEN);
+    if (screen) {
+      // With an on-screen keyboard up, the screen fits in what it leaves.
+      const top = this.#element.getBoundingClientRect().top;
+      const room = this.#keyboardTop == null ? height : Math.max(1, Math.min(height, Math.round(this.#keyboardTop - top)));
+      const before = screen.view();
+      screen.place({ left: 0, top: 0, width, height: room });
+      // Zoomed in, the place last pointed at stays above the keyboard.
+      const after = screen.view();
+      if (room < height && this.#lookAt && before && after) {
+        const y = this.#lookAt.y + after.y - before.y;
+        screen.zoom(1, { x: 0, y: 0 }, { x: 0, y: Math.min(0, room - KEYBOARD_MARGIN - y) });
+      }
+      this.#askScreenSize(screen);
+      return;
+    }
     if (!count) return;
     const gap = 8;
     // Windows start below the page's settings button (desk.css).
@@ -701,6 +794,14 @@ class Desk {
         WindowSize: { window: id, width: Math.max(1, Math.round(content.width)), height: Math.max(1, Math.round(content.height)), room },
       });
     });
+  }
+
+  // The machine sends its screen at the size it shows here, in this
+  // device's pixels, zoom included.
+  #askScreenSize(screen) {
+    const wanted = screen.wanted();
+    if (!wanted) return;
+    this.#client.send({ WindowSize: { window: SCREEN, ...wanted, room: { left: 0, top: 0, width: wanted.width, height: wanted.height } } });
   }
 
   close(id) {
@@ -862,19 +963,20 @@ class Desk {
   // --- This device's own input ---
 
   // Pointer input on a window's picture, from this device's mouse, pen or
-  // finger. Touch is a pointer at the finger ("direct") or moves the
-  // pointer like a touchpad ("trackpad").
+  // finger. A mouse or pen is the machine's pointer where it points; touch
+  // goes through #touchInput.
   pointerEvent(event, id) {
     if (!this.#linked) return;
     const at = this.#pagePoint(event);
-    if (event.pointerType === "touch" && this.#client.option("touch") === "trackpad") {
-      this.#trackpad(event, at);
+    if (event.pointerType === "touch") {
+      this.#touchInput(event, at);
       return;
     }
     if (event.type === "pointerdown") {
       event.target.setPointerCapture?.(event.pointerId);
       this.#hover(at);
       this.#buttonAt(at, BUTTONS[event.button] ?? BUTTONS[0], true);
+      this.#looking(at);
     } else if (event.type === "pointerup" || event.type === "pointercancel") {
       this.#buttonAt(at, BUTTONS[event.button] ?? BUTTONS[0], false);
     } else if (event.type === "pointermove") {
@@ -886,46 +988,245 @@ class Desk {
     event.preventDefault();
   }
 
-  // A finger moves this device's own pointer, drawn like the machine's;
-  // a tap clicks.
-  #trackpad(event, at) {
+  // Fingers on the windows, as on a phone ("direct"): a tap clicks where it
+  // lands, a drag scrolls, holding still and then dragging presses and drags
+  // (to select or move), and a tap with two fingers right-clicks. Or as on a
+  // laptop's touchpad ("trackpad"): a finger moves the pointer, a tap
+  // clicks where it is, tapping and then holding drags, and two fingers
+  // scroll or, tapped, right-click.
+  #fingers = new Map();
+  #gesture = null;
+  #lastTap = 0;
+
+  #touchInput(event, at) {
     event.preventDefault();
-    if (event.type === "pointerdown") {
-      this.#touch = { from: at, start: performance.now(), moved: 0 };
+    const trackpad = this.#client.option("touch") === "trackpad";
+    const { type, pointerId } = event;
+    if (type === "pointerdown") {
+      event.target.setPointerCapture?.(pointerId);
+      this.#fingers.set(pointerId, at);
+      if (this.#fingers.size === 1) this.#startGesture(at, trackpad);
+      else if (this.#gesture && !this.#gesture.dragging) {
+        this.#gesture.two = true;
+        clearTimeout(this.#gesture.hold);
+        if (this.#fingers.size >= 3 && this.#windows.has(SCREEN)) this.#startMany(trackpad);
+      }
+      return;
+    }
+    const from = this.#fingers.get(pointerId);
+    const gesture = this.#gesture;
+    if (!from || !gesture) return;
+    if (type === "pointermove") {
+      this.#fingers.set(pointerId, at);
+      const right = at.x - from.x;
+      const down = at.y - from.y;
+      gesture.moved += Math.abs(right) + Math.abs(down);
+      gesture.at = at;
+      if (gesture.many) {
+        this.#moveMany(gesture.many);
+        return;
+      }
+      // Two fingers on the machine's screen zoom and move it, here only.
+      const screen = this.#windows.get(SCREEN);
+      if (screen && gesture.two && this.#fingers.size > 1 && !gesture.dragging) {
+        clearTimeout(gesture.hold);
+        this.#pinch(screen, gesture);
+        return;
+      }
+      // With two fingers each moves half of the scroll.
+      const share = this.#fingers.size > 1 ? 0.5 : 1;
+      if (gesture.dragging && !trackpad) this.#hover(at);
+      else if (trackpad && !gesture.two) this.#movePointer(right * TRACKPAD_SPEED, down * TRACKPAD_SPEED);
+      else if (gesture.two || gesture.moved > TAP_SLOP) {
+        clearTimeout(gesture.hold);
+        gesture.scrolling = true;
+        this.#scrollFinger(trackpad ? this.#pointerAt() : gesture.start, -right * share, -down * share);
+      }
+    } else if (type === "pointerup" || type === "pointercancel") {
+      this.#fingers.delete(pointerId);
+      // A finger lifted before the gesture was clear: the others would move
+      // its middle, so it ends here.
+      if (gesture.many) gesture.many.done = true;
+      if (this.#fingers.size === 0) this.#endGesture(type === "pointercancel", trackpad);
+    }
+  }
+
+  // Three or more fingers on the machine's screen make a gesture there, as
+  // on its own touchscreen: a swipe or a pinch, once it is clear which.
+  // Each finger that joins starts it again from where they are.
+  #startMany(trackpad) {
+    const gesture = this.#gesture;
+    if (gesture.scrolling) {
+      this.#scrollFinger(trackpad ? this.#pointerAt() : gesture.start, 0, 0);
+      gesture.scrolling = false;
+    }
+    if (gesture.many?.done) return;
+    gesture.many = { count: this.#fingers.size, ...this.#shape(), done: false };
+  }
+
+  #moveMany(many) {
+    if (many.done) return;
+    const { centre, spread } = this.#shape();
+    const ratio = many.spread > 1 ? spread / many.spread : 1;
+    const right = centre.x - many.centre.x;
+    const down = centre.y - many.centre.y;
+    let found = null;
+    if (ratio <= MANY_PINCH_IN) found = "PinchIn";
+    else if (ratio >= MANY_PINCH_OUT) found = "PinchOut";
+    else if (Math.hypot(right, down) >= MANY_SWIPE) {
+      if (Math.abs(right) > Math.abs(down)) found = right > 0 ? "SwipeRight" : "SwipeLeft";
+      else found = down > 0 ? "SwipeDown" : "SwipeUp";
+    }
+    if (!found) return;
+    many.done = true;
+    // Commands such as zooming in aim where the fingers are.
+    if (this.#client.option("touch") !== "trackpad") this.#hover(centre);
+    this.#client.send({ ScreenGesture: { fingers: Math.min(5, many.count), gesture: found } });
+  }
+
+  // The middle of the fingers and their mean distance from it.
+  #shape() {
+    const points = [...this.#fingers.values()];
+    const centre = {
+      x: points.reduce((sum, point) => sum + point.x, 0) / points.length,
+      y: points.reduce((sum, point) => sum + point.y, 0) / points.length,
+    };
+    const spread = points.reduce((sum, point) => sum + Math.hypot(point.x - centre.x, point.y - centre.y), 0) / points.length;
+    return { centre, spread };
+  }
+
+  #startGesture(at, trackpad) {
+    const gesture = { start: at, at, began: performance.now(), moved: 0, two: false, scrolling: false, dragging: false, hold: null };
+    this.#gesture = gesture;
+    if (trackpad) {
       if (!this.#here) {
         this.#here = true;
         this.#pointer.dataset.x = at.x;
         this.#pointer.dataset.y = at.y;
+        this.#drawPointer();
+      }
+      this.#looking(this.#pointerAt());
+      // A tap and then a finger held down drags.
+      if (performance.now() - this.#lastTap < DOUBLE_TAP) {
+        gesture.dragging = true;
+        this.#buttonAt(this.#pointerAt(), BUTTONS[0], true);
       }
       return;
     }
-    if (!this.#touch) return;
-    if (event.type === "pointermove") {
-      const right = at.x - this.#touch.from.x;
-      const down = at.y - this.#touch.from.y;
-      this.#touch.from = at;
-      this.#touch.moved += Math.abs(right) + Math.abs(down);
-      const from = this.#pointerAt();
-      const { width, height } = this.#size();
-      const to = { x: Math.min(width - 1, Math.max(0, from.x + right * 1.5)), y: Math.min(height - 1, Math.max(0, from.y + down * 1.5)) };
-      this.#pointer.dataset.x = to.x;
-      this.#pointer.dataset.y = to.y;
-      this.#drawPointer();
-      this.#hover(to);
-    } else if (event.type === "pointerup") {
-      const tap = this.#touch.moved < 8 && performance.now() - this.#touch.start < 250;
-      this.#touch = null;
-      if (tap) {
-        const point = this.#pointerAt();
-        this.#buttonAt(point, BUTTONS[0], true);
-        this.#buttonAt(point, BUTTONS[0], false);
-      }
+    this.#looking(at);
+    gesture.hold = setTimeout(() => {
+      if (this.#gesture !== gesture || gesture.moved > TAP_SLOP || gesture.two) return;
+      gesture.dragging = true;
+      navigator.vibrate?.(15);
+      this.#hover(gesture.start);
+      this.#buttonAt(gesture.start, BUTTONS[0], true);
+    }, HOLD);
+  }
+
+  // Zooms the screen by how far the fingers moved apart, about the point
+  // between them, which also moves it along.
+  #pinch(screen, gesture) {
+    const [first, second] = [...this.#fingers.values()];
+    const distance = Math.hypot(first.x - second.x, first.y - second.y);
+    const middle = { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2 };
+    const last = gesture.pinch;
+    gesture.pinch = { distance, middle };
+    if (!last) return;
+    gesture.pinched = true;
+    const box = screen.content();
+    const at = { x: middle.x - box.left, y: middle.y - box.top };
+    screen.zoom(distance / Math.max(1, last.distance), at, { x: middle.x - last.middle.x, y: middle.y - last.middle.y });
+  }
+
+  #endGesture(cancelled, trackpad) {
+    const gesture = this.#gesture;
+    this.#gesture = null;
+    clearTimeout(gesture.hold);
+    if (gesture.pinched) {
+      // Sharper now that it is larger, or lighter now that it is smaller.
+      const screen = this.#windows.get(SCREEN);
+      if (screen) this.#askScreenSize(screen);
+      return;
     }
+    if (gesture.many) return;
+    const point = trackpad ? this.#pointerAt() : gesture.start;
+    if (gesture.dragging) {
+      this.#buttonAt(trackpad ? point : gesture.at, BUTTONS[0], false);
+      return;
+    }
+    if (gesture.scrolling) {
+      this.#scrollFinger(point, 0, 0);
+      return;
+    }
+    const tap = !cancelled && gesture.moved <= TAP_SLOP && performance.now() - gesture.began < HOLD;
+    if (!tap) return;
+    if (!trackpad) this.#hover(point);
+    const button = gesture.two ? BUTTONS[2] : BUTTONS[0];
+    this.#buttonAt(point, button, true);
+    this.#buttonAt(point, button, false);
+    if (!gesture.two) this.#lastTap = performance.now();
+  }
+
+  // Moves this device's own pointer, drawn like the machine's.
+  #movePointer(right, down) {
+    const from = this.#pointerAt();
+    const { width, height } = this.#size();
+    const to = { x: Math.min(width - 1, Math.max(0, from.x + right)), y: Math.min(height - 1, Math.max(0, from.y + down)) };
+    this.#pointer.dataset.x = to.x;
+    this.#pointer.dataset.y = to.y;
+    this.#drawPointer();
+    this.#hover(to);
+  }
+
+  // Scrolling as a touchpad does: the content follows the finger, and
+  // zero amounts end the scroll.
+  #scrollFinger(at, horizontal, vertical) {
+    this.#scrollAt(at, { finger: true, horizontal, vertical, horizontal_v120: null, vertical_v120: null });
+  }
+
+  // --- Room for an on-screen keyboard ---
+
+  // Where the user last pointed: kept above an on-screen keyboard.
+  #lookAt = null;
+  // The top of the on-screen keyboard in the page, or null while hidden.
+  #keyboardTop = null;
+
+  #looking(at) {
+    this.#lookAt = at;
+    // The caret moves on the machine: what was typed is no longer before it.
+    this.#forgetTyped();
+    this.#pan();
+  }
+
+  // Slides the windows up so the place being typed into stays above the
+  // keyboard, and back down when it closes.
+  #pan() {
+    const element = this.#element;
+    const shift = Number(element.dataset.shift || 0);
+    let next = 0;
+    // A mirrored screen is fitted above the keyboard instead (#layout).
+    if (this.#keyboardTop != null && this.#lookAt && !this.#windows.has(SCREEN)) {
+      const top = element.getBoundingClientRect().top + shift;
+      next = Math.max(0, Math.round(top + this.#lookAt.y + KEYBOARD_MARGIN - this.#keyboardTop));
+    }
+    if (next === shift) return;
+    element.dataset.shift = next;
+    element.style.transform = next ? `translateY(${-next}px)` : "";
   }
 
   wheel(event) {
     if (!this.#linked) return;
     event.preventDefault();
+    // Pinching a touchpad (or Ctrl and the wheel) zooms the screen here.
+    const screen = this.#windows.get(SCREEN);
+    if (screen && event.ctrlKey) {
+      const at = this.#pagePoint(event);
+      const box = screen.content();
+      screen.zoom(Math.exp(-event.deltaY / 200), { x: at.x - box.left, y: at.y - box.top }, { x: 0, y: 0 });
+      clearTimeout(this.#zoomed);
+      this.#zoomed = setTimeout(() => this.#askScreenSize(screen), 250);
+      return;
+    }
     // Pixels for a touchpad, lines for a wheel; one notch is 120 in v120.
     const lines = event.deltaMode === 1;
     const finger = event.deltaMode === 0 && Math.abs(event.deltaY) < 50 && !Number.isInteger(event.deltaY / 100);
@@ -939,6 +1240,8 @@ class Desk {
       vertical_v120: notches(event.deltaY),
     });
   }
+
+  #zoomed = 0;
 
   #pagePoint(event) {
     const rect = this.#element.getBoundingClientRect();
@@ -954,7 +1257,9 @@ class Desk {
     // Typing into the page's own fields (the panel) stays there.
     const target = event.target;
     if (target !== this.#keyboard && target?.closest?.("input, textarea, select, [contenteditable], dialog, [role=dialog]")) return;
-    const key = codeOf(event.code);
+    // An on-screen keyboard's own key presses come without a code, as
+    // Backspace with nothing left in its field does.
+    const key = codeOf(event.code) ?? (target === this.#keyboard ? codeOf(event.key) : null);
     if (key == null) return;
     if (pressed && event.repeat) {
       event.preventDefault();
@@ -981,6 +1286,8 @@ class Desk {
       return;
     }
     event.preventDefault();
+    // A key of its own moves the caret or types where the field cannot see.
+    if (pressed) this.#forgetTyped();
     if (!pressed && this.#pasting?.key === key) this.#pasting.send();
     if (pressed) this.#held.add(key);
     else if (!this.#held.delete(key)) return;
@@ -1002,21 +1309,92 @@ class Desk {
     this.#held.clear();
   }
 
+  // What the on-screen keyboard's field held when it last told the
+  // machine, and where its caret was. The field keeps its text, so a
+  // keyboard that replaces a word (a suggestion, a correction) replaces it
+  // on the machine too: the part that changed is deleted there and typed
+  // again.
+  #sent = "";
+  #caret = 0;
+  #composing = false;
+
   // Text from an on-screen keyboard, which sends no key codes.
   #typedText() {
     const text = this.#keyboard.value;
-    this.#keyboard.value = "";
-    for (const letter of text) {
+    const old = this.#sent;
+    let start = 0;
+    while (start < old.length && start < text.length && old[start] === text[start]) start++;
+    let end = 0;
+    while (end < old.length - start && end < text.length - start && old[old.length - 1 - end] === text[text.length - 1 - end]) end++;
+    const count = (part) => Array.from(part).length;
+    this.#moveCaret(count(old.slice(0, old.length - end)) - count(old.slice(0, this.#caret)));
+    for (let index = count(old.slice(start, old.length - end)); index > 0; index--) this.#tap(BACKSPACE);
+    for (const letter of text.slice(start, text.length - end)) {
       for (const [key, pressed] of typed(letter)) this.#keyTo(key, pressed);
     }
+    this.#sent = text;
+    this.#caret = text.length - end;
+    this.#typedCaret();
+    // A finished line, or a long one, starts afresh.
+    if (!this.#composing && (/\n$/.test(text) || text.length > TYPED_KEPT)) this.#forgetTyped();
   }
 
+  // The keyboard moved the field's caret (some slide along the space bar).
+  #typedCaret() {
+    const field = this.#keyboard;
+    if (document.activeElement !== field || this.#composing || field.value !== this.#sent) return;
+    const caret = field.selectionEnd;
+    if (caret === this.#caret) return;
+    const [from, to] = [Math.min(caret, this.#caret), Math.max(caret, this.#caret)];
+    const steps = Array.from(this.#sent.slice(from, to)).length;
+    this.#moveCaret(caret > this.#caret ? steps : -steps);
+    this.#caret = caret;
+  }
+
+  #moveCaret(steps) {
+    for (let index = 0; index < Math.abs(steps); index++) this.#tap(steps < 0 ? ARROW_LEFT : ARROW_RIGHT);
+  }
+
+  #tap(key) {
+    this.#keyTo(key, true);
+    this.#keyTo(key, false);
+  }
+
+  #forgetTyped() {
+    if (this.#composing) return;
+    this.#keyboard.value = "";
+    this.#sent = "";
+    this.#caret = 0;
+  }
+
+  // Shows the on-screen keyboard, or hides it when it shows. Returns
+  // whether it shows now.
   showKeyboard() {
+    if (document.activeElement === this.#keyboard) {
+      this.#keyboard.blur();
+      return false;
+    }
     if (this.#focused == null) {
       this.#client.toast("Show a window from your machine here first.");
-      return;
+      return false;
     }
+    // The keyboard covers the page instead of shrinking it, and #pan keeps
+    // the place being typed into in sight; other fields keep the browser's
+    // own behaviour.
+    if (navigator.virtualKeyboard) navigator.virtualKeyboard.overlaysContent = true;
     this.#keyboard.focus({ preventScroll: true });
+    return true;
+  }
+
+  #keyboardGeometry() {
+    const { height, y } = navigator.virtualKeyboard.boundingRect;
+    this.#keyboardTop = height > 0 && document.activeElement === this.#keyboard ? y : null;
+    this.#keyboardMoved();
+  }
+
+  #keyboardMoved() {
+    if (this.#windows.has(SCREEN)) this.#layout();
+    else this.#pan();
   }
 
   // --- The clipboard ---
@@ -1084,12 +1462,19 @@ class SharedWindow {
   #shown = false;
   #timing = new Map();
   #decodeTimes = [];
+  // The machine's whole screen rather than one of its windows: no bar,
+  // its shape kept, zoomed and moved here.
+  #screen = false;
+  #zoom = 1;
+  // Where the screen's picture is in the content, in page pixels.
+  #view = null;
 
   constructor({ window, title, app_id: app }, desk) {
     this.#desk = desk;
     this.#id = window;
+    this.#screen = window === SCREEN;
     this.element = document.createElement("section");
-    this.element.className = "handoff-window";
+    this.element.className = this.#screen ? "handoff-window handoff-screen" : "handoff-window";
     this.element.setAttribute("aria-label", title || app || "Window");
     const bar = document.createElement("header");
     bar.className = "handoff-window-bar";
@@ -1113,11 +1498,16 @@ class SharedWindow {
     this.#canvas.width = this.#canvas.height = 1;
     this.#context = this.#canvas.getContext("2d");
     this.#content.append(this.#canvas);
-    this.element.append(bar, this.#content);
+    if (this.#screen) this.element.append(this.#content);
+    else this.element.append(bar, this.#content);
     this.info(title, app);
     for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerleave"]) {
       this.#content.addEventListener(type, (event) => desk.pointerEvent(event, window));
     }
+    // A finger on the window is input for the machine only: the browser
+    // makes no tap of it, which would take the focus (and with it the
+    // on-screen keyboard) from the field typing goes through.
+    this.#content.addEventListener("touchstart", (event) => event.preventDefault(), { passive: false });
     this.#content.addEventListener("wheel", (event) => desk.wheel(event), { passive: false });
     this.#content.addEventListener("contextmenu", (event) => event.preventDefault());
   }
@@ -1133,6 +1523,51 @@ class SharedWindow {
 
   place({ left, top, width, height }) {
     Object.assign(this.element.style, { left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px` });
+    if (this.#screen) this.#fit();
+  }
+
+  // Where the screen's picture is in the content, or null before it is.
+  view() {
+    return this.#view ? { ...this.#view } : null;
+  }
+
+  // The size to ask the machine's screen in, in this device's pixels.
+  wanted() {
+    if (!this.#screen) return null;
+    const rect = this.#content.getBoundingClientRect();
+    const scale = (window.devicePixelRatio || 1) * this.#zoom;
+    return { width: Math.max(1, Math.round(rect.width * scale)), height: Math.max(1, Math.round(rect.height * scale)) };
+  }
+
+  // Zooms the screen by `factor` about `at` (in the content), moving it
+  // along by `shift`. Zoomed all the way out, it fits the content.
+  zoom(factor, at, shift) {
+    if (!this.#screen || !this.#view || !Number.isFinite(factor)) return;
+    const zoom = Math.min(MOST_ZOOM, Math.max(1, this.#zoom * factor));
+    const change = zoom / this.#zoom;
+    this.#zoom = zoom;
+    const view = this.#view;
+    this.#fit({
+      x: at.x - (at.x - view.x) * change + shift.x,
+      y: at.y - (at.y - view.y) * change + shift.y,
+    });
+  }
+
+  // Places the screen's picture: as large as it fits at zoom 1, centred,
+  // and when zoomed in never leaving a gap it could fill.
+  #fit(at = null) {
+    const box = this.#content.getBoundingClientRect();
+    const canvas = this.#canvas;
+    if (!box.width || !box.height || canvas.width <= 1) return;
+    const fits = Math.min(box.width / canvas.width, box.height / canvas.height);
+    const width = canvas.width * fits * this.#zoom;
+    const height = canvas.height * fits * this.#zoom;
+    const place = (wanted, size, room) => (size <= room ? (room - size) / 2 : Math.min(0, Math.max(room - size, wanted)));
+    const previous = this.#view;
+    const x = place(at?.x ?? (previous && this.#zoom > 1 ? previous.x : -Infinity), width, box.width);
+    const y = place(at?.y ?? (previous && this.#zoom > 1 ? previous.y : -Infinity), height, box.height);
+    this.#view = { x, y, width, height };
+    Object.assign(canvas.style, { left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px` });
   }
 
   // The window's own area in the page, below its bar.
@@ -1149,6 +1584,12 @@ class SharedWindow {
     const across = at.x - box.left;
     const down = at.y - box.top;
     if (!anywhere && (across < 0 || down < 0 || across >= box.width || down >= box.height)) return null;
+    // The screen's pointer is in its picture's pixels.
+    const view = this.#view;
+    if (this.#screen && view) {
+      const within = (offset, start, length, pixels) => Math.min(pixels - 1, Math.max(0, ((offset - start) / length) * pixels));
+      return { across: within(across, view.x, view.width, this.#canvas.width), down: within(down, view.y, view.height, this.#canvas.height) };
+    }
     return { across, down };
   }
 
@@ -1161,6 +1602,10 @@ class SharedWindow {
     for (const area of event.dirty) {
       const pixels = client.pixels(this.#id, area);
       if (pixels) this.#context.putImageData(new ImageData(pixels, area.width, area.height), area.left, area.top);
+    }
+    if (this.#screen) {
+      this.#fit();
+      return;
     }
     if (event.scale > 0) this.#scale = event.scale;
     if (event.body?.width) this.#body = event.body;

@@ -310,6 +310,7 @@ impl Tileception {
         // The area picker covers everything, on its own screen.
         elements.extend(self.shot_elements(renderer));
         elements.extend(self.recording_elements(renderer));
+        elements.extend(self.watched_elements(renderer));
         elements.extend(self.settings_identify_elements(renderer));
         if active {
             // Hover highlights belong to the dialog, so its screenshot leaves them out too.

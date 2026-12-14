@@ -157,6 +157,23 @@ body.on-desk .main { overflow: hidden; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .btn[data-busy] .spinner { display: inline-block; }
 
+/* ---------- The keyboard button: across from the gear, on touch screens over windows ---------- */
+.keys-button {
+  display: none;
+  position: fixed; z-index: 20;
+  top: var(--pill-top); left: var(--pill-right);
+  width: var(--pill-h); height: var(--pill-h); padding: 0;
+  place-items: center;
+  border: 1px solid var(--border); border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+  color: var(--muted); opacity: .72;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .28);
+}
+:root[data-posture="touch"] body.on-desk .keys-button { display: grid; }
+.keys-button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); opacity: 1; }
+.keys-button:focus-visible { box-shadow: var(--focus-ring); border-color: var(--accent); }
+
 /* ---------- The settings button: the gear, one place, every screen ---------- */
 .pill {
   position: fixed; z-index: 20;
@@ -654,3 +671,14 @@ body.sheet-open .sheet { transform: translateY(0); visibility: visible; }
   .toast:not([hidden]) { animation: toast-in 180ms ease-out; }
 }
 @keyframes toast-in { from { opacity: 0; transform: translate(-50%, 8px); } }
+
+/* Extend or mirror, under the quick actions while connected. */
+.seg.mode { margin-top: 12px; }
+#h-mode { display: block; margin-top: 6px; }
+#h-mode[hidden] { display: none; }
+
+/* Installed as an app, the page already fills the screen. */
+@media (display-mode: fullscreen) {
+  #q-fs { display: none; }
+  .quick #q-disc { grid-column: 1 / -1; }
+}

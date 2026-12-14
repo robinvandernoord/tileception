@@ -6,8 +6,17 @@
 <title>Tileception web</title>
 <meta name="description" content="Control windows from your Tileception machine over your local network.">
 <meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#1c1f24">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="desk.css">
+<!-- Fetched together instead of one after another. -->
+<link rel="modulepreload" href="client.js">
+<link rel="modulepreload" href="keys.js">
+<link rel="modulepreload" href="pkg/tileception_handoff_web.js">
+<link rel="preload" href="pkg/tileception_handoff_web_bg.wasm" as="fetch" type="application/wasm" crossorigin>
 <script type="module" src="ui.js"></script>
 </head>
 <body>
@@ -129,6 +138,11 @@
   <span class="gear"><svg width="18" height="18" aria-hidden="true"><use href="#i-gear"/></svg></span>
 </button>
 
+<!-- ================= The keyboard, beside the windows on touch screens ================= -->
+<button class="keys-button" id="keys-button" type="button" aria-label="Keyboard" aria-pressed="false">
+  <svg width="20" height="20" aria-hidden="true"><use href="#i-input"/></svg>
+</button>
+
 <!-- ================= Settings as a sheet (narrow or touch) ================= -->
 <div class="scrim" id="scrim"></div>
 <section class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
@@ -154,6 +168,11 @@
             <button class="btn" id="q-kbd" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-input"/></svg>Keyboard</button>
             <button class="btn warning" id="q-disc" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-power"/></svg>Disconnect</button>
           </div>
+          <fieldset class="seg mode" id="q-mode" aria-label="How this device shows the machine" aria-describedby="h-mode" hidden>
+            <label><input type="radio" name="mode" value="extend">Extend</label>
+            <label><input type="radio" name="mode" value="mirror">Mirror</label>
+          </fieldset>
+          <span class="help" id="h-mode" hidden>Extend: windows you drag to this device's edge show here. Mirror: the machine's whole screen shows here.</span>
         </div>
         <p class="status not-connected" id="p-idle">Not connected</p>
       </div>
@@ -204,10 +223,11 @@
             <div class="group">
               <div class="row stack">
                 <span class="label" id="l-touch">Touch input</span>
-                <fieldset class="seg" aria-labelledby="l-touch">
-                  <label><input type="radio" name="touch" value="trackpad" checked>Trackpad</label>
-                  <label><input type="radio" name="touch" value="direct">Direct touch</label>
+                <fieldset class="seg" aria-labelledby="l-touch" aria-describedby="h-touch">
+                  <label><input type="radio" name="touch" value="direct" checked>Direct touch</label>
+                  <label><input type="radio" name="touch" value="trackpad">Trackpad</label>
                 </fieldset>
+                <span class="help" id="h-touch">Direct touch: tap to click, drag to scroll, hold and then drag to select or move. Trackpad: drag to move the pointer, tap to click, tap and then hold to drag. Tap with two fingers to right-click.</span>
               </div>
               <div class="row">
                 <span class="text">

@@ -14,6 +14,10 @@ the research behind them in `poc/handoff-web/`.
   clipboard. `keys.js` maps keys to the machine's key codes.
 - `public/index.html`, `style.css`, `ui.js`: the page itself (home screen,
   pairing, settings panel). `desk.css` styles the shared windows.
+- `public/manifest.webmanifest`, `sw.js`, `icons/`: the page as an
+  installable app. The service worker fetches every file fresh and keeps
+  the last copy, so an installed page opens when the site cannot be
+  reached; the machines are on the local network and need no internet.
 
 The page is static files. It needs a secure context, so it is served over
 HTTPS (or from `localhost` while developing).
@@ -79,16 +83,19 @@ client.forget(id);               // returns the record, for undo
 client.restore(record);
 client.pasteText(text);          // offers text as the machine's clipboard
 client.setOption(name, value);   // "decoder": auto|hardware|software; "touch": trackpad|direct
-client.showKeyboard();           // brings up an on-screen keyboard
+client.showKeyboard();           // shows or hides an on-screen keyboard; true when shown
+client.setMirror(on);            // asks to mirror the machine's screen (true) or extend it
 client.state; client.machine; client.latency;
+client.mirroring;                // true while the page shows the machine's whole screen
+client.canMirror;                // the machine can be mirrored
 ```
 
 Events are `CustomEvent`s with their data in `detail`:
 
 - `state`: `{ state, machine, error }`. `state` is `idle`, `connecting`,
   `code` (ask for the machine's code), `pairing`, `connected` (waiting for
-  the machine's user to place this device), `linked` or `error` (`error` is a
-  sentence to show).
+  the machine's user to place this device), `linked` (also while mirroring)
+  or `error` (`error` is a sentence to show).
 - `latency`: `{ ms }` every few seconds while connected.
 - `windows`: `{ count }` when shared windows come or go.
 - `toast`: `{ text }`, something to tell the user briefly.

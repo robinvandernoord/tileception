@@ -35,6 +35,7 @@ use smithay::{
             element::{
                 AsRenderElements, Kind,
                 surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
+                texture::TextureRenderElement,
             },
             gles::{GlesRenderer, GlesTexture},
         },
@@ -63,7 +64,7 @@ const ACK_WAIT: Duration = Duration::from_secs(2);
 
 /// A picture's pixels, the areas of it that changed, and where the window
 /// and its popups are in it.
-struct Captured {
+pub(crate) struct Captured {
     pixels: Vec<u8>,
     changed: Vec<Area>,
     body: Area,
@@ -390,7 +391,7 @@ impl Stream {
     }
 
     /// Pictures not sent yet are dropped, and the next one is a whole one.
-    fn restart(&mut self) {
+    pub(crate) fn restart(&mut self) {
         self.round.fetch_add(1, Ordering::AcqRel);
         self.texture = None;
         self.damage = None;
@@ -398,8 +399,45 @@ impl Stream {
         self.sent = None;
     }
 
-    fn waiting(&self) -> bool {
+    pub(crate) fn waiting(&self) -> bool {
         self.busy.load(Ordering::Acquire) || self.sent.is_some_and(|since| since.elapsed() < ACK_WAIT)
+    }
+
+    /// The picture's size in pixels, as last captured.
+    pub(crate) fn size(&self) -> (i32, i32) {
+        self.size
+    }
+
+    /// Hands a captured picture of `window` to the thread that sends it.
+    pub(crate) fn queue(&mut self, window: u64, scale: f64, grab: bool, captured: Captured) {
+        let Captured { pixels, changed, body, popups } = captured;
+        self.serial += 1;
+        let header = Header {
+            window,
+            serial: self.serial,
+            width: self.size.0 as u32,
+            height: self.size.1 as u32,
+            scale,
+            body,
+            popups,
+            grab,
+        };
+        let round = self.round.load(Ordering::Acquire);
+        self.busy.store(true, Ordering::Release);
+        if self.jobs.try_send(Job { round, header, pixels, changed }).is_ok() {
+            self.sent = Some(Instant::now());
+        } else {
+            // The worker is still sending an older picture. This capture
+            // advanced damage tracking, so a dropped job must be followed by
+            // a whole picture, never a delta. Keep any picture already in
+            // flight intact. Only a pause invalidates its round; congestion
+            // must not prevent a slow whole picture from ever finishing.
+            self.texture = None;
+            self.damage = None;
+            self.size = (0, 0);
+            self.busy.store(false, Ordering::Release);
+            self.sent = Some(Instant::now());
+        }
     }
 }
 
@@ -420,6 +458,7 @@ impl Tileception {
     /// by the backend once per frame, with its renderer.
     pub fn process_streams(&mut self, renderer: &mut GlesRenderer) {
         self.send_drag_preview();
+        self.process_watches(renderer);
         if self.handoff.windows.away.is_empty() {
             return;
         }
@@ -464,36 +503,7 @@ impl Tileception {
                 continue;
             }
             match capture(renderer, stream, &placed, &overlays, scale) {
-                Ok(Some(Captured { pixels, changed, body, popups })) => {
-                    stream.serial += 1;
-                    let header = Header {
-                        window: window.0,
-                        serial: stream.serial,
-                        width: stream.size.0 as u32,
-                        height: stream.size.1 as u32,
-                        scale,
-                        body,
-                        popups,
-                        grab,
-                    };
-                    let round = stream.round.load(Ordering::Acquire);
-                    stream.busy.store(true, Ordering::Release);
-                    if stream.jobs.try_send(Job { round, header, pixels, changed }).is_ok() {
-                        stream.sent = Some(Instant::now());
-                    } else {
-                        // The worker is still sending an older picture. This
-                        // capture advanced damage tracking, so a dropped job
-                        // must be followed by a whole picture, never a delta.
-                        // Keep any picture already in flight intact. Only a
-                        // pause invalidates its round; congestion must not
-                        // prevent a slow whole picture from ever finishing.
-                        stream.texture = None;
-                        stream.damage = None;
-                        stream.size = (0, 0);
-                        stream.busy.store(false, Ordering::Release);
-                        stream.sent = Some(Instant::now());
-                    }
-                }
+                Ok(Some(captured)) => stream.queue(window.0, scale, grab, captured),
                 Ok(None) => {}
                 Err(error) => tracing::warn!("handoff: picture of window {}: {error}", window.0),
             }
@@ -757,6 +767,62 @@ fn capture(
     let whole = Rectangle::<i32, Buffer>::new((0, 0).into(), size.into());
     let pixels = read_region(renderer, texture, whole)?;
     Ok(Some(Captured { pixels, changed, body, popups }))
+}
+
+/// Draws a whole screen's last frame into a stream's texture at `size`
+/// pixels (scaled down when the screen has more), returning its pixels and
+/// what changed, or nothing when nothing did.
+pub(crate) fn capture_frame(
+    renderer: &mut GlesRenderer,
+    stream: &mut Stream,
+    frame: &crate::zoom::Frame,
+    size: (i32, i32),
+) -> Result<Option<Captured>, String> {
+    let size = (size.0.clamp(1, LARGEST), size.1.clamp(1, LARGEST));
+    if stream.size != size || stream.texture.is_none() || stream.damage.is_none() {
+        let buffer_size: Size<i32, Buffer> = size.into();
+        stream.texture =
+            Some(renderer.create_buffer(Fourcc::Abgr8888, buffer_size).map_err(|error| error.to_string())?);
+        stream.damage = Some(OutputDamageTracker::new(size, 1.0, Transform::Normal));
+        stream.size = size;
+    }
+    let (Some(texture), Some(damage)) = (stream.texture.as_mut(), stream.damage.as_mut()) else { return Ok(None) };
+    let shown = TextureRenderElement::from_texture_render_buffer(
+        (0.0, 0.0),
+        &frame.buffer,
+        None,
+        Some(Rectangle::from_size((f64::from(frame.size.w), f64::from(frame.size.h)).into())),
+        Some(Size::from(size)),
+        Kind::Unspecified,
+    );
+    let elements = [OutputElement::Texture(shown)];
+    let changed = {
+        let mut target = renderer.bind(texture).map_err(|error| error.to_string())?;
+        let result = damage
+            .render_output(renderer, &mut target, 1, &elements, [0.0, 0.0, 0.0, 1.0])
+            .map_err(|error| format!("{error:?}"))?;
+        let Some(rectangles) = result.damage.cloned() else { return Ok(None) };
+        result.sync.wait().map_err(|error| format!("{error:?}"))?;
+        rectangles
+    };
+    let changed: Vec<Area> = changed
+        .iter()
+        .filter_map(|rectangle| rectangle.intersection(Rectangle::from_size(size.into())))
+        .filter(|rectangle| rectangle.size.w > 0 && rectangle.size.h > 0)
+        .map(|rectangle| Area {
+            left: rectangle.loc.x.max(0) as u32,
+            top: rectangle.loc.y.max(0) as u32,
+            width: rectangle.size.w as u32,
+            height: rectangle.size.h as u32,
+        })
+        .collect();
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let whole = Rectangle::<i32, Buffer>::new((0, 0).into(), size.into());
+    let pixels = read_region(renderer, texture, whole)?;
+    let body = Area { left: 0, top: 0, width: size.0 as u32, height: size.1 as u32 };
+    Ok(Some(Captured { pixels, changed, body, popups: Vec::new() }))
 }
 
 #[cfg(test)]

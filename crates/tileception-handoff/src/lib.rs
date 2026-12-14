@@ -32,6 +32,6 @@ pub use secure::{
 #[cfg(feature = "service")]
 pub use service::{DEFAULT_PORT, Event, Messenger, PeerId, Service, Settings, WebClient, WebSettings, random_id};
 pub use wire::{
-    CHUNK, DragKind, DragPreview, Features, Keymap, MAX_POPUPS, Message, PICTURE_BUDGET, PROTOCOL, Picture,
-    PointerImage, Resumed, Room, Scroll, Side, Target, Thumbnail, Tile, VideoPart,
+    CHUNK, DragKind, DragPreview, Features, Gesture, Keymap, MAX_POPUPS, MIRROR, Message, PICTURE_BUDGET, PROTOCOL,
+    Picture, PointerImage, Resumed, Room, Scroll, Side, Target, Thumbnail, Tile, VideoPart,
 };

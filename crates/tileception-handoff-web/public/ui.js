@@ -14,7 +14,7 @@ const DUR = 520;
 /* ---------- Preferences kept in this browser ---------- */
 const STORE = "tileception-web:ui";
 const prefs = Object.assign(
-  { decoder: "auto", touch: "trackpad", scheme: "dark", switches: {} },
+  { decoder: "auto", touch: "direct", scheme: "dark", switches: {} },
   readPrefs(),
 );
 function readPrefs() {
@@ -333,7 +333,9 @@ function leaveDesk(announce) {
 function syncDeskEmpty() {
   const p = $("desk-empty");
   const name = nameOf(onDesk || active);
-  if (state === "connected") {
+  if (state === "connected" && client && client.mirroring) {
+    p.hidden = true;
+  } else if (state === "connected") {
     p.textContent = `On ${name}, drag this device's card to the screen edge it sits next to.`;
     p.hidden = false;
   } else if (state === "linked" && windowCount === 0) {
@@ -390,6 +392,19 @@ function renderStatus() {
   $("p-idle").hidden = on;
   if (on) $("s-name").textContent = nameOf(onDesk);
   showLatency(client ? client.latency : null);
+  syncMode();
+}
+/* Extend or mirror: the machine keeps the choice for this browser. */
+function syncMode() {
+  const can = !!(onDesk && client && client.canMirror);
+  $("q-mode").hidden = !can;
+  $("h-mode").hidden = !can;
+  if (can) check("mode", client.mirroring ? "mirror" : "extend");
+}
+for (const r of $$('input[name="mode"]')) {
+  r.addEventListener("change", () => {
+    if (!client || !client.setMirror(r.value === "mirror")) syncMode();
+  });
 }
 function showLatency(ms) {
   const known = typeof ms === "number" && Number.isFinite(ms);
@@ -584,8 +599,20 @@ $("q-paste").addEventListener("click", () => {
 });
 $("q-kbd").addEventListener("click", () => {
   if (openAs === "sheet") closeSheet(true);
-  client.showKeyboard();
-  toast("Typing goes to " + nameOf(onDesk));
+  if (client.showKeyboard()) toast("Typing goes to " + nameOf(onDesk));
+});
+/* The keyboard button next to the windows: shows or hides the on-screen
+   keyboard without opening the panel. Pressing it must not take the focus
+   from the keyboard's own field, or the keyboard would close first. */
+const keysButton = $("keys-button");
+keysButton.addEventListener("pointerdown", (e) => e.preventDefault());
+keysButton.addEventListener("click", () => {
+  keysButton.setAttribute("aria-pressed", String(client.showKeyboard()));
+});
+document.addEventListener("focusout", () => {
+  requestAnimationFrame(() => {
+    if (!document.activeElement || document.activeElement === document.body) keysButton.setAttribute("aria-pressed", "false");
+  });
 });
 $("q-disc").addEventListener("click", () => {
   if (openAs) closePanel(true);
@@ -681,3 +708,11 @@ ready.then(() => {
   syncCard();
   renderMachines();
 });
+
+/* ---------- Installed as an app ---------- */
+/* The service worker keeps the last copy of the page, so an installed page
+   opens when web.tileception.space cannot be reached; it always tries the
+   site first (sw.js). */
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").catch(() => { /* the page works without it */ });
+}

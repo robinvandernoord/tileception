@@ -83,6 +83,9 @@ impl Features {
     /// Reads H.264 for the part of a window that plays video
     /// (`WindowVideo`), and asks for a key frame with `WindowVideoLost`.
     pub const VIDEO: Features = Features(1);
+    /// Shows another machine's whole screen, and lets its own be shown:
+    /// takes `Mirror`, `ScreenGesture` and the `MIRROR` window.
+    pub const MIRROR: Features = Features(2);
 
     pub fn has(self, feature: Features) -> bool {
         self.0 & feature.0 == feature.0
@@ -366,7 +369,40 @@ pub enum Message {
     Placed {
         side: Side,
     },
+    /// Only to machines with `Features::MIRROR`: the sender wants to see
+    /// the receiver's screen (`wanted`), or no longer. The screen comes as the
+    /// window `MIRROR`, which its `WindowSize` and `WindowPointer` measure
+    /// in the picture's pixels instead of logical ones. A browser asking
+    /// this changes how it is shared from now on: mirroring instead of
+    /// extending the screen, or back.
+    Mirror {
+        wanted: bool,
+    },
+    /// Only to machines with `Features::MIRROR`, from one that sees its
+    /// screen: fingers on the viewer's touchscreen made a gesture, to run as
+    /// the receiver's own touchscreen runs it.
+    ScreenGesture {
+        fingers: u8,
+        gesture: Gesture,
+    },
 }
+
+/// A gesture of several fingers on a touchscreen, once it is clear which.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gesture {
+    SwipeLeft,
+    SwipeRight,
+    SwipeUp,
+    SwipeDown,
+    PinchIn,
+    PinchOut,
+}
+
+/// The number of the window that is a machine's whole screen, shown on a
+/// machine that asked with `Mirror`. Window numbers are a machine's own
+/// window ids, which never come near it. The largest whole number a
+/// browser's JavaScript holds exactly.
+pub const MIRROR: u64 = (1 << 53) - 1;
 
 /// An edge of a screen.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -578,9 +614,9 @@ mod tests {
 
     #[test]
     fn features_not_known_yet_are_carried_and_ignored() {
-        let later = Features(0b1010).with(Features::VIDEO);
+        let later = Features(0b1100).with(Features::VIDEO);
         assert!(later.has(Features::VIDEO));
-        assert!(!Features(0b1010).has(Features::VIDEO));
+        assert!(!Features(0b1100).has(Features::VIDEO));
         assert!(!Features::default().has(Features::VIDEO));
     }
 
@@ -594,6 +630,21 @@ mod tests {
         assert_eq!(lost[..2], [2, 46]);
         let placed = encode(&Frame::App(Message::Placed { side: Side::Left })).expect("encodes");
         assert_eq!(placed[..2], [2, 47]);
+        let mirror = encode(&Frame::App(Message::Mirror { wanted: true })).expect("encodes");
+        assert_eq!(mirror, [2, 48, 1]);
+        let gesture =
+            encode(&Frame::App(Message::ScreenGesture { fingers: 3, gesture: Gesture::PinchIn })).expect("encodes");
+        assert_eq!(gesture, [2, 49, 3, 4]);
+    }
+
+    #[test]
+    fn the_mirror_window_is_no_window_id() {
+        // Window ids count up from 1; the mirror stays out of their way and
+        // is still a number a browser reads exactly.
+        assert_eq!(MIRROR, 9_007_199_254_740_991);
+        assert_eq!(MIRROR as f64 as u64, MIRROR);
+        assert!(Features::default().with(Features::MIRROR).has(Features::MIRROR));
+        assert!(!Features::VIDEO.has(Features::MIRROR));
     }
 
     #[test]

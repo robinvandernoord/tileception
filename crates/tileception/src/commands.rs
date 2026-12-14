@@ -283,6 +283,13 @@ Shell:
   handoff resume            share again after a lock paused it
   handoff home              bring input back (also Ctrl+Super+Escape)
   handoff reclaim [machine] bring this machine's windows back from others
+  handoff mirror [machine]  show another machine's whole screen here, as a
+                            window (handoff unmirror [machine] stops)
+  handoff unwatch [name]    stop the machines or browsers seeing this screen
+  handoff browsers          list paired browsers, and which mirror this screen
+  handoff mode <browser> mirror|extend
+                            show a browser this screen, or extend it
+  handoff forget <browser>  unpair a browser
   updates                   list pending updates and other maintenance tasks
   updates check             refresh the package lists (asks for your password)
   updates install [security|package...]

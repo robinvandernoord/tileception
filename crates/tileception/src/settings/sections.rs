@@ -36,6 +36,10 @@ enum Action {
     Back,
     Stage,
     Touchscreens,
+    /// The button of a connected computer or browser on the Sharing page,
+    /// by its place in the list: show its screen here, or switch a browser
+    /// between mirroring and extending this screen.
+    Peer(usize),
 }
 
 struct Layout {
@@ -381,6 +385,17 @@ impl Tileception {
         if action != Action::Record {
             self.section_cancel_recording();
         }
+        if let Action::Peer(index) = action {
+            let result = self.sharing_peer_action(index);
+            if let (Err(error), Some(screen)) = (result, self.settings.section.as_mut()) {
+                screen.error = error;
+            }
+            if let Some(screen) = self.settings.section.as_mut() {
+                screen.focus = Some(action);
+            }
+            self.schedule_render();
+            return;
+        }
         let list_height = self.section_layout().list.h;
         if action == Action::Touchscreens {
             if self.section_stage(false)
@@ -549,12 +564,37 @@ impl Tileception {
                 }
                 Err(error) => screen.error = error,
             },
-            Action::Identify | Action::Edges | Action::Cancel | Action::Back | Action::Stage | Action::Touchscreens => {
-            }
+            Action::Identify
+            | Action::Edges
+            | Action::Cancel
+            | Action::Back
+            | Action::Stage
+            | Action::Touchscreens
+            | Action::Peer(_) => {}
         }
         self.settings.section = Some(screen);
         self.settings.editor_epoch = self.settings.editor_epoch.wrapping_add(1);
         self.schedule_render();
+    }
+
+    /// What a connected computer's or browser's button on the Sharing page
+    /// does.
+    fn sharing_peer_action(&mut self, index: usize) -> Result<(), String> {
+        let (peer, browser, mirrors) = self
+            .handoff
+            .peers
+            .iter()
+            .nth(index)
+            .map(|(peer, entry)| (*peer, entry.browser, entry.link == crate::handoff::Link::Mirror))
+            .ok_or("it is no longer connected")?;
+        if browser {
+            self.switch_browser_mirror(peer, !mirrors);
+            Ok(())
+        } else if self.handoff.windows.mirror_of(peer).is_some() {
+            self.unmirror_peer(peer)
+        } else {
+            self.mirror_peer(peer)
+        }
     }
 
     pub(super) fn section_scroll(&mut self, amount: f64) {
@@ -565,7 +605,7 @@ impl Tileception {
                 menu.scroll(amount, visible);
             } else if layout.list.contains(Point::new(self.settings.pointer.0, self.settings.pointer.1)) {
                 let total = if screen.kind == Kind::Sharing {
-                    430. + self.handoff.peers.len() as f64 * 48.
+                    draw::sharing_height(self.handoff.peers.len())
                 } else {
                     screen.visible_rows().len() as f64 * 52.
                 };

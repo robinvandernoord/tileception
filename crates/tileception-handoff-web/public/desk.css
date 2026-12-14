@@ -14,6 +14,10 @@
   user-select: none;
   -webkit-user-select: none;
 }
+/* Sliding up for an on-screen keyboard (client.js #pan). */
+@media (prefers-reduced-motion: no-preference) {
+  .handoff-desk { transition: transform 180ms ease-out; }
+}
 
 /* A window from the machine, with Tileception's guest border. */
 .handoff-window {
@@ -114,10 +118,11 @@
 }
 
 /* Focused to bring up an on-screen keyboard; never seen. */
+/* At the top, so focusing it scrolls nothing into view. */
 .handoff-keyboard {
   position: absolute;
   left: 0;
-  bottom: 0;
+  top: 0;
   width: 1px;
   height: 1px;
   opacity: 0;
@@ -125,4 +130,18 @@
   padding: 0;
   resize: none;
   pointer-events: none;
+}
+
+/* The machine's whole screen, filling the page: no bar or border, black
+   around a picture of another shape. It is zoomed here, so it is cut off
+   at its edges. */
+.handoff-window.handoff-screen {
+  border: 0;
+  border-radius: 0;
+  background: #000;
+  box-shadow: none;
+}
+
+.handoff-screen .handoff-window-content {
+  overflow: hidden;
 }

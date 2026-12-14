@@ -81,6 +81,8 @@ pub struct WebClient {
     /// Its id among the peers.
     pub peer: PeerId,
     pub name: String,
+    /// It shows this machine's screen (mirrors it) instead of extending it.
+    pub mirror: bool,
     key: ClientId,
     secret: Zeroizing<[u8; web::SECRET]>,
 }
@@ -159,6 +161,9 @@ struct Web {
     path: PathBuf,
     /// A pairing is waiting for its code: only one at a time.
     pairing: Mutex<bool>,
+    /// Whether the browser pairing now is to mirror this machine's screen,
+    /// as the user chose while its code shows.
+    pairing_mirror: AtomicBool,
 }
 
 struct Link {
@@ -396,6 +401,7 @@ impl Service {
                 clients: Mutex::new(load_clients(&web.clients)),
                 path: web.clients.clone(),
                 pairing: Mutex::new(false),
+                pairing_mirror: AtomicBool::new(false),
             }),
         });
         {
@@ -460,6 +466,30 @@ impl Service {
     /// The paired browsers.
     pub fn web_clients(&self) -> Vec<WebClient> {
         self.shared.web.as_ref().map(|web| lock(&web.clients).clone()).unwrap_or_default()
+    }
+
+    /// Whether the browser pairing now mirrors this machine's screen once
+    /// paired, instead of extending it. Each pairing starts extending.
+    pub fn set_pairing_mirror(&self, mirror: bool) {
+        if let Some(web) = &self.shared.web {
+            web.pairing_mirror.store(mirror, Ordering::Release);
+        }
+    }
+
+    /// Changes whether a paired browser mirrors this machine's screen or
+    /// extends it. False when there is no such browser.
+    pub fn set_web_mirror(&self, peer: PeerId, mirror: bool) -> bool {
+        let Some(web) = &self.shared.web else { return false };
+        let mut clients = lock(&web.clients);
+        let Some(client) = clients.iter_mut().find(|client| client.peer == peer) else { return false };
+        if client.mirror == mirror {
+            return true;
+        }
+        client.mirror = mirror;
+        if let Err(error) = save_clients(&web.path, &clients) {
+            tracing::warn!("handoff: cannot save the paired browsers: {error}");
+        }
+        true
     }
 
     /// Unpairs a browser, disconnecting it. False when there was none.
@@ -745,6 +775,7 @@ impl Shared {
             *pairing = true;
         }
         let code = pairing_code();
+        web.pairing_mirror.store(false, Ordering::Release);
         tracing::info!("handoff: {name} asks to pair");
         (self.notify)(Event::PairCode { name: name.clone(), code: code.clone() });
         let result = (|| {
@@ -759,7 +790,8 @@ impl Shared {
         let mut key = [0; web::CLIENT_ID];
         let mut secret = Zeroizing::new([0; web::SECRET]);
         getrandom::fill(&mut key).and_then(|()| getrandom::fill(secret.as_mut_slice())).map_err(io::Error::other)?;
-        let client = WebClient { peer: web::peer_of(&key), name: name.clone(), key, secret: secret.clone() };
+        let mirror = web.pairing_mirror.load(Ordering::Acquire);
+        let client = WebClient { peer: web::peer_of(&key), name: name.clone(), mirror, key, secret: secret.clone() };
         {
             let mut clients = lock(&web.clients);
             clients.retain(|known| known.peer != client.peer);
@@ -958,7 +990,8 @@ fn pairing_code() -> String {
     format!("{:06}", u64::from_ne_bytes(bytes) % 1_000_000)
 }
 
-/// The paired browsers, one per line: id, secret (both hex) and name.
+/// The paired browsers, one per line: id, secret (both hex), `extend` or
+/// `mirror`, and name. A line without the third is a browser that extends.
 fn load_clients(path: &std::path::Path) -> Vec<WebClient> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     text.lines()
@@ -966,8 +999,19 @@ fn load_clients(path: &std::path::Path) -> Vec<WebClient> {
             let mut fields = line.splitn(3, ' ');
             let key: ClientId = unhex(fields.next()?)?.try_into().ok()?;
             let secret: [u8; web::SECRET] = unhex(fields.next()?)?.try_into().ok()?;
-            let name = fields.next().unwrap_or_default().to_string();
-            Some(WebClient { peer: web::peer_of(&key), name, key, secret: Zeroizing::new(secret) })
+            let rest = fields.next().unwrap_or_default();
+            let (mirror, name) = match rest.split_once(' ').unwrap_or((rest, "")) {
+                ("mirror", name) => (true, name),
+                ("extend", name) => (false, name),
+                _ => (false, rest),
+            };
+            Some(WebClient {
+                peer: web::peer_of(&key),
+                name: name.to_string(),
+                mirror,
+                key,
+                secret: Zeroizing::new(secret),
+            })
         })
         .collect()
 }
@@ -978,7 +1022,8 @@ fn save_clients(path: &std::path::Path, clients: &[WebClient]) -> io::Result<()>
     let mut text = Zeroizing::new(String::new());
     for client in clients {
         let name: String = client.name.chars().map(|letter| if letter.is_control() { ' ' } else { letter }).collect();
-        text.push_str(&format!("{} {} {name}\n", hex(&client.key), hex(client.secret.as_slice())));
+        let mode = if client.mirror { "mirror" } else { "extend" };
+        text.push_str(&format!("{} {} {mode} {name}\n", hex(&client.key), hex(client.secret.as_slice())));
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1186,6 +1231,7 @@ mod tests {
         let client = WebClient {
             peer: web::peer_of(&[9; web::CLIENT_ID]),
             name: "Tablet\nwith a newline".into(),
+            mirror: true,
             key: [9; web::CLIENT_ID],
             secret: Zeroizing::new([8; web::SECRET]),
         };
@@ -1193,7 +1239,13 @@ mod tests {
         let loaded = load_clients(&path);
         assert_eq!(loaded.len(), 1);
         assert_eq!((loaded[0].peer, loaded[0].name.as_str()), (client.peer, "Tablet with a newline"));
+        assert!(loaded[0].mirror);
         assert_eq!(loaded[0].secret, client.secret);
+        // A line from before modes were kept: the whole rest is its name.
+        let old = format!("{} {} Old phone\n", hex(&[7; web::CLIENT_ID]), hex(&[6; web::SECRET]));
+        std::fs::write(&path, old).expect("writes");
+        let loaded = load_clients(&path);
+        assert_eq!((loaded[0].name.as_str(), loaded[0].mirror), ("Old phone", false));
         let _ = std::fs::remove_file(path);
     }
 
