@@ -199,8 +199,10 @@ impl Tileception {
             Owner::Here { version: clipboard.version, mime_types: mime_types.unwrap_or_default() },
         );
         if !self.is_locked() {
-            for peer in self.handoff.windows.shown_on() {
-                if self.handoff.active_edge(peer).is_some() {
+            let mut peers = self.handoff.windows.shown_on();
+            peers.extend(self.handoff.watches.by_peer.keys().copied());
+            for peer in peers {
+                if self.handoff.shares_clipboard(peer) {
                     self.share_selections(peer);
                 }
             }
@@ -224,7 +226,7 @@ impl Tileception {
     }
 
     pub(crate) fn remote_selection(&mut self, peer: PeerId, target: Target, version: u64, mime_types: Vec<String>) {
-        if self.handoff.active_edge(peer).is_none() {
+        if !self.handoff.shares_clipboard(peer) {
             return;
         }
         let selection = selection_target(target);
@@ -290,7 +292,7 @@ impl Tileception {
 
     /// A program here pastes what another machine offered.
     pub fn handoff_fetch(&mut self, clip: &RemoteClip, mime_type: String, pipe: OwnedFd) {
-        if self.handoff.active_edge(clip.peer).is_none() || self.is_locked() {
+        if !self.handoff.shares_clipboard(clip.peer) || self.is_locked() {
             return;
         }
         let (target, version) = (clip.target, clip.version);
@@ -354,7 +356,7 @@ impl Tileception {
             Some(Owner::Here { version: current, mime_types }) if *current == version && mime_types.contains(&mime_type)
         );
         let messenger = self.handoff.messenger();
-        let reader = if offered && self.handoff.active_edge(peer).is_some() && !self.is_locked() {
+        let reader = if offered && self.handoff.shares_clipboard(peer) && !self.is_locked() {
             self.read_selection(selection_target(target), mime_type)
         } else {
             None
@@ -375,7 +377,7 @@ impl Tileception {
             Some(Owner::Here { version: current, mime_types })
                 if *current == version && mime_types.iter().any(|mime| mime == "text/uri-list")
         );
-        let list = if offered && self.handoff.active_edge(peer).is_some() && !self.is_locked() {
+        let list = if offered && self.handoff.shares_clipboard(peer) && !self.is_locked() {
             self.read_selection(selection_target(target), "text/uri-list".into())
         } else {
             None

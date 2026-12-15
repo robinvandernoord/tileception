@@ -1,6 +1,6 @@
 # Tileception: common tasks. `make` on its own lists them.
 
-.PHONY: help tools codespace container deps check-deps build clean test fmt lint install uninstall setup install-greeter uninstall-greeter try-greeter nested video deb deb-docker release changelog
+.PHONY: help tools codespace container deps check-deps build clean test fmt lint install uninstall setup install-greeter uninstall-greeter try-greeter nested web video deb deb-docker release changelog
 
 # The binary bootstrap installs here, including when CARGO_HOME is customised.
 export PATH := $(if $(CARGO_HOME),$(CARGO_HOME),$(HOME)/.cargo)/bin:$(PATH)
@@ -26,6 +26,8 @@ help:
 	@echo "make uninstall-greeter  switch back to the previous login screen and remove it"
 	@echo "make try-greeter        run the greeter on a spare console, login screen untouched"
 	@echo "make nested      run a development build in a window"
+	@echo "make web         build the browser client into crates/tileception-handoff-web/public"
+	@echo "                 (needs the wasm32 target and wasm-bindgen-cli 0.2.100)"
 	@echo "make video       record and edit the promo video (target/promo;"
 	@echo "                 MUSIC=track.mp3 adds music, SCENES='2 4' re-records some)"
 	@echo "make deb         build optimised .deb packages for this system"
@@ -93,7 +95,7 @@ clean:
 
 # Support libraries keep independent workspaces. Cargo does not run dependency
 # tests, so run their tests and checks explicitly too.
-CRATES := $(wildcard crates/tileception-apps crates/tileception-notify crates/tileception-auth)
+CRATES := $(wildcard crates/tileception-apps crates/tileception-notify crates/tileception-auth crates/tileception-handoff-web)
 
 test: tools
 	cargo plane exec scripts/deps.sh check build
@@ -135,6 +137,14 @@ try-greeter: tools
 nested: tools
 	scripts/build-clipboard-helper.sh target/dev-install
 	cargo plane run --profile dev-install -p tileception -- --nested
+
+# The browser client: the handoff protocol compiled to wasm, with its
+# JavaScript glue in public/pkg beside the page.
+WEB := crates/tileception-handoff-web
+web: tools
+	cd $(WEB) && cargo plane build --release --target wasm32-unknown-unknown
+	wasm-bindgen --target web --no-typescript --out-dir $(WEB)/public/pkg \
+		$(WEB)/target/wasm32-unknown-unknown/release/tileception_handoff_web.wasm
 
 # The promo video: headless demo sessions recorded scene by scene, then cut
 # together. The duck scene asks a real agent (PROMO_AGENT, codex-acp by

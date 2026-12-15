@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tileception web</title>
+<meta name="description" content="Control windows from your Tileception machine over your local network.">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#1c1f24">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="desk.css">
+<!-- Fetched together instead of one after another. -->
+<link rel="modulepreload" href="client.js">
+<link rel="modulepreload" href="keys.js">
+<link rel="modulepreload" href="pkg/tileception_handoff_web.js">
+<link rel="preload" href="pkg/tileception_handoff_web_bg.wasm" as="fetch" type="application/wasm" crossorigin>
+<script type="module" src="ui.js"></script>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-gear" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></g></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-desktop" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M9 20h6M12 16v4" stroke-linecap="round"/></g></symbol>
+    <symbol id="i-video" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="1.5"/><path d="M16 10l5-3v10l-5-3z"/></g></symbol>
+    <symbol id="i-input" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="19" height="12" rx="1.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></g></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="1.5"/><rect x="9" y="2.5" width="6" height="3.5" rx="1"/></g></symbol>
+    <symbol id="i-paint" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17A8.5 8.5 0 0 0 12 3.5z" fill="currentColor" stroke="none"/></g></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></g></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5h.01"/></g></symbol>
+    <symbol id="i-tiles" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="3" y="3" width="10" height="18" rx="2"/><rect x="15" y="3" width="6" height="8" rx="2"/><rect x="15" y="13" width="6" height="8" rx="2"/></g></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="i-full" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-paste" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="1.5"/><rect x="9" y="2.5" width="6" height="3.5" rx="1"/><path d="M12 10v7M9 14l3 3 3-3"/></g></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 3v8"/><path d="M7 6.3a7.5 7.5 0 1 0 10 0"/></g></symbol>
+  </defs>
+</svg>
+
+<div class="workspace" id="workspace">
+  <main class="main" id="main">
+    <!-- ================= Home ================= -->
+    <section class="home" id="home" aria-labelledby="home-title">
+      <div class="stage solo" id="stage" data-state="idle">
+        <header class="intro" id="intro" data-flip>
+          <div class="brand">
+            <svg width="24" height="24" aria-hidden="true"><use href="#i-tiles"/></svg>
+            <h1 id="home-title">Tileception</h1>
+          </div>
+          <p class="lede">Control windows from your Tileception machine over your local network.</p>
+        </header>
+
+        <section class="dock" id="dock" aria-labelledby="machines-title" data-flip>
+          <div class="tide" aria-hidden="true"></div>
+          <h2 id="machines-title">Your machines</h2>
+          <ul class="machines" id="home-machines" aria-labelledby="machines-title"></ul>
+          <p class="dock-note">This browser remembers machines you connect to.</p>
+        </section>
+
+        <div class="seam" id="seam" aria-hidden="true" data-flip></div>
+
+        <section class="card" id="card" aria-labelledby="add-title" data-flip>
+          <div class="tide" aria-hidden="true"></div>
+
+          <div class="notice" id="error" role="alert" hidden>
+            <svg width="16" height="16" aria-hidden="true"><use href="#i-alert"/></svg>
+            <p id="error-text"></p>
+          </div>
+
+          <form id="add" novalidate>
+            <h2 id="add-title">Add a machine</h2>
+            <div class="notice-slot"></div>
+            <div class="field">
+              <label for="address">Address</label>
+              <input class="input" id="address" name="address" type="text" inputmode="url"
+                     autocomplete="off" autocapitalize="off" spellcheck="false"
+                     placeholder="192.168.1.20 or name.local" aria-describedby="error-text">
+            </div>
+            <p class="hint">
+              <svg width="16" height="16" aria-hidden="true"><use href="#i-info"/></svg>
+              <span>This device connects straight to your machine on your own network: your windows, typing and clipboard never pass through Tileception's servers. Your browser asks once for access to devices on your local network; allow it, or the browser blocks the connection.</span>
+            </p>
+            <button class="btn primary" id="connect" type="submit">
+              <span class="spinner" aria-hidden="true"></span>
+              <span id="connect-label">Connect</span>
+            </button>
+          </form>
+
+          <form id="pair" novalidate hidden>
+            <h2 id="pair-title" tabindex="-1">Type the code shown on your machine</h2>
+            <div class="notice-slot"></div>
+            <div class="field">
+              <label for="code">Code</label>
+              <input class="input code-input" id="code" name="code" type="text"
+                     inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]*"
+                     maxlength="6" spellcheck="false" placeholder="000000"
+                     aria-describedby="error-text">
+            </div>
+            <div class="actions">
+              <button class="btn primary" id="pair-btn" type="submit">
+                <span class="spinner" aria-hidden="true"></span>
+                <span>Pair</span>
+              </button>
+              <button class="btn quiet" id="pair-cancel" type="button">Cancel</button>
+            </div>
+          </form>
+        </section>
+      </div>
+    </section>
+
+    <!-- ================= Connected ================= -->
+    <section class="desk-view" id="desk-view" aria-label="Windows shared from your machine" hidden data-flip data-flip-keep>
+      <div class="desk" id="desk"></div>
+      <p class="desk-empty" id="desk-empty" hidden></p>
+    </section>
+  </main>
+
+  <!-- ================= Settings as a tile (wide, mouse) ================= -->
+  <section class="tile" id="tile" role="region" aria-labelledby="tile-title" hidden>
+    <div class="tile-bar">
+      <svg class="ic" width="16" height="16" aria-hidden="true"><use href="#i-gear"/></svg>
+      <h2 id="tile-title" tabindex="-1">Settings</h2>
+      <button class="icon-btn" id="tile-close" type="button" aria-label="Close settings">
+        <svg width="16" height="16" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <div class="tile-body" id="tile-body"></div>
+  </section>
+</div>
+
+<!-- ================= The one settings button ================= -->
+<button class="pill" id="pill" type="button" aria-label="Settings" aria-expanded="false" aria-controls="sheet">
+  <span class="state"><b id="pill-name"></b></span>
+  <span class="gear"><svg width="18" height="18" aria-hidden="true"><use href="#i-gear"/></svg></span>
+</button>
+
+<!-- ================= The keyboard, beside the windows on touch screens ================= -->
+<button class="keys-button" id="keys-button" type="button" aria-label="Keyboard" aria-pressed="false">
+  <svg width="20" height="20" aria-hidden="true"><use href="#i-input"/></svg>
+</button>
+
+<!-- ================= Settings as a sheet (narrow or touch) ================= -->
+<div class="scrim" id="scrim"></div>
+<section class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+  <div class="sheet-grab" id="sheet-grab">
+    <div class="grabber" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <h2 id="sheet-title" tabindex="-1">Settings</h2>
+      <button class="icon-btn" id="sheet-close" type="button" aria-label="Close settings">
+        <svg width="18" height="18" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+  </div>
+  <div class="sheet-body" id="sheet-body">
+
+    <!-- The panel: moved between the tile and the sheet, never duplicated. -->
+    <div class="panel" id="panel" data-layout="drill" data-depth="list">
+      <div class="p-status" id="p-status">
+        <div id="p-conn" hidden>
+          <p class="status"><span><strong id="s-name"></strong><span id="s-ms-wrap" hidden>, <span id="s-ms"></span> ms</span></span></p>
+          <div class="quick">
+            <button class="btn" id="q-fs" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-full"/></svg><span id="q-fs-label">Full screen</span></button>
+            <button class="btn" id="q-paste" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-paste"/></svg>Paste to machine</button>
+            <button class="btn" id="q-kbd" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-input"/></svg>Keyboard</button>
+            <button class="btn warning" id="q-disc" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-power"/></svg>Disconnect</button>
+          </div>
+          <fieldset class="seg mode" id="q-mode" aria-label="How this device shows the machine" aria-describedby="h-mode" hidden>
+            <label><input type="radio" name="mode" value="extend">Extend</label>
+            <label><input type="radio" name="mode" value="mirror">Mirror</label>
+          </fieldset>
+          <span class="help" id="h-mode" hidden>Extend: windows you drag to this device's edge show here. Mirror: the machine's whole screen shows here.</span>
+        </div>
+        <p class="status not-connected" id="p-idle">Not connected</p>
+      </div>
+
+      <div class="p-body">
+        <nav aria-label="Settings categories">
+          <ul class="cats" id="cats">
+            <li><button class="cat" type="button" data-pane="machines"><svg width="18" height="18" aria-hidden="true"><use href="#i-desktop"/></svg>Machines<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
+            <li><button class="cat" type="button" data-pane="video"><svg width="18" height="18" aria-hidden="true"><use href="#i-video"/></svg>Video<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
+            <li><button class="cat" type="button" data-pane="input"><svg width="18" height="18" aria-hidden="true"><use href="#i-input"/></svg>Input<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
+            <li><button class="cat" type="button" data-pane="clipboard"><svg width="18" height="18" aria-hidden="true"><use href="#i-clip"/></svg>Clipboard<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
+            <li><button class="cat" type="button" data-pane="appearance"><svg width="18" height="18" aria-hidden="true"><use href="#i-paint"/></svg>Appearance<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
+          </ul>
+        </nav>
+
+        <div class="panes" id="panes">
+          <div class="pane-head">
+            <button class="back-btn" id="pane-back" type="button" aria-label="Back to settings">
+              <svg width="20" height="20" aria-hidden="true"><use href="#i-back"/></svg>
+            </button>
+            <h3 id="pane-title" tabindex="-1">Machines</h3>
+          </div>
+
+          <div class="pane" id="pane-machines" data-title="Machines">
+            <p class="lede">Connections go straight to your machines on your local network, never through Tileception's servers. Forget a machine to remove it from this browser; connecting again asks for a new code.</p>
+            <div class="group" id="settings-machines"></div>
+          </div>
+
+          <div class="pane" id="pane-video" data-title="Video" hidden>
+            <div class="group">
+              <div class="row stack">
+                <span class="label" id="l-decoder">Video decoding</span>
+                <fieldset class="seg seg-3" aria-labelledby="l-decoder" aria-describedby="decoder-help">
+                  <label><input type="radio" name="decoder" value="auto" checked>Automatic (recommended)</label>
+                  <label><input type="radio" name="decoder" value="hardware">Hardware</label>
+                  <label><input type="radio" name="decoder" value="software">Software</label>
+                </fieldset>
+                <span class="help" id="decoder-help">Automatic tries both when you connect and keeps the faster one. Software can reduce delay, but uses more battery.</span>
+              </div>
+              <div class="row">
+                <span class="text"><span class="label" id="l-lowq">Lower quality on slow networks</span></span>
+                <button class="switch" data-pref="lowQuality" type="button" role="switch" aria-checked="true" aria-labelledby="l-lowq"></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="pane" id="pane-input" data-title="Input" hidden>
+            <div class="group">
+              <div class="row stack">
+                <span class="label" id="l-touch">Touch input</span>
+                <fieldset class="seg" aria-labelledby="l-touch" aria-describedby="h-touch">
+                  <label><input type="radio" name="touch" value="direct" checked>Direct touch</label>
+                  <label><input type="radio" name="touch" value="trackpad">Trackpad</label>
+                </fieldset>
+                <span class="help" id="h-touch">Direct touch: tap to click, drag to scroll, hold and then drag to select or move. Trackpad: drag to move the pointer, tap to click, tap and then hold to drag. Tap with two fingers to right-click.</span>
+              </div>
+              <div class="row">
+                <span class="text">
+                  <span class="label" id="l-keys">Send keyboard shortcuts to the machine</span>
+                  <span class="help" id="h-keys">In full screen, shortcuts such as Ctrl+W go to the machine instead of closing this tab.</span>
+                </span>
+                <button class="switch" data-pref="shortcuts" type="button" role="switch" aria-checked="true" aria-labelledby="l-keys" aria-describedby="h-keys"></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="pane" id="pane-clipboard" data-title="Clipboard" hidden>
+            <div class="group">
+              <div class="row">
+                <span class="text"><span class="label" id="l-c1">Send copied items to the machine</span></span>
+                <button class="switch" data-pref="clipboardOut" type="button" role="switch" aria-checked="true" aria-labelledby="l-c1"></button>
+              </div>
+              <div class="row">
+                <span class="text"><span class="label" id="l-c2">Receive copied items from the machine</span></span>
+                <button class="switch" data-pref="clipboardIn" type="button" role="switch" aria-checked="false" aria-labelledby="l-c2"></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="pane" id="pane-appearance" data-title="Appearance" hidden>
+            <div class="group">
+              <div class="row stack">
+                <span class="label" id="l-scheme">Colours</span>
+                <fieldset class="seg seg-3" aria-labelledby="l-scheme">
+                  <label><input type="radio" name="scheme" value="light">Light</label>
+                  <label><input type="radio" name="scheme" value="dark" checked>Dark</label>
+                  <label><input type="radio" name="scheme" value="device">Match this device</label>
+                </fieldset>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</section>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden>
+  <span id="toast-text"></span>
+  <button class="btn quiet" id="toast-undo" type="button" hidden>Undo</button>
+</div>
+<p class="sr-only" id="announce" aria-live="polite"></p>
+
+</body>
+</html>

@@ -13,7 +13,7 @@
 //! owner, an unavailable tile on the other machine. Once the two link again
 //! it picks up where it was, unless its owner reclaimed it in the meantime.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use smithay::{
     backend::{
@@ -37,7 +37,8 @@ use smithay::{
 };
 use tileception_core::{Placement, Rect, WindowId};
 use tileception_handoff::{
-    Area, Canvas, Message, PeerId, Picture, PointerImage, Resumed, Room, Scroll, Source, unpack_pointer,
+    Area, Canvas, MIRROR, Message, PeerId, Picture, PointerImage, Resumed, Room, Scroll, Source, VideoPart,
+    unpack_pointer, video,
 };
 
 use super::stream::Stream;
@@ -60,6 +61,8 @@ pub(crate) struct Windows {
     pub(crate) away: HashMap<WindowId, Away>,
     /// Other machines' windows shown here.
     pub(crate) remote: HashMap<WindowId, Remote>,
+    /// The machines this user asked to show their screen here.
+    pub(crate) screens_asked: BTreeSet<PeerId>,
     /// A window that came with a drag, picked up once the pointer arrives.
     arriving: Option<Arriving>,
     /// The other machine's window under the pointer here.
@@ -101,7 +104,7 @@ pub(crate) struct Windows {
     /// X11 menus and tooltips of this machine's windows shown elsewhere,
     /// with their window: drawn into its picture there, not on a screen
     /// here.
-    overlays: Vec<(X11Surface, WindowId)>,
+    overlays: Vec<Claimed>,
     /// Stand-ins for the screens of machines showing this machine's
     /// windows.
     pub(crate) screens: super::screens::PeerScreens,
@@ -146,6 +149,10 @@ pub(crate) struct Remote {
     lost: bool,
     /// One of its X11 menus is open and holds the pointer.
     grab: bool,
+    /// Decodes the part of it its owner sends as video, once it does.
+    video: Option<video::Receiver>,
+    /// How many video frames were put in its picture.
+    video_frames: u64,
 }
 
 impl Remote {
@@ -170,6 +177,16 @@ impl Remote {
         self.grab = false;
         self.asked = None;
         self.cursor = None;
+        self.video = None;
+    }
+
+    /// Where a screen's picture shows in a window drawn at `content`: as
+    /// large as it fits with its shape kept, centred.
+    fn screen_rect(&self, content: &Rect) -> Rect {
+        if self.body.width == 0 || self.body.height == 0 {
+            return *content;
+        }
+        crate::zoom::shown(*content, Rect::new(0.0, 0.0, f64::from(self.body.width), f64::from(self.body.height)))
     }
 
     /// Keeps its current size for while it has no picture.
@@ -229,6 +246,53 @@ impl RemoteCursor {
     }
 }
 
+/// An X11 menu or tooltip of a window shown elsewhere.
+struct Claimed {
+    overlay: X11Surface,
+    /// The window whose picture it is drawn into.
+    owner: WindowId,
+    /// Whether it moves when `owner` does. Not when it names a parent that
+    /// could not be found: `owner` is then only the likeliest of its
+    /// program's windows, good enough to draw it with and not to move it.
+    follows: bool,
+}
+
+/// One of a program's X11 windows shown on another machine.
+#[derive(Debug, Clone, Copy)]
+struct Shown {
+    window: WindowId,
+    /// Its X window, which a menu names as its parent.
+    client: u32,
+    /// Its frame's place in the X stacking, the lowest first.
+    height: Option<usize>,
+}
+
+/// Which of a program's windows shown on a machine a new X11 menu or tooltip
+/// belongs to, and whether it moves with it. The parent it names
+/// (`WM_TRANSIENT_FOR`) decides: one of the windows, or a menu already
+/// claimed, as a submenu's is. Only a menu that names none goes to the
+/// program's highest window, which is where menus open. One that names a
+/// parent not found is drawn with that window too, and left where it is when
+/// the window moves: it may belong to another.
+fn overlay_owner(named: Option<u32>, shown: &[Shown], claimed: &[(u32, WindowId, bool)]) -> Option<(WindowId, bool)> {
+    let highest = shown.iter().max_by_key(|shown| (shown.height, shown.window.0)).map(|shown| shown.window)?;
+    let Some(parent) = named else { return Some((highest, true)) };
+    if let Some(shown) = shown.iter().find(|shown| shown.client == parent) {
+        return Some((shown.window, true));
+    }
+    if let Some((_, owner, follows)) = claimed.iter().find(|(overlay, _, _)| *overlay == parent) {
+        return Some((*owner, *follows));
+    }
+    Some((highest, false))
+}
+
+/// Where a menu at `overlay` on the X screen goes when its window moves by
+/// `delta`: it keeps its place from the window's corner. None when the
+/// window stayed.
+fn moved_along(overlay: Rectangle<i32, Logical>, delta: Point<i32, Logical>) -> Option<Rectangle<i32, Logical>> {
+    (delta != Point::default()).then(|| Rectangle::new(overlay.loc + delta, overlay.size))
+}
+
 /// An area of a canvas, when it lies within it.
 fn within(area: Area, canvas: &Canvas) -> bool {
     area.width > 0
@@ -277,20 +341,29 @@ impl Windows {
 
     /// Whether an X11 menu or tooltip belongs to a window shown elsewhere.
     pub(crate) fn overlay_is_away(&self, overlay: &X11Surface) -> bool {
-        self.overlays.iter().any(|(claimed, _)| claimed == overlay)
+        self.overlays.iter().any(|claimed| &claimed.overlay == overlay)
     }
 
     /// The X11 menus and tooltips of a window shown elsewhere, lowest first.
     pub(crate) fn overlays_of(&self, window: WindowId) -> Vec<X11Surface> {
-        self.overlays.iter().filter(|(_, owner)| *owner == window).map(|(overlay, _)| overlay.clone()).collect()
+        self.overlays.iter().filter(|claimed| claimed.owner == window).map(|claimed| claimed.overlay.clone()).collect()
+    }
+
+    /// Those of them that move when the window does.
+    fn overlays_following(&self, window: WindowId) -> Vec<X11Surface> {
+        self.overlays
+            .iter()
+            .filter(|claimed| claimed.owner == window && claimed.follows)
+            .map(|claimed| claimed.overlay.clone())
+            .collect()
     }
 
     pub(crate) fn overlay_gone(&mut self, overlay: &X11Surface) {
-        self.overlays.retain(|(claimed, _)| claimed != overlay);
+        self.overlays.retain(|claimed| &claimed.overlay != overlay);
     }
 
     /// The machines this machine's windows are shown on.
-    pub(crate) fn shown_on(&self) -> std::collections::BTreeSet<PeerId> {
+    pub(crate) fn shown_on(&self) -> BTreeSet<PeerId> {
         self.away.values().filter(|away| away.stream.is_some()).map(|away| away.peer).collect()
     }
 
@@ -310,6 +383,28 @@ impl Windows {
 
     pub(crate) fn remote_app(&self, window: WindowId) -> Option<String> {
         self.remote.get(&window).map(|remote| remote.app_id.clone())
+    }
+
+    /// The window here showing `peer`'s screen.
+    pub(crate) fn mirror_of(&self, peer: PeerId) -> Option<WindowId> {
+        self.remote_id(peer, MIRROR)
+    }
+
+    /// The machines whose screens are shown here.
+    pub(crate) fn mirrored_peers(&self) -> Vec<PeerId> {
+        self.remote.values().filter(|remote| remote.window == MIRROR).map(|remote| remote.peer).collect()
+    }
+}
+
+impl super::Handoff {
+    /// Whether another machine's window `window` may be shown and used here
+    /// now: while linked with it, or for its screen, once this user asked
+    /// for it. A browser has no windows of its own to show.
+    pub(crate) fn shows(&self, peer: PeerId, window: u64) -> bool {
+        if self.peers.get(&peer).is_none_or(|entry| entry.browser) {
+            return false;
+        }
+        if window == MIRROR { self.windows.screens_asked.contains(&peer) } else { self.active_edge(peer).is_some() }
     }
 }
 
@@ -333,6 +428,7 @@ impl Tileception {
                 }
             }
             Message::WindowPicture(picture) => self.window_picture(peer, &picture),
+            Message::WindowVideo(part) => self.window_video(peer, &part),
             Message::WindowGone { window } => {
                 if let Some(local) = self.handoff.windows.remote_id(peer, window) {
                     self.drop_remote(local);
@@ -355,6 +451,14 @@ impl Tileception {
                 }
             }
             // As the owner.
+            Message::WindowVideoLost { window } => {
+                if let Some(away) =
+                    self.handoff.windows.away_id(peer, window).and_then(|local| self.handoff.windows.away.get(&local))
+                    && let Some(stream) = away.stream.as_ref()
+                {
+                    stream.video_lost();
+                }
+            }
             Message::WindowAck { window, serial } => {
                 if let Some(away) = self
                     .handoff
@@ -426,8 +530,11 @@ impl Tileception {
     /// about to be typed or clicked into, so pasting there works: input to
     /// its windows never crosses an edge, where selections are offered too.
     fn share_with_owner(&mut self, window: WindowId) {
-        let Some(peer) = self.handoff.windows.remote.get(&window).map(|remote| remote.peer) else { return };
-        if self.handoff.active_edge(peer).is_some() && !self.is_locked() {
+        let Some((peer, owned)) = self.handoff.windows.remote.get(&window).map(|remote| (remote.peer, remote.window))
+        else {
+            return;
+        };
+        if self.handoff.shows(peer, owned) && !self.is_locked() {
             self.share_selections(peer);
         }
     }
@@ -435,7 +542,7 @@ impl Tileception {
     /// Sends a message about another machine's window to its owner.
     fn send_to_owner(&self, local: WindowId, message: impl FnOnce(u64) -> Message) -> bool {
         let Some(remote) = self.handoff.windows.remote.get(&local) else { return false };
-        self.handoff.active_edge(remote.peer).is_some() && self.handoff.send(remote.peer, message(remote.window))
+        self.handoff.shows(remote.peer, remote.window) && self.handoff.send(remote.peer, message(remote.window))
     }
 
     /// The window being dragged past an edge goes to the machine there, or
@@ -544,7 +651,7 @@ impl Tileception {
         if !self.handoff.send(peer, message) {
             return false;
         }
-        let Some(stream) = Stream::start(peer, window.0, messenger) else {
+        let Some(stream) = Stream::start(peer, window.0, messenger, self.handoff.video_with(peer)) else {
             self.handoff.send(peer, Message::WindowGone { window: window.0 });
             return false;
         };
@@ -570,7 +677,7 @@ impl Tileception {
         self.release_away_keys(away.peer);
         let windows = &mut self.handoff.windows;
         // Its open menus are drawn here again.
-        windows.overlays.retain(|(_, owner)| *owner != window);
+        windows.overlays.retain(|claimed| claimed.owner != window);
         if windows.away_keyboard == Some(window) {
             windows.away_keyboard = None;
         }
@@ -636,6 +743,7 @@ impl Tileception {
     /// here become unavailable tiles until then.
     pub(crate) fn windows_peer_lost(&mut self, peer: PeerId) {
         let windows = &mut self.handoff.windows;
+        windows.screens_asked.remove(&peer);
         let mut stranded = 0;
         for (window, away) in &mut windows.away {
             if away.peer != peer {
@@ -657,8 +765,12 @@ impl Tileception {
             windows.arriving = None;
         }
         let mut lost = Vec::new();
+        let mut screens = Vec::new();
         for (window, remote) in &mut windows.remote {
-            if remote.peer == peer {
+            if remote.peer == peer && remote.window == MIRROR {
+                // A screen is asked for again, not waited for.
+                screens.push(*window);
+            } else if remote.peer == peer {
                 remote.lost = true;
                 remote.clear();
                 lost.push(*window);
@@ -674,6 +786,9 @@ impl Tileception {
             if windows.remote_keyboard == Some(window) {
                 windows.remote_keyboard = None;
             }
+        }
+        for window in screens {
+            self.drop_remote(window);
         }
         if stranded > 0 {
             let name =
@@ -703,13 +818,14 @@ impl Tileception {
     /// was lost go on there.
     pub(crate) fn resume_windows(&mut self, peer: PeerId) {
         let Some(messenger) = self.handoff.messenger() else { return };
+        let codec = self.handoff.video_with(peer);
         let mut resumed = Vec::new();
         let mut failed = Vec::new();
         for (window, away) in &mut self.handoff.windows.away {
             if away.peer != peer || away.stream.is_some() {
                 continue;
             }
-            match Stream::start(peer, window.0, messenger.clone()) {
+            match Stream::start(peer, window.0, messenger.clone(), codec.clone()) {
                 Some(stream) => {
                     away.stream = Some(stream);
                     resumed.push(Resumed { window: window.0, title: away.title.clone(), app_id: away.app_id.clone() });
@@ -779,6 +895,11 @@ impl Tileception {
             .map(|(window, _)| *window)
             .collect();
         for window in remote {
+            // Its screen is shown apart from the edges: it goes when asked,
+            // or when the connection does.
+            if self.handoff.windows.remote.get(&window).is_some_and(|remote| remote.window == MIRROR) {
+                continue;
+            }
             self.drop_remote(window);
         }
         if self.handoff.windows.arriving.is_some_and(|arriving| arriving.peer == peer) {
@@ -789,7 +910,7 @@ impl Tileception {
     /// One of this machine's windows closed.
     pub(crate) fn window_forgotten(&mut self, window: WindowId) {
         self.handoff.windows.unsent_children.remove(&window);
-        self.handoff.windows.overlays.retain(|(_, owner)| *owner != window);
+        self.handoff.windows.overlays.retain(|claimed| claimed.owner != window);
         if let Some(away) = self.handoff.windows.away.remove(&window) {
             self.handoff.send(away.peer, Message::WindowGone { window: window.0 });
             self.drop_peer_screens();
@@ -821,13 +942,17 @@ impl Tileception {
         (grab, button): ((f64, f64), u32),
         float: bool,
     ) {
-        if self.handoff.active_edge(peer).is_none() || self.is_locked() {
+        if !self.handoff.shows(peer, window) || self.is_locked() {
             // Not now: it goes straight back.
             self.handoff.send(peer, Message::WindowBack { window, grab, button: 0 });
             return;
         }
         if let Some(stale) = self.handoff.windows.remote_id(peer, window) {
             self.drop_remote(stale);
+        }
+        if window == MIRROR {
+            // Asked for still, after an earlier picture of it went.
+            self.handoff.windows.screens_asked.insert(peer);
         }
         let local = self.next_id();
         tracing::info!(window = local.0, app = app_id, "handoff: window from {peer:016x}");
@@ -848,11 +973,13 @@ impl Tileception {
             cursor: None,
             lost: false,
             grab: false,
+            video: None,
+            video_frames: 0,
         };
         let size = (f64::from(remote.shown.0), f64::from(remote.shown.1));
         self.handoff.windows.remote.insert(local, remote);
         let now = self.now();
-        if float {
+        if float && window != MIRROR {
             self.world.add_window(local, Placement::Float, now);
             self.world.size_float(local, size.0, size.1);
         } else {
@@ -902,11 +1029,38 @@ impl Tileception {
         }
     }
 
-    fn window_picture(&mut self, peer: PeerId, picture: &Picture) {
-        // Paused sharing takes no pictures, not even ones already on the way.
-        if self.handoff.active_edge(peer).is_none() || self.is_locked() {
+    /// Part of a video frame for one of another machine's windows: painted
+    /// into its picture, which the tiles' last message then shows.
+    fn window_video(&mut self, peer: PeerId, part: &VideoPart) {
+        let paused = !self.handoff.shows(peer, part.window) || self.is_locked();
+        let codec = self.handoff.codec.clone();
+        let Some(local) = self.handoff.windows.remote_id(peer, part.window) else { return };
+        let Some(remote) = self.handoff.windows.remote.get_mut(&local) else { return };
+        // A frame not taken leaves the ones after it without what they
+        // build on: decoding starts over with the next key frame.
+        if paused || remote.lost {
+            remote.video = None;
             return;
         }
+        // Only a machine told that this one has the codec sends video.
+        let Some(codec) = codec else { return };
+        let receiver = remote.video.get_or_insert_with(|| video::Receiver::new(codec));
+        match receiver.part(part, &mut remote.canvas) {
+            video::Received::Painted => remote.video_frames += 1,
+            video::Received::Lost => {
+                tracing::debug!("handoff: a video frame of window {local:?} was lost; asking for a key frame");
+                self.handoff.send(peer, Message::WindowVideoLost { window: part.window });
+            }
+            video::Received::Waiting | video::Received::Ignored => {}
+        }
+    }
+
+    fn window_picture(&mut self, peer: PeerId, picture: &Picture) {
+        // Paused sharing takes no pictures, not even ones already on the way.
+        if !self.handoff.shows(peer, picture.window) || self.is_locked() {
+            return;
+        }
+        let own_scale = self.scale;
         let Some(local) = self.handoff.windows.remote_id(peer, picture.window) else { return };
         let Some(remote) = self.handoff.windows.remote.get_mut(&local) else { return };
         if remote.lost {
@@ -931,7 +1085,10 @@ impl Tileception {
         let size = (canvas.width as i32, canvas.height as i32);
         remote.buffer =
             Some(MemoryRenderBuffer::from_slice(&canvas.pixels, Fourcc::Abgr8888, size, 1, Transform::Normal, None));
-        if picture.scale.is_finite() && picture.scale > 0.0 {
+        if picture.window == MIRROR {
+            // A screen is sent at the size asked for, in this screen's pixels.
+            remote.scale = own_scale;
+        } else if picture.scale.is_finite() && picture.scale > 0.0 {
             remote.scale = picture.scale;
         }
         self.handoff.send(peer, Message::WindowAck { window: picture.window, serial: picture.serial });
@@ -939,17 +1096,18 @@ impl Tileception {
     }
 
     /// Another machine's window stops being shown here.
-    fn drop_remote(&mut self, window: WindowId) {
+    pub(crate) fn drop_remote(&mut self, window: WindowId) {
         if let Some(area) = self.area_for_window(window)
             && self.context_area().as_ref() != Some(&area)
         {
             self.with_area(&area, |state| state.drop_remote(window));
             return;
         }
-        if self.handoff.windows.remote.remove(&window).is_none() {
-            return;
-        }
+        let Some(remote) = self.handoff.windows.remote.remove(&window) else { return };
         let windows = &mut self.handoff.windows;
+        if remote.window == MIRROR {
+            windows.screens_asked.remove(&remote.peer);
+        }
         if windows.hovered == Some(window) {
             windows.hovered = None;
         }
@@ -994,9 +1152,13 @@ impl Tileception {
             .windows
             .remote
             .get(&window)
-            .is_some_and(|remote| self.handoff.active_edge(remote.peer).is_some());
+            .is_some_and(|remote| self.handoff.shows(remote.peer, remote.window));
+        let own_scale = self.scale;
         let Some(remote) = self.handoff.windows.remote.get_mut(&window) else { return };
-        let wanted = (size.w.max(1) as u32, size.h.max(1) as u32);
+        // A screen's picture is measured in this screen's pixels.
+        let factor = if remote.window == MIRROR { own_scale } else { 1.0 };
+        let wanted =
+            ((f64::from(size.w.max(1)) * factor).round() as u32, (f64::from(size.h.max(1)) * factor).round() as u32);
         if remote.asked == Some((wanted, room)) || !linked {
             return;
         }
@@ -1053,8 +1215,32 @@ impl Tileception {
             elements.extend(plain());
             return elements;
         }
-        let paused = self.handoff.active_edge(remote.peer).is_none();
+        let paused = !self.handoff.shows(remote.peer, remote.window);
         let Some(buffer) = remote.buffer.as_ref().filter(|_| !paused) else { return plain() };
+        if remote.window == MIRROR {
+            // The whole screen, its shape kept, on black.
+            let fit = remote.screen_rect(content);
+            let area = physical(&fit, self.scale);
+            let location = physical_point((fit.x, fit.y), self.scale).to_f64();
+            let body = remote.body;
+            let source = Rectangle::<f64, Logical>::new(
+                (f64::from(body.left), f64::from(body.top)).into(),
+                (f64::from(body.width), f64::from(body.height)).into(),
+            );
+            let size: Size<i32, Logical> = (area.size.w, area.size.h).into();
+            let shown = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                location,
+                buffer,
+                (alpha < 1.0).then_some(alpha),
+                Some(source),
+                Some(size),
+                Kind::Unspecified,
+            );
+            let mut elements: Vec<OutputElement> = shown.into_iter().map(OutputElement::Memory).collect();
+            elements.push(solid(content, [0.0, 0.0, 0.0, alpha], self.scale));
+            return elements;
+        }
         let area = physical(content, self.scale);
         let location = physical_point((content.x, content.y), self.scale).to_f64();
         // The part of the picture shown: the window itself, unless cut off.
@@ -1090,7 +1276,7 @@ impl Tileception {
         scale: (f64, f64),
     ) -> Vec<OutputElement> {
         let Some(remote) = self.handoff.windows.remote.get(&window) else { return Vec::new() };
-        if remote.lost || self.handoff.active_edge(remote.peer).is_none() {
+        if remote.lost || !self.handoff.shows(remote.peer, remote.window) {
             return Vec::new();
         }
         let Some(buffer) = remote.buffer.as_ref() else { return Vec::new() };
@@ -1127,7 +1313,9 @@ impl Tileception {
         let windows = &self.handoff.windows;
         let window = windows.pressed.map(|(window, _)| window).or(windows.hovered)?;
         let remote = windows.remote.get(&window).filter(|remote| !remote.lost)?;
-        self.handoff.active_edge(remote.peer)?;
+        if !self.handoff.shows(remote.peer, remote.window) {
+            return None;
+        }
         match remote.cursor.as_ref()? {
             RemoteCursor::Hidden => Some(Vec::new()),
             RemoteCursor::Picture { buffer, size, hotspot, scale } => {
@@ -1200,9 +1388,18 @@ impl Tileception {
         open.into_iter().find(|window| drawn.iter().any(|drawn| drawn.window_id == *window))
     }
 
-    /// A point in another machine's window, in its logical pixels.
+    /// A point in another machine's window, in its logical pixels; in a
+    /// screen's, in its picture's pixels.
     fn remote_point(&self, window: WindowId, pos: Point<f64, Logical>) -> Option<(f64, f64)> {
         let drawn = self.drawn_windows(self.now()).into_iter().find(|drawn| drawn.window_id == window)?;
+        if let Some(remote) = self.handoff.windows.remote.get(&window).filter(|remote| remote.window == MIRROR) {
+            let fit = remote.screen_rect(&drawn.content);
+            let fraction = |offset: f64, start: f64, length: f64| ((offset - start) / length.max(1.0)).clamp(0.0, 1.0);
+            return Some((
+                fraction(pos.x, fit.x, fit.w) * f64::from(remote.body.width),
+                fraction(pos.y, fit.y, fit.h) * f64::from(remote.body.height),
+            ));
+        }
         let (scale_x, scale_y) = drawn.scale;
         (scale_x > 0.0 && scale_y > 0.0)
             .then(|| ((pos.x - drawn.content.x) / scale_x, (pos.y - drawn.content.y) / scale_y))
@@ -1409,25 +1606,43 @@ impl Tileception {
             } else {
                 x11.geometry().loc
             };
+            // Read after the stand-ins were arranged, which moves it too.
+            let before = x11.geometry().loc;
             let _ = x11.configure(Rectangle::new(place, size));
+            self.move_away_overlays(window, place - before);
+        }
+    }
+
+    /// One of this machine's X11 windows shown elsewhere moved by `delta` on
+    /// the X screen, as its place on that machine changed. Its open menus
+    /// and tooltips go with it: they placed themselves from where it was,
+    /// and would otherwise stay there, apart from their window in its
+    /// picture and under the pointer.
+    pub(crate) fn move_away_overlays(&mut self, window: WindowId, delta: Point<i32, Logical>) {
+        for overlay in self.handoff.windows.overlays_following(window) {
+            if let Some(place) = moved_along(self.overlay_geometry(&overlay), delta) {
+                self.move_overlay(&overlay, place);
+            }
         }
     }
 
     /// An X11 menu or tooltip just appeared. On the stand-in for another
     /// machine's screen, it is that machine's to show: drawn into the
-    /// picture of one of its program's windows there, the highest in the X
-    /// stacking. Any would put it in the right place, as they all sit where
-    /// that machine shows them.
+    /// picture of one of its program's windows there: the one it names as
+    /// its parent, or else the highest in the X stacking (`overlay_owner`).
+    /// Any would draw it in the right place, as they all sit where that
+    /// machine shows them, but it must move only with its own.
     pub(crate) fn claim_overlay(&mut self, overlay: &X11Surface) {
         let menu = self.overlay_geometry(overlay);
         let Some(peer) = self.peer_screen_at(menu.loc) else { return };
+        let stacking = self.x11_stacking();
         // Menus seldom say which process they are from; their X client says
         // which program.
         let same_program = |x11: &X11Surface| {
             self.same_x11_client(x11.window_id(), overlay.window_id())
                 .unwrap_or_else(|| x11.pid().is_some() && x11.pid() == overlay.pid())
         };
-        let shown: Vec<(WindowId, u32)> = self
+        let shown: Vec<Shown> = self
             .handoff
             .windows
             .away
@@ -1435,17 +1650,23 @@ impl Tileception {
             .filter(|(_, away)| away.peer == peer && away.stream.is_some())
             .filter_map(|(window, _)| {
                 let x11 = self.windows.get(window)?.x11_surface()?;
-                same_program(x11).then(|| (*window, x11.mapped_window_id().unwrap_or_else(|| x11.window_id())))
+                let frame = x11.mapped_window_id().unwrap_or_else(|| x11.window_id());
+                same_program(x11).then(|| Shown {
+                    window: *window,
+                    client: x11.window_id(),
+                    height: stacking.iter().position(|stacked| *stacked == frame),
+                })
             })
             .collect();
-        if shown.is_empty() {
-            return;
-        }
-        let stacking = self.x11_stacking();
-        let height = |frame: u32| stacking.iter().position(|window| *window == frame);
-        let owner = shown.iter().max_by_key(|(window, frame)| (height(*frame), window.0)).map(|(window, _)| *window);
-        if let Some(owner) = owner {
-            self.handoff.windows.overlays.push((overlay.clone(), owner));
+        let claimed: Vec<(u32, WindowId, bool)> = self
+            .handoff
+            .windows
+            .overlays
+            .iter()
+            .map(|claimed| (claimed.overlay.window_id(), claimed.owner, claimed.follows))
+            .collect();
+        if let Some((owner, follows)) = overlay_owner(overlay.is_transient_for(), &shown, &claimed) {
+            self.handoff.windows.overlays.push(Claimed { overlay: overlay.clone(), owner, follows });
         }
     }
 
@@ -1661,14 +1882,21 @@ impl Tileception {
             .away
             .iter()
             .map(|(window, away)| {
-                let waiting = if away.stream.is_none() { " (waiting for it to link again)" } else { "" };
+                let sent = match &away.stream {
+                    Some(stream) => format!(": {}", stream.totals.summary()),
+                    None => " (waiting for it to link again)".to_string(),
+                };
                 let machine = if away.machine.is_empty() { name(away.peer) } else { away.machine.clone() };
-                format!("window {} {:?} is on {machine}{waiting}", window.0, away.title)
+                format!("window {} {:?} is on {machine}{sent}", window.0, away.title)
             })
             .collect();
         lines.extend(self.handoff.windows.remote.iter().map(|(window, remote)| {
             let waiting = if remote.lost { " (unavailable)" } else { "" };
-            format!("window {} {:?} is from {}{waiting}", window.0, remote.title, remote.owner)
+            let video = match remote.video_frames {
+                0 => String::new(),
+                frames => format!(", {frames} video frames shown"),
+            };
+            format!("window {} {:?} is from {}{waiting}{video}", window.0, remote.title, remote.owner)
         }));
         lines.sort();
         lines
@@ -1725,6 +1953,8 @@ mod tests {
             cursor: None,
             lost: false,
             grab: false,
+            video: None,
+            video_frames: 0,
         }
     }
 
@@ -1743,6 +1973,42 @@ mod tests {
         // A key down here is still let go of, so none stays stuck.
         assert_eq!(away_key_route(false, false, false), AwayKey::Type);
         assert_eq!(away_key_route(true, false, false), AwayKey::Drop);
+    }
+
+    #[test]
+    fn a_menu_keeps_its_place_from_its_window_as_the_window_moves() {
+        let menu = Rectangle::new((1400, 300).into(), (146, 171).into());
+        // The window went from the right half of that screen to the left.
+        let moved = moved_along(menu, (-634, 0).into()).expect("the window moved");
+        assert_eq!(moved, Rectangle::new((766, 300).into(), (146, 171).into()));
+        // From the window's corner the menu is where it opened.
+        let (before, after) = (Point::<i32, Logical>::from((1932, 34)), Point::from((1298, 34)));
+        assert_eq!(menu.loc - before, moved.loc - after);
+        // A window that only changed size leaves its menus alone.
+        assert_eq!(moved_along(menu, (0, 0).into()), None);
+    }
+
+    #[test]
+    fn a_menu_goes_with_the_window_it_names_not_the_one_on_top() {
+        // Two windows of one program on the other machine, the second on top.
+        let lower = Shown { window: WindowId(3), client: 0x40_0010, height: Some(4) };
+        let upper = Shown { window: WindowId(5), client: 0x40_0020, height: Some(9) };
+        let shown = [lower, upper];
+        // A tooltip of the lower window says so: it is not the upper one's,
+        // and moving the upper window must not take it along.
+        assert_eq!(overlay_owner(Some(0x40_0010), &shown, &[]), Some((WindowId(3), true)));
+        // A submenu names the menu it opened from.
+        let claimed = [(0x40_0100, WindowId(3), true)];
+        assert_eq!(overlay_owner(Some(0x40_0100), &shown, &claimed), Some((WindowId(3), true)));
+        // One that names nothing is taken to be the top window's, as before.
+        assert_eq!(overlay_owner(None, &shown, &claimed), Some((WindowId(5), true)));
+        // One that names a window not shown there is drawn, and stays put,
+        // and so does a submenu of it.
+        assert_eq!(overlay_owner(Some(0x40_0999), &shown, &claimed), Some((WindowId(5), false)));
+        let claimed = [(0x40_0200, WindowId(5), false)];
+        assert_eq!(overlay_owner(Some(0x40_0200), &shown, &claimed), Some((WindowId(5), false)));
+        // None of the program's windows is there: not that machine's to show.
+        assert_eq!(overlay_owner(Some(0x40_0010), &[], &[]), None);
     }
 
     #[test]
