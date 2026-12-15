@@ -285,6 +285,8 @@ enum Hit {
     Notifications,
     Tray(crate::tray::Slot),
     Bar,
+    /// Stops the agent using the screen.
+    Computer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -351,6 +353,8 @@ enum ChipKind {
     Network,
     /// The event on now, or else the next today, from `[calendar]`.
     Event,
+    /// An agent may use the screen: stops it.
+    Computer,
 }
 
 #[derive(Debug, Clone)]
@@ -769,6 +773,10 @@ impl Tileception {
         if let Some((label, ..)) = self.network_chip() {
             chips.push((ChipKind::Network, label));
         }
+        // First, so it is never pushed out of sight.
+        if self.computer_in_control() {
+            chips.insert(0, (ChipKind::Computer, "Stop agent".to_string()));
+        }
         if let Some((label, _)) = self.updates.chip().filter(|_| self.updates_available()) {
             chips.push((ChipKind::Updates, label));
         }
@@ -857,6 +865,7 @@ impl Tileception {
                     ChipKind::Network => Hit::Network,
                     ChipKind::Event => Hit::Event,
                     ChipKind::Capture => Hit::Bar,
+                    ChipKind::Computer => Hit::Computer,
                 },
             )
         }));
@@ -1008,6 +1017,9 @@ impl Tileception {
     fn bar_activate_hit(&mut self, hit: Hit) {
         match hit {
             Hit::Launcher => self.shell_launcher(),
+            Hit::Computer => {
+                let _ = self.computer(crate::computer::ComputerCommand::Stop);
+            }
             Hit::Doctor => match unseen_error(self.bar.seen_error) {
                 Some((seq, message)) => {
                     self.bar.seen_error = seq;
@@ -1468,6 +1480,7 @@ impl Tileception {
                 (ChipKind::Network, Some(Hit::Network)) => true,
                 (ChipKind::Event, Some(Hit::Event)) => true,
                 (ChipKind::Plugin(index), Some(Hit::Plugin(hovered))) => index == hovered,
+                (ChipKind::Computer, Some(Hit::Computer)) => true,
                 _ => false,
             };
             let (icon, tint) = match chip.kind {
@@ -1491,6 +1504,8 @@ impl Tileception {
                 ),
                 ChipKind::Network => (glyph::WIFI_DISABLED, theme.muted),
                 ChipKind::Capture => (SCREEN, theme.danger),
+                // The accent of the square beside the agent's pointer.
+                ChipKind::Computer => (glyph::MOUSE, theme.accent),
                 ChipKind::Event => (glyph::CALENDAR, theme.accent),
             };
             painter.shape(

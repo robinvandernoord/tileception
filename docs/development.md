@@ -139,7 +139,8 @@ See [website/README.md](../website/README.md) for the website workflow.
 
 ## Debugging without a desktop session
 
-The headless backend needs access to a GPU render node. Start it with:
+The headless backend uses a GPU render node, or Mesa's software renderer when
+there is none, as in containers and CI. Start it with:
 
 ```sh
 TILECEPTION_HEADLESS_SIZE=1280x800 cargo plane run -p tileception -- --headless
@@ -204,6 +205,66 @@ next frame drawn after the command, and `screenshot` answers once the file is
 written, so it shows the effect of the commands before it and none after. A
 program that reacts to input still needs time to draw its answer before the
 screenshot.
+
+### Computer use
+
+`tileception computer-mcp` gives any agent computer use over MCP on stdio:
+`observe` (a screenshot, the windows with their titles and places, and the
+buttons, fields and links on screen by id), `act` (a list of actions run in
+order, answered with a screenshot), `zoom` (part of the screen at full
+resolution) and `stop` (ending computer use, as `tileception msg computer
+stop` does). Point it at an instance with
+`TILECEPTION_SOCKET`, for example in an agent's MCP configuration:
+
+```json
+{ "command": "tileception", "args": ["computer-mcp"],
+  "env": { "TILECEPTION_SOCKET": "/run/user/1000/tileception-wayland-1.sock" } }
+```
+
+Actions go to the agent's own seat, or the person's for Tileception's own
+panels, key bindings and programs that bind one seat only
+([Configuration](configuration.md#computer-use)); `shared` in the reply
+counts those. In a headless or nested instance nobody is asked first. Start
+the instance with `TILECEPTION_COMPUTER_ASK=1` to try a real session's
+behaviour, with the notification asking first. The server asks
+the compositor through
+`tileception msg computer observe [JSON]` and `computer act JSON`, which can be
+tried directly:
+
+```sh
+tileception msg computer observe '{"image": false}'
+tileception msg computer act '{"actions": [{"click": {"x": 300, "y": 400}},
+  {"type": "hello"}, {"key": "ctrl+a"}], "look": {"image": false}}'
+tileception msg computer stop
+```
+
+The elements come from the accessibility bus (AT-SPI), which the server
+switches on as a screen reader does (`org.a11y.Status` `IsEnabled`): GTK, Qt
+and Chromium-based programs list their controls then. Their places are
+relative to their own window, so the server matches each window's frame by
+process id and title and places it where the compositor draws the window.
+Through `computer-mcp`, `click`, `double_click`, `move` and `scroll` take an
+`element` instead of `x` and `y`; `press` gives an element its first action
+and `fill` replaces a field's text, both without the pointer, followed by a
+`settle` step that waits for that window. Pressing reaches Chromium-based
+programs, which do not take the agent's seat; filling does not, as they offer
+no editable text. GTK 4.14 reports its controls a few pixels off (17 right,
+5 down in a tiled window), so a click on a small one by id can miss.
+
+An action is one of `click` (`x`, `y`, `button`), `double_click`, `move`,
+`drag` (`from`, `to`), `scroll` (`x`, `y`, `notches`), `type`, `key` (such
+as `Return` or `ctrl+s`), `wait` (milliseconds) and `wait_for` (`window`,
+part of a title or app id, and `timeout`, 10 seconds unless given). In `msg computer`,
+coordinates are screen coordinates; `computer-mcp` converts them from the
+last full screenshot's pixels. After each action the compositor waits until
+no window has drawn more than 32×32 pixels for 150 ms, at most 3 seconds;
+`waited_ms` in the reply says how long each took and `unsettled` how many hit
+the limit. A program that redraws itself for a while after an action holds
+it up: GTK 4 windows redraw for about 600 ms after focus moves between them.
+A window that opens or closes stops the list early, unless the next action is
+a `wait_for`: open a program, wait for its window and type into it in one
+call. So does an action the agent's seat cannot do; `stopped` says why and
+`ran` how many actions were done.
 
 ### Screen sharing
 

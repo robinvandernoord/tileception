@@ -63,6 +63,8 @@ pub enum CaptureTarget {
     Shot,
     /// The recorded area, with the pointer, for the next frame of a recording.
     Recording,
+    /// A picture for computer use, answered with its observation.
+    Computer(crate::computer::Capture),
 }
 
 /// How long `tileception msg screenshot` waits for the frame it is taken from.
@@ -313,6 +315,9 @@ impl Tileception {
                     tracing::warn!("output disconnected before capture to {}", path.display());
                     self.reply_later(request, Err("the screen went away before the screenshot".into()));
                 }
+                CaptureTarget::Computer(capture) => {
+                    self.reply_later(capture.request, Err("the screen went away before the screenshot".into()));
+                }
                 CaptureTarget::Duck => {}
                 CaptureTarget::ColourPick => self.cancel_colour_pick(),
                 CaptureTarget::Shot => self.cancel_shot(),
@@ -547,6 +552,11 @@ impl Tileception {
                         self.cancel_colour_pick();
                     }
                 },
+                CaptureTarget::Computer(capture) => {
+                    let (width, height) = (region.size.w as u32, region.size.h as u32);
+                    let taken = pixels(renderer, &mut texture, &scene, region).map(|rgba| (rgba, width, height));
+                    self.computer_captured(capture, taken);
+                }
                 CaptureTarget::Duck | CaptureTarget::Shot | CaptureTarget::Recording => {}
             }
         }
