@@ -501,6 +501,7 @@ impl BluetoothPlugin {
                     .into_iter()
                     .map(|device| Item::Row(nearby_row(device, shared.pairing.contains(&device.path))))
                     .collect(),
+                visible: None,
             }));
         } else if paired.is_empty() {
             block.notice = Some(Notice {
@@ -519,11 +520,13 @@ impl BluetoothPlugin {
                     title: search.into(),
                     enabled: true,
                     action: Some(tool_action("search", json!({ "on": searching }))),
+                    ..FooterAction::default()
                 },
                 FooterAction {
                     title: "Switch off".into(),
                     enabled: true,
                     action: Some(tool_action("power", json!({ "on": false }))),
+                    ..FooterAction::default()
                 },
             ],
         });
@@ -1090,7 +1093,7 @@ fn chips(state: &State) -> Bar {
         Some(percent) if percent <= 30 => Tint::Warm,
         _ => Tint::Accent,
     };
-    Bar { chips: vec![BarChip { label, icon: Some(icon.into()), tint, action: None }] }
+    Bar { chips: vec![BarChip { label, icon: Some(icon.into()), tint, ..BarChip::default() }] }
 }
 
 /// A paired device's row: the switch connects it.

@@ -1631,6 +1631,7 @@ impl Tileception {
         self.close_calendar();
         self.close_minimap();
         self.close_network();
+        self.close_chip_popover();
         self.close_tray();
         self.selection.anchor = None;
         self.resize_drag = None;

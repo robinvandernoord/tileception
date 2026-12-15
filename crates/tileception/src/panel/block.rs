@@ -30,6 +30,21 @@ pub struct Block {
     pub active: u32,
     /// Instead of items: setup needed, or why there is nothing to show.
     pub notice: Option<Notice>,
+    /// Beside the title, such as a refresh button: its icon, or its title
+    /// when it has none.
+    pub buttons: Vec<Button>,
+    /// At the header's right, after the buttons, such as Wi-Fi on or off.
+    pub switch: Option<Switch>,
+    /// A popover's width; 360 when not given.
+    pub width: Option<f64>,
+    /// A popover's room between its edge and its items; 14 when not given.
+    pub inset: Option<f64>,
+    /// A popover's least height, such as to stay as tall while a list is
+    /// replaced by a prompt.
+    pub min_height: Option<f64>,
+    /// A line under a popover's header, which then is a list's heading:
+    /// a smaller title, the switch beside it.
+    pub rule: bool,
     /// Ways to list the items, such as by room and all at once; a switch
     /// in the header chooses between several.
     pub views: Vec<View>,
@@ -57,6 +72,113 @@ pub enum Item {
     Group(Group),
     Row(Row),
     Card(Box<Card>),
+    Banner(Banner),
+    Month(Box<Month>),
+    Field(Field),
+    /// A line across, between parts.
+    Rule,
+    /// Room between parts.
+    Space(Space),
+    Text(Text),
+    Progress(Meter),
+    /// Buttons side by side, sharing the width.
+    Buttons(Buttons),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Space {
+    pub height: f64,
+}
+
+/// A line of text: a `note` (small), a `message` (centred, where a list
+/// would be) or a `caption` (small and centred, under buttons).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Text {
+    pub text: String,
+    /// In the danger colour.
+    pub alert: bool,
+    pub look: TextLook,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextLook {
+    #[default]
+    Note,
+    Message,
+    Caption,
+}
+
+/// Something going on: a bold title, a detail and a bar from 0 to 100.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Meter {
+    pub title: String,
+    pub detail: String,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Buttons {
+    pub buttons: Vec<FooterAction>,
+}
+
+/// A line of text to type in, such as a password, edited as every field of
+/// Tileception is. Tileception keeps the text; `submit`, run by Enter or the
+/// button, gets it as `text` in a tool's arguments.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Field {
+    /// `id`: the text is kept by it across updates.
+    #[serde(rename = "id")]
+    pub key: String,
+    /// Above the field.
+    pub label: String,
+    /// In the empty field.
+    pub placeholder: String,
+    /// Shown as dots, with Show and Hide beside it.
+    pub secret: bool,
+    /// The button after it and Enter, such as Join.
+    pub submit: Option<FooterAction>,
+    /// The button before the submit button and Escape, such as Cancel.
+    pub cancel: Option<FooterAction>,
+}
+
+/// A large line over a small one, such as the time over the date.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Banner {
+    pub title: String,
+    pub detail: String,
+}
+
+/// A month of days, Monday first, with week numbers: six weeks from the
+/// Monday on or before the 1st. Dates are `YYYY-MM-DD`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Month {
+    /// `id`.
+    #[serde(rename = "id")]
+    pub key: String,
+    pub year: i32,
+    /// From 1 to 12.
+    pub month: u32,
+    /// Marked in the accent.
+    pub today: Option<String>,
+    /// Ringed, such as the day whose events show.
+    pub selected: Option<String>,
+    /// Days with a dot below them, such as days with events.
+    pub marked: Vec<String>,
+    /// The arrows, which the scroll wheel over the month also sends.
+    pub previous: Option<ActionKind>,
+    pub next: Option<ActionKind>,
+    /// Clicking the month's name, such as going back to today.
+    pub title_action: Option<ActionKind>,
+    /// Clicking a day: a tool action gets `date` added to its arguments.
+    pub day: Option<ActionKind>,
 }
 
 /// A heading over its items, such as a room; clicking it folds them.
@@ -67,6 +189,9 @@ pub struct Group {
     /// At the heading's right, such as the room's temperature.
     pub detail: Option<String>,
     pub items: Vec<Item>,
+    /// Show this many rows at a time; the wheel and the keyboard scroll
+    /// through the rest, and a thin bar says where they are.
+    pub visible: Option<usize>,
 }
 
 /// One thing: an icon, a name over a detail line, an optional switch, and
@@ -92,6 +217,21 @@ pub struct Row {
     /// A small trend line at the right, for a row without a switch, such as
     /// a sensor's last hours.
     pub trend: Option<Trend>,
+    /// A short reading at the right, such as a count, for a row without a
+    /// switch or trend.
+    pub value: Option<String>,
+    /// What clicking the row does, such as joining a network.
+    pub action: Option<ActionKind>,
+    /// At the right, such as Disconnect: its icon, or its title.
+    pub buttons: Vec<Button>,
+    /// A small `glyph:` icon at the right, such as a lock.
+    pub mark: Option<String>,
+    /// In a popover, a compact line instead: this word in an outlined tag
+    /// in the tint, the detail after it and the value at the right.
+    pub tag: Option<String>,
+    /// In a popover, a thin bar in the tint at the left instead of the
+    /// icon, such as for events.
+    pub stripe: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -179,6 +319,11 @@ pub struct Button {
     pub icon: Option<String>,
     /// The card's main button, filled with the accent.
     pub primary: bool,
+    /// Something to think twice about, drawn in the warning colour.
+    pub warning: bool,
+    /// On a card, shown only while the pointer is over the card or the
+    /// keyboard is on the button, so a list of cards stays calm.
+    pub hover: bool,
     pub enabled: bool,
     pub action: Option<ActionKind>,
 }
@@ -254,6 +399,11 @@ pub struct Footer {
 pub struct FooterAction {
     pub title: String,
     pub enabled: bool,
+    /// The block's main action, filled with the accent; Enter runs it in a
+    /// popover before anything else is chosen.
+    pub primary: bool,
+    /// Something to think twice about, drawn in the warning colour.
+    pub warning: bool,
     pub action: Option<ActionKind>,
 }
 
@@ -271,9 +421,28 @@ pub struct BarChip {
     pub label: String,
     pub icon: Option<String>,
     pub tint: Tint,
-    /// What clicking it does; without one, the panel opens with the
-    /// plugin's block unfolded.
+    /// Only the icon, without the pill and its label, like the network
+    /// chip and the bell. The label then shows as the tooltip's title.
+    pub icon_only: bool,
+    /// A count over the icon's corner, like the bell's unread count; none
+    /// at zero.
+    pub badge: Option<u32>,
+    /// Shown while the pointer is over the chip.
+    pub tooltip: Option<Tooltip>,
+    /// What clicking it does. Without one, clicking opens the popover, or
+    /// else the panel with the plugin's block unfolded.
     pub action: Option<ActionKind>,
+    /// A block in the panel's format that opens under the chip when it is
+    /// clicked, laid out and drawn as a panel block is.
+    pub popover: Option<Box<Block>>,
+}
+
+/// A chip's hover tooltip: a bold title over a line or two.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tooltip {
+    pub title: String,
+    pub text: String,
 }
 
 /// What a plugin shows under the launcher, read from its
@@ -336,6 +505,8 @@ pub enum Tint {
     Muted,
     /// Muted and see-through, for something that does not answer.
     Faded,
+    /// Something to look at soon, such as security updates.
+    Warning,
 }
 
 #[cfg(test)]
@@ -371,6 +542,28 @@ mod tests {
         let Item::Row(row) = &group.items[0] else { panic!("a row") };
         assert!(row.switch.as_ref().unwrap().checked);
         assert_eq!(block.active, 1);
+    }
+
+    #[test]
+    fn reads_a_chip_with_a_popover() {
+        let bar: Bar = serde_json::from_str(
+            r#"{"chips":[
+                {"label":"Odoo","icon":"glyph:bell","icon_only":true,"badge":2,
+                 "tooltip":{"title":"Odoo","text":"1 mention"},
+                 "popover":{"title":"Odoo","views":[{"title":"Unread","items":[
+                    {"type":"card","id":"chat","title":"Rien","enabled":true}]}]}},
+                {"label":"Lamp"}
+            ]}"#,
+        )
+        .unwrap();
+        let chip = &bar.chips[0];
+        assert!(chip.icon_only);
+        assert_eq!(chip.badge, Some(2));
+        assert_eq!(chip.tooltip.as_ref().unwrap().text, "1 mention");
+        let popover = chip.popover.as_ref().unwrap();
+        assert!(matches!(&popover.views[0].items[0], Item::Card(card) if card.key == "chat"));
+        // The older chips read as before.
+        assert_eq!(bar.chips[1], BarChip { label: "Lamp".into(), ..BarChip::default() });
     }
 
     #[test]

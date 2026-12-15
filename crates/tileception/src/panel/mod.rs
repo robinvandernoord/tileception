@@ -6,17 +6,21 @@
 //! Dragging a block by its header puts it elsewhere; that order ([`order`])
 //! is saved and used for the bar's chips and the launcher's cards too.
 //!
-//! The cards under the launcher are laid out and drawn here too.
+//! The cards under the launcher are laid out and drawn here too, and so is
+//! the popover a bar chip opens: it is a block in the same format, laid out,
+//! drawn and handled by the same code ([`BlockKey`] says where a block is).
 
 pub mod block;
 pub mod order;
+mod popover;
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     time::Instant,
 };
 
-use block::{Block, Card, Item, Level, LevelLook, Row, Tint};
+use block::{Banner, Block, Buttons, Card, Field, Item, Level, LevelLook, Meter, Month, Row, Text, TextLook, Tint};
 use serde_json::Value;
 use tileception_core::{Point, Rect};
 
@@ -42,6 +46,19 @@ const TEXT_BUTTON: f64 = 64.0;
 const CHOICES: f64 = 28.0;
 const FOOTER: f64 = 28.0;
 const TREND: f64 = 30.0;
+/// A month's rows of days, and its name and weekdays above them.
+const DAY: f64 = 34.0;
+const MONTH_HEAD: f64 = 40.0;
+const WEEKDAYS: f64 = 24.0;
+const BANNER: f64 = 76.0;
+/// A field's label, its box and its buttons.
+const FIELD_LABEL: f64 = 28.0;
+const FIELD_BOX: f64 = 36.0;
+const FIELD_BUTTONS: f64 = 50.0;
+/// A popover's group heading, under a line.
+const POPOVER_HEADING: f64 = 34.0;
+/// A popover's banner: the time, the date and room before the month.
+const POPOVER_BANNER: f64 = 84.0;
 /// The width of a row's small trend line.
 const ROW_TREND: f64 = 72.0;
 /// Least time between values sent while a level bar is dragged.
@@ -63,13 +80,81 @@ pub(crate) enum PanelButton {
     },
 }
 
+/// Which block: a plugin's block in the notification panel, or the popover
+/// of a bar chip, a plugin's or Tileception's own. All are drawn and
+/// handled the same way.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct BlockKey {
+    /// The plugin it belongs to; empty for Tileception's own.
+    pub plugin: String,
+    pub spot: Spot,
+}
+
+/// Where a block shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Spot {
+    /// The plugin's block in the notification panel.
+    Panel,
+    /// The popover of a plugin's chip, by its place among the bar's plugin
+    /// chips.
+    Chip(usize),
+    /// The popover of one of Tileception's own chips.
+    Builtin(Builtin),
+}
+
+/// Tileception's own chips whose popover is a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Builtin {
+    Updates,
+    /// The clock's calendar.
+    Calendar,
+    Network,
+}
+
+impl BlockKey {
+    pub(crate) fn panel(plugin: &str) -> Self {
+        BlockKey { plugin: plugin.into(), spot: Spot::Panel }
+    }
+
+    pub(crate) fn builtin(builtin: Builtin) -> Self {
+        BlockKey { plugin: String::new(), spot: Spot::Builtin(builtin) }
+    }
+
+    fn popover(&self) -> bool {
+        self.spot != Spot::Panel
+    }
+}
+
 /// What the panel keeps about each block between updates.
 #[derive(Default)]
 pub struct Panel {
-    blocks: HashMap<String, BlockState>,
+    blocks: HashMap<BlockKey, BlockState>,
+    /// The text of the blocks' fields, by block and field `id`.
+    fields: HashMap<(BlockKey, String), FieldState>,
     pub drag: Option<Drag>,
     /// A block's header pressed, perhaps being dragged elsewhere.
     pub reorder: Option<Reorder>,
+    /// The popover of a bar chip, which shows a block too.
+    pub(crate) popover: popover::ChipPopover,
+    /// The bar's chips' order, as the user dragged them; empty keeps the
+    /// built-in order. Loaded when first needed.
+    pub(crate) chip_order: Option<Vec<String>>,
+    /// A chip held down, perhaps being dragged elsewhere in the bar.
+    pub(crate) chip_drag: Option<ChipDrag>,
+}
+
+/// A bar chip held: a click when let go where it was, else a drag that
+/// moves it, and every chip of the same owner, once past the threshold.
+#[derive(Debug, Clone)]
+pub(crate) struct ChipDrag {
+    /// `network`, `updates`, `event`, `media` or `plugin:<id>`.
+    pub owner: String,
+    /// The chip's place in the bar's list when it was pressed.
+    pub index: usize,
+    pub origin: Point,
+    /// Where in the chip it was held, from its left.
+    pub grab: f64,
+    pub dragging: bool,
 }
 
 /// A block's header held: a click when let go where it was, else a drag
@@ -91,12 +176,37 @@ struct BlockState {
     selected: Option<String>,
     /// Groups folded by hand, by title.
     groups: HashSet<String>,
+    /// The first row a scrolling group shows, by its title.
+    scrolled: HashMap<String, usize>,
+}
+
+/// A field's text, kept while it is shown, and whether a secret shows.
+pub(crate) struct FieldState {
+    pub input: crate::text_input::TextInput,
+    pub reveal: bool,
+    /// Tells it from every other field, and from this one shown anew, so a
+    /// late paste never lands anywhere else.
+    serial: u64,
+}
+
+impl Default for FieldState {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        FieldState { input: Default::default(), reveal: false, serial }
+    }
+}
+
+impl Drop for FieldState {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.input.text);
+    }
 }
 
 /// A level bar held: whose, when its value was last sent and where it is.
 #[derive(Clone)]
 pub struct Drag {
-    plugin: String,
+    key: BlockKey,
     row: String,
     level: usize,
     sent: Instant,
@@ -112,24 +222,75 @@ pub struct PanelLayout {
 }
 
 struct BlockLayout {
-    plugin: String,
+    key: BlockKey,
     rect: Rect,
     header: Rect,
     folded: bool,
     /// The view switch, one tab per view, when there are several.
     tabs: Vec<Rect>,
+    /// The header's buttons, left to right.
+    header_buttons: Vec<Rect>,
     notice: Option<Rect>,
     cards: Vec<(Card, CardLayout)>,
     headings: Vec<(Rect, String, Option<String>, bool)>,
     rows: Vec<(Row, RowLayout)>,
     levels: Vec<LevelLayout>,
+    banners: Vec<(Banner, Rect)>,
+    months: Vec<(Month, MonthLayout)>,
+    fields: Vec<(Field, FieldLayout)>,
+    /// Lines across, and the popover's line under its header.
+    rules: Vec<Rect>,
+    texts: Vec<(Text, Rect)>,
+    meters: Vec<(Meter, Rect)>,
+    /// Rows of buttons sharing the width, and each button's place.
+    button_rows: Vec<(Buttons, Vec<Rect>)>,
+    /// The scrolling groups: their title, where their rows are, the first
+    /// shown, how many show and how many there are.
+    lists: Vec<ListLayout>,
+    /// The header's switch.
+    switch: Option<Rect>,
     /// The footer and a rectangle per action.
     footer: Option<(Rect, Vec<Rect>)>,
+}
+
+/// Where a field's parts go.
+struct FieldLayout {
+    label: Rect,
+    field: Rect,
+    /// Show or Hide, for a secret.
+    reveal: Option<Rect>,
+    cancel: Option<Rect>,
+    submit: Option<Rect>,
+}
+
+/// A group that shows some of its rows at a time.
+struct ListLayout {
+    title: String,
+    rect: Rect,
+    first: usize,
+    visible: usize,
+    total: usize,
+    /// Its rows shown, as places in the block's rows.
+    rows: std::ops::Range<usize>,
+}
+
+/// Where a month's parts go.
+struct MonthLayout {
+    rect: Rect,
+    title: Rect,
+    previous: Rect,
+    next: Rect,
+    /// The weekdays' names.
+    names: Rect,
+    /// Each day's cell, with the day in days since 1970.
+    days: Vec<(Rect, i64)>,
 }
 
 struct RowLayout {
     rect: Rect,
     switch: Option<Rect>,
+    /// The row's buttons, left to right.
+    buttons: Vec<Rect>,
     /// The small trend line, for a row without a switch.
     trend: Option<Rect>,
     selected: bool,
@@ -162,12 +323,18 @@ pub(crate) struct CardLayout {
 enum PointerAction {
     /// A block's header: folds it when clicked, moves it when dragged.
     Hold(String),
-    View(String, usize),
-    Group(String, String),
-    Select(String, String),
-    Act(String, ActionKind),
+    View(BlockKey, usize),
+    Group(BlockKey, String),
+    Select(BlockKey, String),
+    Act(BlockKey, ActionKind),
+    /// A field's text: a press places the caret.
+    Field(BlockKey, String),
+    /// A secret field's Show or Hide.
+    Reveal(BlockKey, String),
+    /// A field's submit button.
+    Submit(BlockKey, String),
     Level {
-        plugin: String,
+        key: BlockKey,
         row: String,
         level: usize,
         track: Rect,
@@ -175,33 +342,86 @@ enum PointerAction {
 }
 
 impl crate::ui::PointerAction for PointerAction {
+    fn middle_click(&self, state: &mut Tileception, rect: Rect, point: Point) -> bool {
+        let Self::Field(key, field_id) = self else { return false };
+        state.field_press(key, field_id, rect, point, false);
+        if let Some(target) = state.field_paste(key, field_id) {
+            state.paste_primary(target);
+        }
+        true
+    }
+
     fn activate(&self, state: &mut Tileception, rect: Rect, point: Point) {
         match self {
+            Self::Field(key, field_id) => {
+                let extend = state.seat.get_keyboard().is_some_and(|keyboard| keyboard.modifier_state().shift);
+                state.field_press(key, field_id, rect, point, extend);
+                state.popover_field_hold(key, field_id);
+            }
+            Self::Reveal(key, field_id) => {
+                let field = state.panel.fields.entry((key.clone(), field_id.clone())).or_default();
+                field.reveal = !field.reveal;
+            }
+            Self::Submit(key, field_id) => state.field_submit(key, field_id),
             Self::Hold(plugin) => {
                 // The header starts 4 below the block's top.
                 let grab = point.y - (rect.y - 4.0);
                 state.panel.reorder = Some(Reorder { plugin: plugin.clone(), origin: point, grab, dragging: false });
             }
-            Self::View(plugin, view) => state.panel.blocks.entry(plugin.clone()).or_default().view = *view,
-            Self::Group(plugin, title) => {
-                let groups = &mut state.panel.blocks.entry(plugin.clone()).or_default().groups;
+            Self::View(key, view) => state.panel.blocks.entry(key.clone()).or_default().view = *view,
+            Self::Group(key, title) => {
+                let groups = &mut state.panel.blocks.entry(key.clone()).or_default().groups;
                 if !groups.remove(title) {
                     groups.insert(title.clone());
                 }
             }
-            Self::Select(plugin, row) => {
-                let selected = &mut state.panel.blocks.entry(plugin.clone()).or_default().selected;
+            Self::Select(key, row) => {
+                let selected = &mut state.panel.blocks.entry(key.clone()).or_default().selected;
                 *selected = (selected.as_ref() != Some(row)).then(|| row.clone());
             }
-            Self::Act(plugin, action) => state.panel_action(plugin, action.clone()),
-            Self::Level { plugin, row, level, track } => {
+            Self::Act(key, action) => {
+                // Leaving for something else closes a popover, as it does the launcher.
+                if key.popover() && !matches!(action, ActionKind::Tool { .. } | ActionKind::Copy { .. }) {
+                    state.close_chip_popover();
+                }
+                state.block_action(key, action.clone());
+            }
+            Self::Level { key, row, level, track } => {
                 let value = (((point.x - track.x) / track.w).clamp(0., 1.) * 100.).round() as u32;
                 state.panel.drag =
-                    Some(Drag { plugin: plugin.clone(), row: row.clone(), level: *level, sent: Instant::now(), value });
-                state.panel_send_level(plugin, row, *level, value);
+                    Some(Drag { key: key.clone(), row: row.clone(), level: *level, sent: Instant::now(), value });
+                state.panel_send_level(key, row, *level, value);
             }
         }
         state.schedule_render();
+    }
+}
+
+/// The keyboard's ring around a switch.
+fn focus_ring(painter: &mut Painter, theme: &crate::theme::Theme, rect: Rect) {
+    painter.shape(
+        rect.inset(-3.0),
+        Shape { border_width: 2.0, border: theme.accent, radius: (rect.h / 2.0 + 3.0) as f32, ..Default::default() },
+    );
+}
+
+/// A field's text as shown, with the caret and the selection's anchor in
+/// it: a hidden secret is one dot per character.
+fn masked(input: &crate::text_input::TextInput, reveal: bool) -> (String, usize, Option<usize>) {
+    if reveal {
+        return (input.text.clone(), input.cursor, input.anchor);
+    }
+    let dot = "\u{2022}";
+    let dots = |end: usize| input.text[..end.min(input.text.len())].chars().count() * dot.len();
+    (dot.repeat(input.text.chars().count()), dots(input.cursor), input.anchor.map(dots))
+}
+
+/// How a button of a block looks: the main one, a warning, or `plain`.
+fn button_look(primary: bool, warning: bool, plain: Look) -> Look {
+    match (primary, warning) {
+        (true, _) => Look::Primary,
+        (false, true) => Look::Warning,
+        (false, false) => plain,
     }
 }
 
@@ -215,6 +435,7 @@ pub(crate) fn tint(theme: &crate::theme::Theme, tint: Tint) -> (Colour, Colour) 
         Tint::Danger => (theme.danger.alpha(0.14), theme.danger),
         Tint::Muted => (theme.surface_raised.alpha(0.6), theme.muted),
         Tint::Faded => (theme.surface_raised.alpha(0.4), theme.muted.alpha(0.6)),
+        Tint::Warning => (theme.warning.alpha(0.1), theme.warning),
     }
 }
 
@@ -237,8 +458,32 @@ impl Tileception {
         self.panel_blocks().into_iter().find(|(plugin_id, _)| *plugin_id == plugin).map(|(_, block)| block)
     }
 
-    fn panel_folded(&self, plugin: &str, block: &Block) -> bool {
-        match self.panel.blocks.get(plugin).and_then(|state| state.fold) {
+    /// A block wherever it is: in the panel, or a chip's popover. A plugin's
+    /// is the one it sent; Tileception's own are described afresh.
+    fn block(&self, key: &BlockKey) -> Option<Cow<'_, Block>> {
+        match key.spot {
+            Spot::Panel => self.panel_block(&key.plugin).map(Cow::Borrowed),
+            Spot::Chip(chip) => self.chip_popover_block(&key.plugin, chip).map(Cow::Borrowed),
+            Spot::Builtin(builtin) => self.builtin_block(builtin).map(Cow::Owned),
+        }
+    }
+
+    /// Does what a block's control asks: Tileception's own blocks handle
+    /// their tools themselves, plugins' go to the plugin.
+    fn block_action(&mut self, key: &BlockKey, action: ActionKind) {
+        if let (Spot::Builtin(builtin), ActionKind::Tool { name, arguments }) = (key.spot, &action) {
+            self.builtin_tool(builtin, name, arguments);
+            return;
+        }
+        self.panel_action(&key.plugin, action);
+    }
+
+    /// A popover is never folded; it opens to show its items.
+    fn panel_folded(&self, key: &BlockKey, block: &Block) -> bool {
+        if key.popover() {
+            return false;
+        }
+        match self.panel.blocks.get(key).and_then(|state| state.fold) {
             Some((folded, active)) if active == block.active => folded,
             _ => block.active == 0,
         }
@@ -246,11 +491,19 @@ impl Tileception {
 
     /// A plugin's block changed: forget a selection that is gone.
     pub(crate) fn panel_changed(&mut self) {
-        let present: Vec<String> = self.panel_blocks().iter().map(|(plugin, _)| (*plugin).to_string()).collect();
-        self.panel.blocks.retain(|plugin, _| present.contains(plugin));
-        if self.panel.drag.as_ref().is_some_and(|drag| !present.contains(&drag.plugin)) {
+        let present: Vec<BlockKey> = self
+            .panel
+            .blocks
+            .keys()
+            .chain(self.panel.drag.as_ref().map(|drag| &drag.key))
+            .filter(|key| self.block(key).is_some())
+            .cloned()
+            .collect();
+        self.panel.blocks.retain(|key, _| present.contains(key));
+        if self.panel.drag.as_ref().is_some_and(|drag| !present.contains(&drag.key)) {
             self.panel.drag = None;
         }
+        let present: Vec<String> = self.panel_blocks().iter().map(|(plugin, _)| (*plugin).to_string()).collect();
         if self.panel.reorder.as_ref().is_some_and(|reorder| !present.contains(&reorder.plugin)) {
             self.panel.reorder = None;
         }
@@ -262,7 +515,7 @@ impl Tileception {
     /// Folds or unfolds a plugin's block, as `tileception msg home fold`.
     pub(crate) fn panel_fold(&mut self, plugin: &str, folded: bool) -> Result<(), String> {
         let active = self.panel_block(plugin).ok_or_else(|| format!("plugin {plugin} has no panel block"))?.active;
-        self.panel.blocks.entry(plugin.into()).or_default().fold = Some((folded, active));
+        self.panel.blocks.entry(BlockKey::panel(plugin)).or_default().fold = Some((folded, active));
         self.schedule_render();
         Ok(())
     }
@@ -275,7 +528,7 @@ impl Tileception {
             .iter()
             .position(|view| view.title.eq_ignore_ascii_case(title))
             .ok_or_else(|| format!("no view called {title:?}"))?;
-        self.panel.blocks.entry(plugin.into()).or_default().view = view;
+        self.panel.blocks.entry(BlockKey::panel(plugin)).or_default().view = view;
         self.schedule_render();
         Ok(())
     }
@@ -292,7 +545,7 @@ impl Tileception {
             .find(|row| row.key == name || row.title.eq_ignore_ascii_case(name.trim()))
             .ok_or_else(|| format!("no row called {name:?}"))?;
         let key = row.key.clone();
-        self.panel.blocks.entry(plugin.into()).or_default().selected = Some(key);
+        self.panel.blocks.entry(BlockKey::panel(plugin)).or_default().selected = Some(key);
         self.schedule_render();
         Ok(())
     }
@@ -320,8 +573,8 @@ impl Tileception {
         }
     }
 
-    fn panel_send_level(&mut self, plugin: &str, row: &str, level: usize, value: u32) {
-        let Some(action) = self.panel_level(plugin, row, level).and_then(|level| level.action.clone()) else { return };
+    fn panel_send_level(&mut self, key: &BlockKey, row: &str, level: usize, value: u32) {
+        let Some(action) = self.panel_level(key, row, level).and_then(|level| level.action.clone()) else { return };
         let action = match action {
             ActionKind::Tool { name, mut arguments } => {
                 if let Value::Object(map) = &mut arguments {
@@ -331,11 +584,11 @@ impl Tileception {
             }
             other => other,
         };
-        self.panel_action(plugin, action);
+        self.block_action(key, action);
     }
 
-    fn panel_level(&self, plugin: &str, row: &str, level: usize) -> Option<Level> {
-        let block = self.panel_block(plugin)?;
+    fn panel_level(&self, key: &BlockKey, row: &str, level: usize) -> Option<Level> {
+        let block = self.block(key)?;
         let mut rows = Vec::new();
         for view in &block.views {
             collect_rows(&view.items, &mut rows);
@@ -346,11 +599,11 @@ impl Tileception {
     /// The pointer moved while a level bar is held.
     pub fn panel_drag(&mut self, pointer_x: f64) {
         let Some(drag) = self.panel.drag.clone() else { return };
-        let layout = self.panel_controls().plugins;
+        let layout = self.blocks_laid(&drag.key);
         let Some(level) = layout
             .blocks
             .iter()
-            .filter(|block| block.plugin == drag.plugin)
+            .filter(|block| block.key == drag.key)
             .flat_map(|block| &block.levels)
             .find(|level| level.row == drag.row && level.index == drag.level)
         else {
@@ -361,7 +614,7 @@ impl Tileception {
         held.value = value;
         if drag.sent.elapsed().as_secs_f64() >= SEND_INTERVAL && value != drag.value {
             held.sent = Instant::now();
-            self.panel_send_level(&drag.plugin, &drag.row, drag.level, value);
+            self.panel_send_level(&drag.key, &drag.row, drag.level, value);
         }
         self.panel.drag = Some(held);
         self.schedule_render();
@@ -376,8 +629,16 @@ impl Tileception {
             return true;
         }
         let Some(drag) = self.panel.drag.take() else { return false };
-        self.panel_send_level(&drag.plugin, &drag.row, drag.level, drag.value);
+        self.panel_send_level(&drag.key, &drag.row, drag.level, drag.value);
         true
+    }
+
+    /// The layout holding a block: the panel's, or its chip's popover.
+    fn blocks_laid(&self, key: &BlockKey) -> PanelLayout {
+        if key.popover() {
+            return self.chip_popover_layout().map(|(_, layout)| layout).unwrap_or_default();
+        }
+        self.panel_controls().plugins
     }
 
     /// Whether a block is being dragged elsewhere.
@@ -405,12 +666,12 @@ impl Tileception {
         let point = Point::new(self.pointer.x, self.pointer.y);
         if !reorder.dragging {
             // A click, if it ends on the same header.
-            if layout.blocks.iter().any(|block| block.plugin == reorder.plugin && block.header.contains(point)) {
+            if layout.blocks.iter().any(|block| block.key.plugin == reorder.plugin && block.header.contains(point)) {
                 self.panel_header_clicked(&reorder.plugin);
             }
             return;
         }
-        let shown: Vec<&str> = layout.blocks.iter().map(|block| block.plugin.as_str()).collect();
+        let shown: Vec<&str> = layout.blocks.iter().map(|block| block.key.plugin.as_str()).collect();
         let Some((from, slot)) = drop_slot(&layout, &reorder.plugin, point.y) else { return };
         let arranged = order::moved(&shown, from, slot);
         if arranged != shown
@@ -429,8 +690,9 @@ impl Tileception {
             }
             return;
         }
-        let (folded, active) = (self.panel_folded(plugin, block), block.active);
-        self.panel.blocks.entry(plugin.into()).or_default().fold = Some((!folded, active));
+        let key = BlockKey::panel(plugin);
+        let (folded, active) = (self.panel_folded(&key, block), block.active);
+        self.panel.blocks.entry(key).or_default().fold = Some((!folded, active));
     }
 
     /// The blocks with their top left at (left, top).
@@ -438,7 +700,7 @@ impl Tileception {
         let mut layout = PanelLayout { rect: Rect::new(left, top, width, 0.0), blocks: Vec::new() };
         let mut cursor = top;
         for (plugin, block) in self.panel_blocks() {
-            let laid = self.panel_block_layout(plugin, block, left, cursor, width);
+            let laid = self.panel_block_layout(&BlockKey::panel(plugin), block, left, cursor, width);
             cursor = laid.rect.bottom() + GAP;
             layout.blocks.push(laid);
         }
@@ -448,32 +710,62 @@ impl Tileception {
         layout
     }
 
-    fn panel_block_layout(&self, plugin: &str, block: &Block, left: f64, top: f64, width: f64) -> BlockLayout {
-        let state = self.panel.blocks.get(plugin);
+    /// A block with its top left at (left, top). A popover's block is not
+    /// framed or folded: the popover is its frame.
+    fn panel_block_layout(&self, key: &BlockKey, block: &Block, left: f64, top: f64, width: f64) -> BlockLayout {
+        let state = self.panel.blocks.get(key);
         let inner = Rect::new(left + 10.0, top, width - 20.0, 0.0);
         let mut cursor = top + 4.0;
-        let header = Rect::new(left, cursor, width, HEADER);
-        cursor += HEADER;
+        // Without a title, icon or buttons there is no header to show.
+        let headless = block.title.is_empty() && block.icon.is_none() && block.buttons.is_empty();
+        let header = Rect::new(left, cursor, width, if headless { 0.0 } else { HEADER });
+        cursor += header.h;
         let mut laid = BlockLayout {
-            plugin: plugin.into(),
+            key: key.clone(),
             rect: Rect::new(left, top, width, 0.0),
             header,
             folded: true,
             tabs: Vec::new(),
+            header_buttons: Vec::new(),
             notice: None,
             cards: Vec::new(),
             headings: Vec::new(),
             rows: Vec::new(),
             levels: Vec::new(),
+            banners: Vec::new(),
+            months: Vec::new(),
+            fields: Vec::new(),
+            rules: Vec::new(),
+            texts: Vec::new(),
+            meters: Vec::new(),
+            button_rows: Vec::new(),
+            lists: Vec::new(),
+            switch: None,
             footer: None,
         };
+        // Right to left from the chevron, which a popover has not.
+        let mut right = header.right() - if key.popover() { 8.0 } else { 40.0 };
+        if block.switch.is_some() {
+            laid.switch = Some(Rect::new(right - 38.0, header.y + (HEADER - 22.0) / 2.0, 38.0, 22.0));
+            right -= 46.0;
+        }
+        let label = Style::new(self.theme.font_size * 0.82, self.theme.text);
+        for button in block.buttons.iter().rev() {
+            let width = match button.icon.as_deref().and_then(glyph::named) {
+                Some(_) => BUTTON - 4.0,
+                None => (self.bar_measure(&button.title, label, 160.0) + 20.0).max(48.0),
+            };
+            right -= width;
+            laid.header_buttons.insert(0, Rect::new(right, header.y + 4.0, width, HEADER - 8.0));
+            right -= 4.0;
+        }
         if block.notice.is_some() {
             laid.notice = Some(Rect::new(inner.x, cursor, inner.w, 24.0));
             cursor += 30.0;
             laid.rect.h = cursor - top;
             return laid;
         }
-        laid.folded = self.panel_folded(plugin, block);
+        laid.folded = self.panel_folded(key, block);
         if laid.folded {
             laid.rect.h = cursor + 4.0 - top;
             return laid;
@@ -481,7 +773,7 @@ impl Tileception {
         if block.views.len() > 1 {
             let tab_w = 52.0;
             let tabs_w = tab_w * block.views.len() as f64;
-            let start = header.right() - 40.0 - tabs_w;
+            let start = right - tabs_w;
             laid.tabs = (0..block.views.len())
                 .map(|index| Rect::new(start + tab_w * index as f64, header.y + 4.0, tab_w, HEADER - 8.0))
                 .collect();
@@ -489,18 +781,23 @@ impl Tileception {
         let view = state.map_or(0, |state| state.view).min(block.views.len().saturating_sub(1));
         if let Some(view) = block.views.get(view) {
             for item in &view.items {
-                self.panel_item_layout(plugin, item, inner, &mut cursor, &mut laid);
+                self.panel_item_layout(key, item, inner, &mut cursor, &mut laid);
             }
         }
         if let Some(footer) = &block.footer {
             let rect = Rect::new(inner.x, cursor, inner.w, FOOTER);
             let mut right = rect.right();
+            // Each as wide as its title, as any button is.
             let mut actions: Vec<Rect> = footer
                 .actions
                 .iter()
-                .map(|_| {
-                    right -= 72.0;
-                    Rect::new(right, rect.y + 2.0, 72.0, rect.h - 4.0)
+                .rev()
+                .map(|action| {
+                    let width = (self.bar_measure(&action.title, label, 160.0) + 20.0).max(48.0);
+                    right -= width;
+                    let placed = Rect::new(right, rect.y + 2.0, width, rect.h - 4.0);
+                    right -= 4.0;
+                    placed
                 })
                 .collect();
             actions.reverse();
@@ -511,27 +808,74 @@ impl Tileception {
         laid
     }
 
-    fn panel_item_layout(&self, plugin: &str, item: &Item, inner: Rect, cursor: &mut f64, laid: &mut BlockLayout) {
-        let state = self.panel.blocks.get(plugin);
+    fn panel_item_layout(&self, key: &BlockKey, item: &Item, inner: Rect, cursor: &mut f64, laid: &mut BlockLayout) {
+        let state = self.panel.blocks.get(key);
         match item {
             Item::Group(group) => {
                 let folded = state.is_some_and(|state| state.groups.contains(&group.title));
-                laid.headings.push((
-                    Rect::new(inner.x + 2.0, *cursor, inner.w - 4.0, HEADING),
-                    group.title.clone(),
-                    group.detail.clone(),
-                    folded,
-                ));
-                *cursor += HEADING;
+                if !key.popover() {
+                    laid.headings.push((
+                        Rect::new(inner.x + 2.0, *cursor, inner.w - 4.0, HEADING),
+                        group.title.clone(),
+                        group.detail.clone(),
+                        folded,
+                    ));
+                    *cursor += HEADING;
+                } else if !group.title.is_empty() {
+                    // A line, then the heading under it, as the calendar's events have.
+                    laid.rules.push(Rect::new(inner.x, *cursor, inner.w, 1.0));
+                    laid.headings.push((
+                        Rect::new(inner.x, *cursor + 8.0, inner.w, 20.0),
+                        group.title.clone(),
+                        group.detail.clone(),
+                        folded,
+                    ));
+                    *cursor += POPOVER_HEADING;
+                }
                 if !folded {
-                    for item in &group.items {
-                        self.panel_item_layout(plugin, item, inner, cursor, laid);
+                    let total = group.items.len();
+                    // A popover's are kept when they all fit, too: clipped
+                    // at the screen's edge, they scroll after all.
+                    let scrolls = |visible: &usize| *visible > 0 && (*visible < total || key.popover() && total > 0);
+                    match group.visible.filter(scrolls) {
+                        Some(visible) => {
+                            let visible = visible.min(total);
+                            let first = state
+                                .and_then(|state| state.scrolled.get(&group.title).copied())
+                                .unwrap_or(0)
+                                .min(total - visible);
+                            let top = *cursor;
+                            for item in group.items.iter().skip(first).take(visible) {
+                                self.panel_item_layout(key, item, inner, cursor, laid);
+                            }
+                            let rect = Rect::new(inner.x, top, inner.w, *cursor - top);
+                            let rows = laid.rows.len().saturating_sub(visible.min(total - first))..laid.rows.len();
+                            laid.lists.push(ListLayout {
+                                title: group.title.clone(),
+                                rect,
+                                first,
+                                visible,
+                                total,
+                                rows,
+                            });
+                            if key.popover() && visible < total {
+                                *cursor += 8.0;
+                            }
+                        }
+                        None => {
+                            for item in &group.items {
+                                self.panel_item_layout(key, item, inner, cursor, laid);
+                            }
+                        }
                     }
                 }
-                *cursor += 4.0;
+                if !key.popover() {
+                    *cursor += 4.0;
+                }
             }
             Item::Row(row) => {
-                let rect = Rect::new(inner.x, *cursor, inner.w, ROW);
+                let height = row_height(row, key.popover());
+                let rect = Rect::new(inner.x, *cursor, inner.w, height);
                 let switch = row
                     .switch
                     .is_some()
@@ -544,14 +888,35 @@ impl Tileception {
                     .as_ref()
                     .filter(|trend| switch.is_none() && trend.lines.iter().any(|line| line.points.len() >= 2))
                     .map(|_| Rect::new(rect.right() - ROW_TREND - 8.0, rect.y + 9.0, ROW_TREND, ROW - 18.0));
-                laid.rows.push((row.clone(), RowLayout { rect, switch, trend, selected }));
-                *cursor += ROW;
+                // Buttons right to left, before the switch.
+                let popover_button = key.popover().then(|| if row.icon.is_some() { (92.0, 4.0) } else { (84.0, 0.0) });
+                let margin = popover_button.map_or(6.0, |(_, margin)| margin);
+                let mut right = switch.map_or(rect.right() - margin, |switch| switch.x - 8.0);
+                let label = Style::new(self.theme.font_size * 0.82, self.theme.text);
+                let mut buttons: Vec<Rect> = row
+                    .buttons
+                    .iter()
+                    .rev()
+                    .map(|button| {
+                        let width = match (button.icon.as_deref().and_then(glyph::named), popover_button) {
+                            (Some(_), _) => BUTTON - 2.0,
+                            (None, Some((width, _))) => width,
+                            (None, None) => (self.bar_measure(&button.title, label, 160.0) + 20.0).max(48.0),
+                        };
+                        right -= width;
+                        let top = if row.icon.is_some() || !key.popover() { (height - 28.0) / 2.0 } else { 8.0 };
+                        let placed = Rect::new(right, rect.y + top, width, 28.0);
+                        right -= 4.0;
+                        placed
+                    })
+                    .collect();
+                buttons.reverse();
+                laid.rows.push((row.clone(), RowLayout { rect, switch, buttons, trend, selected }));
+                *cursor += height;
                 if selected {
                     for (index, level) in row.levels.iter().enumerate() {
                         let value = match &self.panel.drag {
-                            Some(drag) if drag.plugin == plugin && drag.row == row.key && drag.level == index => {
-                                drag.value
-                            }
+                            Some(drag) if drag.key == *key && drag.row == row.key && drag.level == index => drag.value,
                             _ => level.value,
                         };
                         laid.levels.push(LevelLayout {
@@ -572,6 +937,59 @@ impl Tileception {
                 *cursor = card_layout.rect.bottom() + 6.0;
                 laid.cards.push(((**card).clone(), card_layout));
             }
+            Item::Banner(banner) => {
+                let height = if key.popover() { POPOVER_BANNER } else { BANNER };
+                laid.banners.push((banner.clone(), Rect::new(inner.x, *cursor, inner.w, height)));
+                *cursor += height;
+            }
+            Item::Month(month) => {
+                let month_layout = month_layout(month, inner.x, *cursor, inner.w);
+                *cursor = month_layout.rect.bottom() + if key.popover() { 12.0 } else { 6.0 };
+                laid.months.push(((**month).clone(), month_layout));
+            }
+            Item::Rule => {
+                laid.rules.push(Rect::new(inner.x, *cursor + 6.0, inner.w, 1.0));
+                *cursor += 13.0;
+            }
+            Item::Space(space) => *cursor += space.height.clamp(0.0, 200.0),
+            Item::Text(text) => {
+                let height = match text.look {
+                    TextLook::Note => 26.0,
+                    TextLook::Message => 56.0,
+                    TextLook::Caption => 22.0,
+                };
+                laid.texts.push((text.clone(), Rect::new(inner.x, *cursor, inner.w, height)));
+                *cursor += height;
+            }
+            Item::Progress(meter) => {
+                laid.meters.push((meter.clone(), Rect::new(inner.x, *cursor, inner.w, 50.0)));
+                *cursor += 50.0;
+            }
+            Item::Buttons(buttons) => {
+                let count = buttons.buttons.len().max(1);
+                let gap = 8.0;
+                let width = (inner.w - gap * (count - 1) as f64) / count as f64;
+                let rects = (0..buttons.buttons.len())
+                    .map(|index| Rect::new(inner.x + index as f64 * (width + gap), *cursor + 6.0, width, 30.0))
+                    .collect();
+                laid.button_rows.push((buttons.clone(), rects));
+                *cursor += 42.0;
+            }
+            Item::Field(field) => {
+                let label = Rect::new(inner.x + 4.0, *cursor + 6.0, inner.w - 8.0, 24.0);
+                let field_rect = Rect::new(inner.x, *cursor + FIELD_LABEL + 6.0, inner.w, FIELD_BOX);
+                let reveal = field
+                    .secret
+                    .then(|| Rect::new(field_rect.right() - 58.0, field_rect.y + 4.0, 54.0, FIELD_BOX - 8.0));
+                let buttons = field_rect.bottom() + 14.0;
+                let submit = field.submit.as_ref().map(|_| Rect::new(inner.right() - 96.0, buttons, 96.0, 32.0));
+                let cancel = field.cancel.as_ref().map(|_| {
+                    let right = submit.map_or(inner.right(), |submit| submit.x - 8.0);
+                    Rect::new(right - 96.0, buttons, 96.0, 32.0)
+                });
+                *cursor = field_rect.bottom() + if submit.is_some() || cancel.is_some() { FIELD_BUTTONS } else { 8.0 };
+                laid.fields.push((field.clone(), FieldLayout { label, field: field_rect, reveal, cancel, submit }));
+            }
         }
     }
 
@@ -587,7 +1005,7 @@ impl Tileception {
                 for (index, button) in card.buttons.iter().enumerate() {
                     if card.enabled && button.enabled && button.action.is_some() {
                         found.push(PanelButton::Card {
-                            plugin: laid.plugin.clone(),
+                            plugin: laid.key.plugin.clone(),
                             card: card.key.clone(),
                             button: index,
                         });
@@ -603,7 +1021,7 @@ impl Tileception {
         let action = layout
             .blocks
             .iter()
-            .filter(|laid| laid.plugin == plugin)
+            .filter(|laid| laid.key.plugin == plugin)
             .flat_map(|laid| &laid.cards)
             .find(|(card, _)| card.key == key && card.enabled)
             .and_then(|(card, _)| card.buttons.get(index))
@@ -618,16 +1036,50 @@ impl Tileception {
     pub(crate) fn panel_pointer_target(&self, layout: &PanelLayout, point: Point) -> Option<crate::ui::PointerTarget> {
         use crate::ui::PointerTarget;
         let laid = layout.blocks.iter().find(|block| block.rect.contains(point))?;
-        let block = self.panel_block(&laid.plugin)?;
-        let plugin = laid.plugin.clone();
+        let block = self.block(&laid.key)?;
+        let key = laid.key.clone();
         let act = |rect: Rect, action: &Option<ActionKind>| {
-            action.clone().map(|action| PointerTarget::button(rect, PointerAction::Act(plugin.clone(), action)))
+            action.clone().map(|action| PointerTarget::button(rect, PointerAction::Act(key.clone(), action)))
         };
         for (index, tab) in laid.tabs.iter().enumerate() {
             if tab.contains(point) {
-                return Some(PointerTarget::button(*tab, PointerAction::View(plugin, index)));
+                return Some(PointerTarget::button(*tab, PointerAction::View(key, index)));
             }
         }
+        for (button, rect) in block.buttons.iter().zip(&laid.header_buttons) {
+            if rect.contains(point) {
+                return if button.enabled { act(*rect, &button.action) } else { None };
+            }
+        }
+        if let (Some(rect), Some(switch)) = (laid.switch, &block.switch)
+            && rect.contains(point)
+        {
+            return act(rect, &switch.action);
+        }
+        for (field, field_layout) in &laid.fields {
+            let field_id = field.key.clone();
+            if let Some(reveal) = field_layout.reveal.filter(|reveal| reveal.contains(point)) {
+                return Some(PointerTarget::button(reveal, PointerAction::Reveal(key, field_id)));
+            }
+            if field_layout.field.contains(point) {
+                return Some(PointerTarget::new(
+                    field_layout.field,
+                    PointerAction::Field(key, field_id),
+                    smithay::input::pointer::CursorIcon::Text,
+                ));
+            }
+            if let Some(submit) = field_layout.submit.filter(|submit| submit.contains(point)) {
+                return Some(PointerTarget::button(submit, PointerAction::Submit(key, field_id)));
+            }
+            if let Some(cancel) = field_layout.cancel.filter(|cancel| cancel.contains(point)) {
+                return field.cancel.as_ref().and_then(|cancel_action| act(cancel, &cancel_action.action));
+            }
+        }
+        if key.popover() && laid.header.contains(point) {
+            // Neither folded nor moved; its notice still acts.
+            return block.notice.as_ref().and_then(|notice| act(laid.header, &notice.action));
+        }
+        let plugin = key.plugin.clone();
         if laid.header.contains(point) {
             // Held on press so it can be dragged; a click acts on release.
             return Some(PointerTarget::new(
@@ -649,12 +1101,24 @@ impl Tileception {
         }
         for (card, card_layout) in &laid.cards {
             if card_layout.rect.contains(point) {
-                return self.panel_card_pointer_target(&plugin, card, card_layout, point);
+                return self.panel_card_pointer_target(&key, card, card_layout, point);
+            }
+        }
+        for (buttons, rects) in &laid.button_rows {
+            for (action, rect) in buttons.buttons.iter().zip(rects) {
+                if rect.contains(point) {
+                    return if action.enabled { act(*rect, &action.action) } else { None };
+                }
+            }
+        }
+        for (month, month_layout) in &laid.months {
+            if let Some((rect, action)) = month_action_at(month, month_layout, point) {
+                return Some(PointerTarget::button(rect, PointerAction::Act(key, action)));
             }
         }
         for (rect, title, _, _) in &laid.headings {
             if rect.contains(point) {
-                return Some(PointerTarget::button(*rect, PointerAction::Group(plugin, title.clone())));
+                return Some(PointerTarget::button(*rect, PointerAction::Group(key, title.clone())));
             }
         }
         for level in &laid.levels {
@@ -662,7 +1126,7 @@ impl Tileception {
             if rect.contains(point) {
                 return Some(PointerTarget::new(
                     rect,
-                    PointerAction::Level { plugin, row: level.row.clone(), level: level.index, track: level.track },
+                    PointerAction::Level { key, row: level.row.clone(), level: level.index, track: level.track },
                     smithay::input::pointer::CursorIcon::EwResize,
                 ));
             }
@@ -676,11 +1140,19 @@ impl Tileception {
             {
                 let area = Rect::new(switch.x - 8., row_layout.rect.y, switch.w + 16., row_layout.rect.h);
                 if area.contains(point) {
-                    return Some(PointerTarget::button(area, PointerAction::Act(plugin, action.clone())));
+                    return Some(PointerTarget::button(area, PointerAction::Act(key, action.clone())));
+                }
+            }
+            for (button, rect) in row.buttons.iter().zip(&row_layout.buttons) {
+                if rect.contains(point) {
+                    return if button.enabled { act(*rect, &button.action) } else { None };
                 }
             }
             if !row.levels.is_empty() {
-                return Some(PointerTarget::button(row_layout.rect, PointerAction::Select(plugin, row.key.clone())));
+                return Some(PointerTarget::button(row_layout.rect, PointerAction::Select(key, row.key.clone())));
+            }
+            if row.action.is_some() {
+                return act(row_layout.rect, &row.action);
             }
         }
         None
@@ -688,13 +1160,13 @@ impl Tileception {
 
     fn panel_card_pointer_target(
         &self,
-        plugin: &str,
+        key: &BlockKey,
         card: &Card,
         laid: &CardLayout,
         point: Point,
     ) -> Option<crate::ui::PointerTarget> {
         let (rect, action) = card_action_at(card, laid, point)?;
-        Some(crate::ui::PointerTarget::button(rect, PointerAction::Act(plugin.into(), action)))
+        Some(crate::ui::PointerTarget::button(rect, PointerAction::Act(key.clone(), action)))
     }
 
     pub fn draw_panel_blocks(&self, painter: &mut Painter, layout: &PanelLayout, pointer: Point) {
@@ -702,8 +1174,8 @@ impl Tileception {
         // While a block is dragged, nothing under the pointer lights up.
         let hover = if reorder.is_some() { Point::new(f64::NEG_INFINITY, f64::NEG_INFINITY) } else { pointer };
         for laid in &layout.blocks {
-            if let Some(block) = self.panel_block(&laid.plugin) {
-                self.panel_draw_block(painter, block, laid, hover);
+            if let Some(block) = self.block(&laid.key) {
+                self.panel_draw_block(painter, &block, laid, hover, None);
             }
         }
         if let Some(reorder) = reorder {
@@ -714,7 +1186,7 @@ impl Tileception {
     /// A dragged block stays faded where it was, a line shows where it
     /// would go and its header follows the pointer.
     fn panel_draw_reorder(&self, painter: &mut Painter, layout: &PanelLayout, reorder: &Reorder, pointer: Point) {
-        let Some(dragged) = layout.blocks.iter().find(|laid| laid.plugin == reorder.plugin) else { return };
+        let Some(dragged) = layout.blocks.iter().find(|laid| laid.key.plugin == reorder.plugin) else { return };
         let Some(block) = self.panel_block(&reorder.plugin) else { return };
         let theme = &self.theme;
         painter.fill(dragged.rect, theme.background.alpha(0.55), theme.radius);
@@ -754,53 +1226,104 @@ impl Tileception {
         }
     }
 
-    fn panel_draw_block(&self, painter: &mut Painter, block: &Block, laid: &BlockLayout, pointer: Point) {
+    /// One block. `focus` is the control chosen with the keyboard in a
+    /// popover; the panel's own choice comes from the notification panel.
+    fn panel_draw_block(
+        &self,
+        painter: &mut Painter,
+        block: &Block,
+        laid: &BlockLayout,
+        pointer: Point,
+        focus: Option<Rect>,
+    ) {
         let theme = &self.theme;
-        painter.shape(
-            laid.rect,
-            Shape { border_width: 1.0, border: theme.border, ..Shape::filled(theme.surface, theme.radius) },
-        );
-        let header = laid.header;
-        if block.notice.is_none() && header.contains(pointer) && !laid.tabs.iter().any(|tab| tab.contains(pointer)) {
-            painter.fill(header, theme.surface_raised, theme.radius);
-        }
-        painter.glyph(
-            icon(block.icon.as_deref()),
-            Rect::new(header.x + 8.0, header.y, 24.0, header.h),
-            16,
-            theme.accent,
-        );
-        let title = Style::new(theme.font_size, theme.text).bold();
-        let (title_w, _) = painter.text(&block.title, Rect::new(header.x + 38.0, header.y, 160.0, header.h), title);
-        let summary = if laid.folded { &block.summary } else { block.summary_open.as_ref().unwrap_or(&block.summary) };
-        let tabs_w = laid.tabs.len() as f64 * 52.0;
-        let summary_w = header.w - title_w - 80.0 - tabs_w;
-        painter.text(
-            summary,
-            Rect::new(header.x + 46.0 + title_w, header.y, summary_w.max(10.0), header.h),
-            Style::new(theme.font_size * 0.88, theme.muted),
-        );
-        if block.notice.is_none() {
-            let chevron = if laid.folded { glyph::CHEVRON_RIGHT } else { glyph::CHEVRON_DOWN };
-            painter.glyph(chevron, Rect::new(header.right() - 34.0, header.y, 28.0, header.h), 13, theme.muted);
-        }
-        if let (Some(first), Some(last)) = (laid.tabs.first(), laid.tabs.last()) {
+        let popover = laid.key.popover();
+        if !popover {
             painter.shape(
-                Rect::new(first.x, first.y, last.right() - first.x, first.h),
-                Shape { border_width: 1.0, border: theme.border, ..Shape::filled(theme.background.alpha(0.4), 6.0) },
+                laid.rect,
+                Shape { border_width: 1.0, border: theme.border, ..Shape::filled(theme.surface, theme.radius) },
             );
-            let chosen = self.panel.blocks.get(&laid.plugin).map_or(0, |state| state.view).min(laid.tabs.len() - 1);
-            for (index, (rect, view)) in laid.tabs.iter().zip(&block.views).enumerate() {
-                if index == chosen {
-                    painter.fill(
-                        Rect::new(rect.x + 2.0, rect.y + 2.0, rect.w - 4.0, rect.h - 4.0),
-                        theme.surface_raised,
-                        4.0,
-                    );
-                    painter.fill(Rect::new(rect.x + 8.0, rect.bottom() - 4.0, rect.w - 16.0, 2.0), theme.accent, 1.0);
+        }
+        let header = laid.header;
+        if popover {
+            self.popover_draw_header(painter, block, laid, pointer, focus);
+        } else {
+            if !popover
+                && block.notice.is_none()
+                && header.contains(pointer)
+                && !laid.tabs.iter().chain(&laid.header_buttons).any(|control| control.contains(pointer))
+            {
+                painter.fill(header, theme.surface_raised, theme.radius);
+            }
+            if header.h > 0.0 {
+                painter.glyph(
+                    icon(block.icon.as_deref()),
+                    Rect::new(header.x + 8.0, header.y, 24.0, header.h),
+                    16,
+                    theme.accent,
+                );
+            }
+            let title = Style::new(theme.font_size, theme.text).bold();
+            let (title_w, _) = painter.text(&block.title, Rect::new(header.x + 38.0, header.y, 160.0, header.h), title);
+            let summary =
+                if laid.folded { &block.summary } else { block.summary_open.as_ref().unwrap_or(&block.summary) };
+            let controls = laid.tabs.first().or(laid.header_buttons.first()).map(|control| control.x);
+            let right = controls.unwrap_or(header.right() - if popover { 8.0 } else { 40.0 }) - 6.0;
+            let summary_x = header.x + 46.0 + title_w;
+            painter.text(
+                summary,
+                Rect::new(summary_x, header.y, (right - summary_x).max(10.0), header.h),
+                Style::new(theme.font_size * 0.88, theme.muted),
+            );
+            for (button, rect) in block.buttons.iter().zip(&laid.header_buttons) {
+                let look = button_look(button.primary, button.warning, Look::Quiet);
+                let usable = button.enabled && button.action.is_some();
+                let drawn = match button.icon.as_deref().and_then(glyph::named) {
+                    Some(name) => Button::glyph(name, look),
+                    None => Button::new(&button.title, look),
+                };
+                painter.button(
+                    *rect,
+                    drawn.enabled(usable).focused(focus == Some(*rect)),
+                    usable && rect.contains(pointer),
+                );
+            }
+            if let (Some(rect), Some(switch)) = (laid.switch, &block.switch) {
+                draw_switch(painter, rect, switch.checked, switch.pending, switch.action.is_some());
+                if focus == Some(rect) {
+                    focus_ring(painter, theme, rect);
                 }
-                let colour = if index == chosen { theme.text } else { theme.muted };
-                painter.text(&view.title, *rect, Style::new(theme.font_size * 0.82, colour).align(Align::Centre));
+            }
+            if block.notice.is_none() && !popover {
+                let chevron = if laid.folded { glyph::CHEVRON_RIGHT } else { glyph::CHEVRON_DOWN };
+                painter.glyph(chevron, Rect::new(header.right() - 34.0, header.y, 28.0, header.h), 13, theme.muted);
+            }
+            if let (Some(first), Some(last)) = (laid.tabs.first(), laid.tabs.last()) {
+                painter.shape(
+                    Rect::new(first.x, first.y, last.right() - first.x, first.h),
+                    Shape {
+                        border_width: 1.0,
+                        border: theme.border,
+                        ..Shape::filled(theme.background.alpha(0.4), 6.0)
+                    },
+                );
+                let chosen = self.panel.blocks.get(&laid.key).map_or(0, |state| state.view).min(laid.tabs.len() - 1);
+                for (index, (rect, view)) in laid.tabs.iter().zip(&block.views).enumerate() {
+                    if index == chosen {
+                        painter.fill(
+                            Rect::new(rect.x + 2.0, rect.y + 2.0, rect.w - 4.0, rect.h - 4.0),
+                            theme.surface_raised,
+                            4.0,
+                        );
+                        painter.fill(
+                            Rect::new(rect.x + 8.0, rect.bottom() - 4.0, rect.w - 16.0, 2.0),
+                            theme.accent,
+                            1.0,
+                        );
+                    }
+                    let colour = if index == chosen { theme.text } else { theme.muted };
+                    painter.text(&view.title, *rect, Style::new(theme.font_size * 0.82, colour).align(Align::Centre));
+                }
             }
         }
         if let (Some(rect), Some(notice)) = (laid.notice, &block.notice) {
@@ -811,15 +1334,21 @@ impl Tileception {
         for (card, card_layout) in &laid.cards {
             // The button chosen with Tab has the focus ring.
             let focused = match chosen {
-                Some(PanelButton::Card { plugin, card: key, button }) if *plugin == laid.plugin && *key == card.key => {
+                Some(PanelButton::Card { plugin, card: key, button })
+                    if !popover && *plugin == laid.key.plugin && *key == card.key =>
+                {
                     Some(*button)
                 }
-                _ => None,
+                _ => card_layout.buttons.iter().position(|rect| Some(*rect) == focus),
             };
             self.panel_draw_card(painter, card, card_layout, pointer, focused);
         }
+        for rule in &laid.rules {
+            painter.fill(*rule, theme.border, 0.0);
+        }
         for (rect, title, detail, folded) in &laid.headings {
-            let style = Style::new(theme.font_size * 0.78, theme.muted).bold();
+            let size = if popover { 0.7 } else { 0.78 };
+            let style = Style::new(theme.font_size * size, theme.muted).bold();
             let (width, _) = painter.text(&title.to_uppercase(), *rect, style);
             if *folded {
                 painter.glyph(
@@ -835,49 +1364,417 @@ impl Tileception {
                 painter.text(detail, Rect::new(rect.right() - width - 4.0, rect.y, width + 4.0, rect.h), style);
             }
         }
+        for (banner, rect) in &laid.banners {
+            let (title, detail) = if popover { ((4.0, 6.0), (6.0, 50.0)) } else { ((6.0, 4.0), (8.0, 48.0)) };
+            painter.text(
+                &banner.title,
+                Rect::new(rect.x + title.0, rect.y + title.1, rect.w - 12.0, 46.0),
+                Style::new(theme.font_size * 2.6, theme.text).weight(300),
+            );
+            painter.text(
+                &banner.detail,
+                Rect::new(rect.x + detail.0, rect.y + detail.1, rect.w - 12.0, 24.0),
+                Style::new(theme.font_size, theme.muted),
+            );
+        }
+        for (text, rect) in &laid.texts {
+            let colour = if text.alert { theme.danger } else { theme.muted };
+            let style = match text.look {
+                TextLook::Note => Style::new(theme.font_size * 0.84, colour),
+                TextLook::Message => Style::new(theme.font_size * 0.9, colour).align(Align::Centre),
+                TextLook::Caption => Style::new(theme.font_size * 0.84, colour.alpha(0.8)).align(Align::Centre),
+            };
+            painter.text(&text.text, *rect, style);
+        }
+        for (meter, rect) in &laid.meters {
+            painter.text(
+                &meter.title,
+                Rect::new(rect.x, rect.y, rect.w, 20.0),
+                Style::new(theme.font_size * 0.92, theme.text).bold(),
+            );
+            painter.text(
+                &meter.detail,
+                Rect::new(rect.x, rect.y + 18.0, rect.w, 18.0),
+                Style::new(theme.font_size * 0.84, theme.muted),
+            );
+            let track = Rect::new(rect.x, rect.y + 40.0, rect.w, 4.0);
+            painter.fill(track, theme.border, 2.0);
+            let share = (meter.value / 100.0).clamp(0.04, 1.0);
+            let filled = Rect::new(track.x, track.y, track.w * share, track.h);
+            painter.shape(filled, Shape { fill: theme.accent_fill(), ..Shape::filled(theme.accent, 2.0) });
+        }
+        for (buttons, rects) in &laid.button_rows {
+            for (action, rect) in buttons.buttons.iter().zip(rects) {
+                let usable = action.enabled && action.action.is_some();
+                let look = button_look(action.primary, action.warning, Look::Plain);
+                let drawn = Button::new(&action.title, look).enabled(usable).focused(focus == Some(*rect));
+                painter.button(*rect, drawn, usable && rect.contains(pointer));
+            }
+        }
+        for (month, month_layout) in &laid.months {
+            self.panel_draw_month(painter, month, month_layout, pointer, focus);
+        }
         for (row, row_layout) in &laid.rows {
-            self.panel_draw_row(painter, row, row_layout, pointer);
+            self.panel_draw_row(painter, row, row_layout, pointer, focus, popover);
+        }
+        for list in &laid.lists {
+            // Where the rows shown are in the whole group.
+            let track = Rect::new(list.rect.right() + 4.0, list.rect.y + 4.0, 3.0, (list.rect.h - 8.0).max(8.0));
+            let share = list.visible as f64 / list.total as f64;
+            let thumb_h = (track.h * share).max(16.0).min(track.h);
+            let travel = (list.total - list.visible) as f64;
+            let thumb_y = track.y + (track.h - thumb_h) * list.first as f64 / travel.max(1.0);
+            painter.fill(Rect::new(track.x, thumb_y, track.w, thumb_h), theme.muted.alpha(0.4), 1.5);
+        }
+        for (field, field_layout) in &laid.fields {
+            self.panel_draw_field(painter, &laid.key, field, field_layout, pointer, focus);
         }
         for level in &laid.levels {
-            self.panel_draw_level(painter, &laid.plugin, level, pointer);
+            self.panel_draw_level(painter, &laid.key, level, pointer);
+        }
+        if popover {
+            self.popover_draw_footer(painter, block, laid, pointer, focus);
+            return;
         }
         if let (Some((rect, actions)), Some(footer)) = (&laid.footer, &block.footer) {
             let dot = Rect::new(rect.x + 6.0, rect.y + rect.h / 2.0 - 3.0, 6.0, 6.0);
             painter.fill(dot, if footer.good { theme.accent } else { theme.muted }, 3.0);
-            let text_w = rect.w - 24.0 - actions.len() as f64 * 72.0;
+            let text_right = actions.first().map_or(rect.right(), |first| first.x - 6.0);
             painter.text(
                 &footer.text,
-                Rect::new(rect.x + 18.0, rect.y, text_w.max(10.0), rect.h),
+                Rect::new(rect.x + 18.0, rect.y, (text_right - rect.x - 18.0).max(10.0), rect.h),
                 Style::new(theme.font_size * 0.8, theme.muted),
             );
             for (button, action) in actions.iter().zip(&footer.actions) {
-                let hover = action.enabled && button.contains(pointer);
-                if hover {
-                    painter.fill(*button, theme.surface_raised, theme.radius);
-                }
-                let colour = match () {
-                    _ if !action.enabled => theme.muted.alpha(0.5),
-                    _ if hover => theme.text,
-                    _ => theme.muted,
-                };
-                painter.text(&action.title, *button, Style::new(theme.font_size * 0.82, colour).align(Align::Centre));
+                let usable = action.enabled && action.action.is_some();
+                let look = button_look(action.primary, action.warning, Look::Quiet);
+                let drawn = Button::new(&action.title, look).enabled(usable).focused(focus == Some(*button));
+                painter.button(*button, drawn, usable && button.contains(pointer));
             }
         }
     }
 
-    fn panel_draw_row(&self, painter: &mut Painter, row: &Row, laid: &RowLayout, pointer: Point) {
+    /// A month: its name and arrows, the weekdays, the week numbers and the
+    /// days, today in the accent, the selected day ringed and marked days
+    /// dotted.
+    fn panel_draw_month(
+        &self,
+        painter: &mut Painter,
+        month: &Month,
+        laid: &MonthLayout,
+        pointer: Point,
+        focus: Option<Rect>,
+    ) {
         let theme = &self.theme;
-        if laid.selected {
+        let name = crate::bar::MONTHS.get(month.month.saturating_sub(1) as usize).copied().unwrap_or_default();
+        let title_style = Style::new(theme.font_size * 1.05, theme.text).bold();
+        painter.text(&format!("{name} {}", month.year), laid.title, title_style);
+        for (rect, sign, action) in
+            [(laid.previous, glyph::CHEVRON_LEFT, &month.previous), (laid.next, glyph::CHEVRON_RIGHT, &month.next)]
+        {
+            let usable = action.is_some();
+            let drawn = Button::glyph(sign, Look::Quiet).enabled(usable).focused(focus == Some(rect));
+            painter.button(rect, drawn, usable && rect.contains(pointer));
+        }
+        let small = Style::new(theme.font_size * 0.74, theme.muted).align(Align::Centre);
+        let cell_w = laid.names.w / 8.0;
+        for (index, weekday) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].iter().enumerate() {
+            let cell = Rect::new(laid.names.x + (index + 1) as f64 * cell_w, laid.names.y, cell_w, laid.names.h);
+            painter.text(weekday, cell, small.bold());
+        }
+        let today = month.today.as_deref().and_then(parse_date);
+        let selected = month.selected.as_deref().and_then(parse_date);
+        let marked: HashSet<i64> = month.marked.iter().filter_map(|date| parse_date(date)).collect();
+        for (index, (cell, day)) in laid.days.iter().enumerate() {
+            let weekday = index % 7;
+            if weekday == 0 {
+                let number = Rect::new(laid.names.x, cell.y, cell_w, cell.h);
+                painter.text(&crate::bar::iso_week(*day).to_string(), number, small.colour(theme.muted.alpha(0.6)));
+            }
+            let (_, cell_month, dom) = crate::bar::civil_from_days(*day);
+            let inside = cell_month as u32 == month.month;
+            let style = Style::new(theme.font_size * 0.92, if inside { theme.text } else { theme.muted.alpha(0.5) })
+                .align(Align::Centre);
+            let mark = Rect::new(cell.x + (cell.w - 30.0) / 2.0, cell.y + 2.0, 30.0, 30.0);
+            if selected == Some(*day) {
+                let ring = Rect::new(mark.x - 2.0, mark.y - 2.0, mark.w + 4.0, mark.h + 4.0);
+                painter.shape(
+                    ring,
+                    Shape {
+                        border_width: 1.5,
+                        border: theme.accent.alpha(0.9),
+                        ..Shape::filled(Colour::TRANSPARENT, 17.0)
+                    },
+                );
+            }
+            if today == Some(*day) {
+                painter.shape(
+                    mark,
+                    Shape {
+                        radius: 15.0,
+                        fill: theme.accent_fill(),
+                        glow_radius: theme.glow * 0.5,
+                        glow: theme.accent.alpha(0.3),
+                        ..Default::default()
+                    },
+                );
+                painter.text(&dom.to_string(), *cell, style.colour(theme.on_accent).bold());
+            } else {
+                let style = if weekday >= 5 && inside { style.colour(theme.text.alpha(0.7)) } else { style };
+                painter.text(&dom.to_string(), *cell, style);
+            }
+            if marked.contains(day) {
+                let colour = if today == Some(*day) {
+                    theme.on_accent
+                } else {
+                    theme.accent.alpha(if inside { 0.9 } else { 0.4 })
+                };
+                painter.fill(Rect::new(cell.center().x - 2.0, cell.y + 25.0, 4.0, 4.0), colour, 2.0);
+            }
+        }
+    }
+
+    /// A compact line: an outlined tag in the row's tint, the detail after
+    /// it and the value at the right, as the updates by kind are.
+    fn draw_tag_row(&self, painter: &mut Painter, row: &Row, tag: &str, rect: Rect) {
+        let theme = &self.theme;
+        let (_, colour) = tint(theme, row.tint);
+        let badge = Rect::new(rect.x, rect.y + 5.0, 66.0, 18.0);
+        painter.shape(
+            badge,
+            Shape { border_width: 1.0, border: colour.alpha(0.7), ..Shape::filled(colour.alpha(0.1), 4.0) },
+        );
+        painter.text(
+            &tag.to_uppercase(),
+            badge,
+            Style::new(theme.font_size * 0.66, colour).bold().align(Align::Centre),
+        );
+        let small = Style::new(theme.font_size * 0.84, theme.muted);
+        painter.text(&row.detail, Rect::new(rect.x + 76.0, rect.y, rect.w - 110.0, rect.h), small);
+        if let Some(value) = &row.value {
+            let body = Style::new(theme.font_size * 0.92, theme.text).bold();
+            painter.text(value, Rect::new(rect.right() - 30.0, rect.y, 30.0, rect.h), body);
+        }
+    }
+
+    /// An event: a thin bar in the tint, faint unless the row is lit, the
+    /// title and the detail under it.
+    fn draw_stripe_row(&self, painter: &mut Painter, row: &Row, rect: Rect) {
+        let theme = &self.theme;
+        let lit = row.tint == Tint::Accent;
+        let (_, colour) = tint(theme, row.tint);
+        painter.fill(
+            Rect::new(rect.x, rect.y + 3.0, 3.0, rect.h - 12.0),
+            colour.alpha(if lit { 0.9 } else { 0.35 }),
+            1.5,
+        );
+        let left = rect.x + 12.0;
+        let title_colour = if row.alert { theme.danger } else { theme.text };
+        painter.text(
+            &row.title,
+            Rect::new(left, rect.y, rect.w - 12.0, 20.0),
+            Style::new(theme.font_size * 0.9, title_colour),
+        );
+        let detail_colour = if row.alert { theme.danger } else { theme.muted };
+        painter.text(
+            &row.detail,
+            Rect::new(left, rect.y + 18.0, rect.w - 12.0, 18.0),
+            Style::new(theme.font_size * 0.74, detail_colour),
+        );
+    }
+
+    /// A popover's row: its icon in a badge over a title and a detail, lit
+    /// in the accent (a bold title, the detail in the accent) when its tint
+    /// is; without an icon, a line of text over a smaller one.
+    fn draw_popover_row(
+        &self,
+        painter: &mut Painter,
+        row: &Row,
+        laid: &RowLayout,
+        pointer: Point,
+        focus: Option<Rect>,
+    ) {
+        let theme = &self.theme;
+        let rect = laid.rect;
+        let lit = row.tint == Tint::Accent;
+        let right = laid.buttons.first().or(laid.switch.as_ref()).map_or(rect.right(), |control| control.x);
+        let mut text_right = right - 4.0;
+        if let Some(mark) = row.mark.as_deref().and_then(glyph::named) {
+            let place = Rect::new(rect.right() - 30.0, rect.y, 24.0, rect.h);
+            painter.glyph(mark, place, 13, theme.muted.alpha(0.8));
+            text_right = text_right.min(place.x);
+        }
+        if row.icon.is_none() {
+            let body = Style::new(theme.font_size * 0.92, if row.dim { theme.muted } else { theme.text });
+            painter.text(&row.title, Rect::new(rect.x, rect.y + 4.0, text_right - rect.x, 20.0), body);
+            let small = Style::new(theme.font_size * 0.84, if row.alert { theme.danger } else { theme.muted });
+            painter.text(&row.detail, Rect::new(rect.x, rect.y + 22.0, text_right - rect.x, 18.0), small);
+        } else {
+            let badge = Rect::new(rect.x + 6.0, rect.y + 8.0, 28.0, 28.0);
+            let (fill, colour) = tint(theme, row.tint);
+            painter.fill(badge, fill, 6.0);
+            if row.icon.as_deref().is_some_and(|name| name.starts_with("glyph:wifi-")) {
+                painter.glyph(glyph::WIFI, badge, 15, colour.alpha(0.3));
+            }
+            painter.glyph(icon(row.icon.as_deref()), badge, 15, colour);
+            let text_x = badge.right() + 10.0;
+            let width = (text_right - text_x).max(1.0);
+            let title = Style::new(theme.font_size * 0.92, if row.dim { theme.muted } else { theme.text });
+            painter.text(
+                &row.title,
+                Rect::new(text_x, rect.y + 5.0, width, 18.0),
+                if lit { title.bold() } else { title },
+            );
+            let detail_colour = match () {
+                _ if row.alert => theme.danger.alpha(0.85),
+                _ if lit => theme.accent,
+                _ => theme.muted,
+            };
+            painter.text(
+                &row.detail,
+                Rect::new(text_x, rect.y + 22.0, width, 16.0),
+                Style::new(theme.font_size * 0.78, detail_colour),
+            );
+        }
+        if let Some(value) = &row.value {
+            let body = Style::new(theme.font_size * 0.92, theme.text).bold();
+            painter.text(value, Rect::new(right - 34.0, rect.y, 30.0, rect.h), body);
+        }
+        if let (Some(place), Some(switch)) = (laid.switch, &row.switch) {
+            draw_switch(painter, place, switch.checked, switch.pending, row.enabled);
+            if focus == Some(place) {
+                focus_ring(painter, theme, place);
+            }
+        }
+        for (button, place) in row.buttons.iter().zip(&laid.buttons) {
+            let usable = row.enabled && button.enabled && button.action.is_some();
+            let look = button_look(button.primary, button.warning, Look::Plain);
+            let drawn = match button.icon.as_deref().and_then(glyph::named) {
+                Some(name) => Button::glyph(name, look),
+                None => Button::new(&button.title, look),
+            };
+            painter.button(
+                *place,
+                drawn.enabled(usable).focused(focus == Some(*place)),
+                usable && place.contains(pointer),
+            );
+        }
+    }
+
+    /// A field: its label, the box with the text (dots for a hidden
+    /// secret), Show or Hide, and its buttons.
+    fn panel_draw_field(
+        &self,
+        painter: &mut Painter,
+        key: &BlockKey,
+        field: &Field,
+        laid: &FieldLayout,
+        pointer: Point,
+        focus: Option<Rect>,
+    ) {
+        let theme = &self.theme;
+        painter.text(&field.label, laid.label, Style::new(theme.font_size * 0.9, theme.text));
+        painter.shape(
+            laid.field,
+            Shape {
+                border_width: 1.0,
+                border: theme.accent.alpha(0.8),
+                ..Shape::filled(theme.background, theme.radius)
+            },
+        );
+        let state = self.panel.fields.get(&(key.clone(), field.key.clone()));
+        let reveal = state.is_some_and(|state| state.reveal) || !field.secret;
+        let size = theme.font_size * 0.92;
+        let text_w = (laid.field.w - if field.secret { 70.0 } else { 20.0 }) as f32;
+        let empty = crate::text_input::TextInput::default();
+        let input = state.map_or(&empty, |state| &state.input);
+        if input.text.is_empty() {
+            painter.text(
+                &field.placeholder,
+                Rect::new(laid.field.x + 10.0, laid.field.y, f64::from(text_w), laid.field.h),
+                Style::new(size, theme.muted.alpha(0.7)),
+            );
+        }
+        let (shown, cursor, anchor) = masked(input, reveal);
+        let look = crate::text::Field { cursor, anchor, visible: true, accent: theme.accent.straight_rgba8() };
+        if let Some(image) = self.text.borrow_mut().field(&shown, &theme.font, size, theme.text, text_w, look) {
+            painter.image(&image.buffer, (laid.field.x + 10.0, laid.field.y + (laid.field.h - image.height) / 2.0));
+        }
+        if let Some(rect) = laid.reveal {
+            let label = if reveal { "Hide" } else { "Show" };
+            if key.popover() {
+                // Small and quiet in a popover, matching the network card.
+                let colour = if rect.contains(pointer) { theme.text } else { theme.muted };
+                painter.text(label, rect, Style::new(theme.font_size * 0.8, colour).align(Align::Centre));
+            } else {
+                let drawn = Button::new(label, Look::Quiet).focused(focus == Some(rect));
+                painter.button(rect, drawn, rect.contains(pointer));
+            }
+        }
+        for (rect, action) in [(laid.cancel, &field.cancel), (laid.submit, &field.submit)] {
+            if let (Some(rect), Some(action)) = (rect, action) {
+                let usable = action.enabled && action.action.is_some();
+                let look = button_look(action.primary, action.warning, Look::Plain);
+                let drawn = Button::new(&action.title, look).enabled(usable).focused(focus == Some(rect));
+                painter.button(rect, drawn, usable && rect.contains(pointer));
+            }
+        }
+    }
+
+    fn panel_draw_row(
+        &self,
+        painter: &mut Painter,
+        row: &Row,
+        laid: &RowLayout,
+        pointer: Point,
+        focus: Option<Rect>,
+        popover: bool,
+    ) {
+        let theme = &self.theme;
+        let acts = row.switch.is_some() || !row.levels.is_empty() || row.action.is_some();
+        if laid.selected || focus == Some(laid.rect) {
             painter.fill(laid.rect, theme.accent.alpha(0.12), theme.radius);
-        } else if row.enabled && laid.rect.contains(pointer) && (row.switch.is_some() || !row.levels.is_empty()) {
+        } else if row.enabled && laid.rect.contains(pointer) && acts {
             painter.fill(laid.rect, theme.surface_raised, theme.radius);
+        }
+        if let Some(tag) = &row.tag {
+            self.draw_tag_row(painter, row, tag, laid.rect);
+            return;
+        }
+        if row.stripe {
+            self.draw_stripe_row(painter, row, laid.rect);
+            return;
+        }
+        if popover {
+            self.draw_popover_row(painter, row, laid, pointer, focus);
+            return;
         }
         let badge = Rect::new(laid.rect.x + 6.0, laid.rect.y + 6.0, 28.0, 28.0);
         let (fill, colour) = tint(theme, row.tint);
         painter.fill(badge, fill, 6.0);
+        // A signal's strength shows over the whole signal, dimmed.
+        if row.icon.as_deref().is_some_and(|name| name.starts_with("glyph:wifi-")) {
+            painter.glyph(glyph::WIFI, badge, 15, colour.alpha(0.3));
+        }
         painter.glyph(icon(row.icon.as_deref()), badge, 15, colour);
         let text_x = badge.right() + 10.0;
-        let text_w = laid.switch.or(laid.trend).map_or(laid.rect.right(), |control| control.x) - text_x - 8.0;
+        let mut right = laid
+            .buttons
+            .first()
+            .or(laid.switch.as_ref())
+            .or(laid.trend.as_ref())
+            .map_or(laid.rect.right(), |control| control.x);
+        if let Some(mark) = row.mark.as_deref().and_then(glyph::named) {
+            right -= 26.0;
+            painter.glyph(mark, Rect::new(right, laid.rect.y, 24.0, laid.rect.h), 13, theme.muted.alpha(0.8));
+        }
+        if let Some(value) = row.value.as_ref().filter(|_| laid.switch.is_none() && laid.trend.is_none()) {
+            let style = Style::new(theme.font_size * 0.92, theme.text).bold();
+            let (width, _) = painter.measure(value, 120.0, style);
+            right -= width + 10.0;
+            painter.text(value, Rect::new(right, laid.rect.y, width + 4.0, laid.rect.h), style);
+        }
+        let text_w = right - text_x - 8.0;
         let name_colour = if row.dim { theme.text.alpha(0.72) } else { theme.text };
         painter.text(
             &row.title,
@@ -892,13 +1789,29 @@ impl Tileception {
         );
         if let (Some(rect), Some(switch)) = (laid.switch, &row.switch) {
             draw_switch(painter, rect, switch.checked, switch.pending, row.enabled);
+            if focus == Some(rect) {
+                focus_ring(painter, theme, rect);
+            }
+        }
+        for (button, rect) in row.buttons.iter().zip(&laid.buttons) {
+            let usable = row.enabled && button.enabled && button.action.is_some();
+            let look = button_look(button.primary, button.warning, Look::Plain);
+            let drawn = match button.icon.as_deref().and_then(glyph::named) {
+                Some(name) => Button::glyph(name, look),
+                None => Button::new(&button.title, look),
+            };
+            painter.button(
+                *rect,
+                drawn.enabled(usable).focused(focus == Some(*rect)),
+                usable && rect.contains(pointer),
+            );
         }
         if let (Some(rect), Some(trend)) = (laid.trend, &row.trend) {
             draw_trend(painter, rect, trend);
         }
     }
 
-    fn panel_draw_level(&self, painter: &mut Painter, plugin: &str, level: &LevelLayout, pointer: Point) {
+    fn panel_draw_level(&self, painter: &mut Painter, key: &BlockKey, level: &LevelLayout, pointer: Point) {
         let theme = &self.theme;
         let track = level.track;
         painter.text(
@@ -910,7 +1823,7 @@ impl Tileception {
             .panel
             .drag
             .as_ref()
-            .is_some_and(|drag| drag.plugin == plugin && drag.row == level.row && drag.level == level.index);
+            .is_some_and(|drag| drag.key == *key && drag.row == level.row && drag.level == level.index);
         let active = held || grown(track, 8.0, 0.0).contains(pointer);
         match level.level.look {
             LevelLook::Warmth => {
@@ -1002,8 +1915,11 @@ impl Tileception {
             );
         }
         for (index, (button, rect)) in card.buttons.iter().zip(&laid.buttons).enumerate() {
+            if button.hover && !laid.rect.contains(pointer) && focused != Some(index) {
+                continue;
+            }
             let usable = card.enabled && button.enabled && button.action.is_some();
-            let look = if button.primary { Look::Primary } else { Look::Quiet };
+            let look = button_look(button.primary, button.warning, Look::Quiet);
             let drawn = match button.icon.as_deref().and_then(glyph::named) {
                 Some(glyph) => Button::glyph(glyph, look).round(),
                 None => Button::new(&button.title, look),
@@ -1171,10 +2087,87 @@ pub(crate) fn card_action_at(card: &Card, laid: &CardLayout, point: Point) -> Op
     None
 }
 
+/// How tall a row is: in a popover, a compact tag line, an event with its
+/// stripe, a line of text with a button, or a row with its icon.
+fn row_height(row: &Row, popover: bool) -> f64 {
+    match () {
+        _ if row.tag.is_some() => 28.0,
+        _ if row.stripe => 40.0,
+        _ if !popover => ROW,
+        _ if row.icon.is_none() => 46.0,
+        _ => 44.0,
+    }
+}
+
+/// A month with its top left at (left, top).
+fn month_layout(month: &Month, left: f64, top: f64, width: f64) -> MonthLayout {
+    let title = Rect::new(left + 4.0, top, width - 80.0, 32.0);
+    let previous = Rect::new(left + width - 64.0, top + 1.0, 30.0, 30.0);
+    let next = Rect::new(left + width - 30.0, top + 1.0, 30.0, 30.0);
+    let names = Rect::new(left, top + MONTH_HEAD, width, 22.0);
+    let cell_w = width / 8.0;
+    let year_month = (month.year, i32::try_from(month.month.clamp(1, 12)).unwrap_or(1));
+    let first = crate::bar::days_from_civil(year_month.0, year_month.1, 1);
+    let start = first - crate::bar::monday_index(first);
+    let days = (0..42)
+        .map(|index| {
+            let (week, weekday) = (index / 7, index % 7);
+            let cell =
+                Rect::new(left + (weekday + 1) as f64 * cell_w, names.y + WEEKDAYS + week as f64 * DAY, cell_w, DAY);
+            (cell, start + index)
+        })
+        .collect();
+    let rect = Rect::new(left, top, width, MONTH_HEAD + WEEKDAYS + 6.0 * DAY);
+    MonthLayout { rect, title, previous, next, names, days }
+}
+
+/// What a click on a month does, and where.
+fn month_action_at(month: &Month, laid: &MonthLayout, point: Point) -> Option<(Rect, ActionKind)> {
+    for (rect, action) in
+        [(laid.previous, &month.previous), (laid.next, &month.next), (laid.title, &month.title_action)]
+    {
+        if rect.contains(point) {
+            return action.clone().map(|action| (rect, action));
+        }
+    }
+    let day_action = month.day.as_ref()?;
+    let (rect, day) = laid.days.iter().find(|(cell, _)| cell.contains(point))?;
+    Some((*rect, with_date(day_action, &date_string(*day))))
+}
+
+/// `YYYY-MM-DD` as days since 1970.
+pub(crate) fn parse_date(date: &str) -> Option<i64> {
+    let mut parts = date.trim().splitn(3, '-').map(str::parse::<i32>);
+    let (year, month, day) = (parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?);
+    ((1..=12).contains(&month) && (1..=31).contains(&day)).then(|| crate::bar::days_from_civil(year, month, day))
+}
+
+/// Days since 1970 as `YYYY-MM-DD`.
+pub(crate) fn date_string(day: i64) -> String {
+    let (year, month, dom) = crate::bar::civil_from_days(day);
+    format!("{year:04}-{month:02}-{dom:02}")
+}
+
+/// A tool action with `date` added to its arguments; other actions as they are.
+fn with_date(action: &ActionKind, date: &str) -> ActionKind {
+    match action.clone() {
+        ActionKind::Tool { name, mut arguments } => {
+            if !arguments.is_object() {
+                arguments = Value::Object(serde_json::Map::new());
+            }
+            if let Value::Object(map) = &mut arguments {
+                map.insert("date".into(), Value::from(date));
+            }
+            ActionKind::Tool { name, arguments }
+        }
+        other => other,
+    }
+}
+
 /// The dragged block's place among the blocks, and the gap nearest the
 /// pointer, judged by the blocks' middles.
 fn drop_slot(layout: &PanelLayout, plugin: &str, pointer_y: f64) -> Option<(usize, usize)> {
-    let from = layout.blocks.iter().position(|block| block.plugin == plugin)?;
+    let from = layout.blocks.iter().position(|block| block.key.plugin == plugin)?;
     let middles: Vec<f64> = layout.blocks.iter().map(|block| block.rect.y + block.rect.h / 2.0).collect();
     Some((from, order::slot(&middles, pointer_y)))
 }
@@ -1185,7 +2178,7 @@ fn collect_rows<'a>(items: &'a [Item], rows: &mut Vec<&'a Row>) {
         match item {
             Item::Group(group) => collect_rows(&group.items, rows),
             Item::Row(row) => rows.push(row),
-            Item::Card(_) => {}
+            _ => {}
         }
     }
 }
@@ -1296,6 +2289,35 @@ pub(crate) fn draw_switch(painter: &mut Painter, track: Rect, lit: bool, pending
 #[allow(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_secrets_show_one_dot_per_character() {
+        let mut input = crate::text_input::TextInput::default();
+        input.insert("caf\u{e9}12");
+        // After the é, which takes two bytes.
+        input.move_to(5, false);
+        let (dots, cursor, anchor) = masked(&input, false);
+        assert_eq!(dots.chars().count(), 6);
+        assert_eq!(cursor, 4 * "\u{2022}".len());
+        assert_eq!(anchor, None);
+        assert_eq!(masked(&input, true), ("caf\u{e9}12".to_string(), 5, None));
+    }
+
+    #[test]
+    fn dates_go_both_ways() {
+        let day = parse_date("2026-12-15").unwrap();
+        assert_eq!(date_string(day), "2026-12-15");
+        assert_eq!(parse_date("2026-13-01"), None);
+        assert_eq!(parse_date("soon"), None);
+    }
+
+    #[test]
+    fn a_day_tool_gets_its_date() {
+        let tool = ActionKind::Tool { name: "day".into(), arguments: serde_json::json!({ "calendar": "work" }) };
+        let ActionKind::Tool { arguments, .. } = with_date(&tool, "2026-12-15") else { panic!("a tool") };
+        assert_eq!(arguments, serde_json::json!({ "calendar": "work", "date": "2026-12-15" }));
+    }
+
     use block::{Button, Progress, Stepper, Switch};
 
     fn action() -> Option<ActionKind> {

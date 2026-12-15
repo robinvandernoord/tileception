@@ -29,7 +29,7 @@ impl Repeat {
                 Command::Media(media) => media.repeats(),
                 Command::LauncherKey(sym, mods)
                 | Command::DuckKey(sym, mods)
-                | Command::NetworkKey(sym, mods)
+                | Command::PopoverKey(sym, mods)
                 | Command::DoctorKey(sym, mods)
                 | Command::FeedbackKey(sym, mods)
                 | Command::UpdatesKey(sym, mods)
@@ -126,7 +126,7 @@ impl Tileception {
                     Command::SettingsKey(..) => self.settings_focused(),
                     Command::UpdatesKey(..) => self.password_prompt.is_some() || self.updates_window_focused(),
                     Command::DuckKey(..) => self.duck.typing(),
-                    Command::NetworkKey(..) => self.network.zoom.open,
+                    Command::PopoverKey(..) => self.popover_typing(),
                     Command::DoctorKey(..) => self.doctor_has_keys(),
                     Command::PowerMenuKey(_) => self.power_menu.is_some(),
                     Command::FeedbackKey(sym, mods) => self.feedback_key_repeats(*sym, *mods),
