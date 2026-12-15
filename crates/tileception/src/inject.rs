@@ -13,9 +13,9 @@ use smithay::{
 
 use crate::Tileception;
 
-const BTN_LEFT: u32 = 0x110;
-const BTN_RIGHT: u32 = 0x111;
-const BTN_MIDDLE: u32 = 0x112;
+pub(crate) const BTN_LEFT: u32 = 0x110;
+pub(crate) const BTN_RIGHT: u32 = 0x111;
+pub(crate) const BTN_MIDDLE: u32 = 0x112;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Inject {

@@ -115,6 +115,8 @@ pub enum Command {
     Doctor(Option<String>),
     /// Pretend input, for scripted tests (headless or nested only).
     Inject(crate::inject::Inject),
+    /// Computer use: observe the screen, or run a list of actions.
+    Computer(crate::computer::ComputerCommand),
     /// Makes this ACP Registry agent the doctor's.
     DoctorUse(String),
     /// How much the doctor's agent may do without asking.
@@ -542,6 +544,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         | "gesture" | "touch" => {
             return crate::inject::parse(verb, rest).map(Command::Inject);
         }
+        "computer" => return crate::computer::parse(rest).map(Command::Computer),
         "colour-scheme" | "color-scheme" => {
             return crate::theme::ColourScheme::parse(rest).map(Command::ColourScheme);
         }
@@ -792,6 +795,7 @@ impl Tileception {
             Command::DoctorKey(sym, mods) => self.doctor_key(sym, mods),
             Command::DoctorUse(agent_id) => self.use_doctor_agent(agent_id),
             Command::Inject(input) => self.inject(input)?,
+            Command::Computer(command) => return self.computer(command),
             Command::DoctorMode(mode) => self.set_doctor_mode(mode),
             Command::DoctorTools { token, plugin } => return self.doctor_tools_command(&token, &plugin),
             Command::DoctorCall { token, plugin, tool, arguments } => {

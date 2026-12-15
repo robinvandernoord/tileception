@@ -139,7 +139,8 @@ See [website/README.md](../website/README.md) for the website workflow.
 
 ## Debugging without a desktop session
 
-The headless backend needs access to a GPU render node. Start it with:
+The headless backend uses a GPU render node, or Mesa's software renderer when
+there is none, as in containers and CI. Start it with:
 
 ```sh
 TILECEPTION_HEADLESS_SIZE=1280x800 cargo plane run -p tileception -- --headless
@@ -204,6 +205,42 @@ next frame drawn after the command, and `screenshot` answers once the file is
 written, so it shows the effect of the commands before it and none after. A
 program that reacts to input still needs time to draw its answer before the
 screenshot.
+
+### Computer use
+
+`tileception computer-mcp` gives any agent computer use over MCP on stdio:
+`observe` (a screenshot and the windows with their titles and places), `act`
+(a list of actions run in order, answered with a screenshot) and `zoom` (part
+of the screen at full resolution). Point it at an instance with
+`TILECEPTION_SOCKET`, for example in an agent's MCP configuration:
+
+```json
+{ "command": "tileception", "args": ["computer-mcp"],
+  "env": { "TILECEPTION_SOCKET": "/run/user/1000/tileception-wayland-1.sock" } }
+```
+
+Actions use pretend input, so like `click` and `type` they only work in a
+headless or nested instance for now. The server asks the compositor through
+`tileception msg computer observe [JSON]` and `computer act JSON`, which can be
+tried directly:
+
+```sh
+tileception msg computer observe '{"image": false}'
+tileception msg computer act '{"actions": [{"click": {"x": 300, "y": 400}},
+  {"type": "hello"}, {"key": "ctrl+a"}], "look": {"image": false}}'
+```
+
+An action is one of `click` (`x`, `y`, `button`), `double_click`, `move`,
+`drag` (`from`, `to`), `scroll` (`x`, `y`, `notches`), `type`, `key` (such
+as `Return` or `ctrl+s`) and `wait` (milliseconds). In `msg computer`,
+coordinates are screen coordinates; `computer-mcp` converts them from the
+last full screenshot's pixels. After each action the compositor waits until
+no window has drawn more than 32×32 pixels for 150 ms, at most 3 seconds;
+`waited_ms` in the reply says how long each took and `unsettled` how many hit
+the limit. A program that redraws itself for a while after an action holds
+it up: GTK 4 windows redraw for about 600 ms after focus moves between them.
+A window that opens or closes stops the list early, and `stopped` says after
+which action.
 
 ### Screen sharing
 

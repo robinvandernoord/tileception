@@ -123,6 +123,8 @@ impl CompositorHandler for Tileception {
             self.with_area(&area, |state| CompositorHandler::commit(state, surface));
             return;
         }
+        // Read before the buffer handler takes the damage of a new buffer.
+        self.computer_commit(crate::computer::damage_of(surface));
         on_commit_buffer_handler::<Self>(surface);
         if self.dashboard_commit(surface) {
             return;

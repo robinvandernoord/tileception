@@ -269,6 +269,7 @@ pub struct Tileception {
     pub doctor: crate::doctor::Doctor,
     /// The rubber duck on the bottom of the screen.
     pub duck: crate::duck::Duck,
+    pub computer: crate::computer::Computer,
     /// Light or dark for applications, through the desktop portal.
     pub appearance: Option<crate::appearance::AppearanceService>,
     pub screensaver: Option<crate::screensaver::ScreenSaverService>,
@@ -493,6 +494,7 @@ impl Tileception {
             ipc: Default::default(),
             doctor: Default::default(),
             duck: Default::default(),
+            computer: Default::default(),
             session_services: false,
             app_launcher: None,
             fade_in: Default::default(),

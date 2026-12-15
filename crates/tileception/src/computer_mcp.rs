@@ -1,0 +1,421 @@
+//! `tileception computer-mcp`: computer use for any agent, as an MCP server
+//! over stdio. It holds no state of the screen; it asks the compositor
+//! (`tileception msg computer`, see `computer.rs`) and gives the agent a
+//! picture and a short description of the windows.
+//!
+//! The agent works in the pixels of the last full screenshot it was given;
+//! this server converts them to screen coordinates, so a screen scaled for
+//! HiDPI or a picture made smaller to save tokens does not change what the
+//! agent has to do.
+
+use std::io::{BufRead, Write};
+
+use serde_json::{Value, json};
+
+/// MCP versions this server speaks, newest first.
+const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+/// The command socket reads lines of up to 64 KiB.
+const LINE_LIMIT: usize = 60 * 1024;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+
+const INSTRUCTIONS: &str = "Computer use on a Tileception desktop. Call observe to see the screen, then act with \
+every action you can predict in one call: for example click a field, type, press Return, in one act. act waits \
+for the screen to settle after each action and answers with a fresh screenshot, so you don't need to observe \
+in between. Coordinates are always pixels of the last full screenshot you were given. Use zoom for a closer \
+look at small text; its picture is only for reading.";
+
+/// Where the last full screenshot's pixels are on the screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Frame {
+    /// Image pixels per screen coordinate.
+    scale: f64,
+    /// The screen coordinate of the image's top left.
+    origin: (f64, f64),
+}
+
+impl Frame {
+    fn from_report(report: &Value) -> Option<Frame> {
+        let scale = report["image_scale"].as_f64().filter(|scale| *scale > 0.0)?;
+        let origin = (report["image_origin"][0].as_f64()?, report["image_origin"][1].as_f64()?);
+        Some(Frame { scale, origin })
+    }
+
+    fn to_screen(self, (x_pos, y_pos): (f64, f64)) -> (f64, f64) {
+        (self.origin.0 + x_pos / self.scale, self.origin.1 + y_pos / self.scale)
+    }
+
+    fn to_image(self, (x_pos, y_pos): (f64, f64)) -> (f64, f64) {
+        ((x_pos - self.origin.0) * self.scale, (y_pos - self.origin.1) * self.scale)
+    }
+}
+
+fn tools() -> Value {
+    let point = json!({ "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] });
+    let pair = json!({ "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 });
+    let action = json!({
+        "description": "One action. Exactly one key per object.",
+        "type": "object",
+        "properties": {
+            "click": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" },
+                "button": { "enum": ["left", "right", "middle"] } }, "required": ["x", "y"] },
+            "double_click": point,
+            "move": point,
+            "drag": { "type": "object", "properties": { "from": pair, "to": pair }, "required": ["from", "to"] },
+            "scroll": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" },
+                "notches": { "type": "number", "description": "Wheel notches, positive scrolls down" } },
+                "required": ["x", "y", "notches"] },
+            "type": { "type": "string", "description": "Text to type" },
+            "key": { "type": "string", "description": "A key or combination: Return, Escape, Tab, ctrl+s, alt+F4" },
+            "wait": { "type": "integer", "description": "Milliseconds to wait, at most 30000" },
+        },
+        "minProperties": 1,
+        "maxProperties": 1,
+    });
+    json!([
+        {
+            "name": "observe",
+            "description": "A screenshot of the screen and the open windows with their titles and places.",
+            "inputSchema": { "type": "object", "properties": {} },
+        },
+        {
+            "name": "act",
+            "description": "Runs actions in order, waiting for the screen to settle after each, then returns a \
+                screenshot. Put every action you can predict in one call. It stops early if a window opens or \
+                closes, and says after which action.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "actions": { "type": "array", "items": action, "minItems": 1 },
+                    "screenshot": { "type": "boolean", "description": "Return a screenshot at the end (default true)" },
+                },
+                "required": ["actions"],
+            },
+        },
+        {
+            "name": "zoom",
+            "description": "A part of the screen at full resolution, for reading small text. The region is in \
+                pixels of the last full screenshot; keep using those for actions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "region": { "description": "[x0, y0, x1, y1]", "type": "array",
+                    "items": { "type": "number" }, "minItems": 4, "maxItems": 4 } },
+                "required": ["region"],
+            },
+        },
+    ])
+}
+
+/// Asks the compositor; its error as text.
+type Ask = dyn FnMut(&[String]) -> Result<String, String>;
+
+fn ask_compositor(words: &[String]) -> Result<String, String> {
+    let reply = crate::ipc::request(words).map_err(|error| format!("Tileception: {error}"))?;
+    match reply.strip_prefix("error: ") {
+        Some(error) => Err(error.trim().to_string()),
+        None => Ok(reply),
+    }
+}
+
+struct Server {
+    frame: Option<Frame>,
+    ask: Box<Ask>,
+}
+
+impl Server {
+    fn computer(&mut self, verb: &str, arguments: &Value) -> Result<Value, String> {
+        let line = arguments.to_string();
+        if line.len() > LINE_LIMIT {
+            return Err("Too many actions for one call.".into());
+        }
+        let reply = (self.ask)(&["computer".into(), verb.into(), line])?;
+        serde_json::from_str(&reply).map_err(|error| format!("Tileception answered something unexpected: {error}"))
+    }
+
+    /// The frame actions are converted with, asking for one if there is none.
+    fn frame(&mut self) -> Result<Frame, String> {
+        if let Some(frame) = self.frame {
+            return Ok(frame);
+        }
+        let report = self.computer("observe", &json!({ "image": false }))?;
+        let frame = Frame::from_report(&report).ok_or("Tileception gave no image scale.")?;
+        self.frame = Some(frame);
+        Ok(frame)
+    }
+
+    fn call(&mut self, name: &str, arguments: &Value) -> Result<Value, String> {
+        match name {
+            "observe" => {
+                let report = self.computer("observe", &json!({}))?;
+                self.frame = Frame::from_report(&report);
+                Ok(result(&report, self.frame, None))
+            }
+            "act" => {
+                let frame = self.frame()?;
+                let steps = arguments["actions"].as_array().filter(|steps| !steps.is_empty());
+                let steps = steps.ok_or("actions must be a list of at least one action.")?;
+                let steps = steps.iter().map(|step| to_screen(step, frame)).collect::<Result<Vec<_>, _>>()?;
+                let image = arguments["screenshot"].as_bool().unwrap_or(true);
+                let report = self.computer("act", &json!({ "actions": steps, "look": { "image": image } }))?;
+                if image {
+                    self.frame = Frame::from_report(&report);
+                }
+                Ok(result(&report, self.frame.or(Some(frame)), None))
+            }
+            "zoom" => {
+                let frame = self.frame()?;
+                let corners: Vec<f64> =
+                    arguments["region"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+                let [from_x, from_y, to_x, to_y] = corners[..] else {
+                    return Err("region must be [x0, y0, x1, y1].".into());
+                };
+                let (left, top) = frame.to_screen((from_x.min(to_x), from_y.min(to_y)));
+                let (right, bottom) = frame.to_screen((from_x.max(to_x), from_y.max(to_y)));
+                let look = json!({ "region": [left, top, right - left, bottom - top], "max": [1600, 1600] });
+                let report = self.computer("observe", &look)?;
+                Ok(result(&report, Some(frame), Some("A closer look; keep using the full screenshot's pixels.")))
+            }
+            _ => Err(format!("Unknown tool {name}.")),
+        }
+    }
+}
+
+/// An action with its points converted from image pixels to the screen.
+fn to_screen(step: &Value, frame: Frame) -> Result<Value, String> {
+    let object = step.as_object().filter(|object| object.len() == 1).ok_or("Each action is an object with one key.")?;
+    let (kind, body) = object.iter().next().expect("one entry");
+    let mut body = body.clone();
+    let point = |x_pos: &Value, y_pos: &Value| -> Result<(f64, f64), String> {
+        let x_pos = x_pos.as_f64().ok_or("x must be a number")?;
+        let y_pos = y_pos.as_f64().ok_or("y must be a number")?;
+        Ok(frame.to_screen((x_pos, y_pos)))
+    };
+    match kind.as_str() {
+        "click" | "double_click" | "move" | "scroll" => {
+            let (x_pos, y_pos) = point(&body["x"], &body["y"])?;
+            body["x"] = json!(x_pos);
+            body["y"] = json!(y_pos);
+        }
+        "drag" => {
+            for end in ["from", "to"] {
+                let (x_pos, y_pos) = point(&body[end][0], &body[end][1])?;
+                body[end] = json!([x_pos, y_pos]);
+            }
+        }
+        _ => {}
+    }
+    Ok(json!({ kind.as_str(): body }))
+}
+
+/// The tool result: the picture, if any, and what to know about the windows.
+fn result(report: &Value, frame: Option<Frame>, note: Option<&str>) -> Value {
+    let mut lines = Vec::new();
+    if let (Some(ran), Some(total)) = (report["ran"].as_u64(), report["of"].as_u64()) {
+        let mut line = format!("Ran {ran} of {total} actions.");
+        if let Some(stopped) = report["stopped"].as_str() {
+            line.push_str(&format!(" Stopped: {stopped}."));
+        }
+        if let Some(unsettled) = report["unsettled"].as_u64() {
+            line.push_str(&format!(" The screen was still changing after {unsettled} of them."));
+        }
+        lines.push(line);
+    }
+    if let Some(note) = note {
+        lines.push(note.into());
+    }
+    let image = &report["image"];
+    if let (Some(width), Some(height)) = (image["width"].as_u64(), image["height"].as_u64()) {
+        lines.push(format!("Screenshot {width}x{height}."));
+    }
+    let to_image = |point: (f64, f64)| frame.map_or(point, |frame| frame.to_image(point));
+    lines.push("Windows (positions in screenshot pixels):".into());
+    for window in report["windows"].as_array().into_iter().flatten() {
+        let mut line = format!(
+            "  {} {} {:?}",
+            window["id"],
+            window["app"].as_str().unwrap_or_default(),
+            window["title"].as_str().unwrap_or_default()
+        );
+        if window["focused"].as_bool() == Some(true) {
+            line.push_str(" focused");
+        }
+        match window["rect"].as_array().map(|rect| rect.iter().filter_map(Value::as_f64).collect::<Vec<_>>()) {
+            Some(rect) if rect.len() == 4 => {
+                let (left, top) = to_image((rect[0], rect[1]));
+                let scale = frame.map_or(1.0, |frame| frame.scale);
+                line.push_str(&format!(" at {left:.0},{top:.0} size {:.0}x{:.0}", rect[2] * scale, rect[3] * scale));
+            }
+            _ => line.push_str(" (not on screen)"),
+        }
+        lines.push(line);
+    }
+    if let (Some(x_pos), Some(y_pos)) = (report["pointer"][0].as_f64(), report["pointer"][1].as_f64()) {
+        let (x_pos, y_pos) = to_image((x_pos, y_pos));
+        lines.push(format!("Pointer at {x_pos:.0},{y_pos:.0}."));
+    }
+    let mut content = Vec::new();
+    if let (Some(data), Some(mime)) = (image["data"].as_str(), image["mime"].as_str()) {
+        content.push(json!({ "type": "image", "data": data, "mimeType": mime }));
+    }
+    content.push(json!({ "type": "text", "text": lines.join("\n") }));
+    json!({ "content": content })
+}
+
+fn initialized(params: &Value) -> Value {
+    let asked = params["protocolVersion"].as_str().unwrap_or_default();
+    let version = PROTOCOLS.iter().find(|version| **version == asked).unwrap_or(&PROTOCOLS[0]);
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": "tileception-computer", "version": env!("CARGO_PKG_VERSION") },
+        "instructions": INSTRUCTIONS,
+    })
+}
+
+impl Server {
+    /// The answer to one request, or `None` for a notification.
+    fn answer(&mut self, message: &Value) -> Option<Value> {
+        let request_id = message.get("id")?.clone();
+        let method = message["method"].as_str().unwrap_or_default();
+        let params = &message["params"];
+        let result = match method {
+            "initialize" => Ok(initialized(params)),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/call" => match params["name"].as_str() {
+                Some(name) => Ok(self.call(name, &params["arguments"]).unwrap_or_else(
+                    |error| json!({ "content": [{ "type": "text", "text": error }], "isError": true }),
+                )),
+                None => Err((INVALID_PARAMS, "The call names no tool.".to_string())),
+            },
+            _ => Err((METHOD_NOT_FOUND, format!("Method not found: {method}"))),
+        };
+        Some(match result {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": request_id, "result": result }),
+            Err((code, message)) => {
+                json!({ "jsonrpc": "2.0", "id": request_id, "error": { "code": code, "message": message } })
+            }
+        })
+    }
+}
+
+/// `tileception computer-mcp`: serves until the agent closes stdin. Calls
+/// go one at a time, in order, as actions on one screen must.
+pub fn run(args: &[String]) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err("usage: tileception computer-mcp (set TILECEPTION_SOCKET to choose the instance)".into());
+    }
+    let mut server = Server { frame: None, ask: Box::new(ask_compositor) };
+    let stdout = std::io::stdout();
+    for line in std::io::stdin().lock().lines() {
+        let line = line.map_err(|error| error.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let answer = match serde_json::from_str::<Value>(&line) {
+            Ok(message) => server.answer(&message),
+            Err(error) => {
+                Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": error.to_string() } }))
+            }
+        };
+        if let Some(answer) = answer {
+            let mut out = stdout.lock();
+            writeln!(out, "{answer}").and_then(|()| out.flush()).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test assertions should fail immediately on unexpected errors")]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use super::*;
+
+    /// A server whose compositor answers from a list and remembers what it was asked.
+    fn server(replies: Vec<Value>) -> (Server, Rc<RefCell<Vec<Vec<String>>>>) {
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let log = asked.clone();
+        let mut replies = replies.into_iter();
+        let ask = move |words: &[String]| {
+            log.borrow_mut().push(words.to_vec());
+            replies.next().map(|reply| reply.to_string()).ok_or_else(|| "no reply".to_string())
+        };
+        (Server { frame: None, ask: Box::new(ask) }, asked)
+    }
+
+    fn report(scale: f64) -> Value {
+        json!({
+            "screen": { "width": 2560, "height": 1600 }, "image_scale": scale, "image_origin": [0, 0],
+            "pointer": [100, 200],
+            "windows": [{ "id": 3, "app": "foot", "title": "~", "focused": true, "rect": [0, 0, 1280, 1600] },
+                        { "id": 4, "app": "firefox", "title": "Docs", "focused": false }],
+            "image": { "width": 1280, "height": 800, "mime": "image/png", "data": "AAAA" },
+        })
+    }
+
+    #[test]
+    fn actions_are_converted_from_screenshot_pixels() {
+        let (mut server, asked) =
+            server(vec![report(0.5), json!({ "ran": 2, "of": 2, "image_scale": 0.5, "image_origin": [0, 0] })]);
+        server.call("observe", &json!({})).unwrap();
+        let actions =
+            json!({ "actions": [{ "click": { "x": 100, "y": 50 } }, { "drag": { "from": [0, 0], "to": [10, 20] } }] });
+        server.call("act", &actions).unwrap();
+        let sent: Value = serde_json::from_str(&asked.borrow()[1][2]).unwrap();
+        assert_eq!(sent["actions"][0]["click"], json!({ "x": 200.0, "y": 100.0 }));
+        assert_eq!(sent["actions"][1]["drag"]["to"], json!([20.0, 40.0]));
+    }
+
+    #[test]
+    fn acting_first_asks_for_the_scale_without_a_picture() {
+        let (mut server, asked) = server(vec![report(0.5), json!({ "ran": 1, "of": 1 })]);
+        server.call("act", &json!({ "actions": [{ "key": "Return" }], "screenshot": false })).unwrap();
+        let first: Value = serde_json::from_str(&asked.borrow()[0][2]).unwrap();
+        assert_eq!(first, json!({ "image": false }));
+    }
+
+    #[test]
+    fn a_result_has_the_picture_and_the_windows_in_its_pixels() {
+        let result = result(&report(0.5), Some(Frame { scale: 0.5, origin: (0.0, 0.0) }), None);
+        assert_eq!(result["content"][0]["type"], "image");
+        let text = result["content"][1]["text"].as_str().unwrap();
+        assert!(text.contains("3 foot \"~\" focused at 0,0 size 640x800"), "{text}");
+        assert!(text.contains("4 firefox \"Docs\" (not on screen)"), "{text}");
+        assert!(text.contains("Pointer at 50,100."), "{text}");
+    }
+
+    #[test]
+    fn an_early_stop_is_reported() {
+        let report = json!({ "ran": 2, "of": 4, "stopped": "a window opened after action 2", "unsettled": 1 });
+        let text = result(&report, None, None)["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(text.starts_with("Ran 2 of 4 actions. Stopped: a window opened after action 2."), "{text}");
+        assert!(text.contains("still changing after 1"), "{text}");
+    }
+
+    #[test]
+    fn zoom_asks_for_the_region_on_screen() {
+        let (mut server, asked) = server(vec![report(0.5), report(1.0)]);
+        server.call("observe", &json!({})).unwrap();
+        server.call("zoom", &json!({ "region": [10, 20, 110, 70] })).unwrap();
+        let look: Value = serde_json::from_str(&asked.borrow()[1][2]).unwrap();
+        assert_eq!(look["region"], json!([20.0, 40.0, 200.0, 100.0]));
+    }
+
+    #[test]
+    fn it_speaks_mcp() {
+        let (mut server, _) = server(vec![]);
+        let init = server.answer(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } })).unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        let list = server.answer(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
+        let names: Vec<&str> =
+            list["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert_eq!(names, ["observe", "act", "zoom"]);
+        assert!(server.answer(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_none());
+        let failed = server
+            .answer(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "observe" } }))
+            .unwrap();
+        assert_eq!(failed["result"]["isError"], true);
+    }
+}
