@@ -30,11 +30,15 @@ delegate_keyboard_shortcuts_inhibit!(Tileception);
 
 impl Tileception {
     /// Whether keys go to the focused window without Tileception's shortcuts:
-    /// it holds an active inhibitor and none of Tileception's own panels has
-    /// the keyboard. The lock screen is handled before this is asked.
+    /// it holds an active inhibitor, or it is an X11 game that grabbed the
+    /// keyboard, and none of Tileception's own panels has the
+    /// keyboard. The lock screen is handled before this is asked.
     pub(crate) fn shortcuts_inhibited(&self) -> bool {
         if self.panel_has_keys() {
             return false;
+        }
+        if self.x11_grab_has_keys() {
+            return true;
         }
         let Some(focus) = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus()) else {
             return false;
@@ -44,7 +48,9 @@ impl Tileception {
         })
     }
 
-    /// Whether one of Tileception's own panels has the keyboard.
+    /// Whether one of Tileception's own panels has the keyboard. The
+    /// notification panel stays open while a window is used beside it, and
+    /// has the keyboard only until a click outside it.
     pub(crate) fn panel_has_keys(&self) -> bool {
         self.launcher.open
             || self.power_menu.is_some()
@@ -52,7 +58,7 @@ impl Tileception {
             || self.password_prompt.is_some()
             || self.colour_pick.is_some()
             || self.shot.is_some()
-            || self.notifications.open
+            || self.notifications_keyboard()
             || self.network.zoom.open
             || self.duck.typing()
             || (self.doctor.open && self.doctor.focused)

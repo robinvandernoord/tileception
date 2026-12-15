@@ -121,6 +121,9 @@ pub struct Tileception {
     pub relative_pointer_state: smithay::wayland::relative_pointer::RelativePointerManagerState,
     pub pointer_gestures_state: smithay::wayland::pointer_gestures::PointerGesturesState,
     pub xwayland_shell_state: XWaylandShellState,
+    pub xwayland_keyboard_grab_state: smithay::wayland::xwayland_keyboard_grab::XWaylandKeyboardGrabState,
+    /// The keyboard grab an X11 program holds, if any.
+    pub x11_keyboard_grab: Option<crate::x11_keyboard_grab::X11KeyboardGrab>,
     pub xwm: Option<X11Wm>,
     pub xdisplay: Option<u32>,
     /// X11 menus and tooltips, which place themselves, topmost last.
@@ -192,7 +195,7 @@ pub struct Tileception {
     pub keyboards: Vec<smithay::reexports::input::Device>,
     /// A modifier pressed on its own, which fires its tap binding if it is
     /// let go before anything else happens.
-    pub tap_armed: Option<crate::config::Mods>,
+    pub tap_armed: Option<(crate::config::Mods, crate::input::TapFor)>,
     pub tap_fired: Vec<crate::commands::Command>,
     /// Super+D: held to peek, tapped to clear the desk.
     pub desk: crate::desk::Desk,
@@ -401,6 +404,10 @@ impl Tileception {
                 &display_handle,
             ),
             xwayland_shell_state,
+            xwayland_keyboard_grab_state: smithay::wayland::xwayland_keyboard_grab::XWaylandKeyboardGrabState::new::<
+                Self,
+            >(&display_handle),
+            x11_keyboard_grab: None,
             xwm: None,
             xdisplay: None,
             x11_overlays: Vec::new(),
