@@ -1879,6 +1879,9 @@ impl Tileception {
             );
         }
         for (index, (button, rect)) in card.buttons.iter().zip(&laid.buttons).enumerate() {
+            if button.hover && !laid.rect.contains(pointer) && focused != Some(index) {
+                continue;
+            }
             let usable = card.enabled && button.enabled && button.action.is_some();
             let look = button_look(button.primary, button.warning, Look::Quiet);
             let drawn = match button.icon.as_deref().and_then(glyph::named) {

@@ -314,7 +314,7 @@ symbols: `folder`, `file`, `globe`, `terminal`, `copy`, `home`, `search`,
 `bluetooth`, `headphones`, `headset`, `speaker`, `mouse`, `keyboard`,
 `gamepad`, `phone`, `laptop`, `monitor`, `camera`, `bell`, `lock`, `clock`,
 `play`, `pause`, `stop`, `next`, `previous`, `plus`, `minus`, `check` and
-`close`, `alert`, `restart`, `update`, `calendar`, `wifi`, `wifi-0` to
+`close`, `alert`, `restart`, `update`, `at`, `chat` (the Wizard's), `message`, `external`, `calendar`, `wifi`, `wifi-0` to
 `wifi-3` (signal strength, drawn over a dimmed `wifi`) and `ethernet`. Panel
 blocks, cards, bar chips and lock screen readings only draw `glyph:` icons.
 
@@ -518,7 +518,9 @@ everything the user should be able to use.
   - `title_action`, run when the title is clicked;
   - `buttons`, right of the title. Each has a `title`, `icon`, `primary`
     (filled with the accent, for the main button), `enabled` and `action`,
-    and shows its `glyph:` icon, or its title without one;
+    and shows its `glyph:` icon, or its title without one. With `hover`, a
+    button shows only while the pointer is over the card or the keyboard is
+    on it;
   - `stepper` (`value`, `minus`, `plus` actions) and `switch`, after the
     buttons;
   - `choices`: rows with a `title` and `options`, each with `title`,

@@ -321,6 +321,9 @@ pub struct Button {
     pub primary: bool,
     /// Something to think twice about, drawn in the warning colour.
     pub warning: bool,
+    /// On a card, shown only while the pointer is over the card or the
+    /// keyboard is on the button, so a list of cards stays calm.
+    pub hover: bool,
     pub enabled: bool,
     pub action: Option<ActionKind>,
 }
