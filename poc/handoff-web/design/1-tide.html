@@ -1,0 +1,1216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tileception web</title>
+<meta name="description" content="Use your Tileception machine from this device.">
+<meta name="color-scheme" content="dark light">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mono&family=Noto+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Tide tokens. A host theme overrides these on :root. */
+:root {
+  --background: #1c1f24;
+  --surface: #24272e;
+  --surface-raised: #2e323a;
+  --border: #343842;
+  --text: #e8eaee;
+  --muted: #8b919c;
+  --accent: #2bd4a7;
+  --accent-end: #5c8ff2;
+  --on-accent: #0d1117;
+  --danger: #f0646a;
+  --warning: #f2b04c;
+  --guest: #a78bfa;
+  --radius: 6px;
+  --popup-radius: 10px;
+  --glow: 18px;
+
+  /* Derived treatments, all computed from the tokens above. */
+  --line: linear-gradient(90deg, var(--accent), var(--accent-end));
+  --row-selected: linear-gradient(90deg,
+    color-mix(in srgb, var(--accent) 18%, transparent),
+    color-mix(in srgb, var(--accent) 4%, transparent));
+  --focus-ring: 0 0 0 1px var(--accent),
+    0 0 var(--glow) color-mix(in srgb, var(--accent) 27%, transparent);
+  --hover: color-mix(in srgb, var(--text) 6%, transparent);
+
+  /* Type scale: desktop UI sizes, nudged up one step for touch screens. */
+  --fs-small: 12.5px;
+  --fs-body: 14px;
+  --fs-label: 14px;
+  --fs-title: 17px;
+  --fs-display: 24px;
+  --target: 36px;
+
+  color-scheme: dark;
+  font-family: "Noto Sans", system-ui, sans-serif;
+}
+@media (pointer: coarse) {
+  :root { --fs-body: 15px; --fs-label: 15px; --fs-small: 13px; --target: 44px; }
+}
+/* Light palette, only used when Appearance is not following the machine. */
+:root[data-scheme="light"] {
+  --background: #eef0f3;
+  --surface: #ffffff;
+  --surface-raised: #f3f4f7;
+  --border: #d5d9e0;
+  --text: #1c1f24;
+  --muted: #5b626e;
+  --accent: #0c8f6d;
+  --accent-end: #3a6ad6;
+  --on-accent: #ffffff;
+  --danger: #c8363d;
+  --warning: #a8670a;
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; }
+body {
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--background);
+  color: var(--text);
+  font-size: var(--fs-body);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus { outline: none; }
+:focus-visible { box-shadow: var(--focus-ring); }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip: rect(0 0 0 0); white-space: nowrap;
+}
+svg { display: block; flex: none; }
+
+/* Top bar: brand on the left, the gear in the same corner on every view. */
+.bar {
+  position: sticky; top: 0; z-index: 5;
+  display: flex; align-items: center; gap: 8px;
+  height: 52px;
+  padding: 0 max(16px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left));
+  background: var(--background);
+}
+.bar-title { font-weight: 600; font-size: var(--fs-label); margin-right: auto; }
+.icon-btn {
+  display: inline-grid; place-items: center;
+  width: var(--target); height: var(--target);
+  min-width: 36px; min-height: 36px;
+  border: 1px solid transparent; border-radius: var(--radius);
+  background: transparent; color: var(--muted);
+}
+.icon-btn:hover { background: var(--hover); color: var(--text); }
+.icon-btn[aria-expanded="true"] { color: var(--text); }
+.back-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: var(--target); padding: 0 10px 0 6px;
+  border: 1px solid transparent; border-radius: var(--radius);
+  background: transparent; color: var(--text); font-weight: 500;
+}
+.back-btn:hover { background: var(--hover); }
+
+/* Views */
+.view { padding: 0 16px 48px; }
+.view[hidden] { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .view.enter-forward { animation: enter-forward 220ms cubic-bezier(.2,.7,.2,1); }
+  .view.enter-back { animation: enter-back 220ms cubic-bezier(.2,.7,.2,1); }
+  .pane.enter-forward { animation: enter-forward 200ms cubic-bezier(.2,.7,.2,1); }
+  .pane.enter-back { animation: enter-back 200ms cubic-bezier(.2,.7,.2,1); }
+}
+@keyframes enter-forward { from { opacity: 0; transform: translateX(28px); } }
+@keyframes enter-back { from { opacity: 0; transform: translateX(-28px); } }
+
+/* ---------- Home: one card on graphite, like the lock screen ---------- */
+#home {
+  display: grid; place-items: start center;
+  padding-top: clamp(8px, 8vh, 96px);
+}
+.card {
+  position: relative;
+  width: 100%; max-width: 420px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--popup-radius);
+  overflow: hidden;
+}
+/* The one memorable thing: the Tide line, like a focused window's border. */
+.tide {
+  position: absolute; left: 0; right: 0; top: 0; height: 2px;
+  background: var(--line);
+  box-shadow: 0 0 var(--glow) color-mix(in srgb, var(--accent) 45%, transparent);
+  transform-origin: left center;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tide { animation: draw 900ms 120ms cubic-bezier(.6,0,.2,1) both; }
+  .card[data-state="connecting"] .tide {
+    animation: travel 1.4s linear infinite;
+    background: linear-gradient(90deg, transparent, var(--accent) 30%, var(--accent-end) 60%, transparent) 0 0 / 50% 100% no-repeat,
+                color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+}
+@keyframes draw { from { transform: scaleX(0); opacity: .2; } }
+@keyframes travel { from { background-position: -100% 0, 0 0; } to { background-position: 200% 0, 0 0; } }
+.card[data-state="error"] .tide {
+  background: var(--danger);
+  box-shadow: 0 0 var(--glow) color-mix(in srgb, var(--danger) 40%, transparent);
+}
+
+.card-head { padding: 28px 24px 4px; }
+.mark { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.mark svg { color: var(--accent); }
+h1 { margin: 0; font-size: var(--fs-display); font-weight: 600; letter-spacing: -0.01em; line-height: 1.2; }
+.lede { margin: 6px 0 0; color: var(--muted); max-width: 60ch; }
+
+.section { padding: 20px 24px 0; }
+.section:last-child { padding-bottom: 24px; }
+h2 {
+  margin: 0 0 8px; font-size: var(--fs-label); font-weight: 600;
+}
+.rule { height: 1px; background: var(--border); margin: 20px 24px 0; }
+
+/* Machine rows: list rows, selected row gets the Tide gradient */
+.machines { list-style: none; margin: 0 -8px; padding: 0; }
+.machine {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  min-height: 52px; padding: 8px;
+  border: 0; border-radius: var(--radius);
+  background: transparent; text-align: left;
+}
+.machine:hover { background: var(--hover); }
+.machine[aria-current="true"] { background: var(--row-selected); }
+.machine:disabled { cursor: default; }
+.machine .glyph {
+  display: grid; place-items: center; width: 34px; height: 34px;
+  border-radius: var(--radius); background: var(--surface-raised); color: var(--muted);
+}
+.machine[aria-current="true"] .glyph { color: var(--accent); }
+.machine .who { flex: 1; min-width: 0; }
+.machine .name { display: block; font-weight: 500; }
+.machine .addr {
+  display: block; color: var(--muted); font-size: var(--fs-small);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.machine .when { color: var(--muted); font-size: var(--fs-small); white-space: nowrap; }
+.machine .busy { display: none; color: var(--accent); font-size: var(--fs-small); white-space: nowrap; }
+.machine[data-busy] .when { display: none; }
+.machine[data-busy] .busy { display: inline; }
+
+/* Fields */
+.field { display: grid; gap: 6px; margin-bottom: 12px; }
+label, .label { font-weight: 500; font-size: var(--fs-label); }
+.input {
+  width: 100%; min-height: max(var(--target), 40px); padding: 8px 10px;
+  background: var(--background); border: 1px solid var(--border);
+  border-radius: var(--radius); font-size: max(16px, var(--fs-body));
+}
+@media (pointer: fine) { .input { font-size: var(--fs-body); } }
+.input::placeholder { color: color-mix(in srgb, var(--muted) 80%, transparent); }
+.input:hover { border-color: color-mix(in srgb, var(--muted) 50%, var(--border)); }
+.input:focus-visible, .input:focus { border-color: var(--accent); box-shadow: var(--focus-ring); }
+.input[aria-invalid="true"] { border-color: var(--danger); }
+.secret { position: relative; }
+.secret .input { padding-right: 48px; }
+.secret .icon-btn { position: absolute; right: 2px; top: 50%; transform: translateY(-50%); }
+
+.hint {
+  display: flex; gap: 10px; margin: 4px 0 16px;
+  color: var(--muted); font-size: var(--fs-small); max-width: 60ch;
+}
+.hint svg { margin-top: 2px; color: var(--muted); }
+
+/* Buttons: one painter, several looks */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: max(var(--target), 40px); padding: 0 16px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface-raised); font-weight: 500;
+}
+.btn:hover { background: color-mix(in srgb, var(--surface-raised) 85%, var(--text)); }
+.btn.primary {
+  /* halo style */
+  width: 100%;
+  border-color: var(--accent); color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  box-shadow: 0 0 var(--glow) color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.btn.primary:hover { background: color-mix(in srgb, var(--accent) 20%, var(--surface)); }
+.btn.primary:focus-visible { box-shadow: var(--focus-ring); }
+.btn.quiet { background: transparent; border-color: transparent; color: var(--muted); }
+.btn.quiet:hover { background: var(--hover); color: var(--text); }
+.btn.warning { color: var(--danger); }
+.btn:disabled, .btn[aria-disabled="true"] {
+  cursor: not-allowed; color: var(--muted); background: transparent;
+  border-color: var(--border); box-shadow: none; opacity: .7;
+}
+.spinner {
+  width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid color-mix(in srgb, currentColor 30%, transparent);
+  border-top-color: currentColor; display: none;
+}
+@media (prefers-reduced-motion: no-preference) { .spinner { animation: spin .8s linear infinite; } }
+@keyframes spin { to { transform: rotate(360deg); } }
+.btn[data-busy] .spinner { display: inline-block; }
+
+/* Error, drawn like a toast: a stripe on the left */
+.notice {
+  position: relative; display: flex; gap: 10px; align-items: flex-start;
+  margin: 16px 0 0; padding: 10px 12px 10px 14px;
+  background: var(--surface-raised); border-radius: var(--radius);
+  font-size: var(--fs-small); max-width: 60ch;
+}
+.notice::before {
+  content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 2px;
+  border-radius: 2px; background: var(--danger);
+}
+.notice svg { color: var(--danger); margin-top: 2px; }
+.notice[hidden] { display: none; }
+.notice p { margin: 0; }
+
+/* ---------- Settings ---------- */
+#settings { padding-top: 8px; }
+.settings {
+  max-width: 920px; margin: 0 auto;
+  display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 32px;
+}
+.cats { list-style: none; margin: 0; padding: 0; position: sticky; top: 60px; align-self: start; }
+.cat {
+  position: relative;
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  min-height: var(--target); padding: 0 10px; margin-bottom: 2px;
+  border: 0; border-radius: var(--radius); background: transparent;
+  color: var(--muted); text-align: left; font-weight: 500;
+}
+.cat:hover { background: var(--hover); color: var(--text); }
+.cat[aria-current="page"] { background: var(--row-selected); color: var(--text); }
+.cat[aria-current="page"] svg { color: var(--accent); }
+.cat .chev { display: none; margin-left: auto; color: var(--muted); }
+
+.pane { min-width: 0; max-width: 620px; }
+.pane[hidden] { display: none; }
+.pane h2 { font-size: var(--fs-title); margin: 4px 0 4px; }
+.pane > .lede { margin: 0 0 16px; }
+
+.group {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--popup-radius); margin-bottom: 16px;
+}
+.row {
+  display: flex; align-items: center; gap: 16px;
+  min-height: 56px; padding: 12px 16px;
+}
+.row + .row { border-top: 1px solid var(--border); }
+.row .text { flex: 1; min-width: 0; }
+.row .label { display: block; }
+.row .help { display: block; margin-top: 2px; color: var(--muted); font-size: var(--fs-small); max-width: 62ch; }
+.row.stack { flex-direction: column; align-items: stretch; gap: 10px; }
+
+/* Switch */
+.switch {
+  position: relative; flex: none;
+  width: 40px; height: 24px; padding: 0;
+  border: 1px solid var(--border); border-radius: 12px;
+  background: var(--surface-raised);
+}
+@media (pointer: coarse) { .switch { width: 48px; height: 28px; border-radius: 14px; } }
+.switch::after {
+  content: ""; position: absolute; top: 3px; left: 3px;
+  width: 16px; height: 16px; border-radius: 50%; background: var(--muted);
+}
+@media (pointer: coarse) { .switch::after { width: 20px; height: 20px; } }
+.switch[aria-checked="true"] {
+  border-color: transparent; background: var(--line);
+}
+.switch[aria-checked="true"]::after { background: var(--on-accent); transform: translateX(16px); }
+@media (pointer: coarse) { .switch[aria-checked="true"]::after { transform: translateX(20px); } }
+@media (prefers-reduced-motion: no-preference) {
+  .switch::after { transition: transform 160ms ease, background-color 160ms ease; }
+}
+/* Bigger hit area on touch without a bigger switch */
+@media (pointer: coarse) { .switch::before { content: ""; position: absolute; inset: -8px; } }
+
+/* Segmented choice */
+.seg {
+  display: flex; flex-wrap: wrap; gap: 2px; padding: 2px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--background); margin: 0; min-width: 0;
+}
+.seg legend { padding: 0; }
+.seg label {
+  flex: 1 1 auto; position: relative;
+  display: grid; place-items: center; text-align: center;
+  min-height: calc(var(--target) - 6px); padding: 4px 12px;
+  border-radius: calc(var(--radius) - 2px);
+  color: var(--muted); font-weight: 500; cursor: pointer;
+}
+@media (pointer: coarse) { .seg label { min-height: 42px; } }
+.seg label:hover { color: var(--text); }
+.seg input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.seg label:has(input:checked) { background: var(--surface-raised); color: var(--text); }
+.seg label:has(input:checked)::after {
+  content: ""; position: absolute; left: 10px; right: 10px; bottom: 3px; height: 2px;
+  border-radius: 1px; background: var(--line);
+}
+.seg label:has(input:focus-visible) { box-shadow: var(--focus-ring); }
+
+.reveal[hidden] { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .reveal:not([hidden]) { animation: grow 180ms ease-out; }
+}
+@keyframes grow { from { opacity: 0; transform: translateY(-4px); } }
+
+.mrow .glyph {
+  display: grid; place-items: center; width: 34px; height: 34px; flex: none;
+  border-radius: var(--radius); background: var(--surface-raised); color: var(--muted);
+}
+.mrow .addr { display: block; color: var(--muted); font-size: var(--fs-small); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.empty { padding: 16px; color: var(--muted); }
+
+.actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 16px; }
+.actions .btn { flex: 1 1 150px; }
+.note {
+  display: flex; gap: 8px; align-items: center;
+  padding: 12px 16px; border-top: 1px solid var(--border);
+  color: var(--muted); font-size: var(--fs-small);
+}
+
+/* Toast */
+.toast {
+  position: fixed; left: 50%; bottom: max(16px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  display: flex; align-items: center; gap: 12px;
+  width: max-content; max-width: calc(100vw - 32px);
+  padding: 8px 8px 8px 16px;
+  background: var(--surface-raised); border: 1px solid var(--border);
+  border-radius: var(--popup-radius); overflow: hidden;
+  box-shadow: 0 8px 24px rgba(0,0,0,.35); z-index: 10;
+}
+.toast::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: linear-gradient(180deg, var(--accent), var(--accent-end)); }
+.toast[hidden] { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .toast:not([hidden]) { animation: toast-in 180ms ease-out; }
+}
+@keyframes toast-in { from { opacity: 0; transform: translate(-50%, 8px); } }
+
+
+/* ---------- Connected: the machine's windows fill the screen ---------- */
+body.on-desk { overflow: hidden; }
+body.on-desk .bar { display: none; }
+.desk {
+  position: fixed; inset: 0;
+  display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 8px;
+  padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
+           max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+  background: var(--background);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .desk.enter-forward { animation: desk-in 260ms ease-out; }
+}
+@keyframes desk-in { from { opacity: 0; } }
+.win {
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  background: var(--surface);
+  border: 1px solid var(--guest); border-radius: var(--radius);
+  overflow: hidden;
+}
+.win.focused { box-shadow: 0 0 var(--glow) color-mix(in srgb, var(--guest) 28%, transparent); }
+.win-title {
+  display: flex; align-items: center; gap: 8px; flex: none;
+  height: 28px; padding: 0 8px 0 10px;
+  background: var(--surface-raised); border-bottom: 1px solid var(--border);
+  font-size: 12px; color: var(--muted); white-space: nowrap;
+}
+.win.focused .win-title { color: var(--text); }
+.win-title .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.win-title svg { color: var(--muted); }
+.term {
+  flex: 1; min-height: 0; margin: 0; padding: 10px 12px; overflow: hidden;
+  background: color-mix(in srgb, var(--background) 75%, #000);
+  font: 12.5px/1.6 "Noto Sans Mono", ui-monospace, monospace; color: var(--text);
+  white-space: pre;
+}
+.term .p { color: var(--accent); }
+.term .d { color: var(--accent-end); }
+.term .o { color: var(--muted); }
+.term .w { color: var(--warning); }
+.term .caret { display: inline-block; width: .6em; height: 1.1em; vertical-align: -0.2em; background: var(--text); }
+.files { flex: 1; min-height: 0; display: grid; grid-template-columns: 150px minmax(0, 1fr); }
+.files-side { padding: 8px 6px; border-right: 1px solid var(--border); font-size: 12.5px; }
+.files-side div { padding: 5px 8px; border-radius: var(--radius); color: var(--muted); }
+.files-side .sel { background: var(--row-selected); color: var(--text); }
+.files-main { min-width: 0; display: flex; flex-direction: column; }
+.crumbs { padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.icons {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 6px;
+  padding: 10px; align-content: start; overflow: hidden;
+}
+.ico { display: grid; justify-items: center; gap: 4px; padding: 8px 4px; border-radius: var(--radius); font-size: 12px; text-align: center; }
+.ico svg { color: var(--accent-end); }
+.ico.file svg { color: var(--muted); }
+.ico.sel { background: var(--row-selected); }
+@media (max-width: 640px) {
+  .desk { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 0.9fr) minmax(0, 1fr); }
+  .files { grid-template-columns: minmax(0, 1fr); }
+  .files-side { display: none; }
+}
+
+/* The handle: the one control the client keeps over the windows */
+.handle {
+  position: fixed; z-index: 8;
+  right: max(12px, env(safe-area-inset-right)); bottom: max(12px, env(safe-area-inset-bottom));
+  display: grid; place-items: center; width: 44px; height: 44px; padding: 0;
+  border: 1px solid var(--border); border-radius: var(--popup-radius);
+  background: color-mix(in srgb, var(--surface) 85%, transparent);
+  color: var(--text); opacity: .4; overflow: hidden;
+}
+.handle::before {
+  content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px; background: var(--line);
+}
+.handle:hover, .handle:focus-visible, .handle[aria-expanded="true"] { opacity: 1; }
+.handle:focus-visible { box-shadow: var(--focus-ring); }
+@media (prefers-reduced-motion: no-preference) { .handle { transition: opacity 160ms ease; } }
+
+.quick {
+  position: fixed; z-index: 9;
+  right: max(12px, env(safe-area-inset-right));
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 52px);
+  width: min(280px, calc(100vw - 24px)); padding: 6px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--popup-radius); overflow: hidden;
+  box-shadow: 0 12px 32px rgba(0,0,0,.4);
+  transform-origin: bottom right;
+}
+.quick::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px; background: var(--line); }
+@media (prefers-reduced-motion: no-preference) {
+  .quick:not([hidden]) { animation: pop 150ms cubic-bezier(.2,.7,.2,1); }
+}
+@keyframes pop { from { opacity: 0; transform: scale(.96); } }
+.status {
+  display: flex; align-items: center; gap: 8px; margin: 0;
+  padding: 10px 10px 8px; font-size: var(--fs-small); color: var(--muted);
+}
+.status strong { color: var(--text); font-weight: 600; }
+.dot {
+  width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 60%, transparent);
+}
+.qa {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  min-height: 44px; padding: 0 10px;
+  border: 0; border-radius: var(--radius); background: transparent;
+  text-align: left; font-weight: 500;
+}
+.qa:hover { background: var(--hover); }
+.qa svg { color: var(--muted); }
+.qa .end { margin-left: auto; }
+.qa.danger, .qa.danger svg { color: var(--danger); }
+.sep { height: 1px; margin: 6px 4px; background: var(--border); }
+body.on-desk .toast { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 56px); }
+
+/* Narrow: Settings is a list that drills down. */
+@media (max-width: 760px) {
+  .settings { display: block; }
+  .settings[data-depth="list"] .pane { display: none; }
+  .settings[data-depth="detail"] .cats { display: none; }
+  .cats { position: static; background: var(--surface); border: 1px solid var(--border); border-radius: var(--popup-radius); overflow: hidden; }
+  .cat { min-height: 52px; padding: 0 16px; margin: 0; border-radius: 0; color: var(--text); }
+  .cat + .cat, .cats li + li .cat { border-top: 1px solid var(--border); }
+  .cat[aria-current="page"] { background: transparent; }
+  .cat[aria-current="page"] svg { color: inherit; }
+  .cat svg:first-child { color: var(--muted); }
+  .cat .chev { display: block; }
+  .cat:focus-visible { box-shadow: inset 0 0 0 1px var(--accent), inset 0 0 var(--glow) color-mix(in srgb, var(--accent) 20%, transparent); }
+  .row { padding: 12px 14px; }
+}
+@media (max-width: 480px) {
+  .view { padding-left: 12px; padding-right: 12px; }
+  #home { padding-top: 4px; }
+  .card-head { padding: 24px 18px 4px; }
+  .section { padding: 18px 18px 0; }
+  .section:last-child { padding-bottom: 20px; }
+  .rule { margin: 18px 18px 0; }
+  .machine .when { display: none; }
+  .machine[data-busy] .busy { display: inline; }
+}
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-gear" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></g></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-desktop" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M9 20h6M12 16v4" stroke-linecap="round"/></g></symbol>
+    <symbol id="i-laptop" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="5" y="5" width="14" height="10" rx="1.5"/><path d="M2.5 19h19l-2-4h-15z"/></g></symbol>
+    <symbol id="i-video" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="1.5"/><path d="M16 10l5-3v10l-5-3z"/></g></symbol>
+    <symbol id="i-input" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="19" height="12" rx="1.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></g></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="1.5"/><rect x="9" y="2.5" width="6" height="3.5" rx="1"/></g></symbol>
+    <symbol id="i-paint" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17A8.5 8.5 0 0 0 12 3.5z" fill="currentColor" stroke="none"/></g></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 3L5 13h6l-1 8 8-10h-6z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></g></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></g></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5h.01"/></g></symbol>
+    <symbol id="i-tiles" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="3" y="3" width="10" height="18" rx="2"/><rect x="15" y="3" width="6" height="8" rx="2"/><rect x="15" y="13" width="6" height="8" rx="2"/></g></symbol>
+    <symbol id="i-term" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7l5 5-5 5M12 18h7"/></g></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a1.5 1.5 0 0 1 1.5-1.5h4.4l2 2h8.6A1.5 1.5 0 0 1 21 9v8.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" fill="currentColor" fill-opacity=".22" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 15h6"/></g></symbol>
+    <symbol id="i-full" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 3v8"/><path d="M7 6.3a7.5 7.5 0 1 0 10 0"/></g></symbol>
+  </defs>
+</svg>
+
+<header class="bar">
+  <button class="back-btn" id="back" type="button" hidden>
+    <svg width="20" height="20" aria-hidden="true"><use href="#i-back"/></svg>
+    <span id="back-label">Back</span>
+  </button>
+  <span class="bar-title" id="bar-title"></span>
+  <button class="icon-btn" id="gear" type="button" aria-label="Settings" aria-controls="settings" aria-expanded="false">
+    <svg width="20" height="20" aria-hidden="true"><use href="#i-gear"/></svg>
+  </button>
+</header>
+
+<main>
+<!-- ================= Home ================= -->
+<section class="view" id="home" aria-labelledby="home-title">
+  <div class="card" id="card" data-state="idle">
+    <div class="tide" aria-hidden="true"></div>
+
+    <div class="card-head">
+      <div class="mark">
+        <svg width="26" height="26" aria-hidden="true"><use href="#i-tiles"/></svg>
+      </div>
+      <h1 id="home-title">Tileception</h1>
+      <p class="lede">Use your Tileception machine from this device.</p>
+      <div class="notice" id="error" role="alert" hidden>
+        <svg width="16" height="16" aria-hidden="true"><use href="#i-alert"/></svg>
+        <p id="error-text"></p>
+      </div>
+    </div>
+
+    <div class="section">
+      <h2 id="machines-title">Your machines</h2>
+      <ul class="machines" id="home-machines" aria-labelledby="machines-title"></ul>
+    </div>
+
+    <div class="rule" role="presentation"></div>
+
+    <form class="section" id="add" novalidate>
+      <h2>Add a machine</h2>
+      <div class="field">
+        <label for="address">Address</label>
+        <input class="input" id="address" name="address" type="text" inputmode="url"
+               autocomplete="off" autocapitalize="off" spellcheck="false"
+               placeholder="192.168.1.20 or name.local">
+      </div>
+      <div class="field">
+        <label for="passphrase">Passphrase</label>
+        <div class="secret">
+          <input class="input" id="passphrase" name="passphrase" type="password" autocomplete="current-password">
+          <button class="icon-btn" id="reveal" type="button" aria-label="Show passphrase" aria-pressed="false">
+            <svg width="18" height="18" aria-hidden="true"><use href="#i-eye"/></svg>
+          </button>
+        </div>
+      </div>
+      <p class="hint">
+        <svg width="16" height="16" aria-hidden="true"><use href="#i-info"/></svg>
+        <span>Your browser asks once to allow access to devices on your local network. Allow it, or the connection is blocked.</span>
+      </p>
+      <button class="btn primary" id="connect" type="submit">
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="connect-label">Connect</span>
+      </button>
+    </form>
+  </div>
+</section>
+
+<!-- ================= Settings ================= -->
+<section class="view" id="settings" aria-label="Settings" hidden>
+  <div class="settings" id="settings-grid" data-depth="list">
+    <nav aria-label="Settings categories">
+      <ul class="cats" id="cats">
+        <li><button class="cat" type="button" data-pane="machines"><svg width="18" height="18" aria-hidden="true"><use href="#i-desktop"/></svg>Machines<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
+        <li><button class="cat" type="button" data-pane="video"><svg width="18" height="18" aria-hidden="true"><use href="#i-video"/></svg>Video<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
+        <li><button class="cat" type="button" data-pane="input"><svg width="18" height="18" aria-hidden="true"><use href="#i-input"/></svg>Input<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
+        <li><button class="cat" type="button" data-pane="clipboard"><svg width="18" height="18" aria-hidden="true"><use href="#i-clip"/></svg>Clipboard<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
+        <li><button class="cat" type="button" data-pane="appearance"><svg width="18" height="18" aria-hidden="true"><use href="#i-paint"/></svg>Appearance<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
+        <li><button class="cat" type="button" data-pane="actions"><svg width="18" height="18" aria-hidden="true"><use href="#i-bolt"/></svg>Actions<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
+      </ul>
+    </nav>
+
+    <div class="pane" id="pane-machines" data-title="Machines" hidden>
+      <h2>Machines</h2>
+      <p class="lede">Machines this device remembers. Forget one to remove its address and passphrase from this browser.</p>
+      <div class="group" id="settings-machines"></div>
+    </div>
+
+    <div class="pane" id="pane-video" data-title="Video" hidden>
+      <h2>Video</h2>
+      <div class="group">
+        <div class="row stack">
+          <fieldset class="seg" aria-describedby="decoder-help">
+            <legend class="label sr-only">Decoder</legend>
+            <label><input type="radio" name="decoder" value="auto" checked>Automatic (recommended)</label>
+            <label><input type="radio" name="decoder" value="hw">Hardware</label>
+            <label><input type="radio" name="decoder" value="sw">Software</label>
+          </fieldset>
+          <span class="help" id="decoder-help">Automatic tries both when you connect and keeps the quicker one. Software can show frames sooner but uses more battery.</span>
+        </div>
+        <div class="row">
+          <span class="text"><span class="label" id="l-lowq">Lower quality on slow networks</span></span>
+          <button class="switch" type="button" role="switch" aria-checked="true" aria-labelledby="l-lowq"></button>
+        </div>
+      </div>
+    </div>
+
+    <div class="pane" id="pane-input" data-title="Input" hidden>
+      <h2>Input</h2>
+      <div class="group">
+        <div class="row stack">
+          <span class="label" id="l-touch">Touch works as</span>
+          <fieldset class="seg" aria-labelledby="l-touch">
+            <label><input type="radio" name="touch" value="trackpad" checked>Trackpad</label>
+            <label><input type="radio" name="touch" value="direct">Direct touch</label>
+          </fieldset>
+        </div>
+        <div class="row">
+          <span class="text">
+            <span class="label" id="l-keys">Send keyboard shortcuts to the machine</span>
+            <span class="help" id="h-keys">Shortcuts such as Ctrl+W go to Tileception instead of closing this tab, while in full screen.</span>
+          </span>
+          <button class="switch" type="button" role="switch" aria-checked="true" aria-labelledby="l-keys" aria-describedby="h-keys"></button>
+        </div>
+      </div>
+    </div>
+
+    <div class="pane" id="pane-clipboard" data-title="Clipboard" hidden>
+      <h2>Clipboard</h2>
+      <div class="group">
+        <div class="row">
+          <span class="text"><span class="label" id="l-c1">Send what you copy here to the machine</span></span>
+          <button class="switch" type="button" role="switch" aria-checked="true" aria-labelledby="l-c1"></button>
+        </div>
+        <div class="row">
+          <span class="text"><span class="label" id="l-c2">Copy from the machine to this device</span></span>
+          <button class="switch" type="button" role="switch" aria-checked="false" aria-labelledby="l-c2"></button>
+        </div>
+      </div>
+    </div>
+
+    <div class="pane" id="pane-appearance" data-title="Appearance" hidden>
+      <h2>Appearance</h2>
+      <div class="group">
+        <div class="row">
+          <span class="text">
+            <span class="label" id="l-follow">Follow the machine's theme</span>
+            <span class="help" id="h-follow">Uses the colours of the machine you connect to.</span>
+          </span>
+          <button class="switch" id="follow" type="button" role="switch" aria-checked="true" aria-labelledby="l-follow" aria-describedby="h-follow"></button>
+        </div>
+        <div class="row stack reveal" id="scheme-row" hidden>
+          <span class="label" id="l-scheme">Colours</span>
+          <fieldset class="seg" aria-labelledby="l-scheme">
+            <label><input type="radio" name="scheme" value="light">Light</label>
+            <label><input type="radio" name="scheme" value="dark" checked>Dark</label>
+            <label><input type="radio" name="scheme" value="device">Match this device</label>
+          </fieldset>
+        </div>
+      </div>
+    </div>
+
+    <div class="pane" id="pane-actions" data-title="Actions" hidden>
+      <h2>Actions</h2>
+      <p class="lede" id="act-lede">For while you are connected.</p>
+      <div class="group">
+        <div class="actions">
+          <button class="btn" id="act-fs" type="button" disabled>Full screen</button>
+          <button class="btn" id="act-paste" type="button" disabled>Paste to machine</button>
+          <button class="btn" id="act-kbd" type="button" disabled>Keyboard</button>
+          <button class="btn warning" id="act-disc" type="button" disabled>Disconnect</button>
+        </div>
+        <p class="note" id="act-note">
+          <svg width="16" height="16" aria-hidden="true"><use href="#i-info"/></svg>
+          Connect to a machine first.
+        </p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= Connected ================= -->
+<section class="desk" id="desk" aria-label="Windows shared from your machine" hidden>
+  <div class="win focused" role="img" aria-label="Terminal window">
+    <div class="win-title">
+      <svg width="14" height="14" aria-hidden="true"><use href="#i-term"/></svg>
+      <span class="t">robin@desktop: ~/werk/tileception</span>
+      <svg width="14" height="14" aria-hidden="true"><use href="#i-x"/></svg>
+    </div>
+<pre class="term"><span class="p">robin@desktop</span>:<span class="d">~/werk/tileception</span>$ make build
+<span class="o">cargo plane build --release -p tileception</span>
+<span class="o">   Compiling tileception-core v0.9.0</span>
+<span class="o">   Compiling tileception-handoff v0.9.0</span>
+<span class="w">warning</span><span class="o">: unused variable: `frame`</span>
+<span class="o">   Compiling tileception v0.9.0</span>
+<span class="o">    Finished release profile [optimized] in 41.20s</span>
+<span class="p">robin@desktop</span>:<span class="d">~/werk/tileception</span>$ git status --short
+<span class="o"> M poc/handoff-web/public/app.js</span>
+<span class="o">?? design/web-client/</span>
+<span class="p">robin@desktop</span>:<span class="d">~/werk/tileception</span>$ <span class="caret"></span></pre>
+  </div>
+  <div class="win" role="img" aria-label="Files window">
+    <div class="win-title">
+      <svg width="14" height="14" aria-hidden="true"><use href="#i-folder"/></svg>
+      <span class="t">Files: tileception</span>
+      <svg width="14" height="14" aria-hidden="true"><use href="#i-x"/></svg>
+    </div>
+    <div class="files">
+      <div class="files-side">
+        <div>Home</div><div>Documents</div><div>Downloads</div><div>Pictures</div><div class="sel">werk</div>
+      </div>
+      <div class="files-main">
+        <div class="crumbs">Home / werk / tileception</div>
+        <div class="icons">
+          <div class="ico"><svg width="36" height="36"><use href="#i-folder"/></svg>crates</div>
+          <div class="ico sel"><svg width="36" height="36"><use href="#i-folder"/></svg>design</div>
+          <div class="ico"><svg width="36" height="36"><use href="#i-folder"/></svg>docs</div>
+          <div class="ico"><svg width="36" height="36"><use href="#i-folder"/></svg>poc</div>
+          <div class="ico"><svg width="36" height="36"><use href="#i-folder"/></svg>scripts</div>
+          <div class="ico file"><svg width="36" height="36"><use href="#i-file"/></svg>Cargo.toml</div>
+          <div class="ico file"><svg width="36" height="36"><use href="#i-file"/></svg>Makefile</div>
+          <div class="ico file"><svg width="36" height="36"><use href="#i-file"/></svg>README.md</div>
+          <div class="ico file"><svg width="36" height="36"><use href="#i-file"/></svg>AGENTS.md</div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <textarea class="sr-only" id="osk" aria-label="Keys for the machine" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+</section>
+</main>
+
+<button class="handle" id="handle" type="button" aria-label="Settings and actions" aria-expanded="false" aria-controls="quick" hidden>
+  <svg width="20" height="20" aria-hidden="true"><use href="#i-gear"/></svg>
+</button>
+<div class="quick" id="quick" role="dialog" aria-label="Settings and actions" hidden>
+  <p class="status"><span class="dot" aria-hidden="true"></span><span><strong id="q-name">Robin's desktop</strong>, <span id="q-ms">23</span> ms</span></p>
+  <button class="qa" id="q-fs" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-full"/></svg><span id="q-fs-label">Full screen</span></button>
+  <button class="qa" id="q-paste" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-clip"/></svg>Paste to machine</button>
+  <button class="qa" id="q-kbd" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-input"/></svg>Keyboard</button>
+  <button class="qa danger" id="q-disc" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-power"/></svg>Disconnect</button>
+  <div class="sep" role="presentation"></div>
+  <button class="qa" id="q-settings" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-gear"/></svg>Settings<svg class="end" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden>
+  <span id="toast-text"></span>
+  <button class="btn quiet" id="toast-undo" type="button">Undo</button>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* ---------- Host theme hook ---------- */
+  var TOKENS = ["accent", "accent-end", "background", "surface", "surface-raised", "border",
+    "text", "muted", "on-accent", "danger", "warning", "guest", "radius", "popup-radius", "glow"];
+  var root = document.documentElement;
+  var host = {};
+  var params = new URLSearchParams(location.search);
+  TOKENS.forEach(function (name) {
+    var raw = params.get(name);
+    if (raw === null) raw = params.get(name.replace(/-/g, "_"));
+    if (raw === null || raw === "") return;
+    raw = raw.trim();
+    if (/radius|glow/.test(name)) {
+      if (/^\d+(\.\d+)?$/.test(raw)) raw += "px";
+      if (/^\d+(\.\d+)?(px|rem|em)$/.test(raw)) host[name] = raw;
+    } else {
+      var hex = raw.replace(/^#/, "");
+      if (/^([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(hex)) host[name] = "#" + hex;
+    }
+  });
+
+  var follow = true;
+  var scheme = "dark";
+  var deviceLight = window.matchMedia("(prefers-color-scheme: light)");
+
+  function applyTheme() {
+    TOKENS.forEach(function (n) { root.style.removeProperty("--" + n); });
+    root.removeAttribute("data-scheme");
+    if (follow) {
+      Object.keys(host).forEach(function (n) { root.style.setProperty("--" + n, host[n]); });
+      return;
+    }
+    var light = scheme === "light" || (scheme === "device" && deviceLight.matches);
+    if (light) root.setAttribute("data-scheme", "light");
+  }
+  deviceLight.addEventListener("change", applyTheme);
+  applyTheme();
+
+  /* ---------- Data ---------- */
+  var machines = [
+    { id: "desk", name: "Robin's desktop", addr: "192.168.178.69", when: "Connected today", icon: "i-desktop" },
+    { id: "studio", name: "Studio laptop", addr: "studio.local", when: "Last week", icon: "i-laptop" }
+  ];
+  var $ = function (s) { return document.querySelector(s); };
+  var card = $("#card");
+
+  function el(tag, attrs, html) {
+    var e = document.createElement(tag);
+    for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (html) e.innerHTML = html;
+    return e;
+  }
+  function esc(s) { return s.replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+
+  function renderMachines() {
+    var list = $("#home-machines");
+    list.innerHTML = "";
+    machines.forEach(function (m) {
+      var li = el("li");
+      var b = el("button", { type: "button", "class": "machine", "data-id": m.id,
+        "aria-label": "Connect to " + m.name + ", " + m.addr + ", " + m.when.toLowerCase() },
+        '<span class="glyph" aria-hidden="true"><svg width="18" height="18"><use href="#' + m.icon + '"/></svg></span>' +
+        '<span class="who"><span class="name">' + esc(m.name) + '</span><span class="addr">' + esc(m.addr) + '</span></span>' +
+        '<span class="when">' + esc(m.when) + '</span><span class="busy">Connecting...</span>');
+      b.addEventListener("click", function () { connect(m.addr, b); });
+      li.appendChild(b);
+      list.appendChild(li);
+    });
+    if (!machines.length) list.appendChild(el("li", { "class": "empty" }, "No machines yet. Add one below."));
+
+    var group = $("#settings-machines");
+    group.innerHTML = "";
+    machines.forEach(function (m) {
+      var row = el("div", { "class": "row mrow" },
+        '<span class="glyph" aria-hidden="true"><svg width="18" height="18"><use href="#' + m.icon + '"/></svg></span>' +
+        '<span class="text"><span class="label">' + esc(m.name) + '</span><span class="addr">' + esc(m.addr) + ', ' + esc(m.when.toLowerCase()) + '</span></span>');
+      var f = el("button", { type: "button", "class": "btn quiet", "aria-label": "Forget " + m.name }, "Forget");
+      f.addEventListener("click", function () { forget(m); });
+      row.appendChild(f);
+      group.appendChild(row);
+    });
+    if (!machines.length) group.appendChild(el("p", { "class": "empty" }, "No remembered machines."));
+  }
+
+  /* ---------- Connecting (simulated: always ends in the error example) ---------- */
+  var timer = null;
+  var DUMMY = "192.168.178.69";  /* the one mock machine that answers */
+  var session = null;
+  function connect(addr, rowButton) {
+    if (card.dataset.state === "connecting") return;
+    var btn = $("#connect");
+    $("#error").hidden = true;
+    $("#address").removeAttribute("aria-invalid");
+    card.dataset.state = "connecting";
+    btn.setAttribute("data-busy", "");
+    btn.disabled = true;
+    $("#connect-label").textContent = "Connecting...";
+    document.querySelectorAll(".machine").forEach(function (b) { b.disabled = true; });
+    if (rowButton) { rowButton.setAttribute("data-busy", ""); rowButton.setAttribute("aria-current", "true"); }
+
+    var reachable = addr === DUMMY;
+    timer = setTimeout(function () {
+      if (reachable) {
+        resetConnect();
+        if (rowButton) rowButton.removeAttribute("aria-current");
+        enterDesk(addr);
+        return;
+      }
+      card.dataset.state = "error";
+      btn.removeAttribute("data-busy");
+      btn.disabled = false;
+      $("#connect-label").textContent = "Connect";
+      document.querySelectorAll(".machine").forEach(function (b) { b.disabled = false; b.removeAttribute("data-busy"); });
+      $("#error-text").textContent = "No answer from " + addr + ". Check that Tileception is running there and that handoff is on.";
+      $("#error").hidden = false;
+      if (!rowButton) $("#address").setAttribute("aria-invalid", "true");
+    }, reachable ? 1000 : 1800);
+  }
+
+  $("#add").addEventListener("submit", function (e) {
+    e.preventDefault();
+    var addr = $("#address").value.trim();
+    if (!addr) {
+      card.dataset.state = "error";
+      $("#error-text").textContent = "Enter the address of your Tileception machine, for example 192.168.1.20.";
+      $("#error").hidden = false;
+      $("#address").setAttribute("aria-invalid", "true");
+      $("#address").focus();
+      return;
+    }
+    document.querySelectorAll(".machine").forEach(function (b) { b.removeAttribute("aria-current"); });
+    connect(addr, null);
+  });
+  $("#address").addEventListener("input", function () {
+    this.removeAttribute("aria-invalid");
+    if (card.dataset.state === "error") { card.dataset.state = "idle"; $("#error").hidden = true; }
+  });
+  $("#reveal").addEventListener("click", function () {
+    var p = $("#passphrase"), on = p.type === "password";
+    p.type = on ? "text" : "password";
+    this.setAttribute("aria-pressed", String(on));
+    this.setAttribute("aria-label", on ? "Hide passphrase" : "Show passphrase");
+  });
+
+  /* ---------- Forget with undo ---------- */
+  var undoTimer = null, lastForgot = null;
+  function forget(m) {
+    var i = machines.indexOf(m);
+    machines.splice(i, 1);
+    lastForgot = { m: m, i: i };
+    renderMachines();
+    toast("Forgot " + m.name + ".", true);
+  }
+  function toast(text, undo) {
+    $("#toast-text").textContent = text;
+    $("#toast-undo").hidden = !undo;
+    $("#toast").hidden = false;
+    clearTimeout(undoTimer);
+    undoTimer = setTimeout(function () { $("#toast").hidden = true; }, undo ? 5000 : 3500);
+  }
+  $("#toast-undo").addEventListener("click", function () {
+    if (lastForgot) machines.splice(lastForgot.i, 0, lastForgot.m);
+    lastForgot = null;
+    renderMachines();
+    $("#toast").hidden = true;
+  });
+
+  /* ---------- Views ---------- */
+  var narrow = window.matchMedia("(max-width: 760px)");
+  var grid = $("#settings-grid");
+  var current = "machines";
+
+  function play(node, cls) {
+    node.classList.remove("enter-forward", "enter-back");
+    void node.offsetWidth;
+    node.classList.add(cls);
+  }
+
+  function showPane(name, animate) {
+    current = name;
+    document.querySelectorAll(".pane").forEach(function (p) { p.hidden = p.id !== "pane-" + name; });
+    document.querySelectorAll(".cat").forEach(function (c) {
+      if (c.dataset.pane === name) c.setAttribute("aria-current", "page");
+      else c.removeAttribute("aria-current");
+    });
+    if (animate) play($("#pane-" + name), narrow.matches ? "enter-forward" : "enter-back");
+  }
+
+  function updateBar() {
+    var inSettings = !$("#settings").hidden;
+    var detail = inSettings && narrow.matches && grid.dataset.depth === "detail";
+    $("#back").hidden = !inSettings;
+    $("#back-label").textContent = detail ? "Settings" : "Back";
+    $("#bar-title").textContent = !inSettings ? "" : detail ? $("#pane-" + current).dataset.title : "Settings";
+    $("#gear").hidden = inSettings;
+    $("#gear").setAttribute("aria-expanded", String(inSettings));
+  }
+
+  function openSettings() {
+    clearTimeout(timer);
+    closeQuick(false);
+    $("#home").hidden = true;
+    hideDesk();
+    var s = $("#settings");
+    s.hidden = false;
+    grid.dataset.depth = narrow.matches ? "list" : "detail";
+    showPane(current, false);
+    play(s, "enter-forward");
+    updateBar();
+    var target = narrow.matches ? document.querySelector('.cat[data-pane="' + current + '"]') : document.querySelector('.cat[aria-current="page"]');
+    target && target.focus({ preventScroll: true });
+    if (card.dataset.state === "connecting") resetConnect();
+  }
+  function closeSettings() {
+    $("#settings").hidden = true;
+    if (session) { showDesk(true); $("#handle").focus({ preventScroll: true }); updateBar(); return; }
+    var h = $("#home");
+    h.hidden = false;
+    play(h, "enter-back");
+    updateBar();
+    $("#gear").focus({ preventScroll: true });
+  }
+  function resetConnect() {
+    card.dataset.state = "idle";
+    $("#connect").removeAttribute("data-busy");
+    $("#connect").disabled = false;
+    $("#connect-label").textContent = "Connect";
+    document.querySelectorAll(".machine").forEach(function (b) { b.disabled = false; b.removeAttribute("data-busy"); });
+  }
+
+  $("#gear").addEventListener("click", openSettings);
+  $("#back").addEventListener("click", goBack);
+  function goBack() {
+    if (narrow.matches && grid.dataset.depth === "detail") {
+      grid.dataset.depth = "list";
+      play($("#cats"), "enter-back");
+      updateBar();
+      var c = document.querySelector('.cat[data-pane="' + current + '"]');
+      c && c.focus({ preventScroll: true });
+    } else {
+      closeSettings();
+    }
+  }
+  document.addEventListener("keydown", function (e) {
+    if (e.key !== "Escape") return;
+    if (!$("#quick").hidden) { closeQuick(true); return; }
+    if (!$("#settings").hidden) goBack();
+  });
+
+  /* ---------- Connected ---------- */
+  var body = document.body, desk = $("#desk"), handle = $("#handle"), quick = $("#quick");
+  var pingTimer = null;
+  function nameFor(addr) {
+    for (var i = 0; i < machines.length; i++) if (machines[i].addr === addr) return machines[i].name;
+    return addr;
+  }
+  function showDesk(animate) {
+    desk.hidden = false;
+    handle.hidden = false;
+    body.classList.add("on-desk");
+    if (animate) play(desk, "enter-forward");
+  }
+  function hideDesk() {
+    desk.hidden = true;
+    handle.hidden = true;
+    body.classList.remove("on-desk");
+  }
+  function enterDesk(addr) {
+    session = { addr: addr, name: nameFor(addr) };
+    $("#q-name").textContent = session.name;
+    $("#home").hidden = true;
+    $("#settings").hidden = true;
+    showDesk(true);
+    setActions();
+    updateBar();
+    handle.focus({ preventScroll: true });
+    clearInterval(pingTimer);
+    pingTimer = setInterval(function () {
+      $("#q-ms").textContent = String(18 + Math.floor(Math.random() * 12));
+    }, 2500);
+  }
+  function disconnect() {
+    var name = session ? session.name : "";
+    session = null;
+    clearInterval(pingTimer);
+    closeQuick(false);
+    hideDesk();
+    if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(function () {});
+    $("#settings").hidden = true;
+    var h = $("#home");
+    h.hidden = false;
+    play(h, "enter-back");
+    setActions();
+    updateBar();
+    $("#gear").focus({ preventScroll: true });
+    toast("Disconnected from " + name + ".", false);
+  }
+  function setActions() {
+    var on = !!session;
+    ["#act-fs", "#act-paste", "#act-kbd", "#act-disc"].forEach(function (id) { $(id).disabled = !on; });
+    $("#act-note").hidden = on;
+    $("#act-lede").textContent = on ? "Connected to " + session.name + "." : "For while you are connected.";
+  }
+  function openQuick() {
+    quick.hidden = false;
+    handle.setAttribute("aria-expanded", "true");
+    $("#q-fs").focus({ preventScroll: true });
+  }
+  function closeQuick(refocus) {
+    if (quick.hidden) return;
+    quick.hidden = true;
+    handle.setAttribute("aria-expanded", "false");
+    if (refocus) handle.focus({ preventScroll: true });
+  }
+  handle.addEventListener("click", function () { quick.hidden ? openQuick() : closeQuick(true); });
+  document.addEventListener("pointerdown", function (e) {
+    if (!quick.hidden && !quick.contains(e.target) && !handle.contains(e.target)) closeQuick(false);
+  });
+
+  function fullScreen() {
+    if (document.fullscreenElement) { document.exitFullscreen(); return; }
+    var el = document.documentElement;
+    if (!el.requestFullscreen) { toast("This browser cannot show the page in full screen.", false); return; }
+    el.requestFullscreen().catch(function () { toast("Full screen was blocked. Try again from the button.", false); });
+  }
+  document.addEventListener("fullscreenchange", function () {
+    var on = !!document.fullscreenElement;
+    $("#q-fs-label").textContent = on ? "Exit full screen" : "Full screen";
+    $("#act-fs").textContent = on ? "Exit full screen" : "Full screen";
+  });
+  function pasteToMachine() {
+    var name = session.name;
+    var done = function () { toast("Sent what you copied to " + name + ".", false); };
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      navigator.clipboard.readText().then(done, function () {
+        toast("Allow clipboard access for this page, then paste again.", false);
+      });
+    } else done();
+  }
+  function keyboard() {
+    closeQuick(false);
+    if (!$("#settings").hidden) closeSettings();
+    $("#osk").focus({ preventScroll: true });
+    if (!window.matchMedia("(pointer: coarse)").matches) toast("Type to send keys to " + session.name + ".", false);
+  }
+
+  $("#q-fs").addEventListener("click", function () { closeQuick(true); fullScreen(); });
+  $("#q-paste").addEventListener("click", function () { closeQuick(true); pasteToMachine(); });
+  $("#q-kbd").addEventListener("click", keyboard);
+  $("#q-disc").addEventListener("click", disconnect);
+  $("#q-settings").addEventListener("click", function () {
+    current = "actions";
+    openSettings();
+    if (narrow.matches) { grid.dataset.depth = "detail"; updateBar(); $("#back").focus({ preventScroll: true }); }
+  });
+  $("#act-fs").addEventListener("click", fullScreen);
+  $("#act-paste").addEventListener("click", pasteToMachine);
+  $("#act-kbd").addEventListener("click", keyboard);
+  $("#act-disc").addEventListener("click", disconnect);
+
+  document.querySelectorAll(".cat").forEach(function (c) {
+    c.addEventListener("click", function () {
+      var wasList = grid.dataset.depth === "list";
+      grid.dataset.depth = "detail";
+      showPane(c.dataset.pane, !narrow.matches || wasList);
+      updateBar();
+      if (narrow.matches) { window.scrollTo(0, 0); $("#back").focus({ preventScroll: true }); }
+    });
+  });
+  narrow.addEventListener("change", function () {
+    if (!narrow.matches) grid.dataset.depth = "detail";
+    updateBar();
+  });
+
+  /* ---------- Controls ---------- */
+  document.querySelectorAll(".switch").forEach(function (s) {
+    s.addEventListener("click", function () {
+      var on = s.getAttribute("aria-checked") !== "true";
+      s.setAttribute("aria-checked", String(on));
+      if (s.id === "follow") {
+        follow = on;
+        $("#scheme-row").hidden = on;
+        applyTheme();
+      }
+    });
+  });
+  document.querySelectorAll('input[name="scheme"]').forEach(function (r) {
+    r.addEventListener("change", function () { scheme = r.value; applyTheme(); });
+  });
+
+  renderMachines();
+  showPane(current, false);
+  updateBar();
+})();
+</script>
+</body>
+</html>

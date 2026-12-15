@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web client designs</title>
+<style>
+  :root { --bg: #15171a; --fg: #e8eaee; --muted: #8b919c; --line: #2c3036; --accent: #2bd4a7; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 "Noto Sans", system-ui, sans-serif; }
+  header { padding: 20px 24px 12px; display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: end; }
+  h1 { font-size: 20px; margin: 0; }
+  header p { margin: 4px 0 0; color: var(--muted); max-width: 70ch; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+  label { color: var(--muted); font-size: 13px; display: flex; gap: 6px; align-items: center; }
+  select, button { font: inherit; color: var(--fg); background: #24272e; border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; }
+  button[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  main { display: grid; gap: 28px; padding: 8px 24px 40px; }
+  section h2 { font-size: 16px; margin: 0 0 2px; }
+  section p { margin: 0 0 10px; color: var(--muted); max-width: 80ch; }
+  section a { color: var(--fg); }
+  /* Both frames share the width in proportion to their real widths, so they
+     scale by the same factor and the phone keeps its size next to the desktop. */
+  .frames { display: grid; grid-template-columns: minmax(0, 1280fr) minmax(0, 390fr); gap: 16px; }
+  .frame { min-width: 0; }
+  .frame span { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .box { position: relative; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: #000; }
+  .box iframe { position: absolute; top: 0; left: 0; border: 0; transform-origin: 0 0; }
+  @media (max-width: 640px) {
+    .frames { grid-template-columns: minmax(0, 1fr); }
+    .frame.phone { max-width: 390px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>web.tileception.space: designs</h1>
+    <p>The two finalists first, then the three combinations, then the five first directions. Choose Robin's desktop in any of them to connect; use the gear for settings. The theme buttons pass a host theme to all of them, the way a connected machine would.</p>
+  </div>
+  <div class="controls" role="group" aria-label="Host theme">
+    <button data-theme="" aria-pressed="true">Tide (default)</button>
+    <button data-theme="accent=f2b04c&accent_end=f0646a&on_accent=1c1f24">Amber</button>
+    <button data-theme="accent=a78bfa&accent_end=5c8ff2&on_accent=0d1117">Violet</button>
+    <button data-theme="accent=5c8ff2&accent_end=5c8ff2&on_accent=ffffff&radius=2&popup_radius=4">Flat blue, square</button>
+  </div>
+</header>
+<main id="options"></main>
+<script>
+  // Each entry: file, name, description, extra query for the desktop and phone frames.
+  const options = [
+    ["9-sheet.html", "9. Sheet (finalist)", "Tide throughout, machines joined to the card (first on phones), and one settings button at the top right everywhere. It opens a side sheet on wide screens and a bottom sheet on touch, with quick actions on top while connected.", "posture=mouse", "posture=touch"],
+    ["10-tile.html", "10. Tile (finalist)", "The same, but on wide screens the settings button splits the workspace and the panel becomes a focused tile, at home and over the windows. Narrow screens and touch get the bottom sheet.", "posture=mouse", "posture=touch"],
+    ["6-tide-desktop.html", "6. Tide desktop (combination)", "Tide's look, machines joined to the card as in Edge, and settings opening as a tile beside it with De Stijl's motion. On a phone settings is a full page.", "", ""],
+    ["7-modern.html", "7. Modern (combination)", "Pocket's softer, roomier feel on Tide's colours and accent. Settings slides in from the side on wide screens and up from the bottom on phones.", "", ""],
+    ["8-adaptive.html", "8. Adaptive (combination)", "Tide with a settings tile when you use a mouse, Pocket's bottom sheet and thumb handle when you use touch. It switches by input type, not width.", "posture=mouse", "posture=touch"],
+    ["1-tide.html", "1. Tide, native", "Looks like a piece of the Tileception desktop: one card on graphite like the lock screen, settings laid out like Tileception's own Settings. The accent line across the card is the one bold element.", "", ""],
+    ["2-edge.html", "2. Edge", "Built around handoff's central idea: this device is a screen, machines wait at its edge, and connecting lights the edge up. Accent marks this device, the guest purple marks the machine.", "", ""],
+    ["3-de-stijl.html", "3. De Stijl", "The website's language: blocks between thick black rules, primary colour fields, Big Shoulders headlines. Opening settings moves the same blocks into the settings sections.", "", ""],
+    ["4-tiles.html", "4. Tiles", "The page is a small tiling workspace: machines are tiles, the focused tile glows, and the gear splits the workspace to open settings as a new tile.", "", ""],
+    ["5-pocket.html", "5. Pocket", "Tablet and phone first, light by default: everything sits in a dock under the thumb, one button always holds the next step, and settings is a bottom sheet.", "", ""],
+  ];
+  const main = document.getElementById("options");
+  for (const [file, name, about, desktopQuery, phoneQuery] of options) {
+    const section = document.createElement("section");
+    section.innerHTML = `<h2>${name}</h2><p>${about} <a href="${file}" target="_blank">Open on its own</a></p>
+      <div class="frames">
+        <div class="frame wide"><span>Desktop</span><div class="box" data-width="1280" data-height="800"><iframe title="${name}, desktop" data-src="${file}" data-query="${desktopQuery}"></iframe></div></div>
+        <div class="frame phone"><span>Phone</span><div class="box" data-width="390" data-height="800"><iframe title="${name}, phone" data-src="${file}" data-query="${phoneQuery}"></iframe></div></div>
+      </div>`;
+    main.append(section);
+  }
+  // Render each page at its real size and scale it down to the box's width.
+  const fit = (box) => {
+    const width = Number(box.dataset.width), height = Number(box.dataset.height);
+    const scale = Math.min(1, box.clientWidth / width);
+    const frame = box.querySelector("iframe");
+    frame.style.width = `${width}px`;
+    frame.style.height = `${height}px`;
+    frame.style.transform = `scale(${scale})`;
+    box.style.height = `${height * scale}px`;
+  };
+  const observer = new ResizeObserver((entries) => entries.forEach((entry) => fit(entry.target)));
+  document.querySelectorAll(".box").forEach((box) => { fit(box); observer.observe(box); });
+  function apply(theme) {
+    for (const frame of document.querySelectorAll("iframe")) {
+      const query = [frame.dataset.query, theme].filter(Boolean).join("&");
+      frame.src = frame.dataset.src + (query ? `?${query}` : "");
+    }
+  }
+  for (const button of document.querySelectorAll("[data-theme]")) {
+    button.addEventListener("click", () => {
+      for (const other of document.querySelectorAll("[data-theme]")) other.setAttribute("aria-pressed", String(other === button));
+      apply(button.dataset.theme);
+    });
+  }
+  apply("");
+</script>
+</body>
+</html>

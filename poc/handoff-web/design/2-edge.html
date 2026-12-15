@@ -1,0 +1,1033 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tileception web</title>
+<meta name="description" content="Use your Tileception machine from this device.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,300..800&display=swap" rel="stylesheet">
+<style>
+/*
+  Design option 2: "Edge".
+  The one structural motif is the edge where two screens meet. This device is a
+  screen; remembered machines are screens waiting at its edge. Accent marks this
+  device's own actions, guest marks what belongs to the other machine.
+  Type: Archivo on its width axis. Expanded widths for names of screens (wide,
+  like a display), normal width for reading text: one family, two proportions.
+*/
+:root {
+  --background: #1c1f24;
+  --surface: #24272e;
+  --surface-raised: #2e323a;
+  --border: #343842;
+  --text: #e8eaee;
+  --muted: #8b919c;
+  --accent: #2bd4a7;
+  --accent-end: #5c8ff2;
+  --on-accent: #0d1117;
+  --danger: #f0646a;
+  --warning: #f2b04c;
+  --guest: #a78bfa;
+  --radius: 6px;
+  --popup-radius: 10px;
+  --glow: 18px;
+  color-scheme: dark;
+}
+:root[data-theme="light"] {
+  --background: #eef0f3;
+  --surface: #ffffff;
+  --surface-raised: #e6e9ee;
+  --border: #cdd2da;
+  --text: #1c1f24;
+  --muted: #59606b;
+  --accent: #0b8f6d;
+  --accent-end: #3567d6;
+  --on-accent: #ffffff;
+  --danger: #c4323a;
+  --guest: #6d4fd6;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: light) {
+  :root[data-theme="system"] {
+    --background: #eef0f3;
+    --surface: #ffffff;
+    --surface-raised: #e6e9ee;
+    --border: #cdd2da;
+    --text: #1c1f24;
+    --muted: #59606b;
+    --accent: #0b8f6d;
+    --accent-end: #3567d6;
+    --on-accent: #ffffff;
+    --danger: #c4323a;
+    --guest: #6d4fd6;
+    color-scheme: light;
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--background);
+  color: var(--text);
+  font-family: "Archivo", "Noto Sans", system-ui, sans-serif;
+  font-stretch: 100%;
+  font-size: 1rem;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+}
+.wide { font-stretch: 125%; }
+h1, h2, h3, p { margin: 0; }
+button, input { font: inherit; color: inherit; }
+.visually-hidden {
+  position: absolute !important; width: 1px; height: 1px; overflow: hidden;
+  clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
+}
+[tabindex="-1"]:focus { outline: none; box-shadow: none; }
+:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1px var(--accent), 0 0 var(--glow) color-mix(in srgb, var(--accent) 27%, transparent);
+}
+
+/* Top bar */
+.bar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 16px; padding: 12px clamp(16px, 4vw, 40px);
+}
+.brand { font-weight: 650; font-size: 1.05rem; letter-spacing: 0.01em; }
+.icon-button {
+  width: 44px; height: 44px; display: grid; place-items: center;
+  border: 1px solid transparent; border-radius: var(--radius);
+  background: transparent; color: var(--muted); cursor: pointer;
+}
+.icon-button:hover { color: var(--text); background: var(--surface); border-color: var(--border); }
+.icon-button svg { width: 22px; height: 22px; }
+
+/* The arrangement */
+main {
+  flex: 1; width: 100%; max-width: 1080px; margin: 0 auto;
+  padding: clamp(8px, 4vh, 48px) clamp(16px, 4vw, 40px) 24px;
+}
+.stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(220px, 1fr);
+  align-items: stretch;
+}
+.screen-label {
+  font-size: 0.8125rem; color: var(--muted); margin-bottom: 8px;
+}
+.device {
+  position: relative;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-right: 0;
+  border-radius: var(--radius) 0 0 var(--radius);
+  padding: clamp(20px, 4vw, 40px);
+  min-height: 420px;
+}
+/* The edge: the device's side that meets the machines */
+.edge {
+  position: absolute; z-index: 2;
+  top: -1px; bottom: -1px; right: -1px; width: 2px;
+  background: var(--border);
+  background-size: 100% 300%;
+}
+.stage[data-state="chosen"] .edge,
+.stage[data-state="connecting"] .edge,
+.stage[data-state="error"] .edge {
+  background: repeating-linear-gradient(to bottom, var(--muted) 0 6px, transparent 6px 12px);
+}
+.stage[data-state="error"] .edge {
+  background: repeating-linear-gradient(to bottom, var(--danger) 0 6px, transparent 6px 12px);
+}
+.stage[data-state="connected"] .edge {
+  width: 3px; right: -2px;
+  background: linear-gradient(to bottom, var(--accent), var(--accent-end) 60%, var(--guest));
+  box-shadow:
+    -6px 0 var(--glow) color-mix(in srgb, var(--accent) 45%, transparent),
+    6px 0 var(--glow) color-mix(in srgb, var(--guest) 45%, transparent);
+}
+/* The single orchestrated motion: the edge lights up, top to bottom */
+@media (prefers-reduced-motion: no-preference) {
+  .stage[data-state="connected"].just-lit .edge {
+    animation: light-edge 900ms cubic-bezier(.2,.7,.2,1) both;
+  }
+  .stage[data-state="connected"].just-lit .machine[aria-pressed="true"] {
+    animation: catch-light 900ms 300ms ease-out both;
+  }
+}
+@keyframes light-edge {
+  from { clip-path: inset(0 0 100% 0); box-shadow: none; }
+  70% { clip-path: inset(0 0 0 0); }
+  to { clip-path: inset(0 0 0 0); }
+}
+@keyframes catch-light {
+  from { box-shadow: none; }
+}
+
+.device h1 {
+  font-weight: 600; font-size: clamp(1.5rem, 3.2vw, 2.1rem); line-height: 1.15;
+  max-width: 22ch; letter-spacing: -0.005em;
+}
+.device .lede { color: var(--muted); margin-top: 10px; max-width: 52ch; }
+
+form { margin-top: 28px; display: grid; gap: 16px; max-width: 420px; }
+.field label { display: block; font-size: 0.875rem; margin-bottom: 6px; }
+.field .for-machine { color: var(--guest); }
+.field input {
+  width: 100%; min-height: 44px; padding: 10px 12px;
+  background: var(--background); border: 1px solid var(--border);
+  border-radius: var(--radius); color: var(--text);
+}
+.field input::placeholder { color: var(--muted); }
+.field input:focus-visible { border-color: var(--accent); }
+.button {
+  min-height: 44px; padding: 10px 20px; border-radius: var(--radius);
+  border: 1px solid var(--border); background: var(--surface-raised);
+  cursor: pointer; font-weight: 550;
+}
+.button:hover:not(:disabled) { border-color: var(--muted); }
+.button.primary {
+  background: var(--accent); border-color: var(--accent); color: var(--on-accent);
+}
+.button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+.button:disabled { opacity: 0.55; cursor: not-allowed; }
+.button.danger { color: var(--danger); }
+.actions-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.hint { font-size: 0.875rem; color: var(--muted); max-width: 52ch; }
+.status { font-size: 0.9375rem; max-width: 52ch; min-height: 0; }
+.status:empty { display: none; }
+.status.error {
+  color: var(--text); padding: 10px 12px; border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+}
+.status.error strong { color: var(--danger); font-weight: 600; }
+.status.working { color: var(--muted); }
+
+/* Connected: the machine's windows fill this device. The edge stays, quiet,
+   on the side where the machine is, and holds the one control. */
+body.connected > .bar, body.connected > main, body.connected > .mock { display: none; }
+.session {
+  position: fixed; inset: 0; z-index: 5;
+  background: var(--background);
+  display: flex; outline: none;
+}
+.session[hidden] { display: none; }
+.desk {
+  flex: 1; min-width: 0; min-height: 0;
+  display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 10px; padding: 10px 16px 10px 10px;
+}
+.win {
+  display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
+  background: var(--surface); border: 1px solid var(--guest); border-radius: var(--radius);
+}
+.win.focused { box-shadow: 0 0 var(--glow) color-mix(in srgb, var(--guest) 22%, transparent); }
+.win-title {
+  flex: none; height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 10px;
+  font-size: 0.75rem; color: var(--muted); border-bottom: 1px solid var(--border);
+  background: var(--surface-raised); white-space: nowrap;
+}
+.win-title svg { width: 14px; height: 14px; flex: none; color: var(--guest); }
+.win-title .from { margin-left: auto; color: var(--guest); overflow: hidden; text-overflow: ellipsis; }
+.term {
+  flex: 1; margin: 0; padding: 12px 14px; overflow: hidden;
+  font-family: "JetBrains Mono", ui-monospace, "DejaVu Sans Mono", monospace;
+  font-size: 0.8125rem; line-height: 1.6; color: var(--text); white-space: pre-wrap; word-break: break-word;
+  background: color-mix(in srgb, var(--background) 70%, var(--surface));
+}
+.term .p { color: var(--accent); }
+.term .d { color: var(--muted); }
+.term .ok { color: var(--accent); }
+.term .caret { display: inline-block; width: 0.6em; height: 1.1em; vertical-align: -0.2em; background: var(--text); }
+.files { flex: 1; display: grid; grid-template-columns: 120px minmax(0, 1fr); min-height: 0; }
+.files nav { border-right: 1px solid var(--border); padding: 10px 0; font-size: 0.8125rem; }
+.files nav span { display: block; padding: 5px 14px; color: var(--muted); }
+.files nav span.here { color: var(--text); background: var(--surface-raised); }
+.files ul { list-style: none; margin: 0; padding: 6px 0; font-size: 0.875rem; overflow: hidden; }
+.files li { display: flex; align-items: center; gap: 10px; padding: 7px 14px; }
+.files li svg { width: 18px; height: 18px; flex: none; color: var(--muted); }
+.files li .when { margin-left: auto; font-size: 0.75rem; color: var(--muted); white-space: nowrap; }
+.files li.sel { background: color-mix(in srgb, var(--guest) 14%, transparent); }
+
+.session-edge {
+  position: absolute; top: 0; bottom: 0; right: 0; width: 2px;
+  background: linear-gradient(to bottom, var(--accent), var(--accent-end) 55%, var(--guest));
+  opacity: 0.7;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .session.just-lit .session-edge { animation: light-edge 900ms cubic-bezier(.2,.7,.2,1) both; }
+}
+.handle {
+  position: absolute; z-index: 2; right: 0; top: 50%; transform: translateY(-50%);
+  width: 44px; height: 72px; padding: 0; border: 0; background: transparent; cursor: pointer;
+  display: flex; align-items: center; justify-content: flex-end;
+  opacity: 0.45; transition: opacity 160ms;
+}
+.handle:hover, .handle:focus-visible, .handle[aria-expanded="true"] { opacity: 1; }
+.handle:focus-visible { box-shadow: none; }
+.handle .tab {
+  width: 14px; height: 56px; display: grid; place-items: center;
+  border-radius: 7px 0 0 7px; background: var(--surface-raised);
+  border: 1px solid var(--border); border-right: 0; color: var(--text);
+}
+.handle:focus-visible .tab {
+  box-shadow: 0 0 0 1px var(--accent), 0 0 var(--glow) color-mix(in srgb, var(--accent) 27%, transparent);
+}
+.handle[aria-expanded="true"] .tab { border-color: var(--accent); }
+.handle .tab svg { width: 4px; height: 20px; }
+@media (hover: none) { .handle { opacity: 0.6; } }
+
+.quick {
+  position: absolute; z-index: 3; right: 22px; top: 50%; transform: translateY(-50%);
+  width: min(340px, calc(100% - 32px));
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--popup-radius);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.35);
+  padding: 14px; display: grid; gap: 10px;
+}
+.quick[hidden] { display: none; }
+.quick-status { display: flex; align-items: center; gap: 8px; font-size: 0.875rem; }
+.quick-status .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+.quick-status .name { color: var(--guest); font-weight: 600; }
+.quick-status .ms { color: var(--muted); }
+.quick-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.quick-grid .button { padding: 8px 10px; font-size: 0.9375rem; }
+.quick .to-settings {
+  display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 6px;
+  border: 0; border-top: 1px solid var(--border); background: transparent; color: var(--muted);
+  cursor: pointer; font-size: 0.9375rem; text-align: left; border-radius: 0;
+}
+.quick .to-settings:hover { color: var(--text); }
+.quick .to-settings svg { width: 18px; height: 18px; }
+.toast {
+  position: absolute; z-index: 3; right: 26px; bottom: 20px; max-width: calc(100% - 52px);
+  padding: 10px 14px; border-radius: var(--radius); font-size: 0.875rem;
+  background: var(--surface-raised); border: 1px solid var(--border);
+}
+.toast[hidden] { display: none; }
+.kbd-sink {
+  position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0;
+  border: 0; padding: 0; resize: none; font-size: 16px;
+}
+
+/* Machines waiting at the edge */
+.device-wrap { grid-column: 1; grid-row: 1; }
+.machines { grid-column: 2; grid-row: 1; }
+.machines-head { padding-left: 28px; }
+.machine-list {
+  list-style: none; margin: 0; padding: 0;
+  display: grid; gap: 14px;
+}
+.machine {
+  width: calc(100% - 20px); margin-left: 20px;
+  display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; align-items: center;
+  min-height: 88px; padding: 14px 16px; text-align: left;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 0 var(--radius) var(--radius) 0;
+  cursor: pointer;
+  transition: margin-left 260ms cubic-bezier(.2,.7,.2,1), width 260ms cubic-bezier(.2,.7,.2,1), border-color 160ms;
+}
+.machine:hover { border-color: color-mix(in srgb, var(--guest) 55%, var(--border)); }
+.machine[aria-pressed="true"] {
+  margin-left: 0; width: 100%;
+  border-color: var(--guest); border-left-color: transparent;
+  background: color-mix(in srgb, var(--guest) 7%, var(--surface));
+}
+.stage[data-state="connected"] .machine[aria-pressed="true"] {
+  box-shadow: 0 0 var(--glow) color-mix(in srgb, var(--guest) 25%, transparent);
+}
+.machine svg { grid-row: span 3; width: 34px; height: 26px; color: var(--muted); }
+.machine[aria-pressed="true"] svg { color: var(--guest); }
+.machine .name { font-weight: 600; font-stretch: 112%; line-height: 1.25; }
+.machine[aria-pressed="true"] .name { color: var(--guest); }
+.machine .addr, .machine .seen { font-size: 0.8125rem; color: var(--muted); }
+.machine.new { border-style: dashed; }
+.machine:disabled { cursor: default; }
+.machine:disabled:not([aria-pressed="true"]) { opacity: 0.5; }
+.machine.new .name { font-weight: 550; }
+
+/* Mockup state switcher (not part of the design) */
+.mock {
+  max-width: 1080px; width: 100%; margin: 0 auto;
+  padding: 16px clamp(16px, 4vw, 40px) 28px;
+  font-size: 0.8125rem; color: var(--muted);
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+}
+.mock button {
+  min-height: 36px; padding: 4px 12px; border: 1px dashed var(--border);
+  border-radius: var(--radius); background: transparent; color: var(--muted); cursor: pointer;
+}
+.mock button:hover { color: var(--text); }
+
+/* Settings: a panel that comes out of the edge */
+.scrim {
+  position: fixed; inset: 0; z-index: 10;
+  background: color-mix(in srgb, var(--background) 55%, transparent);
+  opacity: 0; pointer-events: none; transition: opacity 220ms;
+}
+.drawer {
+  position: fixed; z-index: 11; top: 0; right: 0; bottom: 0;
+  width: min(460px, 100%);
+  background: var(--surface);
+  border-radius: var(--popup-radius) 0 0 var(--popup-radius);
+  display: flex; flex-direction: column;
+  transform: translateX(100%); visibility: hidden;
+  transition: transform 300ms cubic-bezier(.2,.7,.2,1), visibility 0s 300ms;
+}
+.drawer::before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px;
+  background: linear-gradient(to bottom, var(--accent), var(--accent-end));
+  border-radius: 2px;
+}
+body.settings-open .scrim { opacity: 1; pointer-events: auto; }
+body.settings-open .drawer {
+  transform: none; visibility: visible;
+  transition: transform 300ms cubic-bezier(.2,.7,.2,1), visibility 0s;
+}
+@media (prefers-reduced-motion: reduce) {
+  .drawer, body.settings-open .drawer, .scrim, .machine { transition: none; }
+}
+.drawer-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 16px 12px 28px; border-bottom: 1px solid var(--border);
+}
+.drawer-head h2 { font-size: 1.25rem; font-weight: 600; }
+.drawer-body { overflow-y: auto; padding: 8px 28px 32px; overscroll-behavior: contain; }
+.group { padding: 22px 0; border-bottom: 1px solid var(--border); }
+.group:last-child { border-bottom: 0; }
+.group h3 { font-size: 1rem; font-weight: 600; margin-bottom: 12px; }
+.help { font-size: 0.875rem; color: var(--muted); margin-top: 8px; max-width: 60ch; }
+
+.setting-machines { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.setting-machines li {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 8px 8px 8px 14px; border: 1px solid var(--border); border-radius: var(--radius);
+  border-left: 2px solid var(--guest);
+}
+.setting-machines .name { color: var(--guest); font-weight: 550; }
+.setting-machines .addr { font-size: 0.8125rem; color: var(--muted); display: block; }
+.empty { color: var(--muted); font-size: 0.875rem; }
+
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+legend { padding: 0; font-size: 0.9375rem; margin-bottom: 8px; }
+.segmented {
+  display: flex; flex-wrap: wrap; gap: 4px; padding: 4px;
+  background: var(--background); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.segmented label { flex: 1 1 0; position: relative; }
+.segmented.lead { display: grid; grid-template-columns: 1fr 1fr; }
+.segmented.lead label:first-child { grid-column: 1 / -1; }
+.segmented input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.segmented span {
+  display: flex; align-items: center; justify-content: center; text-align: center;
+  min-height: 40px; padding: 6px 12px; border-radius: calc(var(--radius) - 2px);
+  color: var(--muted); font-size: 0.9375rem;
+}
+.segmented input:checked + span { background: var(--surface-raised); color: var(--text); box-shadow: inset 0 -2px 0 var(--accent); }
+.segmented input:focus-visible + span {
+  box-shadow: 0 0 0 1px var(--accent), 0 0 var(--glow) color-mix(in srgb, var(--accent) 27%, transparent);
+}
+.segmented label:hover span { color: var(--text); }
+
+.switch {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  min-height: 48px; cursor: pointer;
+}
+.switch + .switch { border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
+.switch input {
+  appearance: none; -webkit-appearance: none; flex: none; margin: 0;
+  width: 44px; height: 26px; border-radius: 13px; position: relative; cursor: pointer;
+  background: var(--surface-raised); border: 1px solid var(--border);
+  transition: background 160ms;
+}
+.switch input::after {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px;
+  border-radius: 50%; background: var(--muted); transition: transform 160ms, background 160ms;
+}
+.switch input:checked { background: var(--accent); border-color: var(--accent); }
+.switch input:checked::after { transform: translateX(18px); background: var(--on-accent); }
+.spaced { margin-top: 14px; }
+[hidden] { display: none !important; }
+
+/* Narrow: the screens stack and the edge turns horizontal */
+@media (max-width: 760px) {
+  .device-wrap, .machines { grid-column: 1; grid-row: auto; }
+  /* Connected on a phone: the machine sits above, so the edge is the top side */
+  .desk { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1.2fr) minmax(0, 1fr); padding: 16px 8px 8px; gap: 8px; }
+  .files { grid-template-columns: minmax(0, 1fr); }
+  .files nav { display: none; }
+  .session-edge { top: 0; left: 0; right: 0; bottom: auto; width: auto; height: 2px;
+    background: linear-gradient(to right, var(--guest), var(--accent-end) 45%, var(--accent)); }
+  .handle { top: 0; left: 50%; right: auto; transform: translateX(-50%); width: 72px; height: 44px; align-items: flex-start; justify-content: center; }
+  .handle .tab { width: 56px; height: 14px; border-radius: 0 0 7px 7px; border: 1px solid var(--border); border-top: 0; }
+  .handle .tab svg { transform: rotate(90deg); }
+  .quick { top: 22px; right: 12px; left: 12px; width: auto; transform: none; }
+  .toast { left: 12px; right: 12px; bottom: 12px; max-width: none; }
+  /* Machines on top, this device below: the edge is the device's top side */
+  .stage { grid-template-columns: minmax(0, 1fr); }
+  .device-wrap > .screen-label { display: none; }
+  .device {
+    border: 1px solid var(--border); border-top: 0;
+    border-radius: 0 0 var(--radius) var(--radius); min-height: 0;
+    padding: 24px 20px 28px;
+  }
+  .edge { bottom: auto; top: -1px; left: -1px; right: -1px; width: auto; height: 2px; }
+  .stage[data-state="chosen"] .edge,
+  .stage[data-state="connecting"] .edge {
+    background: repeating-linear-gradient(to right, var(--muted) 0 6px, transparent 6px 12px);
+  }
+  .stage[data-state="error"] .edge {
+    background: repeating-linear-gradient(to right, var(--danger) 0 6px, transparent 6px 12px);
+  }
+  .stage[data-state="connected"] .edge {
+    width: auto; height: 3px; right: -1px; top: -2px;
+    background: linear-gradient(to right, var(--guest), var(--accent-end) 40%, var(--accent));
+    box-shadow:
+      0 -6px var(--glow) color-mix(in srgb, var(--guest) 45%, transparent),
+      0 6px var(--glow) color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+  @keyframes light-edge {
+    from { clip-path: inset(0 100% 0 0); box-shadow: none; }
+    70% { clip-path: inset(0 0 0 0); }
+    to { clip-path: inset(0 0 0 0); }
+  }
+  .machines-head { padding: 0; }
+  .machine-list {
+    grid-auto-flow: column; grid-auto-columns: minmax(148px, 46%);
+    overflow-x: auto; scroll-snap-type: x proximity; gap: 10px;
+    align-items: end; scrollbar-width: none;
+  }
+  .machine-list::-webkit-scrollbar { display: none; }
+  .device h1 { font-size: 1.4rem; }
+  .machine-list li { scroll-snap-align: start; padding-bottom: 14px; height: 100%; }
+  .machine-list li:has(.machine[aria-pressed="true"]) { padding-bottom: 0; }
+  .machine {
+    width: 100%; margin-left: 0; height: 100%; min-height: 0;
+    grid-template-columns: 1fr; border-radius: var(--radius) var(--radius) 0 0;
+    padding: 12px 14px;
+    transition: border-color 160ms;
+  }
+  .machine svg { grid-row: auto; }
+  .machine[aria-pressed="true"] { border-left-color: var(--guest); border-bottom-color: transparent; }
+  .drawer {
+    top: auto; left: 0; width: 100%; max-height: 88vh; max-height: 88dvh;
+    border-radius: var(--popup-radius) var(--popup-radius) 0 0;
+    transform: translateY(100%);
+  }
+  .drawer::before {
+    left: 0; right: 0; top: 0; bottom: auto; width: auto; height: 2px;
+    background: linear-gradient(to right, var(--accent), var(--accent-end));
+  }
+  .drawer-head { padding-left: 16px; }
+  .drawer-body { padding: 4px 16px 28px; }
+}
+</style>
+</head>
+<body>
+<header class="bar">
+  <span class="brand wide">Tileception</span>
+  <button class="icon-button" id="open-settings" type="button" aria-label="Settings" aria-expanded="false" aria-controls="settings">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="3"/>
+      <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.2.6.77 1 1.4 1.03H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15z"/>
+    </svg>
+  </button>
+</header>
+
+<main id="main">
+  <div class="stage" id="stage" data-state="idle">
+    <section class="machines" aria-labelledby="machines-title">
+      <p class="screen-label machines-head" id="machines-title">Your machines</p>
+      <ul class="machine-list" id="machine-list"></ul>
+    </section>
+    <div class="device-wrap">
+      <p class="screen-label" id="device-label">This device</p>
+      <section class="device" aria-labelledby="device-label">
+        <div class="edge" aria-hidden="true"></div>
+
+        <div class="connect-view">
+          <h1 id="device-title" class="wide">Use your Tileception machine from this device.</h1>
+          <p class="lede">Choose a machine at this edge, or add one. Once connected, its pointer can cross over to this screen.</p>
+
+          <form id="connect-form" novalidate>
+            <div class="field">
+              <label for="address">Address</label>
+              <input id="address" name="address" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="192.168.1.20 or name.local" required>
+            </div>
+            <div class="field">
+              <label for="passphrase">Passphrase</label>
+              <input id="passphrase" name="passphrase" type="password" autocomplete="current-password">
+            </div>
+            <div class="actions-row">
+              <button class="button primary" id="connect" type="submit">Connect</button>
+            </div>
+            <p class="status" id="status" role="status" aria-live="polite"></p>
+            <p class="hint">Your browser asks once to allow access to devices on your local network. Allow it, or the connection is blocked.</p>
+          </form>
+        </div>
+
+      </section>
+    </div>
+
+  </div>
+</main>
+
+<section class="session" id="session" tabindex="-1" aria-labelledby="session-label" hidden>
+  <h1 class="visually-hidden" id="session-label">Windows from <span data-machine-name>Robin's desktop</span></h1>
+  <div class="desk">
+    <article class="win focused" aria-label="Terminal">
+      <div class="win-title">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M4.5 6l2 2-2 2M8.5 10.5h3"/></svg>
+        <span>Terminal</span><span class="from" data-machine-name>Robin's desktop</span>
+      </div>
+<pre class="term"><span class="p">robin@desktop</span> <span class="d">~/werk/tileception</span>
+$ cargo plane build --release -p tileception
+<span class="d">   Compiling tileception-core v0.1.0
+   Compiling tileception v0.1.0</span>
+<span class="ok">    Finished</span> release profile in 41.20s
+$ <span class="caret"></span></pre>
+    </article>
+    <article class="win" aria-label="Files">
+      <div class="win-title">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M1.5 4.5v8a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-6a1 1 0 0 0-1-1H8L6.5 3h-4a1 1 0 0 0-1 1.5z"/></svg>
+        <span>Files</span><span class="from" data-machine-name>Robin's desktop</span>
+      </div>
+      <div class="files">
+        <nav aria-label="Places"><span>Home</span><span class="here">werk</span><span>Pictures</span><span>Downloads</span></nav>
+        <ul>
+          <li class="sel"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M1.5 4.5v8a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-6a1 1 0 0 0-1-1H8L6.5 3h-4a1 1 0 0 0-1 1.5z"/></svg>tileception<span class="when">Today</span></li>
+          <li><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M1.5 4.5v8a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-6a1 1 0 0 0-1-1H8L6.5 3h-4a1 1 0 0 0-1 1.5z"/></svg>cargo-plane<span class="when">Monday</span></li>
+          <li><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3.5 1.5h6l3 3v10h-9z M9.5 1.5v3h3"/></svg>notes.md<span class="when">Last week</span></li>
+          <li><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1"/><path d="M1.5 11l4-4 3 3 2-2 4 4"/></svg>edge-sketch.png<span class="when">Last week</span></li>
+        </ul>
+      </div>
+    </article>
+  </div>
+
+  <div class="session-edge" aria-hidden="true"></div>
+  <button class="handle" id="handle" type="button" aria-expanded="false" aria-controls="quick" aria-label="Actions and settings">
+    <span class="tab"><svg viewBox="0 0 4 20" fill="currentColor" aria-hidden="true"><circle cx="2" cy="4" r="1.3"/><circle cx="2" cy="10" r="1.3"/><circle cx="2" cy="16" r="1.3"/></svg></span>
+  </button>
+  <div class="quick" id="quick" role="dialog" aria-label="Quick actions" hidden>
+    <p class="quick-status"><span class="dot" aria-hidden="true"></span><span><span class="name" data-machine-name>Robin's desktop</span><span class="ms">, 23 ms</span></span></p>
+    <div class="quick-grid">
+      <button class="button" type="button" data-action="fullscreen">Full screen</button>
+      <button class="button" type="button" data-action="paste">Paste to machine</button>
+      <button class="button" type="button" data-action="keyboard">Keyboard</button>
+      <button class="button danger" type="button" data-action="disconnect">Disconnect</button>
+    </div>
+    <button class="to-settings" type="button" data-action="settings">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/></svg>
+      All settings
+    </button>
+  </div>
+  <p class="toast" id="toast" role="status" hidden></p>
+  <textarea class="kbd-sink" id="kbd-sink" aria-label="Type on the machine" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+</section>
+
+<div class="mock" aria-label="Mockup states">
+  <span>Mockup, show a state:</span>
+  <button type="button" data-mock="idle">Not connected</button>
+  <button type="button" data-mock="connecting">Connecting</button>
+  <button type="button" data-mock="error">Error</button>
+  <button type="button" data-mock="connected">Connected</button>
+</div>
+
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+  <div class="drawer-head">
+    <h2 id="settings-title" class="wide">Settings</h2>
+    <button class="icon-button" id="close-settings" type="button" aria-label="Close settings">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+  <div class="drawer-body">
+    <section class="group" aria-labelledby="g-machines">
+      <h3 id="g-machines">Machines</h3>
+      <ul class="setting-machines" id="setting-machines"></ul>
+    </section>
+
+    <section class="group" aria-labelledby="g-video">
+      <h3 id="g-video">Video</h3>
+      <fieldset>
+        <legend>Decoder</legend>
+        <div class="segmented lead">
+          <label><input type="radio" name="decoder" value="auto" checked aria-describedby="decoder-help"><span>Automatic (recommended)</span></label>
+          <label><input type="radio" name="decoder" value="hardware"><span>Hardware</span></label>
+          <label><input type="radio" name="decoder" value="software"><span>Software</span></label>
+        </div>
+      </fieldset>
+      <p class="help" id="decoder-help">Automatic tries both when you connect and keeps the quicker one. Software can show frames sooner but uses more battery.</p>
+      <label class="switch spaced"><span>Lower quality on slow networks</span><input type="checkbox" role="switch" checked></label>
+    </section>
+
+    <section class="group" aria-labelledby="g-input">
+      <h3 id="g-input">Input</h3>
+      <fieldset>
+        <legend>Touch works as</legend>
+        <div class="segmented">
+          <label><input type="radio" name="touch" value="trackpad" checked><span>Trackpad</span></label>
+          <label><input type="radio" name="touch" value="direct"><span>Direct touch</span></label>
+        </div>
+      </fieldset>
+      <label class="switch spaced"><span>Send keyboard shortcuts to the machine</span><input type="checkbox" role="switch" checked aria-describedby="keys-help"></label>
+      <p class="help" id="keys-help">Shortcuts such as Ctrl+W go to Tileception instead of closing this tab, while in full screen.</p>
+    </section>
+
+    <section class="group" aria-labelledby="g-clip">
+      <h3 id="g-clip">Clipboard</h3>
+      <label class="switch"><span>Send what you copy here to the machine</span><input type="checkbox" role="switch" checked></label>
+      <label class="switch"><span>Copy from the machine to this device</span><input type="checkbox" role="switch" checked></label>
+    </section>
+
+    <section class="group" aria-labelledby="g-look">
+      <h3 id="g-look">Appearance</h3>
+      <label class="switch"><span>Follow the machine's theme</span><input type="checkbox" role="switch" id="follow-theme" checked aria-describedby="theme-help"></label>
+      <p class="help" id="theme-help">Uses the colours of the machine you connect to.</p>
+      <fieldset id="own-theme" class="spaced" hidden>
+        <legend>Theme on this device</legend>
+        <div class="segmented">
+          <label><input type="radio" name="theme" value="light"><span>Light</span></label>
+          <label><input type="radio" name="theme" value="dark" checked><span>Dark</span></label>
+          <label><input type="radio" name="theme" value="system"><span>Match this device</span></label>
+        </div>
+      </fieldset>
+    </section>
+
+    <section class="group" aria-labelledby="g-actions">
+      <h3 id="g-actions">Actions</h3>
+      <div class="actions-row">
+        <button class="button" type="button" data-action="fullscreen" data-needs-connection>Full screen</button>
+        <button class="button" type="button" data-action="paste" data-needs-connection>Paste to machine</button>
+        <button class="button danger" type="button" data-action="disconnect" data-needs-connection>Disconnect</button>
+      </div>
+      <p class="help" id="actions-note">Connect to a machine first.</p>
+    </section>
+  </div>
+</aside>
+
+<script>
+// Host theme: ?accent=f2b04c&guest=5c8ff2 (names as the custom properties, with _ or -).
+(function () {
+  var allowed = ["background", "surface", "surface-raised", "border", "text", "muted",
+    "accent", "accent-end", "on-accent", "danger", "warning", "guest", "radius", "popup-radius"];
+  var params = new URLSearchParams(location.search);
+  var hostTheme = {};
+  params.forEach(function (raw, key) {
+    var name = key.toLowerCase().replace(/_/g, "-");
+    if (allowed.indexOf(name) < 0) return;
+    var value = raw.trim();
+    if (/radius$/.test(name)) {
+      if (/^\d+(\.\d+)?$/.test(value)) value += "px";
+      if (!/^\d+(\.\d+)?(px|rem|em)$/.test(value)) return;
+    } else {
+      value = value.replace(/^#/, "");
+      if (!/^([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(value)) return;
+      value = "#" + value;
+    }
+    hostTheme["--" + name] = value;
+  });
+  // Stands in for the theme the connected machine sends.
+  window.applyHostTheme = function (on) {
+    Object.keys(hostTheme).forEach(function (k) {
+      if (on) document.documentElement.style.setProperty(k, hostTheme[k]);
+      else document.documentElement.style.removeProperty(k);
+    });
+  };
+  window.applyHostTheme(true);
+})();
+
+(function () {
+  var machines = [
+    { id: "desktop", name: "Robin's desktop", address: "192.168.178.69", seen: "Connected today" },
+    { id: "studio", name: "Studio laptop", address: "studio.local", seen: "Last week" }
+  ];
+  var chosen = null;      // machine id, "new" or null
+  var state = "idle";     // idle | chosen | connecting | error | connected
+  var timer = null;
+
+  var stage = document.getElementById("stage");
+  var list = document.getElementById("machine-list");
+  var settingsList = document.getElementById("setting-machines");
+  var address = document.getElementById("address");
+  var passphrase = document.getElementById("passphrase");
+  var connectBtn = document.getElementById("connect");
+  var status = document.getElementById("status");
+  var form = document.getElementById("connect-form");
+
+  var screenIcon = '<svg viewBox="0 0 34 26" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">' +
+    '<rect x="1" y="1" width="32" height="20" rx="2"/><path d="M15 1v20M15 11h18M12 25h10"/></svg>';
+  var newIcon = '<svg viewBox="0 0 34 26" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 3" aria-hidden="true">' +
+    '<rect x="1" y="1" width="32" height="20" rx="2"/><path d="M17 6v10M12 11h10" stroke-dasharray="none"/></svg>';
+
+  function byId(id) { return machines.filter(function (m) { return m.id === id; })[0]; }
+  function esc(s) { return s.replace(/[&<>"']/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; }); }
+
+  function render() {
+    stage.dataset.state = state;
+    var html = machines.map(function (m) {
+      var seen = state === "connected" && chosen === m.id ? "Connected" : m.seen;
+      return '<li><button type="button" class="machine" data-id="' + m.id + '" aria-pressed="' + (chosen === m.id) + '">' +
+        screenIcon + '<span class="name wide">' + esc(m.name) + '</span><span class="addr">' + esc(m.address) +
+        '</span><span class="seen">' + esc(seen) + '</span></button></li>';
+    }).join("");
+    html += '<li><button type="button" class="machine new" data-id="new" aria-pressed="' + (chosen === "new") + '">' +
+      newIcon + '<span class="name">Add a machine</span><span class="addr">By address</span></button></li>';
+    list.innerHTML = html;
+    list.querySelectorAll(".machine").forEach(function (b) {
+      b.disabled = state === "connecting" || state === "connected";
+    });
+
+    settingsList.innerHTML = machines.length ? machines.map(function (m) {
+      return '<li><span><span class="name">' + esc(m.name) + '</span><span class="addr">' + esc(m.address) +
+        '</span></span><button type="button" class="button" data-forget="' + m.id + '" aria-label="Forget ' + esc(m.name) + '">Forget</button></li>';
+    }).join("") : '<li class="empty">No remembered machines. Machines you connect to appear here.</li>';
+
+    var m = byId(chosen);
+    connectBtn.textContent = state === "connecting" ? "Connecting" : (m ? "Connect to " + m.name : "Connect");
+    connectBtn.disabled = state === "connecting";
+    connectBtn.setAttribute("aria-busy", state === "connecting");
+    document.querySelector('label[for="passphrase"]').innerHTML = m
+      ? 'Passphrase <span class="hint">(saved for <span class="for-machine">' + esc(m.name) + '</span>)</span>'
+      : "Passphrase";
+
+    status.className = "status";
+    if (state === "connecting") {
+      status.classList.add("working");
+      status.textContent = "Connecting to " + (address.value || "the machine") + ". Waiting for an answer.";
+    } else if (state === "error") {
+      status.classList.add("error");
+      status.innerHTML = "<strong>No answer from " + esc(address.value || "192.168.178.69") + ".</strong> " +
+        "Check that Tileception is running there and that handoff is on.";
+    } else {
+      status.textContent = "";
+    }
+
+    var name = m ? m.name : (address.value || "the machine");
+    document.querySelectorAll("[data-machine-name]").forEach(function (el) { el.textContent = name; });
+
+    var connected = state === "connected";
+    document.querySelectorAll("[data-needs-connection]").forEach(function (b) { b.disabled = !connected; });
+    document.getElementById("actions-note").hidden = connected;
+  }
+
+  function choose(id) {
+    chosen = id;
+    var m = byId(id);
+    address.value = m ? m.address : "";
+    passphrase.value = "";
+    state = id ? "chosen" : "idle";
+    render();
+    (m ? connectBtn : address).focus();
+  }
+
+  // The one dummy machine that answers.
+  var ANSWERS = "192.168.178.69";
+  var session = document.getElementById("session");
+  var handle = document.getElementById("handle");
+  var quick = document.getElementById("quick");
+  var toast = document.getElementById("toast");
+  var toastTimer = null;
+
+  function connect() {
+    clearTimeout(timer);
+    var addr = address.value.trim();
+    if (!addr) {
+      state = chosen ? "chosen" : "idle";
+      render();
+      status.className = "status error";
+      status.innerHTML = "<strong>No address yet.</strong> Type the machine's address, or choose one at the edge.";
+      address.focus();
+      return;
+    }
+    if (addr === ANSWERS && (!chosen || chosen === "new") && byId("desktop")) chosen = "desktop";
+    state = "connecting";
+    render();
+    timer = setTimeout(function () {
+      if (addr === ANSWERS) setConnected(true);
+      else { state = "error"; render(); connectBtn.focus(); }
+    }, 1000);
+  }
+
+  function setConnected(animate) {
+    clearTimeout(timer);
+    state = "connected";
+    render();
+    document.body.classList.add("connected");
+    session.hidden = false;
+    session.classList.remove("just-lit");
+    if (animate) { void session.offsetWidth; session.classList.add("just-lit"); }
+    session.focus({ preventScroll: true });
+  }
+
+  function disconnect() {
+    clearTimeout(timer);
+    closeQuick(false);
+    if (document.body.classList.contains("settings-open")) closeSettings(true);
+    if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(function () {});
+    session.hidden = true;
+    session.classList.remove("just-lit");
+    document.body.classList.remove("connected");
+    state = chosen ? "chosen" : "idle";
+    render();
+    connectBtn.focus();
+  }
+
+  function openQuick() {
+    quick.hidden = false;
+    handle.setAttribute("aria-expanded", "true");
+    quick.querySelector("button").focus();
+  }
+  function closeQuick(refocus) {
+    if (quick.hidden) return;
+    quick.hidden = true;
+    handle.setAttribute("aria-expanded", "false");
+    if (refocus) handle.focus();
+  }
+  handle.addEventListener("click", function () { quick.hidden ? openQuick() : closeQuick(true); });
+  document.addEventListener("pointerdown", function (e) {
+    if (!quick.hidden && !quick.contains(e.target) && !handle.contains(e.target)) closeQuick(false);
+  });
+
+  function say(text) {
+    clearTimeout(toastTimer);
+    toast.textContent = text;
+    toast.hidden = false;
+    toastTimer = setTimeout(function () { toast.hidden = true; }, 2600);
+  }
+
+  function syncFullscreen() {
+    var on = !!document.fullscreenElement;
+    document.querySelectorAll('[data-action="fullscreen"]').forEach(function (b) {
+      b.textContent = on ? "Leave full screen" : "Full screen";
+    });
+  }
+  document.addEventListener("fullscreenchange", syncFullscreen);
+
+  list.addEventListener("click", function (e) {
+    var b = e.target.closest(".machine");
+    if (!b) return;
+    choose(chosen === b.dataset.id ? null : b.dataset.id);
+  });
+  form.addEventListener("submit", function (e) { e.preventDefault(); connect(); });
+  address.addEventListener("input", function () {
+    if (chosen && chosen !== "new" && byId(chosen).address !== address.value) chosen = "new";
+    if (state === "error") state = chosen ? "chosen" : "idle";
+    render();
+  });
+
+  document.addEventListener("click", function (e) {
+    var a = e.target.closest("[data-action]");
+    if (a) {
+      var act = a.dataset.action;
+      var name = (byId(chosen) || {}).name || "the machine";
+      if (act === "disconnect") disconnect();
+      else if (act === "fullscreen") {
+        if (document.fullscreenElement) document.exitFullscreen().catch(function () {});
+        else if (document.documentElement.requestFullscreen) {
+          document.documentElement.requestFullscreen().catch(function () {
+            say("This browser does not allow full screen here.");
+          });
+        }
+        closeQuick(true);
+      } else if (act === "paste") {
+        closeQuick(true);
+        say("Sent what you copied here to " + name + ".");
+      } else if (act === "keyboard") {
+        closeQuick(false);
+        document.getElementById("kbd-sink").focus();
+        say("Typing goes to " + name + ".");
+      } else if (act === "settings") {
+        closeQuick(false);
+        openSettings();
+      }
+      return;
+    }
+    var f = e.target.closest("[data-forget]");
+    if (f) {
+      var id = f.dataset.forget;
+      if (chosen === id) { if (state === "connected") disconnect(); chosen = null; state = "idle"; address.value = ""; }
+      machines = machines.filter(function (m) { return m.id !== id; });
+      render();
+      var next = settingsList.querySelector("[data-forget]") || document.getElementById("close-settings");
+      next.focus();
+      return;
+    }
+    var mock = e.target.closest("[data-mock]");
+    if (mock) {
+      clearTimeout(timer);
+      var st = mock.dataset.mock;
+      var desk = byId("desktop"), studio = byId("studio");
+      if (st === "idle") { chosen = null; address.value = ""; state = "idle"; render(); }
+      else if (st === "connecting") {
+        chosen = desk ? "desktop" : "new"; address.value = ANSWERS; state = "connecting"; render();
+      } else if (st === "error") {
+        chosen = studio ? "studio" : "new"; address.value = studio ? studio.address : "studio.local";
+        state = "error"; render();
+      } else {
+        chosen = desk ? "desktop" : "new"; address.value = ANSWERS; setConnected(true);
+      }
+    }
+  });
+
+  // Settings drawer
+  var openBtn = document.getElementById("open-settings");
+  var closeBtn = document.getElementById("close-settings");
+  var drawer = document.getElementById("settings");
+  var main = document.getElementById("main");
+  function openSettings() {
+    document.body.classList.add("settings-open");
+    openBtn.setAttribute("aria-expanded", "true");
+    main.inert = true;
+    session.inert = true;
+    closeBtn.focus();
+  }
+  function closeSettings(quiet) {
+    document.body.classList.remove("settings-open");
+    openBtn.setAttribute("aria-expanded", "false");
+    main.inert = false;
+    session.inert = false;
+    if (quiet === true) return;
+    (state === "connected" ? handle : openBtn).focus();
+  }
+  openBtn.addEventListener("click", openSettings);
+  closeBtn.addEventListener("click", closeSettings);
+  document.getElementById("scrim").addEventListener("click", closeSettings);
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && !quick.hidden) { e.preventDefault(); closeQuick(true); return; }
+    if (!document.body.classList.contains("settings-open")) return;
+    if (e.key === "Escape") { e.preventDefault(); closeSettings(); return; }
+    if (e.key === "Tab") {
+      var items = Array.prototype.filter.call(
+        drawer.querySelectorAll("button, input"),
+        function (el) { return !el.disabled && el.offsetParent !== null && !(el.type === "radio" && !el.checked); });
+      var first = items[0], last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+  });
+
+  // Appearance
+  var follow = document.getElementById("follow-theme");
+  var own = document.getElementById("own-theme");
+  function applyTheme() {
+    own.hidden = follow.checked;
+    var picked = document.querySelector('input[name="theme"]:checked').value;
+    window.applyHostTheme(follow.checked);
+    if (follow.checked || picked === "dark") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.setAttribute("data-theme", picked);
+  }
+  follow.addEventListener("change", applyTheme);
+  document.querySelectorAll('input[name="theme"]').forEach(function (r) { r.addEventListener("change", applyTheme); });
+
+  render();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,1542 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<title>Tileception web</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:wght@400;500;600;700&display=swap" rel="stylesheet">
+<script>
+  /* Host theme: ?accent=f2b04c&surface_raised=fff&radius=8 sets the matching custom property on :root.
+     The same values stand in for the theme the connected machine sends, so the stage gets them too. */
+  window.hostTheme = {};
+  (function () {
+    var names = ["accent", "accent-end", "background", "surface", "surface-raised", "border", "text",
+      "muted", "on-accent", "danger", "warning", "radius", "popup-radius", "glow"];
+    var lengths = { "radius": 1, "popup-radius": 1, "glow": 1 };
+    var params = new URLSearchParams(location.search);
+    names.forEach(function (name) {
+      var raw = params.get(name);
+      if (raw === null) raw = params.get(name.replace(/-/g, "_"));
+      if (raw === null) return;
+      raw = raw.trim();
+      var value = null;
+      if (lengths[name]) {
+        var m = /^(\d+(?:\.\d+)?)(px|rem)?$/.exec(raw);
+        if (m) value = m[1] + (m[2] || "px");
+      } else if (/^#?([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(raw)) {
+        value = raw.charAt(0) === "#" ? raw : "#" + raw;
+      }
+      if (!value) return;
+      window.hostTheme["--" + name] = value;
+      document.documentElement.style.setProperty("--" + name, value);
+    });
+  })();
+</script>
+<style>
+  /* Light graphite: the default scheme for this option. */
+  :root {
+    --background: #e7eaee;
+    --surface: #f3f5f7;
+    --surface-raised: #ffffff;
+    --border: #c9cfd7;
+    --text: #1a1e24;
+    --muted: #555c67;
+    --accent: #2bd4a7;
+    --accent-end: #5c8ff2;
+    --on-accent: #0d1117;
+    --danger: #f0646a;
+    --warning: #f2b04c;
+    --radius: 6px;
+    --popup-radius: 10px;
+    --glow: 18px;
+
+    /* Derived: accent and danger dark enough to read as text on light surfaces. */
+    --accent-ink: #12866a;
+    --accent-ink: color-mix(in oklab, var(--accent) 58%, #000);
+    --danger-ink: #b23d42;
+    --danger-ink: color-mix(in oklab, var(--danger) 70%, #000);
+    --shade: rgb(22 28 38 / 0.16);
+    --knob-on: #ffffff;
+    --scrim: rgb(22 28 38 / 0.38);
+    color-scheme: light;
+
+    --font: "Atkinson Hyperlegible Next", "Atkinson Hyperlegible", "Noto Sans", system-ui, sans-serif;
+    --round: calc(var(--radius) * 2);
+    --sheet-radius: calc(var(--popup-radius) * 2);
+    --pad: 16px;
+    --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --background: #1c1f24;
+      --surface: #24272e;
+      --surface-raised: #2e323a;
+      --border: #343842;
+      --text: #e8eaee;
+      --muted: #8b919c;
+      --accent-ink: var(--accent);
+      --danger-ink: var(--danger);
+      --shade: rgb(0 0 0 / 0.45);
+      --scrim: rgb(0 0 0 / 0.55);
+      --knob-on: var(--on-accent);
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --background: #1c1f24;
+    --surface: #24272e;
+    --surface-raised: #2e323a;
+    --border: #343842;
+    --text: #e8eaee;
+    --muted: #8b919c;
+    --accent-ink: var(--accent);
+    --danger-ink: var(--danger);
+    --shade: rgb(0 0 0 / 0.45);
+    --scrim: rgb(0 0 0 / 0.55);
+    --knob-on: var(--on-accent);
+    color-scheme: dark;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background: var(--background);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 1rem;
+    line-height: 1.5;
+    -webkit-tap-highlight-color: transparent;
+    overflow-x: hidden;
+  }
+  body.locked { overflow: hidden; }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  svg { flex: none; }
+  .vh {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
+  :focus-visible {
+    outline: 3px solid var(--accent-ink);
+    outline-offset: 2px;
+  }
+
+  /* ---------- Page frame ---------- */
+  .app {
+    min-height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    padding-top: env(safe-area-inset-top);
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
+    transition: transform 360ms var(--ease-out), filter 360ms var(--ease-out);
+    transform-origin: 50% 100%;
+  }
+  body.sheet-open .app { transform: scale(0.985); filter: saturate(0.7); }
+
+  .top {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 18px var(--pad) 0;
+  }
+  .brand {
+    font-weight: 700;
+    font-size: 1.125rem;
+    letter-spacing: -0.01em;
+  }
+  .brand-sub { color: var(--muted); font-size: 1rem; }
+
+  .intro {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: 32px var(--pad) 28px;
+  }
+  .intro h1 {
+    margin: 0;
+    font-size: clamp(1.75rem, 1.1rem + 2.8vw, 3rem);
+    line-height: 1.12;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    max-width: 16ch;
+  }
+  .intro p {
+    margin: 14px 0 0;
+    max-width: 46ch;
+    color: var(--muted);
+    font-size: 1.0625rem;
+  }
+
+  /* ---------- The dock: everything you touch lives here, under the thumb ---------- */
+  .dock {
+    position: relative;
+    background: var(--surface-raised);
+    border-top: 1px solid var(--border);
+    border-radius: var(--sheet-radius) var(--sheet-radius) 0 0;
+    box-shadow: 0 -10px 30px -18px var(--shade);
+    padding: 20px var(--pad) calc(14px + env(safe-area-inset-bottom));
+    width: 100%;
+    margin: 0 auto;
+  }
+  .dock-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 4px 8px;
+  }
+  .dock h2 {
+    margin: 0;
+    font-size: 1.0625rem;
+    font-weight: 600;
+  }
+  .dock-count { color: var(--muted); font-size: 0.9375rem; }
+
+  .machines { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  .machine {
+    width: 100%;
+    min-height: 76px;
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr) 24px;
+    align-items: center;
+    gap: 14px;
+    padding: 12px 12px 12px 14px;
+    text-align: left;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--round);
+    transition: background-color 160ms, border-color 160ms, transform 120ms;
+  }
+  .machine:hover { border-color: var(--muted); }
+  .machine:active { transform: scale(0.99); }
+  .machine-icon {
+    width: 48px; height: 48px;
+    display: grid; place-items: center;
+    border-radius: var(--radius);
+    background: var(--surface-raised);
+    border: 1px solid var(--border);
+    color: var(--accent-ink);
+  }
+  .machine-text { min-width: 0; display: grid; gap: 2px; }
+  .machine-name {
+    font-size: 1.125rem;
+    font-weight: 600;
+    line-height: 1.25;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .machine-meta {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    column-gap: 12px;
+    color: var(--muted);
+    font-size: 0.9375rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .machine-meta span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .machine-go { color: var(--muted); display: grid; place-items: center; }
+  .machine[aria-busy="true"] { border-color: var(--accent-ink); }
+  .machine[data-failed="true"] { border-color: var(--danger-ink); }
+  .machines-empty {
+    margin: 0; padding: 18px 14px;
+    color: var(--muted);
+    border: 1px dashed var(--border);
+    border-radius: var(--round);
+  }
+
+  .spinner {
+    width: 22px; height: 22px;
+    border-radius: 50%;
+    border: 3px solid color-mix(in oklab, var(--accent-ink) 25%, transparent);
+    border-top-color: var(--accent-ink);
+    animation: spin 800ms linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Status line: connecting and errors appear right above the list. */
+  .status:empty { display: none; }
+  .status { margin-bottom: 12px; }
+  .notice {
+    display: grid;
+    grid-template-columns: 24px 1fr;
+    gap: 12px;
+    align-items: start;
+    padding: 14px;
+    border-radius: var(--round);
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .notice p { margin: 0; }
+  .notice strong { font-weight: 600; }
+  .notice .sub { color: var(--muted); font-size: 0.9375rem; }
+  .notice.error {
+    border-color: var(--danger-ink);
+    background: color-mix(in oklab, var(--danger) 9%, var(--surface-raised));
+  }
+  .notice.error svg { color: var(--danger-ink); }
+  .notice-actions { grid-column: 2; display: flex; gap: 8px; margin-top: 4px; }
+
+  /* ---------- Add machine form ---------- */
+  .add {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows 320ms var(--ease-out);
+  }
+  .add.open { grid-template-rows: 1fr; }
+  .add-inner { overflow: hidden; min-height: 0; }
+  .add:not(.open) .add-inner { visibility: hidden; transition: visibility 0s 320ms; }
+  .add form { padding: 18px 4px 4px; display: grid; gap: 16px; }
+  .add-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .add-head h3 { margin: 0; font-size: 1.0625rem; font-weight: 600; }
+
+  .field { display: grid; gap: 6px; }
+  .field label { font-weight: 600; font-size: 0.9375rem; }
+  .input-wrap { position: relative; }
+  .input {
+    width: 100%;
+    min-height: 56px;
+    padding: 0 16px;
+    font-size: 1.0625rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--round);
+    color: var(--text);
+    transition: border-color 160ms, box-shadow 160ms;
+  }
+  .input::placeholder { color: var(--muted); opacity: 1; }
+  .input:hover { border-color: var(--muted); }
+  .input:focus { outline: none; border-color: var(--accent-ink); box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 35%, transparent); }
+  .input[aria-invalid="true"] { border-color: var(--danger-ink); }
+  .input.with-button { padding-right: 60px; }
+  .reveal {
+    position: absolute; right: 4px; top: 4px;
+    width: 48px; height: 48px;
+    display: grid; place-items: center;
+    background: none; border: 0; border-radius: var(--radius);
+    color: var(--muted);
+  }
+  .reveal[aria-pressed="true"] { color: var(--accent-ink); }
+  .field-error { margin: 0; color: var(--danger-ink); font-size: 0.9375rem; }
+  .field-error:empty { display: none; }
+  .hint {
+    margin: 0;
+    display: grid;
+    grid-template-columns: 20px 1fr;
+    gap: 10px;
+    color: var(--muted);
+    font-size: 0.9375rem;
+    max-width: 60ch;
+  }
+  .hint svg { margin-top: 2px; color: var(--accent-ink); }
+
+  /* ---------- Thumb bar: one fixed place for the next action ---------- */
+  .thumbbar {
+    display: flex;
+    gap: 12px;
+    margin-top: 16px;
+  }
+  .btn {
+    min-height: 48px;
+    padding: 0 18px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    border-radius: var(--round);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-weight: 600;
+    transition: background-color 160ms, border-color 160ms, transform 120ms, box-shadow 200ms;
+  }
+  .btn:hover { border-color: var(--muted); }
+  .btn:active { transform: scale(0.98); }
+  .btn.quiet { background: none; border-color: transparent; color: var(--accent-ink); padding: 0 12px; }
+  .btn.quiet:hover { background: var(--surface); }
+  .btn.warning { color: var(--danger-ink); }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+  .btn:disabled:hover { border-color: var(--border); }
+
+  .primary {
+    flex: 1;
+    min-height: 64px;
+    font-size: 1.125rem;
+    border: 0;
+    color: var(--on-accent);
+    background: linear-gradient(100deg, var(--accent), var(--accent-end));
+    box-shadow: 0 8px var(--glow) -8px color-mix(in oklab, var(--accent) 70%, transparent);
+    position: relative;
+    overflow: hidden;
+  }
+  .primary:hover { border: 0; box-shadow: 0 10px calc(var(--glow) * 1.3) -6px color-mix(in oklab, var(--accent) 80%, transparent); }
+  .primary[data-look="plain"] {
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border);
+    box-shadow: none;
+  }
+  .primary-label { display: inline-flex; align-items: center; gap: 10px; }
+  .primary.swap .primary-label { animation: swap 260ms var(--ease-out); }
+  @keyframes swap { from { transform: translateY(60%); opacity: 0; } to { transform: none; opacity: 1; } }
+
+  .gear {
+    width: 64px; height: 64px;
+    padding: 0;
+    flex: none;
+    border-radius: 50%;
+    background: var(--surface);
+  }
+  .gear svg { transition: transform 420ms var(--ease-out); }
+  .gear[aria-expanded="true"] svg { transform: rotate(90deg); }
+
+  /* ---------- Settings sheet ---------- */
+  .scrim {
+    position: fixed; inset: 0;
+    background: var(--scrim);
+    opacity: 0;
+    transition: opacity 320ms var(--ease-out);
+    z-index: 10;
+  }
+  .scrim[hidden] { display: none; }
+  body.sheet-open .scrim { opacity: 1; }
+
+  .sheet {
+    position: fixed;
+    z-index: 11;
+    left: 0; right: 0; bottom: 0;
+    max-height: calc(100dvh - 40px - env(safe-area-inset-top));
+    display: flex;
+    flex-direction: column;
+    background: var(--surface-raised);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-bottom: 0;
+    border-radius: var(--sheet-radius) var(--sheet-radius) 0 0;
+    box-shadow: 0 -20px 50px -20px var(--shade);
+    transform: translateY(calc(100% + 24px));
+    transition: transform 380ms var(--ease-out);
+    will-change: transform;
+  }
+  .sheet[hidden] { display: none; }
+  body.sheet-open .sheet { transform: translateY(0); }
+  .sheet.dragging { transition: none; }
+
+  .sheet-grab {
+    flex: none;
+    padding: 10px var(--pad) 8px;
+    padding-left: max(var(--pad), env(safe-area-inset-left));
+    padding-right: max(var(--pad), env(safe-area-inset-right));
+    touch-action: none;
+    cursor: grab;
+    border-bottom: 1px solid transparent;
+    transition: border-color 160ms;
+  }
+  .sheet.scrolled .sheet-grab { border-bottom-color: var(--border); }
+  .handle {
+    width: 44px; height: 5px;
+    margin: 0 auto 10px;
+    border-radius: 3px;
+    background: var(--border);
+  }
+  .sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .sheet-head h2 { margin: 0; font-size: 1.5rem; font-weight: 600; letter-spacing: -0.01em; }
+  .sheet-head h2:focus, .sheet-head h2:focus-visible, .add-head h3:focus { outline: none; }
+  .close {
+    width: 48px; height: 48px; padding: 0;
+    border-radius: 50%;
+  }
+  .sheet-body {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 8px var(--pad) calc(24px + env(safe-area-inset-bottom));
+    padding-left: max(var(--pad), env(safe-area-inset-left));
+    padding-right: max(var(--pad), env(safe-area-inset-right));
+  }
+  .group { padding: 18px 0 6px; }
+  .group + .group { border-top: 1px solid var(--border); }
+  .group h3 { margin: 0 0 10px; font-size: 1.125rem; font-weight: 600; }
+  .help { margin: 6px 0 0; color: var(--muted); font-size: 0.9375rem; max-width: 60ch; }
+
+  .row {
+    min-height: 60px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 8px 0;
+  }
+  .row + .row { border-top: 1px solid color-mix(in oklab, var(--border) 60%, transparent); }
+  .row-text { min-width: 0; }
+  .row-title { font-weight: 500; }
+  .row-sub { color: var(--muted); font-size: 0.9375rem; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  label.row { cursor: pointer; }
+
+  /* Switch */
+  .switch {
+    appearance: none;
+    -webkit-appearance: none;
+    flex: none;
+    width: 56px; height: 32px;
+    margin: 8px 0;
+    border-radius: 16px;
+    background: var(--muted);
+    position: relative;
+    cursor: pointer;
+    transition: background-color 200ms;
+  }
+  .switch::after {
+    content: "";
+    position: absolute; top: 3px; left: 3px;
+    width: 26px; height: 26px;
+    border-radius: 50%;
+    background: var(--surface-raised);
+    box-shadow: 0 1px 3px var(--shade);
+    transition: transform 220ms var(--ease-out);
+  }
+  .switch:checked { background: var(--accent-ink); }
+  .switch:checked::after { transform: translateX(24px); background: var(--knob-on); }
+
+  /* Choice lists and segmented choices, both real radio groups */
+  fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+  legend { padding: 0; margin: 0 0 8px; font-weight: 500; }
+  .choices { display: grid; gap: 8px; }
+  .choice {
+    min-height: 56px;
+    display: flex; align-items: center; gap: 14px;
+    padding: 0 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--round);
+    background: var(--surface);
+    cursor: pointer;
+    transition: border-color 160ms, background-color 160ms;
+  }
+  .choice:has(input:checked) {
+    border-color: var(--accent-ink);
+    background: color-mix(in oklab, var(--accent) 10%, var(--surface-raised));
+  }
+  .choice:has(input:focus-visible) { outline: 3px solid var(--accent-ink); outline-offset: 2px; }
+  .choice input {
+    appearance: none; -webkit-appearance: none;
+    flex: none;
+    width: 22px; height: 22px; margin: 0;
+    border-radius: 50%;
+    border: 2px solid var(--muted);
+    display: grid; place-items: center;
+  }
+  .choice input:focus-visible { outline: none; }
+  .choice input:checked { border-color: var(--accent-ink); }
+  .choice input:checked::after {
+    content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--accent-ink);
+  }
+  .choice .muted { color: var(--muted); }
+
+  .segmented {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    gap: 4px;
+    padding: 4px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: calc(var(--round) + 4px);
+  }
+  .segmented label {
+    min-height: 52px;
+    display: grid; place-items: center;
+    padding: 4px 8px;
+    text-align: center;
+    line-height: 1.2;
+    border-radius: var(--round);
+    font-weight: 500;
+    cursor: pointer;
+    position: relative;
+    transition: background-color 200ms, color 200ms, box-shadow 200ms;
+  }
+  .segmented input { position: absolute; opacity: 0; pointer-events: none; }
+  .segmented label:has(input:checked) {
+    background: var(--surface-raised);
+    color: var(--accent-ink);
+    font-weight: 600;
+    box-shadow: 0 1px 4px var(--shade), inset 0 0 0 1px var(--border);
+  }
+  .segmented label:has(input:focus-visible) { outline: 3px solid var(--accent-ink); outline-offset: 1px; }
+
+  .reveal-group {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows 280ms var(--ease-out);
+  }
+  .reveal-group.open { grid-template-rows: 1fr; }
+  .reveal-group > div { overflow: hidden; min-height: 0; }
+  .reveal-group:not(.open) > div { visibility: hidden; transition: visibility 0s 280ms; }
+  .reveal-group fieldset { padding: 12px 0 8px; }
+
+  .actions { display: grid; gap: 8px; }
+  .actions .btn { justify-content: flex-start; min-height: 56px; }
+  .note { margin: 0 0 10px; color: var(--muted); font-size: 0.9375rem; display: flex; gap: 8px; align-items: center; }
+
+  .toast {
+    position: fixed; z-index: 20;
+    left: 50%; bottom: calc(24px + env(safe-area-inset-bottom));
+    transform: translate(-50%, 20px);
+    opacity: 0;
+    max-width: calc(100% - 32px);
+    padding: 12px 18px;
+    border-radius: var(--round);
+    background: var(--text);
+    color: var(--background);
+    font-weight: 500;
+    pointer-events: none;
+    transition: opacity 200ms, transform 240ms var(--ease-out);
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  body.connected .toast { bottom: calc(64px + env(safe-area-inset-bottom)); }
+
+  /* ---------- Tablet portrait: dock and sheet become centred columns ---------- */
+  @media (min-width: 640px) {
+    :root { --pad: 24px; }
+    .top { padding-top: 24px; }
+    .intro { padding: 48px 32px 36px; max-width: 720px; margin: 0 auto; width: 100%; }
+    .dock { max-width: 640px; border-left: 1px solid var(--border); border-right: 1px solid var(--border); padding: 24px 24px calc(20px + env(safe-area-inset-bottom)); }
+    .sheet {
+      left: 50%; right: auto;
+      width: min(640px, calc(100% - 48px));
+      max-height: min(calc(100dvh - 40px - env(safe-area-inset-top)), 78dvh);
+      transform: translate(-50%, calc(100% + 24px));
+    }
+    body.sheet-open .sheet { transform: translate(-50%, 0); }
+    .sheet-grab, .sheet-body { padding-left: 28px; padding-right: 28px; }
+  }
+
+  /* ---------- Landscape tablet and desktop: two columns, side sheet ---------- */
+  @media (min-width: 960px) {
+    .app {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(420px, 480px);
+      grid-template-rows: auto 1fr;
+      column-gap: 48px;
+      padding-right: max(32px, env(safe-area-inset-right));
+      padding-left: max(16px, env(safe-area-inset-left));
+    }
+    .top { grid-column: 1 / -1; padding: 28px 24px 0; }
+    .intro { grid-column: 1; align-self: end; margin: 0; padding: 0 24px 56px; max-width: none; }
+    .dock {
+      grid-column: 2; align-self: end;
+      max-width: none;
+      margin-bottom: max(32px, env(safe-area-inset-bottom));
+      border: 1px solid var(--border);
+      border-radius: var(--sheet-radius);
+      box-shadow: 0 24px 50px -30px var(--shade);
+      padding: 24px;
+    }
+    .sheet {
+      left: auto; right: 0; top: 0; bottom: 0;
+      width: min(440px, 100%);
+      max-height: none;
+      border: 0; border-left: 1px solid var(--border);
+      border-radius: var(--sheet-radius) 0 0 var(--sheet-radius);
+      box-shadow: -20px 0 50px -24px var(--shade);
+      transform: translateX(calc(100% + 24px));
+      padding-top: env(safe-area-inset-top);
+    }
+    body.sheet-open .sheet { transform: translateX(0); }
+    body.sheet-open .app { transform: none; }
+    .handle { display: none; }
+    .sheet-grab { cursor: default; padding-top: 24px; touch-action: auto; }
+  }
+
+  .app[hidden] { display: none; }
+
+  /* ---------- Connected: the machine fills the screen ---------- */
+  /* The windows belong to the machine, so the stage always uses the machine's (Tide) theme. */
+  .stage {
+    --background: #1c1f24;
+    --surface: #24272e;
+    --surface-raised: #2e323a;
+    --border: #343842;
+    --text: #e8eaee;
+    --muted: #8b919c;
+    --guest: #a78bfa;
+    position: fixed; inset: 0; z-index: 1;
+    background: var(--background);
+    color: var(--text);
+    padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
+             max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+    animation: stage-in 280ms var(--ease-out);
+  }
+  .stage[hidden] { display: none; }
+  @keyframes stage-in { from { opacity: 0; } to { opacity: 1; } }
+  body.sheet-open .stage { filter: brightness(0.85); }
+  .tiles {
+    height: 100%;
+    display: grid;
+    gap: 8px;
+    grid-template-rows: 3fr 2fr;
+  }
+  @media (orientation: landscape) and (min-width: 560px) {
+    .tiles { grid-template-rows: none; grid-template-columns: 3fr 2fr; }
+  }
+  .win {
+    min-width: 0; min-height: 0;
+    display: flex; flex-direction: column;
+    background: var(--surface);
+    border: 1px solid var(--guest);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+  .win-bar {
+    flex: none;
+    height: 26px;
+    display: flex; align-items: center; gap: 8px;
+    padding: 0 10px;
+    background: var(--surface-raised);
+    border-bottom: 1px solid var(--border);
+    font-size: 0.8125rem;
+    color: var(--muted);
+    white-space: nowrap; overflow: hidden;
+  }
+  .win-bar b { color: var(--text); font-weight: 600; }
+  .win:not(.focused) .win-bar b { color: var(--muted); font-weight: 500; }
+  .win-guest {
+    margin-left: auto;
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--guest);
+    flex: none;
+  }
+  .term {
+    flex: 1; min-height: 0;
+    margin: 0;
+    padding: 10px 12px;
+    background: #15171b;
+    font: 0.8125rem/1.55 "Noto Sans Mono", ui-monospace, "DejaVu Sans Mono", monospace;
+    color: var(--text);
+    overflow: hidden;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .term .p { color: var(--accent); }
+  .term .d { color: var(--accent-end); }
+  .term .m { color: var(--muted); }
+  .caret {
+    display: inline-block; width: 0.6em; height: 1.1em; vertical-align: text-bottom;
+    background: var(--text);
+    animation: blink 1.1s steps(1) infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+  .files { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+  .files-side {
+    flex: none; width: 128px;
+    padding: 10px 8px;
+    border-right: 1px solid var(--border);
+    font-size: 0.8125rem; color: var(--muted);
+    display: grid; align-content: start; gap: 2px;
+  }
+  .files-side span { padding: 5px 8px; border-radius: var(--radius); }
+  .files-side .on { background: var(--surface-raised); color: var(--text); }
+  .files-grid {
+    flex: 1; min-width: 0;
+    padding: 14px;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+    align-content: start;
+    gap: 14px 8px;
+    font-size: 0.8125rem;
+    text-align: center;
+  }
+  .files-grid div { display: grid; justify-items: center; gap: 4px; overflow-wrap: anywhere; }
+  .files-grid .sel span { background: color-mix(in oklab, var(--accent-end) 35%, transparent); border-radius: 4px; padding: 0 4px; }
+  @media (max-width: 520px) { .files-side { display: none; } }
+
+  /* The one control left on screen while connected: a small handle at the bottom edge. */
+  .float {
+    position: fixed; z-index: 5;
+    left: var(--float-x, 50%);
+    bottom: env(safe-area-inset-bottom);
+    transform: translateX(-50%);
+    width: 88px; height: 48px;
+    padding: 0;
+    display: grid; place-items: center;
+    background: none; border: 0;
+    border-radius: 24px;
+    opacity: 0.5;
+    touch-action: none;
+    transition: opacity 200ms;
+  }
+  .float[hidden] { display: none; }
+  .float:hover, .float:focus-visible, .float.touched, .float[aria-expanded="true"] { opacity: 1; }
+  .float:focus-visible { outline: 3px solid #a78bfa; outline-offset: -2px; }
+  .float-chip {
+    display: flex; align-items: center; gap: 8px;
+    height: 30px; padding: 0 12px;
+    border-radius: 15px;
+    background: rgb(13 17 23 / 0.72);
+    border: 1px solid rgb(255 255 255 / 0.18);
+    color: #e8eaee;
+    box-shadow: 0 4px 16px rgb(0 0 0 / 0.35);
+    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  }
+  .float-chip i { width: 18px; height: 3px; border-radius: 2px; background: currentColor; opacity: 0.7; }
+  .float.dragging { transition: none; cursor: grabbing; }
+
+  .kbd-sink {
+    position: fixed; left: 0; bottom: 0;
+    width: 1px; height: 1px;
+    opacity: 0; border: 0; padding: 0;
+    pointer-events: none;
+  }
+
+  /* Quick actions, first in the sheet while connected */
+  .sheet[data-view="quick"] .full, .sheet[data-view="settings"] .quick { display: none; }
+  .sheet:not(.is-connected) .back, .sheet[data-view="quick"] .back { display: none; }
+  .head-left { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .back { width: 48px; height: 48px; padding: 0; border-radius: 50%; margin-left: -8px; border-color: transparent; background: none; }
+  .back svg { transform: scaleX(-1); }
+  .live {
+    margin: 2px 0 0;
+    display: flex; align-items: center; gap: 8px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .live::before {
+    content: ""; width: 9px; height: 9px; border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 25%, transparent);
+  }
+  .sheet[data-view="settings"] .live { display: none; }
+  .quick { padding: 12px 0 4px; }
+  .quick-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .tile {
+    min-height: 92px;
+    display: grid; align-content: center; justify-items: start; gap: 8px;
+    padding: 14px 16px;
+    text-align: left;
+    border: 1px solid var(--border);
+    border-radius: var(--round);
+    background: var(--surface);
+    font-weight: 600;
+    transition: border-color 160ms, transform 120ms;
+  }
+  .tile:hover { border-color: var(--muted); }
+  .tile:active { transform: scale(0.98); }
+  .tile svg { color: var(--accent-ink); }
+  .tile.warning, .tile.warning svg { color: var(--danger-ink); }
+  .all-settings {
+    width: 100%; margin-top: 12px; min-height: 60px;
+    justify-content: space-between;
+    background: none;
+  }
+  .all-settings span { display: inline-flex; align-items: center; gap: 12px; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .caret { animation: none; }
+    *, *::before, *::after {
+      transition-duration: 1ms !important;
+      animation-duration: 1ms !important;
+      animation-iteration-count: 1 !important;
+    }
+    .spinner { animation: none; border-top-color: var(--accent-ink); border-right-color: var(--accent-ink); }
+    body.sheet-open .app { transform: none; }
+  }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="g-accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="var(--accent)" />
+      <stop offset="1" stop-color="var(--accent-end)" />
+    </linearGradient>
+  </defs>
+  <symbol id="i-desktop" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/></g></symbol>
+  <symbol id="i-laptop" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="10" rx="1.5"/><path d="M2.5 19h19l-2-4h-15z"/></g></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></g></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></g></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.01"/></g></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17v.01"/></g></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></g></symbol>
+  <symbol id="i-full" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-paste" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4V3h6v1M9 11h6M9 15h4"/></g></symbol>
+  <symbol id="i-keys" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></g></symbol>
+  <symbol id="i-unplug" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 12l5 5-2 2a3.5 3.5 0 0 1-5-5zM17 12l-5-5 2-2a3.5 3.5 0 0 1 5 5zM3 21l2.5-2.5M21 3l-2.5 2.5"/></g></symbol>
+</svg>
+
+<div class="app" id="app">
+  <header class="top">
+    <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
+      <rect x="1" y="1" width="28" height="28" rx="7" fill="url(#g-accent)"/>
+      <rect x="7" y="7" width="7" height="16" rx="2" fill="var(--on-accent)" opacity=".85"/>
+      <rect x="16" y="7" width="7" height="7" rx="2" fill="var(--on-accent)" opacity=".85"/>
+      <rect x="16" y="16" width="7" height="7" rx="2" fill="var(--on-accent)" opacity=".55"/>
+    </svg>
+    <span class="brand">Tileception</span>
+    <span class="brand-sub">for the web</span>
+  </header>
+
+  <main class="intro" id="main">
+    <h1>Use your Tileception machine from this device.</h1>
+    <p>Pick a machine to connect. Its shared windows appear here, and your touch, mouse and keyboard control it.</p>
+  </main>
+
+  <section class="dock" aria-labelledby="machines-title">
+    <div class="status" id="status" role="status" aria-live="polite"></div>
+
+    <div class="dock-head">
+      <h2 id="machines-title">Your machines</h2>
+      <span class="dock-count" id="machine-count"></span>
+    </div>
+    <ul class="machines" id="machines"></ul>
+
+    <div class="add" id="add">
+      <div class="add-inner">
+        <form id="add-form" novalidate>
+          <div class="add-head">
+            <h3 id="add-title" tabindex="-1">Add a machine</h3>
+            <button type="button" class="btn quiet" id="add-cancel">Cancel</button>
+          </div>
+          <div class="field">
+            <label for="address">Address</label>
+            <input class="input" id="address" name="address" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="192.168.1.20 or name.local" aria-describedby="address-error">
+            <p class="field-error" id="address-error"></p>
+          </div>
+          <div class="field">
+            <label for="passphrase">Passphrase</label>
+            <div class="input-wrap">
+              <input class="input with-button" id="passphrase" name="passphrase" type="password" autocomplete="current-password">
+              <button type="button" class="reveal" id="reveal" aria-pressed="false" aria-label="Show passphrase">
+                <svg width="22" height="22" aria-hidden="true"><use href="#i-eye"/></svg>
+              </button>
+            </div>
+          </div>
+          <p class="hint">
+            <svg width="20" height="20" aria-hidden="true"><use href="#i-info"/></svg>
+            <span>Your browser asks once to allow access to devices on your local network. Allow it, or the connection is blocked.</span>
+          </p>
+        </form>
+      </div>
+    </div>
+
+    <div class="thumbbar">
+      <button type="button" class="btn gear" id="gear" aria-label="Settings" aria-haspopup="dialog" aria-expanded="false" aria-controls="sheet">
+        <svg width="26" height="26" aria-hidden="true"><use href="#i-gear"/></svg>
+      </button>
+      <button type="button" class="btn primary" id="primary"><span class="primary-label" id="primary-label"></span></button>
+    </div>
+  </section>
+</div>
+
+<div class="scrim" id="scrim" hidden></div>
+
+<div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden>
+  <div class="sheet-grab" id="sheet-grab">
+    <div class="handle" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <div class="head-left">
+        <button type="button" class="btn back" id="sheet-back" aria-label="Back to quick actions">
+          <svg width="24" height="24" aria-hidden="true"><use href="#i-chevron"/></svg>
+        </button>
+        <div>
+          <h2 id="sheet-title" tabindex="-1">Settings</h2>
+          <p class="live" id="live"></p>
+        </div>
+      </div>
+      <button type="button" class="btn close" id="sheet-close" aria-label="Close">
+        <svg width="22" height="22" aria-hidden="true"><use href="#i-close"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div class="sheet-body" id="sheet-body">
+    <section class="quick" aria-label="Quick actions">
+      <div class="quick-grid">
+        <button type="button" class="tile" data-act="fullscreen"><svg width="26" height="26" aria-hidden="true"><use href="#i-full"/></svg><span class="fs-label">Full screen</span></button>
+        <button type="button" class="tile" data-act="paste"><svg width="26" height="26" aria-hidden="true"><use href="#i-paste"/></svg>Paste to machine</button>
+        <button type="button" class="tile" data-act="keyboard"><svg width="26" height="26" aria-hidden="true"><use href="#i-keys"/></svg>Keyboard</button>
+        <button type="button" class="tile warning" data-act="disconnect"><svg width="26" height="26" aria-hidden="true"><use href="#i-unplug"/></svg>Disconnect</button>
+      </div>
+      <button type="button" class="btn all-settings" id="all-settings">
+        <span><svg width="22" height="22" aria-hidden="true"><use href="#i-gear"/></svg>All settings</span>
+        <svg width="22" height="22" aria-hidden="true"><use href="#i-chevron"/></svg>
+      </button>
+    </section>
+
+    <div class="full">
+    <section class="group" aria-labelledby="s-machines">
+      <h3 id="s-machines">Machines</h3>
+      <div id="settings-machines"></div>
+    </section>
+
+    <section class="group" aria-labelledby="s-video">
+      <h3 id="s-video">Video</h3>
+      <fieldset aria-describedby="decoder-help">
+        <legend>Decoder</legend>
+        <div class="choices">
+          <label class="choice"><input type="radio" name="decoder" value="auto" checked><span>Automatic <span class="muted">(recommended)</span></span></label>
+          <label class="choice"><input type="radio" name="decoder" value="hardware"><span>Hardware</span></label>
+          <label class="choice"><input type="radio" name="decoder" value="software"><span>Software</span></label>
+        </div>
+        <p class="help" id="decoder-help">Automatic tries both when you connect and keeps the quicker one. Software can show frames sooner but uses more battery.</p>
+      </fieldset>
+      <label class="row" style="margin-top:8px">
+        <span class="row-title">Lower quality on slow networks</span>
+        <input type="checkbox" role="switch" class="switch" checked>
+      </label>
+    </section>
+
+    <section class="group" aria-labelledby="s-input">
+      <h3 id="s-input">Input</h3>
+      <fieldset>
+        <legend>Touch works as</legend>
+        <div class="segmented">
+          <label><input type="radio" name="touch" value="trackpad" checked>Trackpad</label>
+          <label><input type="radio" name="touch" value="direct">Direct touch</label>
+        </div>
+      </fieldset>
+      <div class="row" style="margin-top:8px">
+        <div class="row-text">
+          <label class="row-title" for="sw-shortcuts">Send keyboard shortcuts to the machine</label>
+          <p class="help" id="shortcuts-help">Shortcuts such as Ctrl+W go to Tileception instead of closing this tab, while in full screen.</p>
+        </div>
+        <input type="checkbox" role="switch" class="switch" id="sw-shortcuts" aria-describedby="shortcuts-help" checked>
+      </div>
+    </section>
+
+    <section class="group" aria-labelledby="s-clip">
+      <h3 id="s-clip">Clipboard</h3>
+      <label class="row">
+        <span class="row-title">Send what you copy here to the machine</span>
+        <input type="checkbox" role="switch" class="switch" checked>
+      </label>
+      <label class="row">
+        <span class="row-title">Copy from the machine to this device</span>
+        <input type="checkbox" role="switch" class="switch" checked>
+      </label>
+    </section>
+
+    <section class="group" aria-labelledby="s-look">
+      <h3 id="s-look">Appearance</h3>
+      <div class="row">
+        <div class="row-text">
+          <label class="row-title" for="sw-follow">Follow the machine's theme</label>
+          <p class="help" id="follow-help">Uses the colours of the machine you connect to.</p>
+        </div>
+        <input type="checkbox" role="switch" class="switch" id="sw-follow" aria-describedby="follow-help" aria-controls="theme-choice" checked>
+      </div>
+      <div class="reveal-group" id="theme-choice">
+        <div>
+          <fieldset>
+            <legend>Colours on this device</legend>
+            <div class="segmented">
+              <label><input type="radio" name="theme" value="light" checked>Light</label>
+              <label><input type="radio" name="theme" value="dark">Dark</label>
+              <label><input type="radio" name="theme" value="device">Match this device</label>
+            </div>
+          </fieldset>
+        </div>
+      </div>
+    </section>
+
+    <section class="group" aria-labelledby="s-actions">
+      <h3 id="s-actions">Actions</h3>
+      <p class="note" id="actions-note"><svg width="18" height="18" aria-hidden="true"><use href="#i-lock"/></svg>Connect to a machine first</p>
+      <div class="actions">
+        <button type="button" class="btn needs-machine" data-act="fullscreen" disabled aria-describedby="actions-note"><svg width="22" height="22" aria-hidden="true"><use href="#i-full"/></svg><span class="fs-label">Full screen</span></button>
+        <button type="button" class="btn needs-machine" data-act="paste" disabled aria-describedby="actions-note"><svg width="22" height="22" aria-hidden="true"><use href="#i-paste"/></svg>Paste to machine</button>
+        <button type="button" class="btn needs-machine" data-act="keyboard" disabled aria-describedby="actions-note"><svg width="22" height="22" aria-hidden="true"><use href="#i-keys"/></svg>Keyboard</button>
+        <button type="button" class="btn warning needs-machine" data-act="disconnect" disabled aria-describedby="actions-note"><svg width="22" height="22" aria-hidden="true"><use href="#i-unplug"/></svg>Disconnect</button>
+      </div>
+    </section>
+    </div>
+  </div>
+</div>
+
+<div class="stage" id="stage" hidden>
+  <div class="tiles" role="img" aria-label="Shared windows from Robin's desktop: a terminal and a file manager">
+    <section class="win focused" aria-hidden="true">
+      <div class="win-bar"><b>Terminal</b><span>~/werk/tileception</span><span class="win-guest"></span></div>
+<pre class="term"><span class="p">robin@desktop</span> <span class="d">~/werk/tileception</span> $ make build
+<span class="m">cargo plane build --release -p tileception</span>
+   Compiling tileception-core v0.9.0
+   Compiling tileception v0.9.0
+    Finished release profile [optimized] in 41.2s
+<span class="p">robin@desktop</span> <span class="d">~/werk/tileception</span> $ git status --short
+ M poc/handoff-web/public/app.js
+<span class="p">robin@desktop</span> <span class="d">~/werk/tileception</span> $ <span class="caret"></span></pre>
+    </section>
+    <section class="win" aria-hidden="true">
+      <div class="win-bar"><b>Files</b><span>Pictures</span><span class="win-guest"></span></div>
+      <div class="files">
+        <div class="files-side"><span>Home</span><span>Documents</span><span class="on">Pictures</span><span>werk</span><span>Downloads</span></div>
+        <div class="files-grid">
+          <div><svg width="44" height="36" viewBox="0 0 44 36"><path d="M2 6a3 3 0 0 1 3-3h11l4 4h19a3 3 0 0 1 3 3v21a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3z" fill="var(--accent-end)" opacity=".85"/></svg><span>Screenshots</span></div>
+          <div><svg width="44" height="36" viewBox="0 0 44 36"><path d="M2 6a3 3 0 0 1 3-3h11l4 4h19a3 3 0 0 1 3 3v21a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3z" fill="var(--accent-end)" opacity=".85"/></svg><span>Wallpapers</span></div>
+          <div class="sel"><svg width="36" height="40" viewBox="0 0 36 40"><rect x="3" y="2" width="30" height="36" rx="3" fill="var(--surface-raised)" stroke="var(--border)"/><path d="M7 30l8-10 6 7 4-4 5 7z" fill="var(--accent)"/><circle cx="24" cy="12" r="3" fill="var(--warning)"/></svg><span>handoff-tablet.png</span></div>
+          <div><svg width="36" height="40" viewBox="0 0 36 40"><rect x="3" y="2" width="30" height="36" rx="3" fill="var(--surface-raised)" stroke="var(--border)"/><path d="M7 30l8-10 6 7 4-4 5 7z" fill="var(--accent-end)"/></svg><span>desk.jpg</span></div>
+          <div><svg width="36" height="40" viewBox="0 0 36 40"><rect x="3" y="2" width="30" height="36" rx="3" fill="var(--surface-raised)" stroke="var(--border)"/><path d="M9 12h18M9 18h18M9 24h12" stroke="var(--muted)" stroke-width="2" stroke-linecap="round"/></svg><span>notes.md</span></div>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<button type="button" class="float" id="float" hidden aria-label="Actions and settings" aria-haspopup="dialog" aria-controls="sheet" aria-expanded="false">
+  <span class="float-chip" aria-hidden="true"><i></i><svg width="16" height="16"><use href="#i-gear"/></svg><i></i></span>
+</button>
+<textarea class="kbd-sink" id="kbd" aria-label="Type to the machine" autocapitalize="off" autocomplete="off" spellcheck="false" tabindex="-1"></textarea>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  var wide = matchMedia("(min-width: 960px)");
+
+  var machines = [
+    { id: "desk", name: "Robin's desktop", addr: "192.168.178.69", seen: "Connected today", kind: "desktop" },
+    { id: "studio", name: "Studio laptop", addr: "studio.local", seen: "Last week", kind: "laptop" }
+  ];
+
+  /* mode: idle | adding | connecting | error. The primary button always holds the next step. */
+  var state = { mode: "idle", target: null, timer: 0, before: "idle" };
+
+  function icon(name, size) {
+    return '<svg width="' + size + '" height="' + size + '" aria-hidden="true"><use href="#i-' + name + '"/></svg>';
+  }
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  function renderMachines() {
+    var list = $("machines");
+    $("machine-count").textContent = machines.length ? machines.length + " remembered" : "";
+    if (!machines.length) {
+      list.innerHTML = '<li><p class="machines-empty">No machines yet. Add one to connect.</p></li>';
+    } else {
+      list.innerHTML = machines.map(function (m) {
+        var busy = state.mode === "connecting" && state.target && state.target.id === m.id;
+        var failed = state.mode === "error" && state.target && state.target.id === m.id;
+        return '<li><button type="button" class="machine" data-id="' + m.id + '"' +
+          (busy ? ' aria-busy="true"' : "") + (failed ? ' data-failed="true"' : "") +
+          ' aria-label="Connect to ' + esc(m.name) + ', ' + esc(m.addr) + ', ' + esc(m.seen) + '">' +
+          '<span class="machine-icon">' + icon(m.kind, 26) + '</span>' +
+          '<span class="machine-text"><span class="machine-name">' + esc(m.name) + '</span>' +
+          '<span class="machine-meta"><span>' + esc(m.addr) + '</span><span>' + esc(m.seen) + '</span></span></span>' +
+          '<span class="machine-go">' + (busy ? '<span class="spinner"></span>' : icon("chevron", 22)) + '</span>' +
+          '</button></li>';
+      }).join("");
+    }
+
+    var s = $("settings-machines");
+    if (!machines.length) {
+      s.innerHTML = '<p class="help">Machines you connect to appear here.</p>';
+    } else {
+      s.innerHTML = machines.map(function (m) {
+        return '<div class="row"><div class="row-text"><div class="row-title">' + esc(m.name) + '</div>' +
+          '<div class="row-sub">' + esc(m.addr) + '</div></div>' +
+          '<button type="button" class="btn warning" data-forget="' + m.id + '" aria-label="Forget ' + esc(m.name) + '">Forget</button></div>';
+      }).join("");
+    }
+  }
+
+  var lastLabel = "";
+  function render() {
+    var status = $("status");
+    var t = state.target;
+    if (state.mode === "connecting") {
+      status.innerHTML = '<div class="notice"><span class="spinner" aria-hidden="true"></span><div>' +
+        '<p><strong>Connecting to ' + esc(t.name) + '</strong></p><p class="sub">' + esc(t.addr) + '</p></div></div>';
+    } else if (state.mode === "error") {
+      status.innerHTML = '<div class="notice error">' + icon("alert", 24) + '<div>' +
+        '<p>No answer from ' + esc(t.addr) + '. Check that Tileception is running there and that handoff is on.</p></div>' +
+        '<div class="notice-actions"><button type="button" class="btn quiet" id="dismiss">Dismiss</button></div></div>';
+    } else {
+      status.innerHTML = "";
+    }
+
+    $("add").classList.toggle("open", state.mode === "adding");
+
+    var p = $("primary"), label;
+    p.removeAttribute("form");
+    p.type = "button";
+    p.dataset.look = "primary";
+    if (state.mode === "idle") label = icon("plus", 22) + "Add a machine";
+    else if (state.mode === "adding") { label = "Connect"; p.type = "submit"; p.setAttribute("form", "add-form"); }
+    else if (state.mode === "connecting") { label = "Cancel"; p.dataset.look = "plain"; }
+    else label = "Try again";
+
+    if (label !== lastLabel) {
+      $("primary-label").innerHTML = label;
+      p.classList.remove("swap");
+      void p.offsetWidth;
+      if (lastLabel) p.classList.add("swap");
+      lastLabel = label;
+    }
+    renderMachines();
+  }
+
+  function connect(target) {
+    clearTimeout(state.timer);
+    state.before = state.mode === "adding" ? "adding" : "idle";
+    state.mode = "connecting";
+    state.target = target;
+    render();
+    /* No backend in this mockup: only 192.168.178.69 answers; everything else ends in "no answer". */
+    if (target.addr === "192.168.178.69") {
+      state.timer = setTimeout(function () { goConnected(target); }, 1000);
+    } else {
+      state.timer = setTimeout(function () {
+        state.mode = "error";
+        render();
+      }, 2400);
+    }
+  }
+
+  function setMode(mode) {
+    clearTimeout(state.timer);
+    state.mode = mode;
+    if (mode !== "error" && mode !== "connecting") state.target = null;
+    render();
+  }
+
+  $("primary").addEventListener("click", function (e) {
+    if (state.mode === "idle") {
+      e.preventDefault();
+      setMode("adding");
+      setTimeout(function () { $("address").focus(); }, reduced.matches ? 0 : 200);
+    } else if (state.mode === "connecting") {
+      setMode(state.before === "adding" ? "adding" : "idle");
+    } else if (state.mode === "error") {
+      connect(state.target);
+    }
+    /* adding: the button submits the form */
+  });
+
+  $("add-form").addEventListener("submit", function (e) {
+    e.preventDefault();
+    var addr = $("address").value.trim();
+    var err = $("address-error");
+    if (!addr) {
+      err.textContent = "Enter an address, such as 192.168.1.20 or name.local.";
+      $("address").setAttribute("aria-invalid", "true");
+      $("address").focus();
+      return;
+    }
+    err.textContent = "";
+    $("address").removeAttribute("aria-invalid");
+    var known = machines.find(function (x) { return x.addr === addr; });
+    connect(known || { id: "new", name: addr, addr: addr });
+  });
+  $("address").addEventListener("input", function () {
+    if ($("address").value.trim()) {
+      $("address-error").textContent = "";
+      $("address").removeAttribute("aria-invalid");
+    }
+  });
+  $("add-cancel").addEventListener("click", function () {
+    setMode("idle");
+    $("primary").focus();
+  });
+  $("reveal").addEventListener("click", function () {
+    var on = this.getAttribute("aria-pressed") !== "true";
+    this.setAttribute("aria-pressed", String(on));
+    this.setAttribute("aria-label", on ? "Hide passphrase" : "Show passphrase");
+    $("passphrase").type = on ? "text" : "password";
+  });
+
+  $("machines").addEventListener("click", function (e) {
+    var b = e.target.closest(".machine");
+    if (!b) return;
+    var m = machines.find(function (x) { return x.id === b.dataset.id; });
+    if (state.mode === "connecting" && state.target && state.target.id === m.id) {
+      setMode("idle");
+      return;
+    }
+    connect(m);
+    var again = document.querySelector('.machine[data-id="' + m.id + '"]');
+    if (again) again.focus();
+  });
+  $("status").addEventListener("click", function (e) {
+    if (e.target.id === "dismiss") { setMode("idle"); $("primary").focus(); }
+  });
+
+  /* ---------- Settings sheet ---------- */
+  var sheet = $("sheet"), scrim = $("scrim"), app = $("app"), stage = $("stage"), opener = null, openState = false;
+  var connected = null, pingTimer = 0;
+  Object.keys(window.hostTheme).forEach(function (k) { stage.style.setProperty(k, window.hostTheme[k]); });
+
+  /* ---------- Connected ---------- */
+  function ping() {
+    $("live").textContent = connected.name + ", " + (18 + Math.round(Math.random() * 12)) + " ms";
+  }
+  function goConnected(target) {
+    connected = target;
+    state.mode = "idle";
+    state.target = null;
+    render();
+    app.hidden = true;
+    stage.hidden = false;
+    $("float").hidden = false;
+    document.body.classList.add("locked", "connected");
+    sheet.classList.add("is-connected");
+    document.querySelectorAll(".needs-machine").forEach(function (b) { b.disabled = false; b.removeAttribute("aria-describedby"); });
+    $("actions-note").hidden = true;
+    ping();
+    pingTimer = setInterval(ping, 2000);
+    applyTheme();
+    $("float").focus({ preventScroll: true });
+    toast("Connected to " + target.name);
+  }
+  function disconnect() {
+    var was = connected;
+    closeSheet(true);
+    clearInterval(pingTimer);
+    connected = null;
+    if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(function () {});
+    stage.hidden = true;
+    $("float").hidden = true;
+    app.hidden = false;
+    document.body.classList.remove("locked", "connected");
+    sheet.classList.remove("is-connected");
+    document.querySelectorAll(".needs-machine").forEach(function (b) { b.disabled = true; b.setAttribute("aria-describedby", "actions-note"); });
+    $("actions-note").hidden = false;
+    applyTheme();
+    render();
+    var row = was && document.querySelector('.machine[data-id="' + was.id + '"]');
+    (row || $("primary")).focus();
+    toast("Disconnected from " + was.name);
+  }
+  function setFsLabels() {
+    var on = !!document.fullscreenElement;
+    document.querySelectorAll(".fs-label").forEach(function (el) { el.textContent = on ? "Exit full screen" : "Full screen"; });
+  }
+  document.addEventListener("fullscreenchange", setFsLabels);
+
+  document.addEventListener("click", function (e) {
+    var b = e.target.closest("[data-act]");
+    if (!b || !connected) return;
+    var act = b.dataset.act;
+    if (act === "disconnect") { disconnect(); return; }
+    if (act === "keyboard") {
+      /* Focus synchronously inside the tap so touch browsers raise their keyboard. */
+      closeSheet(true);
+      $("kbd").focus({ preventScroll: true });
+      toast("Typing goes to " + connected.name);
+      return;
+    }
+    closeSheet();
+    if (act === "fullscreen") {
+      var el = document.documentElement;
+      if (document.fullscreenElement) document.exitFullscreen();
+      else if (el.requestFullscreen) el.requestFullscreen().catch(function () { toast("This browser does not allow full screen here."); });
+      else toast("This browser does not allow full screen here.");
+    } else if (act === "paste") {
+      var name = connected.name;
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        navigator.clipboard.readText()
+          .then(function () { toast("Pasted to " + name); })
+          .catch(function () { toast("Allow clipboard access in your browser, then try again."); });
+      } else {
+        toast("This browser cannot read the clipboard. Paste with a long press instead.");
+      }
+    }
+  });
+  $("kbd").addEventListener("input", function () { this.value = ""; });
+
+  /* The handle: tap to open, drag along the bottom edge to move it out of the way. */
+  (function () {
+    var f = $("float"), startX = 0, startLeft = 0, moved = false, down = false, fade = 0;
+    try { var saved = localStorage.getItem("pocket-float-x"); if (saved) f.style.setProperty("--float-x", saved); } catch (e) {}
+    f.addEventListener("pointerdown", function (e) {
+      down = true; moved = false; startX = e.clientX;
+      startLeft = f.getBoundingClientRect().left + f.offsetWidth / 2;
+      f.classList.add("touched");
+      clearTimeout(fade);
+      f.setPointerCapture(e.pointerId);
+    });
+    f.addEventListener("pointermove", function (e) {
+      if (!down) return;
+      var dx = e.clientX - startX;
+      if (!moved && Math.abs(dx) < 8) return;
+      moved = true;
+      f.classList.add("dragging");
+      var half = f.offsetWidth / 2 + 8;
+      var x = Math.min(window.innerWidth - half, Math.max(half, startLeft + dx));
+      f.style.setProperty("--float-x", x + "px");
+    });
+    var up = function () {
+      if (!down) return;
+      down = false;
+      f.classList.remove("dragging");
+      if (moved) {
+        var pct = (parseFloat(f.style.getPropertyValue("--float-x")) / window.innerWidth * 100).toFixed(1) + "%";
+        f.style.setProperty("--float-x", pct);
+        try { localStorage.setItem("pocket-float-x", pct); } catch (e) {}
+      }
+      fade = setTimeout(function () { f.classList.remove("touched"); }, 2500);
+    };
+    f.addEventListener("pointerup", up);
+    f.addEventListener("pointercancel", up);
+    f.addEventListener("click", function (e) {
+      if (moved) { moved = false; e.preventDefault(); return; }
+      openSheet();
+    });
+  })();
+
+  function setView(view) {
+    sheet.dataset.view = view;
+    $("sheet-title").textContent = view === "quick" ? "Connected" : "Settings";
+    $("sheet-body").scrollTop = 0;
+  }
+  function openSheet() {
+    if (openState) return;
+    openState = true;
+    opener = document.activeElement;
+    setView(connected ? "quick" : "settings");
+    sheet.hidden = false;
+    scrim.hidden = false;
+    sheet.style.transform = "";
+    void sheet.offsetWidth;
+    document.body.classList.add("sheet-open", "locked");
+    app.inert = true;
+    stage.inert = true;
+    $("gear").setAttribute("aria-expanded", "true");
+    $("float").setAttribute("aria-expanded", "true");
+    $("sheet-title").focus({ preventScroll: true });
+  }
+  function closeSheet(keepFocus) {
+    if (!openState) return;
+    openState = false;
+    sheet.style.transform = "";
+    sheet.classList.remove("dragging");
+    document.body.classList.remove("sheet-open", "locked");
+    app.inert = false;
+    stage.inert = false;
+    $("gear").setAttribute("aria-expanded", "false");
+    $("float").setAttribute("aria-expanded", "false");
+    var done = function () {
+      if (openState) return;
+      sheet.hidden = true;
+      scrim.hidden = true;
+    };
+    if (reduced.matches) done(); else setTimeout(done, 400);
+    if (keepFocus) return;
+    var back = opener && opener.offsetParent !== null ? opener : (connected ? $("float") : $("gear"));
+    back.focus();
+  }
+
+  $("gear").addEventListener("click", openSheet);
+  $("sheet-close").addEventListener("click", function () { closeSheet(); });
+  scrim.addEventListener("click", function () { closeSheet(); });
+  $("all-settings").addEventListener("click", function () {
+    setView("settings");
+    $("sheet-title").focus({ preventScroll: true });
+  });
+  $("sheet-back").addEventListener("click", function () {
+    setView("quick");
+    $("sheet-title").focus({ preventScroll: true });
+  });
+
+  document.addEventListener("keydown", function (e) {
+    if (!openState) return;
+    if (e.key === "Escape") { e.preventDefault(); closeSheet(); return; }
+    if (e.key !== "Tab") return;
+    var items = Array.prototype.filter.call(
+      sheet.querySelectorAll('button, input, [tabindex="-1"]#sheet-title'),
+      function (el) { return !el.disabled && el.offsetParent !== null && !el.closest(".reveal-group:not(.open)"); }
+    );
+    var tabbables = items.filter(function (el) { return el.id !== "sheet-title"; });
+    if (!tabbables.length) return;
+    var first = tabbables[0], last = tabbables[tabbables.length - 1];
+    if (e.shiftKey && (document.activeElement === first || document.activeElement === $("sheet-title"))) {
+      e.preventDefault(); last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault(); first.focus();
+    }
+  });
+
+  $("sheet-body").addEventListener("scroll", function () {
+    sheet.classList.toggle("scrolled", this.scrollTop > 4);
+  }, { passive: true });
+
+  /* Drag the handle or header down to dismiss (bottom sheet layouts only). */
+  (function () {
+    var grab = $("sheet-grab"), startY = 0, dy = 0, t0 = 0, dragging = false;
+    var base = function () { return matchMedia("(min-width: 640px)").matches ? "translate(-50%, " : "translate(0, "; };
+    grab.addEventListener("pointerdown", function (e) {
+      if (wide.matches || e.target.closest("button")) return;
+      dragging = true; startY = e.clientY; dy = 0; t0 = performance.now();
+      sheet.classList.add("dragging");
+      grab.setPointerCapture(e.pointerId);
+    });
+    grab.addEventListener("pointermove", function (e) {
+      if (!dragging) return;
+      dy = Math.max(0, e.clientY - startY);
+      sheet.style.transform = base() + dy + "px)";
+    });
+    var end = function () {
+      if (!dragging) return;
+      dragging = false;
+      sheet.classList.remove("dragging");
+      var speed = dy / Math.max(1, performance.now() - t0);
+      if (dy > 120 || (dy > 30 && speed > 0.6)) closeSheet();
+      else sheet.style.transform = "";
+    };
+    grab.addEventListener("pointerup", end);
+    grab.addEventListener("pointercancel", end);
+  })();
+
+  $("settings-machines").addEventListener("click", function (e) {
+    var b = e.target.closest("[data-forget]");
+    if (!b) return;
+    var id = b.dataset.forget;
+    var m = machines.find(function (x) { return x.id === id; });
+    var rows = Array.prototype.slice.call(this.querySelectorAll("[data-forget]"));
+    var idx = rows.indexOf(b);
+    machines = machines.filter(function (x) { return x.id !== id; });
+    if (state.target && state.target.id === id) setMode("idle"); else render();
+    toast(m.name + " forgotten");
+    var next = this.querySelectorAll("[data-forget]");
+    (next[Math.min(idx, next.length - 1)] || $("sheet-title")).focus();
+  });
+
+  /* Appearance: following the machine uses this device's preference until connected. */
+  function applyTheme() {
+    var follow = $("sw-follow").checked;
+    $("theme-choice").classList.toggle("open", !follow);
+    var v = document.querySelector('input[name="theme"]:checked').value;
+    var root = document.documentElement;
+    if (follow) {
+      /* The machine sends its theme (Tide, plus any query parameters); the chrome follows it while connected. */
+      if (connected) root.setAttribute("data-theme", "dark"); else root.removeAttribute("data-theme");
+    } else if (v === "device") root.removeAttribute("data-theme");
+    else root.setAttribute("data-theme", v);
+  }
+  $("sw-follow").addEventListener("change", applyTheme);
+  document.querySelectorAll('input[name="theme"]').forEach(function (r) { r.addEventListener("change", applyTheme); });
+
+  var toastTimer = 0;
+  function toast(text) {
+    var el = $("toast");
+    el.textContent = text;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove("show"); }, 2200);
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>

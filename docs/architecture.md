@@ -16,10 +16,11 @@ reimplementation: it copies behaviour, not code or assets (icons, copy text).
 | Shell components | Tide defaults for the launcher, top bar, notifications, power menu and lock screen. Each stays optional and swappable through `[shell]` for external tools such as fuzzel, waybar, swaync, wlogout and swaylock.                             |
 | Configuration    | One TOML file, `~/.config/tileception/config.toml`, reloaded on save; bindings are key combinations mapped to commands.                                                                                                                      |
 | Licensing        | Dropped. No trial or license code; updates use APT rather than an in-app updater.                                                                                                                                                            |
-| Distribution     | Native `.deb` packages through `apt.tileception.space`, with CI publishing to a separate APT host backed by object storage and a CDN. The website and `/install` script deploy separately to the small OVH host.                             |
+| Distribution     | Native `.deb` packages through `apt.tileception.space`, with CI publishing to a separate APT host backed by object storage and a CDN. The website, `/install` script and browser client are served from a checkout on a VPS (`docker-compose.yml`). |
 | File manager     | Thunar, recommended by `tileception-desktop`. On Ubuntu 26.04, Nautilus pulls in GNOME Shell and GDM, and GDM competes with greetd. The ISO removes Ubuntu's Nautilus along with GNOME Shell. Folders open in Thunar first, and in Nautilus where only Nautilus is installed. |
 | App appearance   | Tileception signals light or dark mode through its portal backend (`color-scheme`). GTK3 ignores that, so the session also switches the GSettings `gtk-theme` key to its installed `-dark` variant and restores the previous value (`gtk_theme.rs`). `GTK_USE_PORTAL=1` is not used because it also moves GTK3 file dialogs to the portal and GTK3 waits on the portal at startup. |
 | Memory           | Systemd drop-ins set `MemoryLow=256M` on `user.slice`, `user-.slice`, and `session-.scope` (shared across login sessions) to keep the compositor out of swap. Launched apps run in `app-tileception-*.scope` under `app.slice` (`systemd-run --user --scope`) so they don't consume that budget; the compositor, Xwayland, plugins, helpers, and power/lock commands stay in logind's session scope for polkit, session tracking, and backlight access. |
+| Handoff video    | Hybrid, decided on [issue #145](https://github.com/robinvandernoord/tileception/issues/145): windows travel as exact tiles, and only an area found to play video is sent as H.264, returning to exact tiles as soon as it is still. The encoder and decoder are the distribution's OpenH264 (`libopenh264`, loaded at run time and recommended by the package, never linked or bundled); x264 and GPL builds of libavcodec stay out. Where either machine lacks the library, handoff stays on tiles. The measurements behind this are in [Handoff video: a proof of concept](handoff-video-poc.md). |
 
 ## Workspace
 
@@ -52,6 +53,141 @@ from live client buffers, scaled while the camera moves and 1:1 once settled;
 a configure policy that resizes windows to where the camera is heading; and an
 IPC socket per session (`tileception msg <command>`) using the same command
 language as the bindings.
+
+## Handoff
+
+A window shown on another machine keeps running on its owner, which sends
+pictures of it and receives input for it (`crates/tileception/src/handoff`,
+with the wire format in `tileception-handoff`).
+
+- Pictures travel as LZ4-compressed tiles of what changed, exact and cheap
+  for ordinary windows.
+- Menus and other popups are part of their window's picture, placed from the
+  window's corner. An X11 program's windows sit on a stand-in screen where the
+  other machine shows them; when a window's place there changes, its open X11
+  menus are moved by the same amount, so they stay with their window in the
+  picture and under the pointer.
+- A part of a window that plays video goes as H.264 while it moves (see the
+  decision above). Per picture, the sender marks the 32-pixel cells that
+  changed; a patch of cells that changed in three quarters of the pictures of
+  the last second, at least 256 by 144 pixels and nearly a full rectangle, is
+  the video area, with the edges its changes had most often. Entering takes
+  most of a second on purpose, so typing, scrolling a little or a spinner
+  never start it. Leaving is quick: 300 ms after the area last changed as a
+  whole it is sent once as tiles, and after 2 s the encoder is given up. One
+  area per window. The thresholds are constants with tests in
+  `tileception-handoff/src/video/detect.rs`.
+- The area's edges are made even, which 4:2:0 needs, and not aligned to
+  16-pixel macroblocks: the codec pads to those inside, and exact edges keep
+  the lossy picture from reaching into the text beside a video. An odd edge
+  is rounded inward, never outward: the pixel at it stays with the tiles, so
+  no pixel of a border or a button beside the video becomes lossy.
+- H.264 carries colour and no alpha, and the receiver's decoder only
+  writes colour. So an area is video only while every pixel of it is fully
+  opaque (`colour::opaque`); otherwise it stays on tiles, which carry alpha.
+  This was chosen over sending alpha as a second stream (more code, a second
+  encoder and decoder, and a window with see-through pixels in a moving area
+  is rare). When an overlay fades in over a video that was playing, the
+  whole area goes out as tiles in that picture and video may start again
+  once it is opaque and steady.
+- Nothing captured before a pause or lock is sent after it, video included:
+  the thread checks the stream's round before every video part, as before
+  every message of tiles. It keeps the last capture only while video plays
+  (to send the area exactly once it stands still), and drops it when video
+  ends.
+- The bit rate is fixed per area, 4 bits a second for each of its pixels
+  between 1 and 16 Mbit/s (8.3 Mbit/s for 1920x1080), with no B-frames and
+  nothing buffered. It does not follow the network: the next picture still
+  waits until the last one arrived, so a slow link lowers the frame rate, as
+  with tiles. A key frame starts a stream, and follows when the receiver says
+  it lost a frame; after a pause or a new connection the window starts over
+  with tiles.
+- Machines say what they can do in their hello, after the part older versions
+  read (`Features` in `tileception-handoff/src/wire.rs`). Video is sent only
+  to a machine that said it takes it, so machines with and without the
+  library, and from before video, keep working together on the same protocol
+  number.
+- OpenH264 is loaded at run time through a small binding of our own
+  (`video/codec.rs`), the only foreign code in handoff. Its structures
+  changed in 2.6 (`libopenh264.so.8`); the version the library reports picks
+  the shape. Accepted are 2.3 to 2.7, anything else is refused. The
+  structures' sizes and offsets and the order of the methods were checked
+  with a C++ compiler against the headers of 2.3.0, 2.3.1, 2.4.0, 2.4.1,
+  2.5.0, 2.6.0 and 2.7.0 (all the same from 2.3.0 to 2.5.0, and from 2.6.0 to
+  2.7.0), and the codec tests were run against the libraries of 2.3.1
+  (Debian 12), 2.4.1 (Ubuntu 24.04) and 2.6.0 (Debian 13); 2.5 and 2.7 are
+  accepted on the strength of their headers alone. The key frame request
+  passes its layer argument (`ForceIntraFrame(bool, int iLayerId = -1)`: the
+  C++ default is not applied through a function pointer) as -1.
+- Known limits: frames are decoded and converted on the receiving
+  compositor's main thread, which a large area at a high frame rate will
+  feel; and the rate is not adapted to the link.
+
+### Browsers as handoff clients
+
+A tablet or another computer can take windows in a browser, from the static
+page at `web.tileception.space` (`crates/tileception-handoff-web`). The
+research behind this is in `poc/handoff-web/FINDINGS.md`.
+
+- The page is only files: the browser connects straight to the machine on
+  the local network, never through a relay. A page from a public HTTPS
+  origin is a secure context, which WebCodecs needs.
+- Browsers can do neither TCP nor mDNS, so the machine also listens for
+  WebTransport (HTTP/3 over QUIC) on UDP, on the same port number as its TCP
+  listener (`tileception-handoff/src/bridge.rs`). One bidirectional stream
+  carries the frames a TCP connection carries; the bridge copies it to a
+  Unix socket, so handshake, threads and queues are those of machines.
+- The certificate is derived on both sides from a public seed and the week
+  (`cert.rs`), ECDSA P-256 with deterministic signatures, valid nine days.
+  The page pins it with `serverCertificateHashes`, offering the previous,
+  current and next week's hash, so nothing is exchanged beforehand. It
+  authenticates nothing on purpose: the handshake inside the stream does.
+  The machine swaps in the next certificate as each week starts.
+- The page never gets the machines' passphrase, since whoever controls the
+  page's host could read it. A browser pairs once: the machine shows a
+  six-digit code, the user types it in the page, and the handshake runs with
+  the code as its password (one attempt per code, counted with the
+  passphrase failures). The machine then gives the browser an id and a key of
+  its own (`web.rs`), kept in `~/.local/state/tileception/handoff-browsers-<port>`
+  and removable with `tileception msg handoff forget`.
+- The page runs the same protocol code as machines: `tileception-handoff`
+  without its default features has no I/O and builds for wasm. Pictures are
+  put together in wasm; H.264 is decoded by WebCodecs, trying the hardware
+  and the software decoder and keeping the quicker.
+- A browser has no edges of its own to choose. It says it is arranged as soon
+  as it connects, so only the machine's user places it, and the machine tells
+  it which edge with `Placed`, a message sent only to browsers (so machines
+  read nothing new and the protocol number stays). A browser that reconnects
+  in the same session, as it does whenever its tab was asleep, goes back to
+  its edge without asking.
+
+### Mirroring a screen
+
+A browser or a machine can show a whole screen of another machine instead of
+taking its windows (`crates/tileception/src/handoff/mirror.rs`).
+
+- The screen travels as one more shared window, with the reserved id `MIRROR`
+  (2^53 - 1, the largest id JavaScript holds exactly), through the same
+  stream, tiles, video and input messages as other windows. For that window,
+  sizes and pointer positions are in pixels of the picture. Only two
+  messages are new, both sent only to machines that said `Features::MIRROR`
+  in their hello: `Mirror`, with which a machine asks for (or stops
+  watching) the other's screen, and `ScreenGesture`. That one carries three
+  or more fingers on the viewer's touchscreen, recognised there with the
+  thresholds of `touch.rs`, which the watched machine runs as the same
+  gesture on its own touchscreen (`TouchSwipe3Left` and the others), or
+  on its touchpad (`Swipe4Up`) when the touchscreen has no binding for it.
+- The watched machine draws its screen, with the pointer, into an offscreen
+  buffer and scales it to the size the viewer asked for: the viewer's area,
+  in its own pixels, keeping the screen's shape and never larger than the
+  screen. A browser that zooms in asks for a larger picture.
+- Whether a browser extends or mirrors is chosen in the pairing prompt and
+  kept with the browser (`handoff-browsers-<port>`). A machine mirrors on
+  request and shows the picture letterboxed in an ordinary window.
+- Mirroring does not need an edge: watchers get input and the clipboard while
+  they watch, even with the edge card dismissed. The watched machine always
+  says so, with a bar mark naming the watchers and a red line around the
+  screen, and either side can stop it.
 
 ## Out of scope
 

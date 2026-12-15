@@ -128,6 +128,8 @@ pub struct Tileception {
     /// Where X11 menus really are, by X window, when smithay does not know
     /// (see `Tileception::overlay_geometry`).
     pub x11_overlay_geometry: std::collections::HashMap<u32, smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
+    /// Moves of X11 menus asked of Xwayland and not reported back yet.
+    pub x11_overlay_moves: crate::xwayland::OverlayMoves,
     /// A connection of our own to Xwayland, for asking where windows are.
     pub x11_query: Option<x11rb::rust_connection::RustConnection>,
     /// Where X11 windows asked to be before smithay would place them, by X
@@ -405,6 +407,7 @@ impl Tileception {
             xdisplay: None,
             x11_overlays: Vec::new(),
             x11_overlay_geometry: std::collections::HashMap::new(),
+            x11_overlay_moves: crate::xwayland::OverlayMoves::default(),
             x11_query: None,
             x11_refused_configure: std::collections::HashMap::new(),
             popups: PopupManager::default(),

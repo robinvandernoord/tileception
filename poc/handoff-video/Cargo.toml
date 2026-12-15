@@ -1,0 +1,18 @@
+# A proof of concept for issue #145, not part of Tileception: it compares
+# ways to send pictures of video-heavy windows over handoff. It has its own
+# workspace so that its codec dependencies never reach the shipped binary.
+[package]
+name = "handoff-video-poc"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+openh264 = "0.9"
+tileception-handoff = { path = "../../crates/tileception-handoff" }
+
+[profile.release]
+debug = false

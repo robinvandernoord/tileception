@@ -81,7 +81,7 @@ impl Tileception {
         }
         // Keep handed-off X11 toplevel windows aligned with their peer's
         // stand-in so new menus/tooltips placed relative to them still map to
-        // that peer. Override-redirect popups cannot be repositioned by the WM.
+        // that peer. Menus already open go along with their window.
         for (peer, delta) in moved {
             let x11_windows: Vec<_> = self
                 .handoff
@@ -89,11 +89,12 @@ impl Tileception {
                 .away
                 .iter()
                 .filter(|(_, away)| away.peer == peer)
-                .filter_map(|(window_id, _)| self.windows.get(window_id)?.x11_surface().cloned())
+                .filter_map(|(window_id, _)| Some((*window_id, self.windows.get(window_id)?.x11_surface().cloned()?)))
                 .collect();
-            for x11 in x11_windows {
+            for (window, x11) in x11_windows {
                 let geom = x11.geometry();
                 let _ = x11.configure(smithay::utils::Rectangle::new(geom.loc + delta, geom.size));
+                self.move_away_overlays(window, delta);
             }
         }
     }

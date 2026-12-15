@@ -5,10 +5,10 @@
     python3 website/tools/downloads.py --manifest FILE  from a file or another URL
 
 The ISO workflow (.github/workflows/iso.yml) publishes manifest.json next to
-the ISOs, and the website deploy runs this before uploading, so the page lists
-what is there. Without a manifest (none published yet, or no network) the page
+the ISOs, and the site's image (website/Dockerfile) runs this when it is
+built, so the page lists what is there. Without a manifest (none published yet, or no network) the page
 says no ISO is ready. The template is tools/download.html; ISO links go
-through /download/, which .htaccess redirects to the ISO bucket. Only the
+through /download/, which the Caddyfile redirects to the ISO bucket. Only the
 standard library is used.
 """
 
