@@ -22,7 +22,8 @@ const INVALID_PARAMS: i64 = -32602;
 const INSTRUCTIONS: &str = "Computer use on a Tileception desktop. Call observe to see the screen, then act with \
 every action you can predict in one call: for example click a field, type, press Return, in one act. act waits \
 for the screen to settle after each action and answers with a fresh screenshot, so you don't need to observe \
-in between. Coordinates are always pixels of the last full screenshot you were given. Use zoom for a closer \
+in between. A window opening stops the actions unless the next one is wait_for, so after opening a program \
+add wait_for with part of its title and carry on in the same call. Coordinates are always pixels of the last full screenshot you were given. Use zoom for a closer \
 look at small text; its picture is only for reading.";
 
 /// Where the last full screenshot's pixels are on the screen.
@@ -68,6 +69,10 @@ fn tools() -> Value {
             "type": { "type": "string", "description": "Text to type" },
             "key": { "type": "string", "description": "A key or combination: Return, Escape, Tab, ctrl+s, alt+F4" },
             "wait": { "type": "integer", "description": "Milliseconds to wait, at most 30000" },
+            "wait_for": { "type": "object", "description": "Wait until a window whose title or app contains this text is open",
+                "properties": { "window": { "type": "string" },
+                    "timeout": { "type": "integer", "description": "Milliseconds, default 10000, at most 30000" } },
+                "required": ["window"] },
         },
         "minProperties": 1,
         "maxProperties": 1,

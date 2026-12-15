@@ -150,6 +150,17 @@ pub enum Step {
     Key(String),
     /// Milliseconds to wait, for something that takes long to start.
     Wait(u64),
+    /// Waits until a window whose title or app contains `window` (in any
+    /// case) is open, at most `timeout` milliseconds.
+    WaitFor {
+        window: String,
+        #[serde(default = "default_wait_for")]
+        timeout: u64,
+    },
+}
+
+fn default_wait_for() -> u64 {
+    10_000
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
@@ -192,10 +203,8 @@ pub fn parse(rest: &str) -> Result<ComputerCommand, String> {
             if act.actions.is_empty() {
                 return Err("computer act: no actions".into());
             }
-            if let Some(Step::Wait(millis)) =
-                act.actions.iter().find(|step| matches!(step, Step::Wait(waited) if *waited > LONGEST_WAIT))
-            {
-                return Err(format!("computer act: wait {millis} is longer than {LONGEST_WAIT} ms"));
+            if let Some(millis) = act.actions.iter().map(Step::longest).find(|millis| *millis > LONGEST_WAIT) {
+                return Err(format!("computer act: a wait of {millis} ms is longer than {LONGEST_WAIT} ms"));
             }
             Ok(ComputerCommand::Act(act.actions, act.look))
         }
@@ -241,7 +250,15 @@ impl Step {
             Step::Scroll { x_pos, y_pos, notches } => vec![Inject::Pointer(*x_pos, *y_pos), Inject::Scroll(*notches)],
             Step::Type(text) => vec![Inject::Type(text.clone())],
             Step::Key(combo) => vec![Inject::Key { combo: combo.replace(' ', ""), hold: None }],
-            Step::Wait(_) => Vec::new(),
+            Step::Wait(_) | Step::WaitFor { .. } => Vec::new(),
+        }
+    }
+
+    /// The longest this step may wait, in milliseconds.
+    fn longest(&self) -> u64 {
+        match self {
+            Step::Wait(millis) | Step::WaitFor { timeout: millis, .. } => *millis,
+            _ => 0,
         }
     }
 }
@@ -291,6 +308,8 @@ struct Run {
     /// The windows the step being waited for concerns: where the agent
     /// types, what is under its pointer, and where the person's input went.
     watch: BTreeSet<tileception_core::WindowId>,
+    /// The step being waited for.
+    current: Option<Step>,
     stopped: Option<String>,
 }
 
@@ -445,6 +464,7 @@ impl Tileception {
                     waited: Vec::new(),
                     windows: self.window_ids(),
                     watch: BTreeSet::new(),
+                    current: None,
                     stopped: None,
                 });
                 // From the event loop: the reply can only be sent once this
@@ -476,6 +496,16 @@ impl Tileception {
         [self.computer_focus(), under, pretend].into_iter().flatten().collect()
     }
 
+    /// An open window whose title or app contains `text`, in any case.
+    fn window_matching(&self, text: &str) -> Option<tileception_core::WindowId> {
+        let text = text.to_lowercase();
+        self.windows.iter().find_map(|(window_id, window)| {
+            let title = crate::state::window_title(window).to_lowercase();
+            let app = crate::state::app_id(window).to_lowercase();
+            (title.contains(&text) || app.contains(&text)).then_some(*window_id)
+        })
+    }
+
     fn window_ids(&self) -> BTreeSet<u64> {
         self.windows.keys().map(|window| window.0).collect()
     }
@@ -503,6 +533,7 @@ impl Tileception {
         if let Step::Wait(millis) = step {
             run.earliest = now + Duration::from_millis(millis);
         }
+        run.current = Some(step.clone());
         let pretend = !self.computer_real();
         for input in step.inputs() {
             let reached = self.computer_input(&input);
@@ -546,6 +577,10 @@ impl Tileception {
         let animating = self.world.view(self.now()) != self.world.target_view();
         let changed = self.computer.changed;
         let windows = self.window_ids();
+        let wanted = match self.computer.run.as_ref().and_then(|run| run.current.clone()) {
+            Some(Step::WaitFor { window, timeout }) => Some((self.window_matching(&window), window, timeout)),
+            _ => None,
+        };
         let Some(request) = self.computer.run.as_ref().map(|run| run.request) else { return true };
         if !self.reply_awaited(request) {
             // Timed out, or given up by its sender.
@@ -553,8 +588,25 @@ impl Tileception {
             return true;
         }
         let Some(run) = self.computer.run.as_mut() else { return true };
+        if let Some((found, window, timeout)) = wanted {
+            if found.is_none() && now.duration_since(run.acted) < Duration::from_millis(timeout) {
+                return false;
+            }
+            if found.is_none() {
+                run.stopped = Some(format!("no window matching {window:?} opened within {timeout} ms"));
+                run.steps.clear();
+                run.current = None;
+                self.computer_next();
+                return true;
+            }
+            if let Some(found) = found {
+                run.watch.insert(found);
+            }
+        }
         let quiet = now.duration_since(changed.max(run.acted)) >= QUIET && !animating;
-        let capped = now.duration_since(run.acted) >= SETTLE_CAP;
+        // A wait counts from when what it waits for appeared.
+        let capped = now.duration_since(run.acted)
+            >= SETTLE_CAP + Duration::from_millis(run.current.as_ref().map_or(0, Step::longest));
         if now < run.earliest || !(quiet || capped) {
             return false;
         }
@@ -563,7 +615,10 @@ impl Tileception {
         if !quiet {
             run.unsettled += 1;
         }
-        if windows != run.windows && !run.steps.is_empty() {
+        // Not when the next step waits for a window: the agent expects one.
+        let expected = matches!(run.steps.front(), Some(Step::WaitFor { .. }))
+            || matches!(run.current, Some(Step::WaitFor { .. }));
+        if windows != run.windows && !run.steps.is_empty() && !expected {
             let opened = windows.difference(&run.windows).count();
             let closed = run.windows.difference(&windows).count();
             let what = match (opened, closed) {
@@ -679,7 +734,7 @@ impl Tileception {
 fn budget(command: &ComputerCommand) -> Duration {
     match command {
         ComputerCommand::Act(steps, _) => {
-            let waits: u64 = steps.iter().map(|step| if let Step::Wait(millis) = step { *millis } else { 0 }).sum();
+            let waits: u64 = steps.iter().map(Step::longest).sum();
             SETTLE_CAP * steps.len() as u32 + Duration::from_millis(waits) + Duration::from_secs(5)
         }
         _ => crate::capture::SCREENSHOT_WAIT,
@@ -784,6 +839,17 @@ mod tests {
         assert!(parse(r#"act {"actions": [{"wait": 600000}]}"#).unwrap_err().contains("longer than"));
         assert!(parse(r#"observe {"max": [10, 10]}"#).unwrap_err().contains("at least"));
         assert!(parse("dance").is_err());
+    }
+
+    #[test]
+    fn wait_for_names_a_window_and_has_a_timeout() {
+        let ComputerCommand::Act(steps, _) =
+            parse(r#"act {"actions": [{"key": "Super+T"}, {"wait_for": {"window": "foot"}}]}"#).unwrap()
+        else {
+            panic!("not act")
+        };
+        assert_eq!(steps[1], Step::WaitFor { window: "foot".into(), timeout: 10_000 });
+        assert!(parse(r#"act {"actions": [{"wait_for": {"window": "x", "timeout": 99000}}]}"#).is_err());
     }
 
     #[test]

@@ -238,7 +238,8 @@ tileception msg computer stop
 
 An action is one of `click` (`x`, `y`, `button`), `double_click`, `move`,
 `drag` (`from`, `to`), `scroll` (`x`, `y`, `notches`), `type`, `key` (such
-as `Return` or `ctrl+s`) and `wait` (milliseconds). In `msg computer`,
+as `Return` or `ctrl+s`), `wait` (milliseconds) and `wait_for` (`window`,
+part of a title or app id, and `timeout`, 10 seconds unless given). In `msg computer`,
 coordinates are screen coordinates; `computer-mcp` converts them from the
 last full screenshot's pixels. After each action the compositor waits until
 no window has drawn more than 32×32 pixels for 150 ms, at most 3 seconds;
@@ -246,7 +247,8 @@ no window has drawn more than 32×32 pixels for 150 ms, at most 3 seconds;
 the limit. A program that redraws itself for a while after an action holds
 it up: GTK 4 windows redraw for about 600 ms after focus moves between them.
 A window that opens or closes stops the list early, and `stopped` says after
-which action.
+which action, unless the next action is a `wait_for`: open a program, wait for
+its window and type into it in one call.
 
 ### Screen sharing
 
