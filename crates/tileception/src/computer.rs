@@ -363,10 +363,13 @@ impl Tileception {
                 }
                 // Asked again next time.
                 self.computer.consent = Consent::Unasked;
+                self.schedule_render();
                 Ok("stopped\n".into())
             }
             ComputerCommand::Consent(allowed) => {
                 self.computer.consent = if allowed { Consent::Allowed } else { Consent::Refused(Instant::now()) };
+                // The bar shows the agent may use the screen.
+                self.schedule_render();
                 for (request, waiting) in std::mem::take(&mut self.computer.waiting) {
                     if !self.reply_awaited(request) {
                         continue;
@@ -413,6 +416,12 @@ impl Tileception {
         (self.headless.is_none() && !self.nested) || std::env::var_os("TILECEPTION_COMPUTER_ASK").is_some()
     }
 
+    /// Whether an agent may use the screen now, or is using it: the bar
+    /// then offers to stop it.
+    pub(crate) fn computer_in_control(&self) -> bool {
+        self.computer.consent == Consent::Allowed || self.computer.run.is_some()
+    }
+
     /// Asks the person, in a notification, whether an agent may use the session.
     fn ask_consent(&mut self) {
         use crate::commands::Command;
@@ -420,7 +429,7 @@ impl Tileception {
             "An agent wants to use your computer",
             "It will see your screen and can click and type anywhere: in your windows with a pointer \
              and keyboard of its own, and with yours in Tileception's own panels, its shortcuts and \
-             programs that only listen to yours. Until you log out or run `tileception msg computer stop`.",
+             programs that only listen to yours. Until you log out, or click Stop agent in the bar.",
             tileception_notify::Urgency::Critical,
             vec![
                 ("Allow", Some(Command::Computer(ComputerCommand::Consent(true)))),

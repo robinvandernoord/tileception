@@ -998,8 +998,8 @@ Agents can see your screen and use your windows: Wizard's agent, or any agent
 you give `tileception computer-mcp` as an MCP server (see
 [Development](development.md#computer-use) for the details). The first time an
 agent wants to look or act in a session, a notification asks you. **Allow**
-lets agents in until you log out or run `tileception msg computer stop`, which
-also stops what is running; **Don't allow** turns them away for five minutes.
+lets agents in until you log out or click **Stop agent** in the bar, which
+also stops what is running (`tileception msg computer stop` does the same); **Don't allow** turns them away for five minutes.
 
 An agent can click and type anywhere. In your windows it uses a pointer and
 keyboard of its own, next to yours: its pointer is the arrow with a small
