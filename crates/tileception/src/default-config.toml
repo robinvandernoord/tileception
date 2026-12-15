@@ -203,6 +203,13 @@ share = true
 # How big the rubber duck is: 1 is normal, 2 twice as big (0.5 to 4).
 size = 1
 
+[computer]
+# Agents (the Wizard's, or any using `tileception computer-mcp`) get a
+# pointer and keyboard of their own, next to yours. Programs only take them if
+# they start after they exist: true makes them at login, false (the default)
+# when an agent first acts. An agent asks before it uses your screen.
+seat = false
+
 [capture]
 # Area screenshots (Shift+Print). Enter and Copy give a PNG at full size; the
 # arrows beside Copy and Save open a menu with PNG, WebP (lossless) and a JPG

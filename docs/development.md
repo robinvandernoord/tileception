@@ -219,8 +219,13 @@ of the screen at full resolution). Point it at an instance with
   "env": { "TILECEPTION_SOCKET": "/run/user/1000/tileception-wayland-1.sock" } }
 ```
 
-Actions use pretend input, so like `click` and `type` they only work in a
-headless or nested instance for now. The server asks the compositor through
+Actions go to the agent's own seat ([Configuration](configuration.md#computer-use)).
+In a headless or nested instance nobody is asked first, and a program that
+does not take the agent's seat gets pretend input on the person's seat
+instead, as from `click` and `type`. Start the instance with
+`TILECEPTION_COMPUTER_ASK=1` to try a real session's behaviour: the
+notification asking first, and such programs out of reach. The server asks
+the compositor through
 `tileception msg computer observe [JSON]` and `computer act JSON`, which can be
 tried directly:
 
@@ -228,6 +233,7 @@ tried directly:
 tileception msg computer observe '{"image": false}'
 tileception msg computer act '{"actions": [{"click": {"x": 300, "y": 400}},
   {"type": "hello"}, {"key": "ctrl+a"}], "look": {"image": false}}'
+tileception msg computer stop
 ```
 
 An action is one of `click` (`x`, `y`, `button`), `double_click`, `move`,

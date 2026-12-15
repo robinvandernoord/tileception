@@ -967,6 +967,7 @@ impl Tileception {
         if self.windows.remove(&window_id).is_none() {
             return;
         }
+        self.computer_window_gone(window_id);
         self.mark_toplevels_dirty();
         self.window_forgotten(window_id);
         if self.move_drag.is_some_and(|drag| drag.window == window_id) {
@@ -1045,7 +1046,9 @@ impl Tileception {
             if !self.world.contains_window(*window_id) && !self.world.is_minimized(*window_id) {
                 continue;
             }
-            window.set_activated(self.is_active_output() && Some(*window_id) == focus);
+            // The window the agent's keyboard is in counts as active too.
+            let agent = self.computer_focus() == Some(*window_id);
+            window.set_activated((self.is_active_output() && Some(*window_id) == focus) || agent);
             // Minimized windows are told they are hidden, so they can stop drawing.
             let hidden = self.world.is_minimized(*window_id);
             if let Some(x11) = window.x11_surface().filter(|x11| x11.is_minimized() != hidden) {

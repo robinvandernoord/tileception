@@ -182,6 +182,37 @@ impl Keys {
         self.locate(sym, 0, 2).map(|(code, level)| (code, level == 1))
     }
 
+    /// The keys a combination such as `ctrl+s` or `Return` holds, and the
+    /// key it then presses; Shift is held for a key that needs it.
+    pub(crate) fn combo(&self, combo: &str) -> Result<(Vec<Keycode>, Keycode), String> {
+        let mut parts: Vec<&str> = combo.split('+').map(str::trim).collect();
+        let key = parts.pop().ok_or("empty key")?;
+        let mut held = Vec::new();
+        for modifier in parts {
+            let name = modifier_key(modifier).ok_or_else(|| format!("unknown modifier {modifier:?}"))?;
+            held.push(self.find(xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS)).ok_or(name)?.0);
+        }
+        let (code, shift) = self.find(keysym(key)).ok_or_else(|| format!("no key gives {key:?}"))?;
+        if shift && held.is_empty() {
+            held.extend(self.find(xkb::Keysym::Shift_L).map(|shift_key| shift_key.0));
+        }
+        Ok((held, code))
+    }
+
+    /// The keys that type `text`, one press per character, with Shift held
+    /// where a character needs it.
+    pub(crate) fn typing(&self, text: &str) -> Result<Vec<(Vec<Keycode>, Keycode)>, String> {
+        let shift = self.find(xkb::Keysym::Shift_L).map(|shift_key| shift_key.0);
+        text.chars()
+            .map(|character| {
+                let sym = xkb::utf32_to_keysym(character as u32);
+                let (code, shifted) = self.find(sym).ok_or_else(|| format!("no key types {character:?}"))?;
+                let held: Vec<Keycode> = if shifted { shift.into_iter().collect() } else { Vec::new() };
+                Ok((held, code))
+            })
+            .collect()
+    }
+
     /// The key that gives a keysym in `layout`, and the shift level it is on,
     /// looking at the first `levels`: 1 is Shift, 2 AltGr, 3 both.
     pub(crate) fn locate(&self, sym: xkb::Keysym, layout: u32, levels: u32) -> Option<(Keycode, u32)> {
@@ -249,17 +280,7 @@ impl Tileception {
             }
             Inject::Key { combo, hold } => {
                 let keys = Keys::new(&self.config.file.keyboard).ok_or("no keymap")?;
-                let mut parts: Vec<&str> = combo.split('+').map(str::trim).collect();
-                let key = parts.pop().ok_or("empty key")?;
-                let mut held = Vec::new();
-                for modifier in parts {
-                    let name = modifier_key(modifier).ok_or_else(|| format!("unknown modifier {modifier:?}"))?;
-                    held.push(keys.find(xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS)).ok_or(name)?.0);
-                }
-                let (code, shift) = keys.find(keysym(key)).ok_or_else(|| format!("no key gives {key:?}"))?;
-                if shift && held.is_empty() {
-                    held.extend(keys.find(xkb::Keysym::Shift_L).map(|shift_key| shift_key.0));
-                }
+                let (held, code) = keys.combo(&combo)?;
                 match hold {
                     None => self.tap(&held, code, time),
                     Some(millis) => self.hold(held, code, millis, time),
@@ -274,11 +295,7 @@ impl Tileception {
             }
             Inject::Type(text) => {
                 let keys = Keys::new(&self.config.file.keyboard).ok_or("no keymap")?;
-                let shift = keys.find(xkb::Keysym::Shift_L).map(|shift_key| shift_key.0);
-                for (index, character) in text.chars().enumerate() {
-                    let sym = xkb::utf32_to_keysym(character as u32);
-                    let (code, shifted) = keys.find(sym).ok_or_else(|| format!("no key types {character:?}"))?;
-                    let held: Vec<Keycode> = if shifted { shift.into_iter().collect() } else { Vec::new() };
+                for (index, (held, code)) in keys.typing(&text)?.into_iter().enumerate() {
                     self.tap(&held, code, time + 4 * index as u32);
                 }
             }

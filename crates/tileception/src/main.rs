@@ -25,6 +25,7 @@ mod colour_pick;
 mod commands;
 mod computer;
 mod computer_mcp;
+mod computer_seat;
 mod config;
 mod config_edit;
 mod confine;
@@ -349,6 +350,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let display: Display<Tileception> = Display::new()?;
     let mut state = Tileception::new(&mut event_loop, display, config, nested);
     state.init_idle();
+    state.computer_startup();
     crate::frame_timing::init(&mut state);
 
     if headless {

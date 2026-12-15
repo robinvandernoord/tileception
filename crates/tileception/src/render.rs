@@ -758,8 +758,40 @@ impl Tileception {
         if self.handoff.forwarding.is_some() || self.handoff.away {
             return Vec::new();
         }
-        let mut elements = self.pointer_elements(renderer, cursors);
+        let mut elements = self.computer_pointer_elements(renderer, cursors);
+        elements.extend(self.pointer_elements(renderer, cursors));
         elements.extend(self.drag_elements(renderer));
+        elements
+    }
+
+    /// The agent's pointer, while it has one: the theme's arrow with a
+    /// square of the accent beside it, so the person sees which is whose.
+    fn computer_pointer_elements(&mut self, renderer: &mut GlesRenderer, cursors: &mut Cursors) -> Vec<OutputElement> {
+        let Some(agent) = self.computer.seat.as_ref() else { return Vec::new() };
+        let (pos, badge) = (agent.pointer, agent.badge.clone());
+        let scale = self.scale;
+        let cursor = cursors.for_scale(scale, &self.screen_scales());
+        let (frame, _) = cursor.shape(smithay::input::pointer::CursorIcon::Default);
+        let position =
+            ((pos.x * scale).round() - frame.hotspot.x as f64, (pos.y * scale).round() - frame.hotspot.y as f64);
+        let square = physical(&Rect::new(pos.x + 11.0, pos.y + 15.0, 9.0, 9.0), scale);
+        let mut elements = vec![OutputElement::Solid(SolidColorRenderElement::new(
+            badge,
+            square,
+            0usize,
+            self.theme.accent.0,
+            Kind::Cursor,
+        ))];
+        let arrow = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            position,
+            &frame.buffer,
+            None,
+            None,
+            None,
+            Kind::Cursor,
+        );
+        elements.extend(arrow.map(OutputElement::Memory));
         elements
     }
 

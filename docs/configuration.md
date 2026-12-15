@@ -992,6 +992,30 @@ both temperature and humidity, **History** on the Smart home page in Settings
 chooses which of them the trend shows; the choice is kept with the device in
 the device file and survives imports and refreshes.
 
+## Computer use
+
+Agents can see your screen and use your windows: Wizard's agent, or any agent
+you give `tileception computer-mcp` as an MCP server (see
+[Development](development.md#computer-use) for the details). The first time an
+agent wants to look or act in a session, a notification asks you. **Allow**
+lets agents in until you log out or run `tileception msg computer stop`, which
+also stops what is running; **Don't allow** turns them away for five minutes.
+
+An agent gets a pointer and keyboard of its own, next to yours: its pointer is
+the arrow with a small accent square. It types into the window it clicked
+last, and that window shows as active, while your pointer, keyboard focus and
+layout stay as they are. It cannot use the bar, the launcher or Tileception's
+own panels. Programs that only listen to one mouse and keyboard don't take its
+input: X11 programs and Chromium-based ones such as Chrome and Electron apps.
+
+A program only takes the agent's pointer and keyboard if it starts after they
+exist. They are made when an agent first acts; to have them from login, set:
+
+```toml
+[computer]
+seat = true
+```
+
 ## Wizard
 
 Wizard's agent, model and permission mode are managed in its panel, separately

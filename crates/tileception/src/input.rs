@@ -1676,9 +1676,20 @@ impl Tileception {
     /// An implicit grab retains its press origin, so its motion must also be
     /// expressed relative to the press using the grabbed window's scale.
     pub(crate) fn scaled_pointer_motion(&self, pos: Point<f64, Logical>, grab_scale: (f64, f64)) -> ClientMotion {
+        self.scaled_motion_of(self.seat.get_pointer().as_ref(), pos, grab_scale)
+    }
+
+    /// [`Tileception::scaled_pointer_motion`] for any seat's pointer: the
+    /// agent's has grabs of its own.
+    pub(crate) fn scaled_motion_of(
+        &self,
+        pointer: Option<&smithay::input::pointer::PointerHandle<Self>>,
+        pos: Point<f64, Logical>,
+        grab_scale: (f64, f64),
+    ) -> ClientMotion {
         let mut under = self.surface_under(pos);
         let mut location = pos;
-        if let Some(start) = self.seat.get_pointer().and_then(|pointer| pointer.grab_start_data())
+        if let Some(start) = pointer.and_then(|pointer| pointer.grab_start_data())
             && start.focus.is_some()
         {
             location = start.location

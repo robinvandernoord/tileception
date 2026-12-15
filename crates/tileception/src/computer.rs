@@ -52,12 +52,42 @@ const SMALL_CHANGE: i64 = 32 * 32;
 const DEFAULT_MAX: (u32, u32) = (1280, 800);
 /// The longest `wait` action.
 const LONGEST_WAIT: u64 = 30_000;
+/// How long a call waits for the person to allow computer use.
+const CONSENT_WAIT: Duration = Duration::from_secs(120);
+/// How long a refusal holds before an agent may ask again.
+const REFUSED_FOR: Duration = Duration::from_secs(300);
+
+/// The `[computer]` section of the config.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ComputerConfig {
+    /// Make the agent's pointer and keyboard at login, not when an agent
+    /// first acts: programs only take them if they start after they exist.
+    pub seat: bool,
+}
 
 /// `tileception msg computer ...`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ComputerCommand {
     Observe(Look),
     Act(Vec<Step>, Look),
+    /// Stops the actions running and takes the permission back.
+    Stop,
+    /// The person's answer to computer use, from its notification's buttons
+    /// (not available as text, so an agent cannot give it itself).
+    Consent(bool),
+}
+
+/// Whether the person lets agents use this session.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Consent {
+    #[default]
+    Unasked,
+    /// Asked; the notification has this id.
+    Asking(u32),
+    Allowed,
+    /// Refused at this time: asked again after [`REFUSED_FOR`].
+    Refused(Instant),
 }
 
 /// What an observation includes.
@@ -169,7 +199,8 @@ pub fn parse(rest: &str) -> Result<ComputerCommand, String> {
             }
             Ok(ComputerCommand::Act(act.actions, act.look))
         }
-        _ => Err("computer takes \"observe [JSON]\" or \"act JSON\"".into()),
+        "stop" if json.is_empty() => Ok(ComputerCommand::Stop),
+        _ => Err("computer takes \"observe [JSON]\", \"act JSON\" or \"stop\"".into()),
     }
 }
 
@@ -222,11 +253,23 @@ pub struct Computer {
     run: Option<Run>,
     /// Pictures encoded off the compositor thread come back here.
     encoded: Option<(channel::Sender<Encoded>, RegistrationToken)>,
+    /// The agent's own pointer and keyboard (`computer_seat.rs`).
+    pub(crate) seat: Option<crate::computer_seat::AgentSeat>,
+    consent: Consent,
+    /// Calls waiting for the person's answer.
+    waiting: Vec<(u64, ComputerCommand)>,
 }
 
 impl Default for Computer {
     fn default() -> Self {
-        Computer { changed: Instant::now(), run: None, encoded: None }
+        Computer {
+            changed: Instant::now(),
+            run: None,
+            encoded: None,
+            seat: None,
+            consent: Consent::default(),
+            waiting: Vec::new(),
+        }
     }
 }
 
@@ -245,6 +288,9 @@ struct Run {
     /// How long each step waited for the screen, in milliseconds.
     waited: Vec<u64>,
     windows: BTreeSet<u64>,
+    /// The windows the step being waited for concerns: where the agent
+    /// types, what is under its pointer, and where the person's input went.
+    watch: BTreeSet<tileception_core::WindowId>,
     stopped: Option<String>,
 }
 
@@ -264,45 +310,141 @@ pub struct Capture {
 }
 
 impl Tileception {
-    /// A surface committed: notes when more than a caret's worth changed.
-    pub(crate) fn computer_commit(&mut self, damage: i64) {
-        if damage > SMALL_CHANGE {
+    /// A surface committed: notes when more than a caret's worth changed in
+    /// a window the actions concern. Others, such as a video playing or a
+    /// page animating elsewhere, do not hold the actions up.
+    pub(crate) fn computer_commit(&mut self, surface: &WlSurface, damage: i64) {
+        if damage <= SMALL_CHANGE || self.computer.run.is_none() {
+            return;
+        }
+        let Some(window) = self.window_of(surface) else { return };
+        let Some(run) = self.computer.run.as_ref() else { return };
+        // Watched, or opened while the actions run.
+        if run.watch.contains(&window) || !run.windows.contains(&window.0) {
             self.computer.changed = Instant::now();
         }
     }
 
     pub(crate) fn computer(&mut self, command: ComputerCommand) -> Result<String, String> {
         match command {
-            ComputerCommand::Observe(look) => {
-                let request = self.ipc.next_request();
-                if let Some(answer) = self.observe(request, &look, json!({})) {
-                    return answer;
+            ComputerCommand::Stop => {
+                if let Some(run) = self.computer.run.take() {
+                    self.reply_later(run.request, Err("stopped by the person".into()));
                 }
-                self.defer_reply_for(request, crate::capture::SCREENSHOT_WAIT, "the screen was not drawn in time");
+                for (request, _) in std::mem::take(&mut self.computer.waiting) {
+                    self.reply_later(request, Err("stopped by the person".into()));
+                }
+                if let Consent::Asking(notification) = self.computer.consent {
+                    self.close_local_notification(notification);
+                }
+                // Asked again next time.
+                self.computer.consent = Consent::Unasked;
+                Ok("stopped\n".into())
+            }
+            ComputerCommand::Consent(allowed) => {
+                self.computer.consent = if allowed { Consent::Allowed } else { Consent::Refused(Instant::now()) };
+                for (request, waiting) in std::mem::take(&mut self.computer.waiting) {
+                    if !self.reply_awaited(request) {
+                        continue;
+                    }
+                    if allowed {
+                        let _ = self.computer_start(request, waiting, false);
+                    } else {
+                        self.reply_later(request, Err("the person did not allow computer use".into()));
+                    }
+                }
+                Ok(String::new())
+            }
+            command => {
+                let request = self.ipc.next_request();
+                let real = self.computer_real();
+                match self.computer.consent {
+                    _ if !real => {}
+                    Consent::Allowed => {}
+                    Consent::Refused(when) if when.elapsed() < REFUSED_FOR => {
+                        return Err("the person did not allow computer use; try again later".into());
+                    }
+                    Consent::Asking(_) => {
+                        self.computer.waiting.push((request, command.clone()));
+                        self.defer_reply_for(request, CONSENT_WAIT + budget(&command), "the person did not answer");
+                        return Ok(String::new());
+                    }
+                    Consent::Unasked | Consent::Refused(_) => {
+                        self.ask_consent();
+                        self.computer.waiting.push((request, command.clone()));
+                        self.defer_reply_for(request, CONSENT_WAIT + budget(&command), "the person did not answer");
+                        return Ok(String::new());
+                    }
+                }
+                self.computer_start(request, command, true)
+            }
+        }
+    }
+
+    /// Whether a person may be at this screen: a real session, or an
+    /// instance started with `TILECEPTION_COMPUTER_ASK=1` to try one. Only
+    /// then is the person asked first, and only then are programs that do
+    /// not take the agent's seat out of reach instead of given pretend input.
+    fn computer_real(&self) -> bool {
+        (self.headless.is_none() && !self.nested) || std::env::var_os("TILECEPTION_COMPUTER_ASK").is_some()
+    }
+
+    /// Asks the person, in a notification, whether an agent may use the session.
+    fn ask_consent(&mut self) {
+        use crate::commands::Command;
+        let notification = self.notify_locally_with(
+            "An agent wants to use your computer",
+            "It will see your screen and use a pointer and keyboard of its own in your windows, \
+             next to yours, until you log out or run `tileception msg computer stop`.",
+            tileception_notify::Urgency::Critical,
+            vec![
+                ("Allow", Some(Command::Computer(ComputerCommand::Consent(true)))),
+                ("Don't allow", Some(Command::Computer(ComputerCommand::Consent(false)))),
+            ],
+        );
+        self.computer.consent = Consent::Asking(notification);
+    }
+
+    /// Starts an observation or actions for `request`. `now` while the
+    /// command is being handled: then the answer is returned, and a later
+    /// one is deferred; otherwise it is sent.
+    fn computer_start(&mut self, request: u64, command: ComputerCommand, now: bool) -> Result<String, String> {
+        let answer = |state: &mut Self, answer: Result<String, String>| {
+            if now {
+                answer
+            } else {
+                state.reply_later(request, answer);
+                Ok(String::new())
+            }
+        };
+        match command {
+            ComputerCommand::Observe(look) => {
+                if let Some(observed) = self.observe(request, &look, json!({})) {
+                    return answer(self, observed);
+                }
+                if now {
+                    self.defer_reply_for(request, crate::capture::SCREENSHOT_WAIT, "the screen was not drawn in time");
+                }
                 Ok(String::new())
             }
             ComputerCommand::Act(steps, look) => {
-                if self.headless.is_none() && !self.nested {
-                    return Err("computer act only works headless or nested for now".into());
-                }
                 if self.computer.run.as_ref().is_some_and(|run| self.reply_awaited(run.request)) {
-                    return Err("computer act: the actions before these are still running".into());
+                    return answer(self, Err("computer act: the actions before these are still running".into()));
                 }
-                let waits: u64 = steps.iter().map(|step| if let Step::Wait(millis) = step { *millis } else { 0 }).sum();
-                let budget = SETTLE_CAP * steps.len() as u32 + Duration::from_millis(waits) + Duration::from_secs(5);
-                let request = self.ipc.next_request();
-                let now = Instant::now();
+                let budget = budget(&ComputerCommand::Act(steps.clone(), look.clone()));
+                let started = Instant::now();
                 self.computer.run = Some(Run {
                     request,
                     total: steps.len(),
                     steps: steps.into(),
                     done: 0,
                     look,
-                    acted: now,
-                    earliest: now,
+                    acted: started,
+                    earliest: started,
                     unsettled: 0,
                     waited: Vec::new(),
                     windows: self.window_ids(),
+                    watch: BTreeSet::new(),
                     stopped: None,
                 });
                 // From the event loop: the reply can only be sent once this
@@ -313,12 +455,25 @@ impl Tileception {
                 });
                 if let Err(error) = inserted {
                     self.computer.run = None;
-                    return Err(format!("computer act: {error}"));
+                    return answer(self, Err(format!("computer act: {error}")));
                 }
-                self.defer_reply_for(request, budget, "the actions took too long");
+                if now {
+                    self.defer_reply_for(request, budget, "the actions took too long");
+                }
                 Ok(String::new())
             }
+            ComputerCommand::Stop | ComputerCommand::Consent(_) => Ok(String::new()),
         }
+    }
+
+    /// The windows a step concerns once it is done.
+    fn computer_watch(&self) -> BTreeSet<tileception_core::WindowId> {
+        let pointer = self.computer_pointer().unwrap_or(self.pointer);
+        let under = self.surface_under(pointer).and_then(|(surface, _)| self.window_of(&surface));
+        // Pretend input, which only a headless or nested instance gives,
+        // goes to the person's focus.
+        let pretend = if self.computer_real() { None } else { self.world.focus() };
+        [self.computer_focus(), under, pretend].into_iter().flatten().collect()
     }
 
     fn window_ids(&self) -> BTreeSet<u64> {
@@ -348,14 +503,28 @@ impl Tileception {
         if let Step::Wait(millis) = step {
             run.earliest = now + Duration::from_millis(millis);
         }
-        let request = run.request;
+        let pretend = !self.computer_real();
         for input in step.inputs() {
-            if let Err(error) = self.inject(input) {
-                if let Some(run) = self.computer.run.take() {
-                    self.reply_later(request, Err(format!("action {} of {}: {error}", run.done + 1, run.total)));
+            let reached = self.computer_input(&input);
+            let failed = match reached {
+                crate::computer_seat::Reach::Done => None,
+                // Headless or nested, nobody else uses the person's seat.
+                crate::computer_seat::Reach::Not(_) if pretend => self.inject(input).err(),
+                crate::computer_seat::Reach::Not(why) => Some(why),
+            };
+            if let Some(why) = failed {
+                if let Some(run) = self.computer.run.as_mut() {
+                    run.stopped = Some(format!("action {} of {} was not done: {why}", run.done + 1, run.total));
+                    run.steps.clear();
                 }
+                // Straight on to the observation, without waiting.
+                self.computer_next();
                 return;
             }
+        }
+        let watch = self.computer_watch();
+        if let Some(run) = self.computer.run.as_mut() {
+            run.watch = watch;
         }
         self.schedule_render();
         let timer = Timer::from_duration(POLL);
@@ -415,7 +584,8 @@ impl Tileception {
     fn observe(&mut self, request: u64, look: &Look, mut report: Value) -> Option<Result<String, String>> {
         let screen = self.output_rect();
         report["screen"] = json!({ "width": screen.w.round(), "height": screen.h.round() });
-        report["pointer"] = json!([self.pointer.x.round(), self.pointer.y.round()]);
+        let pointer = self.computer_pointer().unwrap_or(self.pointer);
+        report["pointer"] = json!([pointer.x.round(), pointer.y.round()]);
         report["windows"] = self.window_report();
         let (pixels_w, pixels_h) = self.output_pixels();
         let per_point = if screen.w > 0.0 { f64::from(pixels_w) / screen.w } else { 1.0 };
@@ -502,6 +672,17 @@ impl Tileception {
             self.computer.encoded = Some((sender, token));
         }
         Some(self.computer.encoded.as_ref()?.0.clone())
+    }
+}
+
+/// The longest a command's answer may take once it starts.
+fn budget(command: &ComputerCommand) -> Duration {
+    match command {
+        ComputerCommand::Act(steps, _) => {
+            let waits: u64 = steps.iter().map(|step| if let Step::Wait(millis) = step { *millis } else { 0 }).sum();
+            SETTLE_CAP * steps.len() as u32 + Duration::from_millis(waits) + Duration::from_secs(5)
+        }
+        _ => crate::capture::SCREENSHOT_WAIT,
     }
 }
 
@@ -603,6 +784,22 @@ mod tests {
         assert!(parse(r#"act {"actions": [{"wait": 600000}]}"#).unwrap_err().contains("longer than"));
         assert!(parse(r#"observe {"max": [10, 10]}"#).unwrap_err().contains("at least"));
         assert!(parse("dance").is_err());
+    }
+
+    #[test]
+    fn stop_is_text_but_consent_is_not() {
+        assert_eq!(parse("stop"), Ok(ComputerCommand::Stop));
+        assert!(parse("stop now").is_err());
+        // Only the notification's buttons give consent: an agent cannot.
+        assert!(parse("consent").is_err());
+        assert!(parse("allow").is_err());
+    }
+
+    #[test]
+    fn the_seat_is_made_on_demand_unless_configured() {
+        assert!(!ComputerConfig::default().seat);
+        let config: ComputerConfig = toml::from_str("seat = true").unwrap();
+        assert!(config.seat);
     }
 
     #[test]
