@@ -39,11 +39,13 @@ mod drag;
 mod duck;
 mod edid;
 mod feedback;
+mod feral_gamemode;
 mod file_chooser;
 mod focus;
 mod frame_timing;
 mod frost;
 mod game;
+mod game_engines;
 mod generations;
 mod gestures;
 mod global_shortcuts;
@@ -366,6 +368,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if state.session_services {
         state.app_launcher = Some(app_scope::Launcher::start());
     }
+    // Only listens, so a nested or headless instance follows it too.
+    state.start_gamemode_watch();
     if !nested && !headless {
         state.fade_in = render::FadeIn::Waiting;
         state.publish_greeter_card();

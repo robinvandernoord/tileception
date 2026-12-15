@@ -302,6 +302,29 @@ To see what happened:
   links the stream only with those properties, and negotiation fails
   without the caps.
 
+### Game mode
+
+`tileception msg game-mode status` says what the focused window counts as,
+also while game mode is off, and the log has a `game check` line for each
+look at a window's process. Game mode itself needs the window fullscreen
+(`tileception msg fullscreen`) or holding the pointer, which it only gets
+once the pointer has moved over it (`tileception msg pointer <x> <y>`).
+
+- A library in the process: any program started with a library of that name
+  preloaded counts, for example `LD_PRELOAD=/tmp/libfmod.so.13 xterm` with
+  an empty shared library (`gcc -shared`), or `UnityPlayer.so` or an SDL
+  program for the weaker signs: those alone make `status` say `perhaps`, and
+  only count with the pointer locked while fullscreen.
+- Xwayland not answering: with an X11 window fullscreen, `kill -STOP` the
+  `Xwayland` process, and `tileception msg game-mode status` must still
+  answer at once; `kill -CONT` it afterwards.
+- Feral GameMode: give the instance a session bus of its own, as above, and
+  run `gamemoded` (package `gamemode`) on it. `gamemoderun <program>`
+  registers a program, and so does calling `RegisterGameByPID` with `gdbus`
+  for one that is already running. Tileception never starts the daemon.
+- The X11 hint: `xprop -name <title> -f _NET_WM_BYPASS_COMPOSITOR 32c -set
+  _NET_WM_BYPASS_COMPOSITOR 1` on any X11 window; SDL sets it by itself.
+
 ### Handoff between two instances
 
 Two headless instances on one machine can stand in for two computers sharing

@@ -322,10 +322,29 @@ mouse pointer. Tileception counts a window as a game when:
 
 - it reports the Wayland game content type;
 - it runs under Wine, as Windows games do;
-- its program, or the program that started it (Steam, Lutris, Heroic, a game's
-  own launcher), has an application entry in the **Game** category.
+- its program, or the program that started it (Steam, Lutris, Heroic, Bottles,
+  a game's own launcher), has an application entry in the **Game** category.
+  This includes launchers installed as Flatpaks;
+- its program has loaded FMOD, the Steamworks library or the GameMode
+  library;
+- it is registered with [Feral GameMode](https://github.com/FeralInteractive/gamemode),
+  for example because it was started with `gamemoderun`. Tileception only
+  listens to GameMode when it is running; it does not need it.
 
-Any fullscreen window that takes the pointer and hides it, as games do for
+Some signs are shared with programs that are not games, so they count for
+less: a program that has loaded Unity (every program built with Unity does,
+walkthroughs and kiosks as much as games), SDL or OpenAL (video players and
+editors do too), and an X11 window that asks to bypass the compositor. For
+such a window, game mode comes on when it is fullscreen and locks the pointer
+in place, as mouse-look does. A pointer that is only kept inside the window
+is not enough, because remote desktop clients do that too; a Unity program
+that also has loaded FMOD or the Steamworks library counts as a game. Several
+of these signs together count the same as one. For a game that none of this
+catches, a window rule with `game = true` decides. Remote desktop and virtual
+machine clients (FreeRDP, Remmina, virt-viewer, Boxes and the like) are never
+taken for a game by these signs.
+
+Any fullscreen window that locks the pointer and hides it, as games do for
 mouse-look, counts too. A window rule with `game = true` or `game = false`
 decides for games Tileception misses or mistakes (see
 [Window rules](configuration.md#window-rules)).
@@ -342,8 +361,9 @@ always leaves game mode, whatever your key bindings say. After you switch it
 off, it does not come back by itself for that game until the game leaves
 fullscreen and lets go of the pointer, or closes. From a script or another key
 binding, use `tileception msg game-mode` (`on`, `off`, or `status`, which says
-why a window counts as a game). Switching consoles with **Ctrl+Alt+F1** to
-**F12** keeps working in game mode.
+why a window counts as a game; while game mode is off, it says what the
+focused window counts as, with `perhaps` for the signs that count for less).
+Switching consoles with **Ctrl+Alt+F1** to **F12** keeps working in game mode.
 
 ## Desktop controls
 
