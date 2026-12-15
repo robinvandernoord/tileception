@@ -1003,15 +1003,18 @@ also stops what is running (`tileception msg computer stop` does the same); **Do
 
 An agent can click and type anywhere. In your windows it uses a pointer and
 keyboard of its own, next to yours: its pointer is the arrow with a small
-accent square. It types into the window it clicked last, and that window shows
-as active, while your pointer, keyboard focus and layout stay as they are.
+accent square, shown while it may use the screen. It types into the window it
+clicked last, or one that opened while it was acting, such as an app it
+started; that window shows as active, while your pointer, keyboard focus and
+layout stay as they are.
 
 Tileception's own panels, the bar and key bindings only know one pointer and
 keyboard, so there the agent uses yours, as if you did it: tapping Super opens
 the launcher for it, and its typing goes into the launcher. So do programs
 that only listen to one mouse and keyboard: X11 programs and Chromium-based
 ones such as Chrome and Electron apps. Clicking them moves your keyboard focus
-there; your pointer goes back where it was after each click. The agent cannot
+there, and back there before it types if you clicked elsewhere meanwhile;
+your pointer goes back where it was after each click. The agent cannot
 log out, restart Tileception, switch consoles or type on the lock screen.
 
 `computer-mcp` also switches accessibility on, as a screen reader does, so

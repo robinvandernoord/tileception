@@ -315,6 +315,8 @@ struct Run {
     watch: BTreeSet<tileception_core::WindowId>,
     /// The step being waited for.
     current: Option<Step>,
+    /// A window that opened, to give the agent's keyboard to.
+    take: Option<u64>,
     stopped: Option<String>,
 }
 
@@ -481,6 +483,7 @@ impl Tileception {
                     windows: self.window_ids(),
                     watch: BTreeSet::new(),
                     current: None,
+                    take: None,
                     stopped: None,
                 });
                 // From the event loop: the reply can only be sent once this
@@ -653,6 +656,10 @@ impl Tileception {
         if !quiet {
             run.unsettled += 1;
         }
+        // A window that opened while it acted, it most likely opened: its
+        // keyboard goes there, so what it types next lands in it.
+        // Done below, once `run` is let go.
+        run.take = windows.difference(&run.windows).max().copied();
         // Not when the next step waits for a window: the agent expects one.
         let expected = matches!(run.steps.front(), Some(Step::WaitFor { .. }))
             || matches!(run.current, Some(Step::WaitFor { .. }));
@@ -668,6 +675,9 @@ impl Tileception {
             run.steps.clear();
         }
         run.windows = windows;
+        if let Some(opened) = run.take.take() {
+            self.computer_take(tileception_core::WindowId(opened));
+        }
         self.computer_next();
         true
     }

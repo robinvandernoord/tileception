@@ -26,7 +26,8 @@ every action you can predict in one call: for example click a field, type, press
 for the screen to settle after each action and answers with a fresh screenshot, so you don't need to observe \
 in between. A window opening stops the actions unless the next one is wait_for, so after opening a program \
 add wait_for with part of its title and carry on in the same call. Screenshots come with a list of the buttons, \
-fields and links on screen, by id: click or press them by id rather than by pixels when you can. Coordinates are always pixels of the last full screenshot you were given. Use zoom for a closer \
+fields and links on screen, by id: click or press them by id rather than by pixels when you can. A window that \
+opens while you act gets your keyboard. Call stop when you are done, or when the person asks you to stop. Coordinates are always pixels of the last full screenshot you were given. Use zoom for a closer \
 look at small text; its picture is only for reading.";
 
 /// Where the last full screenshot's pixels are on the screen.
@@ -108,6 +109,12 @@ fn tools() -> Value {
                 },
                 "required": ["actions"],
             },
+        },
+        {
+            "name": "stop",
+            "description": "Ends computer use, when the person asks or you are done: takes your pointer off the \
+                screen. The person is asked again before you next use it.",
+            "inputSchema": { "type": "object", "properties": {} },
         },
         {
             "name": "zoom",
@@ -216,6 +223,14 @@ impl Server {
                 Ok(result(&report, self.frame, None, &self.elements))
             }
             "act" => self.act(arguments),
+            "stop" => {
+                (self.ask)(&["computer".into(), "stop".into()])?;
+                self.frame = None;
+                self.elements.clear();
+                Ok(
+                    json!({ "content": [{ "type": "text", "text": "Stopped. The person will be asked again before you next use the screen." }] }),
+                )
+            }
             "zoom" => {
                 let frame = self.frame()?;
                 let corners: Vec<f64> =
@@ -641,6 +656,17 @@ mod tests {
     }
 
     #[test]
+    fn stop_ends_computer_use() {
+        let (mut server, asked) = server(vec![report(0.5), json!("stopped")]);
+        server.call("observe", &json!({})).unwrap();
+        let stopped = server.call("stop", &json!({})).unwrap();
+        assert_eq!(asked.borrow()[1], ["computer", "stop"]);
+        assert!(stopped["content"][0]["text"].as_str().unwrap().starts_with("Stopped."));
+        // The next act starts from a fresh observation.
+        assert_eq!(server.frame, None);
+    }
+
+    #[test]
     fn an_unknown_element_is_refused() {
         let (mut server, _) = server(vec![report(0.5)]);
         server.call("observe", &json!({})).unwrap();
@@ -656,7 +682,7 @@ mod tests {
         let list = server.answer(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
         let names: Vec<&str> =
             list["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert_eq!(names, ["observe", "act", "zoom"]);
+        assert_eq!(names, ["observe", "act", "stop", "zoom"]);
         assert!(server.answer(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_none());
         let failed = server
             .answer(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "observe" } }))

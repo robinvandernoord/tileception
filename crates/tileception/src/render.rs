@@ -767,13 +767,29 @@ impl Tileception {
     /// The agent's pointer, while it has one: the theme's arrow with a
     /// square of the accent beside it, so the person sees which is whose.
     fn computer_pointer_elements(&mut self, renderer: &mut GlesRenderer, cursors: &mut Cursors) -> Vec<OutputElement> {
-        let Some(agent) = self.computer.seat.as_ref() else { return Vec::new() };
-        let (pos, badge) = (agent.pointer, agent.badge.clone());
+        // Only while an agent may use the screen, as stopping it takes its
+        // pointer away, and on the screen it works on.
+        if !self.computer_in_control() || !self.is_active_output() {
+            return Vec::new();
+        }
         let scale = self.scale;
-        let cursor = cursors.for_scale(scale, &self.screen_scales());
-        let (frame, _) = cursor.shape(smithay::input::pointer::CursorIcon::Default);
-        let position =
-            ((pos.x * scale).round() - frame.hotspot.x as f64, (pos.y * scale).round() - frame.hotspot.y as f64);
+        let screens = self.screen_scales();
+        let Some(agent) = self.computer.seat.as_mut() else { return Vec::new() };
+        if agent.arrow.as_ref().map(|(made_for, _, _)| *made_for) != Some(scale.to_bits()) {
+            let (frame, _) = cursors.for_scale(scale, &screens).shape(smithay::input::pointer::CursorIcon::Default);
+            let buffer = smithay::backend::renderer::element::memory::MemoryRenderBuffer::from_slice(
+                &frame.pixels,
+                smithay::backend::allocator::Fourcc::Abgr8888,
+                (frame.width as i32, frame.height as i32),
+                1,
+                smithay::utils::Transform::Normal,
+                None,
+            );
+            agent.arrow = Some((scale.to_bits(), buffer, frame.hotspot));
+        }
+        let (pos, badge) = (agent.pointer, agent.badge.clone());
+        let Some((_, buffer, hotspot)) = agent.arrow.clone() else { return Vec::new() };
+        let position = ((pos.x * scale).round() - f64::from(hotspot.x), (pos.y * scale).round() - f64::from(hotspot.y));
         let square = physical(&Rect::new(pos.x + 11.0, pos.y + 15.0, 9.0, 9.0), scale);
         let mut elements = vec![OutputElement::Solid(SolidColorRenderElement::new(
             badge,
@@ -782,15 +798,8 @@ impl Tileception {
             self.theme.accent.0,
             Kind::Cursor,
         ))];
-        let arrow = MemoryRenderBufferRenderElement::from_buffer(
-            renderer,
-            position,
-            &frame.buffer,
-            None,
-            None,
-            None,
-            Kind::Cursor,
-        );
+        let arrow =
+            MemoryRenderBufferRenderElement::from_buffer(renderer, position, &buffer, None, None, None, Kind::Cursor);
         elements.extend(arrow.map(OutputElement::Memory));
         elements
     }

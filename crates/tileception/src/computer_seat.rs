@@ -35,6 +35,10 @@ pub struct AgentSeat {
     pub focus: Option<WindowId>,
     /// The accent square drawn beside its pointer, the same element each frame.
     pub badge: smithay::backend::renderer::element::Id,
+    /// Its arrow, a picture of its own: drawn from the person's, two pointers
+    /// would be one element, and what changed on screen would be miscounted,
+    /// leaving stale pointers behind. With the scale it was made for.
+    pub arrow: Option<(u64, smithay::backend::renderer::element::memory::MemoryRenderBuffer, Point<i32, Logical>)>,
     /// Made when an agent first acted, not at login: programs that were
     /// already running do not know it.
     pub late: bool,
@@ -43,6 +47,9 @@ pub struct AgentSeat {
     keys_shared: bool,
     /// A button it holds was pressed the person's way, so it is let go there.
     held_shared: bool,
+    /// The program it works in the person's way: their keyboard focus is put
+    /// back there before it types, in case they clicked elsewhere meanwhile.
+    shared_window: Option<WindowId>,
 }
 
 /// How an input was given.
@@ -82,9 +89,11 @@ impl Tileception {
                 pointer: (0.0, 0.0).into(),
                 focus: None,
                 badge: smithay::backend::renderer::element::Id::new(),
+                arrow: None,
                 late: !self.config.file.computer.seat,
                 keys_shared: false,
                 held_shared: false,
+                shared_window: None,
             });
         }
         self.computer.seat.as_mut().expect("made above")
@@ -170,6 +179,7 @@ impl Tileception {
                 let pos = self.computer_seat().pointer;
                 if self.shared_at(pos) {
                     self.computer_seat().keys_shared = true;
+                    self.computer_seat().shared_window = self.program_window_at(pos);
                     let click = Inject::Click { position: Some((pos.x, pos.y)), button: *button };
                     return self.as_person(&[click], true);
                 }
@@ -185,6 +195,9 @@ impl Tileception {
                 if *pressed {
                     self.computer_seat().held_shared = shared;
                     self.computer_seat().keys_shared = shared;
+                    if shared {
+                        self.computer_seat().shared_window = self.program_window_at(pos);
+                    }
                 }
                 if !shared {
                     return self.computer_button(*button, *pressed, time);
@@ -214,7 +227,11 @@ impl Tileception {
                 if ends_session {
                     return Reach::Not(format!("{combo} would end the person's session"));
                 }
-                if tileceptions || self.keys_shared() {
+                if tileceptions {
+                    return self.as_person(std::slice::from_ref(input), false);
+                }
+                if self.keys_shared() {
+                    self.refocus_shared();
                     return self.as_person(std::slice::from_ref(input), false);
                 }
                 let Some(keys) = crate::inject::Keys::new(&self.config.file.keyboard) else {
@@ -227,6 +244,7 @@ impl Tileception {
             }
             Inject::Type(text) => {
                 if self.keys_shared() {
+                    self.refocus_shared();
                     return self.as_person(std::slice::from_ref(input), false);
                 }
                 let Some(keys) = crate::inject::Keys::new(&self.config.file.keyboard) else {
@@ -296,6 +314,37 @@ impl Tileception {
         (held.logo || !bound.is_empty() || builtin.is_some(), ends)
     }
 
+    /// The program window at `pos`, not Tileception's own panels over it.
+    fn program_window_at(&self, pos: Point<f64, Logical>) -> Option<WindowId> {
+        let point = tileception_core::Point::new(pos.x, pos.y);
+        let panel = self.panel_has_keys()
+            || self.shell_pointer_target(point).is_some()
+            || self.bar_takes(point)
+            || self.notifications_contain(point)
+            || self.doctor_contains(point);
+        if panel {
+            return None;
+        }
+        self.surface_under(pos).and_then(|(surface, _)| self.window_of(&surface))
+    }
+
+    /// Puts the person's keyboard focus back on the program the agent works
+    /// in the person's way, unless a Tileception panel has the keyboard.
+    fn refocus_shared(&mut self) {
+        if self.panel_has_keys() {
+            return;
+        }
+        let Some(window) = self.computer_seat().shared_window.filter(|window| self.windows.contains_key(window)) else {
+            return;
+        };
+        if self.world.focus() != Some(window) {
+            let now = self.now();
+            self.world.focus_window(window, now);
+            self.force_keyboard_focus_sync();
+            self.apply_layout();
+        }
+    }
+
     /// Gives inputs on the person's seat, putting their pointer back after.
     fn as_person(&mut self, inputs: &[Inject], put_back: bool) -> Reach {
         let before = self.pointer;
@@ -358,6 +407,8 @@ impl Tileception {
         self.computer_seat().keys_shared = !reachable;
         if reachable {
             self.computer_focus_window(window);
+        } else {
+            self.computer_seat().shared_window = Some(window);
         }
     }
 
@@ -381,17 +432,10 @@ impl Tileception {
     /// Presses the keys of each stroke (held ones first) on the agent's
     /// keyboard, in the window it clicked last, or the one under its pointer.
     fn computer_keys(&mut self, strokes: &[(Vec<Keycode>, Keycode)], time: u32) -> Reach {
+        // Never a guess, such as the window under its pointer: typing into
+        // the wrong window can do harm.
         if self.computer_seat().focus.is_none() {
-            let pos = self.computer_seat().pointer;
-            match self
-                .surface_under(pos)
-                .and_then(|(surface, _)| self.window_of(&surface).map(|window| (surface, window)))
-            {
-                Some((surface, window)) if self.computer_cannot_reach(&surface).is_none() => {
-                    self.computer_focus_window(window)
-                }
-                _ => return Reach::Not("the agent's keyboard is in no window yet: click one first".into()),
-            }
+            return Reach::Not("the agent's keyboard is in no window yet: click the window to type in first".into());
         }
         let focused = self.computer_focus().filter(|window| self.windows.contains_key(window));
         let Some(window) = focused else {

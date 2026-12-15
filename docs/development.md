@@ -211,8 +211,9 @@ screenshot.
 `tileception computer-mcp` gives any agent computer use over MCP on stdio:
 `observe` (a screenshot, the windows with their titles and places, and the
 buttons, fields and links on screen by id), `act` (a list of actions run in
-order, answered with a screenshot) and `zoom` (part of the screen at full
-resolution). Point it at an instance with
+order, answered with a screenshot), `zoom` (part of the screen at full
+resolution) and `stop` (ending computer use, as `tileception msg computer
+stop` does). Point it at an instance with
 `TILECEPTION_SOCKET`, for example in an agent's MCP configuration:
 
 ```json
