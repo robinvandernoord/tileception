@@ -6,11 +6,13 @@ on:
     paths:
       - "website/**"
       - "resources/tileception-setup"
+      - "docker-compose.yml"
       - ".github/workflows/website.yml"
   pull_request:
     paths:
       - "website/**"
       - "resources/tileception-setup"
+      - "docker-compose.yml"
       - ".github/workflows/website.yml"
   workflow_dispatch:
 
@@ -30,35 +32,7 @@ jobs:
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
       - name: Check the site
         run: website/tools/check.sh
-
-  deploy:
-    needs: check
-    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    environment:
-      name: website
-      url: https://tileception.space/
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install lftp
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq lftp
-      - name: List the published ISOs on the download page
-        # iso.yml runs this workflow again after publishing new ISOs.
-        run: python3 website/tools/downloads.py --manifest "${{ vars.ISO_URL || 'https://iso.su6.nl' }}/manifest.json"
-      - name: Upload to OVH
-        env:
-          OVH_FTP_HOST: ${{ secrets.OVH_FTP_HOST }}
-          OVH_FTP_USER: ${{ secrets.OVH_FTP_USER }}
-          OVH_FTP_PASSWORD: ${{ secrets.OVH_FTP_PASSWORD }}
-          OVH_FTP_PROTOCOL: ${{ vars.OVH_FTP_PROTOCOL }}
-          OVH_FTP_DIR: ${{ vars.OVH_FTP_DIR }}
-        run: website/tools/deploy.sh
-      - name: Smoke test
-        run: |
-          sleep 5
-          page=$(curl -fsS https://tileception.space/)
-          case $page in *"Tile it."*) ;; *) echo "home page does not look deployed"; exit 1 ;; esac
-          script=$(curl -fsS https://tileception.space/install)
-          case $script in '#!/bin/sh'*) ;; *) echo "/install is not the shell script"; exit 1 ;; esac
-          setup=$(curl -fsS https://tileception.space/setup)
-          case $setup in '#!/bin/sh'*) ;; *) echo "/setup is not the setup script"; exit 1 ;; esac
+      # The VPS builds this image from a checkout (docker-compose.yml);
+      # it must build, with the download page made from the live manifest.
+      - name: Build the site's image
+        run: docker build --build-context resources=resources website

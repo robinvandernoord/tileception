@@ -1,0 +1,6 @@
+# A link out of the context; the Dockerfile copies the file itself.
+public/setup
+changelog
+tools/*
+!tools/downloads.py
+!tools/download.html
