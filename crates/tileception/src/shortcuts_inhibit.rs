@@ -53,7 +53,7 @@ impl Tileception {
             || self.colour_pick.is_some()
             || self.shot.is_some()
             || self.notifications.open
-            || self.network.zoom.open
+            || self.popover_typing()
             || self.duck.typing()
             || (self.doctor.open && self.doctor.focused)
     }

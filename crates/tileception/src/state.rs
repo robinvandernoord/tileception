@@ -1104,7 +1104,7 @@ impl Tileception {
         } else if self.launcher.open
             || (self.doctor.open && self.doctor.focused)
             || self.duck.typing()
-            || self.network.zoom.open
+            || self.popover_typing()
             || self.notifications_keyboard()
         {
             None

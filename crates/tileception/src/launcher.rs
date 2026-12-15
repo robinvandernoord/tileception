@@ -175,8 +175,8 @@ pub enum Paste {
     /// A field of a launcher prompt: the prompt step's serial and the
     /// field, so a late paste never lands anywhere else.
     Prompt(u64, usize),
-    /// The network card's password field.
-    Network,
+    /// The field of a bar chip's popover, such as the network's password.
+    Popover,
     /// Text being typed onto an area screenshot.
     Shot,
     /// The time typed in the notification mode menu.
@@ -802,7 +802,7 @@ impl Tileception {
             (Paste::Doctor, Clip::Png(png)) if self.doctor.open => self.doctor_attach(png),
             (Paste::Duck, Clip::Text(text)) if self.duck.typing() => self.duck_insert_paste(&text),
             (Paste::Shot, Clip::Text(text)) if self.shot_typing() => self.shot_insert_paste(&text),
-            (Paste::Network, Clip::Text(text)) if self.network_typing() => self.network_insert_paste(&text),
+            (Paste::Popover, Clip::Text(text)) if self.popover_typing() => self.popover_insert_paste(&text),
             (Paste::NotificationMode, Clip::Text(text)) if self.mode_field_typing() => {
                 self.mode_field_insert_paste(&text)
             }
@@ -1302,7 +1302,7 @@ impl Tileception {
             | Paste::Feedback(..)
             | Paste::Duck
             | Paste::Prompt(..)
-            | Paste::Network
+            | Paste::Popover
             | Paste::NotificationMode
             | Paste::Greeter(_)
             | Paste::Shot => false,

@@ -146,7 +146,8 @@ pub enum Command {
     /// The network card, Wi-Fi and the network's status.
     Network(NetworkCommand),
     /// A key pressed while the network card is open (not available as text).
-    NetworkKey(u32, crate::config::Mods),
+    /// A key for the open popover's field.
+    PopoverKey(u32, crate::config::Mods),
     /// A key pressed while the notification panel has the keyboard (not available as text).
     NotificationPanelKey(u32, crate::config::Mods),
     /// Tells applications to use their dark or light style, until the
@@ -803,7 +804,9 @@ impl Tileception {
             Command::FeedbackKey(sym, mods) => self.feedback_key(sym, mods),
             Command::DuckKey(sym, mods) => self.duck_key(sym, mods),
             Command::Network(command) => return self.network_command(command),
-            Command::NetworkKey(sym, mods) => self.network_key(sym, mods),
+            Command::PopoverKey(sym, mods) => {
+                self.chip_popover_key(sym, mods);
+            }
             Command::NotificationPanelKey(sym, mods) => self.notification_panel_key(sym, mods),
             Command::PowerMenuKey(sym) => self.power_menu_key(sym),
             Command::LauncherKey(sym, mods) => self.launcher_key(sym, mods),

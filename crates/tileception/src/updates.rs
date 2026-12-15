@@ -242,7 +242,6 @@ pub struct Updates {
     firmware: Arc<AtomicBool>,
     /// This instance may run the update manager at all.
     allowed: bool,
-    pub(crate) popover: popover::Popover,
     pub(crate) window: window::Window,
 }
 
@@ -733,7 +732,7 @@ impl Tileception {
 
     /// Something the chip, the popover or the window shows has changed.
     pub(crate) fn updates_changed(&mut self) {
-        self.settle_updates_popover_focus();
+        self.chip_popover_changed();
         self.updates.window.invalidate();
         if self.launcher.open {
             self.refresh_updates_rows();

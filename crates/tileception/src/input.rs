@@ -509,9 +509,10 @@ impl Tileception {
                 return FilterResult::Intercept(vec![Command::DuckKey(sym, Mods::from_state(mods))]);
             }
             // Before the welcome screen, which is the launcher too.
-            if panels && state.network.zoom.open && (!state.launcher.open || state.launcher.home) {
-                // The network card has the keyboard while it is open; Super
-                // shortcuts and keys that do not type still work.
+            if panels && state.popover_typing() && (!state.launcher.open || state.launcher.home) {
+                // A popover with a field, such as the network's password,
+                // has the keyboard while it is open; Super shortcuts and
+                // keys that do not type still work.
                 let mut bound = held;
                 if state.nested && bound.alt && !bound.logo {
                     bound.alt = false;
@@ -524,9 +525,9 @@ impl Tileception {
                 if let Some(commands) = commands.filter(|matched| !matched.is_empty() && !types(sym)) {
                     return FilterResult::Intercept(commands.to_vec());
                 }
-                return FilterResult::Intercept(vec![Command::NetworkKey(sym, Mods::from_state(mods))]);
+                return FilterResult::Intercept(vec![Command::PopoverKey(sym, Mods::from_state(mods))]);
             }
-            if panels && state.updates_popover_key(sym, held) {
+            if panels && state.chip_popover_key(sym, held) {
                 return FilterResult::Intercept(Vec::new());
             }
             if panels
@@ -596,7 +597,10 @@ impl Tileception {
             }
             if sym == keysyms::KEY_Escape
                 && held == Mods::default()
-                && (state.close_calendar() || state.close_minimap() || state.close_updates_popover())
+                && (state.close_calendar()
+                    || state.close_minimap()
+                    || state.close_updates_popover()
+                    || state.close_chip_popover())
             {
                 return FilterResult::Intercept(Vec::new());
             }
@@ -1167,7 +1171,7 @@ impl Tileception {
             return;
         }
         if self.power_menu.is_none()
-            && (self.tray.open || self.network.zoom.open || state == ButtonState::Released)
+            && (self.tray.open || self.chip_popover_open() || state == ButtonState::Released)
             && self.bar_button(button, state == ButtonState::Pressed)
         {
             return;

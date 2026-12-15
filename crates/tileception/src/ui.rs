@@ -169,8 +169,8 @@ impl Tileception {
         if self.notifications_contain(point) {
             return self.notification_pointer_target(point);
         }
-        // The network card opens over the welcome screen.
-        if self.network.zoom.open {
+        // A bar chip's popover opens over the welcome screen.
+        if self.chip_popover_open() {
             return self.bar_pointer_target(point);
         }
         if self.launcher.open && self.launcher_takes(point) {
@@ -321,6 +321,8 @@ pub mod glyph {
     pub const DOWNLOAD: &str = r#"<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>"#;
     pub const COPY: &str = r#"<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/>"#;
     pub const CHECK: &str = r#"<path d="M5 12.5l4.5 4.5L19 7.5"/>"#;
+    /// An arrow up: updates waiting.
+    pub const UPDATE: &str = r#"<path d="M12 19V5M5 12l7-7 7 7"/>"#;
     pub const PIN: &str = r#"<path d="M9 3h6M10 3v6l-3 4h10l-3-4V3M12 13v8"/>"#;
     pub const ARROW_RIGHT: &str = r#"<path d="M5 12h14M13 6l6 6-6 6"/>"#;
     pub const CAPS: &str = r#"<path d="M12 4l8 8h-4v5H8v-5H4z"/><path d="M8 21h8"/>"#;
@@ -344,6 +346,7 @@ pub mod glyph {
     pub const CHEVRON_DOWN: &str = r#"<path d="M6 9l6 6 6-6"/>"#;
     pub const CHEVRON_UP: &str = r#"<path d="M6 15l6-6 6 6"/>"#;
     pub const CHEVRON_RIGHT: &str = r#"<path d="M9 6l6 6-6 6"/>"#;
+    pub const CHEVRON_LEFT: &str = r#"<path d="M15 6l-6 6 6 6"/>"#;
     pub const CHAT: &str = r#"<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1.1-4.4A8 8 0 1 1 21 12z"/><path d="M8.5 12h.01M12 12h.01M15.5 12h.01"/>"#;
     pub const ALERT: &str = r#"<path d="M12 3.5l9.5 16.5h-19z"/><path d="M12 10v4.5M12 17.5v.01"/>"#;
     pub const CALCULATOR: &str = r#"<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 7h8M8 12h.01M12 12h.01M16 12h.01M8 16h.01M12 16h.01M16 16h.01"/>"#;
@@ -429,6 +432,16 @@ pub mod glyph {
             "minus" => MINUS,
             "check" => CHECK,
             "close" => CLOSE,
+            "alert" => ALERT,
+            "restart" => RESTART,
+            "update" => UPDATE,
+            "calendar" => CALENDAR,
+            "wifi" => WIFI,
+            "wifi-0" => WIFI_0,
+            "wifi-1" => WIFI_1,
+            "wifi-2" => WIFI_2,
+            "wifi-3" => WIFI,
+            "ethernet" => ETHERNET,
             _ => PLUG,
         })
     }
@@ -1596,14 +1609,8 @@ mod tests {
         let needle = ["(theme.accent, ", "theme.accent_end)"].concat();
         let mut found = BTreeMap::new();
         count(&source, &needle, &mut found);
-        let allowed = [
-            ("bar.rs", 1),
-            ("greeter/mod.rs", 2),
-            ("launcher.rs", 2),
-            ("panel/mod.rs", 1),
-            ("updates/popover.rs", 1),
-            ("updates/window.rs", 2),
-        ];
+        let allowed =
+            [("bar.rs", 1), ("greeter/mod.rs", 2), ("launcher.rs", 2), ("panel/mod.rs", 1), ("updates/window.rs", 2)];
         let allowed: BTreeMap<String, usize> =
             allowed.into_iter().map(|(file, uses)| (source.join(file).display().to_string(), uses)).collect();
         assert_eq!(found, allowed);

@@ -754,7 +754,9 @@ Click the chip for a card with the updates by kind and three buttons:
 **Review**, **Install all** and **Security only**. **Enter** opens the
 Updates window to review them;
 **Tab**, **Shift+Tab** and the arrow keys move between the buttons, and
-**Escape** closes the card. Installing needs an
+**Escape** closes the card. The card, the network card and the calendar are
+drawn and handled like the popovers of plugins' chips, so the keys work the
+same in each. Installing needs an
 administrator: polkit asks for the password in Tileception's prompt and
 remembers it for a few minutes. See [Administrator rights](#administrator-rights).
 
@@ -962,12 +964,12 @@ Click it, or type **Network** in the launcher, to open the network card:
   typed; copying works only while it shows.
 - **Disconnect** leaves the network you are on.
 
-While the card is open it has the keyboard: **Up** and **Down** choose a
-network, **Enter** joins it (or leaves the one you are on), and **Escape** goes
-back from the password or closes the card. **Tab** and **Shift+Tab** move to
-**Disconnect** and **Network settings** and back to the list; **Enter** presses
-the chosen button. If a password turns out wrong, the
-card asks for it again. **Network settings** at the bottom of the card opens
+**Tab**, **Shift+Tab** and the arrow keys move through the networks and the
+buttons, and **Enter** or **Space** joins the chosen network or presses the
+chosen button; the wheel scrolls a long list. While it asks for a password,
+the field has the keyboard: **Enter** joins and **Escape** goes back. Otherwise
+**Escape** closes the card. If a password turns out wrong, the card asks for
+it again. **Network settings** at the bottom of the card opens
 the Network page in Settings.
 
 The Network page lists the same networks with a **Join** button next to each,
