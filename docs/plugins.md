@@ -569,7 +569,11 @@ order.
 ### Bar chips
 
 The `tileception://bar` resource holds the plugin's chips. They show left of
-the clock, in the panel's order, for plugins with a `[bar]` block:
+the clock for plugins with a `[bar]` block, among Tileception's own chips:
+after them, in the panel's order, until the user drags chips elsewhere. That
+order is kept in `$XDG_STATE_HOME/tileception/bar-order.toml`, nearest the
+clock first, with `network`, `updates`, `event` and `media` for Tileception's
+chips and `plugin:<id>` for all of a plugin's chips:
 
 ```json
 {"chips":[{"label":"Floor lamp","icon":"glyph:bulb","tint":"warm"}]}

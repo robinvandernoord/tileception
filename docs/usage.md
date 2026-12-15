@@ -741,6 +741,11 @@ the others; a line shows where it will go. Tileception remembers the order and
 shows the bar's chips in the same order. See [the plugin guide](plugins.md#panel-block)
 for where it is kept.
 
+The bar's chips can be moved too, Tileception's own among the plugins': drag a
+chip along the bar and a line shows where it will go. A plugin's chips move
+together. A click without moving opens the chip as before. See [the plugin
+guide](plugins.md#bar-chips) for where the order is kept.
+
 ### Updates
 
 On systems that use APT (Ubuntu, Debian, Mint), a chip appears in the bar
