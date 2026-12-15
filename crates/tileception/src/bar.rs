@@ -459,6 +459,7 @@ impl Tileception {
     /// framed window, and slides a hairline bar open while the pointer is at
     /// its edge. Called after each frame and on pointer motion.
     pub fn update_bar(&mut self) {
+        self.load_chip_order();
         let mode = self.bar_mode();
         // A fullscreen window keeps the layout as it was underneath.
         let reserved = match mode {
@@ -773,6 +774,11 @@ impl Tileception {
     /// Chips that only show when there is something to say, nearest the
     /// clock first.
     fn chip_list(&self) -> Vec<(ChipKind, String)> {
+        self.ordered_chips(self.chip_list_unordered())
+    }
+
+    /// The chips in their built-in order.
+    fn chip_list_unordered(&self) -> Vec<(ChipKind, String)> {
         let mut chips = Vec::new();
         // Always there, so it stays in one place.
         if let Some((label, ..)) = self.network_chip() {
@@ -805,6 +811,122 @@ impl Tileception {
             chips.push((ChipKind::Plugin(index), chip.label.clone()));
         }
         chips
+    }
+
+    /// A chip's name in the saved order: what it is, or whose it is.
+    fn chip_id(&self, kind: ChipKind) -> String {
+        match kind {
+            ChipKind::Network => "network".into(),
+            ChipKind::Updates => "updates".into(),
+            ChipKind::Event => "event".into(),
+            ChipKind::Capture => "capture".into(),
+            ChipKind::Media => "media".into(),
+            ChipKind::Plugin(index) => {
+                format!("plugin:{}", self.plugin_chips().get(index).map_or("", |(plugin, _)| *plugin))
+            }
+        }
+    }
+
+    /// The chips in the order the user dragged them to; those the saved
+    /// order does not name keep their built-in place among the rest.
+    fn ordered_chips(&self, chips: Vec<(ChipKind, String)>) -> Vec<(ChipKind, String)> {
+        let saved = self.chip_order();
+        if saved.is_empty() {
+            return chips;
+        }
+        let ids: Vec<String> = chips.iter().map(|(kind, _)| self.chip_id(*kind)).collect();
+        let mut unique: Vec<&str> = Vec::new();
+        for chip_id in &ids {
+            if !unique.contains(&chip_id.as_str()) {
+                unique.push(chip_id);
+            }
+        }
+        let arranged = crate::panel::order::arrange(&unique, saved);
+        let mut placed: Vec<(usize, (ChipKind, String))> = chips
+            .into_iter()
+            .zip(&ids)
+            .map(|(chip, chip_id)| (arranged.iter().position(|known| *known == chip_id).unwrap_or(usize::MAX), chip))
+            .collect();
+        placed.sort_by_key(|(place, _)| *place);
+        placed.into_iter().map(|(_, chip)| chip).collect()
+    }
+
+    /// The chips' saved order, read once.
+    fn chip_order(&self) -> &[String] {
+        self.panel.chip_order.as_deref().unwrap_or_default()
+    }
+
+    /// Loads the chips' saved order the first time it is needed.
+    pub(crate) fn load_chip_order(&mut self) {
+        if self.panel.chip_order.is_none() {
+            self.panel.chip_order = Some(crate::panel::order::load_chips());
+        }
+    }
+
+    /// Whether a chip is being dragged elsewhere in the bar.
+    pub(crate) fn chip_dragging(&self) -> bool {
+        self.panel.chip_drag.as_ref().is_some_and(|drag| drag.dragging)
+    }
+
+    /// Where a dragged chip would go: its owner's place among the owners
+    /// shown, and the gap nearest the pointer, nearest the clock first.
+    fn chip_drop(&self, layout: &Layout, dragged: &str, pointer_x: f64) -> Option<(Vec<String>, usize, usize)> {
+        let mut shown: Vec<(String, Rect)> = Vec::new();
+        for chip in &layout.chips {
+            let chip_id = self.chip_id(chip.kind);
+            if !shown.iter().any(|(known, _)| *known == chip_id) {
+                shown.push((chip_id, chip.rect));
+            }
+        }
+        let from = shown.iter().position(|(known, _)| known == dragged)?;
+        // The chips run right to left from the clock.
+        let middles: Vec<f64> = shown.iter().map(|(_, rect)| -rect.center().x).collect();
+        let slot = crate::panel::order::slot(&middles, -pointer_x);
+        Some((shown.into_iter().map(|(chip_id, _)| chip_id).collect(), from, slot))
+    }
+
+    /// A held chip let go: a click when it stayed put and the pointer is
+    /// still on it, else a drop where it was dragged to.
+    fn chip_released(&mut self, drag: &crate::panel::ChipDrag, point: Point) {
+        if drag.dragging {
+            self.drop_chip(drag);
+            self.schedule_render();
+            return;
+        }
+        let Some(layout) = self.bar_layout() else { return };
+        let Some(chip) = layout.chips.get(drag.index).filter(|chip| chip.rect.contains(point)) else { return };
+        let hit = match chip.kind {
+            ChipKind::Updates => Hit::Updates,
+            ChipKind::Media => Hit::Media,
+            ChipKind::Plugin(index) => Hit::Plugin(index),
+            ChipKind::Network => Hit::Network,
+            ChipKind::Event => Hit::Event,
+            ChipKind::Capture => return,
+        };
+        self.bar_activate_hit(hit);
+    }
+
+    /// Lets go of a dragged chip: its owner's chips move to where it was
+    /// dropped, and the order is saved.
+    fn drop_chip(&mut self, drag: &crate::panel::ChipDrag) {
+        let Some(layout) = self.bar_layout() else { return };
+        let Some((shown, from, slot)) = self.chip_drop(&layout, &drag.owner, self.pointer.x) else { return };
+        let shown_refs: Vec<&str> = shown.iter().map(String::as_str).collect();
+        let arranged = crate::panel::order::moved(&shown_refs, from, slot);
+        if arranged == shown_refs {
+            return;
+        }
+        let defaults: Vec<String> =
+            self.chip_list_unordered().into_iter().map(|(kind, _)| self.chip_id(kind)).collect();
+        let mut priority: Vec<&str> = Vec::new();
+        for chip_id in &defaults {
+            if !priority.contains(&chip_id.as_str()) {
+                priority.push(chip_id);
+            }
+        }
+        let order = crate::panel::order::rearrange(&priority, self.chip_order(), &arranged);
+        crate::panel::order::save_chips(&order);
+        self.panel.chip_order = Some(order);
     }
 
     /// Plugins' chips, after the built-in ones.
@@ -901,6 +1023,10 @@ impl Tileception {
                 }
                 match hit {
                     Hit::Tray(slot) => self.tray_slot_target(slot, rect),
+                    // Held on press, so a chip can be dragged; a click acts on release.
+                    Hit::Updates | Hit::Network | Hit::Event | Hit::Media | Hit::Plugin(_) => {
+                        Some(PointerTarget::new(rect, hit, smithay::input::pointer::CursorIcon::Pointer))
+                    }
                     _ => Some(PointerTarget::button(rect, hit)),
                 }
             },
@@ -929,6 +1055,14 @@ impl Tileception {
     pub fn bar_motion(&mut self, pos: SPoint<f64, Logical>, time: u32) -> bool {
         self.update_bar();
         let point = Point::new(pos.x, pos.y);
+        if let Some(drag) = &mut self.panel.chip_drag {
+            // A held chip is dragged once the pointer goes past the threshold.
+            if drag.dragging || (point.x - drag.origin.x).hypot(point.y - drag.origin.y) > crate::input::DRAG_THRESHOLD
+            {
+                drag.dragging = true;
+                self.schedule_render();
+            }
+        }
         let busy = self.gap_drag.is_some()
             || self.resize_drag.is_some()
             || self.move_drag.is_some()
@@ -949,6 +1083,9 @@ impl Tileception {
         if !pressed {
             if button == crate::input::BTN_LEFT {
                 self.minimap_release(point);
+                if let Some(drag) = self.panel.chip_drag.take() {
+                    self.chip_released(&drag, point);
+                }
             }
             return std::mem::take(&mut self.bar.pressed);
         }
@@ -993,6 +1130,19 @@ impl Tileception {
         }
         let Some(layout) = self.bar_layout() else { return true };
         let Some(hit) = self.bar_hit(&layout, point) else { return true };
+        if matches!(hit, Hit::Updates | Hit::Network | Hit::Event | Hit::Media | Hit::Plugin(_))
+            && let Some((index, chip)) = layout.chips.iter().enumerate().find(|(_, chip)| chip.rect.contains(point))
+        {
+            // Held: a click on release where it was, else a drag.
+            self.panel.chip_drag = Some(crate::panel::ChipDrag {
+                owner: self.chip_id(chip.kind),
+                index,
+                origin: point,
+                grab: point.x - chip.rect.x,
+                dragging: false,
+            });
+            return true;
+        }
         self.bar_activate_hit(hit);
         true
     }
@@ -1354,9 +1504,20 @@ impl Tileception {
             }
         }
 
+        let dragged = self.panel.chip_drag.as_ref().filter(|drag| drag.dragging);
         for chip in &layout.chips {
             let look = self.chip_look(chip, hit);
+            // A dragged chip's owner stays faded where it was.
+            let moving = dragged.is_some_and(|drag| self.chip_id(chip.kind) == drag.owner);
+            let alpha = painter.alpha;
+            if moving {
+                painter.alpha = alpha * 0.35;
+            }
             self.draw_chip(painter, chip.rect, &look);
+            painter.alpha = alpha;
+        }
+        if let Some(drag) = dragged {
+            self.draw_chip_drag(painter, layout, drag);
         }
 
         let calendar = self.calendar_open();
@@ -1418,6 +1579,31 @@ impl Tileception {
             let left = (rect.x - 80.0).max(bar.x + 6.0);
             self.bar_tooltip(painter, left, bar, "Battery", &reading.describe());
         }
+    }
+
+    /// A chip being dragged: a line where it would go, and the chip itself
+    /// following the pointer along the bar.
+    fn draw_chip_drag(&self, painter: &mut Painter, layout: &Layout, drag: &crate::panel::ChipDrag) {
+        let theme = &self.theme;
+        let Some(chip) = layout.chips.get(drag.index) else { return };
+        if let Some((shown, from, slot)) = self.chip_drop(layout, &drag.owner, self.pointer.x)
+            && slot != from
+            && slot != from + 1
+        {
+            let rect_of =
+                |wanted: &str| layout.chips.iter().find(|chip| self.chip_id(chip.kind) == wanted).map(|chip| chip.rect);
+            // Before the chip at `slot`, which is to its right; after the last, to its left.
+            let line_x = match shown.get(slot).and_then(|chip_id| rect_of(chip_id)) {
+                Some(rect) => rect.right() + 2.0,
+                None => shown.last().and_then(|chip_id| rect_of(chip_id)).map_or(chip.rect.x, |rect| rect.x - 2.0),
+            };
+            painter.fill(Rect::new(line_x - 1.5, chip.rect.y + 2.0, 3.0, chip.rect.h - 4.0), theme.accent, 1.5);
+        }
+        let mut rect = chip.rect;
+        rect.x = self.pointer.x - drag.grab;
+        let mut look = self.chip_look(chip, None);
+        look.lit = true;
+        self.draw_chip(painter, rect, &look);
     }
 
     /// How a chip looks, built-in or a plugin's: both are drawn from this.

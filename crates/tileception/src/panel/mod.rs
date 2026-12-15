@@ -136,6 +136,25 @@ pub struct Panel {
     pub reorder: Option<Reorder>,
     /// The popover of a bar chip, which shows a block too.
     pub(crate) popover: popover::ChipPopover,
+    /// The bar's chips' order, as the user dragged them; empty keeps the
+    /// built-in order. Loaded when first needed.
+    pub(crate) chip_order: Option<Vec<String>>,
+    /// A chip held down, perhaps being dragged elsewhere in the bar.
+    pub(crate) chip_drag: Option<ChipDrag>,
+}
+
+/// A bar chip held: a click when let go where it was, else a drag that
+/// moves it, and every chip of the same owner, once past the threshold.
+#[derive(Debug, Clone)]
+pub(crate) struct ChipDrag {
+    /// `network`, `updates`, `event`, `media` or `plugin:<id>`.
+    pub owner: String,
+    /// The chip's place in the bar's list when it was pressed.
+    pub index: usize,
+    pub origin: Point,
+    /// Where in the chip it was held, from its left.
+    pub grab: f64,
+    pub dragging: bool,
 }
 
 /// A block's header held: a click when let go where it was, else a drag

@@ -231,7 +231,7 @@ impl Tileception {
         if self.dashboard_resizing() {
             return Some(smithay::input::pointer::CursorIcon::NwseResize);
         }
-        if self.panel_reordering() || self.dashboard_dragging() {
+        if self.panel_reordering() || self.dashboard_dragging() || self.chip_dragging() {
             return Some(smithay::input::pointer::CursorIcon::Grabbing);
         }
         if let Some(target) = self.shell_pointer_target(point) {

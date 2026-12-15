@@ -15,20 +15,41 @@ struct Stored {
 
 /// The file the plugins' order is kept in.
 const PLUGINS: &str = "plugin-order.toml";
+/// The file the bar's chips' order is kept in, built-in and plugins' alike,
+/// nearest the clock first: `network`, `updates`, `event`, `media`, and
+/// `plugin:<id>` for all of a plugin's chips.
+const CHIPS: &str = "bar-order.toml";
 
 /// The saved order, or none.
 pub fn load() -> Vec<String> {
-    read_state(PLUGINS)
+    load_from(PLUGINS)
+}
+
+/// Saves an order, replacing the file at once so a crash keeps the old one.
+pub fn save(order: &[String]) {
+    save_to(PLUGINS, order);
+}
+
+/// The bar's chips' saved order, or none.
+pub fn load_chips() -> Vec<String> {
+    load_from(CHIPS)
+}
+
+pub fn save_chips(order: &[String]) {
+    save_to(CHIPS, order);
+}
+
+fn load_from(file: &str) -> Vec<String> {
+    read_state(file)
         .and_then(|text| toml::from_str::<Stored>(&text).ok())
         .map(|stored| stored.order)
         .unwrap_or_default()
 }
 
-/// Saves an order, replacing the file at once so a crash keeps the old one.
-pub fn save(order: &[String]) {
+fn save_to(file: &str, order: &[String]) {
     match toml::to_string(&Stored { order: order.to_vec() }) {
-        Ok(text) => write_state(PLUGINS, &text),
-        Err(error) => tracing::warn!("could not save {PLUGINS}: {error}"),
+        Ok(text) => write_state(file, &text),
+        Err(error) => tracing::warn!("could not save {file}: {error}"),
     }
 }
 
