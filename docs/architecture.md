@@ -53,6 +53,24 @@ a configure policy that resizes windows to where the camera is heading; and an
 IPC socket per session (`tileception msg <command>`) using the same command
 language as the bindings.
 
+## Handoff
+
+A window shown on another machine keeps running on its owner, which sends
+pictures of it and receives input for it (`crates/tileception/src/handoff`,
+with the wire format in `tileception-handoff`).
+
+- Pictures travel as LZ4-compressed tiles of what changed, exact and cheap
+  for ordinary windows.
+- Menus and other popups are part of their window's picture, placed from the
+  window's corner. An X11 program's windows sit on a stand-in screen where the
+  other machine shows them; when a window's place there changes, its open X11
+  menus are moved by the same amount, so they stay with their window in the
+  picture and under the pointer.
+- Open investigation: video-heavy windows need far fewer bytes than tiles can
+  give. [Handoff video: a proof of concept](handoff-video-poc.md) measures the
+  tiles against H.264 encoders and recommends a direction; nothing is decided
+  or shipped yet.
+
 ## Out of scope
 
 - App-matched layout restoration across logins.
