@@ -123,6 +123,8 @@ impl CompositorHandler for Tileception {
             self.with_area(&area, |state| CompositorHandler::commit(state, surface));
             return;
         }
+        // Read before the buffer handler takes the damage of a new buffer.
+        self.computer_commit(surface, crate::computer::damage_of(surface));
         on_commit_buffer_handler::<Self>(surface);
         if self.dashboard_commit(surface) {
             return;
@@ -229,8 +231,9 @@ impl SeatHandler for Tileception {
     }
 
     fn cursor_image(&mut self, seat: &Seat<Self>, image: CursorImageStatus) {
-        // Dashboard plugins draw inside their frames, not the pointer.
-        if self.is_dashboard_seat(seat) {
+        // Dashboard plugins draw inside their frames, not the pointer; the
+        // agent's pointer is drawn as its own.
+        if self.is_dashboard_seat(seat) || self.is_computer_seat(seat) {
             return;
         }
         self.cursor_status = image;
@@ -456,7 +459,11 @@ impl XdgShellHandler for Tileception {
     }
 
     /// Dragging a title bar picks the window up, like Alt+drag.
-    fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, _serial: Serial) {
+        // A drag of the agent's would move the person's pointer.
+        if Seat::<Self>::from_resource(&seat).is_some_and(|seat| self.is_computer_seat(&seat)) {
+            return;
+        }
         if let Some(window_id) = self.window_id(surface.wl_surface()) {
             self.begin_title_drag(window_id);
         }

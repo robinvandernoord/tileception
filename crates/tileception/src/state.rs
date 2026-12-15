@@ -128,6 +128,8 @@ pub struct Tileception {
     /// Where X11 menus really are, by X window, when smithay does not know
     /// (see `Tileception::overlay_geometry`).
     pub x11_overlay_geometry: std::collections::HashMap<u32, smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
+    /// Moves of X11 menus asked of Xwayland and not reported back yet.
+    pub x11_overlay_moves: crate::xwayland::OverlayMoves,
     /// A connection of our own to Xwayland, for asking where windows are.
     pub x11_query: Option<x11rb::rust_connection::RustConnection>,
     /// Where X11 windows asked to be before smithay would place them, by X
@@ -269,6 +271,7 @@ pub struct Tileception {
     pub doctor: crate::doctor::Doctor,
     /// The rubber duck on the bottom of the screen.
     pub duck: crate::duck::Duck,
+    pub computer: crate::computer::Computer,
     /// Light or dark for applications, through the desktop portal.
     pub appearance: Option<crate::appearance::AppearanceService>,
     pub screensaver: Option<crate::screensaver::ScreenSaverService>,
@@ -405,6 +408,7 @@ impl Tileception {
             xdisplay: None,
             x11_overlays: Vec::new(),
             x11_overlay_geometry: std::collections::HashMap::new(),
+            x11_overlay_moves: crate::xwayland::OverlayMoves::default(),
             x11_query: None,
             x11_refused_configure: std::collections::HashMap::new(),
             popups: PopupManager::default(),
@@ -493,6 +497,7 @@ impl Tileception {
             ipc: Default::default(),
             doctor: Default::default(),
             duck: Default::default(),
+            computer: Default::default(),
             session_services: false,
             app_launcher: None,
             fade_in: Default::default(),
@@ -965,6 +970,7 @@ impl Tileception {
         if self.windows.remove(&window_id).is_none() {
             return;
         }
+        self.computer_window_gone(window_id);
         self.mark_toplevels_dirty();
         self.window_forgotten(window_id);
         if self.move_drag.is_some_and(|drag| drag.window == window_id) {
@@ -1043,7 +1049,9 @@ impl Tileception {
             if !self.world.contains_window(*window_id) && !self.world.is_minimized(*window_id) {
                 continue;
             }
-            window.set_activated(self.is_active_output() && Some(*window_id) == focus);
+            // The window the agent's keyboard is in counts as active too.
+            let agent = self.computer_focus() == Some(*window_id);
+            window.set_activated((self.is_active_output() && Some(*window_id) == focus) || agent);
             // Minimized windows are told they are hidden, so they can stop drawing.
             let hidden = self.world.is_minimized(*window_id);
             if let Some(x11) = window.x11_surface().filter(|x11| x11.is_minimized() != hidden) {
@@ -1104,7 +1112,7 @@ impl Tileception {
         } else if self.launcher.open
             || (self.doctor.open && self.doctor.focused)
             || self.duck.typing()
-            || self.network.zoom.open
+            || self.popover_typing()
             || self.notifications_keyboard()
         {
             None

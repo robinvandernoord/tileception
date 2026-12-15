@@ -2403,22 +2403,32 @@ impl Tileception {
         self.focus_new_question();
     }
 
-    /// The plugins' tool servers for an agent session, with this session's
-    /// token: one per plugin offering Doctor tools.
+    /// The tool servers for an agent session: computer use, and one per
+    /// plugin offering Doctor tools, with this session's token.
     fn doctor_mcp_servers(&self) -> Vec<tileception_acp::McpServer> {
-        let (Some(plugins), Some(token)) = (&self.plugins, &self.doctor.tool_token) else { return Vec::new() };
         let exe = match crate::bundled::exe() {
             Ok(exe) => PathBuf::from(exe),
             Err(error) => {
-                tracing::warn!("Doctor gets no plugin tools: {error}");
+                tracing::warn!("Doctor gets no tools: {error}");
                 return Vec::new();
             }
         };
-        let mut env: tileception_acp::Env = [(crate::doctor_mcp::TOKEN.to_string(), token.clone())].into();
+        let mut env = tileception_acp::Env::new();
         if let Some(socket) = &self.ipc_socket {
             env.insert("TILECEPTION_SOCKET".into(), socket.to_string_lossy().into_owned());
         }
-        crate::doctor_mcp::servers(&exe, &plugins.doctor_plugins(), &env)
+        // Seeing the screen and using windows: the person is asked first.
+        let mut servers = vec![tileception_acp::McpServer {
+            name: "tileception-computer".into(),
+            command: exe.clone(),
+            args: vec!["computer-mcp".into()],
+            env: env.clone(),
+        }];
+        if let (Some(plugins), Some(token)) = (&self.plugins, &self.doctor.tool_token) {
+            env.insert(crate::doctor_mcp::TOKEN.to_string(), token.clone());
+            servers.extend(crate::doctor_mcp::servers(&exe, &plugins.doctor_plugins(), &env));
+        }
+        servers
     }
 
     /// Whether a plugin tool server's token is this agent session's.
