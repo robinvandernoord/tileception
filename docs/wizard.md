@@ -120,6 +120,17 @@ Your messages, attachments and anything the agent reads, such as config files
 and log lines, are sent to the agent's provider. Session logs can contain window
 titles, paths and commands.
 
+## Seeing and using your screen
+
+Wizard's agent can look at your screen and use your windows, with a pointer
+and keyboard of its own next to yours, through Tileception's computer use
+tools. The first time it tries in a session, a notification asks you; it
+only goes ahead once you choose **Allow**. While it may use your screen, the
+bar shows **Stop agent**: click it to stop the agent and be asked again next
+time. See
+[Configuration](configuration.md#computer-use) for what the agent can and
+cannot reach.
+
 ## Permissions
 
 Choose a mode below the input field, or use `/mode`:

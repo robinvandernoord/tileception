@@ -992,6 +992,42 @@ both temperature and humidity, **History** on the Smart home page in Settings
 chooses which of them the trend shows; the choice is kept with the device in
 the device file and survives imports and refreshes.
 
+## Computer use
+
+Agents can see your screen and use your windows: Wizard's agent, or any agent
+you give `tileception computer-mcp` as an MCP server (see
+[Development](development.md#computer-use) for the details). The first time an
+agent wants to look or act in a session, a notification asks you. **Allow**
+lets agents in until you log out or click **Stop agent** in the bar, which
+also stops what is running (`tileception msg computer stop` does the same); **Don't allow** turns them away for five minutes.
+
+An agent can click and type anywhere. In your windows it uses a pointer and
+keyboard of its own, next to yours: its pointer is the arrow with a small
+accent square, shown while it may use the screen. It types into the window it
+clicked last, or one that opened while it was acting, such as an app it
+started; that window shows as active, while your pointer, keyboard focus and
+layout stay as they are.
+
+Tileception's own panels, the bar and key bindings only know one pointer and
+keyboard, so there the agent uses yours, as if you did it: tapping Super opens
+the launcher for it, and its typing goes into the launcher. The same applies
+to programs that only listen to one mouse and keyboard, such as X11 programs
+and Chromium-based apps (Chrome, Electron). Clicking them moves your keyboard
+focus there, and back there before it types if you clicked elsewhere meanwhile;
+your pointer goes back where it was after each click. The agent cannot
+log out, restart Tileception, switch consoles or type on the lock screen.
+
+`computer-mcp` also switches accessibility on, as a screen reader does, so
+that programs list their buttons, fields and links for the agent.
+
+A program only takes the agent's pointer and keyboard if it starts after they
+exist. They are made when an agent first acts; to have them from login, set:
+
+```toml
+[computer]
+seat = true
+```
+
 ## Wizard
 
 Wizard's agent, model and permission mode are managed in its panel, separately

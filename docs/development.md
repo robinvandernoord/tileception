@@ -139,7 +139,8 @@ See [website/README.md](../website/README.md) for the website workflow.
 
 ## Debugging without a desktop session
 
-The headless backend needs access to a GPU render node. Start it with:
+The headless backend uses a GPU render node, or Mesa's software renderer when
+there is none, as in containers and CI. Start it with:
 
 ```sh
 TILECEPTION_HEADLESS_SIZE=1280x800 cargo plane run -p tileception -- --headless
@@ -204,6 +205,71 @@ next frame drawn after the command, and `screenshot` answers once the file is
 written, so it shows the effect of the commands before it and none after. A
 program that reacts to input still needs time to draw its answer before the
 screenshot.
+
+### Computer use
+
+`tileception computer-mcp` gives any agent computer use over MCP on stdio:
+`observe` (a screenshot, the windows with their titles and places, and the
+buttons, fields and links on screen by id), `act` (a list of actions run in
+order, answered with a screenshot), `zoom` (part of the screen at full
+resolution) and `stop` (ending computer use, as `tileception msg computer
+stop` does). Point it at an instance with
+`TILECEPTION_SOCKET`, for example in an agent's MCP configuration:
+
+```json
+{ "command": "tileception", "args": ["computer-mcp"],
+  "env": { "TILECEPTION_SOCKET": "/run/user/1000/tileception-wayland-1.sock" } }
+```
+
+Actions go to the agent's own seat, or the person's for Tileception's own
+panels, key bindings and programs that bind one seat only
+([Configuration](configuration.md#computer-use)); `shared` in the reply
+counts those. In a headless or nested instance nobody is asked first. Start
+the instance with `TILECEPTION_COMPUTER_ASK=1` to try a real session's
+behaviour, with the notification asking first. The server asks
+the compositor through
+`tileception msg computer observe [JSON]` and `computer act JSON`, which can be
+tried directly:
+
+```sh
+tileception msg computer observe '{"image": false}'
+tileception msg computer act '{"actions": [{"click": {"x": 300, "y": 400}},
+  {"type": "hello"}, {"key": "ctrl+a"}], "look": {"image": false}}'
+tileception msg computer stop
+```
+
+`computer check` only answers whether an agent may act now, asking the person
+first when needed. `computer-mcp` calls it before each `press` and `fill`,
+which go to the program through accessibility and not through the compositor:
+so **Stop agent** and the lock screen hold for those too.
+
+The elements come from the accessibility bus (AT-SPI), which the server
+switches on as a screen reader does (`org.a11y.Status` `IsEnabled`): GTK, Qt
+and Chromium-based programs list their controls then. Their places are
+relative to their own window, so the server matches each window's frame by
+process id and title and places it where the compositor draws the window.
+Through `computer-mcp`, `click`, `double_click`, `move` and `scroll` take an
+`element` instead of `x` and `y`; `press` gives an element its first action
+and `fill` replaces a field's text, both without the pointer, followed by a
+`settle` step that waits for that window. Pressing reaches Chromium-based
+programs, which do not take the agent's seat; filling does not, as they offer
+no editable text. GTK 4.14 reports its controls a few pixels off (17 right,
+5 down in a tiled window), so a click on a small one by id can miss.
+
+An action is one of `click` (`x`, `y`, `button`), `double_click`, `move`,
+`drag` (`from`, `to`), `scroll` (`x`, `y`, `notches`), `type`, `key` (such
+as `Return` or `ctrl+s`), `wait` (milliseconds) and `wait_for` (`window`,
+part of a title or app id, and `timeout`, 10 seconds unless given). In `msg computer`,
+coordinates are screen coordinates; `computer-mcp` converts them from the
+last full screenshot's pixels. After each action the compositor waits until
+no window has drawn more than 32x32 pixels for 150 ms, at most 3 seconds;
+`waited_ms` in the reply says how long each took and `unsettled` how many hit
+the limit. A program that redraws itself for a while after an action holds
+it up: GTK 4 windows redraw for about 600 ms after focus moves between them.
+A window that opens or closes stops the list early, unless the next action is
+a `wait_for` (so you can open a program, wait for its window and type into it
+in one call). A refused or failed action also stops the list early; `stopped`
+says why and `ran` how many actions were done.
 
 ### Screen sharing
 
@@ -332,6 +398,20 @@ menus can be tried between the two with injected input, taking screenshots of
 both. The handoff scene of the promo video (`scripts/promo/scenes/5-handoff.sh`,
 with helpers in `scripts/promo/lib.sh`) does all of this, including private
 session buses that keep the instances away from your own desktop.
+
+A part of a window that plays video is sent as H.264 when both instances
+loaded `libopenh264` (see [Architecture](architecture.md#handoff)).
+`TILECEPTION_OPENH264=<path>` makes an instance load that file instead of the
+system's library: a path that does not exist leaves it without video, which is
+how to try the fallback to tiles and a mix of machines with and without the
+library, and a library unpacked from another release's package tries that
+version (`dpkg -x libopenh264-8_*.deb dir`). The codec's tests load the same
+way, so they can be run against each version too. Where no library loads, they
+pass untested and print `skipped` with the reason, unless
+`TILECEPTION_REQUIRE_OPENH264=1` is set, which turns that into a failure (CI
+sets it and installs `libopenh264-7`). `tileception msg handoff` shows whether
+video is on and, per window shown elsewhere, how many bytes went as tiles and
+as video.
 
 See [Troubleshooting](troubleshooting.md) for logs and runtime diagnostics.
 

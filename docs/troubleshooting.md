@@ -111,6 +111,65 @@ without a login (`loginctl show-user "$USER" -p Linger`). If it still says so
 after a start in a running session, compare `systemctl --user
 show-environment` with the `WAYLAND_DISPLAY` in a terminal of the session.
 
+## Video in a window on another machine stutters
+
+A window shown on another machine through handoff sends a part that plays
+video as H.264, which needs the OpenH264 library on both machines. Without it
+the window is sent exactly, pixel for pixel, and a video can take more than
+the network carries. On each machine, run:
+
+```sh
+tileception msg handoff
+```
+
+`video: OpenH264 2.4.1` (or another version) means this machine has the
+library. `video: off (libopenh264 was not found)` means it does not, and
+`takes no video` after the other machine's name means that one does not, or
+runs a Tileception from before video. Install the library where it is missing:
+
+```sh
+sudo apt install libopenh264-8 || sudo apt install libopenh264-7
+```
+
+The name depends on the release: `libopenh264-8` on Debian 13, `libopenh264-7`
+on Ubuntu 24.04 and Debian 12; on Ubuntu it is in `universe`. Then restart
+sharing on that machine by logging out and in. The [log](#find-the-logs) says
+at start which library was loaded, or why none was. A version Tileception does
+not know (older than 2.3 or newer than 2.7) is refused, with a line in the log
+that names it: please [report](#report-a-problem) that.
+
+With the library on both machines, the line for a window shown elsewhere ends
+in `video now 1280x720` (the size of the part sent as video) while it plays.
+If it never does, the part that changes is smaller than 256 by 144 pixels, or
+does not change as a whole often enough to count as video; that is sent
+exactly, as before.
+
+## A browser cannot connect
+
+A browser reaches your machine over UDP, on the handoff port (24850 unless
+you changed `port`). Run `tileception msg handoff` on the machine: `browsers
+on UDP port 24850` means it listens. If it does not say so, turn on **Allow
+browsers** in Settings, Sharing. A firewall must let that UDP port in as well
+as the TCP port; with ufw:
+
+```sh
+sudo ufw allow 24850/udp
+```
+
+The page says what went wrong:
+
+- **No answer**: the address is wrong, the device is on another network, a
+  firewall drops the UDP port, or the browser was refused access to the local
+  network. Allow that in the browser's site settings and connect again.
+- **Does not know this browser any more**: the machine forgot the browser,
+  or no longer allows browsers. Forget the machine in the page's Settings
+  (Machines) and connect again to pair with a new code.
+- In Firefox, a machine's private address (such as `192.168.1.20`) cannot be
+  reached for now. Use a Chromium browser, or the machine's IPv6 address.
+
+No code shows up on the machine when another pairing is still waiting:
+only one browser pairs at a time, and a code expires after two minutes.
+
 ## Recover from a stuck session
 
 ### Switch to a text console
