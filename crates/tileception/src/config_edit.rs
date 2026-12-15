@@ -6,13 +6,23 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{DocumentMut, Item, Value};
 
+use crate::config_layers::{Files, Layer, is_secret, parse, use_current_names};
+
 /// What `tileception config --help` prints.
 pub const HELP: &str = "\
-Usage: tileception config [--file <path>] <command>
+Usage: tileception config [--file <path> | --host | --secret] <command>
 
 Reads or changes one setting in config.toml, keeping comments and the rest of
 the file. A missing file is written with the defaults first. A change that
 would make the config invalid is refused.
+
+Two more files override config.toml, setting by setting: the host file, for
+this computer only, and the secrets file, which must not be synced. `get`
+prints the value in effect from all three. `set` changes a setting in the
+file that has it; a new one goes to config.toml, except this computer's
+screens, touchscreens and handoff name and peers (the host file). The
+handoff passphrase is a secret: it is only ever written to the secrets file,
+and --host refuses it.
 
 Commands:
   get <section.key>           print the value in effect: yours, else the default
@@ -25,18 +35,28 @@ Commands:
                               [handoff] passphrase (nothing is written)
 
 Options:
-  --file <path>   edit this file instead of $XDG_CONFIG_HOME/tileception/config.toml
+  --file <path>   edit this file instead of $XDG_CONFIG_HOME/tileception/config.toml;
+                  a file elsewhere is a config by itself, without the two
+                  files below
+  --host          this computer's file, hosts/<host name>.toml beside config.toml
+  --secret        the secrets file, $XDG_DATA_HOME/tileception/private/secrets.toml
+                  With either: path, get, set, or `unset <section.key>` to
+                  let the files below decide again
 
 Examples:
   tileception config get shell.bar
   tileception config set shell.bar waybar
   tileception config add general.autostart swaync
   tileception config set handoff.passphrase \"$(tileception config passphrase)\"
+  tileception config --host set theme.font_size 15
+  tileception config --host path
 ";
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let (file, args) = match args {
         [flag, path, rest @ ..] if flag == "--file" => (PathBuf::from(path), rest),
+        [flag, rest @ ..] if flag == "--host" => return run_layer(&Files::standard(), Layer::Host, rest),
+        [flag, rest @ ..] if flag == "--secret" => return run_layer(&Files::standard(), Layer::Secret, rest),
         _ => (crate::config::path(), args),
     };
     match args {
@@ -70,6 +90,74 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         _ => Err(format!("unknown arguments {args:?}; see tileception config --help")),
     }
+}
+
+/// `tileception config --host` and `--secret`: one of the files that
+/// override config.toml, by itself.
+fn run_layer(files: &Files, layer: Layer, args: &[String]) -> Result<(), String> {
+    let path = files.path(layer);
+    match args {
+        [cmd] if cmd == "path" => {
+            println!("{}", path.display());
+            Ok(())
+        }
+        [cmd, key] if cmd == "get" => {
+            let docs = files.read_docs()?;
+            let (section, name) = split(key)?;
+            let value = lookup(docs.layer(layer), section, name)
+                .ok_or_else(|| format!("{key} is not set in {}", path.display()))?;
+            println!("{}", show(value));
+            Ok(())
+        }
+        [cmd, key, value] if cmd == "set" => set_in_layer(files, layer, key, value),
+        [cmd, key] if cmd == "unset" => unset_in_layer(files, layer, key),
+        _ => Err(format!(
+            "with --host and --secret: path, get <section.key>, set <section.key> <value> or unset <section.key>, not {args:?}"
+        )),
+    }
+}
+
+/// Sets a setting in one particular file, whichever file would get it
+/// otherwise.
+pub(crate) fn set_in_layer(files: &Files, layer: Layer, key: &str, value: &str) -> Result<(), String> {
+    let (section, name) = split(key)?;
+    if layer != Layer::Secret && is_secret(section, Some(name)) {
+        return Err(format!(
+            "not changed: {section}.{name} is a secret and is kept only in {}, which is never synced. \
+             Use `tileception config set {section}.{name} ...` or `tileception config --secret set ...`",
+            files.secret.display()
+        ));
+    }
+    let mut docs = files.read_docs()?;
+    // Typed like the value in effect, which another file may hold.
+    let combined = docs.combined();
+    let like = lookup(&combined, section, name).cloned().or_else(|| lookup(&defaults(), section, name).cloned());
+    let mut new = if is_secret(section, Some(name)) { Value::from(value) } else { typed(like.as_ref(), value, key)? };
+    let doc = docs.layer_mut(layer);
+    if let Some(old) = lookup(doc, section, name) {
+        if show(old) == show(&new) {
+            return Ok(());
+        }
+        *new.decor_mut() = old.decor().clone();
+    }
+    table(doc, section)?[name] = Item::Value(new);
+    files.write_layer(layer, &docs)
+}
+
+/// Takes a setting out of one particular file, so that the files below it
+/// decide again.
+pub(crate) fn unset_in_layer(files: &Files, layer: Layer, key: &str) -> Result<(), String> {
+    let mut docs = files.read_docs()?;
+    let (section, name) = split(key)?;
+    let doc = docs.layer_mut(layer);
+    let removed = doc.get_mut(section).and_then(Item::as_table_like_mut).and_then(|table| table.remove(name));
+    if removed.is_none() {
+        return Ok(());
+    }
+    if doc.get(section).and_then(Item::as_table_like).is_some_and(|table| table.is_empty()) {
+        doc.remove(section);
+    }
+    files.write_layer(layer, &docs)
 }
 
 /// One setting's value in effect, for other commands.
@@ -252,7 +340,13 @@ pub fn panel_text() -> Result<String, String> {
 /// not TOML at all, as written, so it can still be repaired and saved.
 fn snapshot(path: &Path) -> Result<String, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => Ok(snapshot_text(&text)),
+        // With this computer's own settings and the private ones laid over
+        // it, as `read` gives it; one of those files that is not TOML is
+        // left out, and refused on the way back by `write`.
+        Ok(text) => Ok(match Files::for_path(path).filter(|_| is_toml(&text)) {
+            Some(files) => snapshot_text(&files.combine(&text)?.text),
+            None => snapshot_text(&text),
+        }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(read(path)?.to_string()),
         Err(error) => Err(format!("{}: {error}", path.display())),
     }
@@ -351,7 +445,7 @@ pub fn splice_section(base: &str, key: &str, text: &str) -> Result<String, Strin
 /// its tables carry positions in that excerpt; printed as they are, the
 /// section would move to the top of the file. A table without a counterpart
 /// follows the one before it.
-fn keep_place(item: &mut Item, old: Option<&Item>) {
+pub(crate) fn keep_place(item: &mut Item, old: Option<&Item>) {
     fn table(edited: &mut toml_edit::Table, old: Option<&toml_edit::Table>, fallback: Option<isize>) {
         edited.set_position(old.and_then(toml_edit::Table::position).or(fallback));
         for (key, child) in edited.iter_mut() {
@@ -448,8 +542,13 @@ pub fn apply_document(before: &str, after: &str) -> Result<(), String> {
     write(&path, &doc)
 }
 
-/// The file as written, or the defaults when there is none yet.
+/// The file as written, or the defaults when there is none yet. This
+/// session's config.toml comes with this computer's own settings and the
+/// private ones laid over it (see `config_layers`).
 fn read(path: &Path) -> Result<DocumentMut, String> {
+    if let Some(files) = Files::for_path(path) {
+        return files.read();
+    }
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => crate::config::DEFAULT.to_string(),
@@ -470,16 +569,6 @@ fn current_name<'a>(section: &'a str, name: &'a str) -> (&'a str, &'a str) {
     }
 }
 
-/// A config text as a document, with old names given their current ones.
-fn parse(text: &str) -> Result<DocumentMut, String> {
-    let mut doc: DocumentMut = text.parse().map_err(|error| format!("{error}"))?;
-    use_current_names(&mut doc);
-    Ok(doc)
-}
-
-/// Settings that were renamed are read under their old names too; anything
-/// written uses the new ones, so a file never ends up with both. `[doctor]`
-/// is now `[wizard]`, and `[shell] doctor` is `[shell] wizard`.
 /// A file's values under the current names (`shell.doctor` read as
 /// `shell.wizard`), as Settings writes them; `None` when it is not TOML.
 pub fn current_values(text: &str) -> Option<toml::Table> {
@@ -488,23 +577,13 @@ pub fn current_values(text: &str) -> Option<toml::Table> {
     toml::from_str(&doc.to_string()).ok()
 }
 
-fn use_current_names(doc: &mut DocumentMut) {
-    if !doc.contains_key("wizard")
-        && let Some(item) = doc.remove("doctor")
-    {
-        doc.insert("wizard", item);
-    }
-    if let Some(shell) = doc.get_mut("shell").and_then(Item::as_table_like_mut)
-        && !shell.contains_key("wizard")
-        && let Some(item) = shell.remove("doctor")
-    {
-        shell.insert("wizard", item);
-    }
-}
-
 /// Writes through a temporary file, so a crash never leaves half a config;
-/// the running compositor reloads it once it changes.
+/// the running compositor reloads it once it changes. For this session's
+/// config.toml, each setting goes into the file it belongs to.
 fn write(path: &Path, doc: &DocumentMut) -> Result<(), String> {
+    if let Some(files) = Files::for_path(path) {
+        return files.write(doc);
+    }
     let text = doc.to_string();
     crate::config::Config::parse(&text)
         .map_err(|error| format!("not changed, the result would be invalid: {error}"))?;
@@ -615,7 +694,12 @@ fn set(doc: &mut DocumentMut, key: &str, text: &str) -> Result<bool, String> {
     let (section, name) = split(key)?;
     let defaults = defaults();
     let current = lookup(doc, section, name).cloned();
-    let mut value = typed(current.as_ref().or_else(|| lookup(&defaults, section, name)), text, key)?;
+    // A secret is text, whatever it looks like, so that no error quotes it.
+    let mut value = if is_secret(section, Some(name)) {
+        Value::from(text)
+    } else {
+        typed(current.as_ref().or_else(|| lookup(&defaults, section, name)), text, key)?
+    };
     if let Some(old) = &current {
         if show(old) == show(&value) {
             return Ok(false);
@@ -743,6 +827,44 @@ mod tests {
 
     fn doc(text: &str) -> DocumentMut {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_setting_can_be_put_in_one_file_and_taken_out_again() {
+        let root = std::env::temp_dir().join(format!("tileception-config-layer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = Files {
+            shared: root.join("config.toml"),
+            host: root.join("hosts/desk.toml"),
+            secret: root.join("private/secrets.toml"),
+        };
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&files.shared, "[theme]\nfont_size = 13\n").unwrap();
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+        let in_effect = |key: &str| get(&files.read().unwrap(), key).unwrap();
+
+        set_in_layer(&files, Layer::Host, "theme.font_size", "15").unwrap();
+        assert!(read(&files.host).ends_with("[theme]\nfont_size = 15\n"), "{}", read(&files.host));
+        assert_eq!(read(&files.shared), "[theme]\nfont_size = 13\n", "config.toml keeps its own");
+        assert_eq!(in_effect("theme.font_size"), "15");
+        // Typed like the setting, and checked with the other files.
+        let error = set_in_layer(&files, Layer::Host, "theme.font_size", "big").unwrap_err();
+        assert!(error.contains("number"), "{error}");
+        assert!(set_in_layer(&files, Layer::Host, "general.bogus", "1").is_err());
+
+        // A secret is never put anywhere but the secrets file.
+        let error = set_in_layer(&files, Layer::Host, "handoff.passphrase", "host words here").unwrap_err();
+        assert!(error.contains("secret") && error.contains("private/secrets.toml"), "{error}");
+        assert!(!read(&files.host).contains("passphrase"));
+        set_in_layer(&files, Layer::Secret, "handoff.passphrase", "citizen calzone dazzler").unwrap();
+        assert_eq!(in_effect("handoff.passphrase"), "citizen calzone dazzler");
+        assert!(!read(&files.shared).contains("passphrase") && !read(&files.host).contains("passphrase"));
+
+        unset_in_layer(&files, Layer::Host, "theme.font_size").unwrap();
+        assert!(!read(&files.host).contains("theme"), "{}", read(&files.host));
+        assert_eq!(in_effect("theme.font_size"), "13", "config.toml decides again");
+        unset_in_layer(&files, Layer::Host, "theme.font_size").unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

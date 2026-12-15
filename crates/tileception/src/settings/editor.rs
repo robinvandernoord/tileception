@@ -1,7 +1,11 @@
 //! Multiline TOML editor for structured settings and the complete config.
 
 use super::*;
-use crate::{launcher::Paste, text_input::TextInput};
+use crate::{
+    config_layers::{hide_secrets, restore_secrets},
+    launcher::Paste,
+    text_input::TextInput,
+};
 
 const LINE: f64 = 21.;
 const LIMIT: usize = 256 * 1024;
@@ -181,12 +185,13 @@ impl Tileception {
             } else {
                 self.settings_document()?
             };
+            // Secret settings are not shown, and are kept on applying.
             let text = if reference {
                 crate::config::DEFAULT.into()
             } else if let Some(index) = field {
-                crate::config_edit::section_text(&document, FIELDS[index].key)?
+                hide_secrets(&crate::config_edit::section_text(&document, FIELDS[index].key)?)
             } else {
-                document
+                hide_secrets(&document)
             };
             Ok::<_, String>(text)
         })();
@@ -231,10 +236,10 @@ impl Tileception {
             }
             let source = match editor.field {
                 Some(index) => match crate::config_edit::section_text(&document, FIELDS[index].key) {
-                    Ok(source) => source,
+                    Ok(source) => hide_secrets(&source),
                     Err(_) => continue,
                 },
-                None => document.clone(),
+                None => hide_secrets(&document),
             };
             if editor.field.is_none() {
                 editor.follow_file(&source);
@@ -296,7 +301,8 @@ impl Tileception {
             // Nothing changed, nothing repaired: a warning about the file
             // stays. A whole file shown with the controls' changes in it is
             // a change, though, that may repair the file.
-            let shown_is_draft = editor.field.is_some() || editor.original == self.settings.document_draft;
+            let shown_is_draft =
+                editor.field.is_some() || editor.original == hide_secrets(&self.settings.document_draft);
             if editor.input.text == editor.original && shown_is_draft {
                 return Ok(false);
             }
@@ -305,11 +311,11 @@ impl Tileception {
             }
             let current =
                 if editor.field.is_none() { self.settings_editor_document().0 } else { self.settings_document()? };
-            let current_excerpt = if let Some(index) = editor.field {
+            let current_excerpt = hide_secrets(&if let Some(index) = editor.field {
                 crate::config_edit::section_text(&current, FIELDS[index].key)?
             } else {
                 current.clone()
-            };
+            });
             if current_excerpt != editor.original {
                 return Err(
                     "This setting changed while its editor was hidden. Copy your edit, cancel and reopen to merge it."
@@ -317,16 +323,16 @@ impl Tileception {
                 );
             }
             if let Some(index) = editor.field {
-                let document = crate::config_edit::splice_section(
-                    &self.settings_document()?,
-                    FIELDS[index].key,
-                    &editor.input.text,
-                )?;
+                let source = self.settings_document()?;
+                let document = restore_secrets(
+                    &crate::config_edit::splice_section(&source, FIELDS[index].key, &editor.input.text)?,
+                    &source,
+                );
                 let config = crate::config::Config::parse(&document)?;
                 self.settings.draft = values(&config.file)?;
                 self.settings.document_draft = document;
             } else {
-                let mut text = editor.input.text.clone();
+                let mut text = restore_secrets(&editor.input.text, &current);
                 // A text that is not TOML says so first.
                 if !crate::config_edit::is_toml(&text) {
                     crate::config::Config::parse(&text)?;
