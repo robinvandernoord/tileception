@@ -1007,6 +1007,9 @@ last, and that window shows as active, while your pointer, keyboard focus and
 layout stay as they are. It cannot use the bar, the launcher or Tileception's
 own panels. Programs that only listen to one mouse and keyboard don't take its
 input: X11 programs and Chromium-based ones such as Chrome and Electron apps.
+Agents can still press the buttons and links of Chromium-based programs
+through accessibility, which `computer-mcp` switches on as a screen reader
+does, so that programs list their controls.
 
 A program only takes the agent's pointer and keyboard if it starts after they
 exist. They are made when an agent first acts; to have them from login, set:

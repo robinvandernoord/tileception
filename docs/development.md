@@ -209,9 +209,10 @@ screenshot.
 ### Computer use
 
 `tileception computer-mcp` gives any agent computer use over MCP on stdio:
-`observe` (a screenshot and the windows with their titles and places), `act`
-(a list of actions run in order, answered with a screenshot) and `zoom` (part
-of the screen at full resolution). Point it at an instance with
+`observe` (a screenshot, the windows with their titles and places, and the
+buttons, fields and links on screen by id), `act` (a list of actions run in
+order, answered with a screenshot) and `zoom` (part of the screen at full
+resolution). Point it at an instance with
 `TILECEPTION_SOCKET`, for example in an agent's MCP configuration:
 
 ```json
@@ -236,6 +237,19 @@ tileception msg computer act '{"actions": [{"click": {"x": 300, "y": 400}},
 tileception msg computer stop
 ```
 
+The elements come from the accessibility bus (AT-SPI), which the server
+switches on as a screen reader does (`org.a11y.Status` `IsEnabled`): GTK, Qt
+and Chromium-based programs list their controls then. Their places are
+relative to their own window, so the server matches each window's frame by
+process id and title and places it where the compositor draws the window.
+Through `computer-mcp`, `click`, `double_click`, `move` and `scroll` take an
+`element` instead of `x` and `y`; `press` gives an element its first action
+and `fill` replaces a field's text, both without the pointer, followed by a
+`settle` step that waits for that window. Pressing reaches Chromium-based
+programs, which do not take the agent's seat; filling does not, as they offer
+no editable text. GTK 4.14 reports its controls a few pixels off (17 right,
+5 down in a tiled window), so a click on a small one by id can miss.
+
 An action is one of `click` (`x`, `y`, `button`), `double_click`, `move`,
 `drag` (`from`, `to`), `scroll` (`x`, `y`, `notches`), `type`, `key` (such
 as `Return` or `ctrl+s`), `wait` (milliseconds) and `wait_for` (`window`,
@@ -246,9 +260,10 @@ no window has drawn more than 32×32 pixels for 150 ms, at most 3 seconds;
 `waited_ms` in the reply says how long each took and `unsettled` how many hit
 the limit. A program that redraws itself for a while after an action holds
 it up: GTK 4 windows redraw for about 600 ms after focus moves between them.
-A window that opens or closes stops the list early, and `stopped` says after
-which action, unless the next action is a `wait_for`: open a program, wait for
-its window and type into it in one call.
+A window that opens or closes stops the list early, unless the next action is
+a `wait_for`: open a program, wait for its window and type into it in one
+call. So does an action the agent's seat cannot do; `stopped` says why and
+`ran` how many actions were done.
 
 ### Screen sharing
 

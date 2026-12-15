@@ -24,6 +24,7 @@ mod clipboard;
 mod colour_pick;
 mod commands;
 mod computer;
+mod computer_atspi;
 mod computer_mcp;
 mod computer_seat;
 mod config;

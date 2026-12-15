@@ -157,6 +157,9 @@ pub enum Step {
         #[serde(default = "default_wait_for")]
         timeout: u64,
     },
+    /// No input: waits for the screen to settle, watching this window too.
+    /// For actions done another way, such as through accessibility.
+    Settle(u64),
 }
 
 fn default_wait_for() -> u64 {
@@ -250,7 +253,7 @@ impl Step {
             Step::Scroll { x_pos, y_pos, notches } => vec![Inject::Pointer(*x_pos, *y_pos), Inject::Scroll(*notches)],
             Step::Type(text) => vec![Inject::Type(text.clone())],
             Step::Key(combo) => vec![Inject::Key { combo: combo.replace(' ', ""), hold: None }],
-            Step::Wait(_) | Step::WaitFor { .. } => Vec::new(),
+            Step::Wait(_) | Step::WaitFor { .. } | Step::Settle(_) => Vec::new(),
         }
     }
 
@@ -493,7 +496,11 @@ impl Tileception {
         // Pretend input, which only a headless or nested instance gives,
         // goes to the person's focus.
         let pretend = if self.computer_real() { None } else { self.world.focus() };
-        [self.computer_focus(), under, pretend].into_iter().flatten().collect()
+        let settling = match self.computer.run.as_ref().and_then(|run| run.current.as_ref()) {
+            Some(Step::Settle(window)) => Some(tileception_core::WindowId(*window)),
+            _ => None,
+        };
+        [self.computer_focus(), under, pretend, settling].into_iter().flatten().collect()
     }
 
     /// An open window whose title or app contains `text`, in any case.
@@ -545,7 +552,7 @@ impl Tileception {
             };
             if let Some(why) = failed {
                 if let Some(run) = self.computer.run.as_mut() {
-                    run.stopped = Some(format!("action {} of {} was not done: {why}", run.done + 1, run.total));
+                    run.stopped = Some(format!("the next action was not done: {why}"));
                     run.steps.clear();
                 }
                 // Straight on to the observation, without waiting.
@@ -626,7 +633,7 @@ impl Tileception {
                 (_, 0) => "a window opened",
                 _ => "windows opened and closed",
             };
-            run.stopped = Some(format!("{what} after action {}", run.done));
+            run.stopped = Some(what.to_string());
             run.steps.clear();
         }
         run.windows = windows;
@@ -667,6 +674,17 @@ impl Tileception {
         None
     }
 
+    /// The process a window belongs to.
+    fn window_pid(&self, window: &smithay::desktop::Window) -> Option<i32> {
+        use smithay::{reexports::wayland_server::Resource as _, wayland::seat::WaylandFocus as _};
+        if let Some(x11) = window.x11_surface() {
+            return x11.pid().and_then(|pid| i32::try_from(pid).ok());
+        }
+        let surface = window.wl_surface()?;
+        let client = self.display_handle.get_client(surface.id()).ok()?;
+        client.get_credentials(&self.display_handle).ok().map(|credentials| credentials.pid)
+    }
+
     fn window_report(&self) -> Value {
         let now = self.now();
         let drawn = self.drawn_windows(now);
@@ -675,12 +693,20 @@ impl Tileception {
             .windows
             .iter()
             .map(|(window_id, window)| {
+                let geometry = window.geometry();
                 let mut entry = json!({
                     "id": window_id.0,
                     "app": crate::state::app_id(window),
                     "title": crate::state::window_title(window),
                     "focused": Some(*window_id) == focus,
+                    // For matching accessibility objects: their positions are
+                    // in the window's own size, before it is scaled to fit.
+                    "size": [geometry.size.w, geometry.size.h],
+                    "x11": window.x11_surface().is_some(),
                 });
+                if let Some(pid) = self.window_pid(window) {
+                    entry["pid"] = pid.into();
+                }
                 if let Some(shown) = drawn.iter().find(|shown| shown.window_id == *window_id) {
                     let rect = shown.content;
                     entry["rect"] = json!([rect.x.round(), rect.y.round(), rect.w.round(), rect.h.round()]);

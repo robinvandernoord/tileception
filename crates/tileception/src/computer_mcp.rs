@@ -12,6 +12,8 @@ use std::io::{BufRead, Write};
 
 use serde_json::{Value, json};
 
+use crate::computer_atspi::Element;
+
 /// MCP versions this server speaks, newest first.
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /// The command socket reads lines of up to 64 KiB.
@@ -23,7 +25,8 @@ const INSTRUCTIONS: &str = "Computer use on a Tileception desktop. Call observe 
 every action you can predict in one call: for example click a field, type, press Return, in one act. act waits \
 for the screen to settle after each action and answers with a fresh screenshot, so you don't need to observe \
 in between. A window opening stops the actions unless the next one is wait_for, so after opening a program \
-add wait_for with part of its title and carry on in the same call. Coordinates are always pixels of the last full screenshot you were given. Use zoom for a closer \
+add wait_for with part of its title and carry on in the same call. Screenshots come with a list of the buttons, \
+fields and links on screen, by id: click or press them by id rather than by pixels when you can. Coordinates are always pixels of the last full screenshot you were given. Use zoom for a closer \
 look at small text; its picture is only for reading.";
 
 /// Where the last full screenshot's pixels are on the screen.
@@ -52,14 +55,21 @@ impl Frame {
 }
 
 fn tools() -> Value {
-    let point = json!({ "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] });
+    let element = json!({ "type": "string", "description": "An element id from the last list, such as e3" });
+    let point = json!({ "type": "object", "description": "x and y, or an element",
+        "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "element": element } });
     let pair = json!({ "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 });
     let action = json!({
         "description": "One action. Exactly one key per object.",
         "type": "object",
         "properties": {
-            "click": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" },
-                "button": { "enum": ["left", "right", "middle"] } }, "required": ["x", "y"] },
+            "click": { "type": "object", "description": "x and y, or an element",
+                "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "element": element,
+                "button": { "enum": ["left", "right", "middle"] } } },
+            "press": { "type": "string", "description": "Presses an element by id without the pointer; also works \
+                in programs the pointer cannot reach, such as Chromium-based ones" },
+            "fill": { "type": "object", "description": "Replaces the text of a field by element id, without typing",
+                "properties": { "element": element, "text": { "type": "string" } }, "required": ["element", "text"] },
             "double_click": point,
             "move": point,
             "drag": { "type": "object", "properties": { "from": pair, "to": pair }, "required": ["from", "to"] },
@@ -87,7 +97,8 @@ fn tools() -> Value {
             "name": "act",
             "description": "Runs actions in order, waiting for the screen to settle after each, then returns a \
                 screenshot. Put every action you can predict in one call. It stops early if a window opens or \
-                closes, and says after which action.",
+                closes (unless the next action is wait_for), or if an action cannot be done, and says how many \
+                ran.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -122,9 +133,39 @@ fn ask_compositor(words: &[String]) -> Result<String, String> {
     }
 }
 
+/// The controls on screen, from accessibility (`computer_atspi.rs`).
+trait Controls {
+    fn elements(&self, windows: &[Value]) -> Vec<Element>;
+    fn press(&self, element: &Element) -> Result<(), String>;
+    fn fill(&self, element: &Element, text: &str) -> Result<(), String>;
+}
+
+impl Controls for crate::computer_atspi::Atspi {
+    fn elements(&self, windows: &[Value]) -> Vec<Element> {
+        crate::computer_atspi::Atspi::elements(self, windows)
+    }
+
+    fn press(&self, element: &Element) -> Result<(), String> {
+        crate::computer_atspi::Atspi::press(self, element)
+    }
+
+    fn fill(&self, element: &Element, text: &str) -> Result<(), String> {
+        crate::computer_atspi::Atspi::fill(self, element, text)
+    }
+}
+
 struct Server {
     frame: Option<Frame>,
     ask: Box<Ask>,
+    controls: Option<Box<dyn Controls>>,
+    /// The elements of the last list given, by position: `e1` is the first.
+    elements: Vec<Element>,
+}
+
+/// Something done through accessibility before a part of an act.
+enum Through {
+    Press(usize),
+    Fill(usize, String),
 }
 
 impl Server {
@@ -148,25 +189,32 @@ impl Server {
         Ok(frame)
     }
 
+    /// The controls on screen in a full observation, kept for their ids.
+    fn read_elements(&mut self, report: &Value) {
+        self.elements = match (&self.controls, report["windows"].as_array()) {
+            (Some(controls), Some(windows)) => controls.elements(windows),
+            _ => Vec::new(),
+        };
+    }
+
+    fn element(&self, given: &Value) -> Result<usize, String> {
+        let name = given.as_str().ok_or("An element is an id such as e3.")?;
+        name.strip_prefix('e')
+            .and_then(|number| number.parse::<usize>().ok())
+            .and_then(|number| number.checked_sub(1))
+            .filter(|index| *index < self.elements.len())
+            .ok_or_else(|| format!("There is no element {name} in the last list; observe again."))
+    }
+
     fn call(&mut self, name: &str, arguments: &Value) -> Result<Value, String> {
         match name {
             "observe" => {
                 let report = self.computer("observe", &json!({}))?;
                 self.frame = Frame::from_report(&report);
-                Ok(result(&report, self.frame, None))
+                self.read_elements(&report);
+                Ok(result(&report, self.frame, None, &self.elements))
             }
-            "act" => {
-                let frame = self.frame()?;
-                let steps = arguments["actions"].as_array().filter(|steps| !steps.is_empty());
-                let steps = steps.ok_or("actions must be a list of at least one action.")?;
-                let steps = steps.iter().map(|step| to_screen(step, frame)).collect::<Result<Vec<_>, _>>()?;
-                let image = arguments["screenshot"].as_bool().unwrap_or(true);
-                let report = self.computer("act", &json!({ "actions": steps, "look": { "image": image } }))?;
-                if image {
-                    self.frame = Frame::from_report(&report);
-                }
-                Ok(result(&report, self.frame.or(Some(frame)), None))
-            }
+            "act" => self.act(arguments),
             "zoom" => {
                 let frame = self.frame()?;
                 let corners: Vec<f64> =
@@ -178,17 +226,94 @@ impl Server {
                 let (right, bottom) = frame.to_screen((from_x.max(to_x), from_y.max(to_y)));
                 let look = json!({ "region": [left, top, right - left, bottom - top], "max": [1600, 1600] });
                 let report = self.computer("observe", &look)?;
-                Ok(result(&report, Some(frame), Some("A closer look; keep using the full screenshot's pixels.")))
+                let note = "A closer look; keep using the full screenshot's pixels.";
+                Ok(result(&report, Some(frame), Some(note), &[]))
             }
             _ => Err(format!("Unknown tool {name}.")),
         }
     }
+
+    /// Runs the actions: those of the pointer and keyboard in the compositor,
+    /// presses and fills through accessibility in between, each followed by
+    /// waiting for its window to settle. One screenshot at the end.
+    fn act(&mut self, arguments: &Value) -> Result<Value, String> {
+        let frame = self.frame()?;
+        let actions = arguments["actions"].as_array().filter(|actions| !actions.is_empty());
+        let actions = actions.ok_or("actions must be a list of at least one action.")?;
+        let mut parts: Vec<(Option<Through>, Vec<Value>)> = vec![(None, Vec::new())];
+        for action in actions {
+            let object = action.as_object().filter(|object| object.len() == 1);
+            let (kind, body) =
+                object.and_then(|object| object.iter().next()).ok_or("Each action is an object with one key.")?;
+            let through = match kind.as_str() {
+                "press" => Some(Through::Press(self.element(body)?)),
+                "fill" => {
+                    let text = body["text"].as_str().ok_or("fill needs text.")?.to_string();
+                    Some(Through::Fill(self.element(&body["element"])?, text))
+                }
+                _ => None,
+            };
+            match through {
+                Some(through) => {
+                    let window = match &through {
+                        Through::Press(index) | Through::Fill(index, _) => self.elements[*index].window,
+                    };
+                    parts.push((Some(through), vec![json!({ "settle": window })]));
+                }
+                None => {
+                    let step = to_screen(action, frame, &self.elements)?;
+                    parts.last_mut().expect("never empty").1.push(step);
+                }
+            }
+        }
+        parts.retain(|(through, steps)| through.is_some() || !steps.is_empty());
+        let image = arguments["screenshot"].as_bool().unwrap_or(true);
+        let (mut ran, total) = (0, actions.len());
+        let last = parts.len().saturating_sub(1);
+        let mut report = json!({});
+        for (index, (through, steps)) in parts.into_iter().enumerate() {
+            if let Some(through) = &through {
+                let controls = self.controls.as_ref().ok_or("Accessibility is not available.")?;
+                let done = match through {
+                    Through::Press(element) => controls.press(&self.elements[*element]),
+                    Through::Fill(element, text) => controls.fill(&self.elements[*element], text),
+                };
+                if let Err(why) = done {
+                    report =
+                        self.computer("act", &json!({ "actions": [{ "wait": 0 }], "look": { "image": image } }))?;
+                    report["stopped"] = format!("the next action was not done: {why}").into();
+                    break;
+                }
+            }
+            let look = json!({ "image": image && index == last });
+            report = self.computer("act", &json!({ "actions": steps, "look": look }))?;
+            // A press and its settling count as one action.
+            ran += report["ran"].as_u64().unwrap_or(0) as usize;
+            if report.get("stopped").is_some() {
+                if image && index != last {
+                    let stopped = report["stopped"].clone();
+                    report = self.computer("observe", &json!({}))?;
+                    report["stopped"] = stopped;
+                }
+                break;
+            }
+        }
+        report["ran"] = ran.into();
+        report["of"] = total.into();
+        if report.get("image").is_some() {
+            self.frame = Frame::from_report(&report);
+            self.read_elements(&report);
+        }
+        let elements = if report.get("image").is_some() { self.elements.clone() } else { Vec::new() };
+        Ok(result(&report, self.frame.or(Some(frame)), None, &elements))
+    }
 }
 
-/// An action with its points converted from image pixels to the screen.
-fn to_screen(step: &Value, frame: Frame) -> Result<Value, String> {
+/// An action with its points converted from image pixels, or from an
+/// element's middle, to the screen.
+fn to_screen(step: &Value, frame: Frame, elements: &[Element]) -> Result<Value, String> {
     let object = step.as_object().filter(|object| object.len() == 1).ok_or("Each action is an object with one key.")?;
-    let (kind, body) = object.iter().next().expect("one entry");
+    let (kind, body) = object.iter().next().ok_or("Each action is an object with one key.")?;
     let mut body = body.clone();
     let point = |x_pos: &Value, y_pos: &Value| -> Result<(f64, f64), String> {
         let x_pos = x_pos.as_f64().ok_or("x must be a number")?;
@@ -197,7 +322,19 @@ fn to_screen(step: &Value, frame: Frame) -> Result<Value, String> {
     };
     match kind.as_str() {
         "click" | "double_click" | "move" | "scroll" => {
-            let (x_pos, y_pos) = point(&body["x"], &body["y"])?;
+            let (x_pos, y_pos) = match body.get("element").and_then(Value::as_str) {
+                Some(name) => {
+                    let index = name.strip_prefix('e').and_then(|number| number.parse::<usize>().ok());
+                    let element = index.and_then(|index| index.checked_sub(1)).and_then(|index| elements.get(index));
+                    element
+                        .ok_or_else(|| format!("There is no element {name} in the last list; observe again."))?
+                        .centre()
+                }
+                None => point(&body["x"], &body["y"])?,
+            };
+            if let Some(object) = body.as_object_mut() {
+                object.remove("element");
+            }
             body["x"] = json!(x_pos);
             body["y"] = json!(y_pos);
         }
@@ -213,7 +350,7 @@ fn to_screen(step: &Value, frame: Frame) -> Result<Value, String> {
 }
 
 /// The tool result: the picture, if any, and what to know about the windows.
-fn result(report: &Value, frame: Option<Frame>, note: Option<&str>) -> Value {
+fn result(report: &Value, frame: Option<Frame>, note: Option<&str>, elements: &[Element]) -> Value {
     let mut lines = Vec::new();
     if let (Some(ran), Some(total)) = (report["ran"].as_u64(), report["of"].as_u64()) {
         let mut line = format!("Ran {ran} of {total} actions.");
@@ -253,6 +390,22 @@ fn result(report: &Value, frame: Option<Frame>, note: Option<&str>) -> Value {
             _ => line.push_str(" (not on screen)"),
         }
         lines.push(line);
+    }
+    if !elements.is_empty() {
+        lines.push("Elements (click, press or fill them by id; positions in screenshot pixels):".into());
+        for (index, element) in elements.iter().enumerate() {
+            let (left, top) = to_image((element.rect.0, element.rect.1));
+            let scale = frame.map_or(1.0, |frame| frame.scale);
+            lines.push(format!(
+                "  e{} {} {:?} in window {} at {left:.0},{top:.0} size {:.0}x{:.0}",
+                index + 1,
+                element.role,
+                element.name,
+                element.window,
+                element.rect.2 * scale,
+                element.rect.3 * scale
+            ));
+        }
     }
     if let (Some(x_pos), Some(y_pos)) = (report["pointer"][0].as_f64(), report["pointer"][1].as_f64()) {
         let (x_pos, y_pos) = to_image((x_pos, y_pos));
@@ -310,7 +463,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if !args.is_empty() {
         return Err("usage: tileception computer-mcp (set TILECEPTION_SOCKET to choose the instance)".into());
     }
-    let mut server = Server { frame: None, ask: Box::new(ask_compositor) };
+    // Without an accessibility bus, there are no elements, only pixels.
+    let controls = match crate::computer_atspi::Atspi::connect() {
+        Ok(atspi) => Some(Box::new(atspi) as Box<dyn Controls>),
+        Err(error) => {
+            eprintln!("tileception computer-mcp: no elements: {error}");
+            None
+        }
+    };
+    let mut server = Server { frame: None, ask: Box::new(ask_compositor), controls, elements: Vec::new() };
     let stdout = std::io::stdout();
     for line in std::io::stdin().lock().lines() {
         let line = line.map_err(|error| error.to_string())?;
@@ -347,7 +508,7 @@ mod tests {
             log.borrow_mut().push(words.to_vec());
             replies.next().map(|reply| reply.to_string()).ok_or_else(|| "no reply".to_string())
         };
-        (Server { frame: None, ask: Box::new(ask) }, asked)
+        (Server { frame: None, ask: Box::new(ask), controls: None, elements: Vec::new() }, asked)
     }
 
     fn report(scale: f64) -> Value {
@@ -383,7 +544,7 @@ mod tests {
 
     #[test]
     fn a_result_has_the_picture_and_the_windows_in_its_pixels() {
-        let result = result(&report(0.5), Some(Frame { scale: 0.5, origin: (0.0, 0.0) }), None);
+        let result = result(&report(0.5), Some(Frame { scale: 0.5, origin: (0.0, 0.0) }), None, &[]);
         assert_eq!(result["content"][0]["type"], "image");
         let text = result["content"][1]["text"].as_str().unwrap();
         assert!(text.contains("3 foot \"~\" focused at 0,0 size 640x800"), "{text}");
@@ -393,9 +554,9 @@ mod tests {
 
     #[test]
     fn an_early_stop_is_reported() {
-        let report = json!({ "ran": 2, "of": 4, "stopped": "a window opened after action 2", "unsettled": 1 });
-        let text = result(&report, None, None)["content"][0]["text"].as_str().unwrap().to_string();
-        assert!(text.starts_with("Ran 2 of 4 actions. Stopped: a window opened after action 2."), "{text}");
+        let report = json!({ "ran": 2, "of": 4, "stopped": "a window opened", "unsettled": 1 });
+        let text = result(&report, None, None, &[])["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(text.starts_with("Ran 2 of 4 actions. Stopped: a window opened."), "{text}");
         assert!(text.contains("still changing after 1"), "{text}");
     }
 
@@ -406,6 +567,73 @@ mod tests {
         server.call("zoom", &json!({ "region": [10, 20, 110, 70] })).unwrap();
         let look: Value = serde_json::from_str(&asked.borrow()[1][2]).unwrap();
         assert_eq!(look["region"], json!([20.0, 40.0, 200.0, 100.0]));
+    }
+
+    /// Accessibility with one button and one field, remembering what was done.
+    struct FakeControls(Rc<RefCell<Vec<String>>>);
+
+    fn element(name: &str, role: &str, rect: (f64, f64, f64, f64)) -> Element {
+        Element {
+            window: 3,
+            role: role.into(),
+            name: name.into(),
+            rect,
+            bus: ":1.5".into(),
+            path: zbus::zvariant::OwnedObjectPath::try_from("/org/a11y/atspi/accessible/1").unwrap(),
+        }
+    }
+
+    impl Controls for FakeControls {
+        fn elements(&self, _windows: &[Value]) -> Vec<Element> {
+            vec![
+                element("Save", "push button", (100.0, 40.0, 80.0, 30.0)),
+                element("Name", "entry", (100.0, 100.0, 300.0, 30.0)),
+            ]
+        }
+
+        fn press(&self, element: &Element) -> Result<(), String> {
+            self.0.borrow_mut().push(format!("press {}", element.name));
+            Ok(())
+        }
+
+        fn fill(&self, element: &Element, text: &str) -> Result<(), String> {
+            self.0.borrow_mut().push(format!("fill {} {text}", element.name));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn elements_are_listed_and_used_by_id() {
+        let done = Rc::new(RefCell::new(Vec::new()));
+        let after = json!({ "ran": 1, "of": 1, "image_scale": 0.5, "image_origin": [0, 0] });
+        let (mut server, asked) = server(vec![report(0.5), json!({ "ran": 1, "of": 1 }), after.clone(), after]);
+        server.controls = Some(Box::new(FakeControls(done.clone())));
+        let observed = server.call("observe", &json!({})).unwrap();
+        let text = observed["content"][1]["text"].as_str().unwrap();
+        assert!(text.contains("e1 push button \"Save\" in window 3 at 50,20 size 40x15"), "{text}");
+        assert!(text.contains("e2 entry \"Name\""), "{text}");
+        let actions = json!({ "actions": [{ "click": { "element": "e2" } }, { "fill": { "element": "e2", "text": "Ada" } },
+            { "press": "e1" }] });
+        let acted = server.call("act", &actions).unwrap();
+        assert_eq!(*done.borrow(), ["fill Name Ada", "press Save"]);
+        // The click goes to the element's middle, then each accessibility
+        // action waits for its window to settle.
+        let calls: Vec<Value> =
+            asked.borrow()[1..].iter().map(|words| serde_json::from_str(&words[2]).unwrap()).collect();
+        assert_eq!(calls[0]["actions"], json!([{ "click": { "x": 250.0, "y": 115.0 } }]));
+        assert_eq!(calls[1]["actions"], json!([{ "settle": 3 }]));
+        assert_eq!(calls[2]["actions"], json!([{ "settle": 3 }]));
+        assert_eq!(calls[2]["look"]["image"], true);
+        let text = acted["content"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap().to_string();
+        assert!(text.starts_with("Ran 3 of 3 actions."), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_element_is_refused() {
+        let (mut server, _) = server(vec![report(0.5)]);
+        server.call("observe", &json!({})).unwrap();
+        let error = server.call("act", &json!({ "actions": [{ "press": "e9" }] })).unwrap_err();
+        assert!(error.contains("no element e9"), "{error}");
     }
 
     #[test]
