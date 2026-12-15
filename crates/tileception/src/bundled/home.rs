@@ -358,6 +358,7 @@ impl HomePlugin {
                     .into_iter()
                     .map(|device| Item::Row(device_row(device, self.shown_readings(device))))
                     .collect(),
+                visible: None,
             }));
         }
         // All at once: what is on first, what does not answer last.
@@ -385,6 +386,7 @@ impl HomePlugin {
                 title: "All off".into(),
                 enabled: lit > 0,
                 action: Some(tool_action("all_off", json!({}))),
+                ..FooterAction::default()
             }],
         });
         block
@@ -423,7 +425,7 @@ impl HomePlugin {
             }
             _ => (Some("glyph:bulb".into()), Tint::Warm),
         };
-        Bar { chips: vec![BarChip { label: parts.join(" \u{b7} "), icon, tint, action: None }] }
+        Bar { chips: vec![BarChip { label: parts.join(" \u{b7} "), icon, tint, ..BarChip::default() }] }
     }
 
     /// The lock screen's reading: the indoor temperature, from the climate
@@ -929,6 +931,7 @@ fn device_row(device: &Device, shown: Reports) -> Row {
         }),
         levels,
         trend: (device.kind == Kind::Sensor).then(|| trend(device, shown)).flatten(),
+        ..Row::default()
     }
 }
 

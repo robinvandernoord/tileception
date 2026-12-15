@@ -1710,6 +1710,9 @@ impl Tileception {
         if changed.dashboard {
             self.dashboard_changed(changed.dashboard_plugin.as_deref());
         }
+        if changed.bar {
+            self.chip_popover_changed();
+        }
         if changed.bar || (changed.cards && self.launcher.open) || (changed.lock && self.draws_lock_screen()) {
             self.schedule_render();
         }
