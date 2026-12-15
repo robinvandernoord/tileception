@@ -463,8 +463,23 @@ afterwards removes a screenshot that shows the panel.
 **Edit** or **Escape** returns from the preview to your draft; **Cancel** or
 Escape while editing closes the dialog. **Open in browser** opens the
 prefilled GitHub issue, where you can edit and submit it using your GitHub
-account. Tileception does not submit the issue. Anonymous feedback remains
-deferred.
+account. Tileception does not submit that issue.
+
+<a id="feedback"></a>
+With a [feedback relay](configuration.md#feedback-without-a-github-account)
+configured, the review has one more button, **Send publicly**, for sending
+without a GitHub account. It posts the title, the text and what you chose to
+include to the relay, which files the issue for you; an attached screenshot
+is uploaded with it and shown in the issue, so nothing has to be pasted by
+hand. The issue and the screenshot are public at once, and you cannot edit
+or remove them afterwards without an account. The dialog says
+"Sending feedback..." while the relay works; **Close** puts it away, and a
+notification then tells how it went. Once filed, the dialog shows the
+issue's address with **Copy link**, **Open issue** and **Close**. If it
+could not be sent, for example because the relay cannot be reached, you sent
+several times within the hour, or it took the text for spam, the dialog says
+why and keeps everything you wrote: **Try again**, **Edit** the text, or
+fall back to **Open in browser**. Sending needs a title and a text.
 
 Popups never take the keyboard by themselves. To answer one with buttons, such
 as the full-screen screenshot's Copy, Save and Save and copy, press **Super+Enter** (the

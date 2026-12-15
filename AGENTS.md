@@ -109,8 +109,8 @@ Replace `cargo build`, `check`, `test`, `clippy`, `run` and `fmt` with
 preserving arguments and the `--` separator. Formatting still runs locally;
 `make deps` prepares the local rustfmt and Clippy components.
 
-`tileception-apps`, `tileception-auth` and `tileception-notify` have independent
-workspaces. Root `--workspace` commands do not check or test them. Run commands
+`tileception-apps`, `tileception-auth`, `tileception-notify` and
+`tileception-feedback-relay` have independent workspaces. Root `--workspace` commands do not check or test them. Run commands
 from each crate's directory, as Make does. Their tests run on the builder;
 Make uses `cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test` to
 clear the builder's session bus variable for tests that start a private bus.

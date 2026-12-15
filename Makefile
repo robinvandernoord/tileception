@@ -93,7 +93,7 @@ clean:
 
 # Support libraries keep independent workspaces. Cargo does not run dependency
 # tests, so run their tests and checks explicitly too.
-CRATES := $(wildcard crates/tileception-apps crates/tileception-notify crates/tileception-auth)
+CRATES := $(wildcard crates/tileception-apps crates/tileception-notify crates/tileception-auth crates/tileception-feedback-relay)
 
 test: tools
 	cargo plane exec scripts/deps.sh check build
