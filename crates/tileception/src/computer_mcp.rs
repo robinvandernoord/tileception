@@ -66,8 +66,9 @@ fn tools() -> Value {
             "click": { "type": "object", "description": "x and y, or an element",
                 "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "element": element,
                 "button": { "enum": ["left", "right", "middle"] } } },
-            "press": { "type": "string", "description": "Presses an element by id without the pointer; also works \
-                in programs the pointer cannot reach, such as Chromium-based ones" },
+            "press": { "type": "string", "description": "Presses an element by id without any pointer, so the \
+                person's focus stays put even in programs that only listen to their pointer, such as \
+                Chromium-based ones" },
             "fill": { "type": "object", "description": "Replaces the text of a field by element id, without typing",
                 "properties": { "element": element, "text": { "type": "string" } }, "required": ["element", "text"] },
             "double_click": point,
@@ -268,7 +269,7 @@ impl Server {
         }
         parts.retain(|(through, steps)| through.is_some() || !steps.is_empty());
         let image = arguments["screenshot"].as_bool().unwrap_or(true);
-        let (mut ran, total) = (0, actions.len());
+        let (mut ran, mut shared, total) = (0, 0, actions.len());
         let last = parts.len().saturating_sub(1);
         let mut report = json!({});
         for (index, (through, steps)) in parts.into_iter().enumerate() {
@@ -289,6 +290,7 @@ impl Server {
             report = self.computer("act", &json!({ "actions": steps, "look": look }))?;
             // A press and its settling count as one action.
             ran += report["ran"].as_u64().unwrap_or(0) as usize;
+            shared += report["shared"].as_u64().unwrap_or(0) as usize;
             if report.get("stopped").is_some() {
                 if image && index != last {
                     let stopped = report["stopped"].clone();
@@ -300,6 +302,9 @@ impl Server {
         }
         report["ran"] = ran.into();
         report["of"] = total.into();
+        if shared > 0 {
+            report["shared"] = shared.into();
+        }
         if report.get("image").is_some() {
             self.frame = Frame::from_report(&report);
             self.read_elements(&report);
@@ -356,6 +361,12 @@ fn result(report: &Value, frame: Option<Frame>, note: Option<&str>, elements: &[
         let mut line = format!("Ran {ran} of {total} actions.");
         if let Some(stopped) = report["stopped"].as_str() {
             line.push_str(&format!(" Stopped: {stopped}."));
+        }
+        if let Some(shared) = report["shared"].as_u64() {
+            line.push_str(&format!(
+                " {shared} went through the person's pointer and keyboard: Tileception's own panels and \
+                 shortcuts, and programs that do not take yours, only listen to theirs."
+            ));
         }
         if let Some(unsettled) = report["unsettled"].as_u64() {
             line.push_str(&format!(" The screen was still changing after {unsettled} of them."));
@@ -554,9 +565,10 @@ mod tests {
 
     #[test]
     fn an_early_stop_is_reported() {
-        let report = json!({ "ran": 2, "of": 4, "stopped": "a window opened", "unsettled": 1 });
+        let report = json!({ "ran": 2, "of": 4, "stopped": "a window opened", "unsettled": 1, "shared": 1 });
         let text = result(&report, None, None, &[])["content"][0]["text"].as_str().unwrap().to_string();
         assert!(text.starts_with("Ran 2 of 4 actions. Stopped: a window opened."), "{text}");
+        assert!(text.contains("1 went through the person's pointer and keyboard"), "{text}");
         assert!(text.contains("still changing after 1"), "{text}");
     }
 

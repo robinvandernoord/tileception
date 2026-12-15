@@ -155,7 +155,7 @@ fn modifier_key(name: &str) -> Option<&'static str> {
 }
 
 /// A key by its xkb name, ignoring case when the exact name is unknown.
-fn keysym(name: &str) -> xkb::Keysym {
+pub(crate) fn keysym(name: &str) -> xkb::Keysym {
     let sym = xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS);
     if sym.raw() == 0 { xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE) } else { sym }
 }
@@ -192,7 +192,9 @@ impl Keys {
             let name = modifier_key(modifier).ok_or_else(|| format!("unknown modifier {modifier:?}"))?;
             held.push(self.find(xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS)).ok_or(name)?.0);
         }
-        let (code, shift) = self.find(keysym(key)).ok_or_else(|| format!("no key gives {key:?}"))?;
+        // A modifier on its own, such as a tap of Super, by its key's name.
+        let name = modifier_key(key).unwrap_or(key);
+        let (code, shift) = self.find(keysym(name)).ok_or_else(|| format!("no key gives {key:?}"))?;
         if shift && held.is_empty() {
             held.extend(self.find(xkb::Keysym::Shift_L).map(|shift_key| shift_key.0));
         }
@@ -237,6 +239,13 @@ impl Tileception {
         if self.headless.is_none() && !self.nested {
             return Err("pretend input only works headless or nested".into());
         }
+        self.pretend(input)
+    }
+
+    /// Input on the person's seat, as theirs is: for scripts headless or
+    /// nested, and for an agent the person allowed where its own seat
+    /// cannot go (`computer_seat.rs`).
+    pub(crate) fn pretend(&mut self, input: Inject) -> Result<(), String> {
         let time = (self.now() * 1000.0) as u32;
         // This machine's own input, as a device's would be when it stays here.
         if self.handoff.forwarding.is_none() {

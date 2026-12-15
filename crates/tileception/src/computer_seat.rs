@@ -38,12 +38,22 @@ pub struct AgentSeat {
     /// Made when an agent first acted, not at login: programs that were
     /// already running do not know it.
     pub late: bool,
+    /// Its keys go the person's way: it last clicked Tileception's own
+    /// panels or a program that only listens to the person's keyboard.
+    keys_shared: bool,
+    /// A button it holds was pressed the person's way, so it is let go there.
+    held_shared: bool,
 }
 
-/// Whether an input can be given on the agent's seat.
+/// How an input was given.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reach {
+    /// On the agent's own seat.
     Done,
+    /// On the person's: for Tileception's own panels and key bindings, and
+    /// programs that only listen to one seat. The person's pointer is put
+    /// back after a click.
+    Shared,
     /// Not given, and why.
     Not(String),
 }
@@ -73,6 +83,8 @@ impl Tileception {
                 focus: None,
                 badge: smithay::backend::renderer::element::Id::new(),
                 late: !self.config.file.computer.seat,
+                keys_shared: false,
+                held_shared: false,
             });
         }
         self.computer.seat.as_mut().expect("made above")
@@ -142,7 +154,8 @@ impl Tileception {
         })
     }
 
-    /// Gives one input on the agent's seat.
+    /// Gives one input: on the agent's own seat where it can, otherwise the
+    /// person's way, as if the person did it.
     pub(crate) fn computer_input(&mut self, input: &Inject) -> Reach {
         let time = (self.now() * 1000.0) as u32;
         match input {
@@ -154,18 +167,36 @@ impl Tileception {
                 if let Some((x_pos, y_pos)) = position {
                     self.computer_motion((*x_pos, *y_pos).into(), time);
                 }
+                let pos = self.computer_seat().pointer;
+                if self.shared_at(pos) {
+                    self.computer_seat().keys_shared = true;
+                    let click = Inject::Click { position: Some((pos.x, pos.y)), button: *button };
+                    return self.as_person(&[click], true);
+                }
+                self.computer_seat().keys_shared = false;
                 if let Reach::Not(why) = self.computer_button(*button, true, time) {
                     return Reach::Not(why);
                 }
                 self.computer_button(*button, false, time + 1)
             }
-            Inject::Button { button, pressed } => self.computer_button(*button, *pressed, time),
+            Inject::Button { button, pressed } => {
+                let pos = self.computer_seat().pointer;
+                let shared = if *pressed { self.shared_at(pos) } else { self.computer_seat().held_shared };
+                if *pressed {
+                    self.computer_seat().held_shared = shared;
+                    self.computer_seat().keys_shared = shared;
+                }
+                if !shared {
+                    return self.computer_button(*button, *pressed, time);
+                }
+                let press = Inject::Button { button: *button, pressed: *pressed };
+                // Held, the person's pointer follows the drag; let go, it goes back.
+                self.as_person(&[Inject::Pointer(pos.x, pos.y), press], !*pressed)
+            }
             Inject::Scroll(notches) => {
                 let pos = self.computer_seat().pointer;
-                if let Some((surface, _)) = self.surface_under(pos)
-                    && let Some(why) = self.computer_cannot_reach(&surface)
-                {
-                    return Reach::Not(why);
+                if self.shared_at(pos) {
+                    return self.as_person(&[Inject::Pointer(pos.x, pos.y), Inject::Scroll(*notches)], true);
                 }
                 let Some(pointer) = self.computer_seat().seat.get_pointer() else {
                     return Reach::Not("no pointer".into());
@@ -179,6 +210,13 @@ impl Tileception {
                 Reach::Done
             }
             Inject::Key { combo, .. } => {
+                let (tileceptions, ends_session) = self.combo_meaning(combo);
+                if ends_session {
+                    return Reach::Not(format!("{combo} would end the person's session"));
+                }
+                if tileceptions || self.keys_shared() {
+                    return self.as_person(std::slice::from_ref(input), false);
+                }
                 let Some(keys) = crate::inject::Keys::new(&self.config.file.keyboard) else {
                     return Reach::Not("no keymap".into());
                 };
@@ -188,6 +226,9 @@ impl Tileception {
                 }
             }
             Inject::Type(text) => {
+                if self.keys_shared() {
+                    return self.as_person(std::slice::from_ref(input), false);
+                }
                 let Some(keys) = crate::inject::Keys::new(&self.config.file.keyboard) else {
                     return Reach::Not("no keymap".into());
                 };
@@ -198,6 +239,75 @@ impl Tileception {
             }
             _ => Reach::Not("the agent's seat does not do that".into()),
         }
+    }
+
+    /// Whether a click at `pos` goes the person's way: onto Tileception's
+    /// own panels and bar, or a program that does not take the agent's seat.
+    fn shared_at(&self, pos: Point<f64, Logical>) -> bool {
+        let point = tileception_core::Point::new(pos.x, pos.y);
+        if self.panel_has_keys()
+            || self.shell_pointer_target(point).is_some()
+            || self.bar_takes(point)
+            || self.notifications_contain(point)
+            || self.doctor_contains(point)
+        {
+            return true;
+        }
+        match self.surface_under(pos) {
+            Some((surface, _)) => self.computer_cannot_reach(&surface).is_some(),
+            // The desktop, with nothing on it.
+            None => true,
+        }
+    }
+
+    /// Whether the agent's keys go the person's way now: a Tileception panel
+    /// has the keyboard, or it last clicked where its own seat cannot go.
+    fn keys_shared(&mut self) -> bool {
+        self.panel_has_keys() || self.computer_seat().keys_shared
+    }
+
+    /// Whether a combination is Tileception's (a key binding, or with
+    /// Super), and whether it would end the person's session: logging out,
+    /// restarting Tileception, or switching to another console.
+    fn combo_meaning(&self, combo: &str) -> (bool, bool) {
+        let mut held = crate::config::Mods::default();
+        let mut parts: Vec<&str> = combo.split('+').map(str::trim).collect();
+        let key = parts.pop().unwrap_or_default();
+        for part in parts.iter().chain(std::iter::once(&key)) {
+            match part.to_ascii_lowercase().as_str() {
+                "super" | "logo" | "win" | "super_l" | "super_r" => held.logo = true,
+                "ctrl" | "control" => held.ctrl = true,
+                "alt" => held.alt = true,
+                "shift" => held.shift = true,
+                _ => {}
+            }
+        }
+        let sym = crate::inject::keysym(key).raw();
+        let bound = self.config.lookup(held, sym).map(<[_]>::to_vec).unwrap_or_default();
+        let builtin = crate::input::builtin(held, sym, sym, self.world.in_overview());
+        let ends = bound.iter().chain(builtin.iter()).any(|command| {
+            matches!(
+                command,
+                crate::commands::Command::Action(
+                    crate::input::Action::Quit | crate::input::Action::Restart | crate::input::Action::Vt(_)
+                )
+            )
+        });
+        (held.logo || !bound.is_empty() || builtin.is_some(), ends)
+    }
+
+    /// Gives inputs on the person's seat, putting their pointer back after.
+    fn as_person(&mut self, inputs: &[Inject], put_back: bool) -> Reach {
+        let before = self.pointer;
+        for input in inputs {
+            if let Err(error) = self.pretend(input.clone()) {
+                return Reach::Not(error);
+            }
+        }
+        if put_back && self.pointer != before {
+            let _ = self.pretend(Inject::Pointer(before.x, before.y));
+        }
+        Reach::Shared
     }
 
     fn computer_motion(&mut self, pos: Point<f64, Logical>, time: u32) {
@@ -236,6 +346,19 @@ impl Tileception {
         pointer.button(self, &ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time });
         pointer.frame(self);
         Reach::Done
+    }
+
+    /// Points the agent's keys at a window it waited for: its own seat's
+    /// keyboard when the program takes it, the person's way otherwise.
+    pub(crate) fn computer_take(&mut self, window: WindowId) {
+        use smithay::wayland::seat::WaylandFocus as _;
+        let surface =
+            self.windows.get(&window).and_then(|placed| placed.wl_surface().map(|surface| surface.into_owned()));
+        let reachable = surface.is_some_and(|surface| self.computer_cannot_reach(&surface).is_none());
+        self.computer_seat().keys_shared = !reachable;
+        if reachable {
+            self.computer_focus_window(window);
+        }
     }
 
     /// Gives the agent's keyboard to `window`.

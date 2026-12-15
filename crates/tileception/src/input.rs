@@ -1843,7 +1843,7 @@ impl AxisInput {
 }
 
 /// Keys that work whatever the config says.
-fn builtin(held: Mods, sym: u32, raw: u32, in_overview: bool) -> Option<Command> {
+pub(crate) fn builtin(held: Mods, sym: u32, raw: u32, in_overview: bool) -> Option<Command> {
     let plain = held == Mods::default();
     if in_overview && plain && sym == keysyms::KEY_Escape {
         return Some(Command::Action(Action::ExitOverview));

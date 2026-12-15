@@ -220,12 +220,12 @@ resolution). Point it at an instance with
   "env": { "TILECEPTION_SOCKET": "/run/user/1000/tileception-wayland-1.sock" } }
 ```
 
-Actions go to the agent's own seat ([Configuration](configuration.md#computer-use)).
-In a headless or nested instance nobody is asked first, and a program that
-does not take the agent's seat gets pretend input on the person's seat
-instead, as from `click` and `type`. Start the instance with
-`TILECEPTION_COMPUTER_ASK=1` to try a real session's behaviour: the
-notification asking first, and such programs out of reach. The server asks
+Actions go to the agent's own seat, or the person's for Tileception's own
+panels, key bindings and programs that bind one seat only
+([Configuration](configuration.md#computer-use)); `shared` in the reply
+counts those. In a headless or nested instance nobody is asked first. Start
+the instance with `TILECEPTION_COMPUTER_ASK=1` to try a real session's
+behaviour, with the notification asking first. The server asks
 the compositor through
 `tileception msg computer observe [JSON]` and `computer act JSON`, which can be
 tried directly:

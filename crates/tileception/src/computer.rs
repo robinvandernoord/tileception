@@ -307,6 +307,8 @@ struct Run {
     unsettled: usize,
     /// How long each step waited for the screen, in milliseconds.
     waited: Vec<u64>,
+    /// Inputs given the person's way.
+    shared: usize,
     windows: BTreeSet<u64>,
     /// The windows the step being waited for concerns: where the agent
     /// types, what is under its pointer, and where the person's input went.
@@ -416,8 +418,9 @@ impl Tileception {
         use crate::commands::Command;
         let notification = self.notify_locally_with(
             "An agent wants to use your computer",
-            "It will see your screen and use a pointer and keyboard of its own in your windows, \
-             next to yours, until you log out or run `tileception msg computer stop`.",
+            "It will see your screen and can click and type anywhere: in your windows with a pointer \
+             and keyboard of its own, and with yours in Tileception's own panels, its shortcuts and \
+             programs that only listen to yours. Until you log out or run `tileception msg computer stop`.",
             tileception_notify::Urgency::Critical,
             vec![
                 ("Allow", Some(Command::Computer(ComputerCommand::Consent(true)))),
@@ -465,6 +468,7 @@ impl Tileception {
                     earliest: started,
                     unsettled: 0,
                     waited: Vec::new(),
+                    shared: 0,
                     windows: self.window_ids(),
                     watch: BTreeSet::new(),
                     current: None,
@@ -519,7 +523,13 @@ impl Tileception {
 
     /// Does the next step, or observes once there is none.
     fn computer_next(&mut self) {
+        let locked = self.is_locked();
         let Some(run) = self.computer.run.as_mut() else { return };
+        // Nothing goes on once the screen locks: the lock screen is the person's.
+        if locked && !run.steps.is_empty() {
+            run.stopped = Some("the screen locked".into());
+            run.steps.clear();
+        }
         let Some(step) = run.steps.pop_front() else {
             let run = self.computer.run.take().expect("checked above");
             let mut report = json!({ "ran": run.done, "of": run.total, "waited_ms": run.waited });
@@ -528,6 +538,9 @@ impl Tileception {
             }
             if run.unsettled > 0 {
                 report["unsettled"] = run.unsettled.into();
+            }
+            if run.shared > 0 {
+                report["shared"] = run.shared.into();
             }
             if let Some(answer) = self.observe(run.request, &run.look, report) {
                 self.reply_later(run.request, answer);
@@ -546,6 +559,12 @@ impl Tileception {
             let reached = self.computer_input(&input);
             let failed = match reached {
                 crate::computer_seat::Reach::Done => None,
+                crate::computer_seat::Reach::Shared => {
+                    if let Some(run) = self.computer.run.as_mut() {
+                        run.shared += 1;
+                    }
+                    None
+                }
                 // Headless or nested, nobody else uses the person's seat.
                 crate::computer_seat::Reach::Not(_) if pretend => self.inject(input).err(),
                 crate::computer_seat::Reach::Not(why) => Some(why),
@@ -594,22 +613,25 @@ impl Tileception {
             self.computer.run = None;
             return true;
         }
-        let Some(run) = self.computer.run.as_mut() else { return true };
-        if let Some((found, window, timeout)) = wanted {
-            if found.is_none() && now.duration_since(run.acted) < Duration::from_millis(timeout) {
-                return false;
-            }
-            if found.is_none() {
+        if let Some((found, window, timeout)) = &wanted {
+            let Some(run) = self.computer.run.as_mut() else { return true };
+            let Some(found) = *found else {
+                if now.duration_since(run.acted) < Duration::from_millis(*timeout) {
+                    return false;
+                }
                 run.stopped = Some(format!("no window matching {window:?} opened within {timeout} ms"));
                 run.steps.clear();
                 run.current = None;
                 self.computer_next();
                 return true;
-            }
-            if let Some(found) = found {
-                run.watch.insert(found);
+            };
+            run.watch.insert(found);
+            // What it waited for is where it works next.
+            if self.computer_focus() != Some(found) {
+                self.computer_take(found);
             }
         }
+        let Some(run) = self.computer.run.as_mut() else { return true };
         let quiet = now.duration_since(changed.max(run.acted)) >= QUIET && !animating;
         // A wait counts from when what it waits for appeared.
         let capped = now.duration_since(run.acted)
