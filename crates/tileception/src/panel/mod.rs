@@ -1417,7 +1417,7 @@ impl Tileception {
         for (row, row_layout) in &laid.rows {
             self.panel_draw_row(painter, row, row_layout, pointer, focus, popover);
         }
-        for list in &laid.lists {
+        for list in laid.lists.iter().filter(|list| list.visible < list.total) {
             // Where the rows shown are in the whole group.
             let track = Rect::new(list.rect.right() + 4.0, list.rect.y + 4.0, 3.0, (list.rect.h - 8.0).max(8.0));
             let share = list.visible as f64 / list.total as f64;

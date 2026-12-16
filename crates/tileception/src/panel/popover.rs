@@ -6,6 +6,8 @@
 //! runs the chosen one (or the main one before any is chosen), Space runs
 //! the chosen one and Escape closes it.
 
+use std::collections::BTreeMap;
+
 use smithay::input::keyboard::keysyms;
 use tileception_core::{Point, Rect};
 
@@ -36,43 +38,82 @@ pub(crate) struct ChipPopover {
     pub(crate) zoom: Zoom,
     key: Option<BlockKey>,
     focus: Focus,
-    /// The list's chosen row, by its place in the whole list; it stays
-    /// lit while Tab is on a button.
-    selected: usize,
+    /// The list chosen from last; its chosen row stays lit while Tab is on
+    /// a button.
+    list: Option<ListId>,
+    /// Each list's chosen row, by its place in the whole list.
+    selected: BTreeMap<ListId, usize>,
     /// Dead keys typed into a field, as every field composes them.
     compose: Option<smithay::input::keyboard::xkb::compose::State>,
     /// The field pressed, where a drag selects until the button comes up.
     field_drag: Option<(BlockKey, String)>,
 }
 
-#[derive(Default, Clone, Copy, PartialEq)]
+#[derive(Default, Clone, PartialEq)]
 enum Focus {
     /// Nothing chosen: Enter runs the main control.
     #[default]
     Default,
-    Control(usize),
-    /// A row of the popover's list, by its place in the whole list.
-    List(usize),
+    /// A control, by what it is: the ones around it come and go as the
+    /// block changes.
+    Control(Identity),
+    /// The chosen row of the list chosen from last.
+    List,
     /// The chosen control went away; the next key chooses again.
     Unselected,
 }
 
-/// The popover's list as laid out: whose, which group, where its window
+/// What tells a list from the others of its popover: its title, and how
+/// many lists before it have the same one.
+type ListId = (String, usize);
+
+/// One of the popover's lists as laid out: whose, which group, where its window
 /// is in the whole list, and the rows shown with their places.
 struct ListAt {
     key: BlockKey,
-    title: String,
+    which: ListId,
     first: usize,
     visible: usize,
     total: usize,
     rows: Vec<(super::block::Row, Rect)>,
 }
 
-/// A control the keyboard can reach: where it is, what it does and
-/// whether it is the block's main one.
+/// What tells a control from the others of its popover.
+#[derive(Debug, Clone, PartialEq)]
+struct Identity {
+    /// Its part of the block, with the `id` (or title) it has there.
+    place: String,
+    /// How many controls before it have the same place.
+    nth: usize,
+    action: ActionKind,
+    /// Its place alone says which it is, whatever it does now: a month's
+    /// arrow, whose action follows the month, or the switch of a row with an
+    /// `id`. Other controls in the same place can be different ones.
+    lasting: bool,
+}
+
+impl Identity {
+    /// Where this control is among `now`, the popover's controls after a
+    /// change: the same one, else a lasting one in its place, else one that
+    /// does the same. Never one that does something else.
+    fn find(&self, now: &[&Identity]) -> Option<usize> {
+        let alone = || {
+            let mut there = now.iter().enumerate().filter(|(_, other)| other.place == self.place);
+            there.next().filter(|_| self.nth == 0 && there.next().is_none()).map(|(index, _)| index)
+        };
+        now.iter()
+            .position(|other| *other == self)
+            .or_else(|| now.iter().position(|other| other.place == self.place && other.action == self.action))
+            .or_else(|| self.lasting.then(alone).flatten())
+            .or_else(|| now.iter().position(|other| other.action == self.action))
+    }
+}
+
+/// A control the keyboard can reach: where it is, what it is and whether
+/// it is the block's main one.
 struct Control {
     rect: Rect,
-    action: ActionKind,
+    identity: Identity,
     primary: bool,
     /// One of a row of buttons sharing the width.
     in_row: bool,
@@ -147,11 +188,12 @@ impl Tileception {
         popover.key = Some(key);
         popover.focus = Focus::Default;
         popover.zoom.set(true, duration);
-        // A list starts with its first row chosen, from its top.
-        if let Some(list) = self.popover_list() {
-            self.panel.blocks.entry(list.key.clone()).or_default().scrolled.insert(list.title, 0);
-            self.panel.popover.focus = Focus::List(0);
-            self.panel.popover.selected = 0;
+        popover.list = None;
+        popover.selected.clear();
+        // Lists start with their first row chosen, from their top; the
+        // first list has the keyboard.
+        for list in self.popover_lists().iter().rev() {
+            self.choose_row(list, 0);
         }
         // A field in it takes the keyboard from the window.
         self.force_keyboard_focus_sync();
@@ -187,20 +229,35 @@ impl Tileception {
             tracing::debug!("closed a popover: its chip or block went away");
         }
         match self.panel.popover.focus {
-            Focus::Control(index) if index >= self.popover_controls().len() => {
-                self.panel.popover.focus = Focus::Unselected;
-            }
-            Focus::List(index) => {
-                // The list may have shrunk, or gone for a prompt.
-                self.panel.popover.focus = match self.popover_list() {
-                    Some(list) => Focus::List(index.min(list.total.saturating_sub(1))),
-                    None => Focus::Default,
+            // A field that appears takes the keyboard.
+            Focus::Control(_) if self.popover_field().is_some() => self.rest_popover_focus(),
+            Focus::Control(_) => {
+                // What it is now, or nothing: never what took its place.
+                let mut controls = self.popover_controls();
+                self.panel.popover.focus = match self.chosen_control(&controls) {
+                    Some(index) => Focus::Control(controls.swap_remove(index).identity),
+                    None => Focus::Unselected,
                 };
             }
-            // A field that appears takes the keyboard.
-            Focus::Control(_) if self.popover_field().is_some() => self.panel.popover.focus = Focus::Default,
+            // A list that made way for a field comes back after it.
+            Focus::List if self.popover_field().is_none() && self.popover_lists().is_empty() => {
+                self.panel.popover.focus = Focus::Default;
+            }
             _ => {}
         }
+    }
+
+    /// Where the keyboard goes once a field that has it is gone: back to
+    /// the row chosen in the list, if there was one.
+    fn rest_popover_focus(&mut self) {
+        let popover = &mut self.panel.popover;
+        popover.focus = if popover.list.is_some() { Focus::List } else { Focus::Default };
+    }
+
+    /// Which of `controls` is the one chosen with the keyboard.
+    fn chosen_control(&self, controls: &[Control]) -> Option<usize> {
+        let Focus::Control(chosen) = &self.panel.popover.focus else { return None };
+        chosen.find(&controls.iter().map(|control| &control.identity).collect::<Vec<_>>())
     }
 
     /// Where the open popover's chip is.
@@ -244,8 +301,6 @@ impl Tileception {
             laid = self.popover_block_layout(key, &block, card);
             clip(&mut laid, bottom);
         }
-        // A list that shows all its rows is no list to scroll.
-        laid.lists.retain(|list| list.visible < list.total);
         Some((card, PanelLayout { rect: laid.rect, blocks: vec![laid] }))
     }
 
@@ -417,19 +472,37 @@ impl Tileception {
         }
     }
 
-    /// The popover's first scrolling list, as laid out now.
-    fn popover_list(&self) -> Option<ListAt> {
-        let (_, layout) = self.chip_popover_layout()?;
-        let laid = layout.blocks.first()?;
-        let list = laid.lists.first()?;
-        Some(ListAt {
+    /// The popover's lists, as laid out now. They are chosen from the same
+    /// way when all their rows show and there is nothing to scroll.
+    fn popover_lists(&self) -> Vec<ListAt> {
+        let Some((_, layout)) = self.chip_popover_layout() else { return Vec::new() };
+        let Some(laid) = layout.blocks.first() else { return Vec::new() };
+        let ids = list_ids(laid.lists.iter().map(|list| list.title.as_str()));
+        let lists = laid.lists.iter().zip(ids).map(|(list, which)| ListAt {
             key: laid.key.clone(),
-            title: list.title.clone(),
+            which,
             first: list.first,
             visible: list.visible,
             total: list.total,
             rows: laid.rows[list.rows.clone()].iter().map(|(row, row_layout)| (row.clone(), row_layout.rect)).collect(),
-        })
+        });
+        lists.collect()
+    }
+
+    /// Gives the keyboard to a row of a list, scrolling it into view.
+    fn choose_row(&mut self, list: &ListAt, row: usize) {
+        let first = if row < list.first {
+            row
+        } else if row >= list.first + list.visible {
+            row + 1 - list.visible
+        } else {
+            list.first
+        };
+        self.panel.blocks.entry(list.key.clone()).or_default().scrolled.insert(list.which.0.clone(), first);
+        let popover = &mut self.panel.popover;
+        popover.selected.insert(list.which.clone(), row);
+        popover.list = Some(list.which.clone());
+        popover.focus = Focus::List;
     }
 
     pub(crate) fn chip_popover_contains(&self, point: Point) -> bool {
@@ -445,52 +518,93 @@ impl Tileception {
     /// buttons, card buttons, month arrows, button rows, row actions, buttons
     /// and switches, and footer actions.
     fn popover_controls(&self) -> Vec<Control> {
+        fn name<'a>(key: &'a str, title: &'a str) -> &'a str {
+            if key.is_empty() { title } else { key }
+        }
         let Some((_, layout)) = self.chip_popover_layout() else { return Vec::new() };
         let mut controls = Vec::new();
         for laid in &layout.blocks {
             let Some(block) = self.block(&laid.key) else { continue };
             let in_rows: Vec<Rect> = laid.button_rows.iter().flat_map(|(_, rects)| rects.iter().copied()).collect();
-            let mut push = |rect: Rect, enabled: bool, action: &Option<ActionKind>, primary: bool| {
+            let mut add = |place: String,
+                           rect: Rect,
+                           enabled: bool,
+                           action: &Option<ActionKind>,
+                           primary: bool,
+                           lasting: bool| {
                 if let (true, Some(action)) = (enabled, action) {
-                    controls.push(Control { rect, action: action.clone(), primary, in_row: in_rows.contains(&rect) });
+                    let nth = controls.iter().filter(|control: &&Control| control.identity.place == place).count();
+                    let identity = Identity { place, nth, action: action.clone(), lasting };
+                    controls.push(Control { rect, identity, primary, in_row: in_rows.contains(&rect) });
                 }
             };
             for (button, rect) in block.buttons.iter().zip(&laid.header_buttons) {
-                push(*rect, button.enabled, &button.action, button.primary);
+                add(format!("header {}", button.title), *rect, button.enabled, &button.action, button.primary, false);
             }
             if block.notice.is_some() {
                 continue;
             }
             for (card, card_layout) in &laid.cards {
                 for (button, rect) in card.buttons.iter().zip(&card_layout.buttons) {
-                    push(*rect, card.enabled && button.enabled, &button.action, button.primary);
+                    let place = format!("card {} {}", name(&card.key, &card.title), button.title);
+                    add(place, *rect, card.enabled && button.enabled, &button.action, button.primary, false);
                 }
             }
             for (month, month_layout) in &laid.months {
-                push(month_layout.previous, true, &month.previous, false);
-                push(month_layout.next, true, &month.next, false);
+                add(format!("previous {}", month.key), month_layout.previous, true, &month.previous, false, true);
+                add(format!("next {}", month.key), month_layout.next, true, &month.next, false, true);
             }
             let listed: Vec<usize> = laid.lists.iter().flat_map(|list| list.rows.clone()).collect();
             for (buttons, rects) in &laid.button_rows {
                 for (action, rect) in buttons.buttons.iter().zip(rects) {
-                    push(*rect, action.enabled, &action.action, action.primary);
+                    add(
+                        format!("button {}", action.title),
+                        *rect,
+                        action.enabled,
+                        &action.action,
+                        action.primary,
+                        false,
+                    );
                 }
             }
             for (index, (row, row_layout)) in laid.rows.iter().enumerate() {
+                let row_name = name(&row.key, &row.title);
                 // A list's rows are chosen with the arrows, as one stop.
                 if !listed.contains(&index) {
-                    push(row_layout.rect, row.enabled, &row.action, false);
+                    add(
+                        format!("row {row_name}"),
+                        row_layout.rect,
+                        row.enabled,
+                        &row.action,
+                        false,
+                        !row.key.is_empty(),
+                    );
                 }
                 for (button, rect) in row.buttons.iter().zip(&row_layout.buttons) {
-                    push(*rect, row.enabled && button.enabled, &button.action, button.primary);
+                    let place = format!("row {row_name} button {}", button.title);
+                    add(place, *rect, row.enabled && button.enabled, &button.action, button.primary, false);
                 }
                 if let (Some(rect), Some(switch)) = (row_layout.switch, &row.switch) {
-                    push(rect, row.enabled, &switch.action, false);
+                    add(
+                        format!("row {row_name} switch"),
+                        rect,
+                        row.enabled,
+                        &switch.action,
+                        false,
+                        !row.key.is_empty(),
+                    );
                 }
             }
             if let (Some((_, rects)), Some(footer)) = (&laid.footer, &block.footer) {
                 for (action, rect) in footer.actions.iter().zip(rects) {
-                    push(*rect, action.enabled, &action.action, action.primary);
+                    add(
+                        format!("footer {}", action.title),
+                        *rect,
+                        action.enabled,
+                        &action.action,
+                        action.primary,
+                        false,
+                    );
                 }
             }
         }
@@ -516,10 +630,7 @@ impl Tileception {
             return true;
         }
         let controls = self.popover_controls();
-        let focus = match self.panel.popover.focus {
-            Focus::Control(index) if index < controls.len() => Some(index),
-            _ => None,
-        };
+        let focus = self.chosen_control(&controls);
         // Enter's control before any is chosen: the main one, else the
         // first of a row of buttons.
         let primary = controls
@@ -533,13 +644,14 @@ impl Tileception {
                 self.close_chip_popover();
             }
             keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space => {
-                let chosen = match (sym, self.panel.popover.focus) {
+                let chosen = match (sym, &self.panel.popover.focus) {
                     (keysyms::KEY_space, _) => focus,
-                    (_, Focus::Default) => primary,
+                    // A list that is gone leaves it to the main one, too.
+                    (_, Focus::Default | Focus::List) => primary,
                     _ => focus,
                 };
                 if let Some(control) = chosen.and_then(|index| controls.get(index)) {
-                    let action = control.action.clone();
+                    let action = control.identity.action.clone();
                     if !matches!(action, ActionKind::Tool { .. } | ActionKind::Copy { .. }) {
                         self.close_chip_popover();
                     }
@@ -562,7 +674,7 @@ impl Tileception {
                     Some(index) if backward => (index + count - 1) % count,
                     Some(index) => (index + 1) % count,
                 };
-                self.panel.popover.focus = Focus::Control(index);
+                self.panel.popover.focus = Focus::Control(controls[index].identity.clone());
             }
             _ => return false,
         }
@@ -570,13 +682,19 @@ impl Tileception {
         true
     }
 
-    /// Keys for the popover's list, while a row of it is chosen or when
+    /// Keys for the popover's lists, while a row of one is chosen or when
     /// one comes back to it: the arrows, Page Up and Down, Home and End
     /// move through the whole list, Enter runs the row (or its first
-    /// button), and Tab leaves for the other controls and comes back after
-    /// the last. Returns whether the key was the list's.
+    /// button), and Tab goes to the next list, then the other controls, and
+    /// comes back after the last. Returns whether the key was a list's.
     fn popover_list_key(&mut self, key: &BlockKey, sym: u32, mods: Mods) -> bool {
-        let Some(list) = self.popover_list() else { return false };
+        let lists = self.popover_lists();
+        let current = self.panel.popover.list.as_ref();
+        let current = lists.iter().position(|list| Some(&list.which) == current).unwrap_or(0);
+        let Some(list) = lists.get(current) else { return false };
+        let chosen_row = |popover: &ChipPopover, list: &ListAt| {
+            popover.selected.get(&list.which).copied().unwrap_or(0).min(list.total.saturating_sub(1))
+        };
         let moves = matches!(
             sym,
             keysyms::KEY_Up
@@ -588,18 +706,29 @@ impl Tileception {
         );
         let tab = matches!(sym, keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab);
         let back = sym == keysyms::KEY_ISO_Left_Tab || mods.shift;
-        let controls = self.popover_controls().len();
-        let index = match self.panel.popover.focus {
-            Focus::List(index) => index,
-            // Back to the list from a button, where the arrows move.
-            Focus::Control(_) if moves => self.panel.popover.selected,
-            // Past the last control, or before the first, is the list.
-            Focus::Control(control) if tab && ((!back && control + 1 >= controls) || (back && control == 0)) => {
-                self.panel.popover.focus = Focus::List(self.panel.popover.selected);
+        let controls = self.popover_controls();
+        let chosen = self.chosen_control(&controls);
+        match self.panel.popover.focus {
+            Focus::List => {}
+            // Back to the list from a button, where the arrows move, or to
+            // one that came after the popover opened.
+            _ if moves => {}
+            // Past the last control, or before the first, is a list.
+            Focus::Control(_)
+                if tab
+                    && chosen
+                        .is_some_and(|control| if back { control == 0 } else { control + 1 >= controls.len() }) =>
+            {
+                let next = if back { lists.last() } else { lists.first() };
+                if let Some(next) = next {
+                    let row = chosen_row(&self.panel.popover, next);
+                    self.choose_row(next, row);
+                }
                 return true;
             }
             _ => return false,
-        };
+        }
+        let index = chosen_row(&self.panel.popover, list);
         let last = list.total.saturating_sub(1);
         let chosen = match sym {
             keysyms::KEY_Up => index.saturating_sub(1),
@@ -609,11 +738,20 @@ impl Tileception {
             keysyms::KEY_Home => 0,
             keysyms::KEY_End => last,
             keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab => {
-                self.panel.popover.focus = match (controls, back) {
-                    (0, _) => Focus::List(index),
-                    (count, true) => Focus::Control(count - 1),
-                    (_, false) => Focus::Control(0),
-                };
+                // The list beside it, else the controls, else round again.
+                let beside = if back { current.checked_sub(1) } else { Some(current + 1) };
+                let control = if back { controls.last() } else { controls.first() };
+                let round = if back { lists.last() } else { lists.first() };
+                let beside = beside.and_then(|beside| lists.get(beside));
+                match (beside, control) {
+                    (None, Some(control)) => self.panel.popover.focus = Focus::Control(control.identity.clone()),
+                    (beside, _) => {
+                        if let Some(next) = beside.or(round) {
+                            let row = chosen_row(&self.panel.popover, next);
+                            self.choose_row(next, row);
+                        }
+                    }
+                }
                 return true;
             }
             keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
@@ -635,17 +773,7 @@ impl Tileception {
             }
             _ => return moves,
         };
-        self.panel.popover.selected = chosen;
-        // Keep the chosen row in view.
-        let first = if chosen < list.first {
-            chosen
-        } else if chosen >= list.first + list.visible {
-            chosen + 1 - list.visible
-        } else {
-            list.first
-        };
-        self.panel.blocks.entry(list.key.clone()).or_default().scrolled.insert(list.title.clone(), first);
-        self.panel.popover.focus = Focus::List(chosen);
+        self.choose_row(list, chosen);
         true
     }
 
@@ -816,7 +944,7 @@ impl Tileception {
     /// Returns whether a field took it.
     fn popover_field_key(&mut self, sym: u32, mods: Mods) -> bool {
         let Some((key, field)) = self.popover_field() else { return false };
-        self.panel.popover.focus = Focus::Default;
+        self.rest_popover_focus();
         match sym {
             keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab => true,
             keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
@@ -850,15 +978,22 @@ impl Tileception {
         let Some((card, layout)) = self.chip_popover_layout() else { return };
         let Some(anchor) = self.panel.popover.key.as_ref().and_then(|key| self.popover_anchor(key)) else { return };
         let focus = match self.panel.popover.focus {
-            _ if self.popover_field().is_some() => None,
-            Focus::Control(index) => self.popover_controls().get(index).map(|control| control.rect),
+            Focus::Control(_) if self.popover_field().is_none() => {
+                let controls = self.popover_controls();
+                self.chosen_control(&controls).map(|index| controls[index].rect)
+            }
             _ => None,
         };
-        // The list's chosen row stays lit, wherever Tab is.
+        // The chosen row of the list chosen from last stays lit, wherever
+        // Tab is.
         let mut layout = layout;
+        let popover = &self.panel.popover;
         for laid in &mut layout.blocks {
-            let Some(list) = laid.lists.first() else { continue };
-            let shown = self.panel.popover.selected.checked_sub(list.first).filter(|shown| *shown < list.rows.len());
+            let ids = list_ids(laid.lists.iter().map(|list| list.title.as_str()));
+            let current = ids.iter().position(|which| Some(which) == popover.list.as_ref()).unwrap_or(0);
+            let (Some(list), Some(which)) = (laid.lists.get(current), ids.get(current)) else { continue };
+            let selected = popover.selected.get(which).copied().unwrap_or(0).min(list.total.saturating_sub(1));
+            let shown = selected.checked_sub(list.first).filter(|shown| *shown < list.rows.len());
             if let Some(row) = shown.and_then(|shown| laid.rows.get_mut(list.rows.start + shown)) {
                 row.1.selected = true;
             }
@@ -879,6 +1014,18 @@ impl Tileception {
         }
         (painter.alpha, painter.offset) = (alpha, offset);
     }
+}
+
+/// What tells the lists with these titles apart.
+fn list_ids<'a>(titles: impl Iterator<Item = &'a str>) -> Vec<ListId> {
+    let mut seen = BTreeMap::new();
+    titles
+        .map(|title| {
+            let nth = seen.entry(title).or_insert(0);
+            *nth += 1;
+            (title.to_string(), *nth - 1)
+        })
+        .collect()
 }
 
 /// Drops items past `bottom`, keeping the footer and shortening scrolling
@@ -971,6 +1118,57 @@ mod tests {
             switch: None,
             footer: Some((Rect::new(10.0, bottom, 280.0, FOOTER), vec![Rect::new(210.0, bottom + 2.0, 72.0, 24.0)])),
         }
+    }
+
+    fn control(place: &str, nth: usize, tool: &str) -> Identity {
+        let action = ActionKind::Tool { name: tool.into(), arguments: serde_json::json!({}) };
+        Identity { place: place.into(), nth, action, lasting: false }
+    }
+
+    #[test]
+    fn the_chosen_control_is_followed_when_others_come_and_go() {
+        let install = control("button Install all", 0, "install");
+        let security = control("button Security only", 0, "security");
+        let restart = control("row restart button Restart", 0, "restart");
+        assert_eq!(security.find(&[&install, &security]), Some(1));
+        // "Restart to finish" appears above the buttons.
+        assert_eq!(security.find(&[&restart, &install, &security]), Some(2));
+        // Gone: nothing is chosen, instead of what is there now.
+        assert_eq!(security.find(&[&restart, &install]), None);
+    }
+
+    #[test]
+    fn a_month_arrow_stays_chosen_as_its_action_follows_the_month() {
+        let arrow = |place, action| Identity { lasting: true, ..control(place, 0, action) };
+        let chosen = arrow("next month", "february");
+        let arrows = |previous, next| [arrow("previous month", previous), arrow("next month", next)];
+        for shown in [arrows("december", "february"), arrows("january", "march"), arrows("february", "april")] {
+            assert_eq!(chosen.find(&[&shown[0], &shown[1]]), Some(1));
+        }
+    }
+
+    #[test]
+    fn controls_alike_are_told_apart() {
+        // Rows without an `id`, each with the same button.
+        let first = control("row  button Open", 0, "open");
+        let second = control("row  button Open", 1, "open");
+        assert_eq!(second.find(&[&first, &second]), Some(1));
+        // One that went away is not mistaken for another in a like place.
+        let (one, two) = (control("row  button Delete", 0, "one"), control("row  button Delete", 1, "two"));
+        assert_eq!(two.find(&[&one]), None);
+        let three = control("row  button Delete", 1, "three");
+        assert_eq!(two.find(&[&one, &three]), None);
+        assert_eq!(one.find(&[&one, &three]), Some(0));
+        // The first went away and the second is now alone in its place.
+        assert_eq!(one.find(&[&control("row  button Delete", 0, "two")]), None);
+        // The second moved up, and is still itself.
+        assert_eq!(two.find(&[&control("row  button Delete", 0, "two"), &three]), Some(0));
+    }
+
+    #[test]
+    fn lists_with_the_same_title_are_told_apart() {
+        let ids = list_ids(["", "Rooms", ""].into_iter());
+        assert_eq!(ids, [(String::new(), 0), ("Rooms".into(), 0), (String::new(), 1)]);
     }
 
     #[test]

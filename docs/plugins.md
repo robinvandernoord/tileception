@@ -634,7 +634,11 @@ the chosen one, or the `primary` one before any is chosen; **Space** runs the
 chosen one. A group with `visible` is one stop: its first row is chosen
 when the popover opens and stays lit; the arrows, **Page Up**, **Page Down**,
 **Home** and **End** move through the whole list, scrolling it, and **Enter**
-runs the row's action (or its first button's). Without a `primary` control,
+runs the row's action (or its first button's). With more than one such group,
+the first has the keyboard and **Tab** goes to the next. When the block changes,
+the chosen control stays chosen while it has the same `action`; a month's
+arrows, and a row with an `id` and its switch, stay chosen when their `action`
+changes too. Without a `primary` control,
 **Enter** runs the first of a row of `buttons`. While a field is shown, it has
 the keyboard.
 
