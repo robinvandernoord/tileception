@@ -433,40 +433,44 @@
                                     </p>
                                     <div
                                       class="cmd-tabs"
-                                      role="tablist"
-                                      aria-label="Install command"
                                       hidden
                                     >
-                                      <button
-                                        type="button"
-                                        class="tab"
-                                        role="tab"
-                                        aria-selected="true"
-                                        aria-controls="install-cmd"
-                                        data-cmd="curl -fsSL https://tileception.space/install | sh"
+                                      <div
+                                        class="tabs"
+                                        role="tablist"
+                                        aria-label="Install command"
                                       >
-                                        Guided
-                                      </button>
-                                      <button
-                                        type="button"
-                                        class="tab"
-                                        role="tab"
-                                        aria-selected="false"
-                                        aria-controls="install-cmd"
-                                        data-cmd="curl -fsSL https://tileception.space/install | sh -s -- --non-interactive --preset recommended"
-                                      >
-                                        Unattended
-                                      </button>
-                                      <button
-                                        type="button"
-                                        class="tab"
-                                        role="tab"
-                                        aria-selected="false"
-                                        aria-controls="install-cmd"
-                                        data-cmd="curl -fsSL https://tileception.space/install | sh -s -- --non-interactive --preset minimal"
-                                      >
-                                        Minimal
-                                      </button>
+                                        <button
+                                          type="button"
+                                          class="tab"
+                                          role="tab"
+                                          aria-selected="true"
+                                          aria-controls="install-cmd"
+                                          data-cmd="curl -fsSL https://tileception.space/install | sh"
+                                        >
+                                          Guided
+                                        </button>
+                                        <button
+                                          type="button"
+                                          class="tab"
+                                          role="tab"
+                                          aria-selected="false"
+                                          aria-controls="install-cmd"
+                                          data-cmd="curl -fsSL https://tileception.space/install | sh -s -- --non-interactive --preset recommended"
+                                        >
+                                          Unattended
+                                        </button>
+                                        <button
+                                          type="button"
+                                          class="tab"
+                                          role="tab"
+                                          aria-selected="false"
+                                          aria-controls="install-cmd"
+                                          data-cmd="curl -fsSL https://tileception.space/install | sh -s -- --non-interactive --preset minimal"
+                                        >
+                                          Minimal
+                                        </button>
+                                      </div>
                                       <a
                                         class="tab-more"
                                         href="https://github.com/robinvandernoord/tileception#install-options"
