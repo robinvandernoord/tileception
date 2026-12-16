@@ -85,6 +85,13 @@ pub enum Item {
     Buttons(Buttons),
 }
 
+impl Item {
+    /// A row's `id`; empty for one without, and for anything else.
+    pub(crate) fn row_key(&self) -> String {
+        if let Self::Row(row) = self { row.key.clone() } else { String::new() }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Space {

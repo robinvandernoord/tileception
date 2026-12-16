@@ -174,9 +174,9 @@ struct BlockState {
     fold: Option<(bool, u32)>,
     view: usize,
     selected: Option<String>,
-    /// Groups folded by hand, by title.
+    /// Groups folded by hand, as [`BlockLayout::group`] names them.
     groups: HashSet<String>,
-    /// The first row a scrolling group shows, by its title.
+    /// The first row a scrolling group shows, by the same name.
     scrolled: HashMap<String, usize>,
 }
 
@@ -232,7 +232,9 @@ struct BlockLayout {
     header_buttons: Vec<Rect>,
     notice: Option<Rect>,
     cards: Vec<(Card, CardLayout)>,
-    headings: Vec<(Rect, String, Option<String>, bool)>,
+    headings: Vec<Heading>,
+    /// The groups laid out so far, by name.
+    groups: Vec<String>,
     rows: Vec<(Row, RowLayout)>,
     levels: Vec<LevelLayout>,
     banners: Vec<(Banner, Rect)>,
@@ -244,13 +246,38 @@ struct BlockLayout {
     meters: Vec<(Meter, Rect)>,
     /// Rows of buttons sharing the width, and each button's place.
     button_rows: Vec<(Buttons, Vec<Rect>)>,
-    /// The scrolling groups: their title, where their rows are, the first
+    /// The scrolling groups: their name, where their rows are, the first
     /// shown, how many show and how many there are.
     lists: Vec<ListLayout>,
     /// The header's switch.
     switch: Option<Rect>,
     /// The footer and a rectangle per action.
     footer: Option<(Rect, Vec<Rect>)>,
+}
+
+impl BlockLayout {
+    /// A name for the next group laid out, which tells it from the others of
+    /// its block: its title, numbered when a group before it has the same.
+    fn group(&mut self, title: &str) -> String {
+        let name = group_name(title, self.groups.iter().map(String::as_str));
+        self.groups.push(name.clone());
+        name
+    }
+}
+
+/// See [`BlockLayout::group`]; `before` has the groups already named.
+fn group_name<'a>(title: &str, before: impl Iterator<Item = &'a str> + Clone) -> String {
+    let numbered = |nth: usize| if nth == 0 { title.to_string() } else { format!("{title}\0{nth}") };
+    (0..).map(numbered).find(|name| !before.clone().any(|other| other == name)).unwrap_or_default()
+}
+
+/// A group's heading, which folds it.
+struct Heading {
+    rect: Rect,
+    group: String,
+    title: String,
+    detail: Option<String>,
+    folded: bool,
 }
 
 /// Where a field's parts go.
@@ -265,11 +292,13 @@ struct FieldLayout {
 
 /// A group that shows some of its rows at a time.
 struct ListLayout {
-    title: String,
+    group: String,
     rect: Rect,
     first: usize,
     visible: usize,
     total: usize,
+    /// The `id` of each row of the whole group, empty for one without.
+    keys: Vec<String>,
     /// Its rows shown, as places in the block's rows.
     rows: std::ops::Range<usize>,
 }
@@ -369,10 +398,10 @@ impl crate::ui::PointerAction for PointerAction {
                 state.panel.reorder = Some(Reorder { plugin: plugin.clone(), origin: point, grab, dragging: false });
             }
             Self::View(key, view) => state.panel.blocks.entry(key.clone()).or_default().view = *view,
-            Self::Group(key, title) => {
+            Self::Group(key, group) => {
                 let groups = &mut state.panel.blocks.entry(key.clone()).or_default().groups;
-                if !groups.remove(title) {
-                    groups.insert(title.clone());
+                if !groups.remove(group) {
+                    groups.insert(group.clone());
                 }
             }
             Self::Select(key, row) => {
@@ -381,6 +410,9 @@ impl crate::ui::PointerAction for PointerAction {
             }
             Self::Act(key, action) => {
                 // Leaving for something else closes a popover, as it does the launcher.
+                if key.popover() {
+                    state.popover_choose_at(point);
+                }
                 if key.popover() && !matches!(action, ActionKind::Tool { .. } | ActionKind::Copy { .. }) {
                     state.close_chip_popover();
                 }
@@ -730,6 +762,7 @@ impl Tileception {
             notice: None,
             cards: Vec::new(),
             headings: Vec::new(),
+            groups: Vec::new(),
             rows: Vec::new(),
             levels: Vec::new(),
             banners: Vec::new(),
@@ -812,24 +845,22 @@ impl Tileception {
         let state = self.panel.blocks.get(key);
         match item {
             Item::Group(group) => {
-                let folded = state.is_some_and(|state| state.groups.contains(&group.title));
+                let name = laid.group(&group.title);
+                let folded = state.is_some_and(|state| state.groups.contains(&name));
+                let heading = |rect| Heading {
+                    rect,
+                    group: name.clone(),
+                    title: group.title.clone(),
+                    detail: group.detail.clone(),
+                    folded,
+                };
                 if !key.popover() {
-                    laid.headings.push((
-                        Rect::new(inner.x + 2.0, *cursor, inner.w - 4.0, HEADING),
-                        group.title.clone(),
-                        group.detail.clone(),
-                        folded,
-                    ));
+                    laid.headings.push(heading(Rect::new(inner.x + 2.0, *cursor, inner.w - 4.0, HEADING)));
                     *cursor += HEADING;
                 } else if !group.title.is_empty() {
                     // A line, then the heading under it, as the calendar's events have.
                     laid.rules.push(Rect::new(inner.x, *cursor, inner.w, 1.0));
-                    laid.headings.push((
-                        Rect::new(inner.x, *cursor + 8.0, inner.w, 20.0),
-                        group.title.clone(),
-                        group.detail.clone(),
-                        folded,
-                    ));
+                    laid.headings.push(heading(Rect::new(inner.x, *cursor + 8.0, inner.w, 20.0)));
                     *cursor += POPOVER_HEADING;
                 }
                 if !folded {
@@ -841,7 +872,7 @@ impl Tileception {
                         Some(visible) => {
                             let visible = visible.min(total);
                             let first = state
-                                .and_then(|state| state.scrolled.get(&group.title).copied())
+                                .and_then(|state| state.scrolled.get(&name).copied())
                                 .unwrap_or(0)
                                 .min(total - visible);
                             let top = *cursor;
@@ -851,11 +882,12 @@ impl Tileception {
                             let rect = Rect::new(inner.x, top, inner.w, *cursor - top);
                             let rows = laid.rows.len().saturating_sub(visible.min(total - first))..laid.rows.len();
                             laid.lists.push(ListLayout {
-                                title: group.title.clone(),
+                                group: name,
                                 rect,
                                 first,
                                 visible,
                                 total,
+                                keys: group.items.iter().map(Item::row_key).collect(),
                                 rows,
                             });
                             if key.popover() && visible < total {
@@ -1116,9 +1148,9 @@ impl Tileception {
                 return Some(PointerTarget::button(rect, PointerAction::Act(key, action)));
             }
         }
-        for (rect, title, _, _) in &laid.headings {
+        for Heading { rect, group, .. } in &laid.headings {
             if rect.contains(point) {
-                return Some(PointerTarget::button(*rect, PointerAction::Group(key, title.clone())));
+                return Some(PointerTarget::button(*rect, PointerAction::Group(key, group.clone())));
             }
         }
         for level in &laid.levels {
@@ -1346,7 +1378,7 @@ impl Tileception {
         for rule in &laid.rules {
             painter.fill(*rule, theme.border, 0.0);
         }
-        for (rect, title, detail, folded) in &laid.headings {
+        for Heading { rect, title, detail, folded, .. } in &laid.headings {
             let size = if popover { 0.7 } else { 0.78 };
             let style = Style::new(theme.font_size * size, theme.muted).bold();
             let (width, _) = painter.text(&title.to_uppercase(), *rect, style);

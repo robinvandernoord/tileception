@@ -40,9 +40,9 @@ pub(crate) struct ChipPopover {
     focus: Focus,
     /// The list chosen from last; its chosen row stays lit while Tab is on
     /// a button.
-    list: Option<ListId>,
-    /// Each list's chosen row, by its place in the whole list.
-    selected: BTreeMap<ListId, usize>,
+    list: Option<String>,
+    /// Each list's chosen row.
+    selected: BTreeMap<String, ChosenRow>,
     /// Dead keys typed into a field, as every field composes them.
     compose: Option<smithay::input::keyboard::xkb::compose::State>,
     /// The field pressed, where a drag selects until the button comes up.
@@ -63,18 +63,40 @@ enum Focus {
     Unselected,
 }
 
-/// What tells a list from the others of its popover: its title, and how
-/// many lists before it have the same one.
-type ListId = (String, usize);
+/// A list's chosen row. One with an `id` is followed by it when the list is
+/// sorted anew, and nothing is chosen once it is gone.
+#[derive(Debug)]
+struct ChosenRow {
+    /// Its place in the whole list, when it was chosen.
+    row: usize,
+    key: String,
+}
+
+impl ChosenRow {
+    /// Where it is in a list whose rows have these `id`s now.
+    fn find(&self, keys: &[String]) -> Option<usize> {
+        match keys.get(self.row) {
+            _ if self.key.is_empty() => Some(self.nearest(keys.len())),
+            Some(key) if *key == self.key => Some(self.row),
+            _ => keys.iter().position(|key| *key == self.key),
+        }
+    }
+
+    /// The place closest to where it was, in a list of `total` rows.
+    fn nearest(&self, total: usize) -> usize {
+        self.row.min(total.saturating_sub(1))
+    }
+}
 
 /// One of the popover's lists as laid out: whose, which group, where its window
 /// is in the whole list, and the rows shown with their places.
 struct ListAt {
     key: BlockKey,
-    which: ListId,
+    group: String,
     first: usize,
     visible: usize,
     total: usize,
+    keys: Vec<String>,
     rows: Vec<(super::block::Row, Rect)>,
 }
 
@@ -240,8 +262,18 @@ impl Tileception {
                 };
             }
             // A list that made way for a field comes back after it.
-            Focus::List if self.popover_field().is_none() && self.popover_lists().is_empty() => {
-                self.panel.popover.focus = Focus::Default;
+            Focus::List if self.popover_field().is_none() => {
+                let lists = self.popover_lists();
+                let popover = &self.panel.popover;
+                let held = lists.iter().find(|list| popover.list.as_ref() == Some(&list.group));
+                let chosen = held.and_then(|list| popover.selected.get(&list.group));
+                match (held, chosen.map(|chosen| (chosen.row, held.and_then(|list| chosen.find(&list.keys))))) {
+                    // Sorted elsewhere: it stays chosen, and in view.
+                    (Some(list), Some((before, Some(row)))) if row != before => self.choose_row(list, row),
+                    (Some(_), _) => {}
+                    // Never another list's row in its place.
+                    (None, _) => self.panel.popover.focus = Focus::Unselected,
+                }
             }
             _ => {}
         }
@@ -289,14 +321,14 @@ impl Tileception {
             .iter()
             .zip(shown)
             .filter(|(list, shown)| list.visible < *shown)
-            .map(|(list, _)| (list.title.clone(), list.visible.max(1)))
+            .map(|(list, _)| (list.group.clone(), list.visible.max(1)))
             .collect();
         if !fewer.is_empty() {
             // Laid out again showing the rows that fit, so the list scrolls
             // as far as its last row.
             let mut block = Block::clone(&block);
             for view in &mut block.views {
-                show_fewer(&mut view.items, &fewer);
+                show_fewer(&mut view.items, &fewer, &mut Vec::new());
             }
             laid = self.popover_block_layout(key, &block, card);
             clip(&mut laid, bottom);
@@ -477,13 +509,13 @@ impl Tileception {
     fn popover_lists(&self) -> Vec<ListAt> {
         let Some((_, layout)) = self.chip_popover_layout() else { return Vec::new() };
         let Some(laid) = layout.blocks.first() else { return Vec::new() };
-        let ids = list_ids(laid.lists.iter().map(|list| list.title.as_str()));
-        let lists = laid.lists.iter().zip(ids).map(|(list, which)| ListAt {
+        let lists = laid.lists.iter().map(|list| ListAt {
             key: laid.key.clone(),
-            which,
+            group: list.group.clone(),
             first: list.first,
             visible: list.visible,
             total: list.total,
+            keys: list.keys.clone(),
             rows: laid.rows[list.rows.clone()].iter().map(|(row, row_layout)| (row.clone(), row_layout.rect)).collect(),
         });
         lists.collect()
@@ -498,11 +530,25 @@ impl Tileception {
         } else {
             list.first
         };
-        self.panel.blocks.entry(list.key.clone()).or_default().scrolled.insert(list.which.0.clone(), first);
+        self.panel.blocks.entry(list.key.clone()).or_default().scrolled.insert(list.group.clone(), first);
         let popover = &mut self.panel.popover;
-        popover.selected.insert(list.which.clone(), row);
-        popover.list = Some(list.which.clone());
+        let key = list.keys.get(row).cloned().unwrap_or_default();
+        popover.selected.insert(list.group.clone(), ChosenRow { row, key });
+        popover.list = Some(list.group.clone());
         popover.focus = Focus::List;
+    }
+
+    /// Chooses the row of a list that was clicked, so the keyboard goes on
+    /// from there.
+    pub(super) fn popover_choose_at(&mut self, point: Point) {
+        let lists = self.popover_lists();
+        let clicked = lists.iter().find_map(|list| {
+            let shown = list.rows.iter().position(|(_, rect)| rect.contains(point))?;
+            Some((list, list.first + shown))
+        });
+        if let Some((list, row)) = clicked {
+            self.choose_row(list, row);
+        }
     }
 
     pub(crate) fn chip_popover_contains(&self, point: Point) -> bool {
@@ -646,8 +692,7 @@ impl Tileception {
             keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space => {
                 let chosen = match (sym, &self.panel.popover.focus) {
                     (keysyms::KEY_space, _) => focus,
-                    // A list that is gone leaves it to the main one, too.
-                    (_, Focus::Default | Focus::List) => primary,
+                    (_, Focus::Default) => primary,
                     _ => focus,
                 };
                 if let Some(control) = chosen.and_then(|index| controls.get(index)) {
@@ -689,11 +734,20 @@ impl Tileception {
     /// comes back after the last. Returns whether the key was a list's.
     fn popover_list_key(&mut self, key: &BlockKey, sym: u32, mods: Mods) -> bool {
         let lists = self.popover_lists();
-        let current = self.panel.popover.list.as_ref();
-        let current = lists.iter().position(|list| Some(&list.which) == current).unwrap_or(0);
-        let Some(list) = lists.get(current) else { return false };
-        let chosen_row = |popover: &ChipPopover, list: &ListAt| {
-            popover.selected.get(&list.which).copied().unwrap_or(0).min(list.total.saturating_sub(1))
+        if lists.is_empty() {
+            return false;
+        }
+        let popover = &self.panel.popover;
+        // None when the list chosen from last is gone.
+        let current = match &popover.list {
+            Some(group) => lists.iter().position(|list| list.group == *group),
+            None => Some(0),
+        };
+        let held = popover.focus == Focus::List && current.is_some();
+        // A list's chosen row, or the one to choose instead of it.
+        let chosen_row = |popover: &ChipPopover, list: &ListAt| match popover.selected.get(&list.group) {
+            Some(chosen) => chosen.find(&list.keys).ok_or(chosen.nearest(list.total)),
+            None => Ok(0),
         };
         let moves = matches!(
             sym,
@@ -708,27 +762,34 @@ impl Tileception {
         let back = sym == keysyms::KEY_ISO_Left_Tab || mods.shift;
         let controls = self.popover_controls();
         let chosen = self.chosen_control(&controls);
-        match self.panel.popover.focus {
-            Focus::List => {}
-            // Back to the list from a button, where the arrows move, or to
-            // one that came after the popover opened.
-            _ if moves => {}
+        // The arrows move in the list from a button, too.
+        if !held && !moves {
             // Past the last control, or before the first, is a list.
-            Focus::Control(_)
-                if tab
-                    && chosen
-                        .is_some_and(|control| if back { control == 0 } else { control + 1 >= controls.len() }) =>
-            {
-                let next = if back { lists.last() } else { lists.first() };
-                if let Some(next) = next {
-                    let row = chosen_row(&self.panel.popover, next);
-                    self.choose_row(next, row);
-                }
+            let leaves = match chosen {
+                Some(control) if back => control == 0,
+                Some(control) => control + 1 >= controls.len(),
+                None => controls.is_empty(),
+            };
+            let next = if back { lists.last() } else { lists.first() };
+            if let Some(next) = next.filter(|_| tab && leaves) {
+                let (Ok(row) | Err(row)) = chosen_row(&self.panel.popover, next);
+                self.choose_row(next, row);
                 return true;
             }
-            _ => return false,
+            return false;
         }
-        let index = chosen_row(&self.panel.popover, list);
+        let Some(list) = lists.get(current.unwrap_or(0)) else { return false };
+        let index = match chosen_row(&self.panel.popover, list) {
+            Ok(index) if current.is_some() => index,
+            // What was chosen is gone: the arrows choose again, and nothing
+            // runs before that.
+            Ok(row) | Err(row) if moves => {
+                self.choose_row(list, row);
+                return true;
+            }
+            Ok(_) | Err(_) if matches!(sym, keysyms::KEY_Return | keysyms::KEY_KP_Enter) => return true,
+            Ok(row) | Err(row) => row,
+        };
         let last = list.total.saturating_sub(1);
         let chosen = match sym {
             keysyms::KEY_Up => index.saturating_sub(1),
@@ -739,7 +800,7 @@ impl Tileception {
             keysyms::KEY_End => last,
             keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab => {
                 // The list beside it, else the controls, else round again.
-                let beside = if back { current.checked_sub(1) } else { Some(current + 1) };
+                let beside = current.and_then(|current| if back { current.checked_sub(1) } else { Some(current + 1) });
                 let control = if back { controls.last() } else { controls.first() };
                 let round = if back { lists.last() } else { lists.first() };
                 let beside = beside.and_then(|beside| lists.get(beside));
@@ -747,7 +808,7 @@ impl Tileception {
                     (None, Some(control)) => self.panel.popover.focus = Focus::Control(control.identity.clone()),
                     (beside, _) => {
                         if let Some(next) = beside.or(round) {
-                            let row = chosen_row(&self.panel.popover, next);
+                            let (Ok(row) | Err(row)) = chosen_row(&self.panel.popover, next);
                             self.choose_row(next, row);
                         }
                     }
@@ -757,6 +818,10 @@ impl Tileception {
             keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
                 let row =
                     index.checked_sub(list.first).and_then(|shown| list.rows.get(shown)).map(|(row, _)| row.clone());
+                if row.is_none() {
+                    // Scrolled out of view: shown before it runs.
+                    self.choose_row(list, index);
+                }
                 let action = row.filter(|row| row.enabled).and_then(|row| {
                     row.action.clone().or_else(|| {
                         row.buttons.iter().find(|button| button.enabled).and_then(|button| button.action.clone())
@@ -797,11 +862,11 @@ impl Tileception {
         }
         let list = layout.blocks.iter().find_map(|laid| {
             let list = laid.lists.iter().find(|list| list.rect.contains(point))?;
-            Some((laid.key.clone(), list.title.clone(), list.first, list.total - list.visible))
+            Some((laid.key.clone(), list.group.clone(), list.first, list.total - list.visible))
         });
-        if let Some((key, title, first, last)) = list {
+        if let Some((key, group, first, last)) = list {
             let first = if down { (first + 1).min(last) } else { first.saturating_sub(1) };
-            self.panel.blocks.entry(key).or_default().scrolled.insert(title, first);
+            self.panel.blocks.entry(key).or_default().scrolled.insert(group, first);
             self.schedule_render();
         }
         true
@@ -989,11 +1054,13 @@ impl Tileception {
         let mut layout = layout;
         let popover = &self.panel.popover;
         for laid in &mut layout.blocks {
-            let ids = list_ids(laid.lists.iter().map(|list| list.title.as_str()));
-            let current = ids.iter().position(|which| Some(which) == popover.list.as_ref()).unwrap_or(0);
-            let (Some(list), Some(which)) = (laid.lists.get(current), ids.get(current)) else { continue };
-            let selected = popover.selected.get(which).copied().unwrap_or(0).min(list.total.saturating_sub(1));
-            let shown = selected.checked_sub(list.first).filter(|shown| *shown < list.rows.len());
+            let list = match &popover.list {
+                Some(group) => laid.lists.iter().find(|list| list.group == *group),
+                None => laid.lists.first(),
+            };
+            let Some(list) = list else { continue };
+            let chosen = popover.selected.get(&list.group).map_or(Some(0), |chosen| chosen.find(&list.keys));
+            let shown = chosen.and_then(|row| row.checked_sub(list.first)).filter(|shown| *shown < list.rows.len());
             if let Some(row) = shown.and_then(|shown| laid.rows.get_mut(list.rows.start + shown)) {
                 row.1.selected = true;
             }
@@ -1014,18 +1081,6 @@ impl Tileception {
         }
         (painter.alpha, painter.offset) = (alpha, offset);
     }
-}
-
-/// What tells the lists with these titles apart.
-fn list_ids<'a>(titles: impl Iterator<Item = &'a str>) -> Vec<ListId> {
-    let mut seen = BTreeMap::new();
-    titles
-        .map(|title| {
-            let nth = seen.entry(title).or_insert(0);
-            *nth += 1;
-            (title.to_string(), *nth - 1)
-        })
-        .collect()
 }
 
 /// Drops items past `bottom`, keeping the footer and shortening scrolling
@@ -1052,7 +1107,7 @@ fn clip(laid: &mut BlockLayout, bottom: f64) {
     });
     laid.rows.retain(|(_, row)| row.rect.bottom() <= limit);
     laid.levels.retain(|level| level.track.bottom() <= limit);
-    laid.headings.retain(|(rect, ..)| rect.bottom() <= limit);
+    laid.headings.retain(|heading| heading.rect.bottom() <= limit);
     laid.banners.retain(|(_, rect)| rect.bottom() <= limit);
     laid.months.retain(|(_, month)| month.rect.bottom() <= limit);
     laid.fields.retain(|(_, field)| field.field.bottom() <= limit);
@@ -1069,16 +1124,19 @@ fn clip(laid: &mut BlockLayout, bottom: f64) {
     laid.rect.h = bottom - laid.rect.y;
 }
 
-/// Makes the scrolling groups named in `fewer` show that many rows.
-fn show_fewer(items: &mut [Item], fewer: &[(String, usize)]) {
+/// Makes the scrolling groups named in `fewer` show that many rows. `named`
+/// has the groups passed so far, named as they are laid out.
+fn show_fewer(items: &mut [Item], fewer: &[(String, usize)], named: &mut Vec<String>) {
     for item in items {
         let Item::Group(group) = item else { continue };
+        let name = super::group_name(&group.title, named.iter().map(String::as_str));
+        named.push(name.clone());
         if group.visible.is_some()
-            && let Some((_, visible)) = fewer.iter().find(|(title, _)| *title == group.title)
+            && let Some((_, visible)) = fewer.iter().find(|(shorter, _)| *shorter == name)
         {
             group.visible = Some(*visible);
         }
-        show_fewer(&mut group.items, fewer);
+        show_fewer(&mut group.items, fewer, named);
     }
 }
 
@@ -1105,6 +1163,7 @@ mod tests {
             notice: None,
             cards: Vec::new(),
             headings: Vec::new(),
+            groups: Vec::new(),
             rows: (0..rows).map(|index| row(36.0 + index as f64 * 40.0)).collect(),
             levels: Vec::new(),
             banners: Vec::new(),
@@ -1166,9 +1225,26 @@ mod tests {
     }
 
     #[test]
-    fn lists_with_the_same_title_are_told_apart() {
-        let ids = list_ids(["", "Rooms", ""].into_iter());
-        assert_eq!(ids, [(String::new(), 0), ("Rooms".into(), 0), (String::new(), 1)]);
+    fn groups_with_the_same_title_are_told_apart() {
+        let mut layout = laid(0);
+        let names = ["", "Rooms", "", ""].map(|title| layout.group(title));
+        assert_eq!((names[0].as_str(), names[1].as_str()), ("", "Rooms"));
+        assert!(names[2] != names[0] && names[3] != names[0] && names[3] != names[2]);
+    }
+
+    #[test]
+    fn a_chosen_row_is_followed_by_its_id() {
+        let keys = |keys: &[&str]| keys.iter().map(|key| (*key).to_string()).collect::<Vec<_>>();
+        let chosen = ChosenRow { row: 1, key: "home".into() };
+        assert_eq!(chosen.find(&keys(&["cafe", "home", "guest"])), Some(1));
+        // Sorted anew, as Wi-Fi networks are by their strength.
+        assert_eq!(chosen.find(&keys(&["guest", "cafe", "home"])), Some(2));
+        // Gone: not the network now in its place.
+        assert_eq!(chosen.find(&keys(&["guest", "cafe"])), None);
+        assert_eq!(chosen.nearest(1), 0);
+        // Rows without an `id` only have their place.
+        let chosen = ChosenRow { row: 2, key: String::new() };
+        assert_eq!(chosen.find(&keys(&["", ""])), Some(1));
     }
 
     #[test]
@@ -1183,11 +1259,12 @@ mod tests {
     #[test]
     fn a_clipped_list_knows_the_rows_it_kept() {
         let list = |rows: std::ops::Range<usize>| ListLayout {
-            title: String::new(),
+            group: String::new(),
             rect: Rect::new(0.0, 36.0 + rows.start as f64 * 40.0, 300.0, rows.len() as f64 * 40.0),
             first: 2,
             visible: rows.len(),
             total: 20,
+            keys: vec![String::new(); 20],
             rows,
         };
         // One row above the first list, and the second wholly past the edge.
