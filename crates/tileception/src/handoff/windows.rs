@@ -363,6 +363,16 @@ impl Windows {
     }
 
     /// The machines this machine's windows are shown on.
+    /// The machines that went away with windows of this one: what each is
+    /// called and how many it has.
+    pub(crate) fn waiting(&self) -> std::collections::BTreeMap<PeerId, (String, usize)> {
+        let mut waiting = std::collections::BTreeMap::new();
+        for away in self.away.values().filter(|away| away.stream.is_none()) {
+            waiting.entry(away.peer).or_insert_with(|| (away.machine.clone(), 0)).1 += 1;
+        }
+        waiting
+    }
+
     pub(crate) fn shown_on(&self) -> BTreeSet<PeerId> {
         self.away.values().filter(|away| away.stream.is_some()).map(|away| away.peer).collect()
     }
@@ -800,8 +810,8 @@ impl Tileception {
             };
             let them = if stranded == 1 { "it" } else { "them" };
             let body = format!(
-                "Connection to {name} lost. Bring {them} back now, or leave {them} until {name} reconnects \
-                 (you can also run `tileception msg handoff reclaim` later)."
+                "Connection to {name} lost. Bring {them} back now, or leave {them} until {name} reconnects. \
+                 You can also do this later in Settings > Sharing."
             );
             tracing::info!("handoff: {stranded} windows wait for {name}");
             let reclaim = crate::handoff::HandoffCommand::Reclaim(Some(format!("{peer:016x}")));

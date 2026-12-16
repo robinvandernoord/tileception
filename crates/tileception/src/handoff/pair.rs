@@ -137,7 +137,7 @@ fn show(file: &Path, offer: bool) -> Result<(), String> {
             command(&["handoff", "retry"])?;
             println!("Drag the card to the screen edge nearest {names}.");
         } else {
-            println!("To show the pairing card for {names} again: tileception msg handoff retry");
+            println!("To show the pairing card for {names} again, run `tileception pair` and answer yes.");
         }
     }
     for (machine, count) in waiting(&machines) {
@@ -147,9 +147,7 @@ fn show(file: &Path, offer: bool) -> Result<(), String> {
         if offer && ask(&format!("{windows} still on {machine} (disconnected). Bring {them} back here?"))? {
             command(&["handoff", "reclaim", machine])?;
         } else {
-            println!(
-                "{windows} still on {machine}; to bring {them} back, run: tileception msg handoff reclaim {machine}"
-            );
+            println!("{windows} still on {machine}; to bring {them} back, choose Bring back in Settings > Sharing.");
         }
     }
     Ok(())

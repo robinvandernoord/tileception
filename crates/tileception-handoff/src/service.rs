@@ -514,6 +514,14 @@ impl Service {
         true
     }
 
+    /// Whether a paired browser mirrors this machine's screen.
+    pub fn web_mirrors(&self, peer: PeerId) -> bool {
+        self.shared
+            .web
+            .as_ref()
+            .is_some_and(|web| lock(&web.clients).iter().any(|client| client.peer == peer && client.mirror))
+    }
+
     /// Remembers that this machine's user ended sharing with a paired
     /// browser, or took that back. Does nothing for anyone else.
     pub fn set_web_stopped(&self, peer: PeerId, stopped: bool) {

@@ -98,7 +98,7 @@ function when(lastUsed) {
   const day = 86400000;
   const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
   const days = Math.ceil((midnight - d) / day);
-  if (days <= 0) return "Connected today";
+  if (days <= 0) return "Today";
   if (days === 1) return "Yesterday";
   if (days < 7) return `${days} days ago`;
   if (days < 14) return "Last week";
@@ -336,11 +336,14 @@ function syncDeskEmpty() {
   const name = nameOf(onDesk || active);
   if (state === "connected" && client && client.mirroring) {
     p.hidden = true;
+  } else if (state === "connected" && client && client.stopped) {
+    p.textContent = `Sharing with this device is stopped on ${name}. On ${name}, choose Allow in the notification, or Allow again in Settings > Sharing.`;
+    p.hidden = false;
   } else if (state === "connected") {
-    p.textContent = `On ${name}, drag this device's card to the screen edge it sits next to.`;
+    p.textContent = `On ${name}, drag this device's card to the side of the screen where this device is.`;
     p.hidden = false;
   } else if (state === "linked" && windowCount === 0) {
-    p.textContent = `Drag a window to this device's edge on ${name} to show it here.`;
+    p.textContent = `On ${name}, drag a window past the screen edge where you placed this device.`;
     p.hidden = false;
   } else {
     p.hidden = true;
@@ -596,7 +599,7 @@ $("q-paste").addEventListener("click", () => {
     if (!text) { toast("This device's clipboard is empty"); return; }
     client.pasteText(text);
     toast(`Copied to ${name}'s clipboard. Paste there as usual.`);
-  }, () => toast(`This browser blocked clipboard access. Allow it to paste to ${name}.`));
+  }, () => toast(`This browser blocked clipboard access. Allow clipboard access to send text to ${name}.`));
 });
 $("q-kbd").addEventListener("click", () => {
   if (openAs === "sheet") closeSheet(true);

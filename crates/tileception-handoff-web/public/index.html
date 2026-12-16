@@ -82,7 +82,7 @@
             </div>
             <p class="hint">
               <svg width="16" height="16" aria-hidden="true"><use href="#i-info"/></svg>
-              <span>This device connects straight to your machine on your own network: your windows, typing and clipboard never pass through Tileception's servers. Your browser asks once for access to devices on your local network; allow it, or the browser blocks the connection.</span>
+              <span>This page connects directly to your machine on your local network. Your windows, typing and clipboard never pass through Tileception's servers. When your browser asks for local network access, allow it, or it blocks the connection.</span>
             </p>
             <button class="btn primary" id="connect" type="submit">
               <span class="spinner" aria-hidden="true"></span>
@@ -164,15 +164,15 @@
           <p class="status"><span><strong id="s-name"></strong><span id="s-ms-wrap" hidden>, <span id="s-ms"></span> ms</span></span></p>
           <div class="quick">
             <button class="btn" id="q-fs" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-full"/></svg><span id="q-fs-label">Full screen</span></button>
-            <button class="btn" id="q-paste" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-paste"/></svg>Paste to machine</button>
+            <button class="btn" id="q-paste" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-paste"/></svg>Send clipboard</button>
             <button class="btn" id="q-kbd" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-input"/></svg>Keyboard</button>
             <button class="btn warning" id="q-disc" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-power"/></svg>Disconnect</button>
           </div>
-          <fieldset class="seg mode" id="q-mode" aria-label="How this device shows the machine" aria-describedby="h-mode" hidden>
+          <fieldset class="seg mode" id="q-mode" aria-label="Display mode" aria-describedby="h-mode" hidden>
             <label><input type="radio" name="mode" value="extend">Extend</label>
             <label><input type="radio" name="mode" value="mirror">Mirror</label>
           </fieldset>
-          <span class="help" id="h-mode" hidden>Extend: windows you drag to this device's edge show here. Mirror: the machine's whole screen shows here.</span>
+          <span class="help" id="h-mode" hidden>Extend: drag windows past a screen edge on the machine to show them here. Mirror: show the machine's whole screen here.</span>
         </div>
         <p class="status not-connected" id="p-idle">Not connected</p>
       </div>
@@ -210,7 +210,7 @@
                   <label><input type="radio" name="decoder" value="hardware">Hardware</label>
                   <label><input type="radio" name="decoder" value="software">Software</label>
                 </fieldset>
-                <span class="help" id="decoder-help">Automatic tries both when you connect and keeps the faster one. Software can reduce delay, but uses more battery.</span>
+                <span class="help" id="decoder-help">Automatic tries both and keeps the faster one. Software can reduce delay, but uses more battery.</span>
               </div>
               <div class="row">
                 <span class="text"><span class="label" id="l-lowq">Lower quality on slow networks</span></span>
@@ -227,7 +227,7 @@
                   <label><input type="radio" name="touch" value="direct" checked>Direct touch</label>
                   <label><input type="radio" name="touch" value="trackpad">Trackpad</label>
                 </fieldset>
-                <span class="help" id="h-touch">Direct touch: tap to click, drag to scroll, hold and then drag to select or move. Trackpad: drag to move the pointer, tap to click, tap and then hold to drag. Tap with two fingers to right-click.</span>
+                <span class="help" id="h-touch">Direct touch: tap to click, drag to scroll, hold and drag to select or move. Trackpad: drag to move the pointer, tap to click, double-tap and drag to select or move. Tap with two fingers to right-click.</span>
               </div>
               <div class="row">
                 <span class="text">

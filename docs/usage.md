@@ -674,35 +674,35 @@ stays exact.
 This needs the OpenH264 library (`libopenh264`) on both machines. The package
 recommends it, so apt installs it by default. Where either machine lacks it,
 windows are sent exactly as before, which is correct but heavy for video.
-`tileception msg handoff` shows on each machine whether video is on, and for
-each window shown elsewhere how much was sent as tiles and as video.
 [Troubleshooting](troubleshooting.md#video-in-a-window-on-another-machine-stutters)
 has more.
 
 ### Windows on a tablet, in a browser
 
 A tablet, phone or another computer without Tileception can show windows of
-your machine in a browser, beside it like another machine. Handoff must be on, with a passphrase
-(see above), although the browser never needs it. Open
+your machine in a browser, like an extra screen. Handoff must be on, with a
+passphrase, in **Settings > Sharing**; the browser never needs the passphrase. Open
 [web.tileception.space](https://web.tileception.space) in Chrome, Edge,
 Vivaldi or another Chromium browser on the same network, type your
 machine's address and choose **Connect**. The first time, your machine shows
 a six-digit code: type it in the page to pair. The browser remembers the
 machine from then on, and your machine remembers the browser.
 
-Then drag the browser's card to the screen edge the device sits next to, as
-for another machine. The pointer crosses into the page there, and windows
-you drag past that edge open in the page. Touch, a mouse and a keyboard on
-the device work in those windows too. **Send back** returns a window.
+Then, on your machine, drag the browser's card to the side of the screen where
+the device is, as for another machine. The pointer crosses into the page
+there, and windows you drag past that edge open in the page. Touch, a mouse
+and a keyboard on the device work in those windows too. **Send back** returns
+a window to your machine.
 
 The page's files come from web.tileception.space, but the connection goes
 straight to your machine over your network: windows, typing and the
 clipboard never pass through Tileception's servers. Browsers ask once for
-access to devices on your local network; allow it. Your machine must let UDP
-port 24850 in (the TCP port for machines, as UDP). Turn browsers off in
-Settings, Sharing (**Allow browsers**), or with `web = false` under
-`[handoff]`. `tileception msg handoff browsers` lists the paired browsers,
-and `tileception msg handoff forget <name>` removes one.
+access to devices on your local network; allow it. Your machine's
+firewall must allow UDP port 24850, next to the TCP port that machines use.
+
+**Settings > Sharing** lists the paired browsers. **Forget** removes one, and
+**Allow browsers** turns browsers off altogether (or set `web = false` under
+`[handoff]`).
 
 Firefox cannot connect to a machine's local address for now (Mozilla bug
 2093779); use the machine's IPv6 address if it has one, or a Chromium
@@ -710,34 +710,32 @@ browser. Firefox on Android and Safari are not supported.
 
 ### Showing a whole screen elsewhere
 
-Instead of taking windows, a browser or another machine can mirror your
-screen: it shows the whole screen, live, and its pointer, touch and keyboard
-work on it as if they were yours.
+Instead of showing separate windows, a browser or another machine can mirror
+your whole screen, live, and control it with its own pointer, touch and
+keyboard.
 
-- **A browser**: choose when it pairs. The notification with the code says
-  whether the browser will extend or mirror your screen; **Mirror instead**
-  (or **Extend instead**) switches before you type the code. Change it later
-  with the **Extend** and **Mirror** switch in the page's Settings panel, with
-  the browser's button in Settings, Sharing, or with
-  `tileception msg handoff mode <name> mirror` (or `extend`). On a phone or
+- **A browser**: the notification with the pairing code says whether the
+  browser will extend or mirror your screen. **Mirror instead** (or **Extend
+  instead**) switches before you type the code. Change it later with the
+  **Extend** and **Mirror** switch in the page's Settings panel, or with the
+  browser's button in **Settings > Sharing** on your machine. On a phone or
   tablet, pinch to zoom into the screen and drag with two fingers to move
   around; with a mouse, Ctrl and the wheel zoom. The machine then sends a
   sharper picture of the part you see. Three or four fingers swipe and pinch as on
   the machine's own touchscreen (see [Touchscreen](#touchscreen)), or as on
   its touchpad for a gesture the touchscreen has no binding for, such as
   four fingers up for the overview.
-- **Another Tileception machine** opens your screen as a window: run
-  `tileception msg handoff mirror <name>` there, or choose **Show its screen**
-  for it in Settings, Sharing. Close the window, or run
-  `tileception msg handoff unmirror <name>`, to stop.
+- **Another Tileception machine** opens your screen as a window: choose **Show
+  its screen** for your machine there, in **Settings > Sharing**. Close the
+  window to stop.
 
 While your screen is watched, a red mark in the bar names who is watching,
-and a thin red line runs around the screen. Click the mark to stop it; a
-browser stopped this way stays stopped until `tileception msg handoff retry`,
-even after it reconnects or you log in again.
-`tileception msg handoff unwatch [name]` does the same from a terminal. Nothing
-is sent and no input is taken while the screen is locked. The screen
-mirrored is the one in use when the mirror started.
+and a thin red line runs around the screen. Click the mark to stop it. A
+browser stopped this way shares nothing until you allow it again, even after
+you log in again: choose **Allow** in the notification when it connects, or
+**Allow again** in **Settings > Sharing**. Nothing is sent and no input is
+taken while the screen is locked. The screen mirrored is the one in use when
+the mirror started.
 
 ### Password manager auto-type
 

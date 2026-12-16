@@ -163,7 +163,7 @@ impl Connection {
         matches!(self.state, State::Open(_))
     }
 
-    /// The pairing code the user typed, once `ready` came.
+    /// Sends the pairing code the user typed, after the `ready` event.
     pub fn code(&mut self, code: &str) -> Result<(), JsError> {
         let State::PairReady { machine_first } = std::mem::replace(&mut self.state, State::Closed) else {
             return Err(fail("not pairing"));
@@ -309,8 +309,8 @@ impl Connection {
         }
     }
 
-    /// Paints one part of a picture; with its last part the page is told
-    /// what changed, and the machine that it may send the next.
+    /// Paints one part of a picture. The last part tells the page what
+    /// changed, and tells the machine that it may send the next picture.
     fn picture(&mut self, picture: &Picture, events: &Array) {
         let window = self.windows.entry(picture.window).or_default();
         let resized = (window.canvas.width, window.canvas.height) != (picture.width, picture.height);
