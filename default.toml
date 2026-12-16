@@ -1,0 +1,8 @@
+
+[services]
+services = "discover"
+include_pgq_in_minimal = "false"
+include_celeries_in_minimal = "false"
+minimal = ["handoff-web", "website"]
+log = ["handoff-web"]
+db = []
