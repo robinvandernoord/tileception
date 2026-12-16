@@ -281,7 +281,7 @@ Shell:
                             place a machine at an edge (left, right, top,
                             bottom), as dragging its card there does
   handoff dismiss [machine] stop sharing with a machine, or decline it
-  handoff retry             ask again about machines declined before
+  handoff retry [machine]   share again with those declined or stopped before
   handoff resume            share again after a lock paused it
   handoff home              bring input back (also Ctrl+Super+Escape)
   handoff reclaim [machine] bring this machine's windows back from others

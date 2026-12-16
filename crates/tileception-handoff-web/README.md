@@ -1,8 +1,8 @@
 # tileception-handoff-web
 
 The browser client for handoff: the page served at `web.tileception.space`.
-A tablet or another computer opens it, pairs with a machine once by a code the
-machine shows, and then takes windows like another machine. The design
+A phone, tablet or another computer opens it, pairs once with a code the
+machine shows, and can then show the machine's windows or its whole screen. The design
 decisions are in [Architecture](../../docs/architecture.md#browsers-as-handoff-clients).
 
 - `src/lib.rs`: the handoff protocol from `tileception-handoff` (SPAKE2, Noise,

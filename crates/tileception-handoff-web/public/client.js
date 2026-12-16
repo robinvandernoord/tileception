@@ -115,7 +115,7 @@ export class Client extends EventTarget {
 
   async #load() {
     const missing = [
-      !window.isSecureContext && "a secure page",
+      !window.isSecureContext && "a secure connection (HTTPS)",
       !("WebTransport" in window) && "WebTransport",
       !("VideoDecoder" in window) && "WebCodecs",
     ].filter(Boolean);
@@ -123,8 +123,8 @@ export class Client extends EventTarget {
       const firefoxAndroid = /Android/.test(navigator.userAgent) && /Firefox/.test(navigator.userAgent);
       throw new Error(
         firefoxAndroid
-          ? "Firefox on Android cannot show video from your machine. Use Chrome, Edge, Vivaldi or another Chromium browser."
-          : `This browser lacks ${missing.join(" and ")}. Use a recent Chrome, Edge or Vivaldi.`,
+          ? "Firefox on Android does not support what this page needs. Use Chrome, Edge, Vivaldi or another Chromium browser."
+          : `This page needs ${missing.join(", ")}. Use a recent Chrome, Edge or Vivaldi.`,
       );
     }
     await init();
@@ -236,6 +236,10 @@ export class Client extends EventTarget {
     return this.send({ Mirror: { wanted: on } });
   }
 
+  // The machine's user stopped sharing with this browser: it stays
+  // connected but shares nothing until they allow it again.
+  stopped = false;
+
   // True while this page is stopping mirror mode, so no toast is shown.
   #switching = false;
 
@@ -274,7 +278,7 @@ export class Client extends EventTarget {
     try {
       transport = new WebTransport(`https://${host}:${port}${PATH}`, { serverCertificateHashes: hashes });
     } catch {
-      this.#state("error", `${address} is not an address this browser can reach.`);
+      this.#state("error", `${address} is not a valid address. Enter one such as 192.168.1.20 or name.local.`);
       return;
     }
     const connection = record
@@ -297,7 +301,7 @@ export class Client extends EventTarget {
         "error",
         firefox
           ? "Firefox blocks connections from this page to addresses on your local network (Mozilla bug 2093779). Use your machine's IPv6 address, or a Chromium browser such as Chrome, Edge or Vivaldi."
-          : `No answer from ${address}. Check the address, that Tileception runs there with browsers allowed in Settings, Sharing, and that its firewall lets UDP port ${port} in. If your browser asked for access to your local network, allow it.`,
+          : `No answer from ${address}. Check the address. On that machine, make sure Tileception is running, Allow browsers is on in Settings > Sharing, and the firewall allows UDP port ${port}. If this browser asked for local network access, allow it.`,
       );
       return;
     }
@@ -362,11 +366,12 @@ export class Client extends EventTarget {
           this.#close();
           this.#state(
             "error",
-            `${event.name} runs a different Tileception version (handoff protocol ${event.protocol}, this page ${protocolVersion()}). Update Tileception there, or wait for this page to catch up after a release.`,
+            `${event.name} has a different Tileception version (protocol ${event.protocol}; this page uses ${protocolVersion()}). Update Tileception on ${event.name}, or try again once this page is updated after a release.`,
           );
           return;
         }
         this.#reconnects = 0;
+        this.stopped = false;
         this.machine = { id: event.machine, name: event.name, address: link.address };
         this.canMirror = (event.features & MIRROR) !== 0;
         this.#touch(event.machine, event.name);
@@ -415,12 +420,21 @@ export class Client extends EventTarget {
   #message(message) {
     const name = typeof message === "string" ? message : Object.keys(message)[0];
     const body = typeof message === "string" ? {} : message[name];
+    // Allowed again, and waiting to be placed.
+    if (name === "Arranged") {
+      this.stopped = false;
+      this.#state("connected");
+      return;
+    }
     if (name === "Placed") {
+      this.stopped = false;
       this.#state("linked");
       this.#desk?.placed(body.side);
       return;
     }
     if (name === "Dismissed") {
+      this.stopped = true;
+      this.mirroring = false;
       this.#state("connected");
       this.#desk?.dismissed();
       return;
@@ -428,6 +442,7 @@ export class Client extends EventTarget {
     // The whole screen: shown here as long as it comes, used as if placed.
     if (name === "WindowShown" && body.window === SCREEN) {
       this.mirroring = true;
+      this.stopped = false;
       this.#desk?.message(name, body);
       this.#state("linked");
       return;
@@ -451,7 +466,7 @@ export class Client extends EventTarget {
     if (reason === "wrong code" || (link && !link.record && this.state === "pairing")) {
       this.#state("error", "That code did not match. Connect again for a new code.");
     } else if (reason === "refused" && link?.record) {
-      this.#state("error", `${name} does not know this browser any more. Forget it in Settings, Machines, and connect again to pair.`);
+      this.#state("error", `${name} no longer recognises this browser. Forget ${name} in Settings > Machines here, then connect again to pair.`);
     } else {
       this.#state("error", `${name}: ${reason}.`);
     }
@@ -468,7 +483,7 @@ export class Client extends EventTarget {
       return;
     }
     if (was === "connecting" && link.record) {
-      this.#state("error", `${this.machine?.name ?? "The machine"} does not know this browser any more, or does not allow browsers now. Forget it in Settings, Machines, and connect again to pair.`);
+      this.#state("error", `${this.machine?.name ?? "The machine"} no longer recognises this browser, or no longer allows browsers. Forget the machine in Settings > Machines here, then connect again to pair.`);
       return;
     }
     if ((was === "linked" || was === "connected") && this.#reconnects < 3 && document.visibilityState === "visible") {
@@ -483,7 +498,7 @@ export class Client extends EventTarget {
   // No decoder here plays the machine's video after all: connects again
   // without offering to take it, so every picture comes as tiles.
   videoFailed() {
-    this.toast("This browser cannot play video from your machine. Connecting again without it...");
+    this.toast("This browser cannot play the video your machine sends. Reconnecting without it: films may be less smooth.");
     this.#reopen();
   }
 
@@ -579,7 +594,7 @@ class Desk {
       this.#keyboardMoved();
     });
     navigator.virtualKeyboard?.addEventListener("geometrychange", () => this.#keyboardGeometry());
-    // Pasting here offers the text to the machine, as Paste to machine does.
+    // Pasting here offers the text to the machine, as Send clipboard does.
     this.#keyboard.addEventListener("paste", (event) => {
       // A paste key's paste is #paste's.
       if (this.#pasting) return;
@@ -880,10 +895,9 @@ class Desk {
   // Movement of the machine's pointer not shown yet.
   #moving = null;
 
-  // A mouse can report a thousand moves a second. Each one drawn and
-  // answered by itself is more than a phone keeps up with: what follows
-  // waits behind them, until the machine hears nothing and hangs up. They
-  // are added up and shown once per frame.
+  // A mouse can report a thousand moves a second. Handling each by itself
+  // stalls a phone and holds up its pings until the machine disconnects, so
+  // they are added up and applied once per frame.
   #moveSoon(right, down) {
     if (!this.#here) return;
     if (this.#moving) {
@@ -1392,7 +1406,7 @@ class Desk {
     const left = Array.from(value).filter((letter) => !typable(letter));
     const fresh = left.length > Array.from(this.#left).length;
     this.#left = left.join("");
-    if (fresh) this.#client.toast(`There is no key for ${left.at(-1)} on your machine's keyboard, so it was left out. Copy and paste it instead.`);
+    if (fresh) this.#client.toast(`Cannot type ${left.at(-1)} from the on-screen keyboard. Copy and paste it instead.`);
   }
 
   // The keyboard moved the field's caret (some slide along the space bar).
@@ -1431,7 +1445,7 @@ class Desk {
       return false;
     }
     if (this.#focused == null) {
-      this.#client.toast("Show a window from your machine here first.");
+      this.#client.toast("No window is selected here. Show or tap a window first.");
       return false;
     }
     // The keyboard covers the page instead of shrinking it, and #pan keeps
@@ -1594,12 +1608,12 @@ class SharedWindow {
     if (this.#screen) this.#fit();
   }
 
-  // Where the screen's picture is in the content, or null before it is.
+  // Where the screen's picture is in the content, or null before the first one.
   view() {
     return this.#view ? { ...this.#view } : null;
   }
 
-  // The size to ask the machine's screen in, in this device's pixels.
+  // The size to ask for the machine's screen, in this device's pixels.
   wanted() {
     if (!this.#screen) return null;
     const rect = this.#content.getBoundingClientRect();

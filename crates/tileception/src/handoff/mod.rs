@@ -231,6 +231,11 @@ impl Handoff {
         }
     }
 
+    /// The browsers paired with this machine, connected or not.
+    pub(crate) fn paired_browsers(&self) -> Vec<tileception_handoff::WebClient> {
+        self.service.as_ref().map(Service::web_clients).unwrap_or_default()
+    }
+
     /// Whether clipboards go between this machine and `peer` now: linked
     /// at an edge, or one of them showing the other's screen.
     pub(crate) fn shares_clipboard(&self, peer: PeerId) -> bool {
@@ -298,7 +303,9 @@ pub enum HandoffCommand {
         side: Side,
     },
     Dismiss(Option<String>),
-    Retry,
+    /// Shares again with the machines and browsers declined or stopped
+    /// before, or with one.
+    Retry(Option<String>),
     Resume,
     /// Brings this machine's input back from another machine.
     Home,
@@ -346,7 +353,8 @@ pub fn parse(args: &[&str]) -> Result<HandoffCommand, String> {
             Ok(HandoffCommand::Edge { peer, output: (*output).to_string(), side })
         }
         ["dismiss"] | ["dismiss", _] => Ok(HandoffCommand::Dismiss(peer(args.get(1)))),
-        ["retry"] => Ok(HandoffCommand::Retry),
+        ["retry"] => Ok(HandoffCommand::Retry(None)),
+        ["retry", name @ ..] => Ok(HandoffCommand::Retry(Some(name.join(" ")))),
         ["resume"] => Ok(HandoffCommand::Resume),
         ["home"] => Ok(HandoffCommand::Home),
         ["reclaim"] => Ok(HandoffCommand::Reclaim(None)),
@@ -495,7 +503,7 @@ impl Tileception {
                 if let Some(port) = service.web_port() {
                     tracing::info!("handoff: browsers may connect on UDP port {port}");
                 }
-                // Browsers stopped before stay so, until `handoff retry`.
+                // Browsers stopped before stay so, until this user allows them.
                 let stopped = service.web_clients().into_iter().filter(|client| client.stopped);
                 self.handoff.prompt.dismissed.extend(stopped.map(|client| client.peer));
                 self.handoff.service = Some(service);
@@ -583,11 +591,8 @@ impl Tileception {
                 entry.browser = browser;
                 let asking = entry.link != Link::Dismissed || !self.handoff.prompt.dismissed.contains(&peer);
                 // A browser paired to mirror is shown the screen straight away.
-                let mirror = browser
-                    && asking
-                    && self.handoff.service.as_ref().is_some_and(|service| {
-                        service.web_clients().iter().any(|client| client.peer == peer && client.mirror)
-                    });
+                let mirror =
+                    browser && asking && self.handoff.service.as_ref().is_some_and(|service| service.web_mirrors(peer));
                 if mirror {
                     // A new connection: its picture starts over.
                     self.stop_watch(peer, false);
@@ -597,6 +602,10 @@ impl Tileception {
                 }
                 if asking {
                     entry.link = Link::Asking { ours: None, theirs: false };
+                } else if browser {
+                    // Its page says so, and this user may allow it again.
+                    self.handoff.send(peer, Message::Dismissed);
+                    self.offer_retry(peer);
                 }
                 if let Some(edge) = self.handoff.browser_edges.get(&peer).cloned().filter(|_| browser && asking)
                     && let Err(error) = self.place_peer(peer, edge)
@@ -607,6 +616,7 @@ impl Tileception {
             Event::Received { peer, message } => self.handoff_message(peer, message),
             Event::Disconnected { peer } => {
                 self.stop_watch(peer, false);
+                self.withdraw_retry(peer);
                 if self.handoff.forwarding == Some(peer) {
                     self.stop_forwarding(forward::Back::Gone);
                 }
@@ -634,9 +644,8 @@ impl Tileception {
                 }
             }
             Event::Paired { name } => {
-                let body =
-                    format!("It can connect from now on. Remove it with `tileception msg handoff forget {name}`.");
-                self.notify_locally(&format!("Paired with {name}"), &body, Urgency::Normal);
+                let body = "It can connect from now on. To remove it, choose Forget in Settings > Sharing.";
+                self.notify_locally(&format!("Paired with {name}"), body, Urgency::Normal);
             }
         }
         self.schedule_render();
@@ -923,6 +932,7 @@ impl Tileception {
             self.handoff.prompt.dismissed.insert(peer);
         } else {
             self.handoff.prompt.dismissed.remove(&peer);
+            self.withdraw_retry(peer);
         }
         if let Some(service) = &self.handoff.service {
             service.set_web_stopped(peer, dismissed);
@@ -946,6 +956,50 @@ impl Tileception {
         self.schedule_render();
     }
 
+    /// Takes back that this user declined or stopped these peers. A browser
+    /// paired to mirror is shown the screen again; any other is asked about
+    /// its edge.
+    pub(crate) fn retry_peers(&mut self, peers: &[PeerId]) {
+        for &peer in peers {
+            self.set_dismissed(peer, false);
+            let Some(entry) = self.handoff.peers.get_mut(&peer) else { continue };
+            if entry.link != Link::Dismissed {
+                continue;
+            }
+            let browser = entry.browser;
+            entry.link = Link::Asking { ours: None, theirs: browser };
+            if !browser {
+                continue;
+            }
+            if self.handoff.service.as_ref().is_some_and(|service| service.web_mirrors(peer)) {
+                self.set_browser_mirror(peer, true);
+            } else {
+                // Its page stops saying that sharing was stopped.
+                self.handoff.send(peer, Message::Arranged);
+            }
+        }
+        self.schedule_render();
+    }
+
+    /// Unpairs a browser, connected or not.
+    pub(crate) fn forget_browser(&mut self, peer: PeerId) -> Result<(), String> {
+        let service = self.handoff.service.as_ref().ok_or("handoff is off")?;
+        service.forget_web_client(peer).map_err(|error| {
+            format!(
+                "It is disconnected, but the list of paired browsers could not be saved ({error}): it may connect \
+                 again after handoff restarts"
+            )
+        })?;
+        self.handoff.prompt.dismissed.remove(&peer);
+        self.withdraw_retry(peer);
+        // Connected, it goes once its connection ends.
+        if !self.handoff.send(peer, Message::Dismissed) {
+            self.handoff.peers.remove(&peer);
+        }
+        self.schedule_render();
+        Ok(())
+    }
+
     pub fn handoff_command(&mut self, command: HandoffCommand) -> Result<String, String> {
         match command {
             HandoffCommand::Status => return Ok(self.handoff_status()),
@@ -957,33 +1011,13 @@ impl Tileception {
                 let peer = self.handoff.find(name.as_deref())?;
                 self.dismiss_peer(peer);
             }
-            HandoffCommand::Retry => {
-                for peer in self.handoff.prompt.dismissed.clone() {
-                    self.set_dismissed(peer, false);
-                }
-                let mirroring: Vec<PeerId> = self
-                    .handoff
-                    .service
-                    .as_ref()
-                    .map(|service| service.web_clients().into_iter().filter(|client| client.mirror))
-                    .into_iter()
-                    .flatten()
-                    .map(|client| client.peer)
-                    .collect();
-                let mut again = Vec::new();
-                for (peer, entry) in &mut self.handoff.peers {
-                    if entry.link == Link::Dismissed {
-                        entry.link = Link::Asking { ours: None, theirs: entry.browser };
-                        if mirroring.contains(peer) {
-                            again.push(*peer);
-                        }
-                    }
-                }
-                // A browser paired to mirror is shown the screen again.
-                for peer in again {
-                    self.set_browser_mirror(peer, true);
-                }
-                self.schedule_render();
+            HandoffCommand::Retry(Some(name)) => {
+                let peer = self.handoff.find(Some(&name))?;
+                self.retry_peers(&[peer]);
+            }
+            HandoffCommand::Retry(None) => {
+                let peers: Vec<PeerId> = self.handoff.prompt.dismissed.iter().copied().collect();
+                self.retry_peers(&peers);
             }
             HandoffCommand::Resume => self.handoff_resume()?,
             HandoffCommand::Home => {
@@ -1000,18 +1034,7 @@ impl Tileception {
                     .into_iter()
                     .find(|client| client.name.eq_ignore_ascii_case(&name) || format!("{:016x}", client.peer) == name)
                     .ok_or_else(|| format!("no paired browser called {name:?}"))?;
-                service.forget_web_client(client.peer).map_err(|error| {
-                    format!(
-                        "{} is disconnected, but the list of paired browsers could not be saved ({error}): it may \
-                         connect again after handoff restarts",
-                        client.name
-                    )
-                })?;
-                self.handoff.prompt.dismissed.remove(&client.peer);
-                // Connected, it goes once its connection ends.
-                if !self.handoff.send(client.peer, Message::Dismissed) {
-                    self.handoff.peers.remove(&client.peer);
-                }
+                self.forget_browser(client.peer)?;
             }
             HandoffCommand::Mirror(machine) => {
                 let peer = self.handoff.find_machine(machine.as_deref())?;

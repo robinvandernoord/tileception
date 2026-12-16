@@ -445,7 +445,7 @@ tray_max_icons = 3
 # another machine. Locking pauses sharing until you resume it on the card.
 # Pick several random words for the passphrase: guesses are slowed down, but
 # a short phrase can still be guessed. Nothing listens until this is enabled
-# with a passphrase. `tileception msg handoff` shows what is connected.
+# with a passphrase. Settings > Sharing shows what is connected.
 # Defaults: enabled = false, no passphrase, the host name, port 24850,
 # discovery = true and peers = []. The following is an opt-in example.
 #

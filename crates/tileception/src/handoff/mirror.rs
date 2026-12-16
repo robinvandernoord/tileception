@@ -48,6 +48,8 @@ pub(crate) struct Watches {
     pub(crate) by_peer: BTreeMap<PeerId, Watch>,
     /// The notification that offers to stop them, while it shows.
     notice: Option<u32>,
+    /// The notifications that offer to allow a stopped browser again.
+    pub(crate) retries: BTreeMap<PeerId, u32>,
 }
 
 impl Watches {
@@ -175,9 +177,13 @@ impl Tileception {
             return;
         }
         if entry.link == Link::Dismissed {
-            // Stopped from here: only this machine's user takes that back.
-            // Saying so again puts the page's own switch back.
+            // Stopped from here: only this machine's user takes that back,
+            // and is asked to. Saying so again puts the page's own switch back.
+            if let Some(service) = &self.handoff.service {
+                service.set_web_mirror(peer, mirror);
+            }
             self.handoff.send(peer, Message::Dismissed);
+            self.offer_retry(peer);
             return;
         }
         // A browser switches between mirroring and extending for good.
@@ -201,7 +207,7 @@ impl Tileception {
     pub(crate) fn set_browser_mirror(&mut self, peer: PeerId, mirror: bool) {
         let Some(entry) = self.handoff.peers.get_mut(&peer) else { return };
         if mirror {
-            // Not watching: it was away when `handoff retry` asked it back.
+            // Not watching: it was away when this user allowed it again.
             if entry.link == Link::Mirror && self.handoff.watches.watching(peer) {
                 return;
             }
@@ -441,12 +447,35 @@ impl Tileception {
             _ => format!("{} see this screen", names.join(", ")),
         };
         let body = "They see everything on this screen and can use its pointer and keyboard. Choose Stop to end \
-                    that now. A stopped browser waits until you run `tileception msg handoff retry`; a \
-                    computer can ask again.";
+                    that now. A stopped device sees nothing until you allow it again.";
         let stop = crate::commands::Command::Handoff(HandoffCommand::Unwatch(None));
         let buttons = vec![("Stop", Some(stop)), ("Keep", None)];
         let notice = self.notify_locally_with(&summary, body, Urgency::Normal, buttons);
         self.handoff.watches.notice = Some(notice);
+    }
+
+    /// The offer to allow a stopped browser again no longer applies.
+    pub(crate) fn withdraw_retry(&mut self, peer: PeerId) {
+        if let Some(notice) = self.handoff.watches.retries.remove(&peer) {
+            self.close_local_notification(notice);
+        }
+    }
+
+    /// A browser this user stopped connected again, or asks to share: offers
+    /// to allow it. It shares nothing until then.
+    pub(crate) fn offer_retry(&mut self, peer: PeerId) {
+        let Some(name) = self.handoff.peers.get(&peer).map(|entry| entry.name.clone()) else { return };
+        self.withdraw_retry(peer);
+        let mirror = self.handoff.service.as_ref().is_some_and(|service| service.web_mirrors(peer));
+        let body = if mirror {
+            "You stopped sharing with it. Allow it to see this screen and use its pointer and keyboard again?"
+        } else {
+            "You stopped sharing with it. Allow it to extend this screen again?"
+        };
+        let allow = crate::commands::Command::Handoff(HandoffCommand::Retry(Some(format!("{peer:016x}"))));
+        let buttons = vec![("Allow", Some(allow)), ("Ignore", None)];
+        let notice = self.notify_locally_with(&format!("{name} wants to connect"), body, Urgency::Normal, buttons);
+        self.handoff.watches.retries.insert(peer, notice);
     }
 
     /// Ends the watching of this machine's screen by one or all.

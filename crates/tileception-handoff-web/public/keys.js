@@ -46,7 +46,7 @@ CHARACTERS.set(" ", [CODES.Space, false]);
 CHARACTERS.set("\n", [CODES.Enter, false]);
 CHARACTERS.set("\t", [CODES.Tab, false]);
 
-// The part of a text there are keys for.
+// Only the characters of a text that there are keys for.
 export function typable(text) {
   return Array.from(text).filter((letter) => CHARACTERS.has(letter)).join("");
 }

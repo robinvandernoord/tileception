@@ -64,6 +64,8 @@ pub(in crate::settings) struct Screen {
     pub selected: Option<usize>,
     pub scroll: f64,
     pub list_scroll: f64,
+    /// The browser whose Forget was clicked once: the next click forgets.
+    pub forgetting: Option<tileception_handoff::PeerId>,
     pub search: TextInput,
     pub searching: bool,
     pub error: String,
@@ -227,6 +229,7 @@ impl Screen {
             selected,
             scroll: 0.,
             list_scroll: 0.,
+            forgetting: None,
             search: TextInput::default(),
             searching: false,
             error: String::new(),
@@ -781,7 +784,7 @@ impl Screen {
                 } else if monitor.is_none() {
                     name(
                         "Connector or monitor",
-                        "Connector name (e.g. DP-1) or monitor identity from tileception msg outputs. Connected \
+                        "Connector name (e.g. DP-1) or monitor identity (make code, model and serial). Connected \
                          screens appear automatically; disconnected ones stay saved.",
                     );
                 }

@@ -7,8 +7,9 @@ pub(super) use draw::draw_scrollbar;
 pub(super) mod model;
 
 use super::*;
-use crate::{launcher::Paste, text_input::TextInput};
+use crate::{handoff::Link, launcher::Paste, text_input::TextInput};
 use model::{Field, Form, Kind, Path, Row, Screen};
+use tileception_handoff::PeerId;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -36,10 +37,32 @@ enum Action {
     Back,
     Stage,
     Touchscreens,
-    /// The button of a connected computer or browser on the Sharing page,
-    /// by its place in the list: show its screen here, or switch a browser
-    /// between mirroring and extending this screen.
-    Peer(usize),
+    /// A button of a computer or browser on the Sharing page.
+    Peer(PeerId, PeerAction),
+}
+
+/// What a button of a computer or browser on the Sharing page does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerAction {
+    ShowScreen,
+    HideScreen,
+    /// The browser mirrors this screen instead of extending it.
+    Mirror,
+    Extend,
+    /// Shares again with a browser stopped from here.
+    Allow,
+    /// Brings this machine's windows back from where they wait.
+    BringBack,
+    /// Unpairs a browser, on the second click.
+    Forget,
+}
+
+/// A computer or browser on the Sharing page.
+struct PeerRow {
+    peer: PeerId,
+    name: String,
+    status: String,
+    actions: Vec<PeerAction>,
 }
 
 struct Layout {
@@ -382,11 +405,17 @@ impl Tileception {
     }
 
     fn section_activate(&mut self, action: Action) {
+        // Anything else clicked in between takes back the first click on Forget.
+        if !matches!(action, Action::Peer(_, PeerAction::Forget))
+            && let Some(screen) = self.settings.section.as_mut()
+        {
+            screen.forgetting = None;
+        }
         if action != Action::Record {
             self.section_cancel_recording();
         }
-        if let Action::Peer(index) = action {
-            let result = self.sharing_peer_action(index);
+        if let Action::Peer(peer, wanted) = action {
+            let result = self.sharing_peer_action(peer, wanted);
             if let (Err(error), Some(screen)) = (result, self.settings.section.as_mut()) {
                 screen.error = error;
             }
@@ -570,42 +599,104 @@ impl Tileception {
             | Action::Back
             | Action::Stage
             | Action::Touchscreens
-            | Action::Peer(_) => {}
+            | Action::Peer(..) => {}
         }
         self.settings.section = Some(screen);
         self.settings.editor_epoch = self.settings.editor_epoch.wrapping_add(1);
         self.schedule_render();
     }
 
-    /// What a connected computer's or browser's button on the Sharing page
-    /// does.
-    fn sharing_peer_action(&mut self, index: usize) -> Result<(), String> {
-        let (peer, browser, mirrors) = self
-            .handoff
-            .peers
-            .iter()
-            .nth(index)
-            .map(|(peer, entry)| (*peer, entry.browser, entry.link == crate::handoff::Link::Mirror))
-            .ok_or("it is no longer connected")?;
-        if browser {
-            self.switch_browser_mirror(peer, !mirrors);
-            Ok(())
-        } else if self.handoff.windows.mirror_of(peer).is_some() {
-            self.unmirror_peer(peer)
-        } else {
-            self.mirror_peer(peer)
+    /// The computers and browsers on the Sharing page: those connected,
+    /// paired browsers that are away, and machines that went away with
+    /// windows of this one.
+    fn sharing_rows(&self) -> Vec<PeerRow> {
+        let mut rows = Vec::new();
+        for (&peer, entry) in &self.handoff.peers {
+            let status = match &entry.link {
+                Link::Linked { paused: Some(_), .. } => "Paused",
+                Link::Linked { .. } => "Connected",
+                Link::Asking { .. } => "Waiting for placement",
+                Link::Dismissed if entry.browser => "Stopped",
+                Link::Dismissed => "Declined",
+                Link::Mirror => "Mirroring this screen",
+            };
+            let mut status = status.to_string();
+            if self.handoff.watches.watching(peer) && entry.link != Link::Mirror {
+                status.push_str(", watching this screen");
+            }
+            let mut actions = Vec::new();
+            if entry.browser {
+                actions.push(match entry.link {
+                    Link::Dismissed => PeerAction::Allow,
+                    Link::Mirror => PeerAction::Extend,
+                    _ => PeerAction::Mirror,
+                });
+                actions.push(PeerAction::Forget);
+            } else if entry.features.has(tileception_handoff::Features::MIRROR) {
+                actions.push(if self.handoff.windows.mirror_of(peer).is_some() {
+                    PeerAction::HideScreen
+                } else {
+                    PeerAction::ShowScreen
+                });
+            }
+            rows.push(PeerRow { peer, name: entry.name.clone(), status, actions });
         }
+        for client in self.handoff.paired_browsers() {
+            if !self.handoff.peers.contains_key(&client.peer) {
+                rows.push(PeerRow {
+                    peer: client.peer,
+                    name: client.name,
+                    status: "Not connected".into(),
+                    actions: vec![PeerAction::Forget],
+                });
+            }
+        }
+        for (peer, (machine, count)) in self.handoff.windows.waiting() {
+            let there = if count == 1 { "has a window".to_string() } else { format!("has {count} windows") };
+            if let Some(row) = rows.iter_mut().find(|row| row.peer == peer) {
+                row.status = format!("{}, {there}", row.status);
+                // Before Forget, which stays last.
+                row.actions.insert(0, PeerAction::BringBack);
+                row.actions.retain(|action| matches!(action, PeerAction::BringBack | PeerAction::Forget));
+            } else {
+                let status = format!("Not connected, {there}");
+                rows.push(PeerRow { peer, name: machine, status, actions: vec![PeerAction::BringBack] });
+            }
+        }
+        rows
+    }
+
+    fn sharing_peer_action(&mut self, peer: PeerId, action: PeerAction) -> Result<(), String> {
+        let armed = self.settings.section.as_mut().and_then(|screen| screen.forgetting.take());
+        match action {
+            PeerAction::ShowScreen => return self.mirror_peer(peer),
+            PeerAction::HideScreen => return self.unmirror_peer(peer),
+            PeerAction::Mirror => self.switch_browser_mirror(peer, true),
+            PeerAction::Extend => self.switch_browser_mirror(peer, false),
+            PeerAction::Allow => self.retry_peers(&[peer]),
+            PeerAction::BringBack => {
+                self.reclaim_windows(Some(&format!("{peer:016x}")));
+            }
+            PeerAction::Forget if armed == Some(peer) => return self.forget_browser(peer),
+            PeerAction::Forget => {
+                if let Some(screen) = self.settings.section.as_mut() {
+                    screen.forgetting = Some(peer);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn section_scroll(&mut self, amount: f64) {
         let layout = self.section_layout();
         let visible = ((self.section_menu_rect(&layout).h - 44.) / 32.).floor().max(1.) as usize;
+        let peers = self.sharing_rows().len();
         if let Some(screen) = self.settings.section.as_mut() {
             if let Some(menu) = screen.menu.as_mut() {
                 menu.scroll(amount, visible);
             } else if layout.list.contains(Point::new(self.settings.pointer.0, self.settings.pointer.1)) {
                 let total = if screen.kind == Kind::Sharing {
-                    draw::sharing_height(self.handoff.peers.len())
+                    draw::sharing_height(peers)
                 } else {
                     screen.visible_rows().len() as f64 * 52.
                 };

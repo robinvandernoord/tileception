@@ -162,11 +162,12 @@ impl Tileception {
         }
         if screen.kind == Kind::Sharing {
             let shown = Rect::new(list.x, list.y - 34., list.w, list.h + 34.);
-            for index in 0..self.handoff.peers.len() {
-                let rect = sharing_peer_button(list, screen.list_scroll, index);
-                let inside = rect.y >= shown.y && rect.bottom() <= shown.bottom();
-                if inside && self.sharing_peer_label(index).is_some() {
-                    hits.push((rect, Action::Peer(index)));
+            for (index, row) in self.sharing_rows().iter().enumerate() {
+                for (place, action) in row.actions.iter().enumerate() {
+                    let rect = sharing_peer_button(list, screen.list_scroll, index, place, row.actions.len());
+                    if rect.y >= shown.y && rect.bottom() <= shown.bottom() {
+                        hits.push((rect, Action::Peer(row.peer, *action)));
+                    }
                 }
             }
             let rect = Rect::new(body.x, body.y + height - screen.scroll + 4., body.w, 30.);
@@ -256,7 +257,7 @@ impl Tileception {
                 painter,
                 area,
                 screen.list_scroll,
-                (sharing_height(self.handoff.peers.len()) - layout.list.h).max(0.),
+                (sharing_height(self.sharing_rows().len()) - layout.list.h).max(0.),
                 theme,
             );
         } else {
@@ -660,11 +661,21 @@ impl Tileception {
                 );
                 continue;
             }
-            if let Action::Peer(index) = *action {
-                let label = self.sharing_peer_label(index).unwrap_or_default();
+            if let Action::Peer(peer, wanted) = *action {
+                let label = match wanted {
+                    PeerAction::ShowScreen => "Show its screen",
+                    PeerAction::HideScreen => "Hide its screen",
+                    PeerAction::Mirror => "Mirror instead",
+                    PeerAction::Extend => "Extend instead",
+                    PeerAction::Allow => "Allow again",
+                    PeerAction::BringBack => "Bring back",
+                    PeerAction::Forget if screen.forgetting == Some(peer) => "Confirm",
+                    PeerAction::Forget => "Forget",
+                };
+                let look = if wanted == PeerAction::Forget { Look::Warning } else { Look::Plain };
                 let hover = rect.contains(Point::new(self.settings.pointer.0, self.settings.pointer.1));
                 let focused = screen.focus == Some(*action);
-                painter.button(*rect, Button::new(label, Look::Plain).focused(focused), hover);
+                painter.button(*rect, Button::new(label, look).focused(focused), hover);
                 continue;
             }
             if *action == Action::Advanced {
@@ -892,12 +903,13 @@ impl Tileception {
             top += 96.;
         }
         painter.text(
-            "Connected computers",
+            "Computers and browsers",
             Rect::new(area.x, top, area.w, 30.),
             Style::new(12., theme.text).weight(500),
         );
         top += 32.;
-        if self.handoff.peers.is_empty() {
+        let rows = self.sharing_rows();
+        if rows.is_empty() {
             painter.text(
                 if self
                     .settings
@@ -913,21 +925,9 @@ impl Tileception {
                 Style::new(11., theme.muted).lines(3),
             );
         }
-        for (key, peer) in &self.handoff.peers {
-            let status = match &peer.link {
-                crate::handoff::Link::Linked { paused: Some(_), .. } => "Paused",
-                crate::handoff::Link::Linked { .. } => "Connected",
-                crate::handoff::Link::Asking { .. } => "Waiting for placement",
-                crate::handoff::Link::Dismissed => "Declined",
-                crate::handoff::Link::Mirror => "Mirroring this screen",
-            };
-            let status = if self.handoff.watches.watching(*key) && peer.link != crate::handoff::Link::Mirror {
-                format!("{status}, watching this screen")
-            } else {
-                status.to_string()
-            };
-            painter.text(&peer.name, Rect::new(area.x, top, area.w, 24.), Style::new(12., theme.text));
-            painter.text(&status, Rect::new(area.x, top + 24., area.w, 20.), Style::new(10., theme.muted));
+        for row in &rows {
+            painter.text(&row.name, Rect::new(area.x, top, area.w, 24.), Style::new(12., theme.text));
+            painter.text(&row.status, Rect::new(area.x, top + 24., area.w, 20.), Style::new(10., theme.muted));
             top += PEER_ROW;
         }
     }
@@ -975,35 +975,22 @@ impl Tileception {
     }
 }
 
-/// How tall a connected computer's or browser's row is on the Sharing page.
+/// How tall a computer's or browser's row is on the Sharing page.
 const PEER_ROW: f64 = 80.;
 
-/// How tall the Sharing page's list is with `peers` connected.
+/// How tall the Sharing page's list is with `peers` in it.
 pub(super) fn sharing_height(peers: usize) -> f64 {
     430. + peers as f64 * PEER_ROW
 }
 
-/// Where the button of the connected computer or browser at `index` is in
-/// the Sharing page's list.
-fn sharing_peer_button(list: Rect, scroll: f64, index: usize) -> Rect {
+/// Where the button at `place` of `count` is for the computer or browser at
+/// `index` in the Sharing page's list.
+fn sharing_peer_button(list: Rect, scroll: f64, index: usize, place: usize, count: usize) -> Rect {
     // As drawn: the steps, the heading, then a row each.
     let top = list.y - 20. - scroll + 36. + 3. * 96. + 32. + index as f64 * PEER_ROW;
-    Rect::new(list.x + 14., top + 46., list.w - 28., 28.)
-}
-
-impl Tileception {
-    /// The button of the connected computer or browser at `index` on the
-    /// Sharing page, when it has one.
-    fn sharing_peer_label(&self, index: usize) -> Option<&'static str> {
-        let (peer, entry) = self.handoff.peers.iter().nth(index)?;
-        if entry.browser {
-            return Some(if entry.link == crate::handoff::Link::Mirror { "Extend instead" } else { "Mirror instead" });
-        }
-        if !entry.features.has(tileception_handoff::Features::MIRROR) {
-            return None;
-        }
-        Some(if self.handoff.windows.mirror_of(*peer).is_some() { "Hide its screen" } else { "Show its screen" })
-    }
+    let gap = 8.;
+    let width = (list.w - 28. - gap * (count as f64 - 1.)) / count as f64;
+    Rect::new(list.x + 14. + place as f64 * (width + gap), top + 46., width, 28.)
 }
 
 pub(in crate::settings) fn draw_scrollbar(
