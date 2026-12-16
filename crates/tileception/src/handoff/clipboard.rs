@@ -106,7 +106,16 @@ impl IncomingPaste {
 }
 
 impl Clipboard {
-    pub(crate) fn data(&mut self, request: u64, bytes: Vec<u8>) {
+    /// Whether `request` is a paste that `peer` was asked for.
+    fn asked(&self, peer: PeerId, request: u64) -> bool {
+        self.incoming.get(&request).is_some_and(|paste| paste.peer == peer)
+    }
+
+    /// Part of a paste. Only the machine asked for it can answer.
+    pub(crate) fn data(&mut self, peer: PeerId, request: u64, bytes: Vec<u8>) {
+        if !self.asked(peer, request) {
+            return;
+        }
         let delivered = self.incoming.get_mut(&request).is_some_and(|paste| paste.data(&bytes));
         if !delivered {
             self.incoming.remove(&request);
@@ -114,7 +123,10 @@ impl Clipboard {
     }
 
     /// Dropping the sender closes the paste, complete or not.
-    pub(crate) fn end(&mut self, request: u64, failed: bool) {
+    pub(crate) fn end(&mut self, peer: PeerId, request: u64, failed: bool) {
+        if !self.asked(peer, request) {
+            return;
+        }
         if failed {
             tracing::debug!("handoff: paste {request} failed on the other machine");
         }
@@ -412,5 +424,23 @@ impl Tileception {
             self.send_x11_selection(selection, mime_type, writer.into()).then_some(())?;
         }
         Some(reader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_machine_asked_answers_a_paste() {
+        let mut clipboard = Clipboard::default();
+        let (sender, receiver) = mpsc::channel();
+        let received = Arc::new(AtomicUsize::new(0));
+        clipboard.incoming.insert(4, IncomingPaste { peer: 1, sender, received, pending: Vec::new() });
+        clipboard.data(2, 4, b"not this".to_vec());
+        clipboard.end(2, 4, true);
+        clipboard.data(1, 4, b"hello".to_vec());
+        clipboard.end(1, 4, false);
+        assert_eq!(receiver.iter().flatten().collect::<Vec<u8>>(), b"hello");
     }
 }

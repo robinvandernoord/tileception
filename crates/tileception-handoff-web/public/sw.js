@@ -1,8 +1,9 @@
 // Lets the installed page open without web.tileception.space: the machines
 // it talks to are on the local network, so the page should not need the
 // internet. Every file is fetched fresh while the site answers, so a new
-// release shows on the next load as before; only when it does not answer
-// (offline, or the site is down) does the last copy come from the cache.
+// release shows on the next load as before; only when it does not answer, or
+// answers with a server error (offline, or the site is down), does the last
+// copy come from the cache.
 
 const CACHE = "tileception-web";
 // The page itself, fetched when the service worker is installed.
@@ -52,7 +53,7 @@ async function fresh(request) {
   const late = new Promise((resolve) => setTimeout(resolve, PATIENCE));
   try {
     const answer = await Promise.race([network, late]);
-    if (answer) return answer;
+    if (answer && answer.status < 500) return answer;
   } catch {
     // Offline: the cache below.
   }

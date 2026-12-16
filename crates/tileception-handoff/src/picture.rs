@@ -124,14 +124,24 @@ pub fn pack_rgba(width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
     Some(lz4_flex::compress_prepend_size(pixels)).filter(|packed| packed.len() <= PICTURE_BUDGET)
 }
 
+/// Decompresses exactly `length` bytes. The size the sender claims is only
+/// compared: the memory taken is what the picture's checked size needs.
+fn decompress(packed: &[u8], length: usize) -> Option<Vec<u8>> {
+    let (claimed, block) = lz4_flex::block::uncompressed_size(packed).ok()?;
+    if claimed != length {
+        return None;
+    }
+    let mut pixels = vec![0; length];
+    (lz4_flex::block::decompress_into(block, &mut pixels).ok()? == length).then_some(pixels)
+}
+
 /// A received small picture's RGBA rows, when they make sense.
 pub fn unpack_rgba(width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
     let fits = width > 0 && height > 0 && width <= LARGEST_SMALL && height <= LARGEST_SMALL;
     if !fits || pixels.len() > PICTURE_BUDGET {
         return None;
     }
-    let pixels = lz4_flex::decompress_size_prepended(pixels).ok()?;
-    (pixels.len() == width as usize * height as usize * 4).then_some(pixels)
+    decompress(pixels, width as usize * height as usize * 4)
 }
 
 /// A pointer picture of RGBA rows, ready to send: the usual arrow instead
@@ -187,15 +197,20 @@ impl Canvas {
             return false;
         }
         let fits = |tile: &Tile| {
-            tile.left.checked_add(tile.width).is_some_and(|right| right <= self.width)
+            (1..=TILE_WIDTH).contains(&tile.width)
+                && (1..=TILE_HEIGHT).contains(&tile.height)
+                && tile.left.checked_add(tile.width).is_some_and(|right| right <= self.width)
                 && tile.top.checked_add(tile.height).is_some_and(|bottom| bottom <= self.height)
         };
         let mut rows = Vec::with_capacity(picture.tiles.len());
         for tile in &picture.tiles {
-            let Ok(decompressed) = lz4_flex::decompress_size_prepended(&tile.pixels) else { return false };
-            if !fits(tile) || decompressed.len() != tile.width as usize * tile.height as usize * 4 {
+            // Each tile's place and size before its pixels.
+            if !fits(tile) {
                 return false;
             }
+            let Some(decompressed) = decompress(&tile.pixels, tile.width as usize * tile.height as usize * 4) else {
+                return false;
+            };
             rows.push(decompressed);
         }
         let stride = self.width as usize * 4;
@@ -308,22 +323,60 @@ mod tests {
         assert!(messages[0].last && messages[0].tiles.is_empty());
     }
 
+    /// A picture of 256 by 256 pixels with one tile.
+    fn with_tile(left: u32, top: u32, width: u32, height: u32, pixels: Vec<u8>) -> Picture {
+        Picture {
+            window: 1,
+            serial: 1,
+            width: 256,
+            height: 256,
+            scale: 1.0,
+            body: Area { left: 0, top: 0, width: 256, height: 256 },
+            popups: Vec::new(),
+            grab: false,
+            tiles: vec![Tile { left, top, width, height, pixels }],
+            last: true,
+        }
+    }
+
+    fn packed(length: usize) -> Vec<u8> {
+        lz4_flex::compress_prepend_size(&vec![7; length])
+    }
+
     #[test]
     fn tiles_outside_the_picture_are_refused() {
         let mut canvas = Canvas::default();
-        let pixels = lz4_flex::compress_prepend_size(&[0; 16]);
-        let picture = Picture {
-            window: 1,
-            serial: 1,
-            width: 4,
-            height: 4,
-            scale: 1.0,
-            body: Area { left: 0, top: 0, width: 4, height: 4 },
-            popups: Vec::new(),
-            grab: false,
-            tiles: vec![Tile { left: 3, top: 3, width: 2, height: 2, pixels }],
-            last: true,
-        };
-        assert!(!canvas.paint(&picture));
+        assert!(canvas.paint(&with_tile(254, 254, 2, 2, packed(16))));
+        assert!(!canvas.paint(&with_tile(255, 255, 2, 2, packed(16))));
+        assert!(!canvas.paint(&with_tile(u32::MAX, 0, 2, 2, packed(16))));
+    }
+
+    #[test]
+    fn empty_and_oversized_tiles_are_refused() {
+        let mut canvas = Canvas::default();
+        assert!(!canvas.paint(&with_tile(0, 0, 0, 1, packed(0))));
+        assert!(!canvas.paint(&with_tile(0, 0, 0, 0, packed(0))));
+        assert!(!canvas.paint(&with_tile(0, 0, 1, 0, packed(0))));
+        assert!(!canvas.paint(&with_tile(0, 0, TILE_WIDTH + 1, 1, packed((TILE_WIDTH as usize + 1) * 4))));
+        assert!(!canvas.paint(&with_tile(0, 0, 1, TILE_HEIGHT + 1, packed((TILE_HEIGHT as usize + 1) * 4))));
+    }
+
+    #[test]
+    fn pixels_of_another_size_than_the_tile_are_refused() {
+        let mut canvas = Canvas::default();
+        assert!(!canvas.paint(&with_tile(0, 0, 2, 2, packed(12))));
+        assert!(!canvas.paint(&with_tile(0, 0, 2, 2, packed(20))));
+        assert!(!canvas.paint(&with_tile(0, 0, 2, 2, Vec::new())));
+        // Claims the right size, and holds more or less than that.
+        for length in [12_usize, 20] {
+            let mut lying = packed(length);
+            lying[..4].copy_from_slice(&16_u32.to_le_bytes());
+            assert!(!canvas.paint(&with_tile(0, 0, 2, 2, lying)));
+        }
+        // Claims far more than any tile has, without taking the memory.
+        let mut huge = packed(16);
+        huge[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(unpack_rgba(2, 2, &huge), None);
+        assert!(!canvas.paint(&with_tile(0, 0, 2, 2, huge)));
     }
 }

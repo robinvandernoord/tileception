@@ -755,17 +755,17 @@ impl Tileception {
             }
             Message::FetchFiles { request, target, version } => self.serve_fetch_files(peer, request, target, version),
             Message::Data { request, bytes } => {
-                if self.handoff.files.receives(request) {
-                    self.handoff.files.data(request, bytes);
+                if self.handoff.files.receives(peer, request) {
+                    self.handoff.files.data(peer, request, bytes);
                 } else {
-                    self.handoff.clipboard.data(request, bytes);
+                    self.handoff.clipboard.data(peer, request, bytes);
                 }
             }
             Message::DataEnd { request, failed } => {
-                if self.handoff.files.receives(request) {
-                    self.handoff.files.end(request, failed);
+                if self.handoff.files.receives(peer, request) {
+                    self.handoff.files.end(peer, request, failed);
                 } else {
-                    self.handoff.clipboard.end(request, failed);
+                    self.handoff.clipboard.end(peer, request, failed);
                 }
             }
             message @ (Message::DragStart { .. }

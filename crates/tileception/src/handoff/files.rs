@@ -106,28 +106,32 @@ enum Piece {
 }
 
 impl Files {
-    /// Whether `request` is a copy of files arriving.
-    pub(crate) fn receives(&self, request: u64) -> bool {
-        self.incoming.contains_key(&request)
+    /// Whether `request` is a copy of files arriving from `peer`. Only the
+    /// machine asked for them can answer: others' pieces are ignored.
+    pub(crate) fn receives(&self, peer: PeerId, request: u64) -> bool {
+        self.incoming.get(&request).is_some_and(|incoming| incoming.peer == peer)
     }
 
-    pub(crate) fn entry(&mut self, request: u64, path: String, directory: bool) {
-        self.piece(request, Piece::Entry { path, directory });
+    pub(crate) fn entry(&mut self, peer: PeerId, request: u64, path: String, directory: bool) {
+        self.piece(peer, request, Piece::Entry { path, directory });
     }
 
-    pub(crate) fn link(&mut self, request: u64, uri: String) {
-        self.piece(request, Piece::Link(uri));
+    pub(crate) fn link(&mut self, peer: PeerId, request: u64, uri: String) {
+        self.piece(peer, request, Piece::Link(uri));
     }
 
-    pub(crate) fn data(&mut self, request: u64, bytes: Vec<u8>) {
-        self.piece(request, Piece::Bytes(bytes));
+    pub(crate) fn data(&mut self, peer: PeerId, request: u64, bytes: Vec<u8>) {
+        self.piece(peer, request, Piece::Bytes(bytes));
     }
 
     /// The last of a copy of files. Its writer finishes once it has written
     /// everything queued, and keeps the files only if this marked them
     /// complete: the queue also closes on a disconnect or a stalled writer.
     /// A flag rather than a last piece, which a full queue could not take.
-    pub(crate) fn end(&mut self, request: u64, failed: bool) {
+    pub(crate) fn end(&mut self, peer: PeerId, request: u64, failed: bool) {
+        if !self.receives(peer, request) {
+            return;
+        }
         if failed {
             tracing::warn!("handoff: copying files failed on the other machine");
         }
@@ -141,7 +145,10 @@ impl Files {
         self.incoming.retain(|_, incoming| incoming.peer != peer);
     }
 
-    fn piece(&mut self, request: u64, piece: Piece) {
+    fn piece(&mut self, peer: PeerId, request: u64, piece: Piece) {
+        if !self.receives(peer, request) {
+            return;
+        }
         let delivered = self.incoming.get(&request).is_some_and(|incoming| incoming.sender.try_send(piece).is_ok());
         if !delivered {
             // Never block the compositor on disk I/O. A stalled writer gets
@@ -469,9 +476,14 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(2);
         let finished = Arc::new(AtomicBool::new(false));
         files.incoming.insert(9, Incoming { peer: 1, sender, finished: finished.clone() });
-        files.entry(9, "a.txt".into(), false);
-        files.data(9, b"all of it".to_vec());
-        files.end(9, false);
+        files.entry(1, 9, "a.txt".into(), false);
+        files.data(1, 9, b"all of it".to_vec());
+        // Another machine knows the number, but was not asked.
+        files.entry(2, 9, "b.txt".into(), false);
+        files.data(2, 9, b"not this".to_vec());
+        files.end(2, 9, true);
+        assert!(files.receives(1, 9) && !files.receives(2, 9));
+        files.end(1, 9, false);
         let uris = receive_files(&cache, 9, &receiver, &finished).expect("kept");
         let copy = file_path(&uris[0]).expect("a local file");
         assert_eq!(std::fs::read_to_string(copy).expect("copied"), "all of it");
@@ -485,7 +497,7 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(2);
         let finished = Arc::new(AtomicBool::new(false));
         files.incoming.insert(9, Incoming { peer: 1, sender, finished: finished.clone() });
-        files.entry(9, "a.txt".into(), false);
+        files.entry(1, 9, "a.txt".into(), false);
         files.forget(1);
         assert!(receive_files(&cache, 9, &receiver, &finished).is_err());
         assert_eq!(std::fs::read_dir(&cache).expect("drops folder").count(), 0);
