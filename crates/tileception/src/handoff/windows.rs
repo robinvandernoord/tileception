@@ -1721,8 +1721,24 @@ impl Tileception {
         Some(x11)
     }
 
+    /// One of this machine's windows was picked where it is shown, with that
+    /// device's own finger, mouse or keys: it gets the keyboard here before
+    /// the first key comes, so its caret shows. This machine's own input
+    /// takes the keyboard back (`used_here`).
+    fn type_into(&mut self, window: WindowId) {
+        let target = self.windows.get(&window).and_then(crate::state::focus_target);
+        let keyboard = self.seat.get_keyboard().expect("seat has a keyboard");
+        if target.is_some() && keyboard.current_focus() != target {
+            self.handoff.windows.typing = Some(window);
+            self.force_keyboard_focus_sync();
+        }
+    }
+
     fn away_button(&mut self, button: u32, pressed: bool) {
         if pressed {
+            if let Some(window) = self.handoff.windows.pointed {
+                self.type_into(window);
+            }
             self.handoff.windows.away_button = Some(button);
         } else if self.handoff.windows.away_button == Some(button) {
             self.handoff.windows.away_button = None;
@@ -1807,18 +1823,21 @@ impl Tileception {
             }
         }
         self.force_keyboard_focus_sync();
+        // On a browser's page a window can be picked by its bar too, which
+        // presses nothing in the window.
+        let browser = |peer| self.handoff.peers.get(&peer).is_some_and(|entry| entry.browser);
+        if focused && self.handoff.windows.away.get(&window).is_some_and(|away| browser(away.peer)) {
+            self.type_into(window);
+        }
     }
 
     /// A key for one of this machine's windows from where it is shown. The
     /// machine showing it already matched its shortcuts, so none here run;
     /// the key goes to that window alone (see `away_key_route`).
     fn away_key(&mut self, peer: PeerId, window: WindowId, key: u32, pressed: bool) {
+        self.type_into(window);
         let target = self.windows.get(&window).and_then(crate::state::focus_target);
         let keyboard = self.seat.get_keyboard().expect("seat has a keyboard");
-        if target.is_some() && keyboard.current_focus() != target {
-            self.handoff.windows.typing = Some(window);
-            self.force_keyboard_focus_sync();
-        }
         let code = Keycode::new(key + XKB_OFFSET);
         let focused = target.is_some() && keyboard.current_focus() == target;
         let known = keyboard.pressed_keys().contains(&code) == pressed;

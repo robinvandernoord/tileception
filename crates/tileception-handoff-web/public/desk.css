@@ -14,10 +14,6 @@
   user-select: none;
   -webkit-user-select: none;
 }
-/* Sliding up for an on-screen keyboard (client.js #pan). */
-@media (prefers-reduced-motion: no-preference) {
-  .handoff-desk { transition: transform 180ms ease-out; }
-}
 
 /* A window from the machine, with Tileception's guest border. */
 .handoff-window {
@@ -27,12 +23,13 @@
   min-width: 0;
   min-height: 0;
   background: var(--surface, #24272e);
-  border: 1px solid var(--guest, #a78bfa);
+  border: 1px solid color-mix(in srgb, var(--guest, #a78bfa) 40%, var(--border, #343842));
   border-radius: var(--radius, 6px);
   overflow: hidden;
 }
 
 .handoff-window.focused {
+  border-color: var(--guest, #a78bfa);
   box-shadow: 0 0 var(--glow, 12px) color-mix(in srgb, var(--guest, #a78bfa) 28%, transparent);
 }
 
@@ -52,6 +49,97 @@
 
 .handoff-window.focused .handoff-window-bar {
   color: var(--text, #e8eaee);
+}
+
+/* Dragging the bar moves the window. */
+.handoff-window-bar {
+  cursor: grab;
+}
+
+.handoff-window.moving {
+  opacity: 0.8;
+}
+
+.handoff-window.moving .handoff-window-bar {
+  cursor: grabbing;
+}
+
+/* Only for a window among others. */
+.handoff-desk:not(.handoff-many) .handoff-window-zoom {
+  display: none;
+}
+
+.handoff-single .handoff-window.focused .handoff-window-zoom {
+  color: var(--accent, #2bd4a7);
+}
+
+.handoff-window-zoom svg {
+  display: block;
+}
+
+/* A window that is only its bar, while another one is open. */
+.handoff-window.folded .handoff-window-content,
+.handoff-window[hidden] {
+  display: none;
+}
+
+.handoff-window.folded .handoff-window-bar {
+  border-bottom: 0;
+}
+
+/* Between two windows: dragging it resizes them. A finger gets more to
+   hold than the gap. */
+.handoff-divider {
+  position: absolute;
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.handoff-divider.rows {
+  cursor: row-resize;
+}
+
+.handoff-divider::before {
+  content: "";
+  position: absolute;
+  inset: 0 -5px;
+}
+
+.handoff-divider.rows::before {
+  inset: -5px 0;
+}
+
+.handoff-divider::after {
+  content: "";
+  width: 4px;
+  height: 40px;
+  border-radius: 2px;
+  background: var(--muted, #9aa0ab);
+  opacity: 0.55;
+}
+
+.handoff-divider.rows::after {
+  width: 40px;
+  height: 4px;
+}
+
+.handoff-divider:hover::after,
+.handoff-divider.held::after {
+  background: var(--guest, #a78bfa);
+  opacity: 1;
+}
+
+/* The connection was lost and is being made again. */
+.handoff-waiting .handoff-window {
+  opacity: 0.5;
+}
+
+/* Little room above an on-screen keyboard (client.js #layout). */
+.handoff-tight .handoff-window-bar {
+  display: none;
 }
 
 .handoff-window-title {

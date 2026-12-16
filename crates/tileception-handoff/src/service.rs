@@ -40,6 +40,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_EVERY: Duration = Duration::from_secs(2);
 /// Silence for this long means the other machine is gone (or asleep).
 const SILENCE: Duration = Duration::from_secs(7);
+/// The same for a browser. Its pings come from the page, which a phone stops
+/// for a while when another app is in front or the page is busy, and its
+/// Wi-Fi sleeps and roams: shorter gaps must not end the connection.
+const BROWSER_SILENCE: Duration = Duration::from_secs(20);
 const DIAL_EVERY: Duration = Duration::from_secs(3);
 const FIRST_BACKOFF: Duration = Duration::from_secs(5);
 const LONGEST_BACKOFF: Duration = Duration::from_secs(300);
@@ -642,6 +646,7 @@ impl Shared {
         if outbox.push(Frame::App(message), bulk) {
             return true;
         }
+        tracing::info!("handoff: {peer:016x} does not take what is sent to it; disconnecting");
         outbox.close();
         // Never shut down a replacement connection after an old worker wakes.
         if let Some(link) = lock(&self.links).get(&peer).filter(|link| link.serial == serial) {
@@ -903,7 +908,7 @@ impl Shared {
         if peer == self.machine {
             return Ok(peer);
         }
-        stream.set_timeouts(SILENCE, None)?;
+        stream.set_timeouts(if browser.is_some() { BROWSER_SILENCE } else { SILENCE }, None)?;
         let dialler = if initiator { self.machine } else { peer };
         let serial = self.serials.fetch_add(1, Ordering::SeqCst);
         let outbox = Arc::new(Outbox::default());
@@ -963,20 +968,29 @@ impl Shared {
     }
 
     fn read_loop(&self, mut stream: Socket, channel: &Mutex<Channel>, peer: PeerId, serial: u64) {
-        loop {
+        let reason = loop {
             let frame = secure::read_frame(&mut stream).and_then(|sealed| lock(channel).open_frame(&sealed));
             match frame {
                 Ok(Frame::App(message)) => (self.notify)(Event::Received { peer, message }),
                 Ok(Frame::Ping) => {}
-                Ok(Frame::Hello { .. }) | Err(_) => break,
+                Ok(Frame::Hello { .. }) => break "it sent a second hello".to_owned(),
+                Err(error) => {
+                    break match error.kind() {
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                            "nothing came from it for too long".into()
+                        }
+                        io::ErrorKind::UnexpectedEof => "the connection was closed".into(),
+                        _ => error.to_string(),
+                    };
+                }
             }
-        }
+        };
         stream.shutdown();
         let mut links = lock(&self.links);
         if links.get(&peer).is_some_and(|link| link.serial == serial) {
             links.remove(&peer);
             drop(links);
-            tracing::info!("handoff: disconnected from {peer:016x}");
+            tracing::info!("handoff: disconnected from {peer:016x}: {reason}");
             if !self.stopping() {
                 (self.notify)(Event::Disconnected { peer });
             }

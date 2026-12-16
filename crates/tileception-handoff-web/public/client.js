@@ -13,6 +13,15 @@ const STORE = "tileception-handoff-machines";
 const OPTIONS = "tileception-handoff-options";
 const OPENING_MS = 8000;
 const PING_MS = 2000;
+// A lost connection is tried again this often, at most this far apart (ms).
+const RETRIES = 12;
+const RETRY_MS = 3000;
+// How long a lost connection stays unmentioned, and how long after it is
+// back the windows may take to come back, in milliseconds.
+const QUIET_MS = 1500;
+const RESUME_MS = 4000;
+// A connection that held this long was a good one: tries count anew (ms).
+const HELD_MS = 10000;
 // Linux input button codes.
 const BUTTONS = [0x110, 0x112, 0x111, 0x113, 0x114];
 // What this browser can do beyond the protocol's basics: H.264, and
@@ -28,12 +37,31 @@ const LARGEST_PASTE = 4 * 1024 * 1024;
 // Touch: how far a finger may move and still tap, in pixels; how long to
 // hold before a drag presses, and between taps for a trackpad drag, in
 // milliseconds; how much faster a trackpad finger moves the pointer.
-const TAP_SLOP = 10;
+const TAP_SLOP = 12;
 const HOLD = 450;
 const DOUBLE_TAP = 300;
 const TRACKPAD_SPEED = 1.5;
 // Room kept between the place being typed into and the keyboard, in pixels.
 const KEYBOARD_MARGIN = 72;
+// What an on-screen keyboard covers at the least, in pixels: less is a
+// browser's own toolbar.
+const KEYBOARD_LEAST = 100;
+// How long a keyboard's size has to hold before the windows follow it, and
+// how long it has to be gone before its field lets go, in milliseconds.
+const KEYBOARD_SETTLE = 60;
+const KEYBOARD_GONE = 300;
+// Windows with less height than this above the keyboard also get the room
+// of their bar and of the page's buttons.
+const LEAST_HEIGHT = 200;
+// Around the windows, between them (where dragging resizes them), the
+// height of a window's bar alone, and the least a window is resized to.
+const GAP = 8;
+const BETWEEN = 14;
+const FOLDED = 30;
+const LEAST_SHARE = 96;
+// Sizes go to the machine at most this often while they are dragged (ms).
+const SIZES_MS = 100;
+const ALT = 56;
 // How much an on-screen keyboard's field keeps before it starts afresh.
 const TYPED_KEPT = 200;
 // When three or more fingers on a machine's screen make a gesture there, as
@@ -101,10 +129,13 @@ export class Client extends EventTarget {
   #link = null;
   #desk = null;
   #options = { decoder: "auto", touch: "direct" };
-  #closing = false;
   #reconnects = 0;
   // The timer of the next try, for the machine whose connection was lost.
   #retry = null;
+  // The connection was lost and is being made again: the windows stay on
+  // the page meanwhile, and the page is told nothing.
+  #resuming = false;
+  #resumeTimer = null;
 
   constructor() {
     super();
@@ -185,6 +216,10 @@ export class Client extends EventTarget {
 
   #state(state, error = null) {
     this.state = state;
+    if (this.#resuming) {
+      if (state === "connecting" || state === "connected") return;
+      this.#resumed();
+    }
     this.dispatchEvent(new CustomEvent("state", { detail: { state, machine: this.machine, error } }));
   }
 
@@ -194,6 +229,7 @@ export class Client extends EventTarget {
 
   connect(address) {
     if (!address?.trim()) return;
+    this.#close();
     this.#reconnects = 0;
     const record = this.#saved().find((machine) => sameAddress(machine.address, address));
     this.machine = record
@@ -270,9 +306,37 @@ export class Client extends EventTarget {
     this.#flush();
   }
 
+  // Connected again for good, or given up.
+  #resumed() {
+    this.#resuming = false;
+    clearTimeout(this.#resumeTimer);
+    this.#desk?.interrupted(false);
+  }
+
+  // The connection was lost: makes it again, keeping the windows on the
+  // page. False when it was tried often enough.
+  #resume() {
+    if (performance.now() - (this.#link?.since ?? Infinity) > HELD_MS) this.#reconnects = 0;
+    if (this.#reconnects >= RETRIES || !this.machine?.id) return false;
+    if (!this.#resuming) {
+      this.#resuming = true;
+      this.#resumeTimer = setTimeout(() => {
+        this.#desk?.interrupted(true);
+        this.toast("The connection was lost. Connecting again...");
+      }, QUIET_MS);
+    }
+    this.#close(true);
+    this.state = "connecting";
+    this.#reconnects++;
+    // A hidden page connects once it is looked at again (#visible).
+    if (document.visibilityState === "visible") {
+      this.#retry = setTimeout(() => this.#reopen(), Math.min(RETRY_MS, 250 * this.#reconnects));
+    }
+    return true;
+  }
+
   async #open(address, record) {
-    this.#close();
-    this.#closing = false;
+    this.#close(this.#resuming);
     this.#state("connecting");
     const { host, port } = hostPort(address);
     const hashes = Array.from(certificateHashes(Date.now() / 1000), (value) => ({ algorithm: "sha-256", value }));
@@ -297,6 +361,7 @@ export class Client extends EventTarget {
       this.#read(link, stream.readable.getReader());
     } catch {
       if (this.#link !== link) return;
+      if (this.#resuming && this.#resume()) return;
       this.#close();
       const firefox = /Firefox\//.test(navigator.userAgent) && isPrivate(host);
       this.#state(
@@ -372,12 +437,22 @@ export class Client extends EventTarget {
           );
           return;
         }
-        this.#reconnects = 0;
+        link.since = performance.now();
         this.stopped = false;
         this.machine = { id: event.machine, name: event.name, address: link.address };
         this.canMirror = (event.features & MIRROR) !== 0;
         this.#touch(event.machine, event.name);
         this.#state("connected");
+        if (this.#resuming) {
+          // Not placed again, as when the machine started anew meanwhile.
+          clearTimeout(this.#resumeTimer);
+          this.#resumeTimer = setTimeout(() => {
+            if (!this.#resuming) return;
+            this.#resumed();
+            this.#desk?.dismissed();
+            this.#state(this.state);
+          }, RESUME_MS);
+        }
         // A browser has no edges to choose: only the machine's user places it.
         this.send("Arranged");
         this.#desk?.connected(event.name);
@@ -425,6 +500,7 @@ export class Client extends EventTarget {
     // Allowed again, and waiting to be placed.
     if (name === "Arranged") {
       this.stopped = false;
+      if (this.#resuming) return;
       this.#state("connected");
       return;
     }
@@ -437,8 +513,9 @@ export class Client extends EventTarget {
     if (name === "Dismissed") {
       this.stopped = true;
       this.mirroring = false;
-      this.#state("connected");
       this.#desk?.dismissed();
+      if (this.#resuming) this.#resumed();
+      this.#state("connected");
       return;
     }
     // The whole screen: shown here as long as it comes, used as if placed.
@@ -478,20 +555,16 @@ export class Client extends EventTarget {
   #ended(link) {
     if (this.#link !== link || link.paired) return;
     const was = this.state;
+    // One that lets go of every try may have forgotten this browser.
+    if (this.#resuming && was === "connecting") this.#reconnects += 3;
+    if ((this.#resuming || was === "linked" || was === "connected") && this.#resume()) return;
     this.#close();
-    if (this.#closing) return;
     if (was === "pairing" || was === "code") {
       this.#state("error", was === "pairing" ? "That code did not match. Connect again for a new code." : `${this.machine?.name ?? "The machine"} stopped waiting for the code. Connect again for a new one.`);
       return;
     }
     if (was === "connecting" && link.record) {
       this.#state("error", `${this.machine?.name ?? "The machine"} no longer recognises this browser, or no longer allows browsers. Forget the machine in Settings > Machines here, then connect again to pair.`);
-      return;
-    }
-    if ((was === "linked" || was === "connected") && this.#reconnects < 3 && document.visibilityState === "visible") {
-      this.#reconnects++;
-      this.toast("The connection was lost. Connecting again...");
-      this.#retry = setTimeout(() => this.#reopen(), 500 * this.#reconnects);
       return;
     }
     this.#state("error", `The connection to ${this.machine?.name ?? "the machine"} was lost.`);
@@ -512,22 +585,32 @@ export class Client extends EventTarget {
   // After the tab was hidden, its connection may have been dropped.
   #visible() {
     if (document.visibilityState !== "visible") return;
+    if (this.#resuming && !this.#link) {
+      this.#reconnects = 0;
+      clearTimeout(this.#retry);
+      this.#reopen();
+      return;
+    }
     if (this.state === "error" && this.machine?.id && this.#reconnects !== Infinity) {
       this.#reconnects = 0;
       this.#reopen();
     }
   }
 
-  #close() {
+  // `keep` leaves the windows on the page, for a connection made again.
+  #close(keep = false) {
     // Anything that opens or closes a connection takes the place of a retry.
     clearTimeout(this.#retry);
     this.#retry = null;
+    if (!keep && this.#resuming) {
+      this.#resumed();
+      this.#desk?.disconnected();
+    }
     const link = this.#link;
     this.#link = null;
     if (!link) return;
-    this.#closing = true;
     clearInterval(link.ping);
-    this.#desk?.disconnected();
+    this.#desk?.disconnected(keep);
     try {
       link.writer?.close().catch(() => {});
     } catch {}
@@ -537,7 +620,6 @@ export class Client extends EventTarget {
     try {
       link.connection.free();
     } catch {}
-    this.#closing = false;
     this.latency = null;
     this.mirroring = false;
   }
@@ -566,6 +648,19 @@ class Desk {
   #requests = 0;
   #keyboard;
   #resize;
+  // Each window's part of the page next to the others', and whether only
+  // the focused one is shown, with the others as bars.
+  #shares = new Map();
+  #single = false;
+  #dividers = [];
+  // A bar or divider being dragged.
+  #grab = null;
+  // The machine's pointer pressed a button of a bar, and its Alt is down.
+  #hostPress = null;
+  #hostAlt = false;
+  #told = "";
+  #sizing = 0;
+  #sized = 0;
 
   constructor(element, client) {
     this.#element = element;
@@ -595,10 +690,14 @@ class Desk {
     document.addEventListener("selectionchange", () => this.#typedCaret());
     this.#keyboard.addEventListener("blur", () => {
       if (navigator.virtualKeyboard) navigator.virtualKeyboard.overlaysContent = false;
-      this.#keyboardTop = null;
       this.#keyboardMoved();
     });
-    navigator.virtualKeyboard?.addEventListener("geometrychange", () => this.#keyboardGeometry());
+    navigator.virtualKeyboard?.addEventListener("geometrychange", () => this.#keyboardMoved());
+    window.visualViewport?.addEventListener("resize", () => this.#keyboardMoved());
+    // A tap beside the windows or on a bar must not close the keyboard.
+    element.addEventListener("mousedown", (event) => {
+      if (document.activeElement === this.#keyboard) event.preventDefault();
+    });
     // Pasting here offers the text to the machine, as Send clipboard does.
     this.#keyboard.addEventListener("paste", (event) => {
       // A paste key's paste is #paste's.
@@ -630,19 +729,51 @@ class Desk {
     this.#clear();
   }
 
-  disconnected() {
+  // With `keep` the connection is made again: the windows stay as they are.
+  disconnected(keep = false) {
     this.#edge = null;
     if (this.#moving) cancelAnimationFrame(this.#moving.frame);
     this.#moving = null;
     this.#here = false;
     this.#pointer.hidden = true;
-    this.#clear();
+    this.#hovered = this.#pressed = this.#hostPress = null;
+    this.#hostAlt = false;
+    this.#release();
+    this.#held.clear();
+    if (!keep) this.#clear();
+  }
+
+  // The windows show that they are waiting for the connection.
+  interrupted(waiting) {
+    this.#element.classList.toggle("handoff-waiting", waiting);
+  }
+
+  // The machine's windows that go on here after a lost connection. Their
+  // pictures start over, and the machine is told their sizes again.
+  #resumed(windows) {
+    const kept = new Set(windows.map((resumed) => resumed.window));
+    for (const id of [...this.#order]) if (!kept.has(id)) this.#gone(id);
+    for (const resumed of windows) {
+      const window = this.#windows.get(resumed.window);
+      if (window) {
+        window.info(resumed.title, resumed.app_id);
+        window.restart();
+      } else this.#shown({ ...resumed, width: 0, height: 0, button: 0, float: false });
+    }
+    const focused = this.#focused;
+    this.#focused = null;
+    this.#focus(focused ?? this.#order.at(-1) ?? null);
+    this.#layout();
   }
 
   #clear() {
     for (const window of this.#windows.values()) window.close();
     this.#windows.clear();
     this.#order = [];
+    this.#shares.clear();
+    this.#single = false;
+    this.#release();
+    this.#divide([]);
     this.#hovered = this.#pressed = this.#focused = null;
     this.#count();
   }
@@ -651,6 +782,7 @@ class Desk {
   // opposite edge here.
   placed(side) {
     this.#edge = { Left: "right", Right: "left", Top: "bottom", Bottom: "top" }[side] ?? "left";
+    this.#told = "";
     this.#tellSize();
     this.#count();
   }
@@ -676,6 +808,9 @@ class Desk {
 
   #tellSize() {
     const { width, height } = this.#size();
+    const told = `${width} ${height} ${this.#edge}`;
+    if (told === this.#told) return;
+    this.#told = told;
     this.#client.send({ ScreenSize: { width, height } });
     const vertical = this.#edge === "left" || this.#edge === "right";
     this.#client.send({ Span: { length: vertical ? height : width } });
@@ -706,9 +841,11 @@ class Desk {
         if (this.#here) this.#scrollAt(this.#pointerAt(), body);
         break;
       case "Key":
+        if (body.key === ALT) this.#hostAlt = body.pressed;
         this.#keyTo(body.key, body.pressed);
         break;
       case "CarriedModifiers":
+        this.#hostAlt = body.keys.includes(ALT);
         for (const key of body.keys) this.#keyTo(key, true);
         break;
       case "WindowShown":
@@ -721,9 +858,7 @@ class Desk {
         this.#gone(body.window);
         break;
       case "WindowsResumed":
-        for (const resumed of body.windows) {
-          if (!this.#windows.has(resumed.window)) this.#shown({ ...resumed, width: 0, height: 0, button: 0, float: false });
-        }
+        this.#resumed(body.windows);
         break;
       case "Selection":
         this.#machineSelection(body);
@@ -771,6 +906,10 @@ class Desk {
   }
 
   #shown(body) {
+    // Shown again after a lost connection.
+    this.#windows.get(body.window)?.close();
+    this.#order = this.#order.filter((other) => other !== body.window);
+    if (this.#focused === body.window) this.#focused = null;
     const window = new SharedWindow(body, this);
     this.#windows.set(body.window, window);
     this.#order.push(body.window);
@@ -785,51 +924,261 @@ class Desk {
     if (!window) return;
     window.close();
     this.#windows.delete(id);
+    this.#shares.delete(id);
+    if (this.#grab) this.#release();
     this.#order = this.#order.filter((other) => other !== id);
+    if (this.#order.length < 2) this.#single = false;
     if (this.#hovered === id) this.#hovered = null;
     if (this.#pressed?.window === id) this.#pressed = null;
-    if (this.#focused === id) this.#focused = null;
+    if (this.#focused === id) {
+      // Typing goes on in a window that is still here.
+      this.#focused = null;
+      this.#focus(this.#order.at(-1) ?? null);
+    }
     this.#layout();
     this.#count();
   }
 
-  // Windows share the page side by side, each as wide as its share. The
-  // machine's whole screen fills the page.
+  // Windows share the page, above each other or side by side, each as large
+  // as its share, or only the focused one is open (#single, or with little
+  // room above an on-screen keyboard). The
+  // machine's whole screen fills the page. An on-screen keyboard makes them
+  // less high, so programs keep what is typed into in sight themselves.
   #layout() {
     const { width, height } = this.#size();
     const count = this.#order.length;
     if (this.#edge) this.#tellSize();
     const screen = this.#windows.get(SCREEN);
+    const room = this.#roomAbove(height);
     if (screen) {
       // With an on-screen keyboard up, the screen fits in what it leaves.
-      const top = this.#element.getBoundingClientRect().top;
-      const room = this.#keyboardTop == null ? height : Math.max(1, Math.min(height, Math.round(this.#keyboardTop - top)));
-      const before = screen.view();
       screen.place({ left: 0, top: 0, width, height: room });
       // Zoomed in, the place last pointed at stays above the keyboard.
-      const after = screen.view();
-      if (room < height && this.#lookAt && before && after) {
-        const y = this.#lookAt.y + after.y - before.y;
-        screen.zoom(1, { x: 0, y: 0 }, { x: 0, y: Math.min(0, room - KEYBOARD_MARGIN - y) });
-      }
+      if (room < height) screen.reveal();
       this.#askScreenSize(screen);
       return;
     }
+    this.#element.classList.toggle("handoff-many", count > 1);
     if (!count) return;
-    const gap = 8;
     // Windows start below the page's settings button (desk.css).
-    const top = parseFloat(getComputedStyle(this.#element).paddingTop) || gap;
-    const share = (width - gap * (count + 1)) / count;
-    this.#order.forEach((id, index) => {
-      const window = this.#windows.get(id);
-      const box = { left: gap + index * (share + gap), top, width: share, height: height - top - gap };
-      window.place(box);
-      const content = window.content();
-      const room = { left: -Math.round(content.left), top: -Math.round(content.top), width, height };
-      this.#client.send({
-        WindowSize: { window: id, width: Math.max(1, Math.round(content.width)), height: Math.max(1, Math.round(content.height)), room },
+    let top = parseFloat(getComputedStyle(this.#element).paddingTop) || GAP;
+    // Hardly any room above the keyboard, as on a phone held sideways: the
+    // windows get all of it.
+    const tight = room < height && room - top - GAP < LEAST_HEIGHT;
+    if (tight) top = GAP;
+    this.#element.classList.toggle("handoff-tight", tight);
+    const free = room - top - GAP;
+    const rows = this.#rows();
+    const crowded = rows && room < height && (free - BETWEEN * (count - 1)) / count < LEAST_HEIGHT;
+    const single = count > 1 && (this.#single || crowded);
+    this.#element.classList.toggle("handoff-single", this.#single);
+    const across = { left: GAP, width: width - 2 * GAP };
+    if (single) {
+      // The focused window, with the others as bars above and below it.
+      const open = this.#focused ?? this.#order.at(-1);
+      const bar = tight ? 0 : FOLDED + GAP;
+      let at = top;
+      for (const id of this.#order) {
+        const folded = id !== open;
+        const size = folded ? bar - GAP : free - bar * (count - 1);
+        this.#windows.get(id).place({ ...across, top: at, height: Math.max(1, size) }, folded ? (tight ? "hidden" : "folded") : "");
+        at += folded ? bar : size + GAP;
+      }
+      this.#divide([]);
+    } else {
+      const length = (rows ? free : width - 2 * GAP) - BETWEEN * (count - 1);
+      const total = this.#order.reduce((sum, id) => sum + this.#share(id), 0);
+      const dividers = [];
+      let at = rows ? top : GAP;
+      this.#order.forEach((id, index) => {
+        const size = Math.max(1, (length * this.#share(id)) / total);
+        this.#windows.get(id).place(rows ? { ...across, top: at, height: size } : { left: at, top, width: size, height: Math.max(1, free) });
+        at += size;
+        if (index < count - 1) {
+          dividers.push(rows ? { ...across, top: at, height: BETWEEN } : { left: at, top, width: BETWEEN, height: Math.max(1, free) });
+        }
+        at += BETWEEN;
       });
+      this.#divide(dividers);
+    }
+    this.#sizesSoon();
+  }
+
+  // On an upright page the windows are above each other, else side by side.
+  #rows() {
+    const { width, height } = this.#size();
+    return height > width;
+  }
+
+  #share(id) {
+    return this.#shares.get(id) ?? 1;
+  }
+
+  // Puts the dividers between the windows.
+  #divide(boxes) {
+    while (this.#dividers.length > boxes.length) this.#dividers.pop().remove();
+    while (this.#dividers.length < boxes.length) {
+      const divider = document.createElement("div");
+      divider.className = "handoff-divider";
+      divider.dataset.index = this.#dividers.length;
+      this.grip(divider);
+      this.#element.append(divider);
+      this.#dividers.push(divider);
+    }
+    const rows = this.#rows();
+    boxes.forEach((box, index) => {
+      const divider = this.#dividers[index];
+      divider.classList.toggle("rows", rows);
+      for (const side of ["left", "top", "width", "height"]) divider.style[side] = `${box[side]}px`;
     });
+  }
+
+  // Tells the machine the windows' sizes: at once, or now and then while
+  // they keep changing.
+  #sizesSoon() {
+    clearTimeout(this.#sizing);
+    const wait = this.#sized + SIZES_MS - performance.now();
+    if (this.#grab && wait > 0) {
+      this.#sizing = setTimeout(() => this.#tellSizes(), wait);
+      return;
+    }
+    this.#tellSizes();
+  }
+
+  #tellSizes() {
+    this.#sized = performance.now();
+    const { width, height } = this.#size();
+    const room = this.#roomAbove(height);
+    for (const [id, window] of this.#windows) {
+      if (id === SCREEN || window.folded) continue;
+      const content = window.content();
+      const around = { left: -Math.round(content.left), top: -Math.round(content.top), width, height: room };
+      const size = { width: Math.max(1, Math.round(content.width)), height: Math.max(1, Math.round(content.height)), room: around };
+      const told = JSON.stringify(size);
+      if (told === window.told) continue;
+      if (this.#client.send({ WindowSize: { window: id, ...size } })) window.told = told;
+    }
+  }
+
+  // --- Dragging bars and dividers ---
+
+  // Makes a bar or divider one to drag, with this device's own pointers.
+  grip(element, id = null) {
+    let pointer = null;
+    element.addEventListener("pointerdown", (event) => {
+      if (!this.#linked || event.button !== 0 || event.target.closest("button")) return;
+      element.setPointerCapture?.(event.pointerId);
+      pointer = event.pointerId;
+      this.#take(element, id, this.#pagePoint(event));
+    });
+    element.addEventListener("pointermove", (event) => {
+      if (event.pointerId === pointer) this.#drag(this.#pagePoint(event));
+    });
+    for (const type of ["pointerup", "pointercancel"]) {
+      element.addEventListener(type, (event) => {
+        if (event.pointerId !== pointer) return;
+        pointer = null;
+        this.#release();
+      });
+    }
+  }
+
+  #take(element, id, at) {
+    this.#release();
+    if (id != null) {
+      this.#focus(id);
+      this.#grab = { id, start: at, moved: false };
+      return;
+    }
+    const index = Number(element.dataset.index);
+    const pair = [this.#order[index], this.#order[index + 1]];
+    if (pair.includes(undefined)) return;
+    const rows = this.#rows();
+    const sizes = pair.map((other) => this.#windows.get(other).box[rows ? "height" : "width"]);
+    this.#grab = { pair, rows, sizes, start: at, divider: element };
+    element.classList.add("held");
+  }
+
+  #drag(at) {
+    const grab = this.#grab;
+    if (!grab) return;
+    if (grab.pair) {
+      const [first, second] = grab.sizes;
+      const all = first + second;
+      const least = Math.min(LEAST_SHARE, all / 2);
+      const wanted = first + (grab.rows ? at.y - grab.start.y : at.x - grab.start.x);
+      const size = Math.min(all - least, Math.max(least, wanted));
+      const shares = this.#share(grab.pair[0]) + this.#share(grab.pair[1]);
+      this.#shares.set(grab.pair[0], (shares * size) / all);
+      this.#shares.set(grab.pair[1], (shares * (all - size)) / all);
+      this.#layout();
+      return;
+    }
+    if (!grab.moved && Math.hypot(at.x - grab.start.x, at.y - grab.start.y) <= TAP_SLOP) return;
+    grab.moved = true;
+    this.#windows.get(grab.id)?.element.classList.add("moving");
+    // Only where windows have places of their own to swap.
+    if (!this.#dividers.length) return;
+    const over = this.#order.find((id) => {
+      const { left, top, width, height } = this.#windows.get(id).box;
+      return at.x >= left && at.y >= top && at.x < left + width && at.y < top + height;
+    });
+    if (over == null || over === grab.id) return;
+    // They swap places, sizes included, so the pointer is in its own now.
+    const [from, to] = [this.#order.indexOf(grab.id), this.#order.indexOf(over)];
+    const [mine, theirs] = [this.#share(grab.id), this.#share(over)];
+    this.#order[from] = over;
+    this.#order[to] = grab.id;
+    this.#shares.set(grab.id, theirs);
+    this.#shares.set(over, mine);
+    this.#layout();
+  }
+
+  #release() {
+    const grab = this.#grab;
+    if (!grab) return;
+    this.#grab = null;
+    grab.divider?.classList.remove("held");
+    if (grab.id != null) this.#windows.get(grab.id)?.element.classList.remove("moving");
+    if (this.#linked) this.#tellSizes();
+  }
+
+  // Shows one window as large as it goes, or all of them again.
+  zoomWindow(id) {
+    if (!this.#linked) return;
+    this.#single = !(this.#single && this.#focused === id) && this.#order.length > 1;
+    this.#focus(id);
+    this.#layout();
+  }
+
+  // The machine's pointer pressed or let go beside the windows' contents:
+  // on a bar, its buttons or a divider. True when it was for those.
+  #hostButton(at, button, pressed) {
+    if (button !== BUTTONS[0]) return false;
+    const rect = this.#element.getBoundingClientRect();
+    const hit = document.elementFromPoint(at.x + rect.left, at.y + rect.top);
+    const press = hit?.closest?.(".handoff-window-button");
+    if (!pressed) {
+      if (this.#grab) {
+        this.#release();
+        return true;
+      }
+      const held = this.#hostPress;
+      this.#hostPress = null;
+      if (held && held === press) held.click();
+      return held != null;
+    }
+    if (this.#pressed || this.#windows.has(SCREEN)) return false;
+    const under = this.#under(at);
+    if (under && !this.#hostAlt) return false;
+    const element = hit?.closest?.(".handoff-divider, .handoff-window");
+    if (!element || !this.#element.contains(element)) return false;
+    if (press && !this.#hostAlt) this.#hostPress = press;
+    else {
+      const id = this.#order.find((other) => this.#windows.get(other).element === element) ?? null;
+      this.#take(element, id, at);
+    }
+    return true;
   }
 
   // The machine sends its screen at the size it shows here, in this
@@ -855,6 +1204,8 @@ class Desk {
     this.#focused = id;
     for (const [other, window] of this.#windows) window.focused(other === id);
     if (id != null) this.#client.send({ WindowFocus: { window: id, focused: true } });
+    // Another window may be the open one now.
+    if (this.#order.length > 1) this.#layout();
   }
 
   // --- The machine's pointer, while it is on this device ---
@@ -882,6 +1233,9 @@ class Desk {
   #away() {
     if (!this.#here) return;
     this.#here = false;
+    this.#hostAlt = false;
+    this.#hostPress = null;
+    this.#release();
     this.#drawPointer();
     if (this.#hovered != null) this.#client.send({ WindowLeave: { window: this.#hovered } });
     this.#hovered = null;
@@ -933,7 +1287,15 @@ class Desk {
       top: at.y < 0 && { along: at.x / width },
       bottom: at.y >= height && { along: at.x / width },
     }[this.#edge];
-    if (back && !this.#pressed) {
+    if (back && !this.#pressed && !this.#grab?.pair) {
+      // A window dragged along goes home, still held there.
+      const id = this.#grab?.id;
+      if (id != null) {
+        const { left, width: wide } = this.#windows.get(id).box;
+        const grab = [Math.min(1, Math.max(0, (from.x - left) / wide)), 0.02];
+        this.#client.send({ WindowBack: { window: id, grab, button: BUTTONS[0] } });
+        this.#gone(id);
+      }
       this.#client.send({ Return: { along: Math.min(1, Math.max(0, back.along)) } });
       this.#away();
       return;
@@ -943,7 +1305,8 @@ class Desk {
     this.#pointer.dataset.x = at.x;
     this.#pointer.dataset.y = at.y;
     this.#drawPointer();
-    this.#hover(at);
+    if (this.#grab) this.#drag(at);
+    else this.#hover(at);
   }
 
   #drawPointer() {
@@ -991,6 +1354,7 @@ class Desk {
 
   #button(button, pressed) {
     if (!this.#here) return;
+    if (this.#hostButton(this.#pointerAt(), button, pressed)) return;
     this.#buttonAt(this.#pointerAt(), button, pressed);
   }
 
@@ -1050,7 +1414,8 @@ class Desk {
 
   // Fingers on the windows, as on a phone ("direct"): a tap clicks where it
   // lands, a drag scrolls, holding still and then dragging presses and drags
-  // (to select or move), and a tap with two fingers right-clicks. Or as on a
+  // (to select or move), and a tap with two fingers right-clicks. Two
+  // fingers dragging move a window too large for its place. Or as on a
   // laptop's touchpad ("trackpad"): a finger moves the pointer, a tap
   // clicks where it is, tapping and then holding drags, and two fingers
   // scroll or, tapped, right-click.
@@ -1063,8 +1428,14 @@ class Desk {
     const trackpad = this.#client.option("touch") === "trackpad";
     const { type, pointerId } = event;
     if (type === "pointerdown") {
+      // The first finger down: one still known was lifted unseen, such as
+      // on a window that went away, and would spoil every gesture after it.
+      if (event.isPrimary && this.#fingers.size) {
+        this.#fingers.clear();
+        if (this.#gesture) this.#endGesture(true, trackpad);
+      }
       event.target.setPointerCapture?.(pointerId);
-      this.#fingers.set(pointerId, at);
+      this.#fingers.set(pointerId, { ...at, start: at });
       if (this.#fingers.size === 1) this.#startGesture(at, trackpad);
       else if (this.#gesture && !this.#gesture.dragging) {
         this.#gesture.two = true;
@@ -1077,10 +1448,12 @@ class Desk {
     const gesture = this.#gesture;
     if (!from || !gesture) return;
     if (type === "pointermove") {
-      this.#fingers.set(pointerId, at);
+      this.#fingers.set(pointerId, { ...at, start: from.start });
       const right = at.x - from.x;
       const down = at.y - from.y;
-      gesture.moved += Math.abs(right) + Math.abs(down);
+      // How far from where it landed, not the way it went: a finger held
+      // still trembles, and that adds up.
+      gesture.moved = Math.max(gesture.moved, Math.hypot(at.x - from.start.x, at.y - from.start.y));
       gesture.at = at;
       if (gesture.many) {
         this.#moveMany(gesture.many);
@@ -1097,10 +1470,17 @@ class Desk {
       const share = this.#fingers.size > 1 ? 0.5 : 1;
       if (gesture.dragging && !trackpad) this.#hover(at);
       else if (trackpad && !gesture.two) this.#movePointer(right * TRACKPAD_SPEED, down * TRACKPAD_SPEED);
-      else if (gesture.two || gesture.moved > TAP_SLOP) {
+      else if (gesture.moved > TAP_SLOP) {
         clearTimeout(gesture.hold);
+        const place = trackpad ? this.#pointerAt() : gesture.start;
+        // The machine scrolls what its pointer is on: the finger's window,
+        // not the one tapped last.
+        if (!gesture.scrolling && !trackpad) this.#hover(place);
         gesture.scrolling = true;
-        this.#scrollFinger(trackpad ? this.#pointerAt() : gesture.start, -right * share, -down * share);
+        let rest = { x: right * share, y: down * share };
+        // Two fingers first move a window that is larger than its place here.
+        if (gesture.two) rest = this.#windows.get(this.#under(place)?.id)?.slide(rest) ?? rest;
+        if (rest.x || rest.y) this.#scrollFinger(place, -rest.x, -rest.y);
       }
     } else if (type === "pointerup" || type === "pointercancel") {
       this.#fingers.delete(pointerId);
@@ -1220,7 +1600,8 @@ class Desk {
     }
     const tap = !cancelled && gesture.moved <= TAP_SLOP && performance.now() - gesture.began < HOLD;
     if (!tap) return;
-    if (!trackpad) this.#hover(point);
+    if (trackpad) this.#looking(point);
+    else this.#hover(point);
     const button = gesture.two ? BUTTONS[2] : BUTTONS[0];
     this.#buttonAt(point, button, true);
     this.#buttonAt(point, button, false);
@@ -1246,32 +1627,23 @@ class Desk {
 
   // --- Room for an on-screen keyboard ---
 
-  // Where the user last pointed: kept above an on-screen keyboard.
-  #lookAt = null;
   // The top of the on-screen keyboard in the page, or null while hidden.
   #keyboardTop = null;
+  #keyboardSettling = 0;
 
+  // The user pointed here: kept above an on-screen keyboard.
   #looking(at) {
-    this.#lookAt = at;
+    const under = this.#under(at);
+    if (under) this.#windows.get(under.id).looked(under);
     // The caret moves on the machine: what was typed is no longer before it.
     this.#forgetTyped();
-    this.#pan();
   }
 
-  // Slides the windows up so the place being typed into stays above the
-  // keyboard, and back down when it closes.
-  #pan() {
-    const element = this.#element;
-    const shift = Number(element.dataset.shift || 0);
-    let next = 0;
-    // A mirrored screen is fitted above the keyboard instead (#layout).
-    if (this.#keyboardTop != null && this.#lookAt && !this.#windows.has(SCREEN)) {
-      const top = element.getBoundingClientRect().top + shift;
-      next = Math.max(0, Math.round(top + this.#lookAt.y + KEYBOARD_MARGIN - this.#keyboardTop));
-    }
-    if (next === shift) return;
-    element.dataset.shift = next;
-    element.style.transform = next ? `translateY(${-next}px)` : "";
+  // How much of the page's height an on-screen keyboard leaves.
+  #roomAbove(height) {
+    if (this.#keyboardTop == null) return height;
+    const top = this.#element.getBoundingClientRect().top;
+    return Math.max(1, Math.min(height, Math.round(this.#keyboardTop - top)));
   }
 
   wheel(event) {
@@ -1453,23 +1825,42 @@ class Desk {
       this.#client.toast("No window is selected here. Show or tap a window first.");
       return false;
     }
-    // The keyboard covers the page instead of shrinking it, and #pan keeps
-    // the place being typed into in sight; other fields keep the browser's
-    // own behaviour.
+    // The keyboard covers the page, and #layout fits the windows above it;
+    // other fields keep the browser's own behaviour.
     if (navigator.virtualKeyboard) navigator.virtualKeyboard.overlaysContent = true;
     this.#keyboard.focus({ preventScroll: true });
     return true;
   }
 
-  #keyboardGeometry() {
-    const { height, y } = navigator.virtualKeyboard.boundingRect;
-    this.#keyboardTop = height > 0 && document.activeElement === this.#keyboard ? y : null;
-    this.#keyboardMoved();
+  // Where the keyboard's top is now. A browser that lets it cover the page
+  // says so (showKeyboard); others make the visible part of the page smaller.
+  #findKeyboard() {
+    if (document.activeElement !== this.#keyboard) return null;
+    const tops = [];
+    const covering = navigator.virtualKeyboard?.boundingRect;
+    if (covering?.height > 0) tops.push(covering.y);
+    const visible = window.visualViewport;
+    if (visible && window.innerHeight - visible.height * visible.scale > KEYBOARD_LEAST) tops.push(visible.offsetTop + visible.height);
+    return tops.length ? Math.min(...tops) : null;
   }
 
+  // The keyboard came, went or changed size, perhaps in many small steps:
+  // the windows follow once it stays.
   #keyboardMoved() {
-    if (this.#windows.has(SCREEN)) this.#layout();
-    else this.#pan();
+    clearTimeout(this.#keyboardSettling);
+    this.#keyboardSettling = setTimeout(() => {
+      const top = this.#findKeyboard();
+      if (top === this.#keyboardTop) return;
+      this.#keyboardTop = top;
+      this.#layout();
+      // Closed with the phone's own key: its field lets go too, so that the
+      // keyboard button shows it again at the first press.
+      if (top == null && document.activeElement === this.#keyboard) {
+        this.#keyboardSettling = setTimeout(() => {
+          if (this.#findKeyboard() == null) this.#keyboard.blur();
+        }, KEYBOARD_GONE);
+      }
+    }, KEYBOARD_SETTLE);
   }
 
   // --- The clipboard ---
@@ -1531,6 +1922,11 @@ class Desk {
 class SharedWindow {
   element;
   cursorImage = null;
+  // Where it is on the page, whether only its bar shows (or nothing), and
+  // the size the machine was last told.
+  box = { left: 0, top: 0, width: 0, height: 0 };
+  folded = false;
+  told = "";
   #desk;
   #id;
   #canvas;
@@ -1555,6 +1951,11 @@ class SharedWindow {
   #zoom = 1;
   // Where the screen's picture is in the content, in page pixels.
   #view = null;
+  // How far a window larger than its place is moved here, and where the
+  // user last pointed in it: in its logical pixels, or for the screen as a
+  // part of its picture.
+  #slide = { x: 0, y: 0 };
+  #looked = null;
 
   constructor({ window, title, app_id: app }, desk) {
     this.#desk = desk;
@@ -1578,7 +1979,15 @@ class SharedWindow {
     close.className = "handoff-window-button";
     close.textContent = "Close";
     close.addEventListener("click", () => desk.close(window));
-    bar.append(back, close);
+    const zoom = document.createElement("button");
+    zoom.type = "button";
+    zoom.className = "handoff-window-button handoff-window-zoom";
+    zoom.setAttribute("aria-label", "Show only this window, or all");
+    zoom.innerHTML =
+      '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 2H12v3.5M12 2 8 6M5.5 12H2V8.5M2 12l4-4"/></svg>';
+    zoom.addEventListener("click", () => desk.zoomWindow(window));
+    bar.append(zoom, back, close);
+    desk.grip(bar, window);
     this.#content = document.createElement("div");
     this.#content.className = "handoff-window-content";
     this.#canvas = document.createElement("canvas");
@@ -1608,14 +2017,61 @@ class SharedWindow {
     this.element.classList.toggle("focused", focused);
   }
 
-  place({ left, top, width, height }) {
+  // `fold` is "folded" for the bar alone and "hidden" for nothing at all.
+  place({ left, top, width, height }, fold = "") {
+    this.box = { left, top, width, height };
+    this.folded = fold !== "";
+    this.element.classList.toggle("folded", fold === "folded");
+    this.element.hidden = fold === "hidden";
     Object.assign(this.element.style, { left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px` });
     if (this.#screen) this.#fit();
+    else if (!this.folded) this.reveal();
   }
 
-  // Where the screen's picture is in the content, or null before the first one.
-  view() {
-    return this.#view ? { ...this.#view } : null;
+  looked({ across, down }) {
+    const canvas = this.#canvas;
+    this.#looked = this.#screen ? { x: across / canvas.width, y: down / canvas.height } : { x: across, y: down };
+  }
+
+  // Moves the picture, where it is larger than its place, so that where the
+  // user last pointed is in sight with some room below it.
+  reveal() {
+    const looked = this.#looked;
+    const { height } = this.#content.getBoundingClientRect();
+    const lowest = height - Math.min(KEYBOARD_MARGIN, height / 3);
+    if (this.#screen) {
+      if (!looked || !this.#view) return;
+      const y = this.#view.y + looked.y * this.#view.height;
+      this.zoom(1, { x: 0, y: 0 }, { x: 0, y: Math.min(0, lowest - y) });
+      return;
+    }
+    this.slide({ x: 0, y: looked ? Math.min(0, lowest - (looked.y + this.#slide.y)) : 0 });
+  }
+
+  // Moves a window larger than its place by as much as is out of sight
+  // there. Returns the movement left over.
+  slide({ x, y }) {
+    if (this.#screen) return { x, y };
+    const box = this.#content.getBoundingClientRect();
+    const within = (wanted, size, room) => Math.min(0, Math.max(Math.min(0, room - size), wanted));
+    const before = this.#slide;
+    this.#slide = {
+      x: within(before.x + x, this.#body.width / this.#scale, box.width),
+      y: within(before.y + y, this.#body.height / this.#scale, box.height),
+    };
+    this.#placePicture();
+    return { x: x - (this.#slide.x - before.x), y: y - (this.#slide.y - before.y) };
+  }
+
+  // The window itself fills the content; menus reach past it.
+  #placePicture() {
+    const scale = this.#scale;
+    Object.assign(this.#canvas.style, {
+      width: `${this.#canvas.width / scale}px`,
+      height: `${this.#canvas.height / scale}px`,
+      left: `${this.#slide.x - this.#body.left / scale}px`,
+      top: `${this.#slide.y - this.#body.top / scale}px`,
+    });
   }
 
   // The size to ask for the machine's screen, in this device's pixels.
@@ -1677,7 +2133,7 @@ class SharedWindow {
       const within = (offset, start, length, pixels) => Math.min(pixels - 1, Math.max(0, ((offset - start) / length) * pixels));
       return { across: within(across, view.x, view.width, this.#canvas.width), down: within(down, view.y, view.height, this.#canvas.height) };
     }
-    return { across, down };
+    return { across: across - this.#slide.x, down: down - this.#slide.y };
   }
 
   picture(event, client) {
@@ -1694,16 +2150,12 @@ class SharedWindow {
       this.#fit();
       return;
     }
+    const before = this.#body;
     if (event.scale > 0) this.#scale = event.scale;
     if (event.body?.width) this.#body = event.body;
-    // The window itself fills the content; menus reach past it.
-    const scale = this.#scale;
-    Object.assign(canvas.style, {
-      width: `${event.width / scale}px`,
-      height: `${event.height / scale}px`,
-      left: `${-this.#body.left / scale}px`,
-      top: `${-this.#body.top / scale}px`,
-    });
+    // The window took another size: what was pointed at stays in sight.
+    if (before.width !== this.#body.width || before.height !== this.#body.height) this.reveal();
+    else this.#placePicture();
   }
 
   cursor(image) {
@@ -1795,6 +2247,15 @@ class SharedWindow {
       this.#makeDecoder("auto");
       this.#desk.lost(this.#id);
     }
+  }
+
+  // A new connection: pictures and video start over.
+  restart() {
+    this.told = "";
+    if (this.#decoder && this.#decoder.state !== "closed") this.#decoder.close();
+    this.#decoder = null;
+    this.#waitingForKey = true;
+    this.#timing.clear();
   }
 
   restartVideo() {
