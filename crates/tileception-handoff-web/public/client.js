@@ -103,6 +103,8 @@ export class Client extends EventTarget {
   #options = { decoder: "auto", touch: "direct" };
   #closing = false;
   #reconnects = 0;
+  // The timer of the next try, for the machine whose connection was lost.
+  #retry = null;
 
   constructor() {
     super();
@@ -489,7 +491,7 @@ export class Client extends EventTarget {
     if ((was === "linked" || was === "connected") && this.#reconnects < 3 && document.visibilityState === "visible") {
       this.#reconnects++;
       this.toast("The connection was lost. Connecting again...");
-      setTimeout(() => this.#reopen(), 500 * this.#reconnects);
+      this.#retry = setTimeout(() => this.#reopen(), 500 * this.#reconnects);
       return;
     }
     this.#state("error", `The connection to ${this.machine?.name ?? "the machine"} was lost.`);
@@ -517,6 +519,9 @@ export class Client extends EventTarget {
   }
 
   #close() {
+    // Anything that opens or closes a connection takes the place of a retry.
+    clearTimeout(this.#retry);
+    this.#retry = null;
     const link = this.#link;
     this.#link = null;
     if (!link) return;
