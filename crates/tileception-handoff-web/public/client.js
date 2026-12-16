@@ -612,6 +612,8 @@ class Desk {
 
   disconnected() {
     this.#edge = null;
+    if (this.#moving) cancelAnimationFrame(this.#moving.frame);
+    this.#moving = null;
     this.#here = false;
     this.#pointer.hidden = true;
     this.#clear();
@@ -665,6 +667,8 @@ class Desk {
 
   // Messages about windows and input from the machine.
   message(name, body) {
+    // Whatever comes after a move happens where the pointer moved to.
+    if (name !== "Motion") this.#moveNow();
     switch (name) {
       case "Enter":
         this.#enter(body.along);
@@ -673,7 +677,7 @@ class Desk {
         this.#away();
         break;
       case "Motion":
-        this.#motion(body.right, body.down);
+        this.#moveSoon(body.right, body.down);
         break;
       case "Button":
         this.#button(body.button, body.pressed);
@@ -871,6 +875,31 @@ class Desk {
 
   #pointerAt() {
     return { x: Number(this.#pointer.dataset.x), y: Number(this.#pointer.dataset.y) };
+  }
+
+  // Movement of the machine's pointer not shown yet.
+  #moving = null;
+
+  // A mouse can report a thousand moves a second. Each one drawn and
+  // answered by itself is more than a phone keeps up with: what follows
+  // waits behind them, until the machine hears nothing and hangs up. They
+  // are added up and shown once per frame.
+  #moveSoon(right, down) {
+    if (!this.#here) return;
+    if (this.#moving) {
+      this.#moving.right += right;
+      this.#moving.down += down;
+      return;
+    }
+    this.#moving = { right, down, frame: requestAnimationFrame(() => this.#moveNow()) };
+  }
+
+  #moveNow() {
+    const moving = this.#moving;
+    if (!moving) return;
+    this.#moving = null;
+    cancelAnimationFrame(moving.frame);
+    this.#motion(moving.right, moving.down);
   }
 
   #motion(right, down) {
@@ -1440,6 +1469,11 @@ class Desk {
     this.#client.send({ DataEnd: { request, failed: !offered } });
   }
 
+  // The machine's copy being fetched, and the last one put on this device's
+  // clipboard.
+  #copying = null;
+  #copied = null;
+
   // The machine copied something: text goes to this device's clipboard.
   #machineSelection({ target, version, mime_types }) {
     if (target !== "Clipboard") return;
@@ -1447,6 +1481,7 @@ class Desk {
     if (!type) return;
     const request = ++this.#requests;
     this.#fetches.set(request, []);
+    this.#copying = { request, version };
     this.#client.send({ Fetch: { request, target, version, mime_type: type } });
   }
 
@@ -1462,7 +1497,13 @@ class Desk {
       bytes.set(piece, at);
       at += piece.length;
     }
-    navigator.clipboard?.writeText(new TextDecoder().decode(bytes)).catch(() => {});
+    if (this.#copying?.request !== request) return;
+    const copied = { machine: this.#client.machine?.id, version: this.#copying.version, text: new TextDecoder().decode(bytes) };
+    const last = this.#copied;
+    // The machine offers its clipboard again after a reconnect. Writing the
+    // same copy twice would replace what this device copied since.
+    if (last && last.machine === copied.machine && last.version === copied.version && last.text === copied.text) return;
+    navigator.clipboard?.writeText(copied.text).then(() => (this.#copied = copied), () => {});
   }
 }
 
