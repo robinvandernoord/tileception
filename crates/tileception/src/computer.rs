@@ -277,6 +277,9 @@ pub struct Computer {
     /// When a window last drew more than [`SMALL_CHANGE`].
     changed: Instant,
     run: Option<Run>,
+    /// Observations whose picture is not sent yet. One taken out of here,
+    /// as the screen locks or the person stops the agent, is never sent.
+    observing: BTreeSet<u64>,
     /// Pictures encoded off the compositor thread come back here.
     encoded: Option<(channel::Sender<Encoded>, RegistrationToken)>,
     /// The agent's own pointer and keyboard (`computer_seat.rs`).
@@ -291,6 +294,7 @@ impl Default for Computer {
         Computer {
             changed: Instant::now(),
             run: None,
+            observing: BTreeSet::new(),
             encoded: None,
             seat: None,
             consent: Consent::default(),
@@ -360,9 +364,7 @@ impl Tileception {
     pub(crate) fn computer(&mut self, command: ComputerCommand) -> Result<String, String> {
         match command {
             ComputerCommand::Stop => {
-                if let Some(run) = self.computer.run.take() {
-                    self.reply_later(run.request, Err("stopped by the person".into()));
-                }
+                self.computer_cancel("stopped by the person");
                 for (request, _) in std::mem::take(&mut self.computer.waiting) {
                     self.reply_later(request, Err("stopped by the person".into()));
                 }
@@ -399,20 +401,50 @@ impl Tileception {
                     Consent::Refused(when) if when.elapsed() < REFUSED_FOR => {
                         return Err("the person did not allow computer use; try again later".into());
                     }
-                    Consent::Asking(_) => {
-                        self.computer.waiting.push((request, command.clone()));
-                        self.defer_reply_for(request, CONSENT_WAIT + budget(&command), "the person did not answer");
-                        return Ok(String::new());
-                    }
-                    Consent::Unasked | Consent::Refused(_) => {
-                        self.ask_consent();
-                        self.computer.waiting.push((request, command.clone()));
+                    asked => {
+                        // Asked once, for as long as the notification shows.
+                        let showing = matches!(asked, Consent::Asking(shown) if self.local_notification_shows(shown));
+                        if !showing {
+                            self.ask_consent();
+                        }
+                        // Those that timed out wait no longer.
+                        let mut waiting = std::mem::take(&mut self.computer.waiting);
+                        waiting.retain(|(request, _)| self.reply_awaited(*request));
+                        waiting.push((request, command.clone()));
+                        self.computer.waiting = waiting;
                         self.defer_reply_for(request, CONSENT_WAIT + budget(&command), "the person did not answer");
                         return Ok(String::new());
                     }
                 }
                 self.computer_start(request, command, true)
             }
+        }
+    }
+
+    /// Ends the actions running and the observations not sent yet.
+    fn computer_cancel(&mut self, reason: &str) {
+        if let Some(run) = self.computer.run.take() {
+            let (done, total) = (run.done, run.total);
+            self.reply_later(run.request, Err(format!("{reason}, after {done} of {total} actions")));
+        }
+        for request in std::mem::take(&mut self.computer.observing) {
+            self.reply_later(request, Err(reason.into()));
+        }
+    }
+
+    /// The screen locked: it is the person's, so an agent sees none of it,
+    /// not even in an answer already on its way.
+    pub(crate) fn computer_lock_changed(&mut self) {
+        if self.is_locked() {
+            self.computer_cancel("the screen locked");
+        }
+    }
+
+    /// The person closed a notification without choosing: closing the
+    /// question about computer use refuses it, so nothing keeps waiting.
+    pub(crate) fn computer_prompt_closed(&mut self, notification: u32) {
+        if self.computer.consent == Consent::Asking(notification) {
+            let _ = self.computer(ComputerCommand::Consent(false));
         }
     }
 
@@ -545,13 +577,9 @@ impl Tileception {
 
     /// Does the next step, or observes once there is none.
     fn computer_next(&mut self) {
-        let locked = self.is_locked();
+        // Allowed or started while the screen was already locked.
+        self.computer_lock_changed();
         let Some(run) = self.computer.run.as_mut() else { return };
-        // Nothing goes on once the screen locks: the lock screen is the person's.
-        if locked && !run.steps.is_empty() {
-            run.stopped = Some("the screen locked".into());
-            run.steps.clear();
-        }
         let Some(step) = run.steps.pop_front() else {
             let run = self.computer.run.take().expect("checked above");
             let mut report = json!({ "ran": run.done, "of": run.total, "waited_ms": run.waited });
@@ -694,6 +722,9 @@ impl Tileception {
     /// The windows and, when asked for, a picture: the answer now when it
     /// needs no picture, or `None` once a capture answers `request` later.
     fn observe(&mut self, request: u64, look: &Look, mut report: Value) -> Option<Result<String, String>> {
+        if self.is_locked() {
+            return Some(Err("the screen is locked".into()));
+        }
         let screen = self.output_rect();
         report["screen"] = json!({ "width": screen.w.round(), "height": screen.h.round() });
         let pointer = self.computer_pointer().unwrap_or(self.pointer);
@@ -718,6 +749,11 @@ impl Tileception {
             return Some(Ok(format!("{report}\n")));
         }
         let capture = Capture { request, max: look.max, report };
+        // Without those that timed out before a frame was drawn.
+        let mut observing = std::mem::take(&mut self.computer.observing);
+        observing.retain(|request| self.reply_awaited(*request));
+        observing.insert(request);
+        self.computer.observing = observing;
         self.pending_captures
             .push(crate::capture::PendingCapture { region, target: crate::capture::CaptureTarget::Computer(capture) });
         self.schedule_render();
@@ -771,6 +807,9 @@ impl Tileception {
     /// The captured pixels of an observation: scaled and encoded off the
     /// compositor thread, then sent.
     pub(crate) fn computer_captured(&mut self, capture: Capture, pixels: Result<(Vec<u8>, u32, u32), String>) {
+        if !self.computer.observing.contains(&capture.request) {
+            return;
+        }
         let Some(sender) = self.computer_encoder() else {
             self.reply_later(capture.request, Err("could not start the encoder".into()));
             return;
@@ -788,7 +827,9 @@ impl Tileception {
             let token = self
                 .loop_handle
                 .insert_source(receiver, |event, _, state| {
-                    if let channel::Event::Msg(Encoded { request, mut report, picture }) = event {
+                    if let channel::Event::Msg(Encoded { request, mut report, picture }) = event
+                        && state.computer.observing.remove(&request)
+                    {
                         let reply = picture.map(|picture| {
                             if let Some(picture) = picture {
                                 report["image"] = picture;

@@ -134,7 +134,8 @@ impl crate::ui::PointerAction for PointerAction {
                 state.toggle_lock_screen_app(desktop_entry.as_deref(), app_name)
             }
             Self::Close { identifier, kind: NotificationKind::Local, .. } => {
-                state.close_local_notification(*identifier)
+                state.close_local_notification(*identifier);
+                state.computer_prompt_closed(*identifier);
             }
             Self::Invoke { identifier, kind: NotificationKind::Local, key } => state.local_action(*identifier, key),
             Self::Close { identifier, kind: NotificationKind::Question, .. } => {
@@ -600,6 +601,11 @@ impl Tileception {
             self.notifications.thumbnails.borrow_mut().remove(&notification_id);
             self.schedule_render();
         }
+    }
+
+    /// Whether one of Tileception's own notifications is still up.
+    pub fn local_notification_shows(&self, notification_id: u32) -> bool {
+        self.notifications.active.contains_key(&notification_id)
     }
 
     pub fn close_local_notification(&mut self, notification_id: u32) {

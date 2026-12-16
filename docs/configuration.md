@@ -999,7 +999,10 @@ you give `tileception computer-mcp` as an MCP server (see
 [Development](development.md#computer-use) for the details). The first time an
 agent wants to look or act in a session, a notification asks you. **Allow**
 lets agents in until you log out or click **Stop agent** in the bar, which
-also stops what is running (`tileception msg computer stop` does the same); **Don't allow** turns them away for five minutes.
+also stops what is running (`tileception msg computer stop` does the same);
+**Don't allow**, or closing the notification, turns them away for five
+minutes. Locking the screen also stops what is running, and an agent gets no
+picture from then until you unlock it.
 
 An agent can click and type anywhere. In your windows it uses a pointer and
 keyboard of its own, next to yours: its pointer is the arrow with a small

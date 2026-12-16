@@ -156,6 +156,7 @@ impl SessionLockHandler for Tileception {
         confirmation.lock();
         self.force_keyboard_focus_sync();
         self.handoff_lock_changed();
+        self.computer_lock_changed();
         self.sleep_check(false);
     }
 
