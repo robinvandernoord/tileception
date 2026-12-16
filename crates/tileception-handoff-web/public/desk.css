@@ -233,3 +233,13 @@
 .handoff-screen .handoff-window-content {
   overflow: hidden;
 }
+
+/* The machine is locked. */
+.handoff-dark .handoff-window-content {
+  visibility: hidden;
+}
+
+/* The page as one of the machine's screens fills it to its edges. */
+.is-screen .handoff-desk {
+  padding-top: 0;
+}

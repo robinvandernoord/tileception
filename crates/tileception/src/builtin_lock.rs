@@ -165,6 +165,7 @@ impl Tileception {
                 self.greeter = None;
                 self.lock = LockState::Unlocked;
                 self.force_keyboard_focus_sync();
+                self.handoff_lock_changed();
             }
             Some((summary, body)) => self.notify_locally(summary, &body, Urgency::Critical),
         }

@@ -164,6 +164,8 @@ pub(crate) struct Stream {
     serial: u64,
     /// When the last picture went, until it arrived.
     sent: Option<Instant>,
+    /// Since when pictures wait for an answer.
+    unanswered: Option<Instant>,
     jobs: mpsc::SyncSender<Job>,
     busy: Arc<AtomicBool>,
     /// Goes up whenever sharing pauses, so pictures still queued then are
@@ -371,6 +373,7 @@ impl Stream {
             size: (0, 0),
             serial: 0,
             sent: None,
+            unanswered: None,
             jobs,
             busy,
             round,
@@ -385,9 +388,17 @@ impl Stream {
     }
 
     pub(crate) fn acked(&mut self, serial: u64) {
+        // Any answer shows that the other side still draws; a newer picture
+        // waits from now on.
+        self.unanswered = self.unanswered.filter(|_| serial != self.serial).map(|_| Instant::now());
         if serial == self.serial {
             self.sent = None;
         }
+    }
+
+    /// How long pictures have gone without an answer, while one waits.
+    pub(crate) fn unanswered(&self) -> Option<Duration> {
+        self.unanswered.map(|since| since.elapsed())
     }
 
     /// Pictures not sent yet are dropped, and the next one is a whole one.
@@ -397,6 +408,7 @@ impl Stream {
         self.damage = None;
         self.size = (0, 0);
         self.sent = None;
+        self.unanswered = None;
     }
 
     pub(crate) fn waiting(&self) -> bool {
@@ -412,6 +424,7 @@ impl Stream {
     pub(crate) fn queue(&mut self, window: u64, scale: f64, grab: bool, captured: Captured) {
         let Captured { pixels, changed, body, popups } = captured;
         self.serial += 1;
+        self.unanswered.get_or_insert_with(Instant::now);
         let header = Header {
             window,
             serial: self.serial,
@@ -459,6 +472,7 @@ impl Tileception {
     pub fn process_streams(&mut self, renderer: &mut GlesRenderer) {
         self.handoff.hold_pictures(self.is_locked());
         self.send_drag_preview();
+        self.process_browser_screens(renderer);
         self.process_watches(renderer);
         if self.handoff.windows.away.is_empty() {
             return;

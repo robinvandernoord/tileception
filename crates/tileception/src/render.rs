@@ -756,7 +756,7 @@ impl Tileception {
     /// screen.
     pub fn cursor_elements(&mut self, renderer: &mut GlesRenderer, cursors: &mut Cursors) -> Vec<OutputElement> {
         // The pointer is on another machine.
-        if self.handoff.forwarding.is_some() || self.handoff.away {
+        if self.handoff.forwarding.is_some() || self.handoff.away || self.pointer_hidden_by_page() {
             return Vec::new();
         }
         let mut elements = self.computer_pointer_elements(renderer, cursors);

@@ -5,8 +5,9 @@
 //! stream go into `Connection::receive`, which returns what happened as
 //! plain objects, and whatever is to be sent collects in
 //! `Connection::output` for the page to write. Pictures of windows are put
-//! together here and acknowledged at once; the page copies out the part
-//! that changed. H.264 frames are put together here and decoded by the page
+//! together here and acknowledged at once, except those of a whole screen,
+//! which the page acknowledges once drawn; it copies out the part that
+//! changed. H.264 frames are put together here and decoded by the page
 //! (WebCodecs).
 
 use std::collections::HashMap;
@@ -14,8 +15,8 @@ use std::collections::HashMap;
 use js_sys::{Array, Object, Reflect, Uint8Array, Uint8ClampedArray};
 use serde::Serialize;
 use tileception_handoff::{
-    Area, Canvas, Channel, Features, Frames, Handshake, Hello, Incoming, MAX_MESSAGE, Message, PROTOCOL, Picture,
-    PointerImage, VideoPart, cert, frame, unpack_pointer, web,
+    Area, Canvas, Channel, Features, Frames, Handshake, Hello, Incoming, MAX_MESSAGE, MIRROR, Message, PROTOCOL,
+    Picture, PointerImage, VideoPart, cert, frame, unpack_pointer, web,
 };
 use wasm_bindgen::prelude::*;
 
@@ -122,7 +123,8 @@ impl Connection {
     }
 
     /// Connects with the key from pairing. `features` is a `Features` bitmask
-    /// (1: H.264 through WebCodecs, 2: screen mirroring).
+    /// (1: H.264 through WebCodecs, 2: screen mirroring,
+    /// 4: being a screen of the machine).
     pub fn connect(client: &[u8], secret: &[u8], name: &str, features: u32) -> Result<Connection, JsError> {
         let client: web::ClientId = client.try_into().map_err(|_| fail("this machine's key is damaged"))?;
         if secret.len() != web::SECRET {
@@ -337,8 +339,14 @@ impl Connection {
         set(&shown, "body", area(picture.body));
         set(&shown, "popups", to_js(&picture.popups));
         set(&shown, "grab", picture.grab);
+        set(&shown, "serial", picture.serial as f64);
         set(&shown, "dirty", to_js(&std::mem::take(&mut window.dirty)));
         events.push(&shown);
+        // The page says itself when it has drawn the machine's screen, so
+        // that the machine knows of a page that shows nothing.
+        if picture.window == MIRROR {
+            return;
+        }
         let ack = Message::WindowAck { window: picture.window, serial: picture.serial };
         let _ = self.seal(&ack);
     }

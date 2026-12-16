@@ -309,6 +309,7 @@ function enterDesk() {
   deskView.hidden = false;
   deskView.setAttribute("aria-label", "Windows shared from " + nameOf(onDesk));
   body.classList.add("on-desk");
+  syncScreen();
   play(deskView, "arrive");
   if (openAs === "sheet") closeSheet(true);
   if (openAs !== "tile") pill.focus({ preventScroll: true });
@@ -323,7 +324,7 @@ function leaveDesk(announce) {
   onDesk = null;
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   deskView.hidden = true;
-  body.classList.remove("on-desk");
+  body.classList.remove("on-desk", "is-screen");
   home.hidden = false;
   play(home, "enter-back");
   syncPill();
@@ -331,9 +332,18 @@ function leaveDesk(announce) {
   if (!openAs) pill.focus({ preventScroll: true });
   if (announce) toast("Disconnected from " + name);
 }
+/* As a screen of the machine, the page is all picture, with the keys a
+   phone lacks in a row below it. */
+function syncScreen() { body.classList.toggle("is-screen", !!onDesk && !!client && client.extra); }
 function syncDeskEmpty() {
+  syncScreen();
   const p = $("desk-empty");
   const name = nameOf(onDesk || active);
+  if (client && client.locked) {
+    p.textContent = `${name} is locked. Unlock it there to go on here.`;
+    p.hidden = false;
+    return;
+  }
   if (state === "connected" && client && client.mirroring) {
     p.hidden = true;
   } else if (state === "connected" && client && client.stopped) {
@@ -618,6 +628,34 @@ document.addEventListener("focusout", () => {
     if (!document.activeElement || document.activeElement === document.body) keysButton.setAttribute("aria-pressed", "false");
   });
 });
+/* The key strip. Like the keyboard button, it leaves the focus alone. */
+for (const b of $$("#strip button")) {
+  b.addEventListener("mousedown", (e) => e.preventDefault());
+  b.addEventListener("click", () => {
+    if (b.dataset.strip === "right") client.rightClick();
+    else client.stripKey(b.dataset.strip);
+  });
+}
+function showStrip(keys) {
+  for (const b of $$("#strip button[aria-pressed]")) {
+    const held = keys[b.dataset.strip];
+    b.setAttribute("aria-pressed", String(!!held));
+    b.classList.toggle("locked", held === "held");
+  }
+}
+$("copy-report").addEventListener("click", async () => {
+  const text = client ? client.report() : "This browser cannot run the client.";
+  $("report-text").value = text;
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("Copied the connection report");
+  } catch {
+    /* Without clipboard access: shown, to select and copy by hand. */
+    $("report-row").hidden = false;
+    $("report-text").select();
+    toast("This browser blocked copying. Copy the text below instead.");
+  }
+});
 $("q-disc").addEventListener("click", () => {
   if (openAs) closePanel(true);
   client.disconnect();
@@ -698,6 +736,7 @@ if (client) {
   client.addEventListener("state", (e) => onState(e.detail));
   client.addEventListener("latency", (e) => showLatency(e.detail.ms));
   client.addEventListener("windows", (e) => { windowCount = e.detail.count; syncDeskEmpty(); });
+  client.addEventListener("strip", (e) => showStrip(e.detail.keys));
   client.addEventListener("toast", (e) => toast(e.detail.text));
 }
 ready.then(() => {

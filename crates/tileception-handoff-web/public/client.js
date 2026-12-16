@@ -6,6 +6,7 @@
 
 import init, { Connection, certificateHashes, cleanCode, protocolVersion } from "./pkg/tileception_handoff_web.js";
 import { codeOf, typable, typed } from "./keys.js";
+import { ago, journal } from "./report.js";
 
 const PORT = 24850;
 const PATH = "/handoff";
@@ -22,12 +23,27 @@ const QUIET_MS = 1500;
 const RESUME_MS = 4000;
 // A connection that held this long was a good one: tries count anew (ms).
 const HELD_MS = 10000;
+// The machine sends something at least every 2 seconds. One that sent
+// nothing for this long is gone, whatever the browser still thinks of the
+// connection: it can take half a minute to notice (ms).
+const SILENT_MS = 6000;
+const WATCH_MS = 1000;
+// A page that did not run for this long was asleep, and heard nothing
+// because of that (ms).
+const ASLEEP_MS = 3000;
+// The page drew this recently, so a new picture will show as well (ms).
+const PAINTED_MS = 400;
+// So many video frames, the first waiting this long (ms), and none of them
+// shown: the decoder hangs. A few are normal, as decoders hold some back.
+const HUNG_FRAMES = 12;
+const HUNG_MS = 1500;
 // Linux input button codes.
 const BUTTONS = [0x110, 0x112, 0x111, 0x113, 0x114];
 // What this browser can do beyond the protocol's basics: H.264, and
-// showing the machine's whole screen.
+// showing the machine's whole screen, and being one of its screens.
 const VIDEO = 1;
 const MIRROR = 2;
+const EXTRA = 4;
 // The window that is the machine's whole screen (tileception_handoff::MIRROR).
 export const SCREEN = Number.MAX_SAFE_INTEGER;
 // How far a mirrored screen zooms in.
@@ -70,6 +86,8 @@ const TYPED_KEPT = 200;
 const MANY_PINCH_IN = 0.7;
 const MANY_PINCH_OUT = 1.4;
 const MANY_SWIPE = 80;
+// Modifiers that the key strip holds for what comes next.
+const MODIFIERS = ["MetaLeft", "ControlLeft", "AltLeft", "ShiftLeft"];
 const BACKSPACE = codeOf("Backspace");
 const ARROW_LEFT = codeOf("ArrowLeft");
 const ARROW_RIGHT = codeOf("ArrowRight");
@@ -125,6 +143,11 @@ export class Client extends EventTarget {
   mirroring = false;
   // The machine can show its whole screen.
   canMirror = false;
+  // This page is a screen of the machine, rather than windows of it shown
+  // here one by one, as with a machine that has an older Tileception.
+  extra = false;
+  // The machine is locked, so its screen is dark here too.
+  locked = false;
 
   #link = null;
   #desk = null;
@@ -144,6 +167,60 @@ export class Client extends EventTarget {
     } catch {}
     this.ready = this.#load();
     document.addEventListener("visibilitychange", () => this.#visible());
+    setInterval(() => this.#watch(), WATCH_MS);
+    // A page that closes says so, or the machine keeps its screen a while.
+    window.addEventListener("pagehide", (event) => {
+      if (!event.persisted) this.#link?.transport.close();
+    });
+  }
+
+  // The machine makes this page one of its screens.
+  #makesScreens = false;
+  #watched = performance.now();
+
+  // Looks every second whether the machine still says anything.
+  #watch() {
+    const now = performance.now();
+    const slept = now - this.#watched;
+    this.#watched = now;
+    const link = this.#link;
+    if (slept > ASLEEP_MS) {
+      journal.note(`the page did not run for ${(slept / 1000).toFixed(1)} s`);
+      // What came meanwhile is still to be read.
+      if (link) link.heard = now;
+      return;
+    }
+    if (!link?.since) return;
+    this.#desk?.checkVideo();
+    if (now - link.heard > SILENT_MS) this.#ended(link, `nothing came from the machine for ${((now - link.heard) / 1000).toFixed(1)} s`);
+  }
+
+  // How the connection does and what happened to it, as text to copy.
+  report() {
+    const link = this.#link;
+    const stats = link?.stats;
+    return journal.text([
+      ["Protocol", protocolVersion()],
+      ["State", `${this.state}${this.#resuming ? ", connecting again" : ""}${this.extra ? ", a screen of the machine" : ""}${this.mirroring ? ", mirroring" : ""}${this.locked ? ", locked" : ""}`],
+      ["Connected", link?.since ? ago(link.since) : "no"],
+      ["Last heard", ago(link?.heard)],
+      ["Received", link ? `${link.bytes} bytes in ${link.chunks} pieces` : "nothing"],
+      ["Network", stats ? `round trip ${stats.smoothedRtt} ms, ${stats.packetsLost ?? "unknown"} packets lost of ${stats.packetsSent ?? "unknown"} sent` : "not measured"],
+      ["Tries", this.#reconnects],
+      ["Video", `${playsVideo() ? "taken" : "not taken"}, hardware ${SUPPORTED["prefer-hardware"]}, software ${SUPPORTED["prefer-software"]}`],
+      ...(this.#desk?.facts() ?? []),
+    ]);
+  }
+
+  // The key strip: `code` is pressed once, or a modifier is held for what
+  // comes next.
+  stripKey(code) {
+    if (this.state === "linked") this.#desk?.stripKey(code);
+  }
+
+  // The next tap is a right click.
+  rightClick() {
+    if (this.state === "linked") this.#desk?.rightClick();
   }
 
   async #load() {
@@ -215,6 +292,7 @@ export class Client extends EventTarget {
   }
 
   #state(state, error = null) {
+    if (state !== this.state || error) journal.note(`state ${state}${error ? " with a message" : ""}${this.#resuming ? " (connecting again)" : ""}`);
     this.state = state;
     if (this.#resuming) {
       if (state === "connecting" || state === "connected") return;
@@ -255,6 +333,7 @@ export class Client extends EventTarget {
   }
 
   disconnect() {
+    journal.note("disconnected by the user");
     this.#reconnects = Infinity;
     this.#close();
     this.machine = null;
@@ -348,9 +427,10 @@ export class Client extends EventTarget {
       return;
     }
     const connection = record
-      ? Connection.connect(fromBase64(record.client), fromBase64(record.secret), browserName(), (playsVideo() ? VIDEO : 0) | MIRROR)
+      ? Connection.connect(fromBase64(record.client), fromBase64(record.secret), browserName(), (playsVideo() ? VIDEO : 0) | MIRROR | EXTRA)
       : Connection.pair(browserName());
-    const link = { transport, connection, writer: null, record, address, ping: null };
+    const link = { transport, connection, writer: null, record, address, ping: null, since: 0, heard: 0, bytes: 0, chunks: 0, stats: null };
+    journal.note(`connecting${this.#resuming ? ` again, try ${this.#reconnects}` : ""}`);
     this.#link = link;
     const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), OPENING_MS));
     try {
@@ -359,8 +439,9 @@ export class Client extends EventTarget {
       link.writer = stream.writable.getWriter();
       this.#flush();
       this.#read(link, stream.readable.getReader());
-    } catch {
+    } catch (error) {
       if (this.#link !== link) return;
+      journal.note(`no connection: ${error?.message ?? error}`);
       if (this.#resuming && this.#resume()) return;
       this.#close();
       const firefox = /Firefox\//.test(navigator.userAgent) && isPrivate(host);
@@ -373,20 +454,25 @@ export class Client extends EventTarget {
       return;
     }
     transport.closed.then(
-      () => this.#ended(link),
-      () => this.#ended(link),
+      (info) => this.#ended(link, `the session closed, code ${info?.closeCode ?? "none"} ${info?.reason ?? ""}`),
+      (error) => this.#ended(link, `the session failed: ${error?.message ?? error}`),
     );
   }
 
   async #read(link, reader) {
+    let reason = "the stream ended";
     for (;;) {
       let chunk;
       try {
         chunk = await reader.read();
-      } catch {
+      } catch (error) {
+        reason = `the stream failed: ${error?.message ?? error}`;
         break;
       }
       if (chunk.done || this.#link !== link) break;
+      link.heard = performance.now();
+      link.bytes += chunk.value.length;
+      link.chunks++;
       let events;
       try {
         events = link.connection.receive(chunk.value);
@@ -397,14 +483,17 @@ export class Client extends EventTarget {
       for (const event of events) this.#event(link, event);
       this.#flush();
     }
-    this.#ended(link);
+    this.#ended(link, reason);
   }
 
   #flush() {
     const link = this.#link;
     if (!link?.writer) return;
     const bytes = link.connection.output();
-    if (bytes.length) link.writer.write(bytes).catch(() => {});
+    if (bytes.length) link.writer.write(bytes).catch((error) => {
+      if (!link.unwritable) journal.note(`sending failed: ${error?.message ?? error}`);
+      link.unwritable = true;
+    });
   }
 
   #event(link, event) {
@@ -437,8 +526,10 @@ export class Client extends EventTarget {
           );
           return;
         }
-        link.since = performance.now();
-        this.stopped = false;
+        link.since = link.heard = performance.now();
+        journal.note(`connected, features ${event.features}`);
+        this.stopped = this.locked = this.extra = false;
+        this.#makesScreens = (event.features & EXTRA) !== 0;
         this.machine = { id: event.machine, name: event.name, address: link.address };
         this.canMirror = (event.features & MIRROR) !== 0;
         this.#touch(event.machine, event.name);
@@ -454,8 +545,10 @@ export class Client extends EventTarget {
           }, RESUME_MS);
         }
         // A browser has no edges to choose: only the machine's user places it.
-        this.send("Arranged");
         this.#desk?.connected(event.name);
+        // Its screen has the right size from the start.
+        if (this.#makesScreens) this.#desk?.tellScreen();
+        this.send("Arranged");
         link.ping = setInterval(() => this.#ping(link), PING_MS);
         break;
       case "message":
@@ -486,6 +579,7 @@ export class Client extends EventTarget {
     link.transport
       .getStats?.()
       .then((stats) => {
+        link.stats = stats;
         const ms = stats?.smoothedRtt;
         if (this.#link !== link || typeof ms !== "number") return;
         this.latency = Math.round(ms * 10) / 10;
@@ -506,13 +600,16 @@ export class Client extends EventTarget {
     }
     if (name === "Placed") {
       this.stopped = false;
+      this.extra = this.#makesScreens;
+      journal.note(`placed at the ${body.side} side${this.extra ? ", as a screen" : ""}`);
       this.#state("linked");
       this.#desk?.placed(body.side);
       return;
     }
     if (name === "Dismissed") {
+      journal.note("the machine stopped sharing");
       this.stopped = true;
-      this.mirroring = false;
+      this.mirroring = this.extra = false;
       this.#desk?.dismissed();
       if (this.#resuming) this.#resumed();
       this.#state("connected");
@@ -520,18 +617,29 @@ export class Client extends EventTarget {
     }
     // The whole screen: shown here as long as it comes, used as if placed.
     if (name === "WindowShown" && body.window === SCREEN) {
-      this.mirroring = true;
+      journal.note(`the machine shows its screen, ${body.width}x${body.height}`);
+      this.mirroring = !this.extra;
       this.stopped = false;
-      this.#desk?.message(name, body);
+      this.#desk?.message(name, { ...body, extra: this.extra });
       this.#state("linked");
       return;
     }
     if (name === "WindowGone" && body.window === SCREEN) {
-      this.mirroring = false;
+      const mirrored = this.mirroring;
+      journal.note("the machine's screen went");
+      this.mirroring = this.extra = false;
       this.#desk?.message(name, body);
-      if (!this.#switching) this.toast(`${this.machine?.name ?? "The machine"} stopped showing its screen here.`);
+      if (mirrored && !this.#switching) this.toast(`${this.machine?.name ?? "The machine"} stopped showing its screen here.`);
       this.#switching = false;
       if (this.state === "linked") this.#state("connected");
+      return;
+    }
+    // A screen of the machine goes dark with its others.
+    if ((name === "Paused" || name === "Resumed") && (this.extra || this.mirroring)) {
+      this.locked = name === "Paused";
+      journal.note(`the machine ${this.locked ? "locked" : "unlocked"}`);
+      this.#desk?.darken(this.locked);
+      this.#state(this.state);
       return;
     }
     this.#desk?.message(name, body);
@@ -540,6 +648,7 @@ export class Client extends EventTarget {
   #fail(error) {
     const link = this.#link;
     const reason = String(error?.message ?? error);
+    journal.note(`failed: ${reason}`);
     this.#close();
     const name = this.machine?.name ?? "The machine";
     if (reason === "wrong code" || (link && !link.record && this.state === "pairing")) {
@@ -552,8 +661,9 @@ export class Client extends EventTarget {
   }
 
   // The stream or session ended.
-  #ended(link) {
+  #ended(link, reason) {
     if (this.#link !== link || link.paired) return;
+    journal.note(`connection lost: ${reason}; heard ${ago(link.heard)}, held ${link.since ? ((performance.now() - link.since) / 1000).toFixed(0) : 0} s, ${this.#desk?.summary() ?? ""}`);
     const was = this.state;
     // One that lets go of every try may have forgotten this browser.
     if (this.#resuming && was === "connecting") this.#reconnects += 3;
@@ -573,6 +683,7 @@ export class Client extends EventTarget {
   // No decoder here plays the machine's video after all: connects again
   // without offering to take it, so every picture comes as tiles.
   videoFailed() {
+    journal.note("no decoder plays the video: connecting again without it");
     this.toast("This browser cannot play the video your machine sends. Reconnecting without it: films may be less smooth.");
     this.#reopen();
   }
@@ -622,6 +733,8 @@ export class Client extends EventTarget {
     } catch {}
     this.latency = null;
     this.mirroring = false;
+    this.locked = false;
+    if (!keep) this.extra = false;
   }
 
   pixels(window, area) {
@@ -722,11 +835,204 @@ class Desk {
 
   connected() {
     this.#edge = null;
+    this.#screenTold = "";
+    this.darken(false);
   }
 
   dismissed() {
     this.#edge = null;
     this.#clear();
+  }
+
+  // The machine is locked: nothing of its screen stays in sight.
+  darken(dark) {
+    this.#element.classList.toggle("handoff-dark", dark);
+  }
+
+  // --- This page as one of the machine's screens ---
+
+  #screenTold = "";
+  // When the page last drew, and pictures to acknowledge at its next draw.
+  #painted = 0;
+  #unpainted = [];
+  #painting = 0;
+
+  // The machine's screen here, when this page is one of its screens.
+  get #extra() {
+    const screen = this.#windows.get(SCREEN);
+    return screen?.extra ? screen : null;
+  }
+
+  // Tells the machine how large its screen here is, less an on-screen
+  // keyboard: in this device's pixels, and in the page's as `room`.
+  tellScreen() {
+    // Before the page shows it, about as large as the page.
+    const shown = this.#element.offsetParent !== null;
+    const { width, height } = shown ? this.#size() : { width: window.innerWidth, height: window.innerHeight };
+    const logical = { left: 0, top: 0, width, height: this.#roomAbove(height) };
+    const scale = window.devicePixelRatio || 1;
+    const size = { width: Math.round(width * scale), height: Math.round(logical.height * scale), room: logical };
+    const told = JSON.stringify(size);
+    if (told === this.#screenTold) return;
+    if (this.#client.send({ WindowSize: { window: SCREEN, ...size } })) {
+      this.#screenTold = told;
+      journal.note(`this screen is ${size.width}x${size.height} pixels`);
+    }
+  }
+
+  // A picture of the machine's screen is on the canvas. The machine hears so
+  // once the page draws: at once while it does, else at its next draw, which
+  // a page that is out of sight or stuck never gets to.
+  drawn(serial) {
+    const ack = () => this.#client.send({ WindowAck: { window: SCREEN, serial } });
+    if (performance.now() - this.#painted < PAINTED_MS) ack();
+    else this.#unpainted.push(ack);
+    this.#painting ||= requestAnimationFrame(() => {
+      this.#painting = 0;
+      this.#painted = performance.now();
+      for (const late of this.#unpainted.splice(0)) late();
+    });
+  }
+
+  // A decoder that takes frames and shows none starts again.
+  checkVideo() {
+    for (const window of this.#windows.values()) window.checkVideo();
+  }
+
+  // For the connection report.
+  summary() {
+    const screen = this.#windows.get(SCREEN);
+    return `last drew ${ago(this.#painted)}, ${screen ? screen.summary() : `${this.#windows.size} windows`}`;
+  }
+
+  facts() {
+    const { width, height } = this.#size();
+    return [
+      ["Shown", `${width}x${height}, ${this.#unpainted.length} pictures wait to be drawn, ${this.summary()}`],
+      ["Input", `${this.#client.option("touch")}, ${this.#contacts.size} fingers down, keyboard ${this.#keyboardTop == null ? "closed" : "open"}`],
+    ];
+  }
+
+  // Keys of the strip. A modifier stays down for the next key or tap, after
+  // a second press until a third, and shows as such ("once", "held").
+  #strip = new Map();
+  #right = false;
+
+  stripKey(code) {
+    const key = codeOf(code);
+    if (key == null || this.#focused == null) return;
+    if (!MODIFIERS.includes(code)) {
+      this.#tap(key);
+      this.#forgetTyped();
+      this.#spent();
+      return;
+    }
+    const held = this.#strip.get(code);
+    if (!held) {
+      this.#strip.set(code, "once");
+      this.#keyTo(key, true);
+    } else if (held === "once") this.#strip.set(code, "held");
+    else this.#liftStrip(code);
+    this.#tellStrip();
+  }
+
+  rightClick() {
+    this.#right = !this.#right;
+    this.#tellStrip();
+  }
+
+  #liftStrip(code) {
+    this.#strip.delete(code);
+    this.#keyTo(codeOf(code), false);
+  }
+
+  // What the strip held for one key or tap is used.
+  #spent() {
+    for (const [code, held] of [...this.#strip]) if (held === "once") this.#liftStrip(code);
+    this.#right = false;
+    this.#tellStrip();
+  }
+
+  #tellStrip() {
+    const keys = Object.fromEntries(this.#strip);
+    if (this.#right) keys.right = "once";
+    this.#client.dispatchEvent(new CustomEvent("strip", { detail: { keys } }));
+  }
+
+  // Fingers on this machine's screen are fingers on a touchscreen there. With
+  // a modifier of the strip held, or for a right click, one is the mouse.
+  #contacts = new Map();
+  #moves = 0;
+  #mouse = null;
+
+  #touchScreen(event, at) {
+    event.preventDefault();
+    const { type, pointerId } = event;
+    if (type === "pointerdown") {
+      // One still known when the first finger lands was lifted unseen.
+      if (event.isPrimary) this.#liftFingers();
+      event.target.setPointerCapture?.(pointerId);
+      if (this.#mouse) return;
+      this.#forgetTyped();
+      if (!this.#contacts.size && (this.#strip.size || this.#right)) {
+        this.#mouse = { pointerId, button: this.#right ? BUTTONS[2] : BUTTONS[0] };
+        this.#hover(at);
+        this.#buttonAt(at, this.#mouse.button, true);
+        return;
+      }
+      let contact = 0;
+      while ([...this.#contacts.values()].some((other) => other.contact === contact)) contact++;
+      this.#contacts.set(pointerId, { contact, at, moved: false });
+      this.#sendTouch(contact, "Down", at);
+      return;
+    }
+    if (this.#mouse) {
+      if (this.#mouse.pointerId !== pointerId) return;
+      if (type === "pointermove") this.#hover(at);
+      else if (type === "pointerup" || type === "pointercancel") this.#liftFingers();
+      return;
+    }
+    const finger = this.#contacts.get(pointerId);
+    if (!finger) return;
+    if (type === "pointermove") {
+      finger.at = at;
+      finger.moved = true;
+      this.#moves ||= requestAnimationFrame(() => this.#sendMoves());
+    } else if (type === "pointercancel") this.#liftFingers();
+    else if (type === "pointerup") {
+      this.#sendMoves();
+      this.#contacts.delete(pointerId);
+      this.#sendTouch(finger.contact, "Up", at);
+    }
+  }
+
+  // Moves go once a frame, as a finger reports several.
+  #sendMoves() {
+    cancelAnimationFrame(this.#moves);
+    this.#moves = 0;
+    for (const finger of this.#contacts.values()) {
+      if (!finger.moved) continue;
+      finger.moved = false;
+      this.#sendTouch(finger.contact, "Move", finger.at);
+    }
+  }
+
+  #sendTouch(contact, phase, at) {
+    const point = this.#windows.get(SCREEN)?.point(at, true);
+    if (point) this.#client.send({ WindowTouch: { window: SCREEN, contact, phase, across: point.across, down: point.down } });
+  }
+
+  // No finger is down any more, whatever was thought.
+  #liftFingers() {
+    if (this.#mouse) {
+      const { button } = this.#mouse;
+      this.#mouse = null;
+      this.#buttonAt(this.#pointerAt(), button, false);
+      this.#spent();
+    }
+    if (!this.#contacts.size) return;
+    this.#contacts.clear();
+    this.#sendTouch(0, "Cancel", { x: 0, y: 0 });
   }
 
   // With `keep` the connection is made again: the windows stay as they are.
@@ -740,6 +1046,13 @@ class Desk {
     this.#hostAlt = false;
     this.#release();
     this.#held.clear();
+    // The machine lets go of all of it as the connection goes.
+    this.#contacts.clear();
+    this.#mouse = null;
+    this.#unpainted = [];
+    this.#strip.clear();
+    this.#right = false;
+    this.#tellStrip();
     if (!keep) this.#clear();
   }
 
@@ -797,13 +1110,15 @@ class Desk {
   }
 
   // A window's video cannot go on: the machine sends a key frame next.
-  lost(id) {
+  lost(id, reason) {
+    journal.note(`video starts again: ${reason}`);
     this.#client.send({ WindowVideoLost: { window: id } });
   }
 
   #size() {
-    const rect = this.#element.getBoundingClientRect();
-    return { width: Math.max(1, Math.round(rect.width)), height: Math.max(1, Math.round(rect.height)) };
+    // Not as drawn: the page grows a little as it comes into sight.
+    const { offsetWidth, offsetHeight } = this.#element;
+    return { width: Math.max(1, offsetWidth), height: Math.max(1, offsetHeight) };
   }
 
   #tellSize() {
@@ -891,7 +1206,7 @@ class Desk {
         this.#windows.get(event.window)?.video(event, this.#client.option("decoder"));
         break;
       case "videolost":
-        this.#client.send({ WindowVideoLost: { window: event.window } });
+        this.lost(event.window, "a part of a frame is missing");
         break;
       case "cursor":
         this.#windows.get(event.window)?.cursor(event.image);
@@ -906,8 +1221,20 @@ class Desk {
   }
 
   #shown(body) {
+    // Windows shown one by one before, which the screen takes the place of.
+    if (body.window === SCREEN) for (const id of [...this.#order]) if (id !== SCREEN) this.#gone(id);
+    const known = this.#windows.get(body.window);
+    if (known?.extra && body.extra) {
+      // The same screen after a lost connection: it stays in sight, and
+      // its pictures start over.
+      known.restart();
+      this.#focused = null;
+      this.#focus(SCREEN);
+      this.tellScreen();
+      return;
+    }
     // Shown again after a lost connection.
-    this.#windows.get(body.window)?.close();
+    known?.close();
     this.#order = this.#order.filter((other) => other !== body.window);
     if (this.#focused === body.window) this.#focused = null;
     const window = new SharedWindow(body, this);
@@ -954,6 +1281,10 @@ class Desk {
       // With an on-screen keyboard up, the screen fits in what it leaves.
       screen.place({ left: 0, top: 0, width, height: room });
       // Zoomed in, the place last pointed at stays above the keyboard.
+      if (screen.extra) {
+        this.tellScreen();
+        return;
+      }
       if (room < height) screen.reveal();
       this.#askScreenSize(screen);
       return;
@@ -1184,6 +1515,7 @@ class Desk {
   // The machine sends its screen at the size it shows here, in this
   // device's pixels, zoom included.
   #askScreenSize(screen) {
+    if (screen.extra) return;
     const wanted = screen.wanted();
     if (!wanted) return;
     this.#client.send({ WindowSize: { window: SCREEN, ...wanted, room: { left: 0, top: 0, width: wanted.width, height: wanted.height } } });
@@ -1393,7 +1725,8 @@ class Desk {
     if (!this.#linked) return;
     const at = this.#pagePoint(event);
     if (event.pointerType === "touch") {
-      this.#touchInput(event, at);
+      if (this.#extra && this.#client.option("touch") !== "trackpad") this.#touchScreen(event, at);
+      else this.#touchInput(event, at);
       return;
     }
     if (event.type === "pointerdown") {
@@ -1461,7 +1794,7 @@ class Desk {
       }
       // Two fingers on the machine's screen zoom and move it, here only.
       const screen = this.#windows.get(SCREEN);
-      if (screen && gesture.two && this.#fingers.size > 1 && !gesture.dragging) {
+      if (screen && !screen.extra && gesture.two && this.#fingers.size > 1 && !gesture.dragging) {
         clearTimeout(gesture.hold);
         this.#pinch(screen, gesture);
         return;
@@ -1643,7 +1976,9 @@ class Desk {
   #roomAbove(height) {
     if (this.#keyboardTop == null) return height;
     const top = this.#element.getBoundingClientRect().top;
-    return Math.max(1, Math.min(height, Math.round(this.#keyboardTop - top)));
+    // The key strip goes up with the keyboard, and needs its own room.
+    const strip = this.#client.extra ? parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--strip-h")) || 0 : 0;
+    return Math.max(1, Math.min(height, Math.round(this.#keyboardTop - strip - top)));
   }
 
   wheel(event) {
@@ -1651,7 +1986,7 @@ class Desk {
     event.preventDefault();
     // Pinching a touchpad (or Ctrl and the wheel) zooms the screen here.
     const screen = this.#windows.get(SCREEN);
-    if (screen && event.ctrlKey) {
+    if (screen && !screen.extra && event.ctrlKey) {
       const at = this.#pagePoint(event);
       const box = screen.content();
       screen.zoom(Math.exp(-event.deltaY / 200), { x: at.x - box.left, y: at.y - box.top }, { x: 0, y: 0 });
@@ -1720,6 +2055,7 @@ class Desk {
     event.preventDefault();
     // A key of its own moves the caret or types where the field cannot see.
     if (pressed) this.#forgetTyped();
+    if (!pressed && this.#strip.size) this.#spent();
     if (!pressed && this.#pasting?.key === key) this.#pasting.send();
     if (pressed) this.#held.add(key);
     else if (!this.#held.delete(key)) return;
@@ -1773,6 +2109,11 @@ class Desk {
     this.#sent = text;
     this.#caret = text.length - end;
     this.#typedCaret();
+    // A shortcut types nothing, so there is nothing to correct later.
+    if (text !== old && this.#strip.size) {
+      this.#spent();
+      this.#forgetTyped();
+    }
     // A finished line, or a long one, starts afresh.
     if (!this.#composing && (/\n$/.test(value) || value.length > TYPED_KEPT)) this.#forgetTyped();
   }
@@ -1852,6 +2193,7 @@ class Desk {
       const top = this.#findKeyboard();
       if (top === this.#keyboardTop) return;
       this.#keyboardTop = top;
+      document.documentElement.style.setProperty("--keyboard-h", `${top == null ? 0 : Math.max(0, Math.round(window.innerHeight - top))}px`);
       this.#layout();
       // Closed with the phone's own key: its field lets go too, so that the
       // keyboard button shows it again at the first press.
@@ -1948,6 +2290,12 @@ class SharedWindow {
   // The machine's whole screen rather than one of its windows: no bar,
   // its shape kept, zoomed and moved here.
   #screen = false;
+  // That screen is this page itself, one of the machine's.
+  extra = false;
+  #pictures = 0;
+  #pictured = 0;
+  #videos = 0;
+  #videosShown = 0;
   #zoom = 1;
   // Where the screen's picture is in the content, in page pixels.
   #view = null;
@@ -1957,10 +2305,11 @@ class SharedWindow {
   #slide = { x: 0, y: 0 };
   #looked = null;
 
-  constructor({ window, title, app_id: app }, desk) {
+  constructor({ window, title, app_id: app, extra = false }, desk) {
     this.#desk = desk;
     this.#id = window;
     this.#screen = window === SCREEN;
+    this.extra = this.#screen && extra;
     this.element = document.createElement("section");
     this.element.className = this.#screen ? "handoff-window handoff-screen" : "handoff-window";
     this.element.setAttribute("aria-label", title || app || "Window");
@@ -2074,6 +2423,20 @@ class SharedWindow {
     });
   }
 
+  summary() {
+    const oldest = this.#timing.values().next().value?.queued;
+    const decoder = this.#decoder ? `${this.#decoder.state} ${this.#acceleration} ${this.#codec}, ${this.#decoder.decodeQueueSize} queued` : "none";
+    return `${this.#pictures} pictures, the last ${ago(this.#pictured)}, ${this.#canvas.width}x${this.#canvas.height}, video ${this.#videosShown} of ${this.#videos} frames shown, ${this.#timing.size} waiting${oldest ? ` since ${ago(oldest)}` : ""}, decoder ${decoder}`;
+  }
+
+  checkVideo() {
+    const oldest = this.#timing.values().next().value?.queued;
+    if (this.#timing.size < HUNG_FRAMES || performance.now() - oldest < HUNG_MS) return;
+    const reason = `the decoder hangs: ${this.summary()}`;
+    if (this.#decoder && this.#decoder.state !== "closed") this.#decoder.close();
+    this.#decoderStopped(reason);
+  }
+
   // The size to ask for the machine's screen, in this device's pixels.
   wanted() {
     if (!this.#screen) return null;
@@ -2146,8 +2509,11 @@ class SharedWindow {
       const pixels = client.pixels(this.#id, area);
       if (pixels) this.#context.putImageData(new ImageData(pixels, area.width, area.height), area.left, area.top);
     }
+    this.#pictures++;
+    this.#pictured = performance.now();
     if (this.#screen) {
       this.#fit();
+      this.#desk.drawn(event.serial);
       return;
     }
     const before = this.#body;
@@ -2188,16 +2554,17 @@ class SharedWindow {
     if (this.#decoder.decodeQueueSize > 8) {
       // Falling behind: start again from a key frame.
       this.#waitingForKey = true;
-      this.#desk.lost(this.#id);
+      this.#desk.lost(this.#id, "the decoder falls behind");
       return;
     }
     this.#waitingForKey = false;
+    this.#videos++;
     const timestamp = ++this.#frames * 1000;
     this.#timing.set(timestamp, { area: event.area, queued: performance.now() });
     try {
       this.#decoder.decode(new EncodedVideoChunk({ type: event.key ? "key" : "delta", timestamp, data: event.data }));
-    } catch {
-      this.#lose();
+    } catch (error) {
+      this.#lose(`a frame was refused: ${error?.message ?? error}`);
     }
   }
 
@@ -2209,6 +2576,7 @@ class SharedWindow {
     this.#decoder = new VideoDecoder({
       output: (frame) => {
         this.#shown = true;
+        this.#videosShown++;
         decoderFailures = 0;
         const timing = this.#timing.get(frame.timestamp);
         this.#timing.delete(frame.timestamp);
@@ -2219,16 +2587,9 @@ class SharedWindow {
         }
         frame.close();
       },
-      error: () => {
-        if (!this.#shown && playsVideo()) {
-          decoderFailed(this.#acceleration);
-          if (!playsVideo()) {
-            this.#decoder = null;
-            this.#desk.videoFailed();
-            return;
-          }
-        }
-        this.#lose();
+      error: (error) => {
+        journal.note(`the ${this.#acceleration} decoder failed: ${error?.message ?? error}`);
+        this.#decoderStopped("its decoder failed");
       },
     });
     this.#shown = false;
@@ -2239,13 +2600,15 @@ class SharedWindow {
   // With "auto", each decoder is timed on its first frames, and the
   // faster one is kept for this device (software decoding can be faster).
   #measure(milliseconds) {
+    // Without a second decoder there is nothing to compare.
+    if (!SUPPORTED["prefer-hardware"] || !SUPPORTED["prefer-software"]) return;
     if (this.#preference !== "auto" || this.#decodeTimes.length >= 60) return;
     this.#decodeTimes.push(milliseconds);
     if (this.#decodeTimes.length < 60) return;
     const sorted = [...this.#decodeTimes].sort((first, second) => first - second);
     if (recordDecoder(this.#acceleration, sorted[30])) {
       this.#makeDecoder("auto");
-      this.#desk.lost(this.#id);
+      this.#desk.lost(this.#id, "to time the other decoder");
     }
   }
 
@@ -2260,13 +2623,29 @@ class SharedWindow {
 
   restartVideo() {
     if (this.#decoder && this.#decoder.state !== "closed") this.#decoder.close();
-    this.#lose();
+    this.#lose("another decoder was chosen");
   }
 
-  #lose() {
+  // The decoder failed or hangs. One that never showed a frame is given up.
+  #decoderStopped(reason) {
+    if (!this.#shown && playsVideo()) {
+      decoderFailed(this.#acceleration);
+      if (!playsVideo()) {
+        journal.note(`video stops: ${reason}`);
+        this.#decoder = null;
+        this.#timing.clear();
+        this.#desk.videoFailed();
+        return;
+      }
+    }
+    this.#lose(reason);
+  }
+
+  #lose(reason) {
+    this.#timing.clear();
     this.#decoder = null;
     this.#waitingForKey = true;
-    this.#desk.lost(this.#id);
+    this.#desk.lost(this.#id, reason);
   }
 
   close() {

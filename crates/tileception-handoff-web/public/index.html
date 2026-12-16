@@ -143,6 +143,21 @@
   <svg width="20" height="20" aria-hidden="true"><use href="#i-input"/></svg>
 </button>
 
+<!-- ================= Keys a phone lacks, while this page is a screen of the machine ================= -->
+<div class="strip" id="strip" role="toolbar" aria-label="Keys for the machine">
+  <button type="button" data-strip="MetaLeft" aria-pressed="false">Super</button>
+  <button type="button" data-strip="ControlLeft" aria-pressed="false">Ctrl</button>
+  <button type="button" data-strip="AltLeft" aria-pressed="false">Alt</button>
+  <button type="button" data-strip="ShiftLeft" aria-pressed="false">Shift</button>
+  <button type="button" data-strip="Escape">Esc</button>
+  <button type="button" data-strip="Tab">Tab</button>
+  <button type="button" data-strip="ArrowLeft" aria-label="Left arrow">&#8592;</button>
+  <button type="button" data-strip="ArrowUp" aria-label="Up arrow">&#8593;</button>
+  <button type="button" data-strip="ArrowDown" aria-label="Down arrow">&#8595;</button>
+  <button type="button" data-strip="ArrowRight" aria-label="Right arrow">&#8594;</button>
+  <button type="button" data-strip="right" aria-pressed="false">Right-click</button>
+</div>
+
 <!-- ================= Settings as a sheet (narrow or touch) ================= -->
 <div class="scrim" id="scrim"></div>
 <section class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
@@ -172,7 +187,7 @@
             <label><input type="radio" name="mode" value="extend">Extend</label>
             <label><input type="radio" name="mode" value="mirror">Mirror</label>
           </fieldset>
-          <span class="help" id="h-mode" hidden>Extend: drag windows past a screen edge on the machine to show them here. Mirror: show the machine's whole screen here.</span>
+          <span class="help" id="h-mode" hidden>Extend: this device is an extra screen. Mirror: show the machine's own screen here.</span>
         </div>
         <p class="status not-connected" id="p-idle">Not connected</p>
       </div>
@@ -184,6 +199,7 @@
             <li><button class="cat" type="button" data-pane="video"><svg width="18" height="18" aria-hidden="true"><use href="#i-video"/></svg>Video<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
             <li><button class="cat" type="button" data-pane="input"><svg width="18" height="18" aria-hidden="true"><use href="#i-input"/></svg>Input<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
             <li><button class="cat" type="button" data-pane="clipboard"><svg width="18" height="18" aria-hidden="true"><use href="#i-clip"/></svg>Clipboard<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
+            <li><button class="cat" type="button" data-pane="connection"><svg width="18" height="18" aria-hidden="true"><use href="#i-desktop"/></svg>Connection<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
             <li><button class="cat" type="button" data-pane="appearance"><svg width="18" height="18" aria-hidden="true"><use href="#i-paint"/></svg>Appearance<svg class="chev" width="18" height="18" aria-hidden="true"><use href="#i-chev"/></svg></button></li>
           </ul>
         </nav>
@@ -248,6 +264,19 @@
               <div class="row">
                 <span class="text"><span class="label" id="l-c2">Receive copied items from the machine</span></span>
                 <button class="switch" data-pref="clipboardIn" type="button" role="switch" aria-checked="false" aria-labelledby="l-c2"></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="pane" id="pane-connection" data-title="Connection" hidden>
+            <p class="lede">If the connection hangs or drops, copy this report and send it to whoever looks into it. It lists when the connection changed and how the video did, without addresses, names or anything you typed.</p>
+            <div class="group">
+              <div class="row">
+                <button class="btn" id="copy-report" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-clip"/></svg>Copy connection report</button>
+              </div>
+              <div class="row stack" id="report-row" hidden>
+                <label class="label" for="report-text">Connection report</label>
+                <textarea class="report" id="report-text" readonly rows="12"></textarea>
               </div>
             </div>
           </div>

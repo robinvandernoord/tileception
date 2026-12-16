@@ -33,5 +33,5 @@ pub use secure::{
 pub use service::{DEFAULT_PORT, Event, Messenger, PeerId, Service, Settings, WebClient, WebSettings, random_id};
 pub use wire::{
     CHUNK, DragKind, DragPreview, Features, Gesture, Keymap, MAX_POPUPS, MIRROR, Message, PICTURE_BUDGET, PROTOCOL,
-    Picture, PointerImage, Resumed, Room, Scroll, Side, Target, Thumbnail, Tile, VideoPart,
+    Picture, PointerImage, Resumed, Room, Scroll, Side, Target, Thumbnail, Tile, TouchPhase, VideoPart,
 };

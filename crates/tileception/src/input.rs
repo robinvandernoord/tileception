@@ -24,6 +24,8 @@ use crate::{
 };
 
 pub(crate) const BTN_LEFT: u32 = 0x110;
+/// Escape, as xkb numbers it.
+const ESCAPE: u32 = 9;
 pub(crate) const BTN_RIGHT: u32 = 0x111;
 pub(crate) const BTN_MIDDLE: u32 = 0x112;
 /// Pixels the pointer must travel before a press becomes a drag.
@@ -168,6 +170,15 @@ impl Tileception {
         ) {
             self.used_here();
         }
+        if matches!(
+            event,
+            InputEvent::PointerMotionAbsolute { .. }
+                | InputEvent::PointerMotion { .. }
+                | InputEvent::PointerButton { .. }
+                | InputEvent::PointerAxis { .. }
+        ) {
+            self.mouse_used();
+        }
         if self.handoff.away
             && matches!(
                 event,
@@ -292,6 +303,14 @@ impl Tileception {
             }
             self.forward_key(peer, code, key_state, time);
         } else if visible {
+            // The way home from another machine works from a browser too.
+            if code.raw() == ESCAPE && key_state == KeyState::Pressed {
+                let mods = self.seat.get_keyboard().map(|keyboard| keyboard.modifier_state()).unwrap_or_default();
+                if mods.logo && mods.ctrl && !mods.alt && !mods.shift && self.mouse_comes_home() {
+                    self.tap_armed = None;
+                    return;
+                }
+            }
             self.deliver_key(code, key_state, time);
         }
     }

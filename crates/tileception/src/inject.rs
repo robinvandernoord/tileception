@@ -250,6 +250,16 @@ impl Tileception {
         // This machine's own input, as a device's would be when it stays here.
         if self.handoff.forwarding.is_none() {
             self.used_here();
+            if matches!(
+                input,
+                Inject::Pointer(..)
+                    | Inject::Motion(..)
+                    | Inject::Click { .. }
+                    | Inject::Button { .. }
+                    | Inject::Scroll(..)
+            ) {
+                self.mouse_used();
+            }
         }
         match input {
             Inject::Pointer(x_pos, y_pos) => {

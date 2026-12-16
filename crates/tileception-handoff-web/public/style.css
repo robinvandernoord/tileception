@@ -174,6 +174,52 @@ body.on-desk .main { overflow: hidden; }
 .keys-button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); opacity: 1; }
 .keys-button:focus-visible { box-shadow: var(--focus-ring); border-color: var(--accent); }
 
+/* ---------- The page as a screen of the machine ---------- */
+:root { --strip-h: 0px; --keyboard-h: 0px; }
+:root[data-posture="touch"]:has(body.is-screen) { --strip-h: 48px; }
+body.is-screen .desk-view {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+           calc(var(--strip-h) + env(safe-area-inset-bottom)) env(safe-area-inset-left);
+}
+.strip { display: none; }
+/* Below the picture, and on top of an on-screen keyboard. */
+:root[data-posture="touch"] body.is-screen .strip {
+  position: fixed; z-index: 19; left: 0; right: 0;
+  bottom: max(var(--keyboard-h), env(safe-area-inset-bottom));
+  height: var(--strip-h); box-sizing: border-box;
+  display: flex; align-items: center; gap: 6px;
+  padding: 4px calc(var(--pill-h) + 14px) 4px 56px;
+  overflow-x: auto; scrollbar-width: none;
+  background: var(--surface); border-top: 1px solid var(--border);
+}
+.strip button {
+  flex: none; min-width: 44px; height: 38px; padding: 0 12px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface-raised); color: var(--text);
+  font: inherit; font-size: var(--fs-small);
+}
+.strip button:active { background: var(--hover); }
+.strip button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.strip button.locked { background: color-mix(in srgb, var(--accent) 22%, var(--surface-raised)); }
+.strip button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+/* The keyboard and settings buttons stand at the ends of the strip, so they
+   cover nothing of the screen. */
+:root[data-posture="touch"] body.is-screen .keys-button,
+:root[data-posture="touch"] body.is-screen .pill {
+  top: auto; bottom: calc(max(var(--keyboard-h), env(safe-area-inset-bottom)) + (var(--strip-h) - var(--pill-h)) / 2);
+}
+:root[data-posture="touch"] body.is-screen .keys-button { left: 6px; opacity: 1; }
+:root[data-posture="touch"] body.is-screen .pill { right: 6px; opacity: 1; }
+body.on-desk.is-screen .pill .state { display: none; }
+body.is-screen:not(.split) .desk-empty { color: var(--muted); }
+
+.report {
+  width: 100%; box-sizing: border-box; resize: vertical;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); color: var(--text);
+  font: 12px/1.4 monospace; white-space: pre; overflow: auto;
+}
+
 /* ---------- The settings button: the gear, one place, every screen ---------- */
 .pill {
   position: fixed; z-index: 20;

@@ -10,7 +10,8 @@ decisions are in [Architecture](../../docs/architecture.md#browsers-as-handoff-c
   `Connection` that takes the bytes of the stream and returns events.
 - `public/client.js`: the connection over WebTransport, saved machines, the
   windows on the desk, H.264 through WebCodecs, pointer, touch, keys and the
-  clipboard. `keys.js` maps keys to the machine's key codes.
+  clipboard. `keys.js` maps keys to the machine's key codes. `report.js` keeps
+  the journal of the connection for the report in the page's settings.
 - `public/index.html`, `style.css`, `ui.js`: the page itself (home screen,
   pairing, settings panel). `desk.css` styles the shared windows.
 - `public/manifest.webmanifest`, `sw.js`, `icons/`: the page as an
@@ -87,6 +88,11 @@ client.setMirror(on);            // asks to mirror the machine's screen (true) o
 client.state; client.machine; client.latency;
 client.mirroring;                // true while the page shows the machine's whole screen
 client.canMirror;                // the machine can be mirrored
+client.extra;                    // true while the page is a screen of the machine
+client.locked;                   // true while the machine is locked
+client.stripKey(code);           // a key of the row below the screen; modifiers hold for the next key
+client.rightClick();             // the next tap is a right click
+client.report();                 // the connection report, as text
 ```
 
 Events are `CustomEvent`s with their data in `detail`:
@@ -97,4 +103,5 @@ Events are `CustomEvent`s with their data in `detail`:
   or `error` (`error` is a sentence to show).
 - `latency`: `{ ms }` every few seconds while connected.
 - `windows`: `{ count }` when shared windows come or go.
+- `strip`: `{ keys }`, which keys of the row are held, each with how (`once` for the next key or tap only).
 - `toast`: `{ text }`, something to tell the user briefly.

@@ -21,6 +21,7 @@ use smithay::{
 };
 use tileception_core::{Placement, Rect, WindowId, World};
 
+use crate::handoff::browser_screen::is_browser_screen;
 use crate::scale::OutputConfig;
 use crate::{Tileception, capture::PendingCapture};
 
@@ -254,9 +255,7 @@ impl Tileception {
     /// Includes connected but disabled monitors. Headless accepts custom modes
     /// within the same bounds as configuration validation.
     pub fn connected_monitors(&self) -> Vec<ConnectedMonitor> {
-        self.outputs
-            .connected
-            .values()
+        self.monitors()
             .map(|output| ConnectedMonitor {
                 name: output.name(),
                 enabled: self.output_named(&output.name()).is_some() || self.mirror_source(output).is_some(),
@@ -270,10 +269,14 @@ impl Tileception {
             .collect()
     }
 
+    /// The connected screens that display settings are about: a browser's
+    /// has the size of its page.
+    fn monitors(&self) -> impl Iterator<Item = &Output> {
+        self.outputs.connected.values().filter(|output| !is_browser_screen(output))
+    }
+
     fn runtime_outputs(&self) -> Vec<RuntimeOutput> {
-        self.outputs
-            .connected
-            .values()
+        self.monitors()
             .filter_map(|output| {
                 let mirror = self.mirror_source(output).cloned();
                 Some(RuntimeOutput {
@@ -294,7 +297,7 @@ impl Tileception {
     ) -> Result<Vec<RuntimeOutput>, String> {
         crate::scale::validate(proposed)?;
         let mut runtime = Vec::new();
-        for output in self.outputs.connected.values() {
+        for output in self.monitors() {
             let explicit = self.output_entry(proposed, output);
             let mut setting = explicit.or_else(|| proposed.get("*")).cloned().unwrap_or_default();
             if output.name() == "winit" && explicit.is_none() {
@@ -1654,7 +1657,8 @@ impl Tileception {
     /// Shifts active outputs together so the layout starts at (0, 0), keeping
     /// Xwayland output and window coordinates non-negative.
     pub fn arrange_outputs(&mut self) {
-        let outputs = self.all_outputs();
+        let (browsers, outputs): (Vec<Output>, Vec<Output>) =
+            self.all_outputs().into_iter().partition(is_browser_screen);
         let specs: Vec<(Option<[i32; 2]>, [i32; 2])> = outputs
             .iter()
             .map(|output| {
@@ -1671,9 +1675,14 @@ impl Tileception {
             })
             .collect();
         let positions = arranged_positions(&specs);
+        let mut placed: Vec<(Output, Point<i32, Logical>)> = outputs
+            .into_iter()
+            .zip(positions)
+            .map(|(output, position)| (output, Point::from((position[0], position[1]))))
+            .collect();
+        self.arrange_browsers(browsers, &mut placed);
         let mut moved = Vec::new();
-        for (output, position) in outputs.into_iter().zip(positions) {
-            let location = Point::from((position[0], position[1]));
+        for (output, location) in placed {
             if output.current_location() != location {
                 output.change_current_state(None, None, None, Some(location));
                 moved.push(output);
@@ -1695,6 +1704,41 @@ impl Tileception {
         self.arrange_peer_screens();
         // Linked machines learn how much of their edge is left.
         self.share_edges();
+    }
+
+    /// Adds the screens of browsers beside the edges they were placed at, and
+    /// shifts all of them so none starts left of or above (0, 0).
+    fn arrange_browsers(&self, browsers: Vec<Output>, placed: &mut Vec<(Output, Point<i32, Logical>)>) {
+        if browsers.is_empty() {
+            return;
+        }
+        let bounds = |output: &Output, location: Point<i32, Logical>| {
+            let size = self.whole_output_rect(output);
+            Rect::new(f64::from(location.x), f64::from(location.y), size.w, size.h)
+        };
+        for output in browsers {
+            let edge = self.handoff.screens.edge_of(&output);
+            // Its neighbour may be unplugged: then beside another.
+            let anchor = edge
+                .and_then(|edge| placed.iter().position(|(other, _)| other.name() == edge.output))
+                .or_else(|| (!placed.is_empty()).then_some(0));
+            let location = match (anchor, edge) {
+                (Some(anchor), Some(edge)) => {
+                    let mut others: Vec<Rect> =
+                        placed.iter().map(|(other, location)| bounds(other, *location)).collect();
+                    let anchor = others.remove(anchor);
+                    let size = self.whole_output_rect(&output);
+                    Point::from(crate::handoff::browser_screen::beside(anchor, edge.side, (size.w, size.h), &others))
+                }
+                _ => Point::default(),
+            };
+            placed.push((output, location));
+        }
+        let left = placed.iter().map(|(_, location)| location.x).min().unwrap_or(0);
+        let top = placed.iter().map(|(_, location)| location.y).min().unwrap_or(0);
+        for (_, location) in placed {
+            *location -= Point::from((left, top));
+        }
     }
 
     pub fn configure_outputs(&mut self) -> Result<(), String> {
@@ -1903,6 +1947,7 @@ impl Tileception {
             self.notifications.home = None;
         }
         let previous = self.outputs.active.clone();
+        // Rather a monitor than a browser's page: monitors come first.
         let Some(target) = self.all_outputs().into_iter().find(|candidate| candidate != output) else {
             // The world in use stays; the other areas' windows come into
             // it until the screen is back.
@@ -1954,6 +1999,9 @@ impl Tileception {
         let outputs = self.all_outputs();
         let mut nearest = None;
         for output in outputs {
+            if !self.mouse_may_be_on(&output) {
+                continue;
+            }
             let origin = output.current_location().to_f64();
             let Some(mode) = output.current_mode() else { continue };
             let scale = output.current_scale().fractional_scale();
@@ -2041,7 +2089,7 @@ impl Tileception {
         let forward = if horizontal { point.x >= source.w } else { point.y >= source.h };
         let mut candidates = Vec::new();
         for output in self.all_outputs() {
-            if &output == current {
+            if &output == current || !self.mouse_may_be_on(&output) {
                 continue;
             }
             let Some(target) = geometry(&output) else { continue };
@@ -2326,9 +2374,11 @@ fn pack_in_order(positions: &mut [[i64; 2]], sizes: &[[i64; 2]]) {
 }
 
 /// Canonical connector ordering used for automatic left-to-right placement,
-/// overlap resolution, and the Settings Displays map.
+/// overlap resolution, and the Settings Displays map. Screens of browsers
+/// come after the monitors.
 pub fn arrangement_order(first: &str, second: &str) -> std::cmp::Ordering {
-    first.cmp(second)
+    let browser = crate::handoff::browser_screen::is_browser_screen_name;
+    browser(first).cmp(&browser(second)).then_with(|| first.cmp(second))
 }
 
 /// Computes the rect for a floating window dragged onto another screen.

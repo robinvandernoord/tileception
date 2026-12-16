@@ -13,11 +13,18 @@
 //! While a screen is watched, the bar names who watches it (clicking that
 //! offers to stop) and a thin line runs around the screen.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
 
-use smithay::{backend::renderer::gles::GlesRenderer, utils::Size};
+use smithay::{
+    backend::renderer::gles::GlesRenderer,
+    output::Output,
+    utils::{Logical, Point, Size},
+};
 use tileception_core::Rect;
-use tileception_handoff::{Features, Gesture, MIRROR, Message, PeerId};
+use tileception_handoff::{Features, Gesture, MIRROR, Message, PeerId, TouchPhase};
 use tileception_notify::Urgency;
 
 use super::{HandoffCommand, Link, stream::Stream};
@@ -41,6 +48,38 @@ pub(crate) struct Watch {
     frame: Option<Frame>,
     /// The size the viewer has for it, in its pixels.
     wanted: Option<(u32, u32)>,
+    /// The fingers its viewer has down.
+    touches: BTreeSet<u32>,
+    /// When it started, and when the viewer last showed a picture and last
+    /// used its input, for `handoff status` and the log.
+    since: Instant,
+    shown: Option<Instant>,
+    used: Option<Instant>,
+    /// Pictures shown so far, and how often the viewer asked for its video
+    /// to start again.
+    pictures: u64,
+    video_lost: u64,
+}
+
+impl Watch {
+    /// How the viewer keeps up, in words.
+    pub(crate) fn health(&self) -> String {
+        let ago = |moment: Option<Instant>| {
+            moment.map_or("never".into(), |moment| format!("{:.1} s ago", moment.elapsed().as_secs_f64()))
+        };
+        let waiting = match self.stream.as_ref().and_then(Stream::unanswered) {
+            Some(waiting) => format!("a picture is unanswered for {:.1} s", waiting.as_secs_f64()),
+            None => "every picture was answered".into(),
+        };
+        format!(
+            "{} pictures in {:.0} s, last shown {}, {waiting}, last input {}, video restarted {} times",
+            self.pictures,
+            self.since.elapsed().as_secs_f64(),
+            ago(self.shown),
+            ago(self.used),
+            self.video_lost
+        )
+    }
 }
 
 #[derive(Default)]
@@ -57,8 +96,30 @@ impl Watches {
         self.by_peer.contains_key(&peer)
     }
 
-    pub(crate) fn watches(&self, output: &str) -> bool {
-        self.by_peer.values().any(|watch| watch.output == output)
+    /// How long a picture has waited to be shown by `peer`: no time when
+    /// none does, and `None` when nothing goes there.
+    pub(crate) fn unanswered(&self, peer: PeerId) -> Option<Duration> {
+        let stream = self.by_peer.get(&peer)?.stream.as_ref()?;
+        Some(stream.unanswered().unwrap_or_default())
+    }
+
+    /// Whether `peer` has this finger down.
+    pub(crate) fn touches(&self, peer: PeerId, contact: u32) -> bool {
+        self.by_peer.get(&peer).is_some_and(|watch| watch.touches.contains(&contact))
+    }
+
+    pub(crate) fn touch(&mut self, peer: PeerId, contact: u32, down: bool) {
+        let Some(watch) = self.by_peer.get_mut(&peer) else { return };
+        if down {
+            watch.touches.insert(contact);
+        } else {
+            watch.touches.remove(&contact);
+        }
+    }
+
+    /// Lifts every finger of `peer`; whether it had any down.
+    pub(crate) fn lift_all(&mut self, peer: PeerId) -> bool {
+        self.by_peer.get_mut(&peer).is_some_and(|watch| !std::mem::take(&mut watch.touches).is_empty())
     }
 }
 
@@ -85,6 +146,7 @@ fn for_screen(message: &Message) -> bool {
         | Message::WindowAck { window, .. }
         | Message::WindowVideoLost { window }
         | Message::WindowClose { window }
+        | Message::WindowTouch { window, .. }
         | Message::WindowBack { window, .. } => *window,
         Message::ScreenGesture { .. } => return true,
         _ => return false,
@@ -95,6 +157,11 @@ fn for_screen(message: &Message) -> bool {
 impl Tileception {
     /// Shows the screen in use now to `peer`.
     pub(crate) fn start_watch(&mut self, peer: PeerId) -> Result<(), String> {
+        let output = self.output.clone().ok_or("no screen to show")?;
+        self.start_watch_of(peer, &output)
+    }
+
+    pub(super) fn start_watch_of(&mut self, peer: PeerId, output: &Output) -> Result<(), String> {
         let entry = self.handoff.peers.get(&peer).ok_or("that machine is gone")?;
         if !entry.features.has(Features::MIRROR) {
             return Err(format!("{} cannot show another screen", entry.name));
@@ -102,12 +169,11 @@ impl Tileception {
         if self.handoff.watches.watching(peer) {
             return Ok(());
         }
-        let output = self.output.clone().ok_or("no screen to show")?;
         let messenger = self.handoff.messenger().ok_or("handoff is off")?;
         let codec = self.handoff.video_with(peer);
         let stream = Stream::start(peer, MIRROR, messenger, codec);
         let name = output.name();
-        let bounds = super::output_bounds(&output).unwrap_or_default();
+        let bounds = super::output_bounds(output).unwrap_or_default();
         let machine = self.config.file.handoff.name.clone().unwrap_or_else(super::host_name);
         let viewer = entry.name.clone();
         let sent = self.handoff.send(
@@ -129,7 +195,19 @@ impl Tileception {
             return Err(format!("{viewer} is not connected"));
         }
         tracing::info!("handoff: {viewer} watches {name}");
-        self.handoff.watches.by_peer.insert(peer, Watch { output: name, stream, frame: None, wanted: None });
+        let watch = Watch {
+            output: name,
+            stream,
+            frame: None,
+            wanted: None,
+            touches: BTreeSet::new(),
+            since: Instant::now(),
+            shown: None,
+            used: None,
+            pictures: 0,
+            video_lost: 0,
+        };
+        self.handoff.watches.by_peer.insert(peer, watch);
         self.watches_changed();
         // What this machine copied can be pasted there.
         if !self.is_locked() {
@@ -141,9 +219,9 @@ impl Tileception {
     /// Stops showing this machine's screen to `peer`, telling it unless it
     /// is gone.
     pub(crate) fn stop_watch(&mut self, peer: PeerId, tell: bool) -> bool {
-        if self.handoff.watches.by_peer.remove(&peer).is_none() {
-            return false;
-        }
+        self.forget_touches(peer);
+        let Some(watch) = self.handoff.watches.by_peer.remove(&peer) else { return false };
+        tracing::info!("handoff: {peer:016x} no longer sees {}: {}", watch.output, watch.health());
         if tell {
             self.handoff.send(peer, Message::WindowGone { window: MIRROR });
         }
@@ -155,7 +233,7 @@ impl Tileception {
 
     /// The bar and the line around a watched screen change.
     fn watches_changed(&mut self) {
-        if self.handoff.watches.by_peer.is_empty()
+        if self.watchers().next().is_none()
             && let Some(notice) = self.handoff.watches.notice.take()
         {
             self.close_local_notification(notice);
@@ -221,6 +299,7 @@ impl Tileception {
                 self.unlink(peer);
                 self.windows_peer_gone(peer);
                 self.handoff.edges.forget(peer);
+                self.drop_browser_screen(peer);
             }
             if let Err(error) = self.start_watch(peer) {
                 tracing::info!("handoff: cannot show this screen to {peer:016x}: {error}");
@@ -246,10 +325,26 @@ impl Tileception {
         if !for_screen(&message) {
             return Some(message);
         }
+        // A page's own screen takes the page's size, also ahead of being one.
+        if let Message::WindowSize { width, height, room, .. } = message
+            && self.becomes_screen(peer)
+            && self.handoff.peers.get(&peer).is_some_and(|entry| entry.link != Link::Mirror)
+        {
+            self.browser_page_sized(peer, width, height, room);
+            return None;
+        }
         if !self.handoff.watches.watching(peer) {
             return None;
         }
+        if !matches!(message, Message::WindowAck { .. } | Message::WindowVideoLost { .. } | Message::WindowSize { .. })
+            && let Some(watch) = self.handoff.watches.by_peer.get_mut(&peer)
+        {
+            watch.used = Some(Instant::now());
+        }
         match message {
+            Message::WindowTouch { contact, phase, across, down, .. } => {
+                self.watch_touch(peer, contact, phase, across, down);
+            }
             Message::WindowSize { width, height, .. } => {
                 if let Some(watch) = self.handoff.watches.by_peer.get_mut(&peer) {
                     watch.wanted = Some((width.clamp(1, 16384), height.clamp(1, 16384)));
@@ -262,16 +357,21 @@ impl Tileception {
             Message::WindowKey { key, pressed, .. } => self.remote_key(peer, key, pressed),
             Message::ScreenGesture { fingers, gesture } => self.watch_gesture(peer, fingers, gesture),
             Message::WindowAck { serial, .. } => {
-                if let Some(stream) =
-                    self.handoff.watches.by_peer.get_mut(&peer).and_then(|watch| watch.stream.as_mut())
-                {
-                    stream.acked(serial);
+                if let Some(watch) = self.handoff.watches.by_peer.get_mut(&peer) {
+                    watch.shown = Some(Instant::now());
+                    watch.pictures += 1;
+                    if let Some(stream) = watch.stream.as_mut() {
+                        stream.acked(serial);
+                    }
                 }
                 self.schedule_render();
             }
             Message::WindowVideoLost { .. } => {
-                if let Some(stream) = self.handoff.watches.by_peer.get(&peer).and_then(|watch| watch.stream.as_ref()) {
-                    stream.video_lost();
+                if let Some(watch) = self.handoff.watches.by_peer.get_mut(&peer) {
+                    watch.video_lost += 1;
+                    if let Some(stream) = watch.stream.as_ref() {
+                        stream.video_lost();
+                    }
                 }
             }
             Message::WindowClose { .. } | Message::WindowBack { .. } => {
@@ -288,26 +388,57 @@ impl Tileception {
         None
     }
 
-    /// The viewer's pointer over the screen, in the picture's pixels.
-    fn watch_pointer(&mut self, peer: PeerId, across: f64, down: f64) {
-        if !across.is_finite() || !down.is_finite() || !self.remote_input_allowed(peer) {
-            return;
+    /// A point of the picture `peer` sees: the screen, and where on it.
+    fn watched_point(&self, peer: PeerId, across: f64, down: f64) -> Option<(Output, Point<f64, Logical>)> {
+        if !across.is_finite() || !down.is_finite() {
+            return None;
         }
-        let Some(watch) = self.handoff.watches.by_peer.get(&peer) else { return };
-        let Some(output) = self.output_named(&watch.output) else { return };
-        let Some(screen) = super::output_bounds(&output) else { return };
+        let watch = self.handoff.watches.by_peer.get(&peer)?;
+        let output = self.output_named(&watch.output)?;
+        let screen = super::output_bounds(&output)?;
         let picture = watch.stream.as_ref().map(Stream::size).filter(|size| size.0 > 0 && size.1 > 0);
         let (width, height) = picture.unwrap_or((screen.w as i32, screen.h as i32));
         let fraction = |offset: f64, length: i32| (offset / f64::from(length.max(1))).clamp(0.0, 0.9999);
-        let position: smithay::utils::Point<f64, smithay::utils::Logical> =
-            (screen.x + fraction(across, width) * screen.w, screen.y + fraction(down, height) * screen.h).into();
-        // The pointer is used here now: this machine's own input comes back
-        // from wherever it went.
+        Some((output, (fraction(across, width) * screen.w, fraction(down, height) * screen.h).into()))
+    }
+
+    /// The viewer uses this machine's input now: this machine's own comes
+    /// back from wherever it went.
+    fn watcher_uses_input(&mut self) {
         if self.handoff.forwarding.is_some() {
             self.stop_forwarding(super::forward::Back::Home);
         }
         self.handoff.away = false;
-        let position = self.desktop_motion(position);
+    }
+
+    /// A finger on a page that is a screen of this machine.
+    fn watch_touch(&mut self, peer: PeerId, contact: u32, phase: TouchPhase, across: f64, down: f64) {
+        // Lifting one always goes through, or it would stay down.
+        if phase == TouchPhase::Down && !self.remote_input_allowed(peer) {
+            return;
+        }
+        let Some((output, point)) = self.watched_point(peer, across, down) else { return };
+        if phase == TouchPhase::Down {
+            self.watcher_uses_input();
+        }
+        self.browser_touch(peer, contact, phase, &output, point);
+    }
+
+    /// The viewer's pointer over the screen, in the picture's pixels.
+    fn watch_pointer(&mut self, peer: PeerId, across: f64, down: f64) {
+        if !self.remote_input_allowed(peer) {
+            return;
+        }
+        let Some((output, point)) = self.watched_point(peer, across, down) else { return };
+        self.watcher_uses_input();
+        let position = if self.handoff.screens.is_of(peer, &output.name()) {
+            self.browser_screen_used(&output);
+            point
+        } else {
+            // `desktop_motion` starts from the screen in use.
+            let here = self.output.as_ref().map(|current| current.current_location()).unwrap_or_default();
+            self.desktop_motion(point + (output.current_location() - here).to_f64())
+        };
         let time = self.input_time();
         self.on_motion(position, time);
         self.schedule_render();
@@ -359,6 +490,9 @@ impl Tileception {
         let peers: Vec<PeerId> = self.handoff.watches.by_peer.keys().copied().collect();
         for peer in peers {
             let Some(watch) = self.handoff.watches.by_peer.get_mut(&peer) else { continue };
+            if !self.handoff.screens.due(peer) && self.handoff.screens.is_of(peer, &watch.output) {
+                continue;
+            }
             if watch.stream.as_ref().is_none_or(Stream::waiting) {
                 continue;
             }
@@ -388,6 +522,12 @@ impl Tileception {
     /// Draws the context screen's whole frame, pointer included, into
     /// `frame` (a new one when it has another size).
     fn draw_watched(&mut self, renderer: &mut GlesRenderer, frame: Option<Frame>) -> Option<Frame> {
+        // The shapes of the last draw are used again. Otherwise each would
+        // get a new id, which counts as a change, so a still screen would be
+        // sent over and over.
+        if let Some(shapes) = self.shapes.get() {
+            shapes.next_frame(self.output.as_ref());
+        }
         let pointer = self.drawn_pointer(renderer);
         let scene = self.scene(renderer, None);
         let elements: Vec<&OutputElement> = pointer.iter().chain(&scene.elements).collect();
@@ -410,14 +550,17 @@ impl Tileception {
         Some(frame)
     }
 
+    /// Those who see a screen that is not their own.
+    fn watchers(&self) -> impl Iterator<Item = (PeerId, &Watch)> {
+        let watches = self.handoff.watches.by_peer.iter().map(|(peer, watch)| (*peer, watch));
+        watches.filter(|(peer, watch)| !self.handoff.screens.is_of(*peer, &watch.output))
+    }
+
     /// Bar label for screen watchers: one name, or a count.
     pub(crate) fn watchers_label(&self) -> Option<String> {
         let names: Vec<&str> = self
-            .handoff
-            .watches
-            .by_peer
-            .keys()
-            .filter_map(|peer| self.handoff.peers.get(peer).map(|entry| entry.name.as_str()))
+            .watchers()
+            .filter_map(|(peer, _)| self.handoff.peers.get(&peer).map(|entry| entry.name.as_str()))
             .collect();
         match names.as_slice() {
             [] => None,
@@ -429,11 +572,8 @@ impl Tileception {
     /// The bar's mark was clicked: offers to stop each watcher.
     pub(crate) fn offer_stop_watching(&mut self) {
         let watchers: Vec<(bool, String)> = self
-            .handoff
-            .watches
-            .by_peer
-            .keys()
-            .filter_map(|peer| self.handoff.peers.get(peer).map(|entry| (entry.browser, entry.name.clone())))
+            .watchers()
+            .filter_map(|(peer, _)| self.handoff.peers.get(&peer).map(|entry| (entry.browser, entry.name.clone())))
             .collect();
         if watchers.is_empty() {
             return;
@@ -490,7 +630,7 @@ impl Tileception {
     pub(crate) fn unwatch(&mut self, peer: Option<PeerId>) -> Result<(), String> {
         let peers: Vec<PeerId> = match peer {
             Some(peer) => vec![peer],
-            None => self.handoff.watches.by_peer.keys().copied().collect(),
+            None => self.watchers().map(|(peer, _)| peer).collect(),
         };
         if peers.iter().all(|peer| !self.handoff.watches.watching(*peer)) {
             return Err("nobody watches this screen".into());
@@ -509,7 +649,7 @@ impl Tileception {
     /// The line around a watched screen, so its user sees it is watched.
     pub(crate) fn watched_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
         let Some(output) = self.output.as_ref() else { return Vec::new() };
-        if !self.handoff.watches.watches(&output.name()) {
+        if !self.watchers().any(|(_, watch)| watch.output == output.name()) {
             return Vec::new();
         }
         let area = self.output_rect();

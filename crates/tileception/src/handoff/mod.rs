@@ -9,6 +9,7 @@
 //! is resumed by hand. Windows shown on a machine whose connection is lost
 //! wait for it to link again.
 
+pub(crate) mod browser_screen;
 mod clipboard;
 mod drag;
 mod edges;
@@ -196,6 +197,8 @@ pub struct Handoff {
     /// browser reconnects whenever its tab was asleep, and goes back there
     /// instead of asking again.
     browser_edges: BTreeMap<PeerId, Edge>,
+    /// The screens that browsers extending this machine are.
+    pub(crate) screens: browser_screen::BrowserScreens,
 }
 
 impl Handoff {
@@ -250,7 +253,8 @@ impl Handoff {
 
     /// The machine linked at this edge, when sharing with it is on.
     pub(crate) fn peer_at(&self, output: &str, side: Side) -> Option<PeerId> {
-        self.peers.iter().find_map(|(peer, entry)| match &entry.link {
+        // A browser's screen lies there itself: input stays on this machine.
+        self.peers.iter().filter(|(peer, _)| !self.screens.has(**peer)).find_map(|(peer, entry)| match &entry.link {
             Link::Linked { edge, paused: None } if edge.output == output && edge.side == side => Some(*peer),
             _ => None,
         })
@@ -487,7 +491,7 @@ impl Tileception {
                 None
             }
         };
-        let features = Features::MIRROR;
+        let features = Features::MIRROR.with(Features::SCREEN);
         let features = if self.handoff.codec.is_some() { features.with(Features::VIDEO) } else { features };
         let web = config.web.then(|| WebSettings { port: config.port, clients: state_path(config.port, "browsers") });
         let settings = Settings {
@@ -535,6 +539,9 @@ impl Tileception {
             self.clipboard_peer_gone(peer);
             self.drags_peer_gone(peer);
             self.windows_peer_gone(peer);
+        }
+        for peer in self.handoff.screens.peers() {
+            self.drop_browser_screen(peer);
         }
         // Including windows still waiting for a machine that went away.
         self.reclaim_windows(None);
@@ -630,6 +637,7 @@ impl Tileception {
                 self.clipboard_peer_gone(peer);
                 self.drags_peer_gone(peer);
                 self.windows_peer_lost(peer);
+                self.browser_screen_lost(peer);
                 self.handoff.edges.forget(peer);
                 self.keymap_peer_gone(peer);
                 if !self.handoff.prompt.dismissed.contains(&peer) {
@@ -708,6 +716,7 @@ impl Tileception {
                 self.handoff.prompt.dismissed.insert(peer);
                 self.unlink(peer);
                 self.windows_peer_gone(peer);
+                self.drop_browser_screen(peer);
                 self.handoff.edges.forget(peer);
             }
             Message::Mirror { wanted } => self.mirror_asked(peer, wanted),
@@ -792,6 +801,8 @@ impl Tileception {
             | Message::DragUpdate { .. }) => self.drag_message(peer, message),
             Message::Span { length } => self.peer_span(peer, length),
             Message::Keymap(keymap) => self.peer_keymap(peer, keymap),
+            // Its screen here is a real one.
+            Message::ScreenSize { .. } if entry.browser && entry.features.has(Features::SCREEN) => {}
             Message::ScreenSize { width, height } => {
                 let room = tileception_handoff::Room {
                     left: 0,
@@ -812,6 +823,12 @@ impl Tileception {
     fn linked(&mut self, peer: PeerId) {
         let Some(entry) = self.handoff.peers.get(&peer) else { return };
         let Link::Linked { edge, .. } = &entry.link else { return };
+        if self.becomes_screen(peer) {
+            let edge = edge.clone();
+            tracing::info!("handoff: linked with {} at {} {}", entry.name, edge.output, edge.side.name());
+            self.link_browser_screen(peer, edge);
+            return;
+        }
         let body =
             format!("Move the pointer past the {} edge of {} to use {}.", edge.side.name(), edge.output, entry.name);
         let summary = format!("Sharing with {}", entry.name);
@@ -856,10 +873,21 @@ impl Tileception {
 
     /// Called whenever the session locks or unlocks.
     pub fn handoff_lock_changed(&mut self) {
-        if !self.is_locked() {
+        // A browser that shows a screen of this machine goes dark with the
+        // others, and comes back with them.
+        let dark = self.is_locked();
+        for peer in self.handoff.watches.by_peer.keys().copied().collect::<Vec<_>>() {
+            if self.handoff.peers.get(&peer).is_some_and(|entry| entry.features.has(Features::SCREEN) && entry.browser)
+            {
+                self.handoff.send(peer, if dark { Message::Paused } else { Message::Resumed });
+            }
+        }
+        if !dark {
             // Unlocking leaves sharing paused; the card offers to resume.
             return;
         }
+        // The lock screen needs the mouse and keyboard where it is seen.
+        self.mouse_comes_home();
         if self.handoff.forwarding.is_some() {
             self.stop_forwarding(forward::Back::Home);
         }
@@ -869,6 +897,10 @@ impl Tileception {
         for peer in peers {
             self.drags_peer_gone(peer);
             self.forget_input(peer);
+            self.forget_touches(peer);
+            if self.handoff.screens.has(peer) {
+                continue;
+            }
             if let Some(Peer { link: Link::Linked { paused, .. }, .. }) = self.handoff.peers.get_mut(&peer) {
                 *paused = Some(Pause::Ours);
                 self.handoff.send(peer, Message::Paused);
@@ -897,13 +929,17 @@ impl Tileception {
     }
 
     pub(crate) fn place_peer(&mut self, peer: PeerId, edge: Edge) -> Result<(), String> {
-        if self.output_named(&edge.output).is_none() {
+        let Some(output) = self.output_named(&edge.output) else {
             return Err(format!("unknown output {:?}", edge.output));
+        };
+        if browser_screen::is_browser_screen(&output) {
+            return Err("that is another browser's screen; choose one of this machine".into());
         }
         if self.handoff.edge_taken(&edge.output, edge.side) {
             return Err("another machine is at that edge".into());
         }
-        if self.edge_span(&edge.output, edge.side).is_none() {
+        // Its own screen may still stand there, waiting for it.
+        if !self.handoff.screens.has(peer) && self.edge_span(&edge.output, edge.side).is_none() {
             return Err("other screens of this machine cover that edge".into());
         }
         let entry = self.handoff.peers.get(&peer).ok_or("that machine is gone")?;
@@ -958,6 +994,7 @@ impl Tileception {
         // whose only link is mirroring.
         if self.handoff.peers.get(&peer).is_some_and(|entry| entry.browser) {
             self.stop_watch(peer, true);
+            self.drop_browser_screen(peer);
         }
         self.schedule_render();
     }
@@ -1003,6 +1040,7 @@ impl Tileception {
         })?;
         self.handoff.prompt.dismissed.remove(&peer);
         self.withdraw_retry(peer);
+        self.drop_browser_screen(peer);
         // Connected, it goes once its connection ends.
         if !self.handoff.send(peer, Message::Dismissed) {
             self.handoff.peers.remove(&peer);
@@ -1032,6 +1070,9 @@ impl Tileception {
             }
             HandoffCommand::Resume => self.handoff_resume()?,
             HandoffCommand::Home => {
+                if self.mouse_comes_home() {
+                    return Ok(String::new());
+                }
                 if self.handoff.forwarding.is_none() {
                     return Err("input is already here".into());
                 }
@@ -1146,7 +1187,10 @@ impl Tileception {
             let video = if entry.features.has(Features::VIDEO) { "" } else { ", takes no video" };
             let browser = if entry.browser { ", a browser" } else { "" };
             let watching = match self.handoff.watches.by_peer.get(peer) {
-                Some(watch) => format!(", watches {}", watch.output),
+                Some(watch) if self.handoff.screens.is_of(*peer, &watch.output) => {
+                    format!(", is the screen {}; {}", watch.output, watch.health())
+                }
+                Some(watch) => format!(", watches {}; {}", watch.output, watch.health()),
                 None => String::new(),
             };
             let shown = if self.handoff.windows.mirror_of(*peer).is_some() { ", its screen is shown here" } else { "" };

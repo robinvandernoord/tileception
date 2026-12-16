@@ -14,6 +14,7 @@ const SHELL = [
   "desk.css",
   "ui.js",
   "client.js",
+  "report.js",
   "keys.js",
   "pkg/tileception_handoff_web.js",
   "pkg/tileception_handoff_web_bg.wasm",

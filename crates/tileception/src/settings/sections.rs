@@ -614,6 +614,7 @@ impl Tileception {
         for (&peer, entry) in &self.handoff.peers {
             let status = match &entry.link {
                 Link::Linked { paused: Some(_), .. } => "Paused",
+                Link::Linked { .. } if self.handoff.screens.has(peer) => "Extends this desktop",
                 Link::Linked { .. } => "Connected",
                 Link::Asking { .. } => "Waiting for placement",
                 Link::Dismissed if entry.browser => "Stopped",
@@ -625,7 +626,7 @@ impl Tileception {
             if !connected {
                 status.push_str(", not connected");
             }
-            if self.handoff.watches.watching(peer) && entry.link != Link::Mirror {
+            if self.handoff.watches.watching(peer) && entry.link != Link::Mirror && !self.handoff.screens.has(peer) {
                 status.push_str(", watching this screen");
             }
             let mut actions = Vec::new();

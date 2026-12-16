@@ -86,6 +86,11 @@ impl Features {
     /// Shows another machine's whole screen, and lets its own be shown:
     /// takes `Mirror`, `ScreenGesture` and the `MIRROR` window.
     pub const MIRROR: Features = Features(2);
+    /// A browser that says this is one more screen of the machine while it
+    /// extends it: the machine makes an output of the page's size and shows
+    /// it as the `MIRROR` window. A machine that says this makes one, and
+    /// takes `WindowTouch`.
+    pub const SCREEN: Features = Features(4);
 
     pub fn has(self, feature: Features) -> bool {
         self.0 & feature.0 == feature.0
@@ -385,6 +390,26 @@ pub enum Message {
         fingers: u8,
         gesture: Gesture,
     },
+    /// Only to machines with `Features::SCREEN`, about the `MIRROR` window: a
+    /// finger on the viewer's touchscreen, in the picture's pixels. It
+    /// reaches programs as touch, and Tileception as on its own touchscreen.
+    WindowTouch {
+        window: u64,
+        contact: u32,
+        phase: TouchPhase,
+        across: f64,
+        down: f64,
+    },
+}
+
+/// What a finger on a touchscreen did.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchPhase {
+    Down,
+    Move,
+    Up,
+    /// The viewer's system took every finger away.
+    Cancel,
 }
 
 /// A gesture of several fingers on a touchscreen, once it is clear which.
