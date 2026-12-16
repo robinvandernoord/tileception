@@ -700,9 +700,9 @@ clipboard never pass through Tileception's servers. Browsers ask once for
 access to devices on your local network; allow it. Your machine's
 firewall must allow UDP port 24850, next to the TCP port that machines use.
 
-**Settings > Sharing** lists the paired browsers. **Forget** removes one, and
-**Allow browsers** turns browsers off altogether (or set `web = false` under
-`[handoff]`).
+**Settings > Sharing** lists the paired browsers. **Forget**, then **Confirm**,
+removes one, and **Allow browsers** turns browsers off altogether (or set
+`web = false` under `[handoff]`).
 
 Firefox cannot connect to a machine's local address for now (Mozilla bug
 2093779); use the machine's IPv6 address if it has one, or a Chromium
@@ -733,9 +733,10 @@ While your screen is watched, a red mark in the bar names who is watching,
 and a thin red line runs around the screen. Click the mark to stop it. A
 browser stopped this way shares nothing until you allow it again, even after
 you log in again: choose **Allow** in the notification when it connects, or
-**Allow again** in **Settings > Sharing**. Nothing is sent and no input is
-taken while the screen is locked. The screen mirrored is the one in use when
-the mirror started.
+**Allow again** in **Settings > Sharing**, also while it is not connected.
+Another machine stopped this way can show your screen again. Nothing is sent
+and no input is taken while the screen is locked. The screen mirrored is the
+one in use when the mirror started.
 
 ### Password manager auto-type
 

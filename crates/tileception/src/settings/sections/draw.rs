@@ -993,6 +993,15 @@ fn sharing_peer_button(list: Rect, scroll: f64, index: usize, place: usize, coun
     Rect::new(list.x + 14. + place as f64 * (width + gap), top + 46., width, 28.)
 }
 
+/// How far the Sharing page's list is scrolled to have the computer or
+/// browser at `index` of `count` in view, as little as it takes.
+pub(super) fn sharing_scroll_to(list: Rect, scroll: f64, index: usize, count: usize) -> f64 {
+    let button = sharing_peer_button(list, 0., index, 0, 1);
+    // Its name is above its buttons, and the list is shown from 34 above.
+    let (top, bottom) = (button.y - 46. - (list.y - 34.), button.bottom() + 6. - list.bottom());
+    scroll.max(bottom).min(top).clamp(0., (sharing_height(count) - list.h).max(0.))
+}
+
 pub(in crate::settings) fn draw_scrollbar(
     painter: &mut Painter<'_>,
     area: Rect,
@@ -1038,5 +1047,27 @@ fn segments(field: &Field, width: f64) -> Option<&Vec<(String, String)>> {
             Some(options)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sharing_list_scrolls_to_a_peer_that_is_out_of_view() {
+        let list = Rect::new(24., 134., 200., 260.);
+        let in_view = |scroll, index| {
+            let button = sharing_peer_button(list, scroll, index, 0, 2);
+            button.y - 46. >= list.y - 34. && button.bottom() <= list.bottom()
+        };
+        assert!(!in_view(0., 0));
+        for index in [0, 3, 5] {
+            // From the top, from the end and from where it is already.
+            let down = sharing_scroll_to(list, 0., index, 6);
+            let back = sharing_scroll_to(list, sharing_height(6) - list.h, index, 6);
+            assert!(in_view(down, index) && in_view(back, index), "peer {index}");
+            assert!((sharing_scroll_to(list, down, index, 6) - down).abs() < 1e-9);
+        }
     }
 }

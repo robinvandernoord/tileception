@@ -620,7 +620,11 @@ impl Tileception {
                 Link::Dismissed => "Declined",
                 Link::Mirror => "Mirroring this screen",
             };
+            let connected = self.handoff.connected(peer);
             let mut status = status.to_string();
+            if !connected {
+                status.push_str(", not connected");
+            }
             if self.handoff.watches.watching(peer) && entry.link != Link::Mirror {
                 status.push_str(", watching this screen");
             }
@@ -632,7 +636,7 @@ impl Tileception {
                     _ => PeerAction::Mirror,
                 });
                 actions.push(PeerAction::Forget);
-            } else if entry.features.has(tileception_handoff::Features::MIRROR) {
+            } else if connected && entry.features.has(tileception_handoff::Features::MIRROR) {
                 actions.push(if self.handoff.windows.mirror_of(peer).is_some() {
                     PeerAction::HideScreen
                 } else {
@@ -643,12 +647,12 @@ impl Tileception {
         }
         for client in self.handoff.paired_browsers() {
             if !self.handoff.peers.contains_key(&client.peer) {
-                rows.push(PeerRow {
-                    peer: client.peer,
-                    name: client.name,
-                    status: "Not connected".into(),
-                    actions: vec![PeerAction::Forget],
-                });
+                let (status, actions) = if client.stopped {
+                    ("Stopped, not connected", vec![PeerAction::Allow, PeerAction::Forget])
+                } else {
+                    ("Not connected", vec![PeerAction::Forget])
+                };
+                rows.push(PeerRow { peer: client.peer, name: client.name, status: status.into(), actions });
             }
         }
         for (peer, (machine, count)) in self.handoff.windows.waiting() {
@@ -687,14 +691,22 @@ impl Tileception {
         Ok(())
     }
 
+    /// Scrolls what is under the pointer.
     pub(super) fn section_scroll(&mut self, amount: f64) {
+        let point = Point::new(self.settings.pointer.0, self.settings.pointer.1);
+        let in_list = self.section_layout().list.contains(point);
+        self.section_scroll_pane(amount, in_list);
+    }
+
+    /// Scrolls the list at the left, or else the fields beside it.
+    fn section_scroll_pane(&mut self, amount: f64, in_list: bool) {
         let layout = self.section_layout();
         let visible = ((self.section_menu_rect(&layout).h - 44.) / 32.).floor().max(1.) as usize;
         let peers = self.sharing_rows().len();
         if let Some(screen) = self.settings.section.as_mut() {
             if let Some(menu) = screen.menu.as_mut() {
                 menu.scroll(amount, visible);
-            } else if layout.list.contains(Point::new(self.settings.pointer.0, self.settings.pointer.1)) {
+            } else if in_list {
                 let total = if screen.kind == Kind::Sharing {
                     draw::sharing_height(peers)
                 } else {
@@ -704,6 +716,57 @@ impl Tileception {
             } else {
                 screen.scroll = (screen.scroll + amount).clamp(0., layout.max_scroll);
             }
+        }
+        self.sharing_disarm_hidden();
+        self.schedule_render();
+    }
+
+    /// Page Up and Page Down: the list or the fields, whichever has the
+    /// keyboard, else what is under the pointer.
+    fn section_page(&mut self, amount: f64) {
+        match self.settings.section.as_ref().and_then(|screen| screen.focus) {
+            Some(
+                Action::Row(_)
+                | Action::Add
+                | Action::Remove
+                | Action::Up
+                | Action::Down
+                | Action::Search
+                | Action::Peer(..),
+            ) => self.section_scroll_pane(amount, true),
+            Some(
+                Action::Field(_)
+                | Action::Pick(_)
+                | Action::Choose(..)
+                | Action::RemoveValue(_)
+                | Action::AddValue
+                | Action::Advanced
+                | Action::Record
+                | Action::Reveal
+                | Action::Generate,
+            ) => self.section_scroll_pane(amount, false),
+            _ => self.section_scroll(amount),
+        }
+    }
+
+    /// Takes back the first click on Forget once its button is out of view.
+    fn sharing_disarm_hidden(&mut self) {
+        let Some(peer) = self.settings.section.as_ref().and_then(|screen| screen.forgetting) else { return };
+        let armed = Action::Peer(peer, PeerAction::Forget);
+        if !self.section_layout().hits.iter().any(|(_, action)| *action == armed)
+            && let Some(screen) = self.settings.section.as_mut()
+        {
+            screen.forgetting = None;
+        }
+    }
+
+    /// Scrolls the Sharing page's list to a computer's or browser's buttons.
+    fn sharing_reveal(&mut self, peer: PeerId) {
+        let rows = self.sharing_rows();
+        let Some(index) = rows.iter().position(|row| row.peer == peer) else { return };
+        let list = self.section_layout().list;
+        if let Some(screen) = self.settings.section.as_mut() {
+            screen.list_scroll = draw::sharing_scroll_to(list, screen.list_scroll, index, rows.len());
         }
         self.schedule_render();
     }
@@ -812,6 +875,11 @@ impl Tileception {
     pub(super) fn section_key(&mut self, sym: u32, mods: Mods) {
         let inline = self.section_is_page();
         let layout = self.section_layout();
+        let peers: Vec<Action> = self
+            .sharing_rows()
+            .iter()
+            .flat_map(|row| row.actions.iter().map(|action| Action::Peer(row.peer, *action)))
+            .collect();
         let Some(screen) = self.settings.section.as_mut() else { return };
         let target = Paste::Settings(self.settings.editor_epoch);
         if let Some(menu) = screen.menu.as_mut() {
@@ -889,9 +957,14 @@ impl Tileception {
                                 | Action::Record
                                 | Action::Cancel
                                 | Action::Stage
+                                | Action::Peer(..)
                         )
                     })
                     .collect();
+                if screen.kind == Kind::Sharing {
+                    // Those out of view as well: they are scrolled to.
+                    actions.splice(0..0, peers);
+                }
                 for (index, (_, field)) in layout.fields.iter().enumerate() {
                     actions.push(Action::Field(index));
                     if field.pick {
@@ -918,6 +991,7 @@ impl Tileception {
                     };
                     let action = actions[next];
                     screen.focus = Some(action);
+                    screen.forgetting = None;
                     screen.searching = action == Action::Search;
                     if let Action::Field(index) = action {
                         let (rect, field) = &layout.fields[index];
@@ -930,10 +1004,13 @@ impl Tileception {
                         }
                     }
                     self.settings.editor_epoch = self.settings.editor_epoch.wrapping_add(1);
+                    if let Action::Peer(peer, _) = action {
+                        self.sharing_reveal(peer);
+                    }
                 }
             }
         } else if sym == keysyms::KEY_Page_Down || sym == keysyms::KEY_Page_Up {
-            self.section_scroll(if sym == keysyms::KEY_Page_Down { 180. } else { -180. });
+            self.section_page(if sym == keysyms::KEY_Page_Down { 180. } else { -180. });
         } else if screen.searching {
             let key = screen.search.key(&mut self.settings.compose, sym, mods);
             if key.changed {
@@ -954,7 +1031,16 @@ impl Tileception {
         } else if matches!(sym, keysyms::KEY_Return | keysyms::KEY_space)
             && let Some(action) = screen.focus
         {
-            self.section_activate(action);
+            match action {
+                // Its button went away, such as after Allow again.
+                Action::Peer(..) if !peers.contains(&action) => screen.focus = None,
+                // Out of view, it is shown before it runs.
+                Action::Peer(peer, _) if !layout.hits.iter().any(|(_, hit)| *hit == action) => {
+                    screen.forgetting = None;
+                    self.sharing_reveal(peer);
+                }
+                _ => self.section_activate(action),
+            }
         }
         self.schedule_render();
     }

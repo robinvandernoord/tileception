@@ -362,7 +362,6 @@ impl Windows {
         self.overlays.retain(|claimed| &claimed.overlay != overlay);
     }
 
-    /// The machines this machine's windows are shown on.
     /// The machines that went away with windows of this one: what each is
     /// called and how many it has.
     pub(crate) fn waiting(&self) -> std::collections::BTreeMap<PeerId, (String, usize)> {
@@ -373,6 +372,7 @@ impl Windows {
         waiting
     }
 
+    /// The machines this machine's windows are shown on.
     pub(crate) fn shown_on(&self) -> BTreeSet<PeerId> {
         self.away.values().filter(|away| away.stream.is_some()).map(|away| away.peer).collect()
     }

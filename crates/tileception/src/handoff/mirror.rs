@@ -428,12 +428,12 @@ impl Tileception {
 
     /// The bar's mark was clicked: offers to stop each watcher.
     pub(crate) fn offer_stop_watching(&mut self) {
-        let watchers: Vec<(PeerId, String)> = self
+        let watchers: Vec<(bool, String)> = self
             .handoff
             .watches
             .by_peer
             .keys()
-            .filter_map(|peer| self.handoff.peers.get(peer).map(|entry| (*peer, entry.name.clone())))
+            .filter_map(|peer| self.handoff.peers.get(peer).map(|entry| (entry.browser, entry.name.clone())))
             .collect();
         if watchers.is_empty() {
             return;
@@ -446,11 +446,19 @@ impl Tileception {
             [name] => format!("{name} sees this screen"),
             _ => format!("{} see this screen", names.join(", ")),
         };
-        let body = "They see everything on this screen and can use its pointer and keyboard. Choose Stop to end \
-                    that now. A stopped device sees nothing until you allow it again.";
+        let browsers = watchers.iter().filter(|(browser, _)| *browser).count();
+        let after = match (browsers, watchers.len() - browsers) {
+            (_, 0) => "A stopped browser sees nothing until you allow it again.",
+            (0, _) => "A stopped computer can show this screen again.",
+            _ => "A stopped browser sees nothing until you allow it again; a computer can show this screen again.",
+        };
+        let body = format!(
+            "They see everything on this screen and can use its pointer and keyboard. Choose Stop to end that now. \
+             {after}"
+        );
         let stop = crate::commands::Command::Handoff(HandoffCommand::Unwatch(None));
         let buttons = vec![("Stop", Some(stop)), ("Keep", None)];
-        let notice = self.notify_locally_with(&summary, body, Urgency::Normal, buttons);
+        let notice = self.notify_locally_with(&summary, &body, Urgency::Normal, buttons);
         self.handoff.watches.notice = Some(notice);
     }
 

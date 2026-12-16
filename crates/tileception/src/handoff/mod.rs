@@ -231,6 +231,12 @@ impl Handoff {
         }
     }
 
+    /// Whether `peer` is connected now: one this user declined or stopped
+    /// stays in `peers` while it is away.
+    pub(crate) fn connected(&self, peer: PeerId) -> bool {
+        self.service.as_ref().is_some_and(|service| service.connected(peer))
+    }
+
     /// The browsers paired with this machine, connected or not.
     pub(crate) fn paired_browsers(&self) -> Vec<tileception_handoff::WebClient> {
         self.service.as_ref().map(Service::web_clients).unwrap_or_default()
@@ -962,6 +968,11 @@ impl Tileception {
     pub(crate) fn retry_peers(&mut self, peers: &[PeerId]) {
         for &peer in peers {
             self.set_dismissed(peer, false);
+            if !self.handoff.connected(peer) {
+                // Nothing to ask or show until it connects, as any other.
+                self.handoff.peers.remove(&peer);
+                continue;
+            }
             let Some(entry) = self.handoff.peers.get_mut(&peer) else { continue };
             if entry.link != Link::Dismissed {
                 continue;

@@ -514,6 +514,11 @@ impl Service {
         true
     }
 
+    /// Whether `peer` is connected now.
+    pub fn connected(&self, peer: PeerId) -> bool {
+        lock(&self.shared.links).contains_key(&peer)
+    }
+
     /// Whether a paired browser mirrors this machine's screen.
     pub fn web_mirrors(&self, peer: PeerId) -> bool {
         self.shared

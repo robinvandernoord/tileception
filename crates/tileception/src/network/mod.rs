@@ -174,6 +174,7 @@ impl Tileception {
                 if !network.snapshot.running {
                     self.close_network();
                 }
+                self.chip_popover_changed();
                 self.settings_network_changed();
             }
             Event::Failed { ssid, reason, password } => {
