@@ -127,8 +127,8 @@ with the wire format in `tileception-handoff`).
 
 ### Browsers as handoff clients
 
-A tablet or another computer can take windows in a browser, from the static
-page at `web.tileception.space` (`crates/tileception-handoff-web`).
+A phone, tablet or another computer can be an extra screen in a browser, from the
+static page at `web.tileception.space` (`crates/tileception-handoff-web`).
 
 - The page is only files: the browser connects straight to the machine on
   the local network, never through a relay. A page from a public HTTPS
@@ -161,6 +161,39 @@ page at `web.tileception.space` (`crates/tileception-handoff-web`).
   read nothing new and the protocol number stays). A browser that reconnects
   in the same session, as it does whenever its tab was asleep, goes back to
   its edge without asking.
+
+### A browser as a screen
+
+A browser that extends the desktop is an output of the machine
+(`crates/tileception/src/handoff/browser_screen.rs`), not a place that windows
+are sent to. Windows one by one needed the page to have its own focus, layout,
+resizing and zooming, which never matched the desktop's. As an output, all of that
+is the compositor's own, and the page only shows a picture and passes input on.
+
+- A browser that says `Features::SCREEN` gets a virtual output named
+  `browser-` and the start of its id, centred beside the edge it was placed at.
+  It is drawn and sent like a mirrored screen, as the window `MIRROR`. Pages and
+  machines without that feature still share window by window.
+- The page decides the output's size and scale with `WindowSize`: its area in
+  pixels, and the same area in its own logical pixels. An on-screen keyboard makes
+  the area smaller, so the layout makes room. `[outputs."browser-…"]` can fix the
+  scale.
+- Fingers arrive as `WindowTouch` and become touches of the machine's seat, so
+  gestures and programs see a touchscreen.
+- **The pointer must never be lost.** It may be on a browser's output only while
+  the page shows that output. The page answers a picture after it has drawn it,
+  not when it arrives, so a page that is frozen or hidden, or a link that is down,
+  leaves pictures unanswered. After 1.5 seconds without an answer the pointer
+  cannot enter, and the next mouse event takes it home. Nothing else decides
+  this: the connection alone can look healthy while the page shows nothing.
+- A touch on the page makes its output the active one without taking the mouse
+  along: the next mouse event continues where the mouse was.
+- A browser that loses its connection keeps its output for 15 seconds, so a
+  short drop moves no windows. After that the output goes as an unplugged monitor
+  does, and its windows return when the browser is back.
+- The machine sends something at least every two seconds, so a page that hears
+  nothing for six connects again itself. QUIC's own timeout, which browsers do
+  not let a page set, can take much longer.
 
 ### Mirroring a screen
 

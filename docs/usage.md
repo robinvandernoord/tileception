@@ -677,10 +677,10 @@ windows are sent exactly as before, which is correct but heavy for video.
 [Troubleshooting](troubleshooting.md#video-in-a-window-on-another-machine-stutters)
 has more.
 
-### Windows on a tablet, in a browser
+### A phone or tablet as an extra screen
 
-A tablet, phone or another computer without Tileception can show windows of
-your machine in a browser, like an extra screen. Handoff must be on, with a
+A tablet, phone or another computer without Tileception can be an extra screen
+of your machine, in a browser. Handoff must be on, with a
 passphrase, in **Settings > Sharing**; the browser never needs the passphrase. Open
 [web.tileception.space](https://web.tileception.space) in Chrome, Edge,
 Vivaldi or another Chromium browser on the same network, type your
@@ -689,10 +689,27 @@ a six-digit code: type it in the page to pair. The browser remembers the
 machine from then on, and your machine remembers the browser.
 
 Then, on your machine, drag the browser's card to the side of the screen where
-the device is, as for another machine. The pointer crosses into the page
-there, and windows you drag past that edge open in the page. Touch, a mouse
-and a keyboard on the device work in those windows too. **Send back** returns
-a window to your machine.
+the device is, as for another machine. The page then shows a screen of your
+desktop, with its own bar and layout. The pointer crosses onto it at that edge,
+and you can drag windows there, put them side by side, resize and maximize them
+as on any screen. Touch works as on a touchscreen (see
+[Touchscreen](#touchscreen)), and a mouse and a keyboard on the device work too.
+
+On a phone or tablet, a row of keys at the bottom has what an on-screen keyboard
+lacks. Tap **Super**, **Ctrl**, **Alt** or **Shift** to hold it for the next key
+or touch: **Alt** and then a drag moves a window, for example. **Right-click**
+makes the next tap a right click. The keyboard button opens the on-screen
+keyboard, and the screen gets smaller so that nothing is hidden behind it.
+
+The mouse never stays on a page that stopped showing your desktop. When the page
+freezes, goes to the background or loses its connection, the pointer returns to
+your own screen the next time you move the mouse. **Ctrl+Super+Escape** brings it back at
+any time. A page that stays away for 15 seconds loses its screen: its windows
+move to your machine, and return when the page connects again. Locking your
+machine darkens the page.
+
+With a Tileception version on your machine from before this, the page shows each
+shared window by itself instead of a whole screen.
 
 The page's files come from web.tileception.space, but the connection goes
 straight to your machine over your network: windows, typing and the
@@ -710,8 +727,8 @@ browser. Firefox on Android and Safari are not supported.
 
 ### Showing a whole screen elsewhere
 
-Instead of showing separate windows, a browser or another machine can mirror
-your whole screen, live, and control it with its own pointer, touch and
+Instead of adding a screen or showing separate windows, a browser or another
+machine can mirror your whole screen, live, and control it with its own pointer, touch and
 keyboard.
 
 - **A browser**: the notification with the pairing code says whether the

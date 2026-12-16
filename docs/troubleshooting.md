@@ -159,6 +159,19 @@ The page says what went wrong:
 No code shows up on the machine when another pairing is still waiting:
 only one browser pairs at a time, and a code expires after two minutes.
 
+### The page hangs or drops its connection
+
+Choose **Settings > Connection > Copy connection report** in the page, soon after
+it happened. The report lists when the connection changed and why, when the last
+message came and the last picture was drawn, and whether the video decoder failed
+or hung. It has no addresses, names or typed text, and it survives reloading the
+page.
+
+On the machine, `tileception msg handoff` shows the same from its side: how many
+pictures it sent, when the page last showed one and whether one is unanswered. It
+logs these numbers when a page goes away (see
+[Find the logs](#find-the-logs)).
+
 ## Recover from a stuck session
 
 ### Switch to a text console
