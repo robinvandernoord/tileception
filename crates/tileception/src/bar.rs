@@ -1678,7 +1678,7 @@ impl Tileception {
                 look.lit = hit == Some(Hit::Watched);
             }
             ChipKind::Computer => {
-                look.icon = ChipIcon::Glyph(glyph::MOUSE);
+                (look.icon, look.tint) = (ChipIcon::Glyph(glyph::MOUSE), theme.danger);
                 look.lit = hit == Some(Hit::Computer);
             }
             ChipKind::Event => {
