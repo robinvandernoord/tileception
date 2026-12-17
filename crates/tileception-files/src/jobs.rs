@@ -284,6 +284,10 @@ pub enum Recipe {
     Join,
     /// Parts of this many seconds.
     Segments(u32),
+    /// The video cut to this area (`video_region.rs`).
+    VideoCrop(crate::video_region::Region),
+    /// The video with these areas pixelated, for the whole clip.
+    VideoRedact(Vec<crate::video_region::Region>),
     Trash,
     /// The files themselves into this folder.
     MoveTo(PathBuf),
@@ -451,7 +455,9 @@ impl Recipe {
                 Media::Image => magick().map(|_| "Needs ExifTool or ImageMagick".to_string()),
                 Media::Other => need("exiftool", "ExifTool"),
             }),
-            Recipe::Join | Recipe::Segments(_) => need("ffmpeg", "FFmpeg"),
+            Recipe::Join | Recipe::Segments(_) | Recipe::VideoCrop(_) | Recipe::VideoRedact(_) => {
+                need("ffmpeg", "FFmpeg")
+            }
             Recipe::Trash => need("gio", "gio (libglib2.0-bin)"),
             Recipe::MoveTo(_) => None,
             Recipe::Send(..) => None,
@@ -926,6 +932,15 @@ fn one(recipe: &Recipe, input: &Path, out: &Path, scratch: &Path, caps: &Caps) -
             let args =
                 ["-map", "0", "-c", "copy", "-f", "segment", "-segment_time", &seconds, "-reset_timestamps", "1"];
             vec![Step::Mkdir(out.into()), ffmpeg(input, &args, &parts)]
+        }
+        Recipe::VideoCrop(region) => {
+            let args = crate::video_region::crop_args(*region);
+            vec![ffmpeg(input, &args.iter().map(String::as_str).collect::<Vec<_>>(), out)]
+        }
+        Recipe::VideoRedact(regions) if regions.is_empty() => return Err("no area to hide was given".into()),
+        Recipe::VideoRedact(regions) => {
+            let args = crate::video_region::redact_args(regions);
+            vec![ffmpeg(input, &args.iter().map(String::as_str).collect::<Vec<_>>(), out)]
         }
         Recipe::Pack(_)
         | Recipe::ImagesToPdf

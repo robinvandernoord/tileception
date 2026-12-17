@@ -11,6 +11,10 @@
 //! The feedback dialog opens it in a mode of its own, which only attaches
 //! the picture to the feedback (or cancels back to it); the dialog waits
 //! inside the picker meanwhile, out of the picture.
+//!
+//! The video file actions Crop and Redact open it on a still frame of the
+//! video, in a mode that only picks: the area to keep, or boxes over what
+//! to hide. The files program then makes the copy (see `file_delivery.rs`).
 
 mod export;
 mod marks;
@@ -47,6 +51,7 @@ use crate::{
 pub use export::CaptureConfig;
 use export::{Format, Size};
 use marks::{Mark, PALETTE, Tool, WIDTHS};
+use tileception_files::video_region::Region;
 
 /// A button's side, in points.
 const BUTTON: f64 = 32.0;
@@ -65,6 +70,8 @@ const DRAG: f64 = 3.0;
 const ARROW: f64 = 24.0;
 /// The button that attaches the picture to feedback.
 const ATTACH: f64 = 176.0;
+/// The button that crops a video, or hides areas of it.
+const PICK: f64 = 136.0;
 /// The menu of formats and sizes beside Copy and Save.
 const MENU_W: f64 = 272.0;
 const MENU_TITLE: f64 = 26.0;
@@ -121,6 +128,17 @@ pub struct Shot {
     /// The picture file this edits instead of the screen (a file action):
     /// Save puts the result beside it.
     picture: Option<Original>,
+    /// Picks areas of a video on a frame of it, which `picture` holds.
+    picking: Option<Picking>,
+}
+
+/// What is picked on a video's frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Picking {
+    /// The area the video is cropped to: the selection.
+    Crop,
+    /// Areas pixelated for the whole video: the redaction boxes.
+    Redact,
 }
 
 /// A picture file that is edited: the picker shows it at a size that fits
@@ -144,30 +162,37 @@ impl Original {
     /// is pixels to a point. None when the area misses the picture; the
     /// backdrop around it is left out.
     fn place(&self, area: PixelArea, scale: f64) -> Option<Placed<'_>> {
-        let (shown_left, shown_top, shown_width, shown_height) = self.shown;
         let (width, height) = self.pixels.dimensions();
-        let grow = f64::from(width) / f64::from(shown_width.max(1));
-        let left = area.0.max(shown_left);
-        let top = area.1.max(shown_top);
-        let right = (area.0 + area.2).min(shown_left + shown_width);
-        let bottom = (area.1 + area.3).min(shown_top + shown_height);
-        if right <= left || bottom <= top {
-            return None;
-        }
-        let own = |edge: u32, start: u32, most: u32| ((f64::from(edge - start) * grow).round() as u32).min(most);
-        let (left, right) = (own(left, shown_left, width), own(right, shown_left, width));
-        let (top, bottom) = (own(top, shown_top, height), own(bottom, shown_top, height));
-        if right <= left || bottom <= top {
-            return None;
-        }
+        let own = own_area(self.shown, (width, height), area)?;
+        let grow = f64::from(width) / f64::from(self.shown.2.max(1));
         // The screen's first pixel, counted in the picture's.
-        let screen = ((f64::from(shown_left) * grow).round() as i32, (f64::from(shown_top) * grow).round() as i32);
+        let screen = ((f64::from(self.shown.0) * grow).round() as i32, (f64::from(self.shown.1) * grow).round() as i32);
         let rgb = Some([BACKDROP[0], BACKDROP[1], BACKDROP[2]]);
         let source =
             marks::Source { rgba: self.pixels.as_raw(), width, height, left: screen.0, top: screen.1, behind: rgb };
-        let origin = (screen.0 + left as i32, screen.1 + top as i32);
-        Some((source, (left, top, right - left, bottom - top), origin, scale * grow))
+        let origin = (screen.0 + own.0 as i32, screen.1 + own.1 as i32);
+        Some((source, own, origin, scale * grow))
     }
+}
+
+/// The part of a picture of `size` pixels under `area` of the screen, in
+/// the picture's own pixels, where the picture is `shown` on the screen
+/// (left, top, width, height in the screen's pixels). None when the area
+/// misses it; the backdrop around it is left out.
+fn own_area(shown: PixelArea, size: (u32, u32), area: PixelArea) -> Option<PixelArea> {
+    let (shown_left, shown_top, shown_width, shown_height) = shown;
+    let grow = f64::from(size.0) / f64::from(shown_width.max(1));
+    let left = area.0.max(shown_left);
+    let top = area.1.max(shown_top);
+    let right = (area.0 + area.2).min(shown_left + shown_width);
+    let bottom = (area.1 + area.3).min(shown_top + shown_height);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let own = |edge: u32, start: u32, most: u32| ((f64::from(edge - start) * grow).round() as u32).min(most);
+    let (left, right) = (own(left, shown_left, size.0), own(right, shown_left, size.0));
+    let (top, bottom) = (own(top, shown_top, size.1), own(bottom, shown_top, size.1));
+    (right > left && bottom > top).then_some((left, top, right - left, bottom - top))
 }
 
 /// Opens a picture file: the formats Tileception reads by itself, and any
@@ -442,6 +467,8 @@ enum Control {
     Copy,
     /// Hands the picture to the feedback dialog.
     Attach,
+    /// Crops the video to the selection, or hides the boxes drawn on it.
+    Pick,
     /// The arrow beside Copy or Save, which opens its menu.
     Menu(Out),
     /// A choice in the open menu: PNG, WebP, then each JPG quality.
@@ -501,6 +528,7 @@ impl Shot {
             sources: record::Sources::load(),
             feedback: None,
             picture: None,
+            picking: None,
         }
     }
 
@@ -618,6 +646,8 @@ impl Control {
             Control::Microphone => "Record with the microphone: off  M",
             Control::Zoom => "Present the area full-screen  Z",
             Control::Attach => "Attach to feedback  Enter",
+            Control::Pick if shot.picking == Some(Picking::Redact) => "Hide the boxed areas in the whole video  Enter",
+            Control::Pick => "Crop the whole video to the selection  Enter",
             Control::Doctor => "Ask the Wizard  D",
             Control::Cancel if shot.feedback.is_some() => "Back to feedback  Esc",
             Control::Cancel => "Cancel  Esc",
@@ -878,24 +908,68 @@ impl Tileception {
         if self.is_locked() || self.shot.is_some() {
             return;
         }
-        let (sender, receiver) = smithay::reexports::calloop::channel::channel::<Result<image::RgbaImage, String>>();
         let opened = path.clone();
-        let mut path = Some((path, target));
+        self.load_picture(opened, move |state, loaded| match loaded {
+            Ok(picture) => {
+                let tool = match editing {
+                    Editing::Crop => Tool::Select,
+                    Editing::Annotate => Tool::Arrow,
+                    Editing::Redact => Tool::Redact,
+                };
+                state.show_picture(path, picture, tool, None, target);
+            }
+            Err(error) => state.notify_locally("Could not open the picture", &error, Urgency::Normal),
+        });
+    }
+
+    /// Opens the picker on a still `frame` of a video, to pick the area it
+    /// is cropped to, or boxes over what to hide (`redact`). The folder
+    /// the still is in is removed once it is read.
+    pub(crate) fn pick_video_region(
+        &mut self,
+        video: PathBuf,
+        frame: PathBuf,
+        folder: PathBuf,
+        redact: bool,
+        target: Option<crate::file_delivery::Target>,
+    ) {
+        if self.is_locked() || self.shot.is_some() {
+            let _ = std::fs::remove_dir_all(&folder);
+            return;
+        }
+        self.load_picture(frame, move |state, loaded| {
+            let _ = std::fs::remove_dir_all(&folder);
+            match loaded {
+                Ok(picture) => {
+                    let (tool, picking) =
+                        if redact { (Tool::Redact, Picking::Redact) } else { (Tool::Select, Picking::Crop) };
+                    state.show_picture(video, picture, tool, Some(picking), target);
+                }
+                Err(error) => state.notify_locally("Could not show the video", &error, Urgency::Normal),
+            }
+        });
+    }
+
+    /// Reads a picture file on a thread of its own, with its alpha, and
+    /// hands it to `then` on the main loop.
+    fn load_picture(
+        &mut self,
+        path: PathBuf,
+        then: impl FnOnce(&mut Tileception, Result<image::RgbaImage, String>) + 'static,
+    ) {
+        let (sender, receiver) = smithay::reexports::calloop::channel::channel::<Result<image::RgbaImage, String>>();
+        let mut then = Some(then);
         let registered = self.loop_handle.insert_source(receiver, move |event, _, state| {
-            let (smithay::reexports::calloop::channel::Event::Msg(loaded), Some((path, target))) = (event, path.take())
-            else {
+            let (smithay::reexports::calloop::channel::Event::Msg(loaded), Some(then)) = (event, then.take()) else {
                 return;
             };
-            match loaded {
-                Ok(picture) => state.edit_loaded_picture(path, picture, editing, target),
-                Err(error) => state.notify_locally("Could not open the picture", &error, Urgency::Normal),
-            }
+            then(state, loaded);
         });
         if let Err(error) = registered {
             return tracing::error!("picture editor: {error}");
         }
         let started = std::thread::Builder::new().name("tileception-picture-open".into()).spawn(move || {
-            let loaded = open_picture(&opened).map(|picture| picture.to_rgba8());
+            let loaded = open_picture(&path).map(|picture| picture.to_rgba8());
             let _ = sender.send(loaded);
         });
         if let Err(error) = started {
@@ -903,11 +977,14 @@ impl Tileception {
         }
     }
 
-    fn edit_loaded_picture(
+    /// The picker on a picture instead of the screen, all of it selected,
+    /// with `tool` in hand. `path` is the file the result is for.
+    fn show_picture(
         &mut self,
         path: PathBuf,
         picture: image::RgbaImage,
-        editing: Editing,
+        tool: Tool,
+        picking: Option<Picking>,
         target: Option<crate::file_delivery::Target>,
     ) {
         if self.is_locked() || self.shot.is_some() {
@@ -932,11 +1009,8 @@ impl Tileception {
             f64::from(width) / scale,
             f64::from(height) / scale,
         ));
-        shot.tool = match editing {
-            Editing::Crop => Tool::Select,
-            Editing::Annotate => Tool::Arrow,
-            Editing::Redact => Tool::Redact,
-        };
+        shot.tool = tool;
+        shot.picking = picking;
         shot.picture = Some(Original { path, pixels: picture, shown: area, target });
         shot.changed();
         self.shot = Some(shot);
@@ -1146,7 +1220,9 @@ impl Tileception {
             shot.drag = Some(Drag::New { anchor: point, moved: false });
             return;
         };
-        if let Some(edges) = edges_at(selection, point) {
+        // Boxes over a video's frame are drawn up to its edges, which stay.
+        let edges = edges_at(selection, point).filter(|_| shot.picking != Some(Picking::Redact));
+        if let Some(edges) = edges {
             shot.drag = Some(Drag::Resize { edges, grab: point, start: selection });
             return;
         }
@@ -1247,6 +1323,7 @@ impl Tileception {
             Control::Microphone => shot.toggle_sound(false),
             Control::Zoom => self.present_shot(),
             Control::Attach => self.finish_shot(Finish::Feedback),
+            Control::Pick => self.finish_pick(),
             Control::Doctor if doctor => self.finish_shot(Finish::Doctor),
             Control::Doctor => {}
             Control::Cancel => self.cancel_shot(),
@@ -1422,6 +1499,24 @@ impl Tileception {
             return;
         }
         let letter = (0x20..0x7f).contains(&sym).then(|| char::from(sym as u8).to_ascii_lowercase());
+        // On a video's frame only picking is offered: Enter picks, Esc
+        // cancels, and the arrows move or resize the area to crop to.
+        if let Some(picking) = shot.picking {
+            match (sym, letter) {
+                (keysyms::KEY_Escape, _) => self.cancel_shot(),
+                (keysyms::KEY_Return | keysyms::KEY_KP_Enter, _) => self.finish_pick(),
+                (_, Some('z')) if mods.ctrl && mods.shift => shot.redo(),
+                (_, Some('z')) if mods.ctrl => shot.undo(),
+                (_, Some('y')) if mods.ctrl => shot.redo(),
+                (keysyms::KEY_Left | keysyms::KEY_Right | keysyms::KEY_Up | keysyms::KEY_Down, _)
+                    if picking == Picking::Crop =>
+                {
+                    self.shot_arrow(sym, mods)
+                }
+                _ => {}
+            }
+            return;
+        }
         // The open menu takes the arrows (Up and Down move between its choices,
         // Left and Right change the size), Enter and Esc.
         if shot.menu.is_some() {
@@ -1584,6 +1679,48 @@ impl Tileception {
             return;
         }
         self.finish_shot_now(finish);
+    }
+
+    /// Crops the video to the selection, or hides the boxes drawn on its
+    /// frame, both counted in the frame's own pixels. Without anything to
+    /// do, the picker stays open and says what is missing.
+    fn finish_pick(&mut self) {
+        let Some(shot) = self.shot.as_ref() else { return };
+        let (Some(picking), Some(original), Some(still), Some(selection)) =
+            (shot.picking, shot.picture.as_ref(), shot.still.as_ref(), shot.selection)
+        else {
+            return;
+        };
+        let size = original.pixels.dimensions();
+        let own = |rect: Rect| {
+            let (left, top, width, height) = own_area(original.shown, size, still.pixels(rect)?)?;
+            Region::fit(left, top, width, height, size)
+        };
+        let regions: Vec<Region> = match picking {
+            Picking::Crop => own(selection).into_iter().collect(),
+            Picking::Redact => shot
+                .marks
+                .iter()
+                .filter_map(|mark| match mark {
+                    Mark::Redact { start, end } => own(marks::corners(*start, *end)),
+                    _ => None,
+                })
+                .collect(),
+        };
+        if regions.is_empty() {
+            let (title, body) = match picking {
+                Picking::Crop => ("Select part of the video", "The selection is too small or beside the video."),
+                Picking::Redact => {
+                    ("Draw a box over what to hide", "Drag over each part to hide, then choose Hide areas.")
+                }
+            };
+            self.notify_locally(title, body, Urgency::Normal);
+            return;
+        }
+        let Some(original) = self.shot.take().and_then(|shot| shot.picture) else { return };
+        self.force_keyboard_focus_sync();
+        self.schedule_render();
+        self.video_region_picked(original.path, regions, picking == Picking::Redact, original.target);
     }
 
     /// Finishes with the still there is.
@@ -1756,7 +1893,7 @@ impl Tileception {
             None => {}
         }
         let Some(selection) = shot.selection else { return Some(CursorIcon::Crosshair) };
-        if let Some(edges) = edges_at(selection, point) {
+        if let Some(edges) = edges_at(selection, point).filter(|_| shot.picking != Some(Picking::Redact)) {
             return Some(edge_cursor(edges));
         }
         Some(match (selection.contains(point), shot.tool) {
@@ -1776,8 +1913,17 @@ impl Tileception {
         }
         let screen = self.output_rect();
         let step = BUTTON + GAP;
-        let mut column_items: Vec<Option<Control>> = Tool::ALL.iter().map(|tool| Some(Control::Tool(*tool))).collect();
-        column_items.extend([None, Some(Control::Colour), Some(Control::Undo), Some(Control::Redo)]);
+        let column_items: Vec<Option<Control>> = match shot.picking {
+            Some(Picking::Crop) => vec![Some(Control::Tool(Tool::Select))],
+            Some(Picking::Redact) => {
+                vec![Some(Control::Tool(Tool::Redact)), None, Some(Control::Undo), Some(Control::Redo)]
+            }
+            None => {
+                let mut items: Vec<Option<Control>> = Tool::ALL.iter().map(|tool| Some(Control::Tool(*tool))).collect();
+                items.extend([None, Some(Control::Colour), Some(Control::Undo), Some(Control::Redo)]);
+                items
+            }
+        };
         let column_h = PAD * 2.0
             + column_items.iter().map(|item| if item.is_some() { step } else { SEPARATOR }).sum::<f64>()
             - GAP;
@@ -1790,8 +1936,12 @@ impl Tileception {
             (selection.right() - MARGIN - column_w, true)
         };
         let column_y = selection.y.clamp(screen.y + 4.0, (screen.bottom() - column_h - 4.0).max(screen.y + 4.0));
+        // Cancel is set apart from the buttons before it, where there are any.
+        let separated = shot.feedback.is_none() && shot.picking.is_none();
         let row_items = if shot.feedback.is_some() {
             vec![(Control::Cancel, BUTTON, None), (Control::Attach, ATTACH, None)]
+        } else if shot.picking.is_some() {
+            vec![(Control::Cancel, BUTTON, None), (Control::Pick, PICK, None)]
         } else {
             let mut items = vec![
                 (Control::Live, BUTTON, None),
@@ -1818,7 +1968,7 @@ impl Tileception {
                 width
                     + GAP
                     + if menu.is_some() { ARROW } else { 0.0 }
-                    + if *control == Control::Cancel && shot.feedback.is_none() { SEPARATOR } else { 0.0 }
+                    + if *control == Control::Cancel && separated { SEPARATOR } else { 0.0 }
             })
             .sum::<f64>()
             - GAP;
@@ -1840,7 +1990,7 @@ impl Tileception {
         let (mut row_x, mut row_y, mut used) = (0.0_f64, 0.0, 0.0_f64);
         for (control, width, menu) in row_items {
             let total = (width + if menu.is_some() { ARROW } else { 0.0 }).min(available);
-            let separator = control == Control::Cancel && shot.feedback.is_none();
+            let separator = control == Control::Cancel && separated;
             let gap = if separator { GAP + SEPARATOR } else { GAP };
             if row_x > 0.0 && row_x + gap + total > available {
                 row_x = 0.0;
@@ -2041,7 +2191,9 @@ impl Tileception {
                     Rect::new(selection.x - 1.0, selection.y - 1.0, selection.w + 2.0, selection.h + 2.0),
                     outline,
                 );
-                self.shot_handles(&mut painter, selection);
+                if shot.picking != Some(Picking::Redact) {
+                    self.shot_handles(&mut painter, selection);
+                }
                 self.shot_size_label(&mut painter, shot, selection);
             }
             None => {
@@ -2125,7 +2277,16 @@ impl Tileception {
     fn shot_size_label(&self, painter: &mut Painter<'_>, shot: &Shot, selection: Rect) {
         let theme = &self.theme;
         let physical = crate::render::physical(&selection, shot.still.as_ref().map_or(self.scale, |still| still.scale));
-        let label = format!("{} x {}", physical.size.w, physical.size.h);
+        // On a video's frame, in the video's pixels, which the crop keeps.
+        let own = match (shot.picking, shot.picture.as_ref(), shot.still.as_ref()) {
+            (Some(_), Some(original), Some(still)) => still
+                .pixels(selection)
+                .and_then(|area| own_area(original.shown, original.pixels.dimensions(), area))
+                .map(|(_, _, width, height)| (width, height)),
+            _ => None,
+        };
+        let (width, height) = own.unwrap_or((physical.size.w as u32, physical.size.h as u32));
+        let label = format!("{width} x {height}");
         let style = Style::new(theme.font_size * 0.85, theme.text).align(Align::Centre);
         let (text_w, _) = painter.measure(&label, 300.0, style);
         let (width, height) = (text_w + 14.0, 22.0);
@@ -2172,6 +2333,7 @@ impl Tileception {
             .buttons
             .iter()
             .find(|(_, control)| *control == Control::Colour)
+            .or_else(|| layout.buttons.iter().find(|(_, control)| *control == Control::Undo))
             .map(|(rect, _)| rect.y - SEPARATOR / 2.0 - GAP / 2.0);
         if let Some(y_pos) = column_gap {
             painter.fill(Rect::new(layout.column.x + 8.0, y_pos, layout.column.w - 16.0, 1.0), theme.border, 0.0);
@@ -2221,6 +2383,10 @@ impl Tileception {
                 }
                 Control::Zoom => Button::glyph(glyph::ZOOM_IN, Look::Quiet),
                 Control::Attach => Button::primary("Attach to feedback").icon(glyph::CHECK),
+                Control::Pick if shot.picking == Some(Picking::Redact) => {
+                    Button::primary("Hide areas").icon(glyph::REDACT)
+                }
+                Control::Pick => Button::primary("Crop video").icon(glyph::CHECK),
                 Control::Doctor => Button::glyph(glyph::CHAT, Look::Quiet),
                 Control::Cancel => Button::glyph(glyph::CLOSE, Look::Quiet),
                 Control::Save | Control::Copy => {
@@ -2443,6 +2609,25 @@ mod tests {
         assert_eq!(origin, (1500, 1750));
         // Beside the picture there is nothing to save.
         assert!(original.place((0, 0, 50, 50), 1.0).is_none());
+    }
+
+    #[test]
+    fn areas_of_a_video_are_counted_in_its_frames_pixels() {
+        // A 4000 x 1000 frame shown 800 x 200 at 100, 300: five of its
+        // pixels to one of the screen's.
+        assert_eq!(own_area((100, 300, 800, 200), (4000, 1000), (300, 350, 100, 50)), Some((1000, 250, 500, 250)));
+        // Backdrop around it is left out; beside it there is nothing.
+        assert_eq!(own_area((100, 300, 800, 200), (4000, 1000), (0, 0, 1000, 800)), Some((0, 0, 4000, 1000)));
+        assert_eq!(own_area((100, 300, 800, 200), (4000, 1000), (0, 0, 50, 50)), None);
+        // Edges round to the nearest of the frame's pixels: 10 shown as 3.
+        let own = own_area((10, 10, 3, 3), (10, 10), (11, 11, 1, 1)).unwrap();
+        assert_eq!(own, (3, 3, 4, 4));
+        // Then to even numbers, for the video's encoder.
+        let (left, top, width, height) = own;
+        assert_eq!(
+            Region::fit(left, top, width, height, (10, 10)),
+            Some(Region { left: 4, top: 4, width: 4, height: 4 })
+        );
     }
 
     #[test]

@@ -243,6 +243,7 @@ impl Tileception {
                 self.open_password_prompt(crate::password::Prompt::new(purpose, &title, message, ""));
             }
             Effect::Send { files } => self.find_send_devices(files),
+            Effect::PickRegion { file, redact } => self.take_video_frame(file, redact, target),
             Effect::Nothing => {
                 tracing::info!("file actions: {label} is not available; the drop was called off");
             }
@@ -294,6 +295,49 @@ impl Tileception {
             self.loop_handle.remove(token);
         }
         started
+    }
+
+    /// Takes a still of a video in the files program, then opens the
+    /// picker on it to pick the area to crop to or the areas to hide.
+    fn take_video_frame(&mut self, video: PathBuf, redact: bool, target: Option<Target>) {
+        self.file_jobs.next += 1;
+        let folder = stage_root().join(format!("{}-{}", std::process::id(), self.file_jobs.next));
+        if let Err(error) = std::fs::create_dir_all(&folder) {
+            return self.notify_locally("Could not show the video", &error.to_string(), Urgency::Normal);
+        }
+        let still = folder.join("frame.png");
+        let arguments =
+            ["frame".to_string(), video.to_string_lossy().into_owned(), still.to_string_lossy().into_owned()];
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let mut asked = Some((video, target));
+        let mut printed = String::new();
+        let started = self.files_program(&arguments, b"", false, move |state, said| match said {
+            Said::Line(line) => printed = line,
+            Said::Ended => {
+                let Some((video, target)) = asked.take() else { return };
+                if serde_json::from_str::<tileception_files::video_region::Frame>(&printed).is_err() {
+                    let _ = std::fs::remove_dir_all(&folder);
+                    let body = "FFmpeg could not read a frame of it; the log says more.";
+                    return state.notify_locally("Could not show the video", body, Urgency::Normal);
+                }
+                state.pick_video_region(video, still.clone(), folder.clone(), redact, target);
+            }
+        });
+        if let Err(error) = started {
+            self.notify_locally("Could not show the video", &error, Urgency::Normal);
+        }
+    }
+
+    /// The area or areas were picked on a frame: make the copy.
+    pub(crate) fn video_region_picked(
+        &mut self,
+        video: PathBuf,
+        regions: Vec<tileception_files::video_region::Region>,
+        redact: bool,
+        target: Option<Target>,
+    ) {
+        let label = if redact { "Redact" } else { "Crop" };
+        self.start_file_job(Job::video_region(video, regions, redact, label.into()), target);
     }
 
     /// Looks for nearby devices that take files, then asks which one.

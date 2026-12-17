@@ -217,7 +217,7 @@ impl Entry {
     /// opening the picture editor, stays as it is.
     pub fn without_program(&mut self) {
         let by_program = self.recipe.is_some()
-            || matches!(self.asks, Some(Asks::Password { .. } | Asks::Device))
+            || matches!(self.asks, Some(Asks::Password { .. } | Asks::Device | Asks::Region { .. }))
             || (self.family == Family::Actions && self.key == "move");
         if by_program && self.status == Status::Ready {
             self.status = Status::Unavailable("Needs the tileception-files package".into());
@@ -232,6 +232,12 @@ impl Entry {
             Asks::Password { protect: true } => "Asks for a new password. The copy is saved beside the original",
             Asks::Password { protect: false } => "Asks for its password. The copy is saved beside the original",
             Asks::Device => "Looks for devices with LocalSend open, then asks which one",
+            Asks::Region { redact: false } => {
+                "Shows a frame of it to pick the area to keep. The copy is saved beside the original"
+            }
+            Asks::Region { redact: true } => {
+                "Shows a frame of it to box what to hide. The copy is saved beside the original"
+            }
         })
     }
 }
@@ -259,6 +265,10 @@ pub enum Effect {
     AskPassword { files: Vec<PathBuf>, protect: bool, label: String },
     /// Look for nearby devices and ask which one gets these files.
     Send { files: Vec<PathBuf> },
+    /// Show a frame of this video in the screenshot picker to pick the
+    /// area to crop to, or the areas to hide (`redact`), then make the
+    /// copy with [`Job::video_region`].
+    PickRegion { file: PathBuf, redact: bool },
     /// Nothing at all: the action is not available.
     Nothing,
 }
@@ -325,6 +335,7 @@ impl ActionProvider for LocalProvider {
                 return Effect::AskPassword { files: selection.paths.clone(), protect, label: entry.label.clone() };
             }
             (Some(Asks::Device), _) => return Effect::Send { files: selection.paths.clone() },
+            (Some(Asks::Region { redact }), Some(file)) => return Effect::PickRegion { file: file.clone(), redact },
             _ => {}
         }
         if entry.family != Family::Actions {
@@ -382,6 +393,9 @@ enum Asks {
     Password { protect: bool },
     /// Which nearby device to send to, once they have been looked for.
     Device,
+    /// The area of a video to crop to, or the areas to hide, picked on a
+    /// frame of it in the screenshot picker.
+    Region { redact: bool },
 }
 
 /// The pictures the screenshot picker opens by itself.
@@ -452,6 +466,17 @@ impl Spec {
             How::Ask(Asks::Device) => {
                 asks = Some(Asks::Device);
                 (Status::Ready, None)
+            }
+            How::Ask(Asks::Region { redact }) => {
+                asks = Some(Asks::Region { redact });
+                let status = if several {
+                    Status::Unavailable("Takes one video at a time".into())
+                } else if !caps.has("ffmpeg") {
+                    Status::Unavailable("Needs FFmpeg".into())
+                } else {
+                    Status::Ready
+                };
+                (status, None)
             }
             How::Make(recipe) => {
                 let status =
@@ -1029,7 +1054,14 @@ fn tools(selection: &Selection) -> Vec<Spec> {
                 ),
             ),
             tool("trim", "Trim", "Trim", icon::TRIM, Copy("trimmed", None), editor()),
-            tool("crop", "Crop", "Crop", icon::CROP, Copy("cropped", None), editor()),
+            tool(
+                "video_crop",
+                "Crop",
+                "Crop",
+                icon::CROP,
+                Copy("cropped", None),
+                How::Ask(Asks::Region { redact: false }),
+            ),
             tool(
                 "speed_double",
                 "Play twice as fast",
@@ -1106,7 +1138,14 @@ fn tools(selection: &Selection) -> Vec<Spec> {
                 Copy("rotated", None),
                 ffmpeg(&["-vf", "transpose=2", "-c:a", "copy"], &[]),
             ),
-            tool("redact", "Redact", "Redact", icon::REDACT, Copy("redacted", None), editor()),
+            tool(
+                "video_redact",
+                "Redact",
+                "Redact",
+                icon::REDACT,
+                Copy("redacted", None),
+                How::Ask(Asks::Region { redact: true }),
+            ),
         ],
         Some(Kind::Audio) => vec![
             tool(
@@ -1408,6 +1447,39 @@ mod tests {
         let bare = LocalProvider::entries(&report, Family::Tools, &Caps::nothing());
         let unlock = bare.iter().find(|entry| entry.key == "unlock").unwrap();
         assert_eq!(unlock.status, Status::Unavailable("Needs qpdf".into()));
+    }
+
+    #[test]
+    fn video_areas_are_picked_on_a_frame_first() {
+        let caps = Caps::everything();
+        let clip = selection(&["/v/clip.mp4"]);
+        let tools = LocalProvider::entries(&clip, Family::Tools, &caps);
+        let tool = |key: &str| tools.iter().find(|entry| entry.key == key).unwrap();
+        // The picture editor's rows are not offered for videos.
+        assert!(!keys(&tools).contains(&"crop") && !keys(&tools).contains(&"redact"));
+        let crop = tool("video_crop");
+        assert_eq!(crop.status, Status::Ready);
+        assert_eq!(crop.outcome, "clip cropped.mp4");
+        assert!(crop.asks_first().is_some_and(|first| first.contains("area to keep")));
+        let expected = Effect::PickRegion { file: "/v/clip.mp4".into(), redact: false };
+        assert_eq!(LocalProvider.run(&clip, crop), expected);
+        let redact = tool("video_redact");
+        assert_eq!(redact.outcome, "clip redacted.mp4");
+        let expected = Effect::PickRegion { file: "/v/clip.mp4".into(), redact: true };
+        assert_eq!(LocalProvider.run(&clip, redact), expected);
+        // One video at a time, with FFmpeg, through the files program.
+        let two = selection(&["/v/one.mp4", "/v/two.mkv"]);
+        let several = LocalProvider::entries(&two, Family::Tools, &caps);
+        let crop = several.iter().find(|entry| entry.key == "video_crop").unwrap();
+        assert_eq!(crop.status, Status::Unavailable("Takes one video at a time".into()));
+        assert_eq!(LocalProvider.run(&two, crop), Effect::Nothing);
+        let bare = LocalProvider::entries(&clip, Family::Tools, &Caps::nothing());
+        let redact = bare.iter().find(|entry| entry.key == "video_redact").unwrap();
+        assert_eq!(redact.status, Status::Unavailable("Needs FFmpeg".into()));
+        let mut alone = tools.clone();
+        alone.iter_mut().for_each(Entry::without_program);
+        let crop = alone.iter().find(|entry| entry.key == "video_crop").unwrap();
+        assert_eq!(crop.status, Status::Unavailable("Needs the tileception-files package".into()));
     }
 
     /// Runs every entry that is ready on this machine against a small file
