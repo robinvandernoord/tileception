@@ -58,7 +58,7 @@ explicitly:
 
 ```sh
 sudo apt update
-sudo apt install --only-upgrade tileception tileception-archive-keyring
+sudo apt install --only-upgrade tileception tileception-files tileception-archive-keyring
 ```
 
 Log out of Tileception and back in to start the new version.
@@ -69,8 +69,13 @@ Log in to another desktop before removing Tileception. If you configured
 Tileception as your greetd login screen, restore your previous login setup first.
 
 ```sh
-sudo apt remove tileception
+sudo apt remove tileception tileception-files
 ```
+
+`tileception-files` carries out the [file actions](configuration.md#file-actions-while-dragging)
+and LocalSend transfers. It is installed along with Tileception, which works
+without it, and it can stay on a system without Tileception: its
+`tileception-files` command runs on any desktop.
 
 Your personal configuration and session logs are kept. To also remove the APT
 repository and its signing key:

@@ -334,8 +334,8 @@ Tools that would need a setting come as a few fixed choices instead, such as
 
 The actions run helper programs, which are optional. An action whose helper is
 missing stays in the list, dimmed, and says what it needs; releasing on it
-changes nothing and drops nothing. On Debian, Ubuntu and Mint the package
-suggests them, and `make deps` offers them:
+changes nothing and drops nothing. On Debian, Ubuntu and Mint the
+`tileception-files` package suggests them, and `make deps` offers them:
 
 | For | Install |
 | --- | --- |
@@ -436,7 +436,9 @@ another when LocalSend itself is running here; a firewall has to let that
 port and multicast through.
 
 The actions themselves are carried out by a separate program,
-`tileception-files`, which Tileception starts for each one. It also works by
+`tileception-files`, from the package of that name, which Tileception starts
+for each one. Without the package, the actions it would carry out are dimmed
+and say that they need it. It also works by
 itself, on any desktop, for scripts and file manager menus:
 
 ```sh
