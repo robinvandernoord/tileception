@@ -139,6 +139,17 @@ fn subject(paths: &[PathBuf]) -> String {
     }
 }
 
+/// The actions for a selection as they stand on this machine: those the
+/// files program carries out need it installed, which its own package
+/// (`tileception-files`) sees to.
+pub(crate) fn listed_actions(selection: &Selection, family: Family) -> Vec<file_actions::Entry> {
+    let mut entries = file_actions::provider().actions(selection, family);
+    if files_helper::program().is_none() {
+        entries.iter_mut().for_each(file_actions::Entry::without_program);
+    }
+    entries
+}
+
 /// A path from the config file, with `~` for the home folder.
 fn home_path(text: &str) -> PathBuf {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
@@ -770,7 +781,7 @@ impl Tileception {
         let Some(action) = action else {
             let mut lines = Vec::new();
             for (family, name) in families {
-                for entry in provider.actions(&selection, family) {
+                for entry in listed_actions(&selection, family) {
                     let state = match &entry.status {
                         Status::Ready => "ready".to_string(),
                         Status::Unavailable(why) => why.clone(),
@@ -784,7 +795,7 @@ impl Tileception {
             .split_once(':')
             .and_then(|(family, key)| Some((families.iter().find(|(_, name)| *name == family)?.0, key)))
             .ok_or_else(|| format!("{action:?} is not convert:<key>, tools:<key> or actions:<key>"))?;
-        let entries = provider.actions(&selection, family);
+        let entries = listed_actions(&selection, family);
         let entry = entries.iter().find(|entry| entry.key == key).ok_or_else(|| {
             format!("no action {action:?} for these files; list them with: file-action list <file>...")
         })?;

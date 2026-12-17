@@ -74,8 +74,7 @@ struct Search {
 impl Reel {
     /// None when nothing could be done with the selection.
     pub fn new(selection: Selection, preview: bool) -> Option<Reel> {
-        let provider = file_actions::provider();
-        let lists = Family::ALL.map(|family| provider.actions(&selection, family));
+        let lists = Family::ALL.map(|family| crate::file_delivery::listed_actions(&selection, family));
         if lists.iter().all(Vec::is_empty) {
             return None;
         }
