@@ -5,7 +5,8 @@
 #   scripts/deps.sh install [group...]   install what is missing, after asking
 #   scripts/deps.sh list [group...]      print the package names (for CI)
 #
-# Groups are build, runtime and optional; without any, all three. video
+# Groups are build, runtime, optional and files (the helpers of the file
+# actions); without any, all four. video
 # (the promo video's tools) is only checked when asked for.
 set -eu
 cd "$(dirname "$0")/.."
@@ -13,7 +14,7 @@ cd "$(dirname "$0")/.."
 list=deps/debian.txt
 mode="${1:-check}"
 [ $# -gt 0 ] && shift
-groups="${*:-build runtime optional}"
+groups="${*:-build runtime optional files}"
 
 if ! command -v dpkg-query >/dev/null 2>&1; then
     echo "This checker knows Debian, Ubuntu and Mint (dpkg). On other systems, see $list for what to install." >&2
@@ -73,7 +74,7 @@ case "$mode" in
         esac
         ;;
     *)
-        echo "usage: scripts/deps.sh check|install|list [build|runtime|optional|video ...]" >&2
+        echo "usage: scripts/deps.sh check|install|list [build|runtime|optional|files|video ...]" >&2
         exit 2
         ;;
 esac

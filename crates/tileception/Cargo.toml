@@ -23,6 +23,7 @@ tileception-acp = { path = "../tileception-acp" }
 tileception-handoff = { path = "../tileception-handoff" }
 tileception-home = { path = "../tileception-home" }
 tileception-updates = { path = "../tileception-updates" }
+tileception-files = { path = "../tileception-files" }
 getrandom = "0.3"
 serde_json = "1"
 html-escape = "0.2"

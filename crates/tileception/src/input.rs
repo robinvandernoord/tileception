@@ -440,6 +440,9 @@ impl Tileception {
             if state.portal_shortcut_key(keycode, trigger, pressed) {
                 return FilterResult::Intercept(Vec::new());
             }
+            if state.drag_reel_key(raw_sym, sym, pressed, Mods::from_state(mods)) {
+                return FilterResult::Intercept(Vec::new());
+            }
             if let Some(tap) = state.track_tap(pressed, raw_sym, Mods::from_state(mods)) {
                 // The release still goes to the client, so it does not
                 // think the modifier is stuck; the binding runs after.
@@ -1075,6 +1078,15 @@ impl Tileception {
 
     pub(crate) fn on_button(&mut self, button: u32, state: ButtonState, time: u32) {
         self.tap_armed = None;
+        // A chosen file action must redirect the drop before the program
+        // receives the release.
+        if state == ButtonState::Released
+            && !self.is_locked()
+            && !self.game_has_pointer()
+            && self.drag_reel_release(button, time)
+        {
+            return;
+        }
         // A program that saw the press sees the release, even when something
         // of ours opened over it in between. The screen share picker opens
         // while a browser's "Entire Screen" tab is still held down; without
@@ -1430,6 +1442,9 @@ impl Tileception {
     pub(crate) fn on_axis(&mut self, event: &AxisInput) {
         self.ui_pressed = None;
         if self.draws_lock_screen() {
+            return;
+        }
+        if !self.is_locked() && self.drag_reel_scroll(event) {
             return;
         }
         if !self.is_locked() && self.feedback.is_some() {
