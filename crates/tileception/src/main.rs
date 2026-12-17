@@ -36,10 +36,12 @@ mod doctor;
 mod doctor_mcp;
 mod doctor_policy;
 mod drag;
+mod drag_actions;
 mod duck;
 mod edid;
 mod feedback;
 mod file_chooser;
+mod file_delivery;
 mod focus;
 mod frame_timing;
 mod frost;
@@ -85,6 +87,7 @@ mod plugins;
 mod pointer_lock;
 mod polkit;
 mod power;
+mod range_pick;
 mod remote_desktop;
 mod render;
 mod rounded;
@@ -98,6 +101,8 @@ mod settings;
 mod shake;
 mod shapes;
 mod share_pick;
+mod shelf;
+mod shelf_strip;
 mod shell;
 mod shortcuts_inhibit;
 mod shot;
@@ -127,6 +132,9 @@ mod zoom;
 use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
 
 pub use state::Tileception;
+// The engine for file actions is its own crate; these keep its modules
+// under the names the compositor has for them.
+pub(crate) use tileception_files::{catalog as file_actions, jobs as file_jobs, local_receive, local_send};
 
 const USAGE: &str = "\
 Usage:

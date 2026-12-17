@@ -132,26 +132,63 @@ pub fn resize(rgba: &[u8], width: u32, height: u32, size: Size) -> Option<(Vec<u
         return Some((rgba.to_vec(), width, height));
     }
     let picture = image::RgbaImage::from_raw(width, height, rgba.to_vec())?;
-    let smaller = image::imageops::resize(&picture, new_width, new_height, image::imageops::FilterType::Lanczos3);
+    let smaller = scale(&picture, new_width, new_height, image::imageops::FilterType::Lanczos3);
     Some((smaller.into_raw(), new_width, new_height))
 }
 
-/// Opaque RGBA pixels as a file in `format`.
+/// A picture of straight RGBA scaled to `width` by `height`. Resizing
+/// mixes neighbouring pixels, so a see-through one is premultiplied first:
+/// otherwise the colour it hides would bleed into the edges around it.
+pub fn scale(
+    picture: &image::RgbaImage,
+    width: u32,
+    height: u32,
+    filter: image::imageops::FilterType,
+) -> image::RgbaImage {
+    if picture.pixels().all(|pixel| pixel[3] == 255) {
+        return image::imageops::resize(picture, width, height, filter);
+    }
+    let mut premultiplied = picture.clone();
+    for pixel in premultiplied.pixels_mut() {
+        let alpha = u32::from(pixel[3]);
+        for channel in 0..3 {
+            pixel[channel] = ((u32::from(pixel[channel]) * alpha + 127) / 255) as u8;
+        }
+    }
+    let mut scaled = image::imageops::resize(&premultiplied, width, height, filter);
+    for pixel in scaled.pixels_mut() {
+        let alpha = u32::from(pixel[3]);
+        for channel in 0..3 {
+            pixel[channel] = match alpha {
+                0 => 0,
+                _ => ((u32::from(pixel[channel]).min(alpha) * 255 + alpha / 2) / alpha) as u8,
+            };
+        }
+    }
+    scaled
+}
+
+/// Straight (not premultiplied) RGBA pixels as a file in `format`. PNG
+/// and WebP keep their alpha; JPG has none, so a see-through picture is
+/// put on white.
 pub fn encode(rgba: &[u8], width: u32, height: u32, format: Format) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     match format {
-        Format::Png => {
-            let size = resvg::tiny_skia::IntSize::from_wh(width, height).ok_or("the picture is empty")?;
-            let pixmap = resvg::tiny_skia::Pixmap::from_vec(rgba.to_vec(), size).ok_or("the picture is cut short")?;
-            return super::marks::png(&pixmap);
-        }
+        Format::Png => return super::marks::png(rgba, width, height),
         Format::Webp => image::codecs::webp::WebPEncoder::new_lossless(&mut out)
             .write_image(rgba, width, height, ExtendedColorType::Rgba8)
             .map_err(|error| error.to_string())?,
         Format::Jpg(quality) => {
-            // JPG has no alpha; the picture is opaque anyway.
-            let rgb: Vec<u8> =
-                rgba.as_chunks::<4>().0.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect();
+            let on_white = |pixel: &[u8; 4], channel: usize| {
+                let alpha = u32::from(pixel[3]);
+                ((u32::from(pixel[channel]) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+            };
+            let rgb: Vec<u8> = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|pixel| [on_white(pixel, 0), on_white(pixel, 1), on_white(pixel, 2)])
+                .collect();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
                 .write_image(&rgb, width, height, ExtendedColorType::Rgb8)
                 .map_err(|error| error.to_string())?;
@@ -217,6 +254,22 @@ mod tests {
         let rgba = vec![200; 8 * 4 * 4];
         let (smaller, width, height) = resize(&rgba, 8, 4, Size::Percent(50)).unwrap();
         assert_eq!((width, height, smaller.len()), (4, 2, 4 * 2 * 4));
+    }
+
+    #[test]
+    fn resizing_a_see_through_picture_keeps_its_edges_clean() {
+        // Opaque red on the left, see-through white on the right.
+        let rgba: Vec<u8> =
+            (0..8 * 8).flat_map(|index| if index % 8 < 4 { [255, 0, 0, 255] } else { [255, 255, 255, 0] }).collect();
+        let (smaller, width, _) = resize(&rgba, 8, 8, Size::Percent(50)).unwrap();
+        for pixel in smaller.as_chunks::<4>().0 {
+            // The white that was hidden does not show at the edge.
+            if pixel[3] > 0 {
+                assert!(pixel[1] < 8 && pixel[2] < 8, "{pixel:?}");
+            }
+        }
+        assert_eq!(smaller[(width as usize - 1) * 4 + 3], 0);
+        assert_eq!(smaller[3], 255);
     }
 
     #[test]

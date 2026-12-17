@@ -440,6 +440,9 @@ impl Tileception {
             if state.portal_shortcut_key(keycode, trigger, pressed) {
                 return FilterResult::Intercept(Vec::new());
             }
+            if state.drag_reel_key(raw_sym, sym, pressed, Mods::from_state(mods)) {
+                return FilterResult::Intercept(Vec::new());
+            }
             if let Some(tap) = state.track_tap(pressed, raw_sym, Mods::from_state(mods)) {
                 // The release still goes to the client, so it does not
                 // think the modifier is stuck; the binding runs after.
@@ -461,6 +464,9 @@ impl Tileception {
             }
             if state.password_prompt.is_some() {
                 return FilterResult::Intercept(vec![Command::UpdatesKey(sym, held)]);
+            }
+            if state.range_pick.is_some() {
+                return FilterResult::Intercept(vec![Command::RangePickKey(sym, held)]);
             }
             if state.power_menu.is_some() {
                 // The menu takes every key while it is open.
@@ -854,6 +860,14 @@ impl Tileception {
             self.schedule_render();
             return;
         }
+        if !self.is_locked() && self.range_pick.is_some() {
+            self.range_pick_motion(point);
+            let pointer = self.seat.get_pointer().expect("seat has a pointer");
+            pointer.motion(self, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
+            pointer.frame(self);
+            self.schedule_render();
+            return;
+        }
         if !self.is_locked() && self.power_menu.is_none() && self.handoff_prompt_motion(pos) {
             let pointer = self.seat.get_pointer().expect("seat has a pointer");
             pointer.motion(self, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
@@ -922,6 +936,12 @@ impl Tileception {
             return;
         }
         if self.notifications_contain(tileception_core::Point::new(pos.x, pos.y)) {
+            let pointer = self.seat.get_pointer().expect("seat has a pointer");
+            pointer.motion(self, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
+            pointer.frame(self);
+            return;
+        }
+        if self.shelf_motion(point) {
             let pointer = self.seat.get_pointer().expect("seat has a pointer");
             pointer.motion(self, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
             pointer.frame(self);
@@ -1075,6 +1095,19 @@ impl Tileception {
 
     pub(crate) fn on_button(&mut self, button: u32, state: ButtonState, time: u32) {
         self.tap_armed = None;
+        // A chosen file action must redirect the drop before the program
+        // receives the release.
+        if state == ButtonState::Released
+            && !self.is_locked()
+            && !self.game_has_pointer()
+            && self.drag_reel_release(button, time)
+        {
+            return;
+        }
+        // An item pressed on the shelf and let go of without moving.
+        if state == ButtonState::Released && self.shelf_release(button) {
+            return;
+        }
         // A program that saw the press sees the release, even when something
         // of ours opened over it in between. The screen share picker opens
         // while a browser's "Entire Screen" tab is still held down; without
@@ -1122,6 +1155,21 @@ impl Tileception {
         }
         // The password prompt is modal: clicks beside its buttons do nothing.
         if !self.is_locked() && self.password_prompt.is_some() {
+            return;
+        }
+        // So is the range selector, whose strip and fields take a press.
+        if !self.is_locked() && self.range_pick.is_some() {
+            let point = tileception_core::Point::new(self.pointer.x, self.pointer.y);
+            if button == BTN_LEFT
+                && state == ButtonState::Pressed
+                && let Some(target) = self.range_pick_pointer_target(point)
+                && target.on_press()
+            {
+                target.activate(self, point);
+            }
+            if button == BTN_LEFT && state == ButtonState::Released {
+                self.range_pick_release();
+            }
             return;
         }
         // A held slider lets go wherever the button comes up.
@@ -1246,6 +1294,9 @@ impl Tileception {
                 }
                 return;
             }
+        }
+        if state == ButtonState::Pressed && self.move_drag.is_none() && self.shelf_press(button, point) {
+            return;
         }
         if self.move_drag.is_none() && self.duck_button(button == BTN_LEFT, state == ButtonState::Pressed, point) {
             return;
@@ -1432,6 +1483,9 @@ impl Tileception {
         if self.draws_lock_screen() {
             return;
         }
+        if !self.is_locked() && self.drag_reel_scroll(event) {
+            return;
+        }
         if !self.is_locked() && self.feedback.is_some() {
             let amount = event.amount(Axis::Vertical).or_else(|| event.amount_v120(Axis::Vertical)).unwrap_or(0.0);
             if amount != 0.0 {
@@ -1440,7 +1494,7 @@ impl Tileception {
             return;
         }
         // The password prompt and the area picker take the wheel from what is under them.
-        if !self.is_locked() && (self.password_prompt.is_some() || self.shot.is_some()) {
+        if !self.is_locked() && (self.password_prompt.is_some() || self.range_pick.is_some() || self.shot.is_some()) {
             return;
         }
         let point = tileception_core::Point::new(self.pointer.x, self.pointer.y);

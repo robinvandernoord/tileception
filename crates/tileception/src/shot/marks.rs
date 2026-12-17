@@ -174,6 +174,14 @@ pub struct Source<'a> {
     pub rgba: &'a [u8],
     pub width: u32,
     pub height: u32,
+    /// Where its first pixel is, in the pixels the marks are drawn in:
+    /// nothing for the screen, which starts where they do.
+    pub left: i32,
+    pub top: i32,
+    /// What its see-through parts are shown on, which a redaction averages
+    /// them over: a picture file's backdrop. None for the screen, whose
+    /// alpha is not looked at.
+    pub behind: Option<[u8; 3]>,
 }
 
 /// Draws text, `size` pixels high, as premultiplied RGBA: the pixels and
@@ -340,7 +348,8 @@ fn blit(pixmap: &mut Pixmap, (pixels, width, height): &(Vec<u8>, u32, u32), offs
 
 /// Blocks of the average colour of the screen under them, so what was
 /// there cannot be read or restored. Without the screen's pixels, plain
-/// grey blocks.
+/// grey blocks. The blocks are opaque, also over a see-through picture:
+/// redacting hides.
 fn redact(pixmap: &mut Pixmap, origin: (i32, i32), scale: f64, rect: Rect, source: Option<&Source<'_>>) {
     let block = (REDACT_BLOCK * scale).round().max(2.0) as i32;
     let left = (rect.x * scale).round() as i32;
@@ -375,16 +384,19 @@ fn redact(pixmap: &mut Pixmap, origin: (i32, i32), scale: f64, rect: Rect, sourc
 /// The average colour of the source's pixels from `start` up to `end`.
 fn average(source: &Source<'_>, start: (i32, i32), end: (i32, i32)) -> Option<[u8; 3]> {
     let (width, height) = (source.width as i32, source.height as i32);
-    let (left, top) = (start.0.clamp(0, width), start.1.clamp(0, height));
-    let (right, bottom) = (end.0.clamp(0, width), end.1.clamp(0, height));
+    let (left, top) = ((start.0 - source.left).clamp(0, width), (start.1 - source.top).clamp(0, height));
+    let (right, bottom) = ((end.0 - source.left).clamp(0, width), (end.1 - source.top).clamp(0, height));
     let mut sum = [0u64; 3];
     let mut count = 0u64;
     for row in top..bottom {
         for column in left..right {
             let offset = (row as usize * source.width as usize + column as usize) * 4;
-            let pixel = source.rgba.get(offset..offset + 3)?;
+            let pixel = source.rgba.get(offset..offset + 4)?;
             for channel in 0..3 {
-                sum[channel] += u64::from(pixel[channel]);
+                sum[channel] += u64::from(match source.behind {
+                    Some(behind) => mix(pixel[channel], behind[channel], pixel[3]),
+                    None => pixel[channel],
+                });
             }
             count += 1;
         }
@@ -392,29 +404,67 @@ fn average(source: &Source<'_>, start: (i32, i32), end: (i32, i32)) -> Option<[u
     (count > 0).then(|| sum.map(|total| (total / count) as u8))
 }
 
-/// A pixmap holding the screen's pixels from `left`, `top`, `width` wide
-/// and `height` high, opaque, for drawing the marks into.
-pub fn crop(source: &Source<'_>, (left, top, width, height): (u32, u32, u32, u32)) -> Option<Pixmap> {
-    let size = IntSize::from_wh(width, height)?;
+/// `colour` at `alpha` over `behind`.
+fn mix(colour: u8, behind: u8, alpha: u8) -> u8 {
+    let alpha = u32::from(alpha);
+    ((u32::from(colour) * alpha + u32::from(behind) * (255 - alpha) + 127) / 255) as u8
+}
+
+/// The source's pixels from `left`, `top`, `width` wide and `height` high,
+/// as they are, alpha included.
+pub fn cut(source: &Source<'_>, (left, top, width, height): (u32, u32, u32, u32)) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
     let mut data = Vec::with_capacity(width as usize * height as usize * 4);
     for row in top..top + height {
         let start = (row as usize * source.width as usize + left as usize) * 4;
-        let line = source.rgba.get(start..start + width as usize * 4)?;
-        data.extend(line.as_chunks::<4>().0.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255]));
+        data.extend_from_slice(source.rgba.get(start..start + width as usize * 4)?);
+    }
+    Some(data)
+}
+
+/// A pixmap holding the screen's pixels from `left`, `top`, `width` wide
+/// and `height` high, opaque, for drawing the marks into.
+pub fn crop(source: &Source<'_>, area: (u32, u32, u32, u32)) -> Option<Pixmap> {
+    let size = IntSize::from_wh(area.2, area.3)?;
+    let mut data = cut(source, area)?;
+    for pixel in data.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
     }
     Pixmap::from_vec(data, size)
 }
 
-/// The pixmap as a PNG file. Its pixels are opaque, so premultiplied and
-/// straight alpha are the same.
-pub fn png(pixmap: &Pixmap) -> Result<Vec<u8>, String> {
+/// Puts the marks drawn into `layer` over straight (not premultiplied)
+/// RGBA pixels of its size. Pixels without a mark keep their alpha and
+/// colour exactly; a mark is as opaque over a see-through pixel as it is.
+pub fn over(rgba: &mut [u8], layer: &Pixmap) {
+    for (pixel, mark) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(layer.data().as_chunks::<4>().0) {
+        if mark[3] == 0 {
+            continue;
+        }
+        let cover = f32::from(mark[3]) / 255.0;
+        let alpha = f32::from(pixel[3]) / 255.0;
+        let result = cover + alpha * (1.0 - cover);
+        for channel in 0..3 {
+            // The mark is premultiplied already.
+            let premultiplied =
+                f32::from(mark[channel]) / 255.0 + f32::from(pixel[channel]) / 255.0 * alpha * (1.0 - cover);
+            pixel[channel] = (premultiplied / result * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        pixel[3] = (result * 255.0).round() as u8;
+    }
+}
+
+/// Straight (not premultiplied) RGBA pixels as a PNG file.
+pub fn png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, pixmap.width(), pixmap.height());
+    let mut encoder = png::Encoder::new(&mut out, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
     let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
-    writer.write_image_data(pixmap.data()).map_err(|error| error.to_string())?;
+    writer.write_image_data(rgba).map_err(|error| error.to_string())?;
     writer.finish().map_err(|error| error.to_string())?;
     Ok(out)
 }
@@ -463,7 +513,7 @@ mod tests {
         // Ten by ten pixels: the left half black, the right half white.
         let rgba: Vec<u8> =
             (0..100).flat_map(|offset| if offset % 10 < 5 { [0, 0, 0, 255] } else { [255; 4] }).collect();
-        let source = Source { rgba: &rgba, width: 10, height: 10 };
+        let source = Source { rgba: &rgba, width: 10, height: 10, left: 0, top: 0, behind: None };
         let mut pixmap = crop(&source, (0, 0, 10, 10)).unwrap();
         // One block of ten points across the middle averages to grey.
         let mark = Mark::Redact { start: Point::new(0.0, 0.0), end: Point::new(10.0, 10.0) };
@@ -475,7 +525,7 @@ mod tests {
     #[test]
     fn crops_are_opaque_and_in_place() {
         let rgba: Vec<u8> = (0..16u8).flat_map(|offset| [offset, offset, offset, 0]).collect();
-        let source = Source { rgba: &rgba, width: 4, height: 4 };
+        let source = Source { rgba: &rgba, width: 4, height: 4, left: 0, top: 0, behind: None };
         let pixmap = crop(&source, (1, 2, 2, 2)).unwrap();
         assert_eq!((pixmap.width(), pixmap.height()), (2, 2));
         assert_eq!(pixel(&pixmap, 0, 0), [9, 9, 9, 255]);
@@ -495,9 +545,9 @@ mod tests {
     #[test]
     fn pngs_decode_to_the_same_pixels() {
         let rgba: Vec<u8> = (0..4u8).flat_map(|offset| [offset * 60, 0, 0, 255]).collect();
-        let source = Source { rgba: &rgba, width: 2, height: 2 };
+        let source = Source { rgba: &rgba, width: 2, height: 2, left: 0, top: 0, behind: None };
         let pixmap = crop(&source, (0, 0, 2, 2)).unwrap();
-        let bytes = png(&pixmap).unwrap();
+        let bytes = png(pixmap.data(), 2, 2).unwrap();
         let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
         let mut reader = decoder.read_info().unwrap();
         let mut out = vec![0; reader.output_buffer_size().unwrap()];

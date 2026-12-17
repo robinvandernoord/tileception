@@ -63,12 +63,30 @@ autostart = []
 # it also maps this machine's shared edge onto the whole edge of the other;
 # off, the two edges meet centred, pixel for pixel.
 # stretch_screen_edges = false
+# While dragging files, tapping Shift, Ctrl or Alt opens what it holds for
+# them beside the drag's card: conversions, tools and file actions. Tap the
+# key again or scroll to browse, type to search, Esc for a normal drop.
+# Conversions and tools run installed programs such as FFmpeg; a row whose
+# program is missing says which one it needs.
+# file_actions = false
+# Also show a preview of the three groups as soon as a file drag starts,
+# before any key is tapped.
+# file_actions_preview = false
 
 [clipboard]
 # Keep the regular copy/paste clipboard after its source application closes.
 # Uses the helper shipped with Tileception. Starts or stops when saved.
 # Keeps only the latest copy in memory; no history or middle-click selection.
 persist = false
+
+[localsend]
+# `tileception msg localsend-receive` lists this machine in LocalSend on
+# nearby devices and takes what they send, without asking, until it is
+# stopped or nothing came for a while. Where the files go when the command
+# names no folder; unset, the Downloads folder.
+# folder = "~/Downloads"
+# Minutes without a transfer after which receiving stops by itself.
+# idle_minutes = 10
 
 [theme]
 # Tide: flat graphite with a teal to blue accent. Colours are #rrggbb or

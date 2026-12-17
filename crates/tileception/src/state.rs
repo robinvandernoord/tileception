@@ -181,6 +181,10 @@ pub struct Tileception {
     pub resize_drag: Option<ResizeDrag>,
     /// A program's drag and drop in progress here.
     pub drag: Option<crate::drag::LocalDrag>,
+    /// File actions running in the background, and their results on the way.
+    pub file_jobs: crate::file_delivery::FileJobs,
+    /// Files kept aside to drag out later.
+    pub shelf: crate::shelf_strip::Shelf,
     /// Scrolling not yet turned into wheel binding steps.
     pub wheel_accum: (f64, f64),
     /// The touchpad gesture in progress.
@@ -290,6 +294,8 @@ pub struct Tileception {
     pub updates: crate::updates::Updates,
     /// The password prompt, for polkit or the update manager's `sudo`.
     pub(crate) password_prompt: Option<crate::password::Prompt>,
+    /// The range selector for trimming or bleeping a file, while it is open.
+    pub(crate) range_pick: Option<crate::range_pick::RangePick>,
     pub polkit: crate::polkit::Polkit,
     /// This instance may be the polkit agent at all.
     pub polkit_wanted: bool,
@@ -433,6 +439,8 @@ impl Tileception {
             desktop_size: std::collections::HashSet::new(),
             move_drag: None,
             drag: None,
+            file_jobs: Default::default(),
+            shelf: crate::shelf_strip::Shelf::load(),
             resize_drag: None,
             wheel_accum: (0.0, 0.0),
             gesture: None,
@@ -515,6 +523,7 @@ impl Tileception {
             battery: Default::default(),
             updates: Default::default(),
             password_prompt: None,
+            range_pick: None,
             polkit: Default::default(),
             polkit_wanted: false,
             network: Default::default(),
@@ -1087,6 +1096,7 @@ impl Tileception {
             self.lock_surface().map(|surface| KeyboardFocus::Wayland(surface.clone()))
         } else if self.feedback.is_some()
             || self.password_prompt.is_some()
+            || self.range_pick.is_some()
             || self.power_menu.is_some()
             || self.colour_pick.is_some()
             || self.shot.is_some()

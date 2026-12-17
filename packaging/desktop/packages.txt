@@ -10,6 +10,7 @@
 
 [depends]
 tileception                     # the desktop itself
+tileception-files               # conversions, tools and LocalSend for dragged files
 pipewire                        # sound
 pipewire-pulse                  # the volume controls talk PulseAudio
 wireplumber                     # volume keys (wpctl)

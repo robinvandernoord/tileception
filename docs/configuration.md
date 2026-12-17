@@ -281,6 +281,271 @@ of the other. Only the part of an edge that no other screen of the same
 machine lies beyond is shared. It applies
 when you save and does not require a special build.
 
+### File actions while dragging
+
+To get conversions, tools and file actions beside files you drag:
+
+```toml
+[general]
+file_actions = true
+```
+
+It is off by default, also for config files written before the setting
+existed. With it on, tapping **Shift** (Convert), **Ctrl** (Tools) or **Alt**
+(Actions) while dragging local files from a program opens a panel beside the
+drag's card with what that key holds for those files. Only actions that fit
+the kind of file and the number of files are listed. Until a key is tapped,
+the drag looks as it always does.
+
+Set `file_actions_preview = true` under `[general]` to also see a small
+preview of the three groups as soon as the drag starts, before any key is
+tapped. It is off by default.
+
+Tap one of those keys to open its list, and tap it again to step through it.
+Once the panel is visible, start typing to search all three groups by action
+or format. For example, type `webp` or `copy path`. Use the wheel or **Up** and
+**Down** to choose a result, then release. A search with no matches leaves
+the normal drop available.
+When browsing a group, the wheel and arrow keys stay in it and go around from
+its last action to its first; tap another key for another group. Holding a key still reaches the program you drag
+from, so its own copy or move choice keeps working, and Super shortcuts are
+left alone. **Esc** closes the list again; releasing then drops as usual.
+
+With an action chosen, releasing the button calls the drop off and carries the
+action out instead. The original files are never changed.
+
+A conversion or tool runs in the background. If it takes more than a moment,
+a notification appears with a **Cancel** button. Where you let go decides
+where the result goes:
+
+- Over a program's window, the result is dropped on that window once it is
+  ready, as if you had dragged the finished file there: a file manager copies
+  it into the open folder, a chat or mail window attaches it. Until a program
+  takes it away, the dropped file lives under `~/.cache/tileception/file-actions`
+  and is cleared after a day.
+- Over the desktop, or when the program does not take files (X11 programs
+  included), or its window closed meanwhile, the result is saved beside the
+  original: `photo.webp`, or `photo 2.webp` if that name is taken. The
+  notification then has **Show in folder** and **Open** buttons.
+
+Tools that would need a setting come as a few fixed choices instead, such as
+**Rotate left** and **Rotate right**, **Resize to half**, or **Compress to
+720p**. Type part of a name to find one.
+
+The actions run helper programs, which are optional. An action whose helper is
+missing stays in the list, dimmed, and says what it needs; releasing on it
+changes nothing and drops nothing. On Debian, Ubuntu and Mint the
+`tileception-files` package suggests them, and `make deps` offers them:
+
+| For | Install |
+| --- | --- |
+| Audio, video, subtitles | `ffmpeg` |
+| Images, collages | `imagemagick` |
+| PDF pages, text, merge, split | `poppler-utils` |
+| PDF rotation, lossless compression | `qpdf` |
+| PDF compression | `ghostscript` |
+| Documents, spreadsheets, slides | `libreoffice-writer`, `libreoffice-calc`, `libreoffice-impress` |
+| Documents, Markdown, HTML, e-books | `pandoc` |
+| Text from pictures, searchable PDFs | `tesseract-ocr`, `ocrmypdf` |
+| Removing metadata | `libimage-exiftool-perl` (and `qpdf` for PDFs) |
+| Pictures into one PDF | `img2pdf`, or `imagemagick` |
+| Archives | `zip`, `unzip`, `tar`, `p7zip-full` for RAR and 7z |
+| Removing a picture's background | [`rembg`](https://github.com/danielgatis/rembg), installed with `pip` |
+| Moving to the Trash | `libglib2.0-bin` |
+| Sending to and receiving from LocalSend | `openssl`, for this machine's certificate |
+
+Formats also depend on how a helper was built: an FFmpeg without `libx264`
+cannot make MP4, and an ImageMagick without HEIC support cannot write HEIC.
+Those rows say so too.
+
+**Crop**, **Annotate** and **Redact parts** open the picture in the
+[area screenshot](usage.md#screenshots)'s editor, with its handles, drawing tools and
+pixelating redaction. **Save** there drops `photo edited.png` on the window
+you let the picture go of over, or puts it beside the original, like any other
+result; **Copy** puts it on the clipboard. It takes one picture at a time.
+PNG, JPEG and WebP open directly, and other formats such as TIFF or HEIC open
+through ImageMagick. A picture larger than the screen is
+shown at the size that fits and saved at its own size. The editor shows
+see-through parts on a dark backdrop, but PNG and WebP keep them see-through,
+with drawings over them as solid as they are on screen. A redacted area is
+always solid, in the colour it is shown in, so nothing under it shows. JPG has
+no transparency, so see-through parts are saved on white.
+
+A video's **Crop** and **Redact** open the same picker on a still frame of
+the video, taken a tenth of the way in (at most five seconds), since the
+first frames are often black. For **Crop**, all of the frame is selected:
+drag its handles or a new area, and **Crop video** (or Enter) keeps that
+area. For **Redact**, drag a box over each part to hide, and **Hide areas**
+(or Enter) covers them with pixelated blocks of their average colour, as
+the picture editor's redaction does; Ctrl+Z takes a box back. Esc cancels.
+The other drawing tools, Copy, Save and Record are not offered there. The
+copy is made by FFmpeg, `clip cropped.mp4` or `clip redacted.mp4`, and goes
+where other results go. An area stays where it was put for the whole video
+and does not follow anything that moves, so check that what you hide stays
+inside its box. The video is re-encoded with its format's usual encoder;
+the sound is copied as it is, and other streams, such as subtitles, are
+left out of a redacted copy. It takes one video at a time.
+
+**Protect with a password** and **Remove the password** ask in Tileception's
+password prompt and need `qpdf`. The password reaches qpdf through a file only
+you can read, removed when the copy is made, and is never stored. The copy
+goes where other results go: onto the window you let the PDF go of over, or
+beside the original.
+
+PDF page presets under **Ctrl** each make a copy and need `qpdf`: **Remove the
+first page**, **Remove the last page**, **Reverse the page order**, **Keep odd
+pages** and **Keep even pages**. A one-page PDF is refused with a reason where
+nothing would be left. For any other order, use the command line:
+`tileception-files run tools:pages --order 3,1,2 file.pdf` copies the pages in
+that order (qpdf's page ranges: numbers, `z` for the last page, `r2` for the
+second last, `5-8`, `z-1` to count down, `:odd` and `:even`; a page may be
+repeated).
+
+**Trim** (video and audio), **Bleep a part** and **Silence a part** (audio)
+open a range selector over the screen. It shows a strip of frames, or a
+picture of the sound, with a handle at each end of the part: drag a handle,
+press on the strip to bring the nearer handle there, or type the times in the
+**Start** and **End** fields, as `90`, `1:30`, `1:02:03.5` or `1m30s`. Tab
+goes from the handles to the fields and the buttons; the arrow keys move the
+chosen handle by a second, with Shift by a tenth, Page Up and Page Down by
+ten seconds. Enter makes the copy and Escape closes the selector. Trimming
+keeps the part; bleeping covers its sound with a tone and silencing with
+silence. The copy, such as `clip trimmed.mp4`, goes where other results go.
+It takes one file at a time and needs `ffmpeg`, with its `ffprobe`. A part
+that starts at the beginning, and any part of a sound file, is copied without
+being encoded again; a video part that starts later is encoded again, so it
+starts on the frame chosen rather than on the keyframe before it.
+
+Light and colour are presets under **Ctrl**: **Brighter**, **Darker**, **More
+contrast**, **Fix light automatically**, **More colour** and **Less colour**.
+Each makes a copy; run one on its result for a stronger effect.
+
+Some limits to know about. Text taken from a PDF keeps its words but not its
+layout, tables or pictures. **Spreadsheet** and **CSV** from a PDF look for
+tables by where the words sit, with no ruling lines and no recognition of
+scanned pages: they suit invoices, statements and simple reports, put every
+page in one sheet with a blank row between pages, and for anything that is not
+a table give one row per line, split at wide gaps. A PDF without text stops
+with a message to make it searchable first. Numbers become numeric cells
+when they are written the English way (1,234.50). **Join clips** expects clips
+of the same size and kind, such as from one camera. Apple's Pages, Keynote and
+Numbers files can be converted from, through LibreOffice, but not to.
+
+Under **Alt**, **Copy path** (one path per line for several files), **Show in
+file manager**, **Open a terminal here**, **Copy to the clipboard** (paste the
+files in a file manager), **Move to a folder** (asks where through the desktop
+portal's file chooser) and **Move to Trash** work.
+
+**Keep on a shelf** puts what you drag on the file shelf, as one item: a file,
+or a stack of several. The shelf keeps where the files are, not copies of
+them. It sits at the right edge of the screen, folded to a small tab with the
+number of items, and opens when the pointer is over that tab. Each item shows
+a thumbnail or an icon and its name, or how many files it holds. Press an item
+and drag it onto any program that takes files to drop them there, as a copy;
+the item stays on the shelf, so it can be dropped again. Its **×** takes it
+off the shelf, and **Clear all** empties it; the files themselves are left
+alone. The shelf keeps 12 items, letting the oldest go, and is kept between
+sessions in `~/.local/state/tileception/shelf`. Files that were moved or
+deleted are left out of it. It is hidden while a window is fullscreen.
+`tileception msg shelf` lists the items, and `shelf add <file>...`,
+`shelf remove <n>`, `shelf clear` and `shelf drop <n> <x> <y>` change it or
+drop an item on the window at a point.
+
+**Send to a nearby device** sends the files to a phone, tablet or computer
+that has [LocalSend](https://localsend.org/) open on the same network.
+Tileception looks for devices for two seconds, then a notification asks which
+one, with a button for each. The device asks its own user whether to accept;
+after that the files go over, and the notification's **Cancel** stops them. A
+folder is sent as the files in it. A device with a PIN set makes Tileception's
+password prompt ask for it, and again when it was wrong. Devices are found by multicast, which guest networks and some
+VPNs block. The files go straight to the device over HTTPS, past any proxy
+set for the desktop. As in LocalSend itself, the device signs its own
+certificate, and Tileception sends only to a device that shows the
+certificate whose fingerprint it announced. This machine shows its own
+certificate too, which current LocalSend asks every sender for; without
+`openssl` there is none, and only older LocalSend versions take the files.
+
+### Receiving from LocalSend
+
+Tileception takes files from LocalSend devices only while you ask it to:
+
+```sh
+tileception msg localsend-receive                  # into Downloads
+tileception msg localsend-receive /home/you/Inbox  # into this folder
+tileception msg localsend-stop
+```
+
+Bind the first one to a key to have it at hand; running it again stops it.
+While it listens, this machine is listed in LocalSend on nearby devices under
+its hostname, and a notification with a **Stop** button says so. Whatever a
+device sends is taken without asking and lands in the folder, a folder sent
+as a folder; a name that is taken gets a number, as in `photo 2.jpg`, and
+nothing is ever overwritten. A notification shows what arrived. Listening
+stops by itself after 10 minutes without a transfer.
+
+```toml
+[localsend]
+folder = "~/Inbox"   # where files go when the command names none
+idle_minutes = 30    # how long without a transfer before it stops
+```
+
+Because nothing is asked, anyone on the same network can send while it
+listens: start it when you expect something, on a network you trust. Names
+that devices give cannot leave the folder, and a leading dot is dropped, so
+no hidden file can be planted. Transfers are encrypted with a certificate
+made on first use by `openssl`, kept in `~/.local/state/tileception/localsend`,
+which is what devices check this machine by. It listens on port 53317, or on
+another when LocalSend itself is running here; a firewall has to let that
+port and multicast through.
+
+The actions themselves are carried out by a separate program,
+`tileception-files`, from the package of that name, which Tileception starts
+for each one. Without the package, the actions it would carry out are dimmed
+and say that they need it. It also works by
+itself, on any desktop, for scripts and file manager menus:
+
+```sh
+tileception-files list photo.png              # what can be done, and what is missing
+tileception-files run convert:webp photo.png  # prints the path of the result
+tileception-files run actions:move --to ~/Pictures photo.png
+echo secret | tileception-files run tools:password --password-stdin report.pdf
+tileception-files frame clip.mp4 still.png    # a still, and its size in pixels
+tileception-files run tools:video_crop --region 20,10,640,360 clip.mp4
+tileception-files run tools:video_redact --region 40,40,200,80 --region 600,20,120,60 clip.mp4
+tileception-files run tools:trim --start 0:05 --end 0:12 clip.mp4
+tileception-files run tools:bleep --start 1:02.5 --end 1:04 talk.mp3
+tileception-files probe clip.mp4              # its length, as JSON
+tileception-files devices                     # nearby LocalSend devices
+tileception-files send --to "Pixel 8" photo.png
+tileception-files receive --folder ~/Inbox
+```
+
+Results go beside the originals. A video's areas are given as `--region
+left,top,width,height` in the video's pixels, as the still from `frame`
+shows them; they are rounded to even numbers and cut to the video. Trim,
+Bleep a part and Silence a part take the part with `--start` and `--end`
+(`--start` can be left out for the beginning) instead of the selector.
+`probe --preview strip.png` also writes the strip of frames or the waveform
+the selector shows. A picture's Crop, Annotate and Redact need the desktop's
+editor and are not offered there.
+
+The same actions also run through `tileception msg`, which shows the
+notifications a drag would. Results are saved beside the originals:
+
+```sh
+tileception msg file-action list /home/you/photo.png
+tileception msg file-action convert:webp /home/you/photo.png
+tileception msg file-action tools:rotate_left /home/you/photo.png
+tileception msg file-actions          # what is running
+tileception msg file-action-cancel 3
+tileception msg file-action actions:send /home/you/photo.png
+tileception msg file-send-to 4 0      # search 4's first device
+```
+
+Completed browser downloads work when the browser offers their saved local
+paths. A webpage link or image offered as a URL does not have a local file
+path for these actions.
+
 ### Touchscreen mapping
 
 Map an exact touchscreen device name from **Settings > Displays** to a connector

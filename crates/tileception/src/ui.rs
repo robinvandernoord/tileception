@@ -137,6 +137,9 @@ impl Tileception {
         if !self.is_locked() && self.feedback.is_some() {
             return self.feedback_pointer_target(point);
         }
+        if !self.is_locked() && self.range_pick.is_some() {
+            return self.range_pick_pointer_target(point);
+        }
         // The area picker covers the shell's controls and takes the pointer itself.
         if self.is_locked() || self.shot.is_some() || self.overlay_under(point) {
             return None;
@@ -175,6 +178,9 @@ impl Tileception {
         }
         if self.launcher.open && self.launcher_takes(point) {
             return self.launcher_pointer_target(point);
+        }
+        if let Some(target) = self.shelf_pointer_target(point) {
+            return Some(target);
         }
         if let Some(target) = self.duck_pointer_target(point) {
             return Some(target);
@@ -245,6 +251,7 @@ impl Tileception {
         }
         (self.feedback.is_some()
             || self.password_prompt.is_some()
+            || self.range_pick.is_some()
             || self.power_menu.is_some()
             || (self.launcher.open && self.launcher_takes(point))
             || self.doctor_contains(point)
@@ -917,6 +924,27 @@ impl<'a> Painter<'a> {
 
     pub fn theme(&self) -> &'a crate::theme::Theme {
         &self.state.theme
+    }
+
+    /// An active single-line field, with its selection and caret.
+    pub fn field(&mut self, rect: Rect, input: &crate::text_input::TextInput, style: Style) {
+        let theme = self.theme();
+        let image = self.state.text.borrow_mut().field(
+            &input.text,
+            &theme.font,
+            style.size,
+            style.colour,
+            rect.w as f32,
+            crate::text::Field {
+                cursor: input.cursor,
+                anchor: input.anchor,
+                visible: true,
+                accent: theme.accent.straight_rgba8(),
+            },
+        );
+        if let Some(image) = image {
+            self.image(&image.buffer, (rect.x, rect.y + (rect.h - image.height) / 2.0));
+        }
     }
 
     /// The renderer, for an element the painter has no method for.

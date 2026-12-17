@@ -44,6 +44,22 @@ pub enum Command {
     PickSource(String),
     /// Picks a colour from the screen with a magnifier and copies it.
     PickColour,
+    /// Lists the file actions for some files, or carries one out on them.
+    FileAction(Option<String>, Vec<std::path::PathBuf>),
+    /// Lists the file actions that are running.
+    FileActions,
+    /// Stops a running file action.
+    FileActionCancel(u64),
+    /// Send the files a search for nearby devices was made for to one of
+    /// the devices it found: the search's number and the device's place.
+    FileSendTo(u64, usize),
+    /// Start receiving files from LocalSend devices into this folder (the
+    /// configured one when none is named), or stop when already receiving.
+    LocalSendReceive(Option<std::path::PathBuf>),
+    /// Stop receiving files from LocalSend devices.
+    LocalSendStop,
+    /// Lists, fills, empties or drops from the file shelf.
+    Shelf(crate::shelf::ShelfCommand),
     /// Gives the newest popup with buttons the keyboard, or gives it back.
     AnswerNotification,
     /// A key pressed while a popup has the keyboard (not available as text).
@@ -79,6 +95,8 @@ pub enum Command {
     PowerMenuKey(u32),
     /// A key pressed in the feedback confirmation.
     FeedbackKey(u32, crate::config::Mods),
+    /// A key pressed in the range selector of a file action.
+    RangePickKey(u32, crate::config::Mods),
     /// Process launcher input after Smithay releases its keyboard lock.
     LauncherKey(u32, crate::config::Mods),
     Settings,
@@ -260,6 +278,25 @@ Shell:
   power-menu                lock, log out, suspend, restart or power off
   copy-image <file.png>     put a PNG on the clipboard
   copy-text <text>          put text on the clipboard
+  file-action list <file>...  list the file actions for some files (full paths, no spaces)
+  file-action <family>:<key> <file>...  carry one out, such as convert:webp or tools:rotate_left
+  file-actions              list the file actions that are running
+  file-action-cancel <n>    stop a running file action
+  localsend-receive [folder]
+                            take files that devices with LocalSend send, into
+                            the folder (default: [localsend] folder, or
+                            Downloads); again to stop. Stops by itself
+                            after [localsend] idle_minutes without a transfer
+  localsend-stop            stop taking files from LocalSend devices
+  shelf                     list what is on the file shelf, numbered from 1
+  shelf add <file>...       keep files on the shelf as one item (full paths,
+                            no spaces)
+  shelf remove <n>          take item <n> off the shelf
+  shelf clear               empty the shelf
+  shelf drop <n> <x> <y>    drop item <n>'s files on the window at a point,
+                            as dragging it there would
+  file-send-to <n> <device> send the files of search <n> for nearby devices
+                            to the device at that place in its list (from 0)
   pick-colour               pick a colour from the screen and copy it as hex
                             (also: pick-color)
   snip                      pick an area to copy, save, draw on or record;
@@ -590,6 +627,35 @@ pub fn parse(line: &str) -> Result<Command, String> {
         }
         "answer-notification" if rest.is_empty() => return Ok(Command::AnswerNotification),
         "answer-notification" => return Err(format!("answer-notification takes no arguments, not {rest:?}")),
+        "file-actions" if rest.is_empty() => return Ok(Command::FileActions),
+        "file-actions" => return Err(format!("file-actions takes no arguments, not {rest:?}")),
+        "file-action-cancel" => {
+            let number = rest.parse().map_err(|_| format!("file-action-cancel needs a job number, not {rest:?}"))?;
+            return Ok(Command::FileActionCancel(number));
+        }
+        "localsend-receive" => {
+            let folder = rest.trim();
+            return Ok(Command::LocalSendReceive((!folder.is_empty()).then(|| folder.into())));
+        }
+        "shelf" => return crate::shelf::parse(&args).map(Command::Shelf),
+        "localsend-stop" if rest.is_empty() => return Ok(Command::LocalSendStop),
+        "localsend-stop" => return Err(format!("localsend-stop takes no arguments, not {rest:?}")),
+        "file-send-to" => {
+            let usage = || format!("file-send-to needs a search number and a device number, not {rest:?}");
+            let (asked, device) = rest.split_once(' ').ok_or_else(usage)?;
+            let asked = asked.parse().map_err(|_| usage())?;
+            let device = device.trim().parse().map_err(|_| usage())?;
+            return Ok(Command::FileSendTo(asked, device));
+        }
+        "file-action" => {
+            let mut words = rest.split_whitespace();
+            let action = words.next().ok_or("file-action needs `list` or an action, then files")?;
+            let files: Vec<std::path::PathBuf> = words.map(Into::into).collect();
+            if files.is_empty() {
+                return Err("file-action needs at least one file".into());
+            }
+            return Ok(Command::FileAction((action != "list").then(|| action.to_string()), files));
+        }
         "pick-colour" | "pick-color" if rest.is_empty() => return Ok(Command::PickColour),
         "pick-colour" | "pick-color" => return Err(format!("pick-colour takes no arguments, not {rest:?}")),
         "snip" if rest.is_empty() => return Ok(Command::Capture),
@@ -752,6 +818,13 @@ impl Tileception {
             Command::CopyText(text) => self.copy_text(text),
             Command::PickSource(choices) => return self.pick_source(&choices),
             Command::PickColour => self.pick_colour(),
+            Command::FileAction(action, files) => return self.file_action_command(action.as_deref(), files),
+            Command::FileActions => return Ok(self.file_jobs_status()),
+            Command::FileActionCancel(number) => self.cancel_file_job(number)?,
+            Command::FileSendTo(asked, device) => self.send_files_to(asked, device)?,
+            Command::LocalSendReceive(folder) => return self.localsend_receive(folder),
+            Command::LocalSendStop => self.localsend_stop(),
+            Command::Shelf(command) => return self.shelf_command(command),
             Command::AnswerNotification => self.answer_notification(),
             Command::NotificationKey(sym, mods) => self.notification_key(sym, mods),
             Command::ColourPickKey(sym, mods) => self.colour_pick_key(sym, mods),
@@ -801,6 +874,7 @@ impl Tileception {
             Command::GameMode(command) => return self.game_mode_command(command),
             Command::Feedback(title) => self.send_feedback(&title),
             Command::FeedbackKey(sym, mods) => self.feedback_key(sym, mods),
+            Command::RangePickKey(sym, mods) => self.range_pick_key(sym, mods),
             Command::DuckKey(sym, mods) => self.duck_key(sym, mods),
             Command::Network(command) => return self.network_command(command),
             Command::NetworkKey(sym, mods) => self.network_key(sym, mods),

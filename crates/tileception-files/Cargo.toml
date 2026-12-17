@@ -1,0 +1,31 @@
+[package]
+name = "tileception-files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Conversions, tools and file actions for Tileception, and sending and receiving over LocalSend"
+
+[[bin]]
+name = "tileception-files"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.3"
+libc = "0.2"
+tracing = "0.1"
+# Finding LocalSend devices: a shared multicast socket on each network.
+socket2 = "0.6"
+if-addrs = "0.15"
+# Receiving from LocalSend devices, which send over TLS to a certificate
+# the receiver signed itself and name it by its SHA-256.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.10"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# The tests read the size of pictures the helpers made.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }

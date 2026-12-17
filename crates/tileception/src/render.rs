@@ -321,6 +321,7 @@ impl Tileception {
             elements.extend(self.osd_elements(renderer));
             elements.extend(self.game_toast_elements(renderer));
             elements.extend(self.password_prompt_elements(renderer));
+            elements.extend(self.range_pick_elements(renderer));
             elements.extend(self.power_menu_elements(renderer));
             elements.extend(self.handoff_elements(renderer));
         }
@@ -351,6 +352,7 @@ impl Tileception {
         // Over the strip, which it can stand on.
         elements.extend(self.duck_elements(renderer));
         if active {
+            elements.extend(self.shelf_elements(renderer));
             elements.extend(self.strip_elements(renderer, feedback));
             elements.extend(self.selection_elements(renderer));
             elements.extend(self.pin_elements(renderer));
