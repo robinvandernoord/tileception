@@ -193,6 +193,12 @@ follow_fingers = true
 [pointer]
 # Shake the mouse to make the pointer grow.
 shake_to_find = false
+# The largest a shaken pointer gets, in times its normal size. 0 sets no
+# limit: a pointer that outgrows the screen bursts.
+shake_max_size = 0
+# Moving the mouse in circles is not a shake. Above 1, circles make the
+# pointer grow too, up to this many times its normal size.
+circle_max_size = 1
 
 [greeter]
 # Show your accent colours and wallpaper on the Tileception login screen
