@@ -389,10 +389,9 @@ Each makes a copy; run one on its result for a stronger effect.
 
 Some limits to know about. Text taken from a PDF keeps its words but not its
 layout, tables or pictures. **Join clips** expects clips of the same size and
-kind, such as from one camera. Trimming, cropping and redacting video, trimming
-and bleeping audio and editing tags
-need editors Tileception does not have; they are listed but not built, as is
-**Keep on a shelf**. Apple's Pages, Keynote and Numbers files can be converted
+kind, such as from one camera. Trimming, cropping and redacting video, and
+trimming and bleeping audio, need editors Tileception does not have; they are
+listed but not built, as is **Keep on a shelf**. Apple's Pages, Keynote and Numbers files can be converted
 from, through LibreOffice, but not to.
 
 Under **Alt**, **Copy path** (one path per line for several files), **Show in
