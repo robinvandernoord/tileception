@@ -6,8 +6,7 @@
 //! catalog lists every action Tileception means to offer, filtered by what
 //! is dragged: the kind of file, and how many. Most run a helper program in
 //! the background (see `jobs.rs`). One whose helper is not installed,
-//! or that needs an editor Tileception does not have, says so; choosing it
-//! does nothing.
+//! or that does not suit the files, says so; choosing it does nothing.
 //!
 //! The reel only talks to an [`ActionProvider`], so another provider (an
 //! external converter with its own catalog) can replace [`LocalProvider`]

@@ -429,8 +429,7 @@ a table give one row per line, split at wide gaps. A PDF without text stops
 with a message to make it searchable first. Numbers become numeric cells
 when they are written the English way (1,234.50). **Join clips** expects clips
 of the same size and kind, such as from one camera. Apple's Pages, Keynote and
-Numbers files can be converted
-from, through LibreOffice, but not to.
+Numbers files can be converted from, through LibreOffice, but not to.
 
 Under **Alt**, **Copy path** (one path per line for several files), **Show in
 file manager**, **Open a terminal here**, **Copy to the clipboard** (paste the
