@@ -5,7 +5,7 @@
 //! a drag: Shift converts, Ctrl offers tools, Alt offers file actions. The
 //! catalog lists every action Tileception means to offer, filtered by what
 //! is dragged: the kind of file, and how many. Most run a helper program in
-//! the background (see `file_jobs.rs`). One whose helper is not installed,
+//! the background (see `jobs.rs`). One whose helper is not installed,
 //! or that needs an editor Tileception does not have, says so; choosing it
 //! does nothing.
 //!
@@ -17,10 +17,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{
-    file_jobs::{Caps, Job, Naming, Recipe, extension},
-    shot::Editing,
-};
+use crate::jobs::{Caps, Job, Naming, Recipe, extension};
 
 /// The three groups of actions, in the order the wheel goes through them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +36,19 @@ impl Family {
             Family::Tools => 1,
             Family::Actions => 2,
         }
+    }
+
+    /// The name it has in an action such as "convert:webp".
+    pub fn name(self) -> &'static str {
+        match self {
+            Family::Convert => "convert",
+            Family::Tools => "tools",
+            Family::Actions => "actions",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Family> {
+        Family::ALL.into_iter().find(|family| family.name() == name)
     }
 
     pub fn label(self) -> &'static str {
@@ -227,7 +237,7 @@ pub enum Effect {
     Reveal { uris: Vec<String>, folder: PathBuf },
     /// Ask for a folder, starting in this one, and move the files there.
     MoveTo { files: Vec<PathBuf>, from: Option<PathBuf> },
-    /// Run this in the background (see `file_jobs.rs`).
+    /// Run this in the background (see `jobs.rs`).
     Run(Job),
     /// Open this picture in the screenshot picker's editor.
     Edit { file: PathBuf, editing: Editing },
@@ -256,12 +266,12 @@ pub fn provider() -> &'static dyn ActionProvider {
 }
 
 /// The built-in provider: the catalog, carried out with the helper programs
-/// this machine has (see `file_jobs.rs`). What needs a helper that is not
+/// this machine has (see `jobs.rs`). What needs a helper that is not
 /// installed, or an editor Tileception does not have, is listed with why.
 pub struct LocalProvider;
 
 impl LocalProvider {
-    fn entries(selection: &Selection, family: Family, caps: &Caps) -> Vec<Entry> {
+    pub fn entries(selection: &Selection, family: Family, caps: &Caps) -> Vec<Entry> {
         if selection.count() == 0 {
             return Vec::new();
         }
@@ -289,6 +299,7 @@ impl ActionProvider for LocalProvider {
         }
         if let Some(recipe) = &entry.recipe {
             return Effect::Run(Job {
+                action: format!("{}:{}", entry.family.name(), entry.key),
                 recipe: recipe.clone(),
                 naming: entry.naming,
                 inputs: selection.paths.clone(),
@@ -314,10 +325,9 @@ impl ActionProvider for LocalProvider {
             }
             "terminal" => selection.folder().map_or(Effect::Nothing, Effect::OpenTerminal),
             "reveal" => match selection.folder() {
-                Some(folder) => Effect::Reveal {
-                    uris: selection.paths.iter().map(|path| crate::drag::file_uri(path)).collect(),
-                    folder,
-                },
+                Some(folder) => {
+                    Effect::Reveal { uris: selection.paths.iter().map(|path| crate::file_uri(path)).collect(), folder }
+                }
                 None => Effect::Nothing,
             },
             "copy_files" => Effect::CopyFiles(selection.paths.clone()),
@@ -339,6 +349,14 @@ enum How {
     Ask(Asks),
     /// Not at all, and why.
     Cannot(&'static str),
+}
+
+/// What the compositor's picture editor is opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Editing {
+    Crop,
+    Annotate,
+    Redact,
 }
 
 /// What the compositor asks before an action can run.
@@ -1168,11 +1186,11 @@ fn actions(selection: &Selection) -> Vec<Spec> {
 
 /// Line icons for the reel, drawn like `ui::glyph`.
 pub mod icon {
-    pub const FILE: &str = crate::ui::glyph::FILE;
-    pub const COPY: &str = crate::ui::glyph::COPY;
-    pub const TERMINAL: &str = crate::ui::glyph::TERMINAL;
-    pub const LOCK: &str = crate::ui::glyph::LOCK;
-    pub const TRASH: &str = crate::ui::glyph::CLEAR;
+    pub const FILE: &str = r#"<path d="M14 3H6.5A1.5 1.5 0 0 0 5 4.5v15A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5V8z"/><path d="M14 3v5h5"/>"#;
+    pub const COPY: &str = r#"<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/>"#;
+    pub const TERMINAL: &str = r#"<path d="M5 8l4 4-4 4M12 17h7"/><rect x="2" y="3" width="20" height="18" rx="2"/>"#;
+    pub const LOCK: &str = r#"<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>"#;
+    pub const TRASH: &str = r#"<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>"#;
     pub const COMPRESS: &str = r#"<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>"#;
     pub const RESIZE: &str = r#"<path d="M4 14v6h6M20 10V4h-6M4 20l7-7M20 4l-7 7"/>"#;
     pub const ROTATE: &str = r#"<path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/>"#;
@@ -1207,7 +1225,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use crate::file_jobs::{Outcome, start};
+    use crate::jobs::{Outcome, start};
 
     fn selection(paths: &[&str]) -> Selection {
         Selection::new(paths.iter().map(PathBuf::from).collect())

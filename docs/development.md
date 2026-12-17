@@ -108,6 +108,7 @@ locked dependencies for all platforms, and ship with both installation paths.
 | `tileception-media`   | Audio, media playback and backlight controls                                                            |
 | `tileception-acp`     | Agent registry, installation and ACP client                                                             |
 | `tileception-updates` | Pending APT updates, kernels, release checks, apt history, and the helper that changes packages as root |
+| `tileception-files`   | The catalog of file actions, the jobs that carry them out, LocalSend, and the `tileception-files` program |
 
 The layout engine has no Smithay dependency or I/O. The compositor drives it
 with window and input events, then renders the resulting layout. DRM/KMS runs
@@ -170,6 +171,25 @@ A nested or headless instance leaves updates to the desktop it runs in. Set
 `fwupdmgr` and `curl` (for the mirror tests) from `PATH`, so stand-in scripts placed first in `PATH` give it kernels, a
 release offer or a `sudo` that asks for a password, without changing the
 system.
+
+File actions and LocalSend transfers run in the `tileception-files` program,
+which the compositor starts for each job and looks for beside itself, then in
+`PATH`. `make build`, `make nested` and session installation build it. With a
+bare `cargo plane run -p tileception`, build it first, or file actions fail
+with "tileception-files is not installed":
+
+```sh
+cargo plane build -p tileception-files
+```
+
+The program also works by itself, which is the quickest way to try a
+conversion or a LocalSend transfer without a compositor:
+
+```sh
+target/debug/tileception-files list photo.png
+target/debug/tileception-files run convert:webp photo.png
+target/debug/tileception-files devices
+```
 
 Changes to packages run in `tileception-updates-helper`, built with
 `cargo plane build -p tileception-updates`. An instance that runs as root

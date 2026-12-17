@@ -291,7 +291,8 @@ pub enum Recipe {
 }
 
 /// A password on its way to a helper. It is never printed.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct Secret(pub String);
 
 impl std::fmt::Debug for Secret {
@@ -451,6 +452,8 @@ fn unpack_need(source: &str, input: &Path, caps: &Caps) -> Option<String> {
 /// An action to carry out on the dragged files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
+    /// The action as the catalog names it: "convert:webp", "tools:crop".
+    pub action: String,
     pub recipe: Recipe,
     pub naming: Naming,
     pub inputs: Vec<PathBuf>,
@@ -511,7 +514,7 @@ pub enum Step {
 
 /// A result in the staging folder, and the folder it is saved in when
 /// nothing takes it: the one its original is in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Output {
     pub staged: PathBuf,
     pub beside: PathBuf,
@@ -993,7 +996,8 @@ pub fn place(outputs: &[Output]) -> Result<Vec<PathBuf>, String> {
 }
 
 /// How a job ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// The results, still in the staging folder.
     Done(Vec<Output>),
@@ -1006,9 +1010,47 @@ pub enum Outcome {
 pub struct Handle {
     cancelled: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
+    /// The programs it runs stay in this program's own process group, for
+    /// whoever started this program to end them all with it.
+    shared_group: bool,
 }
 
 impl Handle {
+    /// A handle whose programs stay in this program's process group: for
+    /// the `tileception-files` program, which is ended as a group.
+    pub fn in_this_group() -> Handle {
+        Handle { shared_group: true, ..Handle::default() }
+    }
+
+    /// A handle on a program that was started in a group of its own.
+    pub(crate) fn holding(child: Child) -> Handle {
+        Handle { child: Arc::new(Mutex::new(Some(child))), ..Handle::default() }
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Waits for the program this is a handle on, where `cancel` can still
+    /// reach it. Whether it ended well.
+    pub(crate) fn wait(&self) -> Result<bool, String> {
+        loop {
+            {
+                let mut slot = self.child.lock().map_err(|_| "the job's state is broken")?;
+                let Some(child) = slot.as_mut() else { return Err("the program went missing".into()) };
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        *slot = None;
+                        return Ok(status.success());
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
     /// Stops the job: the program it is running is ended with what that
     /// started, and no further step begins.
     pub fn cancel(&self) {
@@ -1016,7 +1058,11 @@ impl Handle {
         if let Ok(mut child) = self.child.lock()
             && let Some(child) = child.as_mut()
         {
-            end_group(child);
+            if self.shared_group {
+                let _ = child.kill();
+            } else {
+                end_group(child);
+            }
         }
     }
 }
@@ -1034,6 +1080,16 @@ fn end_group(child: &mut Child) {
     let _ = child.kill();
 }
 
+/// Leaves in `stage` only what a finished job made: nothing at all of one
+/// that made no file or did not finish.
+pub fn tidy_stage(stage: &Path, outcome: &Outcome) {
+    if matches!(outcome, Outcome::Done(outputs) if !outputs.is_empty()) {
+        let _ = std::fs::remove_dir_all(stage.join("tmp"));
+    } else {
+        let _ = std::fs::remove_dir_all(stage);
+    }
+}
+
 /// Runs a job on a thread of its own, in `stage`, and calls `done` there
 /// with how it ended. A job that did not finish leaves `stage` removed.
 pub fn start(job: Job, stage: PathBuf, done: impl FnOnce(Outcome) + Send + 'static) -> Handle {
@@ -1041,11 +1097,7 @@ pub fn start(job: Job, stage: PathBuf, done: impl FnOnce(Outcome) + Send + 'stat
     let thread_handle = handle.clone();
     let spawned = std::thread::Builder::new().name("tileception-file-action".into()).spawn(move || {
         let outcome = carry_out(&job, &stage, &thread_handle);
-        if !matches!(outcome, Outcome::Done(ref outputs) if !outputs.is_empty()) {
-            let _ = std::fs::remove_dir_all(&stage);
-        } else {
-            let _ = std::fs::remove_dir_all(stage.join("tmp"));
-        }
+        tidy_stage(&stage, &outcome);
         done(outcome);
     });
     if let Err(error) = spawned {
@@ -1054,7 +1106,8 @@ pub fn start(job: Job, stage: PathBuf, done: impl FnOnce(Outcome) + Send + 'stat
     handle
 }
 
-fn carry_out(job: &Job, stage: &Path, handle: &Handle) -> Outcome {
+/// Runs a job to its end on this thread, in `stage`.
+pub fn carry_out(job: &Job, stage: &Path, handle: &Handle) -> Outcome {
     let caps = Caps::current();
     let plan = match plan(job, stage, &caps) {
         Ok(plan) => plan,
@@ -1129,7 +1182,11 @@ fn take(step: &Step, log: &Path, handle: &Handle) -> Result<(), String> {
             let mut curl =
                 |args: Vec<OsString>, printed: &Path| run_program("curl", &args, None, Some(printed), log, handle);
             let pin = pin.as_ref().map(|pin| pin.0.as_str());
-            crate::local_send::send(peer, pin, inputs, scratch, &mut curl).map(|_| ())
+            // Without openssl there is no certificate to show: devices
+            // with an older LocalSend take the files all the same.
+            let identity = crate::local_receive::Identity::load_or_make(&crate::local_receive::identity_folder()).ok();
+            let shown = identity.as_ref().map(crate::local_receive::Identity::shown);
+            crate::local_send::send(peer, pin, shown.as_ref(), inputs, scratch, &mut curl).map(|_| ())
         }
         Step::Run { program, args, dir, stdout } => {
             run_program(program, args, dir.as_deref(), stdout.as_deref(), log, handle)
@@ -1151,7 +1208,10 @@ fn run_program(
     use std::os::unix::process::CommandExt;
     let errors = std::fs::File::create(log).map_err(failed)?;
     let mut command = Command::new(program);
-    command.args(args).stdin(Stdio::null()).stderr(errors).process_group(0);
+    command.args(args).stdin(Stdio::null()).stderr(errors);
+    if !handle.shared_group {
+        command.process_group(0);
+    }
     match stdout {
         Some(path) => command.stdout(std::fs::File::create(path).map_err(failed)?),
         None => command.stdout(Stdio::null()),
@@ -1339,7 +1399,7 @@ pub fn table_json(rows: &[Vec<String>]) -> String {
 pub fn uri_list(paths: &[PathBuf]) -> String {
     let mut list = String::new();
     for path in paths {
-        list.push_str(&crate::drag::file_uri(path));
+        list.push_str(&crate::file_uri(path));
         list.push_str("\r\n");
     }
     list
@@ -1363,7 +1423,13 @@ mod tests {
     use super::*;
 
     fn job(recipe: Recipe, naming: Naming, inputs: &[&str]) -> Job {
-        Job { recipe, naming, inputs: inputs.iter().map(PathBuf::from).collect(), label: "Test".into() }
+        Job {
+            action: "test:test".into(),
+            recipe,
+            naming,
+            inputs: inputs.iter().map(PathBuf::from).collect(),
+            label: "Test".into(),
+        }
     }
 
     fn programs(plan: &Plan) -> Vec<&str> {
@@ -1506,6 +1572,7 @@ mod tests {
         let mut finish = |recipe: Recipe, naming: Naming, inputs: &[&Path]| -> Vec<PathBuf> {
             number += 1;
             let job = Job {
+                action: "test:test".into(),
                 recipe,
                 naming,
                 inputs: inputs.iter().map(|input| input.to_path_buf()).collect(),
@@ -1640,6 +1707,7 @@ mod tests {
         if caps.has("ffmpeg") {
             let stage = root.join("stage-failing");
             let broken = Job {
+                action: "test:test".into(),
                 recipe: Recipe::Ffmpeg { args: &[], encoders: &[] },
                 naming: Naming::Format("mp3"),
                 inputs: vec![text.clone()],

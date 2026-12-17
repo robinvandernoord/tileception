@@ -63,7 +63,8 @@ const ANSWER_EVERY: Duration = Duration::from_secs(20);
 const REMIND_EVERY: Duration = Duration::from_secs(30);
 
 /// What happened while listening.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Event {
     /// Devices can now send here, under this name.
     Listening { alias: String, port: u16 },
@@ -81,6 +82,8 @@ pub struct Identity {
     key: PrivateKeyDer<'static>,
     /// The certificate's SHA-256 in capital hex, as LocalSend writes it.
     pub fingerprint: String,
+    /// The folder its files are kept in.
+    folder: PathBuf,
 }
 
 impl Identity {
@@ -114,7 +117,17 @@ impl Identity {
         let certificate = CertificateDer::from_pem_file(&certificate).map_err(|_| unreadable("certificate"))?;
         let key = PrivateKeyDer::from_pem_file(&key).map_err(|_| unreadable("key"))?;
         let fingerprint = Sha256::digest(certificate.as_ref()).iter().map(|byte| format!("{byte:02X}")).collect();
-        Ok(Identity { certificate, key, fingerprint })
+        Ok(Identity { certificate, key, fingerprint, folder: folder.to_path_buf() })
+    }
+
+    /// The same certificate for the sending side, which shows it to the
+    /// devices it sends to.
+    pub fn shown(&self) -> local_send::Shown {
+        local_send::Shown {
+            certificate: self.folder.join("cert.pem"),
+            key: self.folder.join("key.pem"),
+            fingerprint: self.fingerprint.clone(),
+        }
     }
 
     fn tls(&self) -> Result<Arc<rustls::ServerConfig>, String> {
@@ -136,6 +149,18 @@ pub fn identity_folder() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"))
         .join("tileception/localsend")
+}
+
+/// The downloads folder a `user-dirs.dirs` file names, or `Downloads` in
+/// the home folder.
+pub fn downloads_in(listed: &str, home: &Path) -> PathBuf {
+    let named = listed.lines().find_map(|line| line.trim().strip_prefix("XDG_DOWNLOAD_DIR="));
+    let named = named.map(|value| value.trim().trim_matches('"'));
+    match named.map(|value| (value.strip_prefix("$HOME"), value)) {
+        Some((Some(rest), _)) if !rest.trim_matches('/').is_empty() => home.join(rest.trim_start_matches('/')),
+        Some((None, value)) if value.starts_with('/') => PathBuf::from(value),
+        _ => home.join("Downloads"),
+    }
 }
 
 /// A running receiver. Dropping it does not stop it; [`Receiver::stop`] does.
@@ -167,6 +192,9 @@ struct Shared {
     active: Mutex<Instant>,
     /// Files arriving right now.
     arriving: AtomicUsize,
+    /// The files they are written to until they are whole, which are
+    /// removed when listening ends before that.
+    partial: Mutex<std::collections::HashSet<PathBuf>>,
     report: Box<dyn Fn(Event) + Send + Sync>,
 }
 
@@ -210,6 +238,7 @@ pub fn start(
         sessions: Mutex::default(),
         active: Mutex::new(Instant::now()),
         arriving: AtomicUsize::new(0),
+        partial: Mutex::default(),
         report: Box::new(report),
     });
     let stop = Arc::new(AtomicBool::new(false));
@@ -278,6 +307,10 @@ pub fn start(
             if !session.arrived.is_empty() {
                 (shared.report)(Event::Received { from: session.from, files: session.arrived, complete: false });
             }
+        }
+        let partial: Vec<PathBuf> = shared.partial.lock().map(|mut all| all.drain().collect()).unwrap_or_default();
+        for file in partial {
+            let _ = std::fs::remove_file(file);
         }
         (shared.report)(Event::Stopped(ended));
     });
@@ -573,17 +606,23 @@ fn take_file(
     // Under a name of its own while it arrives, so a half file is not
     // taken for a whole one; then under a name nothing there has yet.
     let partial = within.join(format!(".{}.part", random_word()));
+    if let Ok(mut all) = shared.partial.lock() {
+        all.insert(partial.clone());
+    }
     let written = std::fs::File::create(&partial).and_then(|mut into| {
         take_body(stream, request.body, &mut into, u64::MAX)?;
         into.flush()
     });
+    if let Ok(mut all) = shared.partial.lock() {
+        all.remove(&partial);
+    }
     if let Err(error) = written {
         tracing::warn!("localsend: {name} did not arrive: {error}");
         let _ = std::fs::remove_file(&partial);
         return 500;
     }
     let last = place.file_name().map(|last| last.to_string_lossy().into_owned()).unwrap_or_default();
-    let place = crate::file_jobs::unique_in(&within, &last, &mut std::collections::HashSet::new());
+    let place = crate::jobs::unique_in(&within, &last, &mut std::collections::HashSet::new());
     if std::fs::rename(&partial, &place).is_err() {
         let _ = std::fs::remove_file(&partial);
         return 500;
@@ -607,6 +646,17 @@ mod tests {
     use std::{ffi::OsString, sync::mpsc};
 
     use super::*;
+
+    #[test]
+    fn received_files_go_to_the_downloads_folder_the_desktop_names() {
+        let home = Path::new("/home/me");
+        assert_eq!(downloads_in("", home), home.join("Downloads"));
+        let listed = "XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Inbox\"\n";
+        assert_eq!(downloads_in(listed, home), home.join("Inbox"));
+        assert_eq!(downloads_in("XDG_DOWNLOAD_DIR=\"/data/in\"", home), PathBuf::from("/data/in"));
+        // Set to the home folder itself means there is none.
+        assert_eq!(downloads_in("XDG_DOWNLOAD_DIR=\"$HOME/\"", home), home.join("Downloads"));
+    }
 
     #[test]
     fn requests_are_read_with_their_address_and_body_kind() {
@@ -706,6 +756,7 @@ mod tests {
         let sent = local_send::send(
             &peer,
             None,
+            Some(&identity.shown()),
             &[root.join("out/trip"), root.join("out/big.bin")],
             &root.join("tmp"),
             &mut real_curl,

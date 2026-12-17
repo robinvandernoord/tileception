@@ -40,10 +40,8 @@ mod drag_actions;
 mod duck;
 mod edid;
 mod feedback;
-mod file_actions;
 mod file_chooser;
 mod file_delivery;
-mod file_jobs;
 mod focus;
 mod frame_timing;
 mod frost;
@@ -67,8 +65,6 @@ mod jumps;
 mod key_repeat;
 mod launcher;
 mod layers;
-mod local_receive;
-mod local_send;
 mod lock;
 mod markdown;
 mod media;
@@ -133,6 +129,9 @@ mod zoom;
 use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
 
 pub use state::Tileception;
+// The engine for file actions is its own crate; these keep its modules
+// under the names the compositor has for them.
+pub(crate) use tileception_files::{catalog as file_actions, jobs as file_jobs, local_receive, local_send};
 
 const USAGE: &str = "\
 Usage:

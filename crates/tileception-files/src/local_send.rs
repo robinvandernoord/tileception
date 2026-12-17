@@ -34,7 +34,7 @@ const AGAIN: Duration = Duration::from_millis(500);
 const REQUEST_LIMIT: usize = 64 * 1024;
 
 /// A device that takes files.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Peer {
     pub alias: String,
     pub address: IpAddr,
@@ -197,12 +197,9 @@ pub(crate) fn announce(socket: &UdpSocket, message: &[u8], addresses: &[Ipv4Addr
 }
 
 /// Looks for devices for `wait`. Blocks, so it is run off the main thread.
-pub fn discover(wait: Duration) -> Vec<Peer> {
-    discover_among(wait, false)
-}
-
-/// `own` also hears devices on this machine, which the tests stand in for.
-fn discover_among(wait: Duration, own: bool) -> Vec<Peer> {
+/// `own` also finds a LocalSend that runs on this machine, which is not
+/// somewhere to send to except to try things out.
+pub fn discover(wait: Duration, own: bool) -> Vec<Peer> {
     let sender = Sender::new();
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).ok();
     if let Some(listener) = &listener {
@@ -407,6 +404,12 @@ fn in_query(value: &str) -> String {
     out
 }
 
+/// What every request to a device has: quiet, no certificate checked
+/// (devices sign their own), the address taken as written, the answer's
+/// code printed, and no proxy, which has no business between two devices
+/// on one network.
+const CURL: [&str; 9] = ["-sS", "-k", "-g", "--noproxy", "*", "--connect-timeout", "6", "-w", "%{http_code}"];
+
 /// Runs `curl` with these arguments, what it prints going to the file.
 pub type Curl<'a> = dyn FnMut(Vec<OsString>, &Path) -> Result<(), String> + 'a;
 
@@ -417,12 +420,22 @@ fn answer_code(file: &Path) -> Result<u32, String> {
 
 /// `curl`'s arguments for a request whose answer's code is printed. No
 /// certificate is checked: devices sign their own.
-fn request(address: String, rest: &[&std::ffi::OsStr]) -> Vec<OsString> {
-    let mut args: Vec<OsString> =
-        ["-sS", "-k", "-g", "--connect-timeout", "6", "-w", "%{http_code}"].map(OsString::from).to_vec();
+fn request(address: String, shown: &[OsString], rest: &[&std::ffi::OsStr]) -> Vec<OsString> {
+    let mut args: Vec<OsString> = CURL.map(OsString::from).to_vec();
+    args.extend(shown.iter().cloned());
     args.extend(rest.iter().map(|argument| argument.to_os_string()));
     args.push(address.into());
     args
+}
+
+/// The certificate this machine shows a device it sends to, which current
+/// LocalSend asks every sender for, and the fingerprint that names it: the
+/// one this machine is also received on (`local_receive.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    pub certificate: PathBuf,
+    pub key: PathBuf,
+    pub fingerprint: String,
 }
 
 /// Sends what was dragged to a device, which first asks its user. The
@@ -430,10 +443,19 @@ fn request(address: String, rest: &[&std::ffi::OsStr]) -> Vec<OsString> {
 pub fn send(
     peer: &Peer,
     pin: Option<&str>,
+    shown: Option<&Shown>,
     inputs: &[PathBuf],
     scratch: &Path,
     curl: &mut Curl<'_>,
 ) -> Result<usize, String> {
+    let mut sender = Sender::new();
+    let mut certificate: Vec<OsString> = Vec::new();
+    if let Some(shown) = shown.filter(|_| peer.https) {
+        // The device holds the name this machine gives itself against the
+        // certificate it shows.
+        sender.fingerprint = shown.fingerprint.clone();
+        certificate = vec!["--cert".into(), shown.certificate.clone().into(), "--key".into(), shown.key.clone().into()];
+    }
     let items = items(inputs)?;
     if items.is_empty() {
         return Err("there are no files in it to send".into());
@@ -441,7 +463,7 @@ pub fn send(
     let asked = scratch.join("send-request.json");
     let answer = scratch.join("send-answer.json");
     let code = scratch.join("send-code.txt");
-    std::fs::write(&asked, prepare_body(&Sender::new(), &items)).map_err(|error| error.to_string())?;
+    std::fs::write(&asked, prepare_body(&sender, &items)).map_err(|error| error.to_string())?;
     let mut body = OsString::from("@");
     body.push(&asked);
     // The address goes to curl in a file only this user reads: with a PIN
@@ -463,8 +485,8 @@ pub fn send(
         file.write_all(format!("url = \"{address}\"\n").as_bytes()).map_err(|error| error.to_string())?;
     }
     // No time limit: the device waits for its user to say yes.
-    let mut prepare: Vec<OsString> =
-        ["-sS", "-k", "-g", "--connect-timeout", "6", "-w", "%{http_code}"].map(OsString::from).to_vec();
+    let mut prepare: Vec<OsString> = CURL.map(OsString::from).to_vec();
+    prepare.extend(certificate.iter().cloned());
     prepare.extend(["-H", "Content-Type: application/json", "--data-binary"].map(OsString::from));
     prepare.push(body);
     prepare.extend([OsString::from("-o"), answer.clone().into_os_string(), OsString::from("-K")]);
@@ -494,6 +516,7 @@ pub fn send(
         // -T sends the file as it is read, whatever its size.
         let upload = request(
             address,
+            &certificate,
             &[
                 "-o".as_ref(),
                 "/dev/null".as_ref(),
@@ -516,6 +539,7 @@ pub fn send(
             let address = format!("{}?sessionId={}", peer.api("cancel"), in_query(&session));
             let cancel = request(
                 address,
+                &certificate,
                 &[
                     "-o".as_ref(),
                     "/dev/null".as_ref(),
@@ -627,7 +651,7 @@ mod tests {
             let mut reply = String::new();
             let _ = stream.read_to_string(&mut reply);
         });
-        let peers = discover_among(Duration::from_millis(1200), true);
+        let peers = discover(Duration::from_millis(1200), true);
         answering.join().unwrap();
         assert!(peers.iter().any(|peer| peer.alias == "Fake Phone" && peer.https), "{peers:?}");
     }
@@ -755,7 +779,7 @@ mod tests {
             model: None,
             fingerprint: String::new(),
         };
-        let sent = send(&peer, None, &[odd, big, skipped], &folder.join("tmp"), &mut real_curl).unwrap();
+        let sent = send(&peer, None, None, &[odd, big, skipped], &folder.join("tmp"), &mut real_curl).unwrap();
         assert_eq!(sent, 2);
         let taken = taken.lock().unwrap();
         assert_eq!(taken.len(), 2);
@@ -791,9 +815,9 @@ mod tests {
             fingerprint: String::new(),
         };
         let files = [file];
-        assert_eq!(send(&peer, None, &files, &scratch, &mut real_curl).unwrap_err(), PIN_ASKED);
-        assert_eq!(send(&peer, Some("0000"), &files, &scratch, &mut real_curl).unwrap_err(), PIN_ASKED);
-        assert_eq!(send(&peer, Some("4821"), &files, &scratch, &mut real_curl), Ok(1));
+        assert_eq!(send(&peer, None, None, &files, &scratch, &mut real_curl).unwrap_err(), PIN_ASKED);
+        assert_eq!(send(&peer, Some("0000"), None, &files, &scratch, &mut real_curl).unwrap_err(), PIN_ASKED);
+        assert_eq!(send(&peer, Some("4821"), None, &files, &scratch, &mut real_curl), Ok(1));
         assert_eq!(taken.lock().unwrap().len(), 1);
         // The address with the PIN in it is not left behind.
         assert!(!scratch.join("send-address.txt").exists());
@@ -819,7 +843,7 @@ mod tests {
             model: None,
             fingerprint: String::new(),
         };
-        let refused = send(&peer, None, &[file], &folder.join("tmp"), &mut real_curl).unwrap_err();
+        let refused = send(&peer, None, None, &[file], &folder.join("tmp"), &mut real_curl).unwrap_err();
         assert_eq!(refused, "Phone declined");
         let _ = std::fs::remove_dir_all(&folder);
     }
