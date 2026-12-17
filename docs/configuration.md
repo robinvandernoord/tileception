@@ -758,6 +758,21 @@ Shake the mouse to make the pointer grow. Off by default.
 shake_to_find = true
 ```
 
+A shake is a quick back-and-forth movement. The pointer keeps growing while
+you shake, and one that outgrows the screen bursts. `shake_max_size` stops it
+at that many times its normal size; `0`, the default, sets no limit.
+
+Moving the mouse in circles, as you might to point something out, is not a
+shake and leaves the pointer alone. Set `circle_max_size` above `1` to let
+circles enlarge it a little as well:
+
+```toml
+[pointer]
+shake_to_find = true
+shake_max_size = 5
+circle_max_size = 2
+```
+
 ## Power and battery
 
 ### Idle timers and locking

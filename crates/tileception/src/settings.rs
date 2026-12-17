@@ -394,6 +394,20 @@ const FIELDS: &[Field] = &[
         Control::Toggle,
     ),
     field(
+        3,
+        "pointer.shake_max_size",
+        "Largest shaken pointer",
+        "Times its normal size. Without a limit it grows until it bursts.",
+        Control::Number(0., 20., 1., "x"),
+    ),
+    field(
+        3,
+        "pointer.circle_max_size",
+        "Largest pointer from circles",
+        "Times its normal size when you move the mouse in circles.",
+        Control::Number(1., 10., 0.5, "x"),
+    ),
+    field(
         4,
         "idle.lock_after",
         "Lock after idle",
@@ -891,6 +905,12 @@ fn duration(seconds: f64) -> String {
 fn number_label(key: &str, number: f64, unit: &str) -> String {
     if key.starts_with("idle.") {
         return if number == 0. { "Never".into() } else { duration(number) };
+    }
+    if key == "pointer.shake_max_size" && number == 0. {
+        return "No limit".into();
+    }
+    if key == "pointer.circle_max_size" && number <= 1. {
+        return "Off".into();
     }
     if unit == "x" {
         return format!("{number}x");
