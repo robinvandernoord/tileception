@@ -383,14 +383,29 @@ Some limits to know about. Text taken from a PDF keeps its words but not its
 layout, tables or pictures. **Join clips** expects clips of the same size and
 kind, such as from one camera. Trimming, cropping and redacting video, trimming
 and bleeping audio, organizing PDF pages and editing tags
-need editors Tileception does not have; they are listed but not built, as is
-**Keep on a shelf**. Apple's Pages, Keynote and Numbers files can be converted
+need editors Tileception does not have; they are listed but not built.
+Apple's Pages, Keynote and Numbers files can be converted
 from, through LibreOffice, but not to.
 
 Under **Alt**, **Copy path** (one path per line for several files), **Show in
 file manager**, **Open a terminal here**, **Copy to the clipboard** (paste the
 files in a file manager), **Move to a folder** (asks where through the desktop
 portal's file chooser) and **Move to Trash** work.
+
+**Keep on a shelf** puts what you drag on the file shelf, as one item: a file,
+or a stack of several. The shelf keeps where the files are, not copies of
+them. It sits at the right edge of the screen, folded to a small tab with the
+number of items, and opens when the pointer is over that tab. Each item shows
+a thumbnail or an icon and its name, or how many files it holds. Press an item
+and drag it onto any program that takes files to drop them there, as a copy;
+the item stays on the shelf, so it can be dropped again. Its **×** takes it
+off the shelf, and **Clear all** empties it; the files themselves are left
+alone. The shelf keeps 12 items, letting the oldest go, and is kept between
+sessions in `~/.local/state/tileception/shelf`. Files that were moved or
+deleted are left out of it. It is hidden while a window is fullscreen.
+`tileception msg shelf` lists the items, and `shelf add <file>...`,
+`shelf remove <n>`, `shelf clear` and `shelf drop <n> <x> <y>` change it or
+drop an item on the window at a point.
 
 **Send to a nearby device** sends the files to a phone, tablet or computer
 that has [LocalSend](https://localsend.org/) open on the same network.
