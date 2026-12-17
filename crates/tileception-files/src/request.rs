@@ -11,6 +11,7 @@ use crate::{
     catalog::{self, ActionProvider, Effect, Family, Selection, Status},
     jobs::{Caps, Job, Naming, Recipe, Secret},
     local_send::Peer,
+    video_region::Region,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +31,10 @@ pub struct Request {
     /// A PDF's password, or the PIN a device asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<Secret>,
+    /// The areas "tools:video_crop" crops to (one) or "tools:video_redact"
+    /// hides, in the video's pixels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<Region>,
 }
 
 /// The actions whose job needs more than the files, which the catalog
@@ -38,6 +43,8 @@ const MOVE: &str = "actions:move";
 const SEND: &str = "actions:send";
 const PROTECT: &str = "tools:password";
 const UNLOCK: &str = "tools:unlock";
+const VIDEO_CROP: &str = "tools:video_crop";
+const VIDEO_REDACT: &str = "tools:video_redact";
 
 impl Job {
     /// The files themselves into a folder.
@@ -61,29 +68,44 @@ impl Job {
         Job { action: action.into(), recipe, naming: Naming::Copy(word, None), inputs, label }
     }
 
+    /// A copy of a video cropped to the one region, or with every region
+    /// pixelated (`redact`), for the whole clip.
+    pub fn video_region(input: PathBuf, regions: Vec<Region>, redact: bool, label: String) -> Job {
+        let (action, recipe, word) = match regions.as_slice() {
+            [region] if !redact => (VIDEO_CROP, Recipe::VideoCrop(*region), "cropped"),
+            _ => (VIDEO_REDACT, Recipe::VideoRedact(regions), "redacted"),
+        };
+        Job { action: action.into(), recipe, naming: Naming::Copy(word, None), inputs: vec![input], label }
+    }
+
     /// What to ask of the `tileception-files` program for this job.
     pub fn request(&self) -> Request {
-        let (folder, peer, secret) = match &self.recipe {
-            Recipe::MoveTo(folder) => (Some(folder.clone()), None, None),
-            Recipe::Send(peer, pin) => (None, Some(peer.clone()), pin.clone()),
-            Recipe::PdfProtect(secret) | Recipe::PdfUnlock(secret) => (None, None, Some(secret.clone())),
-            _ => (None, None, None),
-        };
-        Request {
-            action: self.action.clone(),
-            label: self.label.clone(),
-            inputs: self.inputs.clone(),
-            folder,
-            peer,
-            secret,
+        let mut request = Request::plain(&self.action, self.inputs.clone());
+        request.label = self.label.clone();
+        match &self.recipe {
+            Recipe::MoveTo(folder) => request.folder = Some(folder.clone()),
+            Recipe::Send(peer, pin) => (request.peer, request.secret) = (Some(peer.clone()), pin.clone()),
+            Recipe::PdfProtect(secret) | Recipe::PdfUnlock(secret) => request.secret = Some(secret.clone()),
+            Recipe::VideoCrop(region) => request.regions = vec![*region],
+            Recipe::VideoRedact(regions) => request.regions = regions.clone(),
+            _ => {}
         }
+        request
     }
 }
 
 impl Request {
     /// A request for an action on files, with nothing asked first.
     pub fn plain(action: &str, inputs: Vec<PathBuf>) -> Request {
-        Request { action: action.into(), label: String::new(), inputs, folder: None, peer: None, secret: None }
+        Request {
+            action: action.into(),
+            label: String::new(),
+            inputs,
+            folder: None,
+            peer: None,
+            secret: None,
+            regions: Vec::new(),
+        }
     }
 
     /// The job this asks for, on a machine with these helper programs.
@@ -107,6 +129,23 @@ impl Request {
                 let protect = self.action == PROTECT;
                 let name = if protect { "Protect with a password" } else { "Remove the password" };
                 let job = Job::pdf_password(inputs, protect, secret, label(name));
+                match job.recipe.missing(&job.inputs, job.naming, caps) {
+                    Some(why) => Err(why),
+                    None => Ok(job),
+                }
+            }
+            VIDEO_CROP | VIDEO_REDACT => {
+                let redact = self.action == VIDEO_REDACT;
+                let [input] = inputs.as_slice() else { return Err("this takes one video at a time".into()) };
+                let job = match self.regions.as_slice() {
+                    [] if redact => return Err("name the areas to hide with --region left,top,width,height".into()),
+                    [] => return Err("name the area to keep with --region left,top,width,height".into()),
+                    [_, _, ..] if !redact => return Err("a video is cropped to one area".into()),
+                    regions => {
+                        let name = if redact { "Redact" } else { "Crop" };
+                        Job::video_region(input.clone(), regions.to_vec(), redact, label(name))
+                    }
+                };
                 match job.recipe.missing(&job.inputs, job.naming, caps) {
                     Some(why) => Err(why),
                     None => Ok(job),
@@ -157,6 +196,21 @@ mod tests {
         assert_eq!(locked.request().job(&caps).unwrap(), locked);
         assert!(serde_json::to_string(&locked.request()).unwrap().contains(r#""secret":"pw""#));
         assert!(!format!("{:?}", locked.request()).contains("pw"));
+        let area = Region { left: 20, top: 10, width: 160, height: 120 };
+        let video = PathBuf::from("/v/clip.mp4");
+        let cropped = Job::video_region(video.clone(), vec![area], false, "Crop".into());
+        assert_eq!(cropped.action, "tools:video_crop");
+        assert_eq!(cropped.naming.name(&video), "clip cropped.mp4");
+        let written = serde_json::to_string(&cropped.request()).unwrap();
+        assert!(written.contains(r#""regions":[{"left":20,"top":10,"width":160,"height":120}]"#), "{written}");
+        let read: Request = serde_json::from_str(&written).unwrap();
+        assert_eq!(read.job(&caps).unwrap(), cropped);
+        let hidden = Job::video_region(video.clone(), vec![area, area], true, "Redact".into());
+        assert_eq!(hidden.action, "tools:video_redact");
+        assert_eq!(hidden.request().job(&caps).unwrap(), hidden);
+        // One region hidden is still a redaction.
+        let one = Job::video_region(video, vec![area], true, "Redact".into());
+        assert_eq!(one.recipe, Recipe::VideoRedact(vec![area]));
     }
 
     #[test]
@@ -168,6 +222,17 @@ mod tests {
         assert!(refused("convert:webp", &Caps::nothing()).contains("ImageMagick"));
         assert!(refused("tools:crop", &Caps::everything()).contains("done by the desktop"));
         assert!(refused("actions:move", &Caps::everything()).contains("folder"));
+        assert!(refused("tools:video_crop", &Caps::everything()).contains("--region"));
+        let video = vec![PathBuf::from("/v/clip.mp4")];
+        let area = Region { left: 0, top: 0, width: 2, height: 2 };
+        let mut asked = Request::plain("tools:video_crop", video.clone());
+        asked.regions = vec![area, area];
+        assert!(asked.job(&Caps::everything()).unwrap_err().contains("one area"));
+        asked.action = "tools:video_redact".into();
+        assert!(asked.job(&Caps::nothing()).unwrap_err().contains("FFmpeg"));
+        asked.inputs = vec![video[0].clone(), video[0].clone()];
+        assert!(asked.job(&Caps::everything()).unwrap_err().contains("one video"));
+        assert!(Request::plain("tools:video_crop", Vec::new()).job(&Caps::everything()).is_err());
         assert!(Request::plain("convert:webp", Vec::new()).job(&Caps::everything()).is_err());
     }
 }
