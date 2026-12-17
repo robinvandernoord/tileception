@@ -137,6 +137,9 @@ impl Tileception {
         if !self.is_locked() && self.feedback.is_some() {
             return self.feedback_pointer_target(point);
         }
+        if !self.is_locked() && self.range_pick.is_some() {
+            return self.range_pick_pointer_target(point);
+        }
         // The area picker covers the shell's controls and takes the pointer itself.
         if self.is_locked() || self.shot.is_some() || self.overlay_under(point) {
             return None;
@@ -245,6 +248,7 @@ impl Tileception {
         }
         (self.feedback.is_some()
             || self.password_prompt.is_some()
+            || self.range_pick.is_some()
             || self.power_menu.is_some()
             || (self.launcher.open && self.launcher_takes(point))
             || self.doctor_contains(point)
