@@ -401,6 +401,21 @@ that order (qpdf's page ranges: numbers, `z` for the last page, `r2` for the
 second last, `5-8`, `z-1` to count down, `:odd` and `:even`; a page may be
 repeated).
 
+**Trim** (video and audio), **Bleep a part** and **Silence a part** (audio)
+open a range selector over the screen. It shows a strip of frames, or a
+picture of the sound, with a handle at each end of the part: drag a handle,
+press on the strip to bring the nearer handle there, or type the times in the
+**Start** and **End** fields, as `90`, `1:30`, `1:02:03.5` or `1m30s`. Tab
+goes from the handles to the fields and the buttons; the arrow keys move the
+chosen handle by a second, with Shift by a tenth, Page Up and Page Down by
+ten seconds. Enter makes the copy and Escape closes the selector. Trimming
+keeps the part; bleeping covers its sound with a tone and silencing with
+silence. The copy, such as `clip trimmed.mp4`, goes where other results go.
+It takes one file at a time and needs `ffmpeg`, with its `ffprobe`. A part
+that starts at the beginning, and any part of a sound file, is copied without
+being encoded again; a video part that starts later is encoded again, so it
+starts on the frame chosen rather than on the keyframe before it.
+
 Light and colour are presets under **Ctrl**: **Brighter**, **Darker**, **More
 contrast**, **Fix light automatically**, **More colour** and **Less colour**.
 Each makes a copy; run one on its result for a stronger effect.
@@ -413,10 +428,8 @@ page in one sheet with a blank row between pages, and for anything that is not
 a table give one row per line, split at wide gaps. A PDF without text stops
 with a message to make it searchable first. Numbers become numeric cells
 when they are written the English way (1,234.50). **Join clips** expects clips
-of the same size and kind, such as from one camera. Trimming video, and
-trimming and bleeping audio, need editors Tileception does not have; they are
-listed but not built, as is **Keep on a shelf**. Apple's Pages, Keynote and
-Numbers files can be converted
+of the same size and kind, such as from one camera. **Keep on a shelf** is
+listed but not built. Apple's Pages, Keynote and Numbers files can be converted
 from, through LibreOffice, but not to.
 
 Under **Alt**, **Copy path** (one path per line for several files), **Show in
@@ -485,6 +498,9 @@ echo secret | tileception-files run tools:password --password-stdin report.pdf
 tileception-files frame clip.mp4 still.png    # a still, and its size in pixels
 tileception-files run tools:video_crop --region 20,10,640,360 clip.mp4
 tileception-files run tools:video_redact --region 40,40,200,80 --region 600,20,120,60 clip.mp4
+tileception-files run tools:trim --start 0:05 --end 0:12 clip.mp4
+tileception-files run tools:bleep --start 1:02.5 --end 1:04 talk.mp3
+tileception-files probe clip.mp4              # its length, as JSON
 tileception-files devices                     # nearby LocalSend devices
 tileception-files send --to "Pixel 8" photo.png
 tileception-files receive --folder ~/Inbox
@@ -492,9 +508,12 @@ tileception-files receive --folder ~/Inbox
 
 Results go beside the originals. A video's areas are given as `--region
 left,top,width,height` in the video's pixels, as the still from `frame`
-shows them; they are rounded to even numbers and cut to the video. A
-picture's Crop, Annotate and Redact need the desktop's editor and are not
-offered there.
+shows them; they are rounded to even numbers and cut to the video. Trim,
+Bleep a part and Silence a part take the part with `--start` and `--end`
+(`--start` can be left out for the beginning) instead of the selector.
+`probe --preview strip.png` also writes the strip of frames or the waveform
+the selector shows. A picture's Crop, Annotate and Redact need the desktop's
+editor and are not offered there.
 
 The same actions also run through `tileception msg`, which shows the
 notifications a drag would. Results are saved beside the originals:

@@ -29,8 +29,9 @@ use std::{
 const CAPS_AGE: Duration = Duration::from_secs(20);
 
 /// The helper programs looked for in `PATH`.
-const TOOLS: [&str; 26] = [
+const TOOLS: [&str; 27] = [
     "ffmpeg",
+    "ffprobe",
     "magick",
     "convert",
     "montage",
@@ -290,6 +291,13 @@ pub enum Recipe {
     VideoCrop(crate::video_region::Region),
     /// The video with these areas pixelated, for the whole clip.
     VideoRedact(Vec<crate::video_region::Region>),
+    /// Only this part of a clip or a recording (`media.rs`).
+    Trim(crate::media::Span),
+    /// The sound of this part replaced with a tone, or with silence.
+    Bleep {
+        span: crate::media::Span,
+        tone: bool,
+    },
     Trash,
     /// The files themselves into this folder.
     MoveTo(PathBuf),
@@ -459,9 +467,18 @@ impl Recipe {
                 Media::Image => magick().map(|_| "Needs ExifTool or ImageMagick".to_string()),
                 Media::Other => need("exiftool", "ExifTool"),
             }),
-            Recipe::Join | Recipe::Segments(_) | Recipe::VideoCrop(_) | Recipe::VideoRedact(_) => {
-                need("ffmpeg", "FFmpeg")
-            }
+            Recipe::Join
+            | Recipe::Segments(_)
+            | Recipe::VideoCrop(_)
+            | Recipe::VideoRedact(_)
+            | Recipe::Bleep { .. } => need("ffmpeg", "FFmpeg"),
+            Recipe::Trim(span) => need("ffmpeg", "FFmpeg").or_else(|| {
+                // A video part that starts later is encoded again.
+                let encoders = inputs.iter().filter(|input| span.start > 0 && crate::media::is_video(input));
+                let mut needed = encoders.flat_map(|input| crate::media::encoders(input).1.iter());
+                let lacking = needed.find(|encoder| !caps.encodes(encoder))?;
+                Some(format!("This FFmpeg has no {lacking} encoder"))
+            }),
             Recipe::Trash => need("gio", "gio (libglib2.0-bin)"),
             Recipe::MoveTo(_) => None,
             Recipe::Send(..) => None,
@@ -965,6 +982,8 @@ fn one(recipe: &Recipe, input: &Path, out: &Path, scratch: &Path, caps: &Caps) -
             let args = crate::video_region::redact_args(regions);
             vec![ffmpeg(input, &args.iter().map(String::as_str).collect::<Vec<_>>(), out)]
         }
+        Recipe::Trim(span) => vec![run("ffmpeg", crate::media::trim_args(input, *span, out))],
+        Recipe::Bleep { span, tone } => vec![run("ffmpeg", crate::media::cover_args(input, *span, *tone, out))],
         Recipe::Pack(_)
         | Recipe::ImagesToPdf
         | Recipe::Collage
@@ -1901,6 +1920,34 @@ mod tests {
             assert!(clean[0].is_file());
             let parts = finish(Recipe::Segments(1), Naming::Folder("parts"), &[&sound[0]]);
             assert!(std::fs::read_dir(&parts[0]).unwrap().count() >= 1);
+            if caps.has("ffprobe") {
+                let length = |path: &Path| crate::media::probe(path, None, 0, 0).unwrap().duration;
+                let span = |start, end| crate::media::Span::new(start, end).unwrap();
+                // From the start the streams are copied; later the picture
+                // is encoded again.
+                let head = finish(Recipe::Trim(span(0, 500)), Naming::Copy("trimmed", None), &[&clip]);
+                assert_eq!(head, vec![sources.join("clip trimmed.mkv")]);
+                assert!((400..=650).contains(&length(&head[0])), "{}", length(&head[0]));
+                if caps.encodes("libx264") {
+                    let middle = finish(Recipe::Trim(span(300, 700)), Naming::Copy("trimmed", None), &[&clip]);
+                    assert!((300..=550).contains(&length(&middle[0])), "{}", length(&middle[0]));
+                    let strip = root.join("strip.png");
+                    let probe = crate::media::probe(&middle[0], Some(&strip), 200, 20).unwrap();
+                    assert!(probe.video && probe.audio);
+                    assert_eq!(probe.frames, crate::media::FRAMES);
+                    assert_eq!(image::image_dimensions(&strip).unwrap(), (200, 20));
+                }
+                let bleeped = finish(
+                    Recipe::Bleep { span: span(200, 600), tone: true },
+                    Naming::Copy("bleeped", None),
+                    &[&sound[0]],
+                );
+                assert!((900..=1100).contains(&length(&bleeped[0])));
+                let wave = root.join("wave.png");
+                let probe = crate::media::probe(&bleeped[0], Some(&wave), 300, 40).unwrap();
+                assert!(!probe.video && probe.audio && probe.frames == 0);
+                assert_eq!(image::image_dimensions(&wave).unwrap(), (300, 40));
+            }
             let subtitles = sources.join("talk.srt");
             std::fs::write(&subtitles, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
             let vtt = finish(Recipe::Ffmpeg { args: &[], encoders: &[] }, Naming::Format("vtt"), &[&subtitles]);

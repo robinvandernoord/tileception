@@ -292,6 +292,8 @@ pub struct Tileception {
     pub updates: crate::updates::Updates,
     /// The password prompt, for polkit or the update manager's `sudo`.
     pub(crate) password_prompt: Option<crate::password::Prompt>,
+    /// The range selector for trimming or bleeping a file, while it is open.
+    pub(crate) range_pick: Option<crate::range_pick::RangePick>,
     pub polkit: crate::polkit::Polkit,
     /// This instance may be the polkit agent at all.
     pub polkit_wanted: bool,
@@ -518,6 +520,7 @@ impl Tileception {
             battery: Default::default(),
             updates: Default::default(),
             password_prompt: None,
+            range_pick: None,
             polkit: Default::default(),
             polkit_wanted: false,
             network: Default::default(),
@@ -1090,6 +1093,7 @@ impl Tileception {
             self.lock_surface().map(|surface| KeyboardFocus::Wayland(surface.clone()))
         } else if self.feedback.is_some()
             || self.password_prompt.is_some()
+            || self.range_pick.is_some()
             || self.power_menu.is_some()
             || self.colour_pick.is_some()
             || self.shot.is_some()

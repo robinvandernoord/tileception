@@ -87,6 +87,7 @@ mod plugins;
 mod pointer_lock;
 mod polkit;
 mod power;
+mod range_pick;
 mod remote_desktop;
 mod render;
 mod rounded;

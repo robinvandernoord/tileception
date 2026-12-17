@@ -15,6 +15,7 @@ pub mod helper;
 pub mod jobs;
 pub mod local_receive;
 pub mod local_send;
+pub mod media;
 pub mod pdf_tables;
 pub mod request;
 pub mod video_region;
