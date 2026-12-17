@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! tileception-files list <file>...
-//! tileception-files run <action> [--to <folder>] [--password-stdin] <file>...
+//! tileception-files run <action> [--to <folder>] [--password-stdin] [--region <area>]... <file>...
+//! tileception-files frame <video> <out.png> [--at <seconds>]
 //! tileception-files devices [--json]
 //! tileception-files send --to <device> [--pin-stdin] <file>...
 //! tileception-files receive [--folder <folder>] [--idle-minutes <n>] [--json]
@@ -27,6 +28,7 @@ use tileception_files::{
     local_receive::{self, Event, Identity},
     local_send::{self, Peer},
     request::Request,
+    video_region::{self, Region},
 };
 
 const USAGE: &str = "\
@@ -41,6 +43,14 @@ tileception-files: conversions, tools and file actions, and LocalSend
       --to <folder>         where actions:move moves to
       --password-stdin      read the password for tools:password and
                             tools:unlock from standard input
+      --region <l,t,w,h>    the area tools:video_crop keeps, or one that
+                            tools:video_redact hides under blocks (repeat it
+                            for several): left, top, width and height in the
+                            video's pixels, as `frame` shows them
+  frame <video> <out.png>   save a still of a video and print its size as
+                            JSON; its pixels are those --region counts in
+      --at <seconds>        where to take it (default: a tenth in, at most
+                            five seconds)
   devices [--json]          nearby devices that have LocalSend open
       --this-machine        also a LocalSend that runs on this machine
   send --to <device> <file>...
@@ -67,6 +77,7 @@ fn main() -> ExitCode {
         "list" => list(&arguments),
         "run" => run(arguments),
         "job" => job(),
+        "frame" => frame(arguments),
         "devices" => devices(&arguments),
         "send" => send(arguments),
         "receive" => receive(arguments),
@@ -158,6 +169,10 @@ fn finish(job: &Job) -> Result<(), String> {
 fn run(mut arguments: Vec<String>) -> Result<(), String> {
     let folder = option(&mut arguments, "--to")?;
     let asks = flag(&mut arguments, "--password-stdin");
+    let mut areas = Vec::new();
+    while let Some(area) = option(&mut arguments, "--region")? {
+        areas.push(Region::parse(&area)?);
+    }
     if arguments.is_empty() {
         return Err("run needs an action, then files".into());
     }
@@ -167,7 +182,45 @@ fn run(mut arguments: Vec<String>) -> Result<(), String> {
     if asks {
         request.secret = Some(Secret(first_line()?));
     }
+    if !areas.is_empty() {
+        request.regions = video_areas(&request.inputs, &areas)?;
+    }
     finish(&request.job(&Caps::current())?)
+}
+
+/// Areas of a video cut to its frames and made even, as cropping and
+/// pixelating need them. A frame is taken to learn their size.
+fn video_areas(inputs: &[PathBuf], areas: &[(u32, u32, u32, u32)]) -> Result<Vec<Region>, String> {
+    let [video] = inputs else { return Err("--region is for one video at a time".into()) };
+    let folder = stage();
+    std::fs::create_dir_all(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+    let frame = video_region::still_frame(video, &folder.join("frame.png"), None);
+    let _ = std::fs::remove_dir_all(&folder);
+    let frame = frame?;
+    areas
+        .iter()
+        .map(|&(left, top, width, height)| {
+            Region::fit(left, top, width, height, (frame.width, frame.height)).ok_or_else(|| {
+                format!("{left},{top},{width},{height} is outside the {} x {} video", frame.width, frame.height)
+            })
+        })
+        .collect()
+}
+
+/// A still of a video, for picking areas on.
+fn frame(mut arguments: Vec<String>) -> Result<(), String> {
+    let time = option(&mut arguments, "--at")?
+        .map(|text| {
+            text.parse::<f64>()
+                .ok()
+                .filter(|time| time.is_finite() && *time >= 0.0)
+                .ok_or(format!("--at needs seconds, not {text:?}"))
+        })
+        .transpose()?;
+    let [video, out] = files(&arguments)?.try_into().map_err(|_| "frame needs a video and a PNG to write")?;
+    let frame = video_region::still_frame(&video, &out, time)?;
+    println!("{}", serde_json::to_string(&frame).map_err(|error| error.to_string())?);
+    Ok(())
 }
 
 /// A job from the compositor.
