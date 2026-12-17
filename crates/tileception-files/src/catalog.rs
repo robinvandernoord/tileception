@@ -181,7 +181,7 @@ fn display_name(path: &Path) -> String {
 pub enum Status {
     Ready,
     /// Listed so the catalog is complete, but it cannot run here: a helper
-    /// program is missing, or the action is not built. Says which, in a few
+    /// program is missing, or these files do not suit it. Says why, in a few
     /// words. Choosing it does nothing, and the drop is called off.
     Unavailable(String),
 }
@@ -388,8 +388,6 @@ enum How {
     Make(Recipe),
     /// By the compositor, which first asks the person for something.
     Ask(Asks),
-    /// Not at all, and why.
-    Cannot(&'static str),
 }
 
 /// What the compositor's picture editor is opened for.
@@ -464,7 +462,6 @@ impl Spec {
         let mut asks = None;
         let (status, recipe) = match self.how {
             How::Builtin => (Status::Ready, None),
-            How::Cannot(why) => (Status::Unavailable(why.into()), None),
             How::Ask(Asks::Editor(editing)) => {
                 asks = Some(Asks::Editor(editing));
                 let status = if several {
