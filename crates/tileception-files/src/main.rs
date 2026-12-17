@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! tileception-files list <file>...
-//! tileception-files run <action> [--to <folder>] [--password-stdin] <file>...
+//! tileception-files run <action> [--to <folder>] [--password-stdin] [--order <pages>] <file>...
 //! tileception-files devices [--json]
 //! tileception-files send --to <device> [--pin-stdin] <file>...
 //! tileception-files receive [--folder <folder>] [--idle-minutes <n>] [--json]
@@ -41,6 +41,9 @@ tileception-files: conversions, tools and file actions, and LocalSend
       --to <folder>         where actions:move moves to
       --password-stdin      read the password for tools:password and
                             tools:unlock from standard input
+      --order <pages>       the pages tools:pages copies a PDF into, such as
+                            3,1,2 or 5-8,z-1 (z is the last page; :odd and
+                            :even pick every other page)
   devices [--json]          nearby devices that have LocalSend open
       --this-machine        also a LocalSend that runs on this machine
   send --to <device> <file>...
@@ -157,6 +160,7 @@ fn finish(job: &Job) -> Result<(), String> {
 
 fn run(mut arguments: Vec<String>) -> Result<(), String> {
     let folder = option(&mut arguments, "--to")?;
+    let order = option(&mut arguments, "--order")?;
     let asks = flag(&mut arguments, "--password-stdin");
     if arguments.is_empty() {
         return Err("run needs an action, then files".into());
@@ -164,6 +168,7 @@ fn run(mut arguments: Vec<String>) -> Result<(), String> {
     let action = arguments.remove(0);
     let mut request = Request::plain(&action, files(&arguments)?);
     request.folder = folder.map(|folder| std::path::absolute(&folder).unwrap_or_else(|_| folder.into()));
+    request.order = order;
     if asks {
         request.secret = Some(Secret(first_line()?));
     }

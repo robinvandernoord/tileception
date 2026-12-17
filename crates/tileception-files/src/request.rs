@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     catalog::{self, ActionProvider, Effect, Family, Selection, Status},
-    jobs::{Caps, Job, Naming, Recipe, Secret},
+    jobs::{Caps, Job, Naming, Pages, Recipe, Secret},
     local_send::Peer,
 };
 
@@ -30,6 +30,9 @@ pub struct Request {
     /// A PDF's password, or the PIN a device asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<Secret>,
+    /// The page order "tools:pages" copies a PDF into, such as `3,1,2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<String>,
 }
 
 /// The actions whose job needs more than the files, which the catalog
@@ -38,6 +41,7 @@ const MOVE: &str = "actions:move";
 const SEND: &str = "actions:send";
 const PROTECT: &str = "tools:password";
 const UNLOCK: &str = "tools:unlock";
+const PAGES: &str = "tools:pages";
 
 impl Job {
     /// The files themselves into a folder.
@@ -61,14 +65,22 @@ impl Job {
         Job { action: action.into(), recipe, naming: Naming::Copy(word, None), inputs, label }
     }
 
+    /// Copies of PDFs with their pages in this order, or only these pages.
+    pub fn pdf_pages(inputs: Vec<PathBuf>, order: &str, label: String) -> Result<Job, String> {
+        let recipe = Recipe::PdfPages(Pages::order(order)?);
+        Ok(Job { action: PAGES.into(), recipe, naming: Naming::Copy("reordered", None), inputs, label })
+    }
+
     /// What to ask of the `tileception-files` program for this job.
     pub fn request(&self) -> Request {
-        let (folder, peer, secret) = match &self.recipe {
-            Recipe::MoveTo(folder) => (Some(folder.clone()), None, None),
-            Recipe::Send(peer, pin) => (None, Some(peer.clone()), pin.clone()),
-            Recipe::PdfProtect(secret) | Recipe::PdfUnlock(secret) => (None, None, Some(secret.clone())),
-            _ => (None, None, None),
-        };
+        let (mut folder, mut peer, mut secret, mut order) = (None, None, None, None);
+        match &self.recipe {
+            Recipe::MoveTo(target) => folder = Some(target.clone()),
+            Recipe::Send(device, pin) => (peer, secret) = (Some(device.clone()), pin.clone()),
+            Recipe::PdfProtect(password) | Recipe::PdfUnlock(password) => secret = Some(password.clone()),
+            Recipe::PdfPages(Pages::Order(range)) if self.action == PAGES => order = Some(range.clone()),
+            _ => {}
+        }
         Request {
             action: self.action.clone(),
             label: self.label.clone(),
@@ -76,6 +88,7 @@ impl Job {
             folder,
             peer,
             secret,
+            order,
         }
     }
 }
@@ -83,7 +96,15 @@ impl Job {
 impl Request {
     /// A request for an action on files, with nothing asked first.
     pub fn plain(action: &str, inputs: Vec<PathBuf>) -> Request {
-        Request { action: action.into(), label: String::new(), inputs, folder: None, peer: None, secret: None }
+        Request {
+            action: action.into(),
+            label: String::new(),
+            inputs,
+            folder: None,
+            peer: None,
+            secret: None,
+            order: None,
+        }
     }
 
     /// The job this asks for, on a machine with these helper programs.
@@ -107,6 +128,14 @@ impl Request {
                 let protect = self.action == PROTECT;
                 let name = if protect { "Protect with a password" } else { "Remove the password" };
                 let job = Job::pdf_password(inputs, protect, secret, label(name));
+                match job.recipe.missing(&job.inputs, job.naming, caps) {
+                    Some(why) => Err(why),
+                    None => Ok(job),
+                }
+            }
+            PAGES => {
+                let order = self.order.as_deref().ok_or("this needs a page order, such as --order 3,1,2")?;
+                let job = Job::pdf_pages(inputs, order, label("Put the pages in an order"))?;
                 match job.recipe.missing(&job.inputs, job.naming, caps) {
                     Some(why) => Err(why),
                     None => Ok(job),
@@ -157,6 +186,9 @@ mod tests {
         assert_eq!(locked.request().job(&caps).unwrap(), locked);
         assert!(serde_json::to_string(&locked.request()).unwrap().contains(r#""secret":"pw""#));
         assert!(!format!("{:?}", locked.request()).contains("pw"));
+        let ordered = Job::pdf_pages(vec!["/d/a.pdf".into()], "3,1,z-2", "Order".into()).unwrap();
+        assert!(serde_json::to_string(&ordered.request()).unwrap().contains(r#""order":"3,1,z-2""#));
+        assert_eq!(ordered.request().job(&caps).unwrap(), ordered);
     }
 
     #[test]

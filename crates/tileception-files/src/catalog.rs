@@ -17,7 +17,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::jobs::{Caps, Job, Naming, Recipe, extension};
+use crate::jobs::{Caps, Job, Naming, Pages, Recipe, extension};
 
 /// The three groups of actions, in the order the wheel goes through them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -692,21 +692,11 @@ fn conversions(selection: &Selection) -> Vec<Spec> {
 /// Ctrl: tools for the kind of file. A tool that would need a setting comes
 /// as a few rows, one per choice.
 fn tools(selection: &Selection) -> Vec<Spec> {
-    use Naming::{Copy, Folder, Says};
+    use Naming::{Copy, Folder};
     let editor = || How::Cannot(NEEDS_EDITOR);
-    let metadata = || {
-        [
-            tool("strip", "Remove metadata", "No metadata", icon::CLEAN, Copy("clean", None), How::Make(Recipe::Strip)),
-            tool(
-                "tags",
-                "Inspect or edit metadata",
-                "Metadata",
-                icon::TAG,
-                Says("Opens an editor for its tags"),
-                editor(),
-            ),
-        ]
-    };
+    let metadata =
+        || tool("strip", "Remove metadata", "No metadata", icon::CLEAN, Copy("clean", None), How::Make(Recipe::Strip));
+
     let mut list = match selection.kind() {
         Some(Kind::Image) => vec![
             tool(
@@ -856,6 +846,7 @@ fn tools(selection: &Selection) -> Vec<Spec> {
         Some(Kind::Pdf) => {
             let compress = |setting: &'static str| How::Make(Recipe::PdfCompress(setting));
             let rotate = |angle: &'static str| How::Make(Recipe::PdfRotate(angle));
+            let pages = |which| How::Make(Recipe::PdfPages(which));
             vec![
                 tool(
                     "compress",
@@ -893,7 +884,39 @@ fn tools(selection: &Selection) -> Vec<Spec> {
                     2,
                 ),
                 tool("split", "Split into pages", "Split", icon::SPLIT, Folder("pages"), How::Make(Recipe::PdfSplit)),
-                tool("organize", "Organize pages", "Pages", icon::SPLIT, Copy("organized", None), editor()),
+                tool(
+                    "drop_first",
+                    "Remove the first page",
+                    "No first page",
+                    icon::SPLIT,
+                    Copy("without first page", None),
+                    pages(Pages::DropFirst),
+                ),
+                tool(
+                    "drop_last",
+                    "Remove the last page",
+                    "No last page",
+                    icon::SPLIT,
+                    Copy("without last page", None),
+                    pages(Pages::DropLast),
+                ),
+                tool(
+                    "reverse",
+                    "Reverse the page order",
+                    "Reverse",
+                    icon::SPLIT,
+                    Copy("reversed", None),
+                    pages(Pages::Reverse),
+                ),
+                tool("odd", "Keep odd pages", "Odd pages", icon::SPLIT, Copy("odd pages", None), pages(Pages::Odd)),
+                tool(
+                    "even",
+                    "Keep even pages",
+                    "Even pages",
+                    icon::SPLIT,
+                    Copy("even pages", None),
+                    pages(Pages::Even),
+                ),
                 tool(
                     "rotate_right",
                     "Rotate pages right",
@@ -1156,7 +1179,7 @@ fn tools(selection: &Selection) -> Vec<Spec> {
         _ => Vec::new(),
     };
     if matches!(selection.kind(), Some(Kind::Image | Kind::Pdf | Kind::Video | Kind::Audio)) {
-        list.extend(metadata());
+        list.push(metadata());
     }
     list
 }
@@ -1211,7 +1234,6 @@ pub mod icon {
     pub const CUTOUT: &str = r#"<path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21c1-4 4-6 8-6s7 2 8 6"/>"#;
     pub const TEXT: &str = r#"<path d="M4 6h16M4 12h10M4 18h13"/>"#;
     pub const CLEAN: &str = r#"<path d="M12 21s-7-6-7-11a7 7 0 0 1 14 0c0 5-7 11-7 11zM9 10h6"/>"#;
-    pub const TAG: &str = r#"<path d="M3 3h8l10 10-8 8L3 11z"/><path d="M7.5 7.5h.01"/>"#;
     pub const CROP: &str = r#"<path d="M6 2v16h16M2 6h16v16"/>"#;
     pub const MERGE: &str = r#"<path d="M8 4h10v13M4 8h10v12H4z"/>"#;
     pub const SPLIT: &str = r#"<path d="M4 4h7v16H4zM13 4h7v16h-7z"/>"#;
