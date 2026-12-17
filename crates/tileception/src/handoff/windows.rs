@@ -683,8 +683,9 @@ impl Tileception {
             } else {
                 format!("{stranded} windows are still on {name}")
             };
+            let them = if stranded == 1 { "it" } else { "them" };
             let body = format!(
-                "Connection to {name} lost. Bring them back now, or leave them until {name} reconnects \
+                "Connection to {name} lost. Bring {them} back now, or leave {them} until {name} reconnects \
                  (you can also run `tileception msg handoff reclaim` later)."
             );
             tracing::info!("handoff: {stranded} windows wait for {name}");

@@ -1436,7 +1436,7 @@ impl Tileception {
     pub(crate) fn plugin_install(&mut self, source: Source, lookup: Lookup) -> Result<String, String> {
         let busy = format!("Installing {} at {}", lookup.package.name, short(&lookup.commit));
         self.start_job(busy.clone(), Job::Install(source, Box::new(lookup)))?;
-        self.notify_locally("Plugins", &format!("{busy}\u{2026}"), tileception_notify::Urgency::Low);
+        self.notify_locally("Plugins", &format!("{busy}..."), tileception_notify::Urgency::Low);
         Ok(format!("{busy}. You'll get a notification when it finishes.\n"))
     }
 

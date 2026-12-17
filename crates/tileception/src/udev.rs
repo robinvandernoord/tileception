@@ -866,7 +866,7 @@ impl Tileception {
                 .iter()
                 .find(|candidate| WlMode::from(**candidate) == mode)
                 .copied()
-                .ok_or_else(|| format!("{} does not advertise the requested mode", output.name()))?;
+                .ok_or_else(|| format!("{} does not support the requested mode", output.name()))?;
             let mode_changed = lit.mode != mode;
             if mode_changed {
                 let renderer = gpu.renderer.as_mut().unwrap_or(&mut udev.renderer);

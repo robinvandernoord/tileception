@@ -173,7 +173,7 @@ fn source_name(source: &str) -> String {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
     let tail = &rest[authority.len()..];
-    if tail.is_empty() || tail == "/" { format!("{scheme}://{host}") } else { format!("{scheme}://{host}/…") }
+    if tail.is_empty() || tail == "/" { format!("{scheme}://{host}") } else { format!("{scheme}://{host}/...") }
 }
 
 /// A file's data, or a URL's through curl, bounded in size and time.
@@ -289,7 +289,7 @@ mod tests {
         assert_eq!(summaries(&read), ["Team", "Private"]);
         assert_eq!(
             read.errors,
-            ["/calendars/team.ics: Could not resolve host", "https://example.org/…: Could not resolve host"]
+            ["/calendars/team.ics: Could not resolve host", "https://example.org/...: Could not resolve host"]
         );
         // A source never read has nothing to show.
         let read = read_sources(&sources, &mut HashMap::new(), offline, &zones, 0, DAY);
@@ -300,11 +300,11 @@ mod tests {
     fn a_url_source_is_named_by_its_host() {
         assert_eq!(
             source_name("https://calendar.invalid/ical/me%40example.org/private-0123456789abcdef/basic.ics"),
-            "https://calendar.invalid/…"
+            "https://calendar.invalid/..."
         );
-        assert_eq!(source_name("webcal://user:secret@example.org:8443/cal?token=x"), "webcal://example.org:8443/…");
+        assert_eq!(source_name("webcal://user:secret@example.org:8443/cal?token=x"), "webcal://example.org:8443/...");
         assert_eq!(source_name("http://127.0.0.1:8765/"), "http://127.0.0.1:8765");
-        assert_eq!(source_name("https://example.org?key=1"), "https://example.org/…");
+        assert_eq!(source_name("https://example.org?key=1"), "https://example.org/...");
         assert_eq!(source_name("~/Calendars/family.ics"), "~/Calendars/family.ics");
         assert_eq!(source_name("/srv/a://b.ics"), "/srv/a://b.ics");
     }

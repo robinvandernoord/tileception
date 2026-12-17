@@ -896,7 +896,7 @@ impl Tileception {
         if rows.len() > visible {
             let last = (scroll + visible).min(rows.len());
             painter.text(
-                &format!("Lines {}\u{2013}{last} of {} \u{00b7} Up/Down to scroll", scroll + 1, rows.len()),
+                &format!("Lines {}-{last} of {} \u{00b7} Up/Down to scroll", scroll + 1, rows.len()),
                 Rect::new(layout.preview.x, layout.preview.bottom() + 2.0, layout.preview.w, 18.0),
                 Style::new(theme.font_size * 0.8, theme.muted),
             );

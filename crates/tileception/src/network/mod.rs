@@ -188,8 +188,8 @@ pub(crate) fn valid_password(password: &str) -> bool {
 pub(crate) fn detail(network: &Wifi, asked: bool) -> &'static str {
     match network.link {
         Link::Connected => "Connected",
-        Link::Connecting => "Connecting\u{2026}",
-        Link::Idle if asked => "Connecting\u{2026}",
+        Link::Connecting => "Connecting...",
+        Link::Idle if asked => "Connecting...",
         Link::Idle if network.saved.is_some() => "Saved",
         Link::Idle => match network.security {
             Security::Open => "Open",
@@ -309,7 +309,7 @@ impl Tileception {
         if !self.shell().bar_network || !snapshot.running {
             return None;
         }
-        let connecting = || ("Connecting\u{2026}".to_string(), glyph::WIFI_0, false);
+        let connecting = || ("Connecting...".to_string(), glyph::WIFI_0, false);
         if snapshot.wired == Some(Link::Connected) {
             return Some(("Wired".into(), glyph::ETHERNET, true));
         }
@@ -435,10 +435,7 @@ impl Tileception {
         }
         match network.security {
             Security::Enterprise | Security::Wep => {
-                let text = format!(
-                    "{} requires extra setup \u{2014} configure it in Settings \u{2192} Network",
-                    network.name()
-                );
+                let text = format!("{} needs extra setup in Settings \u{2192} Network", network.name());
                 self.network.status = Some(Status { text, error: true });
             }
             Security::Password { .. } if network.saved.is_none() => self.network_prompt(network),
@@ -452,7 +449,7 @@ impl Tileception {
     }
 
     pub(crate) fn network_connect(&mut self, network: Wifi, password: Option<Zeroizing<String>>) {
-        self.network.status = Some(Status { text: format!("Joining {}\u{2026}", network.name()), error: false });
+        self.network.status = Some(Status { text: format!("Joining {}...", network.name()), error: false });
         self.network.asked = Some(network.ssid.clone());
         self.network_request(Request::Connect {
             ssid: network.ssid,
@@ -793,7 +790,7 @@ impl Tileception {
         let (title_w, _) = painter.text(title, header, title_style);
         let summary = match snapshot.current() {
             Some(network) if network.link == Link::Connected => network.name(),
-            Some(_) => "Connecting\u{2026}".into(),
+            Some(_) => "Connecting...".into(),
             None if snapshot.wifi_device.is_none() => String::new(),
             None if !snapshot.wifi_hardware || !snapshot.wifi_enabled => "Off".into(),
             None => "Not connected".into(),
@@ -811,7 +808,7 @@ impl Tileception {
         if let (Some(rect), Some(link)) = (layout.wired, snapshot.wired) {
             let detail = match link {
                 Link::Connected => "Connected",
-                Link::Connecting => "Connecting\u{2026}",
+                Link::Connecting => "Connecting...",
                 Link::Idle => "Not connected",
             };
             self.draw_network_row(painter, rect, (glyph::ETHERNET, None), "Wired", detail, link == Link::Connected);
@@ -846,7 +843,7 @@ impl Tileception {
             if snapshot.networks.is_empty() {
                 let style = Style::new(theme.font_size * 0.9, theme.muted).align(Align::Centre);
                 painter.text(
-                    "Looking for networks\u{2026}",
+                    "Looking for networks...",
                     Rect::new(layout.body.x, layout.body.y, layout.body.w, MESSAGE_H),
                     style,
                 );
@@ -1068,7 +1065,7 @@ mod tests {
             link: Link::Idle,
         };
         assert_eq!(detail(&network, false), "Secured");
-        assert_eq!(detail(&network, true), "Connecting\u{2026}");
+        assert_eq!(detail(&network, true), "Connecting...");
         assert_eq!(detail(&Wifi { saved: Some("/s/1".into()), ..network.clone() }, false), "Saved");
         assert_eq!(detail(&Wifi { link: Link::Connected, ..network.clone() }, true), "Connected");
         assert_eq!(signal(10), glyph::WIFI_0);

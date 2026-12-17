@@ -242,7 +242,7 @@ impl Worker {
     }
 
     fn run(&mut self, sender: &mpsc::Sender<Msg>, incoming: &mpsc::Receiver<Msg>) -> Result<(), String> {
-        self.status(Status::Starting(format!("Starting {}\u{2026}", self.name)));
+        self.status(Status::Starting(format!("Starting {}...", self.name)));
         let emit = self.emit.clone();
         let program = match self.source.take() {
             Some(Source::Registry(agent)) => {

@@ -535,7 +535,7 @@ impl Tileception {
         if let Some(menu) = &self.tray.menu {
             if menu.loading || menu.rows.is_empty() {
                 painter.text(
-                    if menu.loading { "Loading…" } else { "No actions available" },
+                    if menu.loading { "Loading..." } else { "No actions available" },
                     Rect::new(rect.x + 12.0, rect.y + 36.0, rect.w - 24.0, ROW),
                     style.colour(self.theme.muted),
                 );
