@@ -4,6 +4,9 @@
 #
 #   target/deb/tileception_<version>_<arch>.deb          the session
 #   target/deb/tileception-dbgsym_<version>_<arch>.deb    its debug symbols
+#   target/deb/tileception-files_<version>_<arch>.deb     file actions and
+#                                                         LocalSend, which the
+#                                                         session recommends
 #
 # The compositor is built with the `dist` profile (fat LTO, one codegen unit),
 # then its debug info is split off into the -dbgsym package and the shipped
@@ -87,8 +90,12 @@ fi
 out="${DEB_OUT:-$target_dir/deb}"
 root="$out/staging-$arch/$package"
 dbg="$out/staging-$arch/$package-dbgsym"
-rm -rf "$root" "$dbg"
-mkdir -p "$root/DEBIAN" "$dbg/DEBIAN"
+# File actions are a package of their own: the session works without it, and
+# the program in it works without the session.
+files_package=$package-files
+files_root="$out/staging-$arch/$files_package"
+rm -rf "$root" "$dbg" "$files_root"
+mkdir -p "$root/DEBIAN" "$dbg/DEBIAN" "$files_root/DEBIAN"
 
 # Files. The same set install-session.sh puts in ~/.local, at system paths.
 install -D -m 755 "$built" "$root/usr/bin/tileception"
@@ -134,9 +141,10 @@ done
 # policy that names its path.
 install -D -m 755 "$built_updates_helper" "$root/usr/libexec/tileception-updates-helper"
 # File actions and LocalSend transfers, which the compositor starts and a
-# shell can use by itself.
-install -D -m 755 "$built_files" "$root/usr/bin/tileception-files"
-"${binutils_prefix}strip" --strip-unneeded "$root/usr/bin/tileception-files"
+# shell can use by itself: in the tileception-files package.
+install -D -m 755 "$built_files" "$files_root/usr/bin/tileception-files"
+"${binutils_prefix}strip" --strip-unneeded "$files_root/usr/bin/tileception-files"
+install -D -m 644 packaging/copyright "$files_root/usr/share/doc/$files_package/copyright"
 "${binutils_prefix}strip" --strip-unneeded "$root/usr/libexec/tileception-updates-helper"
 install -D -m 644 resources/org.tileception.updates.policy \
     "$root/usr/share/polkit-1/actions/org.tileception.updates.policy"
@@ -157,6 +165,10 @@ printf '%s (%s) unstable; urgency=medium\n\n  * Built from %s.\n\n -- %s  %s\n' 
     "$package" "$version" "$(git rev-parse --short HEAD 2>/dev/null || echo 'a source tree')" \
     "$maintainer" "$(date -R -d "@$SOURCE_DATE_EPOCH")" \
     | gzip -9n > "$root/usr/share/doc/$package/changelog.Debian.gz"
+printf '%s (%s) unstable; urgency=medium\n\n  * Built from %s.\n\n -- %s  %s\n' \
+    "$files_package" "$version" "$(git rev-parse --short HEAD 2>/dev/null || echo 'a source tree')" \
+    "$maintainer" "$(date -R -d "@$SOURCE_DATE_EPOCH")" \
+    | gzip -9n > "$files_root/usr/share/doc/$files_package/changelog.Debian.gz"
 
 # Debug symbols: keep them, by build ID, for the -dbgsym package, then strip
 # the binary the way dh_strip does and point it at its debug file.
@@ -184,9 +196,10 @@ printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "$package" "$package" > 
 abs_bin=$(realpath "$bin")
 abs_helper=$(realpath "$root/usr/bin/tileception-clip-persist")
 abs_updates_helper=$(realpath "$root/usr/libexec/tileception-updates-helper")
-abs_files=$(realpath "$root/usr/bin/tileception-files")
-shlibs=$(cd "$shlibs_dir" && dpkg-shlibdeps -O "$abs_bin" "$abs_helper" "$abs_updates_helper" "$abs_files" \
+shlibs=$(cd "$shlibs_dir" && dpkg-shlibdeps -O "$abs_bin" "$abs_helper" "$abs_updates_helper" \
     | sed -n 's/^shlibs:Depends=//p')
+abs_files=$(realpath "$files_root/usr/bin/tileception-files")
+files_shlibs=$(cd "$shlibs_dir" && dpkg-shlibdeps -O "$abs_files" | sed -n 's/^shlibs:Depends=//p')
 
 # Companion programs, from deps/debian.txt: Xwayland is required, the rest of
 # the runtime group is recommended (apt installs it by default) and the
@@ -201,7 +214,13 @@ group() {
 recommends=$(group runtime | grep -vx -e xwayland -e dbus-daemon | paste -sd, - | sed 's/,/, /g')
 # The repository's key and source (build-keyring-deb.sh), so key changes reach
 # installs from the apt repository; a .deb installed by hand goes without.
-recommends="tileception-archive-keyring, $recommends"
+# File actions come along unless they are not wanted; the two are built
+# together and talk to each other, so only the same version will do.
+recommends="tileception-archive-keyring, $files_package (= $version), $recommends"
+# What the file actions run: all of it optional, each action saying what it
+# misses. curl sends to LocalSend devices and openssl makes the certificate
+# for it, which is little to ask for by default.
+files_suggests=$(group files | grep -vx -e openssl | paste -sd, - | sed 's/,/, /g')
 suggests=$(group optional | paste -sd, - | sed 's/,/, /g')
 # For the login screen, `tileception --greeter`.
 suggests="greetd, $suggests"
@@ -217,6 +236,7 @@ Installed-Size: $(installed_size "$root")
 Depends: $shlibs, xwayland
 Recommends: $recommends
 Suggests: $suggests
+Breaks: $files_package (<< $version)
 Section: x11
 Priority: optional
 Homepage: https://github.com/robinvandernoord/tileception
@@ -271,6 +291,32 @@ fi
 EOF
 chmod 755 "$root/DEBIAN/postinst" "$root/DEBIAN/postrm" "$root/DEBIAN/prerm"
 
+cat > "$files_root/DEBIAN/control" <<EOF
+Package: $files_package
+Source: $package
+Version: $version
+Architecture: $arch
+Maintainer: $maintainer
+Installed-Size: $(installed_size "$files_root")
+Depends: $files_shlibs
+Recommends: curl, openssl
+Suggests: $files_suggests
+Breaks: $package (<< $version)
+Section: utils
+Priority: optional
+Homepage: https://github.com/robinvandernoord/tileception
+Description: file conversions, tools and LocalSend transfers for Tileception
+ Converts pictures, documents, video, audio and archives, edits and
+ combines them, and sends to and receives from nearby devices that run
+ LocalSend. Tileception starts it for the actions offered while files are
+ dragged; from a shell, a script or a file manager's menu it works by
+ itself, on any desktop.
+ .
+ The work is done by programs such as FFmpeg, ImageMagick, LibreOffice,
+ Pandoc, Poppler and qpdf, which this package suggests: an action lists
+ what it needs when that is not installed.
+EOF
+
 cat > "$dbg/DEBIAN/control" <<EOF
 Package: $package-dbgsym
 Source: $package
@@ -287,7 +333,7 @@ Description: debug symbols for $package
 EOF
 
 # Checksums of everything but the conffiles, which dpkg tracks itself.
-for dir in "$root" "$dbg"; do
+for dir in "$root" "$dbg" "$files_root"; do
     (cd "$dir" && find . \( -path ./DEBIAN -o -path ./etc \) -prune -o -type f -print | sed 's|^\./||' | sort \
         | xargs -r md5sum > DEBIAN/md5sums)
 done
@@ -295,6 +341,9 @@ done
 deb="$out/${package}_${version}_$arch.deb"
 dbg_deb="$out/${package}-dbgsym_${version}_$arch.deb"
 dpkg-deb --root-owner-group -Zxz --build "$root" "$deb"
+files_deb="$out/${files_package}_${version}_$arch.deb"
 dpkg-deb --root-owner-group -Zxz --build "$dbg" "$dbg_deb"
+dpkg-deb --root-owner-group -Zxz --build "$files_root" "$files_deb"
 echo "Built $deb"
 echo "Built $dbg_deb"
+echo "Built $files_deb"
