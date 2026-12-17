@@ -89,6 +89,12 @@ same repository again is allowed.
 | `plugins update [id]`     | Updates one plugin, or all of them                                     |
 | `plugins remove [id]`     | Removes a plugin                                                       |
 
+**Settings > Plugins** lists every plugin Tileception found, bundled or
+installed, with a switch that writes `[plugins.<id>] enabled` to
+`config.toml` at once, and a **Settings** button for a plugin that is on and
+has a [page of its own](#settings-page). A plugin's page shows only while it
+is on, so that is where a plugin is switched on first.
+
 `[id]` can be the start of a plugin ID; the launcher lists the installed
 plugins that match. The same works from a shell or a key binding:
 
@@ -648,7 +654,7 @@ the keyboard.
 ### Settings page
 
 The `tileception://settings` resource is the plugin's page in Settings. It
-is listed in Settings' sidebar after Tileception's own pages, in the panel's
+is listed, while the plugin is on, in Settings' sidebar after Tileception's own pages, in the panel's
 order, with the block's `icon` and `title`; the `summary` is the line under
 the page's title. `tileception msg plugins configure <id>` and a `settings`
 action with the page's title or the plugin's ID open it. The page is a

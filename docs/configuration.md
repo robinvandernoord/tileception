@@ -458,8 +458,9 @@ Type `plugins add owner/repo` in the launcher to install a plugin from GitHub.
 field and writing your own. Only install plugins you trust, as with autostart
 commands.
 
-A plugin with settings of its own lists a page in Settings' sidebar, after
-Tileception's pages. What you set there goes to the plugin when you press
+**Settings > Plugins** switches each plugin on and off, writing its
+`enabled`. A plugin with settings of its own lists a page in Settings'
+sidebar, after Tileception's pages, while it is on. What you set there goes to the plugin when you press
 its buttons, not to `config.toml`: the plugin keeps it, and Apply and Discard
 leave it alone.
 

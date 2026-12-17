@@ -25,9 +25,12 @@ pub(crate) const IDS: &[&str] = &["home", "folders", "timers", "bluetooth"];
 /// What the bundled manifests depend on in the config.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Options {
-    /// The smart home, when `[home]` is enabled: its device file, when not
-    /// the default one.
-    pub home: Option<Option<String>>,
+    /// `[home] enabled`: the smart home starts switched on. Without it the
+    /// plugin is listed switched off, for `[plugins.home] enabled` or
+    /// Settings to switch on.
+    pub home: bool,
+    /// The smart home's device file, when not the default one.
+    pub home_devices: Option<String>,
     /// `[bluetooth] reconnect = false`.
     pub bluetooth_no_reconnect: bool,
     /// Timers are not kept in the state folder: nested and headless
@@ -48,13 +51,14 @@ pub fn manifests(options: &Options) -> Result<Vec<(String, PluginConfig)>, Strin
         )
     };
     let mut manifests = Vec::new();
-    if let Some(devices) = &options.home {
-        let extra = devices.iter().flat_map(|path| ["--devices".to_string(), path.clone()]).collect();
-        let (plugin_id, mut config) = manifest("home", extra);
-        config.bar = Some(crate::plugins::BarOptions::default());
-        config.lock = Some(crate::plugins::LockOptions::default());
-        manifests.push((plugin_id, config));
+    let extra = options.home_devices.iter().flat_map(|path| ["--devices".to_string(), path.clone()]).collect();
+    let (plugin_id, mut config) = manifest("home", extra);
+    config.bar = Some(crate::plugins::BarOptions::default());
+    config.lock = Some(crate::plugins::LockOptions::default());
+    if !options.home {
+        config.enabled = Some(false);
     }
+    manifests.push((plugin_id, config));
     manifests.push(manifest("folders", Vec::new()));
     let unsaved = options.timers_unsaved.then(|| "--no-save".to_string());
     manifests.push(manifest("timers", unsaved.into_iter().collect()));
@@ -339,6 +343,9 @@ mod tests {
     #[test]
     fn manifests_start_this_binary() {
         let without_home = manifests(&Options::default()).unwrap();
+        // The smart home is there, switched off.
+        assert_eq!((without_home[0].0.as_str(), without_home[0].1.enabled), ("home", Some(false)));
+        let without_home = &without_home[1..];
         let (plugin_id, config) = &without_home[0];
         assert_eq!(plugin_id, "folders");
         assert_eq!(config.args.as_deref(), Some(&["plugin".to_string(), "folders".to_string()][..]));
@@ -349,7 +356,8 @@ mod tests {
         );
         assert_eq!(without_home[1].1.args.as_deref(), Some(&["plugin", "timers"].map(String::from)[..]));
         let with_home = manifests(&Options {
-            home: Some(Some("/tmp/devices.json".into())),
+            home: true,
+            home_devices: Some("/tmp/devices.json".into()),
             bluetooth_no_reconnect: true,
             timers_unsaved: true,
         })
@@ -359,7 +367,7 @@ mod tests {
             with_home.last().unwrap().1.args.as_deref(),
             Some(&["plugin", "bluetooth", "--no-reconnect"].map(String::from)[..])
         );
-        assert_eq!(with_home[0].0, "home");
+        assert_eq!((with_home[0].0.as_str(), with_home[0].1.enabled), ("home", None));
         assert_eq!(
             with_home[0].1.args.as_deref(),
             Some(&["plugin", "home", "--devices", "/tmp/devices.json"].map(String::from)[..])

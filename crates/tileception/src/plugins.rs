@@ -624,6 +624,16 @@ pub const LOCK: &str = "tileception://lock";
 /// The resource holding a plugin's page in Settings.
 pub const SETTINGS: &str = "tileception://settings";
 
+/// A plugin as Settings lists it to switch on and off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub plugin: String,
+    /// Not switched off by `enabled = false`.
+    pub enabled: bool,
+    /// One of the plugins inside Tileception.
+    pub bundled: bool,
+}
+
 /// What [`Host::handle`] changed.
 #[derive(Debug, Default)]
 pub struct Changed {
@@ -798,6 +808,8 @@ pub struct Host {
     dormant: Vec<(String, bool)>,
     /// The order the user chose for the panel and the bar, by plugin.
     arrangement: Vec<String>,
+    /// Every plugin found, on or off, for switching them in Settings.
+    listed: Vec<Listed>,
     infos: BTreeMap<String, Result<Described, String>>,
     /// Diagnostics from reading manifests and config.
     found: Vec<String>,
@@ -837,6 +849,7 @@ impl Host {
             epoch: 0,
             order: Vec::new(),
             dormant: Vec::new(),
+            listed: Vec::new(),
             arrangement: crate::panel::order::load(),
             infos: BTreeMap::new(),
             found: Vec::new(),
@@ -891,6 +904,7 @@ impl Host {
         self.retired.retain(|thread| !thread.is_finished());
         self.order.clear();
         self.dormant.clear();
+        self.listed.clear();
         self.infos.clear();
         self.found.clear();
         self.routes.clear();
@@ -1115,6 +1129,11 @@ impl Host {
             .collect()
     }
 
+    /// Every plugin found, on or off, in priority order.
+    pub fn listed(&self) -> &[Listed] {
+        &self.listed
+    }
+
     /// Installed plugins that could put items on the dashboard but are
     /// switched off there, and whether each is on otherwise.
     pub fn dashboard_dormant(&self) -> &[(String, bool)] {
@@ -1212,6 +1231,13 @@ impl Host {
             Event::Discovered { epoch, plugins, diagnostics } if epoch == self.epoch => {
                 self.found = diagnostics;
                 for (plugin_id, config) in plugins {
+                    if config.command.is_some() {
+                        self.listed.push(Listed {
+                            plugin: plugin_id.clone(),
+                            enabled: config.enabled != Some(false),
+                            bundled: crate::bundled::is_bundled(&plugin_id, &config),
+                        });
+                    }
                     if config.dashboard.is_some() && (config.enabled == Some(false) || !config.on_dashboard()) {
                         self.dormant.push((plugin_id.clone(), config.enabled != Some(false)));
                     }
@@ -1621,7 +1647,8 @@ impl Tileception {
         let mut settings = Settings::new(&self.config.file.plugins, &self.config.file.launcher);
         let home = &self.config.file.home;
         settings.bundled = crate::bundled::Options {
-            home: home.enabled.then(|| home.devices.clone()),
+            home: home.enabled,
+            home_devices: home.devices.clone(),
             bluetooth_no_reconnect: !self.config.file.bluetooth.reconnect,
             timers_unsaved: self.nested || self.headless.is_some(),
         };
@@ -3060,7 +3087,7 @@ mod tests {
         assert!(settings.plugins["shown"].on_lock_screen());
         // The bundled home manifest has the block; the config switches it off
         // and keeps the rest of the manifest.
-        let options = crate::bundled::Options { home: Some(None), ..crate::bundled::Options::default() };
+        let options = crate::bundled::Options { home: true, ..crate::bundled::Options::default() };
         let mut home = crate::bundled::manifests(&options)
             .unwrap()
             .into_iter()
@@ -3068,7 +3095,10 @@ mod tests {
             .unwrap();
         assert!(home.on_lock_screen() && home.in_bar());
         let manifests = crate::bundled::manifests(&crate::bundled::Options::default()).unwrap();
-        assert!(manifests.iter().all(|(_, config)| !config.on_lock_screen()), "only home");
+        assert!(
+            manifests.iter().all(|(plugin_id, config)| !config.on_lock_screen() || plugin_id == "home"),
+            "only home"
+        );
         overlay(&mut home, settings.plugins["home"].clone());
         assert!(!home.on_lock_screen() && home.in_bar());
         assert!(home.command.is_some());

@@ -20,6 +20,7 @@ mod network_page;
 mod notifications_page;
 mod overview;
 mod plugin_page;
+mod plugins_page;
 mod refresh;
 pub(crate) mod sections;
 
@@ -138,6 +139,12 @@ const CATEGORIES: &[Category] = &[
         summary: "Sound settings & mode end times",
         description: "Switch notification modes in the notification panel.",
         icon: glyph::BELL,
+    },
+    Category {
+        title: plugins_page::TITLE,
+        summary: "Switch plugins on and off",
+        description: "Switch plugins on and off. Changes apply immediately.",
+        icon: glyph::PLUG,
     },
 ];
 
@@ -669,6 +676,10 @@ enum Hit {
     SoundPreview(crate::sound::Family, crate::sound::Clip),
     /// A control on a plugin's page, by its place on the page.
     Plugin(usize),
+    /// Plugins: a plugin's switch, and the button to its own page, by its
+    /// place in the list.
+    PluginOn(usize),
+    PluginOpen(usize),
 }
 
 #[derive(Default)]
@@ -747,6 +758,8 @@ pub struct Settings {
     sound_preview: Option<(crate::sound::Family, crate::sound::Clip, std::time::Instant)>,
     /// A plugin's page: what was typed and what the plugin answered.
     plugin_page: plugin_page::Page,
+    /// Plugins: where each installed plugin came from, by id.
+    plugin_sources: std::collections::HashMap<String, String>,
 }
 
 fn values(file: &ConfigFile) -> Result<Vec<Option<toml::Value>>, String> {
@@ -938,6 +951,8 @@ struct Frame {
     sounds: Option<notifications_page::SoundsFrame>,
     /// A plugin's page.
     plugin: Option<plugin_page::PluginFrame>,
+    /// The Plugins page's list.
+    plugins_list: Option<plugins_page::PluginsFrame>,
     /// The battery colour thresholds, under their row on Power & battery.
     levels: Vec<(Rect, usize)>,
     max_scroll: f64,
@@ -1667,6 +1682,7 @@ impl Tileception {
             apps: None,
             network: None,
             plugin: None,
+            plugins_list: None,
             levels: Vec::new(),
             max_scroll: 0.,
         };
@@ -1704,7 +1720,9 @@ impl Tileception {
             // Default apps and plugins' pages are not config.toml settings:
             // nothing to restore.
             if self.settings.query.is_empty()
-                && self.settings.page.is_some_and(|page| page < CATEGORIES.len() && page != apps_page())
+                && self.settings.page.is_some_and(|page| {
+                    page < CATEGORIES.len() && page != apps_page() && page != plugins_page::plugins_page()
+                })
             {
                 frame.hits.push((Rect::new(content.right() - 132., content.y + 4., 132., 30.), Hit::ResetSection));
             }
@@ -1777,6 +1795,11 @@ impl Tileception {
                 offset += gap + sounds.height + 20.;
                 frame.sounds = Some(sounds);
             }
+            if self.settings.page == Some(plugins_page::plugins_page()) && self.settings.query.is_empty() {
+                let list = self.settings_plugins_layout(content.x, offset, row_width);
+                offset += list.height + 20.;
+                frame.plugins_list = Some(list);
+            }
             if self.settings.page.is_some_and(|page| page >= CATEGORIES.len())
                 && let Some(plugin) = self.settings_plugin_layout(content.x, offset, row_width)
             {
@@ -1803,6 +1826,9 @@ impl Tileception {
             }
             if let Some(plugin) = &mut frame.plugin {
                 plugin.shift(shift);
+            }
+            if let Some(list) = &mut frame.plugins_list {
+                list.shift(shift);
             }
             let area = viewport(&frame);
             if let Some(top) = advanced_at {
@@ -1877,6 +1903,14 @@ impl Tileception {
             }
             if let Some(network) = &frame.network {
                 let hits: Vec<_> = network
+                    .hits()
+                    .into_iter()
+                    .filter(|(rect, _)| rect.y >= area.y && rect.bottom() <= area.bottom())
+                    .collect();
+                frame.hits.extend(hits);
+            }
+            if let Some(list) = &frame.plugins_list {
+                let hits: Vec<_> = list
                     .hits()
                     .into_iter()
                     .filter(|(rect, _)| rect.y >= area.y && rect.bottom() <= area.bottom())
@@ -2185,6 +2219,7 @@ impl Tileception {
             | Hit::NetJoin
             | Hit::NetEditor => self.settings_network_activate(hit),
             Hit::Plugin(index) => self.settings_plugin_activate(index),
+            Hit::PluginOn(_) | Hit::PluginOpen(_) => self.settings_plugins_activate(hit),
             Hit::HomeReadings(row, choice) => match self.settings_home_choose_readings(row, choice) {
                 Ok(message) => {
                     self.settings.message = message;
@@ -2753,6 +2788,9 @@ impl Tileception {
             if let Some(plugin) = &frame.plugin {
                 self.settings_draw_plugin_page(painter, plugin, pointer);
             }
+            if let Some(list) = &frame.plugins_list {
+                self.settings_draw_plugins_page(painter, list, pointer);
+            }
         });
         for (rect, hit) in &frame.hits {
             let focused = state.focus == Some(*hit);
@@ -2963,6 +3001,8 @@ impl Tileception {
                         | Hit::ResetSection
                         | Hit::SoundPreview(..)
                         | Hit::Plugin(_)
+                        | Hit::PluginOn(_)
+                        | Hit::PluginOpen(_)
                 )
             {
                 painter
@@ -3021,6 +3061,7 @@ impl Tileception {
             && frame.apps.is_none()
             && frame.network.is_none()
             && frame.plugin.is_none()
+            && frame.plugins_list.is_none()
         {
             painter.text(
                 "Try a word such as accent, gap, bar or battery.",
