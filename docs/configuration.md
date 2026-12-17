@@ -939,15 +939,16 @@ out. Fetch the keys once with a free project on the
 your app account's data center, and link your app account under **Devices**,
 **Link App Account**.
 
-**Settings > Smart home** walks through this in three steps, with a how-to and
-fixes for the usual problems. Enter the project's Access ID and Access Secret,
-choose its data center and import: your devices are saved with their homes,
-rooms and local keys to `~/.config/tileception/home-devices.json`, readable by
-you only, and `[home] enabled` is switched on. After that the page lists the
+The smart home is a plugin, off until you switch **Home** on in **Settings >
+Plugins**. Its page, **Settings > Smart home**, then walks through this in
+steps, with a how-to and fixes for the usual problems. Enter the project's
+Access ID and Access Secret, choose its data center and press **Connect**:
+your devices are saved with their homes, rooms and local keys to
+`~/.config/tileception/home-devices.json`, readable by you only, and the page's
+status line says how far the import got. After that the page lists the
 devices and whether they answer. **Refresh devices** fetches the list again,
-for example after adding a light in the app; with a saved Access Secret it needs
-no typing. The **Smart home in the panel** switch turns `[home] enabled` on
-and off.
+for example after adding a light in the app; with a saved Access Secret it
+needs no typing.
 
 Two uses of the cloud keep the Access Secret in the device file, and the import
 asks about each:
@@ -958,8 +959,8 @@ asks about each:
   again in the background when the compositor starts. Cached devices remain
   usable during the refresh and if a request fails.
 
-With the secret saved, the **Cloud sensors** and **Startup refresh** buttons on
-the page switch either use on or off without importing again.
+With the secret saved, the switches under **Cloud** on the page turn either use
+on or off without importing again.
 
 The same import runs in a terminal:
 
@@ -972,15 +973,16 @@ It asks for the Access ID, data center and Access Secret. `--client-id`,
 `--cloud-sensors`/`--no-cloud-sensors` and
 `--startup-refresh`/`--no-startup-refresh` choose the cloud uses without
 asking. Existing imports with saved credentials keep both uses on. Then switch
-it on:
+it on in **Settings > Plugins**, or:
 
 ```toml
-[home]
+[plugins.home]
 enabled = true
 ```
 
-`tileception msg home enable` writes `enabled = true`. This starts the bundled
-`home` plugin, which shows the panel block, `home` in the launcher and a bar
+`tileception msg home enable` writes that, and `disable` switches it off the
+same way. The older `[home] enabled = true` still switches it on. This starts
+the bundled `home` plugin, which shows the panel block, `home` in the launcher and a bar
 chip while something is on. It connects again when the device file changes, so
 a new import needs no restart.
 

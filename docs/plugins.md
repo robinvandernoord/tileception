@@ -22,8 +22,10 @@ These plugins ship inside the `tileception` binary and need no installation:
 
 - `home`: the [smart home](configuration.md#smart-home) block, `home` in the
   launcher, its bar chip, the indoor temperature on the [lock
-  screen](#lock-screen) and tools for the Wizard's agent. It runs while
-  `[home] enabled = true`.
+  screen](#lock-screen), tools for the Wizard's agent and its [page in
+  Settings](#settings-page). It is off until switched on in **Settings >
+  Plugins** (`[plugins.home] enabled = true`); `[home] enabled = true`
+  still switches it on too.
 - `folders`: `z` in the launcher, for often visited folders.
 - `timers`: `timer` in the launcher, with a card under the launcher for each
   timer. The launcher also hands sentences such as "set a timer for 10

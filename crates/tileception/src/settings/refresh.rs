@@ -296,7 +296,6 @@ impl Tileception {
         kept.extend(self.settings_editors_refreshed());
         kept.sort_unstable();
         kept.dedup();
-        self.settings.home_cloud_labels = [self.settings_home_cloud_label(true), self.settings_home_cloud_label(false)];
         // Apply checks the draft, which now follows the file.
         let problems = crate::config::Config::parse_lenient(&self.settings.document_draft)
             .map(|(_, problems)| problems)

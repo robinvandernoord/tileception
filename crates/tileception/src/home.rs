@@ -13,10 +13,10 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use tileception_home::{Change, HomeService, Kind, Options, Reach, store};
 
-use crate::{Tileception, bundled::home::DEVICES};
+use crate::Tileception;
 
 /// The bundled plugin's id.
 const PLUGIN: &str = "home";
@@ -31,115 +31,20 @@ pub struct HomeConfig {
     pub devices: Option<String>,
 }
 
-impl HomeConfig {
-    pub(crate) fn path(&self) -> Option<PathBuf> {
-        match &self.devices {
-            Some(path) => Some(crate::wallpaper::expand_home(path)),
-            None => store::default_path(),
-        }
-    }
-}
-
-/// A device as Settings lists it.
-pub(crate) struct Live {
-    pub name: String,
-    pub place: String,
-    pub status: String,
-    pub answering: bool,
-}
-
 impl Tileception {
-    /// The home plugin's device list, as last read.
-    fn home_resource(&self) -> Option<&Value> {
-        self.plugins
-            .as_ref()
-            .filter(|plugins| plugins.running(PLUGIN))
-            .and_then(|plugins| plugins.resource(PLUGIN, DEVICES))
-    }
-
-    /// Puts the addresses the running connection heard into a device file.
-    pub(crate) fn settings_home_update_addresses(&self, file: &mut store::DeviceFile) {
-        let Some(discovered) = self.home_resource().and_then(|resource| resource["discovered"].as_array()) else {
-            return;
-        };
-        for heard in discovered {
-            let Some(device) = file.devices.iter_mut().find(|device| heard["device_id"] == device.device_id.as_str())
-            else {
-                continue;
-            };
-            if let Some(host) = heard["host"].as_str() {
-                device.host = Some(host.into());
-            }
-            if let Some(version) = heard["version"].as_str() {
-                device.version = Some(version.into());
-            }
-        }
-    }
-
-    pub(crate) fn settings_home_status(&self) -> String {
-        let Some(resource) = self.home_resource() else { return "Disconnected".into() };
-        if let Some(problem) = resource["problem"].as_str() {
-            problem.into()
-        } else if resource["connected"] == true {
-            format!("Connected: {} devices", resource["devices"].as_array().map_or(0, Vec::len))
-        } else {
-            "Disconnected".into()
-        }
-    }
-
-    pub(crate) fn settings_home_cloud_label(&self, sensors: bool) -> String {
-        let enabled = self
-            .config
-            .file
-            .home
-            .path()
-            .and_then(|path| store::load(&path).ok())
-            .and_then(|file| file.cloud)
-            .is_some_and(|cloud| if sensors { cloud.poll_sensors } else { cloud.startup_refresh });
-        format!("{}: {}", if sensors { "Cloud sensors" } else { "Startup refresh" }, if enabled { "on" } else { "off" })
-    }
-
-    /// Switches polling cloud sensors or the startup refresh; the plugin
-    /// sees the file change and connects again.
-    pub(crate) fn settings_home_cloud(&mut self, sensors: bool) -> Result<(), String> {
-        let path = self.config.file.home.path().ok_or("No config directory")?;
-        switch_cloud_use(&path, sensors).map(|_| ())
-    }
-
-    pub(crate) fn settings_home_connected(&self) -> bool {
-        self.home_resource().is_some_and(|resource| resource["connected"] == true)
-    }
-
-    /// The devices as the running connection sees them.
-    pub(crate) fn settings_home_live(&self) -> Vec<Live> {
-        let Some(devices) = self.home_resource().and_then(|resource| resource["devices"].as_array()) else {
-            return Vec::new();
-        };
-        devices
-            .iter()
-            .map(|device| Live {
-                name: device["name"].as_str().unwrap_or_default().into(),
-                place: device["place"].as_str().unwrap_or_default().into(),
-                status: device["status"].as_str().unwrap_or_default().into(),
-                answering: device["answering"] == true,
-            })
-            .collect()
-    }
-
     /// `tileception msg home ...`: folding, the view and the selection are
     /// the panel's; what reaches devices goes to the plugin, which answers
     /// later.
     pub fn home_command(&mut self, command: HomeCommand, text: &str) -> Result<String, String> {
         if let HomeCommand::Enable(wanted) = command {
-            let value = if wanted { "true" } else { "false" };
             let path = crate::config::path();
-            crate::config_edit::set_value(&path, "home.enabled", value)
-                .map_err(|err| format!("could not set home.enabled in {}: {err}", path.display()))?;
+            crate::config_edit::set_plugin_enabled(&path, PLUGIN, wanted)
+                .map_err(|err| format!("could not switch the smart home in {}: {err}", path.display()))?;
             // The config watcher reloads the file and applies the change.
-            return Ok(format!("home.enabled = {value} in {}", path.display()));
+            return Ok(format!("[plugins.home] enabled = {wanted} in {}", path.display()));
         }
-        if !self.config.file.home.enabled {
-            return Err("the smart home is switched off: set enabled = true under [home], \
+        if !self.plugins.as_ref().is_some_and(|plugins| plugins.running(PLUGIN)) {
+            return Err("the smart home is switched off: switch it on in Settings > Plugins, \
                  or run `tileception msg home enable`"
                 .into());
         }
@@ -173,7 +78,7 @@ pub enum HomeCommand {
     /// `true` for one list, `false` for rooms.
     View(bool),
     AllOff,
-    /// Writes `enabled` under `[home]` in config.toml.
+    /// Switches the plugin on or off: `[plugins.home] enabled`.
     Enable(bool),
 }
 
