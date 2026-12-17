@@ -11,6 +11,7 @@ use crate::{
     catalog::{self, ActionProvider, Effect, Family, Selection, Status},
     jobs::{Caps, Job, Naming, Recipe, Secret},
     local_send::Peer,
+    media::{Cut, Span},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +31,9 @@ pub struct Request {
     /// A PDF's password, or the PIN a device asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<Secret>,
+    /// The part "tools:trim", "tools:bleep" and "tools:silence" work on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<Span>,
 }
 
 /// The actions whose job needs more than the files, which the catalog
@@ -61,6 +65,18 @@ impl Job {
         Job { action: action.into(), recipe, naming: Naming::Copy(word, None), inputs, label }
     }
 
+    /// A copy of a clip or a recording with only `span` in it, or with the
+    /// sound of `span` covered by a tone or silence.
+    pub fn cut(input: PathBuf, cut: Cut, span: Span, label: String) -> Job {
+        let (key, recipe, word) = match cut {
+            Cut::Trim => ("trim", Recipe::Trim(span), "trimmed"),
+            Cut::Bleep => ("bleep", Recipe::Bleep { span, tone: true }, "bleeped"),
+            Cut::Silence => ("silence", Recipe::Bleep { span, tone: false }, "silenced"),
+        };
+        let action = format!("{}:{key}", Family::Tools.name());
+        Job { action, recipe, naming: Naming::Copy(word, None), inputs: vec![input], label }
+    }
+
     /// What to ask of the `tileception-files` program for this job.
     pub fn request(&self) -> Request {
         let (folder, peer, secret) = match &self.recipe {
@@ -69,6 +85,10 @@ impl Job {
             Recipe::PdfProtect(secret) | Recipe::PdfUnlock(secret) => (None, None, Some(secret.clone())),
             _ => (None, None, None),
         };
+        let span = match &self.recipe {
+            Recipe::Trim(span) | Recipe::Bleep { span, .. } => Some(*span),
+            _ => None,
+        };
         Request {
             action: self.action.clone(),
             label: self.label.clone(),
@@ -76,6 +96,7 @@ impl Job {
             folder,
             peer,
             secret,
+            span,
         }
     }
 }
@@ -83,7 +104,15 @@ impl Job {
 impl Request {
     /// A request for an action on files, with nothing asked first.
     pub fn plain(action: &str, inputs: Vec<PathBuf>) -> Request {
-        Request { action: action.into(), label: String::new(), inputs, folder: None, peer: None, secret: None }
+        Request {
+            action: action.into(),
+            label: String::new(),
+            inputs,
+            folder: None,
+            peer: None,
+            secret: None,
+            span: None,
+        }
     }
 
     /// The job this asks for, on a machine with these helper programs.
@@ -127,6 +156,19 @@ impl Request {
                 }
                 match catalog::LocalProvider.run(&selection, entry) {
                     Effect::Run(job) => Ok(job),
+                    Effect::PickRange { file, cut, label: name } => {
+                        let span = self.span.ok_or_else(|| {
+                            format!(
+                                "{} needs the part: --start and --end, such as --start 0:05 --end 0:12",
+                                entry.label
+                            )
+                        })?;
+                        let job = Job::cut(file, cut, span, label(&name));
+                        match job.recipe.missing(&job.inputs, job.naming, caps) {
+                            Some(why) => Err(why),
+                            None => Ok(job),
+                        }
+                    }
                     _ => Err(format!("{} is done by the desktop itself, not by this program", entry.label)),
                 }
             }
@@ -157,6 +199,17 @@ mod tests {
         assert_eq!(locked.request().job(&caps).unwrap(), locked);
         assert!(serde_json::to_string(&locked.request()).unwrap().contains(r#""secret":"pw""#));
         assert!(!format!("{:?}", locked.request()).contains("pw"));
+        let clip = PathBuf::from("/v/clip.mp4");
+        let trimmed = Job::cut(clip.clone(), Cut::Trim, Span { start: 5000, end: 12_000 }, "Trim".into());
+        assert_eq!(trimmed.action, "tools:trim");
+        let written = serde_json::to_string(&trimmed.request()).unwrap();
+        assert!(written.contains(r#""span":{"start":5000,"end":12000}"#), "{written}");
+        let read: Request = serde_json::from_str(&written).unwrap();
+        assert_eq!(read.job(&caps).unwrap(), trimmed);
+        let song = PathBuf::from("/a/song.mp3");
+        let bleeped = Job::cut(song, Cut::Bleep, Span { start: 1000, end: 2000 }, "Bleep a part".into());
+        assert_eq!(bleeped.naming.name(&bleeped.inputs[0]), "song bleeped.mp3");
+        assert_eq!(bleeped.request().job(&caps).unwrap(), bleeped);
     }
 
     #[test]
@@ -168,6 +221,12 @@ mod tests {
         assert!(refused("convert:webp", &Caps::nothing()).contains("ImageMagick"));
         assert!(refused("tools:crop", &Caps::everything()).contains("done by the desktop"));
         assert!(refused("actions:move", &Caps::everything()).contains("folder"));
+        let clip = vec![PathBuf::from("/v/clip.mp4")];
+        let untimed = Request::plain("tools:trim", clip.clone()).job(&Caps::everything()).unwrap_err();
+        assert!(untimed.contains("--start"), "{untimed}");
+        let mut two = Request::plain("tools:trim", vec![clip[0].clone(), "/v/other.mp4".into()]);
+        two.span = Span::new(0, 1000);
+        assert!(two.job(&Caps::everything()).unwrap_err().contains("one file at a time"));
         assert!(Request::plain("convert:webp", Vec::new()).job(&Caps::everything()).is_err());
     }
 }

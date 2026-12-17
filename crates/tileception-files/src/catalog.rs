@@ -17,7 +17,10 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::jobs::{Caps, Job, Naming, Recipe, extension};
+use crate::{
+    jobs::{Caps, Job, Naming, Recipe, extension},
+    media::Cut,
+};
 
 /// The three groups of actions, in the order the wheel goes through them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +222,11 @@ impl Entry {
             Asks::Password { protect: true } => "Asks for a new password. The copy is saved beside the original",
             Asks::Password { protect: false } => "Asks for its password. The copy is saved beside the original",
             Asks::Device => "Looks for devices with LocalSend open, then asks which one",
+            Asks::Range(Cut::Trim) => "Opens a selector for the part to keep. The copy is saved beside the original",
+            Asks::Range(Cut::Bleep) => "Opens a selector for the part to bleep. The copy is saved beside the original",
+            Asks::Range(Cut::Silence) => {
+                "Opens a selector for the part to silence. The copy is saved beside the original"
+            }
         })
     }
 }
@@ -246,6 +254,9 @@ pub enum Effect {
     AskPassword { files: Vec<PathBuf>, protect: bool, label: String },
     /// Look for nearby devices and ask which one gets these files.
     Send { files: Vec<PathBuf> },
+    /// Ask which part of this clip or recording, then trim it to that
+    /// part or cover its sound (see `media.rs`).
+    PickRange { file: PathBuf, cut: Cut, label: String },
     /// Nothing at all: the action is not available.
     Nothing,
 }
@@ -312,6 +323,9 @@ impl ActionProvider for LocalProvider {
                 return Effect::AskPassword { files: selection.paths.clone(), protect, label: entry.label.clone() };
             }
             (Some(Asks::Device), _) => return Effect::Send { files: selection.paths.clone() },
+            (Some(Asks::Range(cut)), Some(file)) => {
+                return Effect::PickRange { file: file.clone(), cut, label: entry.label.clone() };
+            }
             _ => {}
         }
         if entry.family != Family::Actions {
@@ -369,12 +383,16 @@ enum Asks {
     Password { protect: bool },
     /// Which nearby device to send to, once they have been looked for.
     Device,
+    /// Which part of a clip or a recording, in the range selector.
+    Range(Cut),
 }
 
 /// The pictures the screenshot picker opens by itself.
 const EDITOR_OPENS: [&str; 3] = ["png", "jpg", "webp"];
 
 const NEEDS_EDITOR: &str = "Needs an editor, which is not built yet";
+/// The range selector works on one file.
+const ONE_AT_A_TIME: &str = "The selector takes one file at a time";
 const NOT_BUILT: &str = "Not built yet";
 
 struct Spec {
@@ -439,6 +457,17 @@ impl Spec {
             How::Ask(Asks::Device) => {
                 asks = Some(Asks::Device);
                 let status = if caps.has("curl") { Status::Ready } else { Status::Unavailable("Needs curl".into()) };
+                (status, None)
+            }
+            How::Ask(Asks::Range(cut)) => {
+                asks = Some(Asks::Range(cut));
+                let status = if several {
+                    Status::Unavailable(ONE_AT_A_TIME.into())
+                } else if !caps.has("ffmpeg") || !caps.has("ffprobe") {
+                    Status::Unavailable("Needs FFmpeg".into())
+                } else {
+                    Status::Ready
+                };
                 (status, None)
             }
             How::Make(recipe) => {
@@ -993,7 +1022,7 @@ fn tools(selection: &Selection) -> Vec<Spec> {
                     &["libx264", "aac"],
                 ),
             ),
-            tool("trim", "Trim", "Trim", icon::TRIM, Copy("trimmed", None), editor()),
+            tool("trim", "Trim", "Trim", icon::TRIM, Copy("trimmed", None), How::Ask(Asks::Range(Cut::Trim))),
             tool("crop", "Crop", "Crop", icon::CROP, Copy("cropped", None), editor()),
             tool(
                 "speed_double",
@@ -1082,7 +1111,7 @@ fn tools(selection: &Selection) -> Vec<Spec> {
                 Copy("compressed", Some("m4a")),
                 ffmpeg(&["-vn", "-c:a", "aac", "-b:a", "128k"], &["aac"]),
             ),
-            tool("trim", "Trim", "Trim", icon::TRIM, Copy("trimmed", None), editor()),
+            tool("trim", "Trim", "Trim", icon::TRIM, Copy("trimmed", None), How::Ask(Asks::Range(Cut::Trim))),
             tool(
                 "trim_silence",
                 "Trim silence at the ends",
@@ -1139,7 +1168,22 @@ fn tools(selection: &Selection) -> Vec<Spec> {
                     &["libx264", "aac"],
                 ),
             ),
-            tool("bleep", "Bleep parts", "Bleep", icon::MUTE, Copy("bleeped", None), editor()),
+            tool(
+                "bleep",
+                "Bleep a part",
+                "Bleep",
+                icon::MUTE,
+                Copy("bleeped", None),
+                How::Ask(Asks::Range(Cut::Bleep)),
+            ),
+            tool(
+                "silence",
+                "Silence a part",
+                "Silence",
+                icon::MUTE,
+                Copy("silenced", None),
+                How::Ask(Asks::Range(Cut::Silence)),
+            ),
         ],
         _ => Vec::new(),
     };
@@ -1360,6 +1404,25 @@ mod tests {
         let bare = LocalProvider::entries(&report, Family::Tools, &Caps::nothing());
         let unlock = bare.iter().find(|entry| entry.key == "unlock").unwrap();
         assert_eq!(unlock.status, Status::Unavailable("Needs qpdf".into()));
+        // Trimming and bleeping ask for the part in the range selector.
+        let clip = selection(&["/v/clip.mp4"]);
+        let trim = tool(&clip, "trim");
+        assert_eq!(trim.status, Status::Ready);
+        assert!(trim.asks_first().is_some_and(|first| first.contains("part to keep")));
+        let expected = Effect::PickRange { file: "/v/clip.mp4".into(), cut: Cut::Trim, label: "Trim".into() };
+        assert_eq!(LocalProvider.run(&clip, &trim), expected);
+        let song = selection(&["/a/song.mp3"]);
+        assert!(matches!(LocalProvider.run(&song, &tool(&song, "bleep")), Effect::PickRange { cut: Cut::Bleep, .. }));
+        assert!(matches!(
+            LocalProvider.run(&song, &tool(&song, "silence")),
+            Effect::PickRange { cut: Cut::Silence, .. }
+        ));
+        let two = selection(&["/v/one.mp4", "/v/two.mp4"]);
+        assert_eq!(tool(&two, "trim").status, Status::Unavailable(ONE_AT_A_TIME.into()));
+        assert_eq!(LocalProvider.run(&two, &tool(&two, "trim")), Effect::Nothing);
+        let bare = LocalProvider::entries(&clip, Family::Tools, &Caps::nothing());
+        let trim = bare.iter().find(|entry| entry.key == "trim").unwrap();
+        assert_eq!(trim.status, Status::Unavailable("Needs FFmpeg".into()));
     }
 
     /// Runs every entry that is ready on this machine against a small file

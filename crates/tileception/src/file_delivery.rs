@@ -232,6 +232,9 @@ impl Tileception {
                 self.open_password_prompt(crate::password::Prompt::new(purpose, &title, message, ""));
             }
             Effect::Send { files } => self.find_send_devices(files),
+            Effect::PickRange { .. } => {
+                tracing::info!("file actions: {label} needs the range selector, which is not built yet");
+            }
             Effect::Nothing => {
                 tracing::info!("file actions: {label} is not available; the drop was called off");
             }
