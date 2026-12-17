@@ -51,7 +51,7 @@ use smithay::{
 use tileception_core::WindowId;
 use tileception_handoff::{
     Area, Header, Message, Messenger, PeerId, PointerImage, Shown, VideoPart, changes, cut, pack, pack_pointer,
-    video::{self, codec::Codec},
+    video::{self, codec::Codec, detect::outside},
 };
 
 use crate::{
@@ -82,10 +82,10 @@ const LONG: Duration = Duration::from_millis(100);
 const MEASURED: u64 = 64 * 1024;
 /// Less than this is sent as tiles on any link.
 const SMALL: usize = 128 * 1024;
-/// Once video stands still on a slow link, its area is sent exactly in pieces
-/// of this many bytes before compression, so that new pictures overtake it,
-const PIECE: usize = 64 * 1024;
-/// with this many on their way at once.
+/// Approximate compressed bytes per piece of a lossless update after video
+/// stops moving on a slow link. Newer pictures can go out between pieces.
+const PIECE: usize = 32 * 1024;
+/// Maximum number of lossless update pieces awaiting acknowledgment before a timeout.
 const PIECES: u64 = 3;
 /// They start this long after video stands still. On a slow link, its next
 /// frame may only be late, and pieces would hold it up further.
@@ -400,7 +400,7 @@ impl<O: Outlet> Worker<O> {
             sender.want_key();
         }
         let now = self.started.elapsed();
-        let beside = sender.beside(&changed);
+        let beside = sender.beside(now, job.header.width, job.header.height, &changed);
         let hurry = self.takes_long(&job, &beside);
         let Some(sender) = self.video.as_mut() else { return true };
         if hurry {
@@ -414,15 +414,23 @@ impl<O: Outlet> Worker<O> {
             self.totals.video_frames.fetch_add(1, Ordering::Relaxed);
             if let Some(area) = playing {
                 self.shown.forget(area);
+                // Drop pending lossless tiles where video resumes. Send that
+                // area losslessly once it stops moving again. Keep the tiles
+                // outside the video area queued.
+                self.pieces = self.pieces.iter().flat_map(|piece| outside(*piece, area)).collect();
             }
-            // It moves again: sent exactly once it stands still again.
-            self.pieces.clear();
         }
         // The frame first: the last message of the tiles shows the picture.
         if !self.send_video(job.round, outgoing.video) {
             return false;
         }
-        let sent = self.send_tiles(&job, &outgoing.tiles);
+        let mut tiles = outgoing.tiles;
+        if self.totals.takes_long(pixels(&outgoing.exact) * 4) {
+            self.later(&outgoing.exact, &job.header);
+        } else {
+            tiles.extend(outgoing.exact);
+        }
+        let sent = self.send_tiles(&job, &tiles);
         // Kept only while video plays: its area is sent from it once still.
         // Not a capture of a window nobody watches any more.
         self.last = (playing.is_some() || !self.pieces.is_empty()).then_some(job);
@@ -454,6 +462,17 @@ impl<O: Outlet> Worker<O> {
         }
     }
 
+    /// Queues `areas` as lossless tiles to send in pieces between pictures.
+    fn later(&mut self, areas: &[Area], header: &Header) {
+        if self.pieces.is_empty() {
+            self.pieces_from = Instant::now() + SETTLE;
+        }
+        for area in areas {
+            self.pieces = self.pieces.iter().flat_map(|piece| outside(*piece, *area)).collect();
+            self.pieces.extend(cut(*area, header.width, header.height));
+        }
+    }
+
     /// Sends the next piece of what has to be exact, when few are on their way.
     /// False when the connection is gone.
     fn piece(&mut self) -> bool {
@@ -474,7 +493,10 @@ impl<O: Outlet> Worker<O> {
         while bytes < PIECE
             && let Some(tile) = self.pieces.pop_front()
         {
-            bytes += tile.width as usize * tile.height as usize * 4;
+            let Header { width, height, .. } = job.header;
+            let differs = self.shown.look(width, height, &job.pixels, &[tile]);
+            let messages = pack(&job.header, &job.pixels, &differs);
+            bytes += messages.iter().flat_map(|message| &message.tiles).map(|tile| tile.pixels.len()).sum::<usize>();
             areas.push(tile);
         }
         self.piece += 1;
@@ -503,8 +525,7 @@ impl<O: Outlet> Worker<O> {
         let sent = match (exact, &last) {
             (Some(area), Some(job)) => {
                 if self.totals.takes_long(pixels(&[area]) * 4) {
-                    self.pieces = cut(area, job.header.width, job.header.height).into();
-                    self.pieces_from = Instant::now() + SETTLE;
+                    self.later(&[area], &job.header);
                     true
                 } else {
                     self.send_tiles(job, &[area])
@@ -1295,6 +1316,36 @@ mod tests {
         assert!(worker.still());
         assert_eq!(worker.video.as_ref().and_then(video::Sender::playing), None);
         assert!(worker.last.is_none(), "a whole window kept for nothing");
+    }
+
+    #[test]
+    fn what_lies_beside_new_video_still_becomes_exact() {
+        let Some(codec) = tileception_handoff::video::codec::test_codec() else { return };
+        let recorder = Recorder::default();
+        let mut worker = make_worker(recorder.clone(), Arc::new(AtomicU64::new(0)), Some(codec));
+        // Simulate a slow link with a lossless update queued for the whole window.
+        worker.totals.rate.store(1000, Ordering::Relaxed);
+        worker.later(&[whole()], &job(0, 0).header);
+        let mut when = Duration::ZERO;
+        for step in 0..40 {
+            set_clock(&mut worker, when);
+            // Only `VIDEO` changes in each frame.
+            let mut job = job(0, step);
+            job.changed = vec![VIDEO];
+            assert!(worker.picture(job));
+            when += FRAME;
+        }
+        assert!(!video_parts(&recorder.take()).is_empty());
+        let waiting = |inside: bool| {
+            worker.pieces.iter().filter(move |piece| {
+                let column = piece.left >= VIDEO.left && piece.left < VIDEO.left + VIDEO.width;
+                let line = piece.top >= VIDEO.top && piece.top < VIDEO.top + VIDEO.height;
+                (column && line) == inside
+            })
+        };
+        assert_eq!(waiting(true).count(), 0, "video covers these");
+        let beside: usize = waiting(false).map(|piece| pixels(&[*piece])).sum();
+        assert_eq!(beside, pixels(&[whole()]) - pixels(&[VIDEO]));
     }
 
     #[test]

@@ -54,6 +54,9 @@ pub struct Outgoing {
     pub video: Vec<VideoPart>,
     /// What to send as tiles.
     pub tiles: Vec<Area>,
+    /// Areas that need lossless tiles because the video stopped or moved.
+    /// The sender can deliver these tiles between newer pictures.
+    pub exact: Vec<Area>,
 }
 
 /// Decides, picture by picture, what of a window goes as video.
@@ -67,6 +70,8 @@ pub struct Sender {
     /// Encoders that could not be made or failed: after a few, the window
     /// stays on tiles.
     failures: u32,
+    /// Previous video area that needs a lossless update after the caller moves video.
+    left: Option<Area>,
 }
 
 /// The rectangle around `areas`, with even edges as 4:2:0 needs: a pixel at an
@@ -92,6 +97,7 @@ impl Sender {
             planes: Planes::default(),
             key_wanted: false,
             failures: 0,
+            left: None,
         }
     }
 
@@ -100,17 +106,18 @@ impl Sender {
         self.detector.playing()
     }
 
-    /// Sends the part around `changed` as video from the next picture on, also
-    /// when it does not move steadily: on a slow link, a large change shows much
-    /// sooner that way, and exactly once it stands still. Video that plays
-    /// already grows to hold that part too. False when the part is too small or
-    /// see-through, or no video can be sent.
+    /// Starts sending the area around `changed` as video with the next picture,
+    /// even without steady motion. On slow links, this shows large changes
+    /// sooner. The sender sends lossless tiles once the area stops moving.
+    /// Existing video expands to include the new area or moves there if little
+    /// else is moving. Returns `false` if no change is needed, the area is too
+    /// small or has transparency, or video cannot be sent.
     pub fn begin(&mut self, when: Duration, width: u32, height: u32, pixels: &[u8], changed: &[Area]) -> bool {
         if self.detector.size() != (width, height) {
             self.detector = Detector::new(width, height);
             self.encoder = None;
         }
-        let playing = self.playing();
+        let playing = self.detector.carries(when, changed);
         let parts: Vec<Area> = changed.iter().copied().chain(playing).collect();
         let Some(area) = around(&parts) else { return false };
         let fits = area.width >= detect::SMALLEST.0
@@ -119,13 +126,16 @@ impl Sender {
         if !fits || playing == Some(area) || self.failures >= FAILURES || !colour::opaque(pixels, width, area) {
             return false;
         }
+        // Keep the old video area for a lossless update if video moves.
+        self.left = self.detector.inexact();
         self.detector.begin(area, when);
         true
     }
 
-    /// What of `changed` does not go as video now.
-    pub fn beside(&self, changed: &[Area]) -> Vec<Area> {
-        match self.playing() {
+    /// Returns the portions of `changed` outside the area that would remain video.
+    pub fn beside(&self, when: Duration, width: u32, height: u32, changed: &[Area]) -> Vec<Area> {
+        let carries = self.detector.carries(when, changed).filter(|_| self.detector.size() == (width, height));
+        match carries {
             Some(playing) => changed.iter().flat_map(|area| outside(*area, playing)).collect(),
             None => changed.to_vec(),
         }
@@ -138,6 +148,7 @@ impl Sender {
         self.detector = Detector::new(width, height);
         self.encoder = None;
         self.key_wanted = false;
+        self.left = None;
     }
 
     /// The receiver could not show a frame: the next is a key frame.
@@ -153,7 +164,7 @@ impl Sender {
             self.encoder = None;
         }
         if self.failures >= FAILURES {
-            return Outgoing { video: Vec::new(), tiles: changed.to_vec() };
+            return Outgoing { tiles: changed.to_vec(), ..Outgoing::default() };
         }
         let step = self.detector.step(when, changed);
         if step.ended {
@@ -190,14 +201,15 @@ impl Sender {
             },
             None => None,
         };
+        let exact: Vec<Area> = step.exact.into_iter().chain(self.left.take()).collect();
         match hole {
             Some(hole) => {
                 outgoing.tiles.extend(changed.iter().flat_map(|area| outside(*area, hole)));
-                outgoing.tiles.extend(step.exact.into_iter().flat_map(|area| outside(area, hole)));
+                outgoing.exact.extend(exact.into_iter().flat_map(|area| outside(area, hole)));
             }
             None => {
                 outgoing.tiles.extend_from_slice(changed);
-                outgoing.tiles.extend(step.exact);
+                outgoing.exact.extend(exact);
             }
         }
         outgoing
@@ -496,18 +508,29 @@ mod tests {
         let Some(codec) = codec() else { return };
         let mut sender = Sender::new(codec, 5);
         let pixels = picture(1);
-        assert_eq!(sender.beside(&[whole()]), vec![whole()]);
+        assert_eq!(sender.beside(Duration::ZERO, WIDTH, HEIGHT, &[whole()]), vec![whole()]);
         assert!(sender.begin(Duration::ZERO, WIDTH, HEIGHT, &pixels, &[VIDEO]));
         assert!(!sender.picture(Duration::ZERO, WIDTH, HEIGHT, &pixels, &[VIDEO]).video.is_empty());
-        assert!(sender.beside(&[VIDEO]).is_empty());
+        assert!(sender.beside(FRAME, WIDTH, HEIGHT, &[VIDEO]).is_empty());
         // All of it plays already.
         assert!(!sender.begin(FRAME, WIDTH, HEIGHT, &pixels, &[VIDEO]));
 
-        assert!(!sender.beside(&[whole()]).is_empty());
+        assert!(!sender.beside(FRAME, WIDTH, HEIGHT, &[whole()]).is_empty());
         assert!(sender.begin(FRAME, WIDTH, HEIGHT, &pixels, &[whole()]));
         let grown = sender.picture(FRAME, WIDTH, HEIGHT, &pixels, &[whole()]);
         assert_eq!(grown.video.first().map(|part| (part.area, part.start)), Some((whole(), true)));
         assert!(grown.tiles.is_empty());
+
+        // Only the smaller area keeps moving. It gets video, and the rest of
+        // the original area gets lossless tiles.
+        let small = Area { left: 64, top: 64, width: 320, height: 160 };
+        let later = FRAME + detect::STILL;
+        assert_eq!(sender.beside(later, WIDTH, HEIGHT, &[small]), vec![small]);
+        assert!(sender.begin(later, WIDTH, HEIGHT, &pixels, &[small]));
+        let moved = sender.picture(later, WIDTH, HEIGHT, &pixels, &[small]);
+        assert_eq!(moved.video.first().map(|part| (part.area, part.start)), Some((small, true)));
+        assert!(moved.tiles.is_empty());
+        assert_eq!(moved.exact, outside(whole(), small));
 
         // Never over something see-through: video has no alpha.
         sender.reset();

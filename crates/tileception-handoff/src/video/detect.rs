@@ -150,6 +150,19 @@ impl Detector {
         self.playing.map(|playing| playing.area)
     }
 
+    /// Returns the current video area if it still counts as moving at `when`,
+    /// taking `changed` into account. Returns `None` otherwise.
+    pub fn carries(&self, when: Duration, changed: &[Area]) -> Option<Area> {
+        let playing = self.playing?;
+        let moves = when.saturating_sub(playing.covered) < STILL || Self::covered(playing.area, changed) >= COVER;
+        moves.then_some(playing.area)
+    }
+
+    /// Returns the video area if it still needs a lossless update.
+    pub fn inexact(&self) -> Option<Area> {
+        self.playing.filter(|playing| !playing.exact).map(|playing| playing.area)
+    }
+
     /// Starts video in `area` without waiting for it to look like video. What
     /// changed before is forgotten, or it would move video back to where it was.
     pub fn begin(&mut self, area: Area, when: Duration) {
