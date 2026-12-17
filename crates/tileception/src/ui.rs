@@ -176,6 +176,9 @@ impl Tileception {
         if self.launcher.open && self.launcher_takes(point) {
             return self.launcher_pointer_target(point);
         }
+        if let Some(target) = self.shelf_pointer_target(point) {
+            return Some(target);
+        }
         if let Some(target) = self.duck_pointer_target(point) {
             return Some(target);
         }

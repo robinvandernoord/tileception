@@ -100,6 +100,8 @@ mod settings;
 mod shake;
 mod shapes;
 mod share_pick;
+mod shelf;
+mod shelf_strip;
 mod shell;
 mod shortcuts_inhibit;
 mod shot;

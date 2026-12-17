@@ -246,6 +246,8 @@ pub enum Effect {
     AskPassword { files: Vec<PathBuf>, protect: bool, label: String },
     /// Look for nearby devices and ask which one gets these files.
     Send { files: Vec<PathBuf> },
+    /// Keep these files on the shelf, as one item, to drag out later.
+    Shelf(Vec<PathBuf>),
     /// Nothing at all: the action is not available.
     Nothing,
 }
@@ -331,6 +333,7 @@ impl ActionProvider for LocalProvider {
                 None => Effect::Nothing,
             },
             "copy_files" => Effect::CopyFiles(selection.paths.clone()),
+            "shelf" => Effect::Shelf(selection.paths.clone()),
             "move" => Effect::MoveTo {
                 files: selection.paths.clone(),
                 from: selection.paths.first().and_then(|path| path.parent()).map(Path::to_path_buf),
@@ -375,7 +378,6 @@ enum Asks {
 const EDITOR_OPENS: [&str; 3] = ["png", "jpg", "webp"];
 
 const NEEDS_EDITOR: &str = "Needs an editor, which is not built yet";
-const NOT_BUILT: &str = "Not built yet";
 
 struct Spec {
     key: &'static str,
@@ -1172,7 +1174,7 @@ fn actions(selection: &Selection) -> Vec<Spec> {
             Says("To a device with LocalSend open"),
             How::Ask(Asks::Device),
         ),
-        tool("shelf", "Keep on a shelf", "Shelf", icon::SHELF, Says("Drag it out again later"), How::Cannot(NOT_BUILT)),
+        ready("shelf", "Keep on a shelf", "Shelf", icon::SHELF, "At the right edge, to drag out again later"),
         tool(
             "trash",
             "Move to Trash",
@@ -1321,7 +1323,8 @@ mod tests {
         assert_eq!(LocalProvider.run(&photo, action("copy_files")), Effect::CopyFiles(photo.paths.clone()));
         assert_eq!(LocalProvider.run(&photo, action("path")), Effect::CopyText("/p/photo.png".into()));
         assert!(matches!(LocalProvider.run(&photo, action("trash")), Effect::Run(Job { recipe: Recipe::Trash, .. })));
-        assert_eq!(LocalProvider.run(&photo, action("shelf")), Effect::Nothing);
+        assert_eq!(action("shelf").status, Status::Ready);
+        assert_eq!(LocalProvider.run(&photo, action("shelf")), Effect::Shelf(photo.paths.clone()));
     }
 
     #[test]
