@@ -365,8 +365,11 @@ you let the picture go of over, or puts it beside the original, like any other
 result; **Copy** puts it on the clipboard. It takes one picture at a time.
 PNG, JPEG and WebP open directly, and other formats such as TIFF or HEIC open
 through ImageMagick. A picture larger than the screen is
-shown at the size that fits and saved at its own size. See-through parts are
-saved on the dark backdrop they are shown on.
+shown at the size that fits and saved at its own size. The editor shows
+see-through parts on a dark backdrop, but PNG and WebP keep them see-through,
+with drawings over them as solid as they are on screen. A redacted area is
+always solid, in the colour it is shown in, so nothing under it shows. JPG has
+no transparency, so see-through parts are saved on white.
 
 **Protect with a password** and **Remove the password** ask in Tileception's
 password prompt and need `qpdf`. The password reaches qpdf through a file only
