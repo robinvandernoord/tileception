@@ -377,16 +377,24 @@ you can read, removed when the copy is made, and is never stored. The copy
 goes where other results go: onto the window you let the PDF go of over, or
 beside the original.
 
+PDF page presets under **Ctrl** each make a copy and need `qpdf`: **Remove the
+first page**, **Remove the last page**, **Reverse the page order**, **Keep odd
+pages** and **Keep even pages**. A one-page PDF is refused with a reason where
+nothing would be left. For any other order, use the command line:
+`tileception-files run tools:pages --order 3,1,2 file.pdf` copies the pages in
+that order (qpdf's page ranges: numbers, `z` for the last page, `r2` for the
+second last, `5-8`, `z-1` to count down, `:odd` and `:even`; a page may be
+repeated).
+
 Light and colour are presets under **Ctrl**: **Brighter**, **Darker**, **More
 contrast**, **Fix light automatically**, **More colour** and **Less colour**.
 Each makes a copy; run one on its result for a stronger effect.
 
 Some limits to know about. Text taken from a PDF keeps its words but not its
 layout, tables or pictures. **Join clips** expects clips of the same size and
-kind, such as from one camera. Trimming, cropping and redacting video, trimming
-and bleeping audio, organizing PDF pages and editing tags
-need editors Tileception does not have; they are listed but not built, as is
-**Keep on a shelf**. Apple's Pages, Keynote and Numbers files can be converted
+kind, such as from one camera. Trimming, cropping and redacting video, and
+trimming and bleeping audio, need editors Tileception does not have; they are
+listed but not built, as is **Keep on a shelf**. Apple's Pages, Keynote and Numbers files can be converted
 from, through LibreOffice, but not to.
 
 Under **Alt**, **Copy path** (one path per line for several files), **Show in
