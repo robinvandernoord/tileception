@@ -8,6 +8,7 @@ Plugins are programs that speak MCP over stdio. A plugin can add:
 - chips in the bar;
 - readings on the [lock screen](#lock-screen);
 - items on the [dashboard](#dashboard), including surfaces it draws itself;
+- a [page in Settings](#settings-page), for its own settings;
 - tools that scripts call with `tileception msg plugin`;
 - tools for [the Wizard's agent](#wizard-tools).
 
@@ -84,7 +85,7 @@ same repository again is allowed.
 | ------------------------- | ---------------------------------------------------------------------- |
 | `plugins`                 | Lists rows to add, configure and update plugins, then loaded sources and discovery errors |
 | `plugins list`            | Shows where each installed plugin came from and at which commit        |
-| `plugins configure [id]`  | Runs a plugin's setup again                                            |
+| `plugins configure [id]`  | Opens a plugin's [page in Settings](#settings-page), else runs its setup again |
 | `plugins update [id]`     | Updates one plugin, or all of them                                     |
 | `plugins remove [id]`     | Removes a plugin                                                       |
 
@@ -264,7 +265,11 @@ return to the results. "Call
 remember tool" keeps the text on a [card under the launcher](#launcher-cards),
 with buttons to copy and forget it. "Try a prompt" opens a [prompt](#prompts)
 that pretends to wait for a security key, then asks for a name and a secret
-and copies them as a sensitive copy.
+and copies them as a sensitive copy. Its [page in
+Settings](#settings-page), **Echo example**, has a field of each kind, a
+switch and buttons; `tileception msg plugins configure example` opens it.
+Saving without a greeting, or with the token `wrong`, shows what is wrong by
+the field.
 
 Its source,
 [`tileception-launcher-example.rs`](../crates/tileception/src/bin/tileception-launcher-example.rs),
@@ -295,6 +300,7 @@ to stderr, never stdout.
 | `tileception://bar`      | [Bar chips](#bar-chips)                |
 | `tileception://launcher` | [Launcher cards](#launcher-cards)      |
 | `tileception://dashboard`| [Dashboard items](#dashboard)          |
+| `tileception://settings` | [Settings page](#settings-page)        |
 
 A plugin that offers neither a launcher source nor a resource is stopped.
 
@@ -539,8 +545,9 @@ everything the user should be able to use.
   clicked, and `day` when a day is: a `tool` action gets `date` added to its
   arguments.
 - A `field` is a line of text to type in, edited as every Tileception field
-  is: `id`, `label`, `placeholder` and `secret` (shown as dots, with **Show**
-  and **Hide**). `submit` and `cancel` are buttons like the footer's; **Enter**
+  is: `id`, `label`, `placeholder`, `value` (the text it starts with) and
+  `secret` (shown as dots, with **Show** and **Hide**; a secret always
+  starts empty). `submit` and `cancel` are buttons like the footer's; **Enter**
   runs `submit` and **Escape** runs `cancel`. Tileception keeps the text, and
   a `tool` submit gets it as `text` in its arguments; it is then forgotten, and
   so is anything typed when the popover closes. A field has the keyboard while
@@ -637,6 +644,79 @@ when the popover opens and stays lit; the arrows, **Page Up**, **Page Down**,
 runs the row's action (or its first button's). Without a `primary` control,
 **Enter** runs the first of a row of `buttons`. While a field is shown, it has
 the keyboard.
+
+### Settings page
+
+The `tileception://settings` resource is the plugin's page in Settings. It
+is listed in Settings' sidebar after Tileception's own pages, in the panel's
+order, with the block's `icon` and `title`; the `summary` is the line under
+the page's title. `tileception msg plugins configure <id>` and a `settings`
+action with the page's title or the plugin's ID open it. The page is a
+[panel block](#panel-block) in the same format, drawn as Settings draws its
+own pages: one column, with each `group` a card under its title, and the
+items outside groups in cards of their own. A `rule` starts a new card.
+
+```json
+{"title":"Lamps","icon":"glyph:bulb","summary":"Your Hue bridge",
+ "views":[{"items":[
+   {"type":"text","text":"Press the bridge's button, then Connect."},
+   {"type":"field","id":"host","label":"Bridge","detail":"Its address on your network",
+    "placeholder":"192.168.1.2","value":"192.168.1.20"},
+   {"type":"field","id":"room","label":"Room","value":"living",
+    "options":[{"title":"Living room","value":"living"},{"title":"Kitchen","value":"kitchen"}]},
+   {"type":"group","title":"Account","items":[
+     {"type":"field","id":"key","label":"API key","secret":true,"placeholder":"Saved"},
+     {"type":"row","id":"sensors","title":"Read sensors","detail":"Every minute","enabled":true,
+      "switch":{"on":true,"action":{"type":"tool","name":"sensors"}}},
+     {"type":"buttons","buttons":[{"title":"Test","enabled":true,"action":{"type":"tool","name":"test"}}]}]}]}],
+ "footer":{"text":"Connected to 12 lamps","good":true,
+   "actions":[{"title":"Connect","primary":true,"enabled":true,"action":{"type":"tool","name":"connect"}}]}}
+```
+
+A page shows these items, and leaves out the others:
+
+- `field`: a text or secret field, edited as every Tileception field is, or,
+  with `options` (each a `title` and the `value` it sends, its title when it
+  has none), a choice. `value` is what it starts with: the text, or the
+  chosen option's value. `detail` is a line under its label.
+- `row`: a `title` and `detail`, with a `switch`, `buttons` or a `value` at
+  the right. A switch's or button's action runs at once.
+- `buttons`: buttons side by side, as wide as their titles.
+- `text`: a note; `alert` draws it in the danger colour.
+- `space`: room between items.
+
+The footer's `actions` are buttons under the cards, at the right, and its
+`text` is the page's status line, under its title: in the danger colour
+when `good` is false. To change it, such as while connecting, send
+`notifications/resources/updated` for `tileception://settings`.
+
+A `tool` action on the page, from a button, a switch, or a field's `submit`
+(run by **Enter** in the field, or when an option is chosen), gets every
+field's value as a string in its arguments, by the field's `id`, beside its
+own arguments. **Enter** in a field without a `submit` runs the page's
+`primary` button. The tool says what is wrong; Tileception checks nothing:
+
+```json
+{"errors":{"key":"This key was refused"},"status":"Not connected","good":false}
+```
+
+- `errors` puts each message under the field with that `id`, in the danger
+  colour, until the field is edited or the next answer.
+- `status` (with `good`, true unless it says otherwise) replaces the status
+  line until the footer's text changes.
+- `isError: true` shows its text as the status line, in the danger colour.
+
+What is typed stays on the page until it is left, whatever the plugin sends
+meanwhile: a field shows the page's `value` until it is edited. A secret is
+sent once and then emptied, and never comes back from the plugin; send an
+empty secret to mean "keep the saved one". While a tool runs, the page's
+buttons and switches wait for its answer, within the usual three seconds,
+so start long work, such as connecting, in the background and report it
+in the status line. The page goes to the plugin at once: Apply and Discard
+are only for Tileception's own settings.
+
+That is all a page can say: one column, no rules for checking fields, and
+one status line that changes while it shows.
 
 ### Launcher cards
 
@@ -985,6 +1065,10 @@ prompt is invalid.
 
 While it is not configured, a plugin can also answer every search with a
 "Set up" row whose action is the same prompt.
+
+A plugin with more to set up, or settings to change later, can offer a
+[page in Settings](#settings-page) instead: `plugins configure` opens that
+page when the running plugin offers one, rather than the prompt.
 
 ## Lifecycle and limits
 
