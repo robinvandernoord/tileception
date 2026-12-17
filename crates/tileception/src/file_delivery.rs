@@ -95,7 +95,7 @@ struct Receiving {
 }
 
 /// What the files program let know.
-enum Said {
+pub(crate) enum Said {
     /// A line it printed.
     Line(String),
     /// It ended.
@@ -232,9 +232,7 @@ impl Tileception {
                 self.open_password_prompt(crate::password::Prompt::new(purpose, &title, message, ""));
             }
             Effect::Send { files } => self.find_send_devices(files),
-            Effect::PickRange { .. } => {
-                tracing::info!("file actions: {label} needs the range selector, which is not built yet");
-            }
+            Effect::PickRange { file, cut, label } => self.open_range_pick(file, cut, label, target),
             Effect::Nothing => {
                 tracing::info!("file actions: {label} is not available; the drop was called off");
             }
@@ -244,7 +242,7 @@ impl Tileception {
     /// Starts the files program (`tileception-files`), which does the work
     /// outside the compositor. `each` hears on the main loop what it
     /// prints, a line at a time, and then that it ended.
-    fn files_program(
+    pub(crate) fn files_program(
         &mut self,
         arguments: &[&str],
         input: &[u8],

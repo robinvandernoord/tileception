@@ -375,15 +375,30 @@ you can read, removed when the copy is made, and is never stored. The copy
 goes where other results go: onto the window you let the PDF go of over, or
 beside the original.
 
+**Trim** (video and audio), **Bleep a part** and **Silence a part** (audio)
+open a range selector over the screen. It shows a strip of frames, or a
+picture of the sound, with a handle at each end of the part: drag a handle,
+press on the strip to bring the nearer handle there, or type the times in the
+**Start** and **End** fields, as `90`, `1:30`, `1:02:03.5` or `1m30s`. Tab
+goes from the handles to the fields and the buttons; the arrow keys move the
+chosen handle by a second, with Shift by a tenth, Page Up and Page Down by
+ten seconds. Enter makes the copy and Escape closes the selector. Trimming
+keeps the part; bleeping covers its sound with a tone and silencing with
+silence. The copy, such as `clip trimmed.mp4`, goes where other results go.
+It takes one file at a time and needs `ffmpeg`, with its `ffprobe`. A part
+that starts at the beginning, and any part of a sound file, is copied without
+being encoded again; a video part that starts later is encoded again, so it
+starts on the frame chosen rather than on the keyframe before it.
+
 Light and colour are presets under **Ctrl**: **Brighter**, **Darker**, **More
 contrast**, **Fix light automatically**, **More colour** and **Less colour**.
 Each makes a copy; run one on its result for a stronger effect.
 
 Some limits to know about. Text taken from a PDF keeps its words but not its
 layout, tables or pictures. **Join clips** expects clips of the same size and
-kind, such as from one camera. Trimming, cropping and redacting video, trimming
-and bleeping audio, organizing PDF pages and editing tags
-need editors Tileception does not have; they are listed but not built, as is
+kind, such as from one camera. Cropping and redacting video, organizing PDF
+pages and editing tags need editors Tileception does not have; they are
+listed but not built, as is
 **Keep on a shelf**. Apple's Pages, Keynote and Numbers files can be converted
 from, through LibreOffice, but not to.
 
@@ -444,13 +459,19 @@ tileception-files list photo.png              # what can be done, and what is mi
 tileception-files run convert:webp photo.png  # prints the path of the result
 tileception-files run actions:move --to ~/Pictures photo.png
 echo secret | tileception-files run tools:password --password-stdin report.pdf
+tileception-files run tools:trim --start 0:05 --end 0:12 clip.mp4
+tileception-files run tools:bleep --start 1:02.5 --end 1:04 talk.mp3
+tileception-files probe clip.mp4              # its length, as JSON
 tileception-files devices                     # nearby LocalSend devices
 tileception-files send --to "Pixel 8" photo.png
 tileception-files receive --folder ~/Inbox
 ```
 
 Results go beside the originals. Crop, Annotate and Redact need the desktop's
-editor and are not offered there.
+editor and are not offered there. Trim, Bleep a part and Silence a part take
+the part with `--start` and `--end` (`--start` can be left out for the
+beginning) instead of the selector. `probe --preview strip.png` also writes
+the strip of frames or the waveform the selector shows.
 
 The same actions also run through `tileception msg`, which shows the
 notifications a drag would. Results are saved beside the originals:
