@@ -380,8 +380,12 @@ matrix is listed in the [Makefile](../Makefile).
 After building for your current system, install the package with:
 
 ```sh
-sudo apt install ./target/deb/tileception_*.deb
+sudo apt install ./target/deb/tileception_*.deb ./target/deb/tileception-files_*.deb
 ```
+
+`tileception-files` is a package of its own, with the program that carries
+out file actions and LocalSend transfers. The session recommends the same
+version of it and works without it; actions that need it then say so.
 
 Packages use the `dist` profile with fat LTO and one codegen unit. The shipped
 binary is stripped; a separate `tileception-dbgsym` package provides debug
