@@ -616,9 +616,7 @@ impl HomePlugin {
                 self.send(device.device_id, change)?;
                 Ok(String::new())
             }
-            HomeCommand::Select(_) | HomeCommand::Fold(_) | HomeCommand::View(_) | HomeCommand::Enable(_) => {
-                Err("Tileception handles this command itself".into())
-            }
+            HomeCommand::Enable(_) => Err("Tileception handles this command itself".into()),
         }
     }
 
