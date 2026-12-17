@@ -133,11 +133,78 @@ pub enum LevelLook {
 impl Level {
     /// What the bar says for a value.
     pub fn label(&self, value: u32) -> String {
-        if self.steps.is_empty() {
-            return format!("{value}{}", self.unit);
+        level_label(value, &self.unit, &self.steps)
+    }
+}
+
+/// A value with its unit, or the step word it falls on.
+fn level_label(value: u32, unit: &str, steps: &[String]) -> String {
+    if steps.is_empty() {
+        return format!("{value}{unit}");
+    }
+    let index = (value.min(100) as usize * steps.len() / 100).min(steps.len() - 1);
+    steps[index].clone()
+}
+
+/// The on-screen display: a small card at the bottom of the screen. A
+/// plugin sends one as `notifications/tileception/osd`; the volume,
+/// microphone and brightness cards are described the same way.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Osd {
+    pub title: String,
+    pub icon: Option<String>,
+    /// A level from 0 to 100, drawn as a bar under the title, with its
+    /// label at the title's right.
+    pub value: Option<u32>,
+    /// After the number, such as `%`.
+    pub unit: String,
+    /// Words instead of the number, as on a panel level.
+    pub steps: Vec<String>,
+    /// At the title's right instead of the value's own label, such as Muted.
+    pub label: Option<String>,
+    /// A short line: under the title without a value, or on its own.
+    pub text: Option<String>,
+    /// Switched off: the icon and the bar are drawn muted.
+    pub dim: bool,
+    /// A problem, or a level past the safe range: the icon and the label are
+    /// drawn in the warning colour.
+    pub alert: bool,
+    /// Where the bar ends when past 100, for boosted volume. Not part of the
+    /// format plugins send: their levels end at 100.
+    #[serde(skip)]
+    pub max: Option<u32>,
+}
+
+/// The most characters of an on-screen display's title, label and text.
+const OSD_TEXT: usize = 64;
+
+impl Osd {
+    /// What a plugin sent, made to fit: a value at most 100 and short words.
+    pub fn from_plugin(params: serde_json::Value) -> Result<Self, String> {
+        let mut osd: Osd = serde_json::from_value(params).map_err(|error| error.to_string())?;
+        if osd.title.trim().is_empty() && osd.text.as_deref().is_none_or(|text| text.trim().is_empty()) {
+            return Err("an on-screen display needs a title or a text".into());
         }
-        let index = (value.min(100) as usize * self.steps.len() / 100).min(self.steps.len() - 1);
-        self.steps[index].clone()
+        osd.value = osd.value.map(|value| value.min(100));
+        osd.max = None;
+        for text in [Some(&mut osd.title), osd.label.as_mut(), osd.text.as_mut()].into_iter().flatten() {
+            *text = shortened(text.trim(), OSD_TEXT);
+        }
+        Ok(osd)
+    }
+
+    /// What the title's right side says: the label, else the value's.
+    pub fn value_label(&self) -> Option<String> {
+        self.label.clone().or_else(|| self.value.map(|value| level_label(value, &self.unit, &self.steps)))
+    }
+}
+
+/// `text` cut after `most` characters, with an ellipsis.
+fn shortened(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((end, _)) => format!("{}\u{2026}", text[..end].trim_end()),
+        None => text.to_string(),
     }
 }
 
@@ -311,11 +378,7 @@ impl Reading {
     /// What the lock screen says: the title and the value, cut short.
     pub fn label(&self) -> String {
         let label = format!("{} {}", self.title.trim(), self.value.trim());
-        let label = label.trim();
-        match label.char_indices().nth(LOCK_LABEL) {
-            Some((end, _)) => format!("{}\u{2026}", label[..end].trim_end()),
-            None => label.to_string(),
-        }
+        shortened(label.trim(), LOCK_LABEL)
     }
 }
 
@@ -390,6 +453,35 @@ mod tests {
         assert!((card.progress.unwrap().share() - 0.355).abs() < 1e-9);
         assert!((Progress { value: 250.0 }.share() - 1.0).abs() < 1e-9);
         assert!(Progress { value: f64::NAN }.share().abs() < 1e-9);
+    }
+
+    #[test]
+    fn reads_a_plugin_osd() {
+        let osd = Osd::from_plugin(serde_json::json!({
+            "title": "Desk lamp", "icon": "glyph:bulb", "value": 140, "unit": "%", "max": 200
+        }))
+        .unwrap();
+        // A plugin's level ends at 100, whatever it says.
+        assert_eq!(osd.value, Some(100));
+        assert_eq!(osd.max, None);
+        assert_eq!(osd.value_label().as_deref(), Some("100%"));
+
+        let warmth = Osd::from_plugin(serde_json::json!({
+            "title": "Warmth", "value": 10, "steps": ["Warm", "Neutral", "Cool"]
+        }))
+        .unwrap();
+        assert_eq!(warmth.value_label().as_deref(), Some("Warm"));
+
+        let text = Osd::from_plugin(serde_json::json!({ "text": "Scene: Evening", "label": "x" })).unwrap();
+        assert_eq!(text.value, None);
+        assert_eq!(text.value_label().as_deref(), Some("x"));
+
+        let long = Osd::from_plugin(serde_json::json!({ "title": "a".repeat(200) })).unwrap();
+        assert_eq!(long.title.chars().count(), OSD_TEXT + 1);
+
+        assert!(Osd::from_plugin(serde_json::json!({ "title": " ", "text": "" })).is_err());
+        assert!(Osd::from_plugin(serde_json::json!({ "title": "Lamp", "value": -3 })).is_err());
+        assert!(Osd::from_plugin(serde_json::json!("Lamp")).is_err());
     }
 
     #[test]

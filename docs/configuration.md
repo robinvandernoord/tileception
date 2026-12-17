@@ -495,8 +495,8 @@ evening = "18:00"
 
 `sounds` selects Vibes (`"vibes"`, the default), Knock (`"knock"`) or
 Breath (`"breath"`). Each family has a sound for low, normal and critical
-urgency, plus a looping alarm for Timers. `volume` runs from 0 to 100 percent.
-Set `alarms_in_silent = true` to let Timers alarms ring in Silent mode.
+urgency, plus a looping [alarm](plugins.md#alarms), such as Timers'. `volume` runs from 0 to 100 percent.
+Set `alarms_in_silent = true` to let alarms ring in Silent mode.
 `morning` and `evening` set the times used by the panel's morning and evening
 presets.
 

@@ -655,11 +655,16 @@ pub fn media_card_layout(left: f64, top: f64, width: f64) -> MediaCard {
 
 /// The speaker icon for a level.
 pub fn volume_glyph(value: u32, muted: bool) -> &'static str {
+    glyph::named(volume_icon(value, muted)).unwrap_or(glyph::VOLUME_HIGH)
+}
+
+/// The `glyph:` name of [`volume_glyph`], for the on-screen display's format.
+pub fn volume_icon(value: u32, muted: bool) -> &'static str {
     match value {
-        _ if muted => glyph::VOLUME_OFF,
-        0 => glyph::VOLUME_NONE,
-        1..=50 => glyph::VOLUME_LOW,
-        _ => glyph::VOLUME_HIGH,
+        _ if muted => "glyph:volume_off",
+        0 => "glyph:volume_none",
+        1..=50 => "glyph:volume_low",
+        _ => "glyph:volume_high",
     }
 }
 
