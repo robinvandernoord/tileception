@@ -1655,6 +1655,12 @@ impl Tileception {
                     self.launcher_plugin_event(Event::MoreRows { generation, plugin, rows });
                 }
             }
+            Event::Notification { plugin, method, params } if method == "notifications/tileception/osd" => {
+                match crate::panel::block::Osd::from_plugin(params) {
+                    Ok(osd) => self.show_plugin_osd(&plugin, osd),
+                    Err(error) => tracing::warn!("Plugin {plugin}: invalid on-screen display: {error}"),
+                }
+            }
             Event::Action { place: Place::Panel, result, .. } => {
                 if let Err(error) = result {
                     tracing::warn!("Panel plugin action failed: {error}");

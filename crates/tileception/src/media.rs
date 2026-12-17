@@ -80,15 +80,28 @@ impl Control {
 }
 
 /// What the on-screen card shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum OsdKind {
     Volume,
     Mic,
     Brightness,
     Media,
+    /// What a plugin sent, by the plugin's id.
+    Plugin(String, Box<crate::panel::block::Osd>),
 }
 
-#[derive(Debug, Clone, Copy)]
+impl OsdKind {
+    /// Whether a new card takes the place of this one without fading in
+    /// again: the same level, or the same plugin's.
+    fn same_place(&self, other: &OsdKind) -> bool {
+        match (self, other) {
+            (OsdKind::Plugin(one, _), OsdKind::Plugin(other, _)) => one == other,
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Osd {
     pub kind: OsdKind,
     pub shown: Instant,
@@ -293,6 +306,15 @@ impl Tileception {
         Ok("ok\n".into())
     }
 
+    /// Shows what a plugin sent as `notifications/tileception/osd`. Not
+    /// while the screen is locked: plugins show there only their readings.
+    pub fn show_plugin_osd(&mut self, plugin: &str, osd: crate::panel::block::Osd) {
+        if self.is_locked() {
+            return;
+        }
+        self.show_osd(OsdKind::Plugin(plugin.into(), Box::new(osd)));
+    }
+
     pub fn show_osd(&mut self, kind: OsdKind) {
         let config = &self.config.file.media;
         if !config.osd {
@@ -300,8 +322,8 @@ impl Tileception {
         }
         let now = Instant::now();
         // Pressing again keeps the card up rather than fading it in anew.
-        let shown = match self.media.osd {
-            Some(osd) if osd.kind == kind && osd.until > now => osd.shown,
+        let shown = match &self.media.osd {
+            Some(osd) if osd.kind.same_place(&kind) && osd.until > now => osd.shown,
             _ => now,
         };
         self.media.osd = Some(Osd { kind, shown, until: now + Duration::from_millis(config.osd_timeout_ms) });

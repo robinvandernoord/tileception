@@ -429,6 +429,14 @@ pub mod glyph {
             "minus" => MINUS,
             "check" => CHECK,
             "close" => CLOSE,
+            "sun" => SUN,
+            "mic" => MIC,
+            "mic_off" => MIC_OFF,
+            "volume_off" => VOLUME_OFF,
+            "volume_none" => VOLUME_NONE,
+            "volume_low" => VOLUME_LOW,
+            "volume_high" => VOLUME_HIGH,
+            "alert" => ALERT,
             _ => PLUG,
         })
     }
