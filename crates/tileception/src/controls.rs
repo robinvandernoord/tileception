@@ -329,13 +329,10 @@ impl Tileception {
         }) else {
             return controls.rect.contains(point);
         };
-        // A wheel notch is a step; on a touchpad, every 24 pixels are.
-        self.media.scrolled += if discrete { amount.signum() * 24.0 } else { amount };
-        let steps = (self.media.scrolled / 24.0).trunc();
+        let steps = f64::from(wheel_steps(&mut self.media.scrolled, amount, discrete));
         if steps == 0.0 {
             return true;
         }
-        self.media.scrolled -= steps * 24.0;
         let count = steps.abs() as u32;
         let adjust = if steps < 0.0 { Adjust::Up(None) } else { Adjust::Down(None) };
         for _ in 0..count {
@@ -651,6 +648,17 @@ pub fn media_card_layout(left: f64, top: f64, width: f64) -> MediaCard {
         next: Rect::new(text_x + 68.0, buttons_y, 30.0, 30.0),
         progress: Rect::new(rect.x + 12.0, rect.bottom() - 12.0, rect.w - 24.0, 3.0),
     }
+}
+
+/// Whole steps the wheel moved a level by, positive downwards, keeping
+/// what is left over in `scrolled`: a wheel notch is a step, and on a
+/// touchpad every 24 pixels are. The panel's sliders and plugins' level
+/// bars both step this way.
+pub fn wheel_steps(scrolled: &mut f64, amount: f64, discrete: bool) -> i32 {
+    *scrolled += if discrete { amount.signum() * 24.0 } else { amount };
+    let steps = (*scrolled / 24.0).trunc();
+    *scrolled -= steps * 24.0;
+    steps as i32
 }
 
 /// The speaker icon for a level.

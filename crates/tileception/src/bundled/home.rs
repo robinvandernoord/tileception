@@ -1007,6 +1007,7 @@ fn climate_card(device: &Device, devices: &[Device], shown: Reports) -> Card {
         detail: humidity.map(|humidity| format!("{humidity:.0}% humidity")),
         value: device.state.temperature.map(degrees).unwrap_or_else(|| "-".into()),
         icon: Some(icon.into()),
+        image: None,
         tint,
         lit,
         enabled: device.reach == Reach::Online,

@@ -508,9 +508,16 @@ everything the user should be able to use.
 - A level is a bar from 0 to 100 with `title`, `value`, and `unit` or `steps`
   (words spread over the range, such as Warm, Neutral and Cool), and `look`
   (`plain` or `warmth`). Dragging sends its tool action with `value` added to
-  the arguments, up to eight times a second and once more on release.
+  the arguments, up to eight times a second and once more on release. The
+  scroll wheel over a level steps it as it steps the sound sliders: by 5, or
+  to the next word with `steps`, sending the new `value` at each step.
 - A card is a larger tile with:
   - `id`, `title`, `detail`, `icon`, `tint` and `enabled`;
+  - `image`, a picture in place of the icon, such as cover art or an avatar:
+    an absolute path or a `data:image/...;base64,` URI, read with the limits
+    of a [dashboard image](#dashboard) (at most 8 MiB, 4096 pixels a side)
+    and kept at most 128 pixels a side once read. The icon shows until it is
+    read, and instead when it cannot be;
   - `value`, a big reading such as a temperature. Without it, the title takes
     its place;
   - `lit`, which makes the stepper's value and chosen options stand out while
@@ -711,8 +718,11 @@ in the log; the plugin's other items still show.
 Give each item a stable, unique `id`. Tileception remembers where the user
 put an item, and whether they removed it, by `<plugin id>/<item id>`, which is
 also the name `tileception msg dashboard` uses. New items fill the first free
-spaces in plugin order: down the left of the welcome screen, then the right,
-and finally above the clock. Items that do not fit are left out.
+spaces in order: down the left of the welcome screen, then the right, and
+finally above the clock. Items that do not fit are left out. The order is the
+notifications first, then what is playing and each plugin's items in the
+order of their chips in the bar, once the user has dragged chips; until
+then, what is playing and then the plugins in the panel's order.
 
 An installed plugin whose `[dashboard]` block is switched off, or which is
 itself switched off, is offered under the **+** in the welcome screen's
@@ -881,7 +891,9 @@ the indoor temperature:
 
 Readings are read-only: anyone at the locked screen can see them, so they take
 no input and have no actions, and a reading should not name people, devices or
-rooms. They show as pills in the clock tile, after the reading's `glyph:` icon,
+rooms. An action on a reading would let whoever stands at the locked screen
+run a plugin's code, with the session user's rights, without unlocking; the
+media strip's play and pause is the only control there. They show as pills in the clock tile, after the reading's `glyph:` icon,
 up to two per plugin, in the panel's order, as far as the tile is wide. A
 label is cut after 32 characters. Return no readings to show nothing.
 

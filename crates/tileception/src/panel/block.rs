@@ -295,6 +295,10 @@ pub struct Card {
     /// The big reading, such as the room temperature.
     pub value: String,
     pub icon: Option<String>,
+    /// A picture in place of the icon, such as cover art or an avatar: an
+    /// absolute path or a `data:image/...;base64,` URI, read with the
+    /// dashboard images' limits.
+    pub image: Option<String>,
     pub tint: Tint,
     /// Whether it is on: the stepper's value and chosen options stand out.
     pub lit: bool,

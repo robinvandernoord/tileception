@@ -626,6 +626,9 @@ impl Tileception {
         if !card.contains(point) {
             return false;
         }
+        if self.panel_level_scroll(&layout, point, if down { 1.0 } else { -1.0 }, true) {
+            return true;
+        }
         let turn = layout.blocks.iter().find_map(|laid| {
             let (month, _) = laid.months.iter().find(|(_, month_layout)| month_layout.rect.contains(point))?;
             let action = if down { month.next.clone() } else { month.previous.clone() }?;
