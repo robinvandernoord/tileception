@@ -941,6 +941,12 @@ impl Tileception {
             pointer.frame(self);
             return;
         }
+        if self.shelf_motion(point) {
+            let pointer = self.seat.get_pointer().expect("seat has a pointer");
+            pointer.motion(self, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
+            pointer.frame(self);
+            return;
+        }
         if self.bar_motion(pos, time) {
             return;
         }
@@ -1096,6 +1102,10 @@ impl Tileception {
             && !self.game_has_pointer()
             && self.drag_reel_release(button, time)
         {
+            return;
+        }
+        // An item pressed on the shelf and let go of without moving.
+        if state == ButtonState::Released && self.shelf_release(button) {
             return;
         }
         // A program that saw the press sees the release, even when something
@@ -1284,6 +1294,9 @@ impl Tileception {
                 }
                 return;
             }
+        }
+        if state == ButtonState::Pressed && self.move_drag.is_none() && self.shelf_press(button, point) {
+            return;
         }
         if self.move_drag.is_none() && self.duck_button(button == BTN_LEFT, state == ButtonState::Pressed, point) {
             return;

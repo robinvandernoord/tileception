@@ -120,6 +120,10 @@ impl Card {
         });
         Card { preview, thumbnail }
     }
+
+    pub fn thumbnail(&self) -> Option<&MemoryRenderBuffer> {
+        self.thumbnail.as_ref()
+    }
 }
 
 impl Tileception {
@@ -192,7 +196,7 @@ impl Tileception {
         let card = match &self.drag {
             _ if icon_elements.is_some() => None,
             Some(drag) if !away => drag.card.as_ref(),
-            _ => self.handoff.drags.incoming_card(),
+            _ => self.handoff.drags.incoming_card().or_else(|| self.shelf_drag_card()),
         };
         let reel =
             self.drag.as_ref().filter(|_| !away).and_then(|drag| drag.reel.as_ref()).filter(|reel| reel.visible());
@@ -371,7 +375,7 @@ fn preview_of_text(text: &str) -> DragPreview {
     DragPreview { label, count: 1, kind: DragKind::Text, thumbnail: None }
 }
 
-fn preview_of_uris(uris: &[String]) -> DragPreview {
+pub(crate) fn preview_of_uris(uris: &[String]) -> DragPreview {
     let count = u32::try_from(uris.len()).unwrap_or(u32::MAX).max(1);
     let Some(first) = uris.first() else {
         return DragPreview { label: "Nothing".into(), count: 1, kind: DragKind::Other, thumbnail: None };
