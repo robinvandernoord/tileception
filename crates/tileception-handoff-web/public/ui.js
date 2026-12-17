@@ -1,7 +1,7 @@
 // The page of Tileception's browser client: home screen, settings panel,
 // toasts. It works only through the Client of client.js (see README.md)
 // and never touches the protocol.
-import { Client } from "./client.js";
+import { Client, SENDING_OFF } from "./client.js";
 
 const $ = (id) => document.getElementById(id);
 const $$ = (sel, scope = document) => Array.from(scope.querySelectorAll(sel));
@@ -667,7 +667,8 @@ document.addEventListener("paste", (e) => {
   const text = e.clipboardData && e.clipboardData.getData("text/plain");
   if (!text) return;
   e.preventDefault();
-  client.pasteText(text);
+  if (client.option("clipboardOut")) client.pasteText(text);
+  else toast(SENDING_OFF);
 });
 
 /* ---------- Settings controls ---------- */
@@ -690,7 +691,8 @@ for (const name of ["decoder", "touch"]) {
 for (const r of $$('input[name="scheme"]')) {
   r.addEventListener("change", () => { prefs.scheme = r.value; savePrefs(); applyTheme(); });
 }
-/* Switches the client does not take yet: remembered here only. */
+/* The switches the client takes; the others are only remembered here. */
+const CLIENT_SWITCHES = ["clipboardOut", "clipboardIn"];
 for (const s of $$(".switch[data-pref]")) {
   const saved = prefs.switches[s.dataset.pref];
   if (typeof saved === "boolean") s.setAttribute("aria-checked", String(saved));
@@ -699,6 +701,7 @@ for (const s of $$(".switch[data-pref]")) {
     s.setAttribute("aria-checked", String(on));
     prefs.switches[s.dataset.pref] = on;
     savePrefs();
+    if (client && CLIENT_SWITCHES.includes(s.dataset.pref)) client.setOption(s.dataset.pref, on);
   });
 }
 
@@ -743,6 +746,9 @@ ready.then(() => {
   client.attach($("desk"));
   client.setOption("decoder", prefs.decoder);
   client.setOption("touch", prefs.touch);
+  for (const name of CLIENT_SWITCHES) {
+    client.setOption(name, document.querySelector(`.switch[data-pref="${name}"]`).getAttribute("aria-checked") === "true");
+  }
   renderMachines();
 }, (err) => {
   unavailable = true;

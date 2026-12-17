@@ -258,12 +258,18 @@
           <div class="pane" id="pane-clipboard" data-title="Clipboard" hidden>
             <div class="group">
               <div class="row">
-                <span class="text"><span class="label" id="l-c1">Send copied items to the machine</span></span>
-                <button class="switch" data-pref="clipboardOut" type="button" role="switch" aria-checked="true" aria-labelledby="l-c1"></button>
+                <span class="text">
+                  <span class="label" id="l-c1">Send copied items to the machine</span>
+                  <span class="help" id="h-c1">Happens when you paste here, not when you copy. Send clipboard always works.</span>
+                </span>
+                <button class="switch" data-pref="clipboardOut" type="button" role="switch" aria-checked="true" aria-labelledby="l-c1" aria-describedby="h-c1"></button>
               </div>
               <div class="row">
-                <span class="text"><span class="label" id="l-c2">Receive copied items from the machine</span></span>
-                <button class="switch" data-pref="clipboardIn" type="button" role="switch" aria-checked="false" aria-labelledby="l-c2"></button>
+                <span class="text">
+                  <span class="label" id="l-c2">Receive copied items from the machine</span>
+                  <span class="help" id="h-c2">Text copied on the machine replaces what you copied on this device.</span>
+                </span>
+                <button class="switch" data-pref="clipboardIn" type="button" role="switch" aria-checked="false" aria-labelledby="l-c2" aria-describedby="h-c2"></button>
               </div>
             </div>
           </div>

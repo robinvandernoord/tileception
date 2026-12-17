@@ -711,6 +711,12 @@ machine darkens the page.
 With a Tileception version on your machine from before this, the page shows each
 shared window by itself instead of a whole screen.
 
+The page has two clipboard switches, in **Settings > Clipboard**. **Send copied
+items to the machine**, on by default, gives your machine this device's copied
+text when you paste in the page. **Receive copied items from the machine**, off
+by default, puts text you copy on your machine on this device's clipboard.
+**Send clipboard** in the panel works with either setting.
+
 The page's files come from web.tileception.space, but the connection goes
 straight to your machine over your network: windows, typing and the
 clipboard never pass through Tileception's servers. Browsers ask once for
