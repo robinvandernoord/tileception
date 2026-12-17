@@ -348,6 +348,20 @@ impl Outbox {
         }
     }
 
+    /// What waits to be written, in words; nothing once closed.
+    fn waiting(&self) -> Option<String> {
+        let queues = lock(&self.queues);
+        let size = |queue: &Queue| format!("{} messages, {} kB", queue.frames.len(), queue.bytes / 1000);
+        (!queues.closed).then(|| {
+            format!(
+                "waiting are {} of control, {} of pictures and {} of transfers",
+                size(&queues.urgent),
+                size(&queues.pictures),
+                size(&queues.transfers)
+            )
+        })
+    }
+
     fn close(&self) {
         lock(&self.queues).closed = true;
         self.ready.notify_all();
@@ -646,7 +660,9 @@ impl Shared {
         if outbox.push(Frame::App(message), bulk) {
             return true;
         }
-        tracing::info!("handoff: {peer:016x} does not take what is sent to it; disconnecting");
+        if let Some(waiting) = outbox.waiting() {
+            tracing::warn!("handoff: {peer:016x} does not take what is sent to it; disconnecting: {waiting}");
+        }
         outbox.close();
         // Never shut down a replacement connection after an old worker wakes.
         if let Some(link) = lock(&self.links).get(&peer).filter(|link| link.serial == serial) {

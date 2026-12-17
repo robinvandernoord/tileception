@@ -168,9 +168,17 @@ or hung. It has no addresses, names or typed text, and it survives reloading the
 page.
 
 On the machine, `tileception msg handoff` shows the same from its side: how many
-pictures it sent, when the page last showed one and whether one is unanswered. It
-logs these numbers when a page goes away (see
-[Find the logs](#find-the-logs)).
+pictures it sent, when the page last showed one, whether one is unanswered and how
+fast the link is. It logs these numbers when a page goes away (see
+[Find the logs](#find-the-logs)), along with why it closed the connection. When
+you report a problem, send the log lines from around that time too:
+
+```sh
+grep handoff ~/.local/state/tileception/tileception.log
+```
+
+After a new login the previous session's log is `tileception.log.old`. Log lines
+can contain the names of your machines and programs, so read them before sharing.
 
 ## Recover from a stuck session
 

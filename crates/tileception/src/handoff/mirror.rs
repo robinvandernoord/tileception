@@ -72,15 +72,19 @@ impl Watch {
             None => "every picture was answered".into(),
         };
         format!(
-            "{} pictures in {:.0} s, last shown {}, {waiting}, last input {}, video restarted {} times",
+            "{} pictures in {:.0} s, last shown {}, {waiting}, {}, last input {}, video restarted {} times",
             self.pictures,
             self.since.elapsed().as_secs_f64(),
             ago(self.shown),
+            self.stream.as_ref().map_or_else(String::new, |stream| stream.totals.link()),
             ago(self.used),
             self.video_lost
         )
     }
 }
+
+/// A picture that stays unanswered this long is worth a line in the log.
+const NOTED: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub(crate) struct Watches {
@@ -305,6 +309,10 @@ impl Tileception {
                 tracing::info!("handoff: cannot show this screen to {peer:016x}: {error}");
             }
         } else {
+            if matches!(entry.link, Link::Linked { .. }) {
+                // It extends already: its screen goes on.
+                return;
+            }
             if entry.link == Link::Mirror {
                 entry.link = Link::Asking { ours: None, theirs: true };
             }
@@ -360,6 +368,15 @@ impl Tileception {
                 if let Some(watch) = self.handoff.watches.by_peer.get_mut(&peer) {
                     watch.shown = Some(Instant::now());
                     watch.pictures += 1;
+                    let waited = watch.stream.as_ref().and_then(Stream::unanswered).unwrap_or_default();
+                    if waited >= NOTED {
+                        tracing::info!(
+                            "handoff: {peer:016x} shows {} again, after {:.1} s without an answer: {}",
+                            watch.output,
+                            waited.as_secs_f64(),
+                            watch.health()
+                        );
+                    }
                     if let Some(stream) = watch.stream.as_mut() {
                         stream.acked(serial);
                     }

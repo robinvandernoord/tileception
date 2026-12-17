@@ -19,7 +19,7 @@ use std::{
 use tokio::{io::AsyncWriteExt, sync::Semaphore, time::timeout};
 use wtransport::{
     Endpoint, Identity, ServerConfig,
-    config::IpBindConfig,
+    config::{IpBindConfig, QuicTransportConfig},
     endpoint::{IncomingSession, endpoint_side::Server},
     tls::{Certificate, CertificateChain, PrivateKey},
 };
@@ -31,6 +31,10 @@ const OPENING: Duration = Duration::from_secs(10);
 /// Sessions at once, from all browsers together.
 const SESSIONS: usize = 16;
 const KEEP_ALIVE: Duration = Duration::from_secs(2);
+/// How much QUIC may hold that has not arrived yet. Nothing overtakes it there,
+/// so the default of 10 MB kept input and pings waiting for seconds on slow
+/// Wi-Fi. This is still 200 Mbit/s at 20 ms there and back.
+const SEND_WINDOW: u64 = 512 * 1024;
 
 type Accept = Arc<dyn Fn(UnixStream, SocketAddr) + Send + Sync>;
 
@@ -86,9 +90,11 @@ fn config(bind: IpBindConfig, port: u16) -> io::Result<ServerConfig> {
     let certificate = cert::for_week(cert::week_of(unix_seconds()));
     let chain = Certificate::from_der(certificate.der).map_err(io::Error::other)?;
     let identity = Identity::new(CertificateChain::single(chain), PrivateKey::from_der_pkcs8(certificate.key));
+    let mut transport = QuicTransportConfig::default();
+    transport.send_window(SEND_WINDOW);
     Ok(ServerConfig::builder()
         .with_bind_config(bind, port)
-        .with_identity(identity)
+        .with_custom_transport(identity, transport)
         .keep_alive_interval(Some(KEEP_ALIVE))
         .build())
 }

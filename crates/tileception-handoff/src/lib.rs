@@ -25,7 +25,9 @@ pub mod web;
 mod wire;
 
 pub use held::{Held, Released, Source};
-pub use picture::{Area, Canvas, Header, pack, pack_pointer, pack_thumbnail, unpack_pointer, unpack_rgba};
+pub use picture::{
+    Area, Canvas, Header, Shown, changes, cut, pack, pack_pointer, pack_thumbnail, unpack_pointer, unpack_rgba,
+};
 pub use secure::{
     Channel, Error as HandshakeError, Frames, Handshake, Hello, Incoming, MAGIC, MAX_MESSAGE, Progress, frame,
 };

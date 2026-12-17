@@ -150,6 +150,15 @@ impl Detector {
         self.playing.map(|playing| playing.area)
     }
 
+    /// Starts video in `area` without waiting for it to look like video. What
+    /// changed before is forgotten, or it would move video back to where it was.
+    pub fn begin(&mut self, area: Area, when: Duration) {
+        self.history.clear();
+        self.hits.fill(0);
+        self.playing = Some(Playing { area, covered: when, exact: false });
+        self.proposed = None;
+    }
+
     /// Video cannot be sent after all: back to watching, as if it never
     /// started. The caller sends the area as tiles.
     pub fn abandon(&mut self) {

@@ -69,6 +69,16 @@ pub struct Sender {
     failures: u32,
 }
 
+/// The rectangle around `areas`, with even edges as 4:2:0 needs: a pixel at an
+/// odd edge stays with the tiles.
+fn around(areas: &[Area]) -> Option<Area> {
+    let left = areas.iter().map(|area| area.left).min()?.next_multiple_of(2);
+    let top = areas.iter().map(|area| area.top).min()?.next_multiple_of(2);
+    let right = areas.iter().map(|area| area.left + area.width).max()? & !1;
+    let bottom = areas.iter().map(|area| area.top + area.height).max()? & !1;
+    (left < right && top < bottom).then(|| Area { left, top, width: right - left, height: bottom - top })
+}
+
 /// After this many failures of the encoder a window is sent as tiles only.
 const FAILURES: u32 = 3;
 
@@ -88,6 +98,37 @@ impl Sender {
     /// The area sent as video now.
     pub fn playing(&self) -> Option<Area> {
         self.detector.playing()
+    }
+
+    /// Sends the part around `changed` as video from the next picture on, also
+    /// when it does not move steadily: on a slow link, a large change shows much
+    /// sooner that way, and exactly once it stands still. Video that plays
+    /// already grows to hold that part too. False when the part is too small or
+    /// see-through, or no video can be sent.
+    pub fn begin(&mut self, when: Duration, width: u32, height: u32, pixels: &[u8], changed: &[Area]) -> bool {
+        if self.detector.size() != (width, height) {
+            self.detector = Detector::new(width, height);
+            self.encoder = None;
+        }
+        let playing = self.playing();
+        let parts: Vec<Area> = changed.iter().copied().chain(playing).collect();
+        let Some(area) = around(&parts) else { return false };
+        let fits = area.width >= detect::SMALLEST.0
+            && area.height >= detect::SMALLEST.1
+            && codec::encodable(area.width, area.height);
+        if !fits || playing == Some(area) || self.failures >= FAILURES || !colour::opaque(pixels, width, area) {
+            return false;
+        }
+        self.detector.begin(area, when);
+        true
+    }
+
+    /// What of `changed` does not go as video now.
+    pub fn beside(&self, changed: &[Area]) -> Vec<Area> {
+        match self.playing() {
+            Some(playing) => changed.iter().flat_map(|area| outside(*area, playing)).collect(),
+            None => changed.to_vec(),
+        }
     }
 
     /// Forgets everything: the next pictures are tiles until video is found
@@ -448,6 +489,30 @@ mod tests {
         paint_tiles(&mut canvas, &last, &[VIDEO]);
         assert_eq!(difference(&canvas.pixels, &last, whole()), 0);
         assert_eq!(sender.idle(due), None);
+    }
+
+    #[test]
+    fn video_begins_at_once_and_grows_when_asked() {
+        let Some(codec) = codec() else { return };
+        let mut sender = Sender::new(codec, 5);
+        let pixels = picture(1);
+        assert_eq!(sender.beside(&[whole()]), vec![whole()]);
+        assert!(sender.begin(Duration::ZERO, WIDTH, HEIGHT, &pixels, &[VIDEO]));
+        assert!(!sender.picture(Duration::ZERO, WIDTH, HEIGHT, &pixels, &[VIDEO]).video.is_empty());
+        assert!(sender.beside(&[VIDEO]).is_empty());
+        // All of it plays already.
+        assert!(!sender.begin(FRAME, WIDTH, HEIGHT, &pixels, &[VIDEO]));
+
+        assert!(!sender.beside(&[whole()]).is_empty());
+        assert!(sender.begin(FRAME, WIDTH, HEIGHT, &pixels, &[whole()]));
+        let grown = sender.picture(FRAME, WIDTH, HEIGHT, &pixels, &[whole()]);
+        assert_eq!(grown.video.first().map(|part| (part.area, part.start)), Some((whole(), true)));
+        assert!(grown.tiles.is_empty());
+
+        // Never over something see-through: video has no alpha.
+        sender.reset();
+        let clear = vec![0; pixels.len()];
+        assert!(!sender.begin(FRAME * 2, WIDTH, HEIGHT, &clear, &[whole()]));
     }
 
     #[test]

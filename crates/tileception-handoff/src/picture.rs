@@ -83,8 +83,111 @@ pub fn pack(header: &Header, pixels: &[u8], changed: &[Area]) -> Vec<Picture> {
     messages
 }
 
+/// What the other machine shows of a picture, kept by the sender.
+///
+/// Programs often redraw all of a window without changing a pixel, for example
+/// when the pointer enters a part of it. The damage then covers the whole
+/// window; comparing with what went before leaves only what really changed.
+#[derive(Debug, Default)]
+pub struct Shown {
+    width: u32,
+    height: u32,
+    /// RGBA rows, `UNKNOWN` where the other machine may show anything.
+    pixels: Vec<u8>,
+}
+
+/// A see-through pixel with a colour, which no window draws. Should one do so
+/// all the same, not sending it is not visible.
+const UNKNOWN: [u8; 4] = [1, 2, 3, 0];
+
+impl Shown {
+    /// The other machine starts over: everything goes again.
+    pub fn reset(&mut self) {
+        *self = Shown::default();
+    }
+
+    /// Something other than exact pixels went for `area`, such as video.
+    pub fn forget(&mut self, area: Area) {
+        let right = area.left.saturating_add(area.width).min(self.width) as usize;
+        let bottom = area.top.saturating_add(area.height).min(self.height) as usize;
+        let (left, stride) = (area.left as usize, self.width as usize * 4);
+        if left >= right {
+            return;
+        }
+        for line in area.top as usize..bottom {
+            let row = &mut self.pixels[line * stride + left * 4..line * stride + right * 4];
+            row.as_chunks_mut::<4>().0.fill(UNKNOWN);
+        }
+    }
+
+    /// The parts of `areas` that differ from what the other machine shows. It
+    /// counts as shown from now on, so the caller has to send them all.
+    pub fn differences(&mut self, width: u32, height: u32, pixels: &[u8], areas: &[Area]) -> Vec<Area> {
+        if pixels.len() != width as usize * height as usize * 4 {
+            self.reset();
+            return areas.to_vec();
+        }
+        if (width, height) != (self.width, self.height) {
+            self.width = width;
+            self.height = height;
+            self.pixels = UNKNOWN.repeat(width as usize * height as usize);
+        }
+        let differing = changes(&self.pixels, pixels, width, height, areas);
+        let stride = width as usize * 4;
+        for area in &differing {
+            for line in (area.top..area.top + area.height).map(|line| line as usize) {
+                let start = line * stride + area.left as usize * 4;
+                let row = start..start + area.width as usize * 4;
+                self.pixels[row.clone()].copy_from_slice(&pixels[row]);
+            }
+        }
+        differing
+    }
+
+    /// The same, without counting it as shown.
+    pub fn look(&self, width: u32, height: u32, pixels: &[u8], areas: &[Area]) -> Vec<Area> {
+        if (width, height) != (self.width, self.height) {
+            return areas.to_vec();
+        }
+        changes(&self.pixels, pixels, width, height, areas)
+    }
+}
+
+/// The parts of `areas` where two pictures of the same size differ; all of
+/// them for pictures of another size.
+pub fn changes(before: &[u8], after: &[u8], width: u32, height: u32, areas: &[Area]) -> Vec<Area> {
+    let size = width as usize * height as usize * 4;
+    if before.len() != size || after.len() != size {
+        return areas.to_vec();
+    }
+    let tiles = areas.iter().flat_map(|area| cut(*area, width, height));
+    tiles.filter_map(|tile| change(before, after, width, tile)).collect()
+}
+
+/// The smallest part of `tile` around everything that differs.
+fn change(before: &[u8], after: &[u8], width: u32, tile: Area) -> Option<Area> {
+    let stride = width as usize * 4;
+    let row = tile.width as usize * 4;
+    let (mut top, mut bottom, mut left, mut right) = (None, 0, row, 0);
+    for line in tile.top..tile.top + tile.height {
+        let start = line as usize * stride + tile.left as usize * 4;
+        let (new, old) = (&after[start..start + row], &before[start..start + row]);
+        if new == old {
+            continue;
+        }
+        top.get_or_insert(line);
+        bottom = line + 1;
+        let differs = |(new, old): (&u8, &u8)| new != old;
+        left = left.min(new.iter().zip(old).position(differs).unwrap_or(row));
+        right = right.max(new.iter().zip(old).rposition(differs).map_or(0, |last| last + 1));
+    }
+    let top = top?;
+    let (left, right) = (left as u32 / 4, (right as u32).div_ceil(4));
+    Some(Area { left: tile.left + left, top, width: right - left, height: bottom - top })
+}
+
 /// An area clipped to the picture and cut into tiles.
-fn cut(area: Area, width: u32, height: u32) -> Vec<Area> {
+pub fn cut(area: Area, width: u32, height: u32) -> Vec<Area> {
     let right = area.left.saturating_add(area.width).min(width);
     let bottom = area.top.saturating_add(area.height).min(height);
     let mut tiles = Vec::new();
@@ -290,6 +393,32 @@ mod tests {
         assert_eq!(messages[0].tiles.len(), 1, "clipped to the picture");
         assert!(canvas.paint(&messages[0]));
         assert_eq!(canvas.pixels, after);
+    }
+
+    #[test]
+    fn a_redraw_without_changes_sends_nothing() {
+        let (width, height) = (300, 170);
+        let whole = Area { left: 0, top: 0, width, height };
+        let mut shown = Shown::default();
+        let mut pixels = noise(width, height, 3);
+        let all = shown.differences(width, height, &pixels, &[whole]);
+        assert_eq!(all.iter().map(|area| area.width * area.height).sum::<u32>(), width * height);
+        assert_eq!(shown.differences(width, height, &pixels, &[whole]), []);
+        // Two pixels of one tile: the smallest part around both.
+        for (column, line) in [(140, 10), (150, 12)] {
+            let start = ((line * width + column) * 4) as usize;
+            pixels[start] ^= 0x55;
+        }
+        let part = Area { left: 140, top: 10, width: 11, height: 3 };
+        assert_eq!(shown.differences(width, height, &pixels, &[whole]), [part]);
+        assert_eq!(shown.differences(width, height, &pixels, &[whole]), []);
+        // Video went there: the exact pixels go again.
+        shown.forget(part);
+        assert_eq!(shown.differences(width, height, &pixels, &[whole]), [part]);
+        shown.forget(Area { left: 400, top: 0, width: 10, height: 10 });
+        // Another size, or a receiver that starts over.
+        shown.reset();
+        assert_eq!(shown.differences(width, height, &pixels, &[whole]), all);
     }
 
     #[test]

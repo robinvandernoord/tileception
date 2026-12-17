@@ -2,9 +2,10 @@
 //!
 //! Once a frame, each such window is drawn into a texture of its own. What
 //! changed since the last picture (the damage) is read back and handed to a
-//! thread that compresses it and queues it behind other traffic. The next
-//! picture waits until the other machine says this one arrived, so a slow
-//! network lowers the rate instead of piling pictures up.
+//! thread that compresses it and queues it behind other traffic. Only a few
+//! small pictures may be on their way at once (see `InFlight`); after that the
+//! next one waits until the other machine says they arrived, so a slow network
+//! lowers the rate instead of piling pictures up.
 //!
 //! Where both machines have the video codec, the thread also looks for a
 //! part of the window that plays video and sends that part as H.264 while
@@ -17,7 +18,7 @@
 //! sent from this machine's cursor theme, frame by frame when it is animated.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -49,7 +50,7 @@ use smithay::{
 };
 use tileception_core::WindowId;
 use tileception_handoff::{
-    Area, Header, Message, Messenger, PeerId, PointerImage, VideoPart, pack, pack_pointer,
+    Area, Header, Message, Messenger, PeerId, PointerImage, Shown, VideoPart, changes, cut, pack, pack_pointer,
     video::{self, codec::Codec},
 };
 
@@ -59,8 +60,76 @@ use crate::{
     render::{OutputElement, enlarged, physical_point},
 };
 
-/// How long to wait for a picture to arrive before sending the next anyway.
-const ACK_WAIT: Duration = Duration::from_secs(2);
+/// How long to wait for pictures to arrive before sending the next anyway. The
+/// connection loses nothing, so a late answer means a slow link, and another
+/// picture behind it makes that worse. This is for a viewer that never answers.
+const ACK_WAIT: Duration = Duration::from_secs(10);
+/// The most pictures on their way at once,
+const MOST_IN_FLIGHT: usize = 6;
+/// and the most bytes of them after which another may still follow: about
+/// 50 ms on a link of 10 Mbit/s, so a slow one builds up little delay.
+const BYTES_IN_FLIGHT: u64 = 64 * 1024;
+
+/// The pictures sent that the other machine has not answered yet.
+///
+/// With only one at a time, a lost packet is always the last one sent. Nothing
+/// behind it shows the loss, so it is sent again only after a timeout: on
+/// Wi-Fi the picture then stands still for a fifth of a second. With more on
+/// the way, the next one shows it at once.
+/// A change that takes longer than this as tiles goes as video first.
+const LONG: Duration = Duration::from_millis(100);
+/// Less than this says little about how fast the link is.
+const MEASURED: u64 = 64 * 1024;
+/// Less than this is sent as tiles on any link.
+const SMALL: usize = 128 * 1024;
+/// Once video stands still on a slow link, its area is sent exactly in pieces
+/// of this many bytes before compression, so that new pictures overtake it,
+const PIECE: usize = 64 * 1024;
+/// with this many on their way at once.
+const PIECES: u64 = 3;
+/// They start this long after video stands still. On a slow link, its next
+/// frame may only be late, and pieces would hold it up further.
+const SETTLE: Duration = Duration::from_millis(700);
+/// Pieces are numbered from here, apart from the pictures, and small enough for
+/// JavaScript to hold exactly.
+const FIRST_PIECE: u64 = 1 << 52;
+
+#[derive(Default)]
+struct InFlight {
+    /// Each one's serial, when it went, and the stream's bytes before it.
+    pictures: VecDeque<(u64, Instant, u64)>,
+}
+
+impl InFlight {
+    fn add(&mut self, serial: u64, bytes_before: u64) {
+        if self.pictures.len() >= MOST_IN_FLIGHT {
+            self.pictures.pop_front();
+        }
+        self.pictures.push_back((serial, Instant::now(), bytes_before));
+    }
+
+    /// Pictures arrive in order, so the ones before `serial` did too. Returns
+    /// how long the last of them took, and how many bytes it was when the
+    /// stream has sent `bytes` in all.
+    fn answered(&mut self, serial: u64, bytes: u64) -> Option<(Duration, u64)> {
+        let mut last = None;
+        while let Some((_, when, before)) = self.pictures.pop_front_if(|(waiting, ..)| *waiting <= serial) {
+            let until = self.pictures.front().map_or(bytes, |(_, _, before)| *before);
+            last = Some((when.elapsed(), until.saturating_sub(before)));
+        }
+        last
+    }
+
+    /// Whether the next picture has to wait; `bytes` is what the stream has
+    /// sent in all.
+    fn full(&self, bytes: u64) -> bool {
+        let (Some((_, _, before)), Some((_, newest, _))) = (self.pictures.front(), self.pictures.back()) else {
+            return false;
+        };
+        let many = self.pictures.len() >= MOST_IN_FLIGHT || bytes.saturating_sub(*before) >= BYTES_IN_FLIGHT;
+        many && newest.elapsed() < ACK_WAIT
+    }
+}
 
 /// A picture's pixels, the areas of it that changed, and where the window
 /// and its popups are in it.
@@ -127,9 +196,45 @@ pub(crate) struct Sent {
     /// The size of the area sent as video now, 0 when none is.
     video_width: AtomicU64,
     video_height: AtomicU64,
+    /// Bytes a second that larger pictures took to be answered; 0 unknown.
+    rate: AtomicU64,
+    /// How long the last answer took, in milliseconds.
+    answer: AtomicU64,
+    /// The last piece answered; see `FIRST_PIECE`.
+    piece: AtomicU64,
 }
 
 impl Sent {
+    fn answered(&self, took: Duration, bytes: u64) {
+        self.answer.store(took.as_millis() as u64, Ordering::Relaxed);
+        if bytes >= MEASURED {
+            // A lost packet makes one picture slow, not the link: only several
+            // in a row bring this down.
+            let rate = (bytes as f64 / took.as_secs_f64().max(0.001)) as u64;
+            let before = self.rate.load(Ordering::Relaxed);
+            self.rate.store(rate.max(before / 4 * 3).max(1), Ordering::Relaxed);
+        }
+    }
+
+    /// Whether `bytes` would hold up the pictures after them.
+    fn takes_long(&self, bytes: usize) -> bool {
+        let rate = self.rate.load(Ordering::Relaxed);
+        rate > 0 && bytes >= SMALL && bytes as f64 / rate as f64 > LONG.as_secs_f64()
+    }
+
+    /// How the link does, in words.
+    pub(crate) fn link(&self) -> String {
+        let rate = match self.rate.load(Ordering::Relaxed) {
+            0 => "link speed unknown".to_owned(),
+            rate => format!("link about {:.0} Mbit/s", rate as f64 * 8.0 / 1e6),
+        };
+        format!("last answer took {} ms, {rate}", self.answer.load(Ordering::Relaxed))
+    }
+
+    fn bytes(&self) -> u64 {
+        self.tile_bytes.load(Ordering::Relaxed) + self.video_bytes.load(Ordering::Relaxed)
+    }
+
     /// One line's worth: how much went as tiles and as video.
     pub(crate) fn summary(&self) -> String {
         let megabytes = |bytes: &AtomicU64| bytes.load(Ordering::Relaxed) as f64 / 1e6;
@@ -162,8 +267,7 @@ pub(crate) struct Stream {
     /// The picture's size in pixels.
     size: (i32, i32),
     serial: u64,
-    /// When the last picture went, until it arrived.
-    sent: Option<Instant>,
+    in_flight: InFlight,
     /// Since when pictures wait for an answer.
     unanswered: Option<Instant>,
     jobs: mpsc::SyncSender<Job>,
@@ -190,6 +294,10 @@ impl Outlet for Messenger {
     }
 }
 
+fn pixels(areas: &[Area]) -> usize {
+    areas.iter().map(|area| area.width as usize * area.height as usize).sum()
+}
+
 /// The thread's side of a stream.
 struct Worker<O: Outlet> {
     peer: PeerId,
@@ -202,9 +310,19 @@ struct Worker<O: Outlet> {
     video: Option<video::Sender>,
     /// The round the video sender's state belongs to.
     video_round: u64,
+    /// What the other machine shows, and the round that belongs to.
+    shown: Shown,
+    shown_round: u64,
     /// The last picture sent, for sending its video area as tiles once the
     /// video stands still.
     last: Option<Job>,
+    /// What of the last video still has to be sent exactly, on a slow link.
+    pieces: VecDeque<Area>,
+    /// When they may go.
+    pieces_from: Instant,
+    /// The last piece sent, and when.
+    piece: u64,
+    piece_at: Instant,
     started: Instant,
 }
 
@@ -213,9 +331,11 @@ impl<O: Outlet> Worker<O> {
         self.round.load(Ordering::Acquire) == round
     }
 
-    /// Sends the tiles of `areas`. False when the connection is gone.
-    fn send_tiles(&self, job: &Job, areas: &[Area]) -> bool {
-        for message in pack(&job.header, &job.pixels, areas) {
+    /// Sends the tiles of `areas` that differ from what the other machine
+    /// shows. False when the connection is gone.
+    fn send_tiles(&mut self, job: &Job, areas: &[Area]) -> bool {
+        let areas = self.shown.differences(job.header.width, job.header.height, &job.pixels, areas);
+        for message in pack(&job.header, &job.pixels, &areas) {
             if !self.current(job.round) {
                 break;
             }
@@ -252,10 +372,24 @@ impl<O: Outlet> Worker<O> {
         if !self.current(job.round) {
             return true;
         }
-        let Some(sender) = self.video.as_mut() else {
+        if self.shown_round != job.round {
+            self.shown.reset();
+            self.shown_round = job.round;
+        }
+        if self.video_round != job.round
+            || self
+                .last
+                .as_ref()
+                .is_some_and(|last| (last.header.width, last.header.height) != (job.header.width, job.header.height))
+        {
+            self.pieces.clear();
+        }
+        if self.video.is_none() {
             self.totals.pictures.fetch_add(1, Ordering::Relaxed);
             return self.send_tiles(&job, &job.changed);
-        };
+        }
+        let changed = self.changed(&job);
+        let Some(sender) = self.video.as_mut() else { return true };
         // Pictures were dropped since the last one: what the other machine
         // shows is unknown, and video starts over.
         if self.video_round != job.round {
@@ -266,12 +400,23 @@ impl<O: Outlet> Worker<O> {
             sender.want_key();
         }
         let now = self.started.elapsed();
-        let outgoing = sender.picture(now, job.header.width, job.header.height, &job.pixels, &job.changed);
+        let beside = sender.beside(&changed);
+        let hurry = self.takes_long(&job, &beside);
+        let Some(sender) = self.video.as_mut() else { return true };
+        if hurry {
+            sender.begin(now, job.header.width, job.header.height, &job.pixels, &changed);
+        }
+        let outgoing = sender.picture(now, job.header.width, job.header.height, &job.pixels, &changed);
         let playing = sender.playing();
         self.totals.playing(playing);
         self.totals.pictures.fetch_add(1, Ordering::Relaxed);
         if !outgoing.video.is_empty() {
             self.totals.video_frames.fetch_add(1, Ordering::Relaxed);
+            if let Some(area) = playing {
+                self.shown.forget(area);
+            }
+            // It moves again: sent exactly once it stands still again.
+            self.pieces.clear();
         }
         // The frame first: the last message of the tiles shows the picture.
         if !self.send_video(job.round, outgoing.video) {
@@ -280,7 +425,65 @@ impl<O: Outlet> Worker<O> {
         let sent = self.send_tiles(&job, &outgoing.tiles);
         // Kept only while video plays: its area is sent from it once still.
         // Not a capture of a window nobody watches any more.
-        self.last = playing.is_some().then_some(job);
+        self.last = (playing.is_some() || !self.pieces.is_empty()).then_some(job);
+        sent
+    }
+
+    /// What to take for changed in a picture, when looking for video. Programs
+    /// redraw a whole window for a blinking cursor: that must not pass for a
+    /// video that plays on. A real one changes nearly all it redraws, and then
+    /// its own rectangles say best where it is.
+    fn changed(&self, job: &Job) -> Vec<Area> {
+        let Header { width, height, .. } = job.header;
+        // What was sent as video is not known exactly; the picture is.
+        let areas = match &self.last {
+            Some(last) if (last.header.width, last.header.height) == (width, height) => {
+                changes(&last.pixels, &job.pixels, width, height, &job.changed)
+            }
+            _ => self.shown.look(width, height, &job.pixels, &job.changed),
+        };
+        if pixels(&areas) * 2 >= pixels(&job.changed) { job.changed.clone() } else { areas }
+    }
+
+    /// Whether sending `changed` as tiles would hold up the pictures after it.
+    fn takes_long(&self, job: &Job, changed: &[Area]) -> bool {
+        self.totals.takes_long(pixels(changed) * 4) && {
+            let messages = pack(&job.header, &job.pixels, changed);
+            let tiles = messages.iter().flat_map(|message| &message.tiles);
+            self.totals.takes_long(tiles.map(|tile| tile.pixels.len()).sum())
+        }
+    }
+
+    /// Sends the next piece of what has to be exact, when few are on their way.
+    /// False when the connection is gone.
+    fn piece(&mut self) -> bool {
+        if self.pieces.is_empty() || Instant::now() < self.pieces_from {
+            return true;
+        }
+        // One that waits for long was dropped, as when the session locked.
+        let answered = self.totals.piece.load(Ordering::Acquire);
+        if self.piece.saturating_sub(answered) >= PIECES && self.piece_at.elapsed() < ACK_WAIT {
+            return true;
+        }
+        let Some(mut job) = self.last.take() else {
+            self.pieces.clear();
+            return true;
+        };
+        let mut areas = Vec::new();
+        let mut bytes = 0;
+        while bytes < PIECE
+            && let Some(tile) = self.pieces.pop_front()
+        {
+            bytes += tile.width as usize * tile.height as usize * 4;
+            areas.push(tile);
+        }
+        self.piece += 1;
+        self.piece_at = Instant::now();
+        let serial = std::mem::replace(&mut job.header.serial, self.piece);
+        let sent = self.send_tiles(&job, &areas);
+        job.header.serial = serial;
+        let keep = !self.pieces.is_empty() || self.video.as_ref().is_some_and(|sender| sender.playing().is_some());
+        self.last = keep.then_some(job);
         sent
     }
 
@@ -290,26 +493,39 @@ impl<O: Outlet> Worker<O> {
         // A capture from before a pause is not sent, so not kept either.
         if self.last.as_ref().is_some_and(|job| !self.current(job.round)) {
             self.last = None;
+            self.pieces.clear();
         }
         let Some(sender) = self.video.as_mut() else { return true };
         let exact = sender.idle(self.started.elapsed());
         let playing = sender.playing();
         self.totals.playing(playing);
-        let sent = match (exact, self.last.as_ref()) {
-            (Some(area), Some(job)) => self.send_tiles(job, &[area]),
+        let last = self.last.take();
+        let sent = match (exact, &last) {
+            (Some(area), Some(job)) => {
+                if self.totals.takes_long(pixels(&[area]) * 4) {
+                    self.pieces = cut(area, job.header.width, job.header.height).into();
+                    self.pieces_from = Instant::now() + SETTLE;
+                    true
+                } else {
+                    self.send_tiles(job, &[area])
+                }
+            }
             _ => true,
         };
-        // Video ended: the capture kept for its area (a whole window, 32 MiB
-        // at 4K) is not needed again.
-        if playing.is_none() {
-            self.last = None;
-        }
-        sent
+        // Once video ended, the capture kept for its area (a whole window,
+        // 32 MiB at 4K) is not needed again.
+        self.last = last.filter(|_| playing.is_some() || !self.pieces.is_empty());
+        sent && self.piece()
     }
 
     fn run(mut self, jobs: &mpsc::Receiver<Job>) {
         loop {
-            let wait = self.video.as_ref().and_then(video::Sender::next_check);
+            let mut wait = self.video.as_ref().and_then(video::Sender::next_check);
+            if !self.pieces.is_empty() {
+                // Looks for answers to the pieces sent.
+                let soon = self.started.elapsed() + Duration::from_millis(4);
+                wait = Some(wait.map_or(soon, |due| due.min(soon)));
+            }
             let job = match wait {
                 Some(due) => match jobs.recv_timeout(due.saturating_sub(self.started.elapsed())) {
                     Ok(job) => Some(job),
@@ -348,7 +564,7 @@ impl Stream {
         let round = Arc::new(AtomicU64::new(0));
         let busy = Arc::new(AtomicBool::new(false));
         let key = Arc::new(AtomicBool::new(false));
-        let totals = Arc::new(Sent::default());
+        let totals = Arc::new(Sent { piece: AtomicU64::new(FIRST_PIECE), ..Sent::default() });
         let worker = Worker {
             peer,
             outlet,
@@ -358,7 +574,13 @@ impl Stream {
             totals: totals.clone(),
             video: codec.map(|codec| video::Sender::new(codec, window)),
             video_round: 0,
+            shown: Shown::default(),
+            shown_round: 0,
             last: None,
+            pieces: VecDeque::new(),
+            pieces_from: Instant::now(),
+            piece: FIRST_PIECE,
+            piece_at: Instant::now(),
             started: Instant::now(),
         };
         let started =
@@ -372,7 +594,7 @@ impl Stream {
             damage: None,
             size: (0, 0),
             serial: 0,
-            sent: None,
+            in_flight: InFlight::default(),
             unanswered: None,
             jobs,
             busy,
@@ -388,11 +610,15 @@ impl Stream {
     }
 
     pub(crate) fn acked(&mut self, serial: u64) {
+        if serial >= FIRST_PIECE {
+            self.totals.piece.fetch_max(serial, Ordering::Release);
+            return;
+        }
         // Any answer shows that the other side still draws; a newer picture
         // waits from now on.
         self.unanswered = self.unanswered.filter(|_| serial != self.serial).map(|_| Instant::now());
-        if serial == self.serial {
-            self.sent = None;
+        if let Some((took, bytes)) = self.in_flight.answered(serial, self.totals.bytes()) {
+            self.totals.answered(took, bytes);
         }
     }
 
@@ -407,12 +633,12 @@ impl Stream {
         self.texture = None;
         self.damage = None;
         self.size = (0, 0);
-        self.sent = None;
+        self.in_flight = InFlight::default();
         self.unanswered = None;
     }
 
     pub(crate) fn waiting(&self) -> bool {
-        self.busy.load(Ordering::Acquire) || self.sent.is_some_and(|since| since.elapsed() < ACK_WAIT)
+        self.busy.load(Ordering::Acquire) || self.in_flight.full(self.totals.bytes())
     }
 
     /// The picture's size in pixels, as last captured.
@@ -436,10 +662,9 @@ impl Stream {
             grab,
         };
         let round = self.round.load(Ordering::Acquire);
+        self.in_flight.add(self.serial, self.totals.bytes());
         self.busy.store(true, Ordering::Release);
-        if self.jobs.try_send(Job { round, header, pixels, changed }).is_ok() {
-            self.sent = Some(Instant::now());
-        } else {
+        if self.jobs.try_send(Job { round, header, pixels, changed }).is_err() {
             // The worker is still sending an older picture. This capture
             // advanced damage tracking, so a dropped job must be followed by
             // a whole picture, never a delta. Keep any picture already in
@@ -449,7 +674,6 @@ impl Stream {
             self.damage = None;
             self.size = (0, 0);
             self.busy.store(false, Ordering::Release);
-            self.sent = Some(Instant::now());
         }
     }
 }
@@ -849,6 +1073,30 @@ mod tests {
     }
 
     #[test]
+    fn a_few_small_pictures_may_be_on_their_way() {
+        let mut flight = InFlight::default();
+        assert!(!flight.full(0));
+        for serial in 1..=MOST_IN_FLIGHT as u64 {
+            assert!(!flight.full(serial * 100), "picture {serial} may go");
+            flight.add(serial, serial * 100);
+        }
+        assert!(flight.full(1000));
+        // An answer stands for the pictures before it as well.
+        assert!(flight.answered(4, 1000).is_some_and(|(_, bytes)| bytes == 100));
+        assert_eq!(flight.pictures.len(), MOST_IN_FLIGHT - 4);
+        assert!(!flight.full(1000));
+    }
+
+    #[test]
+    fn a_large_picture_is_waited_for() {
+        let mut flight = InFlight::default();
+        flight.add(1, 500);
+        assert!(flight.full(500 + BYTES_IN_FLIGHT));
+        assert!(flight.answered(1, 600).is_some_and(|(_, bytes)| bytes == 100));
+        assert!(!flight.full(500 + BYTES_IN_FLIGHT));
+    }
+
+    #[test]
     fn what_was_sent_reads_as_one_line() {
         let sent = Sent::default();
         sent.pictures.store(12, Ordering::Relaxed);
@@ -974,7 +1222,13 @@ mod tests {
             totals: Arc::new(Sent::default()),
             video: codec.map(|codec| video::Sender::new(codec, 5)),
             video_round: 0,
+            shown: Shown::default(),
+            shown_round: 0,
             last: None,
+            pieces: VecDeque::new(),
+            pieces_from: Instant::now(),
+            piece: FIRST_PIECE,
+            piece_at: Instant::now(),
             started: Instant::now(),
         }
     }

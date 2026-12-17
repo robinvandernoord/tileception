@@ -64,6 +64,20 @@ with the wire format in `tileception-handoff`).
 
 - Pictures travel as LZ4-compressed tiles of what changed, exact and cheap
   for ordinary windows.
+- The sender keeps what the other side shows (`picture::Shown`) and sends only
+  pixels that differ. Damage alone is not enough: programs redraw a whole window
+  without changing it, for example when the pointer enters a part of it, and on
+  Wi-Fi each resend made the pointer stutter.
+- Up to six pictures, or about 64 KiB, may wait for an answer at once
+  (`InFlight` in `stream.rs`). With one at a time, nothing follows a lost packet
+  to reveal it, so the picture stands still until a timeout.
+- A change too large for the link's measured speed goes as video at once, without
+  waiting for a steady frame rate: sent as tiles, such changes keep the rate too
+  low to ever count as video, and megabytes pile up until the page is given up.
+  When the area stands still it is sent exactly, in pieces with room for newer
+  pictures between them.
+- The bridge to browsers keeps at most 512 KiB on its way (`SEND_WINDOW`). Data
+  already handed to QUIC can no longer be replaced by a newer picture.
 - Menus and other popups are part of their window's picture, placed from the
   window's corner. An X11 program's windows sit on a stand-in screen where the
   other machine shows them; when a window's place there changes, its open X11

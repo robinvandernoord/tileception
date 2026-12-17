@@ -12,6 +12,7 @@ const PORT = 24850;
 const PATH = "/handoff";
 const STORE = "tileception-handoff-machines";
 const OPTIONS = "tileception-handoff-options";
+export const SENDING_OFF = "Sending copied items is off. Turn it on in Settings > Clipboard.";
 const OPENING_MS = 8000;
 const PING_MS = 2000;
 // A lost connection is tried again this often, at most this far apart (ms).
@@ -151,7 +152,7 @@ export class Client extends EventTarget {
 
   #link = null;
   #desk = null;
-  #options = { decoder: "auto", touch: "direct" };
+  #options = { decoder: "auto", touch: "direct", clipboardOut: true, clipboardIn: false };
   #reconnects = 0;
   // The timer of the next try, for the machine whose connection was lost.
   #retry = null;
@@ -817,7 +818,9 @@ class Desk {
       if (this.#pasting) return;
       event.preventDefault();
       const text = event.clipboardData?.getData("text/plain");
-      if (text && this.#linked) this.offer(text);
+      if (!text || !this.#linked) return;
+      if (this.#client.option("clipboardOut")) this.offer(text);
+      else this.#client.toast(SENDING_OFF);
     });
     this.#resize = new ResizeObserver(() => this.#layout());
     this.#resize.observe(element);
@@ -2034,7 +2037,8 @@ class Desk {
     }
     // Keys the browser keeps for itself still reach it.
     if (event.code === "F11" || (event.code === "F5" && !event.ctrlKey)) return;
-    if (pressed && isPasteKey(event)) {
+    // With sending off it is a key like any other: the machine pastes its own.
+    if (pressed && isPasteKey(event) && this.#client.option("clipboardOut")) {
       // Not prevented, so the browser pastes: #paste sends the key then.
       this.#pasting?.send();
       const pasting = {
@@ -2228,7 +2232,7 @@ class Desk {
 
   // The machine copied something: text goes to this device's clipboard.
   #machineSelection({ target, version, mime_types }) {
-    if (target !== "Clipboard") return;
+    if (target !== "Clipboard" || !this.#client.option("clipboardIn")) return;
     const type = TEXT_TYPES.find((candidate) => mime_types.includes(candidate));
     if (!type) return;
     const request = ++this.#requests;
@@ -2249,7 +2253,8 @@ class Desk {
       bytes.set(piece, at);
       at += piece.length;
     }
-    if (this.#copying?.request !== request) return;
+    // Receiving may have been turned off since.
+    if (this.#copying?.request !== request || !this.#client.option("clipboardIn")) return;
     const copied = { machine: this.#client.machine?.id, version: this.#copying.version, text: new TextDecoder().decode(bytes) };
     const last = this.#copied;
     // The machine offers its clipboard again after a reconnect. Writing the
@@ -2286,6 +2291,8 @@ class SharedWindow {
   // The decoder showed a frame.
   #shown = false;
   #timing = new Map();
+  // Exact parts painted while older video frames were still being decoded.
+  #covers = [];
   #decodeTimes = [];
   // The machine's whole screen rather than one of its windows: no bar,
   // its shape kept, zoomed and moved here.
@@ -2507,7 +2514,11 @@ class SharedWindow {
     }
     for (const area of event.dirty) {
       const pixels = client.pixels(this.#id, area);
-      if (pixels) this.#context.putImageData(new ImageData(pixels, area.width, area.height), area.left, area.top);
+      if (!pixels) continue;
+      const image = new ImageData(pixels, area.width, area.height);
+      this.#context.putImageData(image, area.left, area.top);
+      // A frame still being decoded is older than this.
+      if (this.#timing.size) this.#covers.push({ frame: this.#frames, image, area });
     }
     this.#pictures++;
     this.#pictured = performance.now();
@@ -2583,6 +2594,7 @@ class SharedWindow {
         if (timing) {
           const { area } = timing;
           this.#context.drawImage(frame, 0, 0, area.width, area.height, area.left, area.top, area.width, area.height);
+          this.#cover(frame.timestamp / 1000);
           this.#measure(performance.now() - timing.queued);
         }
         frame.close();
@@ -2595,6 +2607,14 @@ class SharedWindow {
     this.#shown = false;
     this.#decoder.configure({ codec: this.#codec, optimizeForLatency: true, hardwareAcceleration: this.#acceleration });
     this.#waitingForKey = true;
+  }
+
+  // Exact pixels that came after frame `number` go over it again. Those no
+  // older frame is still to come for are done.
+  #cover(number) {
+    for (const { frame, image, area } of this.#covers) if (frame >= number) this.#context.putImageData(image, area.left, area.top);
+    const oldest = this.#timing.size ? this.#timing.keys().next().value / 1000 : Infinity;
+    this.#covers = this.#covers.filter(({ frame }) => frame >= oldest);
   }
 
   // With "auto", each decoder is timed on its first frames, and the
@@ -2619,6 +2639,7 @@ class SharedWindow {
     this.#decoder = null;
     this.#waitingForKey = true;
     this.#timing.clear();
+    this.#covers = [];
   }
 
   restartVideo() {
@@ -2634,6 +2655,7 @@ class SharedWindow {
         journal.note(`video stops: ${reason}`);
         this.#decoder = null;
         this.#timing.clear();
+        this.#covers = [];
         this.#desk.videoFailed();
         return;
       }
@@ -2643,6 +2665,7 @@ class SharedWindow {
 
   #lose(reason) {
     this.#timing.clear();
+    this.#covers = [];
     this.#decoder = null;
     this.#waitingForKey = true;
     this.#desk.lost(this.#id, reason);

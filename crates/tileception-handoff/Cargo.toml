@@ -34,5 +34,5 @@ snow = "0.10"
 spake2 = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"], optional = true }
 tracing = { version = "0.1", optional = true }
-wtransport = { version = "0.7", default-features = false, features = ["ring"], optional = true }
+wtransport = { version = "0.7", default-features = false, features = ["ring", "quinn"], optional = true }
 zeroize = "1"
