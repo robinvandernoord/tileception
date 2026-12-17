@@ -1,6 +1,6 @@
 //! The file-action reel: when `general.file_actions` is on, dragging local
 //! files shows a small panel beside the drag's card with what Shift, Ctrl
-//! and Alt hold for them (Convert, Tools, Actions; see `file_actions.rs`).
+//! and Alt hold for them (Convert, Tools, Actions; see `catalog.rs` in `tileception-files`).
 //!
 //! Tapping one of those keys opens its list as a reel; the wheel and Up and
 //! Down browse it, going around within the open list. Tapping

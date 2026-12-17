@@ -71,15 +71,17 @@ if [ -n "$cargo_target" ]; then
     export "CARGO_TARGET_${target_env}_LINKER=$DEB_HOST_GNU_TYPE-gcc"
     export PKG_CONFIG_ALLOW_CROSS=1
     export PKG_CONFIG_LIBDIR="/usr/lib/$DEB_HOST_MULTIARCH/pkgconfig:/usr/share/pkgconfig"
-    cargo build --locked --profile dist -p tileception -p tileception-updates --target "$cargo_target"
+    cargo build --locked --profile dist -p tileception -p tileception-updates -p tileception-files --target "$cargo_target"
     scripts/build-clipboard-helper.sh --package --target "$cargo_target"
     built="$target_dir/$cargo_target/dist/tileception"
     built_updates_helper="$target_dir/$cargo_target/dist/tileception-updates-helper"
+    built_files="$target_dir/$cargo_target/dist/tileception-files"
 else
-    cargo build --locked --profile dist -p tileception -p tileception-updates
+    cargo build --locked --profile dist -p tileception -p tileception-updates -p tileception-files
     scripts/build-clipboard-helper.sh --package
     built="$target_dir/dist/tileception"
     built_updates_helper="$target_dir/dist/tileception-updates-helper"
+    built_files="$target_dir/dist/tileception-files"
 fi
 
 out="${DEB_OUT:-$target_dir/deb}"
@@ -131,6 +133,10 @@ done
 # The update manager's helper, which pkexec runs as root, and the polkit
 # policy that names its path.
 install -D -m 755 "$built_updates_helper" "$root/usr/libexec/tileception-updates-helper"
+# File actions and LocalSend transfers, which the compositor starts and a
+# shell can use by itself.
+install -D -m 755 "$built_files" "$root/usr/bin/tileception-files"
+"${binutils_prefix}strip" --strip-unneeded "$root/usr/bin/tileception-files"
 "${binutils_prefix}strip" --strip-unneeded "$root/usr/libexec/tileception-updates-helper"
 install -D -m 644 resources/org.tileception.updates.policy \
     "$root/usr/share/polkit-1/actions/org.tileception.updates.policy"
@@ -178,7 +184,8 @@ printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "$package" "$package" > 
 abs_bin=$(realpath "$bin")
 abs_helper=$(realpath "$root/usr/bin/tileception-clip-persist")
 abs_updates_helper=$(realpath "$root/usr/libexec/tileception-updates-helper")
-shlibs=$(cd "$shlibs_dir" && dpkg-shlibdeps -O "$abs_bin" "$abs_helper" "$abs_updates_helper" \
+abs_files=$(realpath "$root/usr/bin/tileception-files")
+shlibs=$(cd "$shlibs_dir" && dpkg-shlibdeps -O "$abs_bin" "$abs_helper" "$abs_updates_helper" "$abs_files" \
     | sed -n 's/^shlibs:Depends=//p')
 
 # Companion programs, from deps/debian.txt: Xwayland is required, the rest of

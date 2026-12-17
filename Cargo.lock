@@ -3680,25 +3680,22 @@ dependencies = [
  "getrandom 0.3.4",
  "hashbrown",
  "html-escape",
- "if-addrs",
  "image",
  "libc",
  "png 0.18.1",
  "pulldown-cmark",
  "resvg",
  "rodio",
- "rustls",
  "serde",
  "serde_json",
- "sha2",
  "smithay",
  "smithay-drm-extras",
- "socket2",
  "taffy",
  "tileception-acp",
  "tileception-apps",
  "tileception-auth",
  "tileception-core",
+ "tileception-files",
  "tileception-handoff",
  "tileception-home",
  "tileception-media",
@@ -3749,6 +3746,22 @@ name = "tileception-core"
 version = "0.31.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "tileception-files"
+version = "0.31.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "if-addrs",
+ "image",
+ "libc",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2",
+ "tracing",
 ]
 
 [[package]]

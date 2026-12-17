@@ -85,7 +85,7 @@ check-deps:
 
 build: tools
 	cargo plane exec scripts/deps.sh check build
-	cargo plane build --release -p tileception -p tileception-updates
+	cargo plane build --release -p tileception -p tileception-updates -p tileception-files
 	scripts/build-clipboard-helper.sh target/release
 
 clean:
@@ -134,6 +134,7 @@ try-greeter: tools
 # The same build as `make install` (the dev-install profile), so one serves both.
 nested: tools
 	scripts/build-clipboard-helper.sh target/dev-install
+	cargo plane build --profile dev-install -p tileception-files
 	cargo plane run --profile dev-install -p tileception -- --nested
 
 # The promo video: headless demo sessions recorded scene by scene, then cut

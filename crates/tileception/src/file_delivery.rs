@@ -1,5 +1,5 @@
 //! What becomes of a file action once it is chosen: its job runs in the
-//! background (`file_jobs.rs`), a notification offers to cancel a slow one,
+//! files program (`tileception-files`), a notification offers to cancel a slow one,
 //! and the result goes where the files were let go of.
 //!
 //! Let go of over a program's window, the result is dropped on that window
@@ -34,6 +34,7 @@ use smithay::{
     utils::{IsAlive, Logical, Point, SERIAL_COUNTER},
     wayland::selection::data_device::{SourceMetadata, start_dnd},
 };
+use tileception_files::helper as files_helper;
 use tileception_notify::Urgency;
 
 use crate::{
@@ -41,7 +42,7 @@ use crate::{
     commands::Command,
     file_actions::{self, Effect, Family, Selection, Status},
     file_chooser::Pick,
-    file_jobs::{self, Handle, Job, Outcome, Output, Recipe},
+    file_jobs::{self, Handle, Job, Outcome, Output, Recipe, Secret},
     launcher::Clip,
     local_receive,
     local_send::{self, Peer},
@@ -68,7 +69,8 @@ pub struct Target {
 pub struct FileJobs {
     next: u64,
     running: HashMap<u64, Running>,
-    results: Option<channel::Sender<(u64, Outcome)>>,
+    /// Old staging folders were cleared, which the first job sees to.
+    pruned: bool,
     /// A result hovering over the window it is for.
     delivery: Option<Delivery>,
     /// What the last delivery hands to the program that took it, which
@@ -82,14 +84,22 @@ pub struct FileJobs {
     receiving: Option<Receiving>,
 }
 
-/// Listening for files from LocalSend devices (`local_receive.rs`).
+/// Listening for files from LocalSend devices: the files program at it,
+/// which stops when its input closes.
 struct Receiving {
-    receiver: local_receive::Receiver,
+    program: files_helper::Call,
     folder: PathBuf,
     idle_minutes: u32,
     /// The notification that says so, with the button that stops it.
     notification: Option<u32>,
-    events: smithay::reexports::calloop::RegistrationToken,
+}
+
+/// What the files program let know.
+enum Said {
+    /// A line it printed.
+    Line(String),
+    /// It ended.
+    Ended,
 }
 
 /// Files that wait for the device they go to.
@@ -145,18 +155,7 @@ fn downloads_folder() -> PathBuf {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let settings = std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
     let listed = std::fs::read_to_string(settings.join("user-dirs.dirs")).unwrap_or_default();
-    downloads_in(&listed, &home)
-}
-
-/// The downloads folder a `user-dirs.dirs` file names.
-fn downloads_in(listed: &str, home: &std::path::Path) -> PathBuf {
-    let named = listed.lines().find_map(|line| line.trim().strip_prefix("XDG_DOWNLOAD_DIR="));
-    let named = named.map(|value| value.trim().trim_matches('"'));
-    match named.map(|value| (value.strip_prefix("$HOME"), value)) {
-        Some((Some(rest), _)) if !rest.trim_matches('/').is_empty() => home.join(rest.trim_start_matches('/')),
-        Some((None, value)) if value.starts_with('/') => PathBuf::from(value),
-        _ => home.join("Downloads"),
-    }
+    local_receive::downloads_in(&listed, &home)
 }
 
 fn stage_root() -> PathBuf {
@@ -211,13 +210,7 @@ impl Tileception {
                 let label = label.to_string();
                 self.choose_file("Move to", Pick::Folder, from, move |state, chosen| match chosen {
                     Ok(Some(folder)) => {
-                        let job = Job {
-                            recipe: Recipe::MoveTo(folder),
-                            naming: file_jobs::Naming::Says(""),
-                            inputs: files,
-                            label,
-                        };
-                        state.start_file_job(job, None);
+                        state.start_file_job(Job::move_to(files, folder, label), None);
                     }
                     Ok(None) => {}
                     Err(error) => state.notify_locally("Could not ask where to move to", &error, Urgency::Normal),
@@ -245,23 +238,68 @@ impl Tileception {
         }
     }
 
-    /// Looks for nearby devices that take files, then asks which one.
-    fn find_send_devices(&mut self, files: Vec<PathBuf>) {
-        let (sender, receiver) = channel::channel::<Vec<Peer>>();
-        let mut files = Some(files);
-        let registered = self.loop_handle.insert_source(receiver, move |event, _, state| {
-            if let (channel::Event::Msg(peers), Some(files)) = (event, files.take()) {
-                state.send_devices_found(files, peers);
+    /// Starts the files program (`tileception-files`), which does the work
+    /// outside the compositor. `each` hears on the main loop what it
+    /// prints, a line at a time, and then that it ended.
+    fn files_program(
+        &mut self,
+        arguments: &[&str],
+        input: &[u8],
+        keep_input: bool,
+        mut each: impl FnMut(&mut Tileception, Said) + 'static,
+    ) -> Result<files_helper::Call, String> {
+        let (sender, said) = channel::channel::<Said>();
+        // Its place in the loop, to leave once the program has ended.
+        let place = std::rc::Rc::new(std::cell::Cell::new(None));
+        let registered = self.loop_handle.insert_source(said, {
+            let place = place.clone();
+            move |event, _, state| {
+                let channel::Event::Msg(said) = event else { return };
+                let ended = matches!(said, Said::Ended);
+                each(state, said);
+                if let (true, Some(token)) = (ended, place.take()) {
+                    state.loop_handle.remove(token);
+                }
             }
         });
-        if let Err(error) = registered {
-            return tracing::error!("file actions: cannot hear from the device search: {error}");
+        let token = registered.map_err(|error| format!("cannot hear from the files program: {error}"))?;
+        place.set(Some(token));
+        let lines = sender.clone();
+        let arguments: Vec<std::ffi::OsString> = arguments.iter().map(Into::into).collect();
+        let started = files_helper::call(
+            &arguments,
+            input,
+            keep_input,
+            move |line| {
+                let _ = lines.send(Said::Line(line));
+            },
+            move |_well| {
+                let _ = sender.send(Said::Ended);
+            },
+        );
+        if started.is_err()
+            && let Some(token) = place.take()
+        {
+            self.loop_handle.remove(token);
         }
-        let started = std::thread::Builder::new().name("tileception-send-search".into()).spawn(move || {
-            let _ = sender.send(local_send::discover(local_send::SEARCH));
+        started
+    }
+
+    /// Looks for nearby devices that take files, then asks which one.
+    fn find_send_devices(&mut self, files: Vec<PathBuf>) {
+        let mut files = Some(files);
+        let mut printed = String::new();
+        let started = self.files_program(&["devices", "--json"], b"", false, move |state, said| match said {
+            Said::Line(line) => printed = line,
+            Said::Ended => {
+                let peers = serde_json::from_str::<Vec<Peer>>(&printed).unwrap_or_default();
+                if let Some(files) = files.take() {
+                    state.send_devices_found(files, peers);
+                }
+            }
         });
         if let Err(error) = started {
-            tracing::error!("file actions: cannot search for devices: {error}");
+            self.notify_locally("Could not look for devices", &error, Urgency::Normal);
         }
     }
 
@@ -302,15 +340,13 @@ impl Tileception {
         Ok(())
     }
 
-    fn send_to_device(&mut self, peer: Peer, files: Vec<PathBuf>, pin: Option<file_jobs::Secret>) {
-        let label = format!("Send to {}", peer.alias);
-        let job = Job { recipe: Recipe::Send(peer, pin), naming: file_jobs::Naming::Says(""), inputs: files, label };
-        self.start_file_job(job, None);
+    fn send_to_device(&mut self, peer: Peer, files: Vec<PathBuf>, pin: Option<Secret>) {
+        self.start_file_job(Job::send(files, peer, pin), None);
     }
 
     /// The password prompt was answered with a device's PIN: send again.
     pub(crate) fn send_pin_given(&mut self, peer: Peer, files: Vec<PathBuf>, pin: &str) {
-        self.send_to_device(peer, files, Some(file_jobs::Secret(pin.trim().to_string())));
+        self.send_to_device(peer, files, Some(Secret(pin.trim().to_string())));
     }
 
     /// A file Tileception made itself, such as an edited picture, goes
@@ -358,40 +394,33 @@ impl Tileception {
         if !folder.is_absolute() {
             return Err(format!("{} is not a full path", folder.display()));
         }
-        let identity = local_receive::Identity::load_or_make(&local_receive::identity_folder())?;
-        let (sender, events) = channel::channel::<local_receive::Event>();
-        let events = self
-            .loop_handle
-            .insert_source(events, |event, _, state| {
-                if let channel::Event::Msg(event) = event {
-                    state.localsend_event(event);
-                }
-            })
-            .map_err(|error| format!("cannot hear from the receiver: {error}"))?;
         let idle_minutes = config.idle_minutes.max(1);
-        let idle = Duration::from_secs(u64::from(idle_minutes) * 60);
-        let sender = std::sync::Mutex::new(sender);
-        let report = move |event| {
-            if let Ok(sender) = sender.lock() {
-                let _ = sender.send(event);
+        let folder_text = folder.to_string_lossy().into_owned();
+        let minutes = idle_minutes.to_string();
+        let arguments =
+            ["receive", "--json", "--until-input-closes", "--folder", &folder_text, "--idle-minutes", &minutes];
+        let program = self.files_program(&arguments, b"", true, |state, said| match said {
+            Said::Line(line) => match serde_json::from_str::<local_receive::Event>(&line) {
+                Ok(event) => state.localsend_event(event),
+                Err(error) => tracing::warn!("localsend: the files program said {line:?}: {error}"),
+            },
+            // Without having said that it stopped, it broke off.
+            Said::Ended => {
+                if state.file_jobs.receiving.is_some() {
+                    let ended = Err("the files program stopped; the log says more".to_string());
+                    state.localsend_event(local_receive::Event::Stopped(ended));
+                }
             }
-        };
-        let receiver = match local_receive::start(folder.clone(), idle, &identity, None, report) {
-            Ok(receiver) => receiver,
-            Err(error) => {
-                self.loop_handle.remove(events);
-                return Err(error);
-            }
-        };
+        })?;
         let said = format!("receiving into {}", folder.display());
-        self.file_jobs.receiving = Some(Receiving { receiver, folder, idle_minutes, notification: None, events });
+        self.file_jobs.receiving = Some(Receiving { program, folder, idle_minutes, notification: None });
         Ok(said)
     }
 
     /// Stops taking files from LocalSend devices.
     pub(crate) fn localsend_stop(&mut self) {
-        if let Some(receiving) = &self.file_jobs.receiving {
-            receiving.receiver.stop();
+        if let Some(receiving) = &mut self.file_jobs.receiving {
+            receiving.program.close_input();
         }
     }
 
@@ -429,7 +458,6 @@ impl Tileception {
             }
             Event::Stopped(ended) => {
                 let Some(receiving) = self.file_jobs.receiving.take() else { return };
-                self.loop_handle.remove(receiving.events);
                 if let Some(notification) = receiving.notification {
                     self.close_local_notification(notification);
                 }
@@ -443,10 +471,7 @@ impl Tileception {
 
     /// The password prompt was answered for PDFs: make the copies.
     pub(crate) fn pdf_password_given(&mut self, files: Vec<PathBuf>, protect: bool, label: String, password: &str) {
-        let secret = file_jobs::Secret(password.to_string());
-        let (recipe, word) =
-            if protect { (Recipe::PdfProtect(secret), "protected") } else { (Recipe::PdfUnlock(secret), "unlocked") };
-        let job = Job { recipe, naming: file_jobs::Naming::Copy(word, None), inputs: files, label };
+        let job = Job::pdf_password(files, protect, Secret(password.to_string()), label);
         let target = self.file_jobs.asked_target.take();
         self.start_file_job(job, target);
     }
@@ -467,19 +492,10 @@ impl Tileception {
         self.offer_clipboard(mime_types, Clip::Saved(Arc::from(types)));
     }
 
-    /// Starts a job in the background. Returns its number, for cancelling.
+    /// Starts a job in the files program. Returns its number, for
+    /// cancelling.
     pub(crate) fn start_file_job(&mut self, job: Job, target: Option<Target>) -> u64 {
-        if self.file_jobs.results.is_none() {
-            let (sender, receiver) = channel::channel::<(u64, Outcome)>();
-            let registered = self.loop_handle.insert_source(receiver, |event, _, state| {
-                if let channel::Event::Msg((number, outcome)) = event {
-                    state.file_job_finished(number, outcome);
-                }
-            });
-            match registered {
-                Ok(_) => self.file_jobs.results = Some(sender),
-                Err(error) => tracing::error!("file actions: cannot hear from jobs: {error}"),
-            }
+        if !std::mem::replace(&mut self.file_jobs.pruned, true) {
             prune_stages();
         }
         self.file_jobs.next += 1;
@@ -496,13 +512,25 @@ impl Tileception {
             _ => None,
         };
         let stage = stage_root().join(format!("{}-{number}", std::process::id()));
-        let results = self.file_jobs.results.clone();
+        // The request goes in on the program's input: a password in it is
+        // not for the list of running programs.
+        let asked = serde_json::json!({ "request": job.request(), "stage": stage }).to_string();
         tracing::info!("file actions: job {number} starts: {title}");
-        let handle = file_jobs::start(job, stage, move |outcome| {
-            if let Some(results) = results {
-                let _ = results.send((number, outcome));
+        let mut printed = None;
+        let started = self.files_program(&["job"], asked.as_bytes(), false, move |state, said| match said {
+            Said::Line(line) => printed = Some(line),
+            Said::Ended => {
+                let outcome = printed.take().and_then(|line| serde_json::from_str::<Outcome>(&line).ok());
+                state.file_job_ended(number, outcome, &stage);
             }
         });
+        let handle = match started {
+            Ok(program) => program.handle,
+            Err(error) => {
+                self.notify_locally(&format!("{title} failed"), &error, Urgency::Normal);
+                return number;
+            }
+        };
         self.file_jobs.running.insert(number, Running { handle, title, done, notification: None, target, send });
         let slow = self.loop_handle.insert_source(Timer::from_duration(SLOW), move |_, _, state| {
             state.file_job_is_slow(number);
@@ -512,6 +540,20 @@ impl Tileception {
             tracing::warn!("file actions: cannot time a job: {error}");
         }
         number
+    }
+
+    /// The files program ended, having said how its job went or, stopped
+    /// or broken off, nothing.
+    fn file_job_ended(&mut self, number: u64, said: Option<Outcome>, stage: &std::path::Path) {
+        let cancelled = self.file_jobs.running.get(&number).is_some_and(|running| running.handle.cancelled());
+        let outcome = match said {
+            _ if cancelled => Outcome::Cancelled,
+            Some(outcome) => outcome,
+            None => Outcome::Failed("the files program stopped before it was done".into()),
+        };
+        // A program that was stopped could not clear up after itself.
+        file_jobs::tidy_stage(stage, &outcome);
+        self.file_job_finished(number, outcome);
     }
 
     fn file_job_is_slow(&mut self, number: u64) {
@@ -768,17 +810,6 @@ fn staged(path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn received_files_go_to_the_downloads_folder_the_desktop_names() {
-        let home = std::path::Path::new("/home/me");
-        assert_eq!(downloads_in("", home), home.join("Downloads"));
-        let listed = "XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Inbox\"\n";
-        assert_eq!(downloads_in(listed, home), home.join("Inbox"));
-        assert_eq!(downloads_in("XDG_DOWNLOAD_DIR=\"/data/in\"", home), PathBuf::from("/data/in"));
-        // Set to the home folder itself means there is none.
-        assert_eq!(downloads_in("XDG_DOWNLOAD_DIR=\"$HOME/\"", home), home.join("Downloads"));
-    }
 
     #[test]
     fn notifications_name_what_is_worked_on() {

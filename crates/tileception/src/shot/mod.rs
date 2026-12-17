@@ -204,13 +204,7 @@ fn flatten(picture: &mut image::RgbaImage) {
     }
 }
 
-/// What a file action opens a picture in the picker for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Editing {
-    Crop,
-    Annotate,
-    Redact,
-}
+pub use tileception_files::catalog::Editing;
 
 /// The backdrop around a picture that is edited.
 const BACKDROP: [u8; 4] = [0x14, 0x16, 0x1a, 0xff];

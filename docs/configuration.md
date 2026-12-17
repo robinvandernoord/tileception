@@ -435,8 +435,25 @@ which is what devices check this machine by. It listens on port 53317, or on
 another when LocalSend itself is running here; a firewall has to let that
 port and multicast through.
 
-The same actions run without a drag through `tileception msg`, for scripts and
-file manager menus. Results are saved beside the originals:
+The actions themselves are carried out by a separate program,
+`tileception-files`, which Tileception starts for each one. It also works by
+itself, on any desktop, for scripts and file manager menus:
+
+```sh
+tileception-files list photo.png              # what can be done, and what is missing
+tileception-files run convert:webp photo.png  # prints the path of the result
+tileception-files run actions:move --to ~/Pictures photo.png
+echo secret | tileception-files run tools:password --password-stdin report.pdf
+tileception-files devices                     # nearby LocalSend devices
+tileception-files send --to "Pixel 8" photo.png
+tileception-files receive --folder ~/Inbox
+```
+
+Results go beside the originals. Crop, Annotate and Redact need the desktop's
+editor and are not offered there.
+
+The same actions also run through `tileception msg`, which shows the
+notifications a drag would. Results are saved beside the originals:
 
 ```sh
 tileception msg file-action list /home/you/photo.png
