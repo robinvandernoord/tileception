@@ -979,6 +979,11 @@ object of arguments, for scripts and key bindings. It prints the result's
 `text` field, or the whole JSON without one, and waits up to five seconds. A
 plugin with the ID `add` cannot be called this way.
 
+The shortcuts editor in Settings labels such a binding with the tool's
+`description` from `tools/list`, followed by the values it is given:
+`plugin home toggle {"device": "Desk lamp"}` reads "Switch a device on or
+off (Desk lamp)". Describe each tool in a few words for that.
+
 ## Making a plugin installable
 
 `plugins add` installs Python packages. The repository needs a
