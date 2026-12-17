@@ -1012,8 +1012,15 @@ program's login, such as `gh auth login`. Exit with 0 once the plugin works.
 
 When `install` writes no manifest, Tileception writes
 `~/.local/share/tileception/plugins/<id>.toml` with the script's absolute path
-and `args = ["serve"]`. Prefixes then come from `launcher_info`. Write your
-own manifest to add `[bar]` or `[dashboard]` blocks.
+and `args = ["serve"]`, and a block for each place the package names in
+`[tool.tileception] places`. Prefixes then come from `launcher_info`. Write
+your own manifest for anything else.
+
+A manifest's `[bar]`, `[lock]` and `[dashboard]` blocks are the places that
+are on by default, as the bundled plugins' are: the user's
+`[plugins.<id>.bar] enabled = false` still switches one off. `places` puts
+them in the manifest Tileception writes, so a plugin shows there from the
+start without the user adding the tables by hand.
 
 An optional `[tool.tileception]` table in `pyproject.toml` adds details:
 
@@ -1023,6 +1030,7 @@ id = "2fas"                      # plugin ID; default: the package name without 
 script = "tileception-2fas"      # needed when [project.scripts] has several scripts
 extras = ["security-key"]        # installed with the package
 needs = ["the 2fas CLI"]         # shown before installing
+places = ["bar", "lock"]         # on from the start: bar, lock or dashboard
 ```
 
 A plugin ID may contain letters, digits, `-` and `_`, and cannot be
