@@ -13,7 +13,7 @@ Machine settings live in the ignored `.cargo/plane.toml`.
 ## Common commands
 
 | Task                          | Command                         |
-|-------------------------------|---------------------------------|
+| ----------------------------- | ------------------------------- |
 | Development build in a window | `make nested`                   |
 | Release build                 | `make build`                    |
 | Workspace compilation check   | `cargo plane check --workspace` |
@@ -217,8 +217,11 @@ stop` does). Point it at an instance with
 `TILECEPTION_SOCKET`, for example in an agent's MCP configuration:
 
 ```json
-{ "command": "tileception", "args": ["computer-mcp"],
-  "env": { "TILECEPTION_SOCKET": "/run/user/1000/tileception-wayland-1.sock" } }
+{
+  "command": "tileception",
+  "args": ["computer-mcp"],
+  "env": { "TILECEPTION_SOCKET": "/run/user/1000/tileception-wayland-1.sock" }
+}
 ```
 
 Actions go to the agent's own seat, or the person's for Tileception's own
@@ -354,17 +357,17 @@ To see what happened:
   `on process` lines.
 - **The browser:** run a second Vivaldi or Chromium with
   `--user-data-dir=<tmp> --ozone-platform=wayland --enable-logging=stderr
-  --vmodule='*pipewire*=4,*screencast*=4,*portal*=4,*desktop_media*=4'`.
+--vmodule='*pipewire*=4,*screencast*=4,*portal*=4,*desktop_media*=4'`.
   `desktop_capture_device ... Create(source=...)` marks the real capture.
 - **Another release's portal without a test machine:** run a container from
   that release with `xdg-desktop-portal-wlr pipewire wireplumber dbus
-  gstreamer1.0-pipewire gstreamer1.0-tools`, as your uid, with
+gstreamer1.0-pipewire gstreamer1.0-tools`, as your uid, with
   `--device /dev/dri` and the headless instance's Wayland socket
   bind-mounted. Call `org.freedesktop.impl.portal.desktop.wlr` directly
   (CreateSession, SelectSources, Start), then count frames with
   `gst-launch-1.0 pipewiresrc target-object=<serial>
-  stream-properties="props,media.type=Video,media.category=Capture,media.role=Screen"
-  ! video/x-raw,format=BGRx ! fakesink silent=false -v`. WirePlumber
+stream-properties="props,media.type=Video,media.category=Capture,media.role=Screen"
+! video/x-raw,format=BGRx ! fakesink silent=false -v`. WirePlumber
   links the stream only with those properties, and negotiation fails
   without the caps.
 

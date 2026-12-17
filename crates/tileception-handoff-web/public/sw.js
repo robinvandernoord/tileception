@@ -30,7 +30,11 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE)
-      .then((cache) => cache.addAll(SHELL.map((path) => new Request(path, { cache: "reload" }))))
+      .then((cache) =>
+        cache.addAll(
+          SHELL.map((path) => new Request(path, { cache: "reload" })),
+        ),
+      )
       .then(() => self.skipWaiting()),
   );
 });
@@ -41,20 +45,29 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const request = event.request;
-  if (request.method !== "GET" || new URL(request.url).origin !== self.location.origin) return;
+  if (
+    request.method !== "GET" ||
+    new URL(request.url).origin !== self.location.origin
+  ) {
+    return;
+  }
   event.respondWith(fresh(request));
 });
 
 async function fresh(request) {
   const cache = await caches.open(CACHE);
   const network = fetch(request, { cache: "no-cache" }).then((response) => {
-    if (response.ok) cache.put(request, response.clone());
+    if (response.ok) {
+      cache.put(request, response.clone());
+    }
     return response;
   });
   const late = new Promise((resolve) => setTimeout(resolve, PATIENCE));
   try {
     const answer = await Promise.race([network, late]);
-    if (answer && answer.status < 500) return answer;
+    if (answer && answer.status < 500) {
+      return answer;
+    }
   } catch {
     // Offline: the cache below.
   }

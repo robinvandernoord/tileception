@@ -23,14 +23,16 @@
   min-width: 0;
   min-height: 0;
   background: var(--surface, #24272e);
-  border: 1px solid color-mix(in srgb, var(--guest, #a78bfa) 40%, var(--border, #343842));
+  border: 1px solid
+    color-mix(in srgb, var(--guest, #a78bfa) 40%, var(--border, #343842));
   border-radius: var(--radius, 6px);
   overflow: hidden;
 }
 
 .handoff-window.focused {
   border-color: var(--guest, #a78bfa);
-  box-shadow: 0 0 var(--glow, 12px) color-mix(in srgb, var(--guest, #a78bfa) 28%, transparent);
+  box-shadow: 0 0 var(--glow, 12px)
+    color-mix(in srgb, var(--guest, #a78bfa) 28%, transparent);
 }
 
 .handoff-window-bar {

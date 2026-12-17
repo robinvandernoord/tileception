@@ -4,7 +4,10 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
     <title>Download the Tileception ISO</title>
     <meta
       name="description"
@@ -22,41 +25,55 @@
   <body>
     <main class="dl-page">
       <header class="dl-head">
-        <div class="blk"><h1 class="display">Get the<br />ISO<span class="sq sq-r"></span></h1></div>
+        <div class="blk">
+          <h1 class="display">Get the<br />ISO<span class="sq sq-r"></span></h1>
+        </div>
         <div class="blk y dl-lede">
           <a class="home" href="../">Tileception</a>
           <p>
-            This is Ubuntu's installer, preconfigured to install Tileception. Write the ISO to a USB
-            stick, boot from it, and choose Install. An internet connection is required so the
-            installer can download Tileception and its apps.
+            This is Ubuntu's installer, preconfigured to install Tileception.
+            Write the ISO to a USB stick, boot from it, and choose Install. An
+            internet connection is required so the installer can download
+            Tileception and its apps.
           </p>
           <p class="small">
-            The "Try Ubuntu" option boots the standard Ubuntu desktop; Tileception is installed once
-            you finish setup.
-            <a href="https://github.com/robinvandernoord/tileception/blob/master/docs/iso.md" target="_blank" rel="noopener">The ISO guide</a>
+            The "Try Ubuntu" option boots the standard Ubuntu desktop;
+            Tileception is installed once you finish setup.
+            <a
+              href="https://github.com/robinvandernoord/tileception/blob/master/docs/iso.md"
+              target="_blank"
+              rel="noopener"
+              >The ISO guide</a
+            >
             walks through the install and lists the apps it adds.
           </p>
         </div>
       </header>
-<!-- isos -->
+      <!-- isos -->
       <section class="dl-help" aria-label="Using the ISO">
         <div class="blk">
           <h2>Write it to a USB stick</h2>
           <p>
             Use a stick of 8 GB or more. The easiest way is
-            <a href="https://www.ventoy.net/" target="_blank" rel="noopener">Ventoy</a>: set up
-            the stick with it once, which erases it, then copy the ISO onto it like any other
-            file.
+            <a href="https://www.ventoy.net/" target="_blank" rel="noopener"
+              >Ventoy</a
+            >: set up the stick with it once, which erases it, then copy the ISO
+            onto it like any other file.
           </p>
           <p>
-            On a Mac, or if Ventoy gives you trouble, write the ISO to the stick with any USB
-            writing tool, such as
-            <a href="https://etcher.balena.io/" target="_blank" rel="noopener">balenaEtcher</a>.
+            On a Mac, or if Ventoy gives you trouble, write the ISO to the stick
+            with any USB writing tool, such as
+            <a href="https://etcher.balena.io/" target="_blank" rel="noopener"
+              >balenaEtcher</a
+            >.
           </p>
         </div>
         <div class="blk b">
           <h2>Check the download</h2>
-          <p>The checksums are signed with the same key as Tileception's packages:</p>
+          <p>
+            The checksums are signed with the same key as Tileception's
+            packages:
+          </p>
           <pre><code>curl -fsSLO https://tileception.space/download/SHA256SUMS
 curl -fsSLO https://tileception.space/download/SHA256SUMS.gpg
 curl -fsSL https://apt.tileception.space/tileception.gpg -o tileception.gpg
@@ -66,8 +83,9 @@ sha256sum -c --ignore-missing SHA256SUMS</code></pre>
         <div class="blk r">
           <h2>Already on Ubuntu or Debian?</h2>
           <p>
-            Keep your system and add Tileception with <a href="../#get">one command</a>.
-            For the apps and services that come with the ISO, run
+            Keep your system and add Tileception with
+            <a href="../#get">one command</a>. For the apps and services that
+            come with the ISO, run
             <code>sudo apt install tileception-desktop</code> afterwards.
           </p>
         </div>

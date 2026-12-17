@@ -590,7 +590,10 @@ repeat_rate = 30
 "Super+G" = "group"
 "Super+Caps_Lock" = "game-mode"
 "Super+Shift+E" = "quit"
-"Super+Escape" = ["reload", "spawn notify-send 'Tileception' 'Configuration reloaded'"]
+"Super+Escape" = [
+  "reload",
+  "spawn notify-send 'Tileception' 'Configuration reloaded'",
+]
 
 "Super+O" = "overview"
 "Super+equal" = "step-in"

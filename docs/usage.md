@@ -59,7 +59,7 @@ error appears in Settings.
 ## Moving around
 
 | Shortcut                | Action                                               |
-|-------------------------|------------------------------------------------------|
+| ----------------------- | ---------------------------------------------------- |
 | Super+Arrow keys        | Focus a neighbouring window or group                 |
 | Alt+Tab / Alt+Shift+Tab | Cycle through windows forward / backward             |
 | Super+= / Super+I       | Zoom one level in towards the focused window         |
@@ -149,7 +149,7 @@ group where the first selected window was. Use **Super+U** to zoom back out, or
 ### Shortcuts
 
 | Shortcut                    | Action                                                         |
-|-----------------------------|----------------------------------------------------------------|
+| --------------------------- | -------------------------------------------------------------- |
 | Super+Shift+Arrow keys      | Move windows in the chosen direction                           |
 | Super+Alt+Arrow keys        | Resize the focused window in 40-pixel steps                    |
 | Super+J                     | Switch the selection or current split between rows and columns |
@@ -348,7 +348,7 @@ why a window counts as a game). Switching consoles with **Ctrl+Alt+F1** to
 ## Desktop controls
 
 | Shortcut        | Action                                   |
-|-----------------|------------------------------------------|
+| --------------- | ---------------------------------------- |
 | Super           | Open the launcher                        |
 | Super+T         | Open a terminal                          |
 | Super+B         | Open the default browser                 |
@@ -499,19 +499,19 @@ The panel takes the keyboard when it opens, and again when you click in it; a
 click elsewhere gives the keyboard back to your windows. While it has the
 keyboard:
 
-| Key                         | Does                                           |
-| --------------------------- | ---------------------------------------------- |
-| **Delete** or **C**         | Clear all                                      |
-| **Up** / **Down**           | Scroll the history by one                      |
-| **Page Up** / **Page Down** | Scroll by five                                 |
-| **Home** / **End**          | Jump to the newest or the oldest               |
+| Key                         | Does                                                                                                          |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| **Delete** or **C**         | Clear all                                                                                                     |
+| **Up** / **Down**           | Scroll the history by one                                                                                     |
+| **Page Up** / **Page Down** | Scroll by five                                                                                                |
+| **Home** / **End**          | Jump to the newest or the oldest                                                                              |
 | **Tab** / **Shift+Tab**     | Choose the next or previous button or notification: the media card's and the plugin cards' buttons come first |
-| **Enter** or **Space**      | Press the chosen button, or open the chosen notification, as a click would |
-| **Backspace**               | Dismiss the chosen notification                |
-| **D**                       | Switch to the next notification mode           |
-| **T**                       | Open the duration menu for the current mode    |
-| **M**                       | Mute or unmute the sound                       |
-| **Escape**                  | Close the panel                                |
+| **Enter** or **Space**      | Press the chosen button, or open the chosen notification, as a click would                                    |
+| **Backspace**               | Dismiss the chosen notification                                                                               |
+| **D**                       | Switch to the next notification mode                                                                          |
+| **T**                       | Open the duration menu for the current mode                                                                   |
+| **M**                       | Mute or unmute the sound                                                                                      |
+| **Escape**                  | Close the panel                                                                                               |
 
 Super shortcuts, and keys that do not type such as volume and media keys, keep
 working while the panel has the keyboard.
@@ -583,17 +583,17 @@ button holds the colours and line widths (also **1** to **6**, **[** and
 
 Use the toolbar below the selection (or these shortcuts) to finish:
 
-| Key               | Action                                           |
-|-------------------|--------------------------------------------------|
-| Enter or Ctrl+C   | Copy the area as a PNG                           |
-| Ctrl+S            | Save it as a PNG                                 |
-| Shift+Enter       | Copy it as another format or size                |
-| Ctrl+Shift+S      | Save it as another format or size                |
-| D                 | Send it to Wizard                                |
-| Ctrl+R            | Record the area                                  |
-| O                 | Record with system sound, or without             |
-| M                 | Record with the microphone, or without           |
-| Z                 | Present the area full-screen                     |
+| Key             | Action                                 |
+| --------------- | -------------------------------------- |
+| Enter or Ctrl+C | Copy the area as a PNG                 |
+| Ctrl+S          | Save it as a PNG                       |
+| Shift+Enter     | Copy it as another format or size      |
+| Ctrl+Shift+S    | Save it as another format or size      |
+| D               | Send it to Wizard                      |
+| Ctrl+R          | Record the area                        |
+| O               | Record with system sound, or without   |
+| M               | Record with the microphone, or without |
+| Z               | Present the area full-screen           |
 
 The arrows beside **Copy** and **Save** open the same menus as Shift+Enter
 and Ctrl+Shift+S: choose a size (full, half or a thumbnail) at the top, then
@@ -791,7 +791,7 @@ The standard volume, microphone mute, brightness and media keys work with the
 built-in controls. These alternatives are available without dedicated keys:
 
 | Shortcut                       | Action                   |
-|--------------------------------|--------------------------|
+| ------------------------------ | ------------------------ |
 | Super+Ctrl+Up / Down           | Raise / lower volume     |
 | Super+Ctrl+M                   | Mute or unmute sound     |
 | Super+Ctrl+Space               | Play or pause media      |
@@ -878,13 +878,13 @@ list, **Space** ticks a row and **Enter** runs the page's main button.
 **Left** and **Right** move between the buttons at the bottom; **Enter** or
 **Space** then presses the one with the ring.
 
-| Page      | What it does                                                                                                                                                                                                                                                                                                                                 |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Available | Lists every update with its versions and download size: one row per source package, with its description and the packages built from it, then the apps and the firmware. Uncheck any updates you want to skip, then click **Install**. Click **Preview** to see what `apt-get` will do for the selected APT updates. **Check** refreshes the package lists. |
-| Kernels   | Does what [kerntop](https://github.com/robinvandernoord/kerntop) does. See below.                                                                                                                                                                                                                                                            |
+| Page      | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Available | Lists every update with its versions and download size: one row per source package, with its description and the packages built from it, then the apps and the firmware. Uncheck any updates you want to skip, then click **Install**. Click **Preview** to see what `apt-get` will do for the selected APT updates. **Check** refreshes the package lists.                                                                                     |
+| Kernels   | Does what [kerntop](https://github.com/robinvandernoord/kerntop) does. See below.                                                                                                                                                                                                                                                                                                                                                               |
 | Release   | Checks if a newer Ubuntu release is available and lists pre-upgrade checks: disk space, pending updates, third-party sources that will be disabled, AC power, and a system snapshot. **Upgrade** runs `do-release-upgrade` in a terminal to complete the upgrade interactively. Afterwards it lists disabled sources, shows whether each supports the new release yet, and **Switch on** updates a source to the new release and re-enables it. |
-| History   | Past APT activity from the log. **Ask the Wizard** sends the packages of one entry to the Wizard; **Copy list** copies them. **Last task log** opens everything the last task printed.                                                                                                                                                            |
-| Settings  | Notifications, automatic updates, firmware updates, which releases are offered, and the Ubuntu mirror. See below.                                                                                                                                                                                                                                                                                  |
+| History   | Past APT activity from the log. **Ask the Wizard** sends the packages of one entry to the Wizard; **Copy list** copies them. **Last task log** opens everything the last task printed.                                                                                                                                                                                                                                                          |
+| Settings  | Notifications, automatic updates, firmware updates, which releases are offered, and the Ubuntu mirror. See below.                                                                                                                                                                                                                                                                                                                               |
 
 Flatpaks of the system and of your own installation, and snaps, are listed
 under **Apps**. Asking for them uses the network, so they are listed when the
@@ -1005,26 +1005,26 @@ clean up old kernels, upgrade to the next release and check now.
 
 From scripts and key bindings:
 
-| Command                                              | Action                                                         |
-| ---------------------------------------------------- | -------------------------------------------------------------- |
-| `tileception msg updates`                            | List what is waiting                                           |
-| `tileception msg updates check`                      | Refresh the package lists                                      |
-| `tileception msg updates install`                    | Install every update                                           |
-| `tileception msg updates install security`           | Install the security updates                                   |
-| `tileception msg updates install <package>...`       | Install the named updates                                      |
-| `tileception msg updates kernels`                    | List kernels: running, fallback, old, available                |
-| `tileception msg updates clean`                      | Remove old kernels and leftover kernel packages                |
-| `tileception msg updates autoremove`                 | Remove packages that are no longer needed                      |
-| `tileception msg updates repair`                     | Repair the package system, when apt asks for it                |
-| `tileception msg updates log`                        | Print what the last task printed                               |
-| `tileception msg updates upgrade`                    | Start the release upgrade in a terminal                        |
-| `tileception msg updates changelog <name>`           | Show what changed in an update                                 |
-| `tileception msg updates hold <package>...`          | Hold APT packages at their version; `unhold` releases them     |
-| `tileception msg updates skip <name>`                | Skip the waiting version of an update; `unskip` brings it back |
+| Command                                              | Action                                                            |
+| ---------------------------------------------------- | ----------------------------------------------------------------- |
+| `tileception msg updates`                            | List what is waiting                                              |
+| `tileception msg updates check`                      | Refresh the package lists                                         |
+| `tileception msg updates install`                    | Install every update                                              |
+| `tileception msg updates install security`           | Install the security updates                                      |
+| `tileception msg updates install <package>...`       | Install the named updates                                         |
+| `tileception msg updates kernels`                    | List kernels: running, fallback, old, available                   |
+| `tileception msg updates clean`                      | Remove old kernels and leftover kernel packages                   |
+| `tileception msg updates autoremove`                 | Remove packages that are no longer needed                         |
+| `tileception msg updates repair`                     | Repair the package system, when apt asks for it                   |
+| `tileception msg updates log`                        | Print what the last task printed                                  |
+| `tileception msg updates upgrade`                    | Start the release upgrade in a terminal                           |
+| `tileception msg updates changelog <name>`           | Show what changed in an update                                    |
+| `tileception msg updates hold <package>...`          | Hold APT packages at their version; `unhold` releases them        |
+| `tileception msg updates skip <name>`                | Skip the waiting version of an update; `unskip` brings it back    |
 | `tileception msg updates automatic [on\|off]`        | Show automatic update status, or turn automatic updates on or off |
-| `tileception msg updates mirrors`                    | Test the mirrors; ask again for the results                    |
-| `tileception msg updates mirror <url>`               | Use this mirror                                                |
-| `tileception msg updates history [since YYYY-MM-DD]` | What apt changed, with versions, newest first                  |
+| `tileception msg updates mirrors`                    | Test the mirrors; ask again for the results                       |
+| `tileception msg updates mirror <url>`               | Use this mirror                                                   |
+| `tileception msg updates history [since YYYY-MM-DD]` | What apt changed, with versions, newest first                     |
 
 Where two sources have an update by the same name, such as a Flatpak in both
 the system and your own installation, or a package and a snap, name it with
@@ -1101,7 +1101,7 @@ rather than as part of the Settings draft:
 ### Touchpad
 
 | Gesture                         | Action                                         |
-|---------------------------------|------------------------------------------------|
+| ------------------------------- | ---------------------------------------------- |
 | Three-finger swipe left / right | Focus the window or group to the right / left  |
 | Three-finger swipe up / down    | Focus the window or group below / above        |
 | Three-finger pinch in / out     | Zoom one level out / in                        |

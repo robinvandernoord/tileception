@@ -71,28 +71,30 @@ minute on one core and 130 MB of build files; the build image is about
 
 ```js
 import { Client, browserName } from "./client.js";
-const client = new Client();     // loads the wasm, reads saved machines
-await client.ready;              // rejects with Error(text) without WebTransport/WebCodecs
-client.attach(deskElement);      // where shared windows are drawn
+const client = new Client(); // loads the wasm, reads saved machines
+await client.ready; // rejects with Error(text) without WebTransport/WebCodecs
+client.attach(deskElement); // where shared windows are drawn
 
-client.machines();               // [{ id, name, address, lastUsed }], newest first
-client.connect(address);         // a saved machine uses its key; another pairs
-client.enterCode(code);          // while state is "code"
+client.machines(); // [{ id, name, address, lastUsed }], newest first
+client.connect(address); // a saved machine uses its key; another pairs
+client.enterCode(code); // while state is "code"
 client.disconnect();
-client.forget(id);               // returns the record, for undo
+client.forget(id); // returns the record, for undo
 client.restore(record);
-client.pasteText(text);          // offers text as the machine's clipboard
-client.setOption(name, value);   // "decoder": auto|hardware|software; "touch": trackpad|direct
-client.showKeyboard();           // shows or hides an on-screen keyboard; true when shown
-client.setMirror(on);            // asks to mirror the machine's screen (true) or extend it
-client.state; client.machine; client.latency;
-client.mirroring;                // true while the page shows the machine's whole screen
-client.canMirror;                // the machine can be mirrored
-client.extra;                    // true while the page is a screen of the machine
-client.locked;                   // true while the machine is locked
-client.stripKey(code);           // a key of the row below the screen; modifiers hold for the next key
-client.rightClick();             // the next tap is a right click
-client.report();                 // the connection report, as text
+client.pasteText(text); // offers text as the machine's clipboard
+client.setOption(name, value); // "decoder": auto|hardware|software; "touch": trackpad|direct
+client.showKeyboard(); // shows or hides an on-screen keyboard; true when shown
+client.setMirror(on); // asks to mirror the machine's screen (true) or extend it
+client.state;
+client.machine;
+client.latency;
+client.mirroring; // true while the page shows the machine's whole screen
+client.canMirror; // the machine can be mirrored
+client.extra; // true while the page is a screen of the machine
+client.locked; // true while the machine is locked
+client.stripKey(code); // a key of the row below the screen; modifiers hold for the next key
+client.rightClick(); // the next tap is a right click
+client.report(); // the connection report, as text
 ```
 
 Events are `CustomEvent`s with their data in `detail`:

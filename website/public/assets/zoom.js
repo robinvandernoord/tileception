@@ -178,14 +178,12 @@
   // The phone menu opens below the Menu button that was tapped, and closes once a
   // link in it is chosen; in-page links only scroll.
   const $menu = document.getElementById("site-menu");
-  document
-    .querySelectorAll('[popovertarget="site-menu"]')
-    .forEach(($button) =>
-      $button.addEventListener("click", () => {
-        const bottom = $button.getBoundingClientRect().bottom;
-        $menu?.style.setProperty("--menu-top", bottom + 6 + "px");
-      }),
-    );
+  document.querySelectorAll('[popovertarget="site-menu"]').forEach(($button) =>
+    $button.addEventListener("click", () => {
+      const bottom = $button.getBoundingClientRect().bottom;
+      $menu?.style.setProperty("--menu-top", bottom + 6 + "px");
+    }),
+  );
   $menu?.addEventListener("click", (event) => {
     if (event.target.closest("a")) {
       $menu.hidePopover();
@@ -321,9 +319,7 @@
     );
     const shift_x = (view_width - camera_width * scale) / 2 - camera_x * scale;
     const shift_y =
-      band +
-      (picture_height - camera_height * scale) / 2 -
-      camera_y * scale;
+      band + (picture_height - camera_height * scale) / 2 - camera_y * scale;
     $world.style.transform = `translate(${shift_x}px, ${shift_y}px) scale(${scale})`;
 
     const level = progress > 0.5 ? depth + 1 : depth;

@@ -695,29 +695,33 @@ html.zoom.portrait .l0 .links {
   display: none;
 }
 html.zoom.portrait .l1 {
-  grid-template: "head head" 300px "copy copy" 1fr "keys portal" calc(
-      387px * var(--hr)
-    ) / 471px 387px;
+  grid-template:
+    "head head" 300px "copy copy" 1fr "keys portal" calc(387px * var(--hr))
+    / 471px 387px;
 }
 html.zoom.portrait .l2 {
-  grid-template: "head head" 250px "copy copy" 1fr "steps steps" 260px "float portal" calc(
+  grid-template:
+    "head head" 250px "copy copy" 1fr "steps steps" 260px "float portal" calc(
       312px * var(--hr)
-    ) / 546px 312px;
+    )
+    / 546px 312px;
 }
 html.zoom.portrait .l3 {
-  grid-template: "head head" 280px "copy copy" 1fr "portal keys" calc(
-      420px * var(--hr)
-    ) / 420px 438px;
+  grid-template:
+    "head head" 280px "copy copy" 1fr "portal keys" calc(420px * var(--hr))
+    / 420px 438px;
 }
 html.zoom.portrait .l4 {
-  grid-template: "head head" 1fr "f1 f2" 300px "f3 portal" calc(
+  grid-template:
+    "head head" 1fr "f1 f2" 300px "f3 portal" calc(
       (420px * var(--hr) - 14px) / 2
-    ) "f4 portal" calc((420px * var(--hr) - 14px) / 2) / 438px 420px;
+    )
+    "f4 portal" calc((420px * var(--hr) - 14px) / 2) / 438px 420px;
 }
 html.zoom.portrait .l5 {
-  grid-template: "head head" 1fr "loop note" calc(
-      300px * var(--hr)
-    ) "links links" 300px / 300px 558px;
+  grid-template:
+    "head head" 1fr "loop note" calc(300px * var(--hr))
+    "links links" 300px / 300px 558px;
 }
 html.zoom.portrait .l0 > .a-lede,
 html.zoom.portrait .l2 > .a-copy {
