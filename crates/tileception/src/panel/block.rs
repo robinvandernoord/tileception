@@ -137,14 +137,45 @@ pub struct Field {
     pub key: String,
     /// Above the field.
     pub label: String,
+    /// Under the label, on a Settings page: what the field is for.
+    pub detail: String,
     /// In the empty field.
     pub placeholder: String,
+    /// The text it starts with, such as the current setting. A secret
+    /// field always starts empty.
+    pub value: String,
     /// Shown as dots, with Show and Hide beside it.
     pub secret: bool,
-    /// The button after it and Enter, such as Join.
+    /// On a Settings page, a choice instead of text: the `value` is one of
+    /// these options' values.
+    pub options: Vec<FieldOption>,
+    /// The button after it and Enter, such as Join. On a Settings page,
+    /// choosing an option runs it too.
     pub submit: Option<FooterAction>,
     /// The button before the submit button and Escape, such as Cancel.
     pub cancel: Option<FooterAction>,
+}
+
+impl Field {
+    /// The text the field starts with: never a secret's.
+    pub fn initial(&self) -> &str {
+        if self.secret { "" } else { &self.value }
+    }
+}
+
+/// One option of a choice field: what it says and the value it sends.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FieldOption {
+    pub title: String,
+    /// Sent as the field's value; its title when not given.
+    pub value: Option<String>,
+}
+
+impl FieldOption {
+    pub fn value(&self) -> &str {
+        self.value.as_deref().unwrap_or(&self.title)
+    }
 }
 
 /// A large line over a small one, such as the time over the date.

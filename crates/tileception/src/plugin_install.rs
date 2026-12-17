@@ -1472,9 +1472,15 @@ impl Tileception {
         Ok(format!("{busy}. You'll get a notification when it finishes.\n"))
     }
 
-    /// Sets a plugin up again: asks its `status` for a setup prompt in the
-    /// background, then shows that or runs `configure` in a terminal.
+    /// Sets a plugin up again: opens its page in Settings when it offers
+    /// one, else asks its `status` for a setup prompt in the background,
+    /// then shows that or runs `configure` in a terminal.
     pub(crate) fn plugin_configure(&mut self, plugin_id: &str) -> Result<String, String> {
+        // A plugin with a page in Settings is set up there.
+        if let Some(page) = self.settings_plugin_page_of(plugin_id) {
+            self.open_settings_page(page);
+            return Ok(format!("Opened {plugin_id}'s page in Settings\n"));
+        }
         if !Record::load().plugins.contains_key(plugin_id) {
             return Err(format!("{plugin_id} was not installed from a repository"));
         }

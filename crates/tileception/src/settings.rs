@@ -19,6 +19,7 @@ mod keymap;
 mod network_page;
 mod notifications_page;
 mod overview;
+mod plugin_page;
 mod refresh;
 pub(crate) mod sections;
 
@@ -139,11 +140,6 @@ const CATEGORIES: &[Category] = &[
         icon: glyph::BELL,
     },
 ];
-
-/// The height of the sidebar's list of pages.
-fn nav_height() -> f64 {
-    CATEGORIES.len() as f64 * 40.
-}
 
 /// The Default apps page.
 fn apps_page() -> usize {
@@ -671,6 +667,8 @@ enum Hit {
     ReviewChanges,
     /// Notifications: hear a family's sound, or stop it.
     SoundPreview(crate::sound::Family, crate::sound::Clip),
+    /// A control on a plugin's page, by its place on the page.
+    Plugin(usize),
 }
 
 #[derive(Default)]
@@ -747,6 +745,8 @@ pub struct Settings {
     close_confirm: Option<closing::Choice>,
     /// The sound being previewed on the Notifications page, since when.
     sound_preview: Option<(crate::sound::Family, crate::sound::Clip, std::time::Instant)>,
+    /// A plugin's page: what was typed and what the plugin answered.
+    plugin_page: plugin_page::Page,
 }
 
 fn values(file: &ConfigFile) -> Result<Vec<Option<toml::Value>>, String> {
@@ -936,6 +936,8 @@ struct Frame {
     network: Option<network_page::NetworkFrame>,
     /// The Notifications page's family cards.
     sounds: Option<notifications_page::SoundsFrame>,
+    /// A plugin's page.
+    plugin: Option<plugin_page::PluginFrame>,
     /// The battery colour thresholds, under their row on Power & battery.
     levels: Vec<(Rect, usize)>,
     max_scroll: f64,
@@ -1331,12 +1333,22 @@ impl Tileception {
             .collect()
     }
 
-    /// Opens Settings on the page with this title, as plugins ask.
+    /// Opens Settings on the page with this title, as plugins ask: one of
+    /// Tileception's own, or a plugin's by its title or plugin id.
     pub fn open_settings_named(&mut self, title: &str) {
-        match CATEGORIES.iter().position(|category| category.title.eq_ignore_ascii_case(title.trim())) {
+        let page = CATEGORIES
+            .iter()
+            .position(|category| category.title.eq_ignore_ascii_case(title.trim()))
+            .or_else(|| self.settings_plugin_named(title));
+        match page {
             Some(page) => self.open_settings_page(page),
             None => tracing::warn!("no Settings page called {title:?}"),
         }
+    }
+
+    /// The height of the sidebar's list of pages.
+    fn settings_nav_height(&self) -> f64 {
+        self.settings_page_count() as f64 * 40.
     }
 
     /// Opens Settings on one page, such as Smart home from the panel.
@@ -1352,6 +1364,8 @@ impl Tileception {
         self.settings.query.clear();
         self.settings.search_input.clear();
         self.settings.scroll = 0.;
+        // The page's place in the sidebar shows, as Ctrl+Page Down keeps it.
+        self.settings.nav_scroll = (page as f64 * 40. - (self.settings_frame().body.h - 206.)).max(0.);
         self.open_settings_page_section();
         self.schedule_render();
     }
@@ -1459,6 +1473,7 @@ impl Tileception {
         settings.edges_before = None;
         settings.level_drag = None;
         settings.needs_reload = false;
+        settings.plugin_page = plugin_page::Page::default();
         settings.draft.clone_from(&settings.before);
         settings.document_draft.clone_from(&settings.document_before);
         if settings.connect.as_ref().is_none_or(|form| !form.busy()) {
@@ -1618,8 +1633,9 @@ impl Tileception {
         hits.push((Rect::new(panel.x + 12., body.y + 20., sidebar - 24., 40.), Hit::Page(None)));
         let nav = Rect::new(panel.x + 12., body.y + 70., sidebar - 24., (body.h - 166.).max(1.));
         let nav_pitch = 40.;
-        let nav_scroll = self.settings.nav_scroll.min((CATEGORIES.len() as f64 * nav_pitch - nav.h).max(0.));
-        for index in 0..CATEGORIES.len() {
+        let pages = self.settings_page_count();
+        let nav_scroll = self.settings.nav_scroll.min((pages as f64 * nav_pitch - nav.h).max(0.));
+        for index in 0..pages {
             let rect = Rect::new(nav.x, nav.y + index as f64 * nav_pitch - nav_scroll, nav.w, nav_pitch - 4.);
             if let Some(rect) = intersect(rect, nav) {
                 hits.push((rect, Hit::Page(Some(index))));
@@ -1650,6 +1666,7 @@ impl Tileception {
             sounds: None,
             apps: None,
             network: None,
+            plugin: None,
             levels: Vec::new(),
             max_scroll: 0.,
         };
@@ -1684,8 +1701,10 @@ impl Tileception {
             if show_preview {
                 frame.preview = Some(Rect::new(content.right() - 260., frame.top + 26., 260., 178.));
             }
-            // Default apps are not config.toml settings: nothing to restore.
-            if self.settings.query.is_empty() && self.settings.page.is_some() && self.settings.page != Some(apps_page())
+            // Default apps and plugins' pages are not config.toml settings:
+            // nothing to restore.
+            if self.settings.query.is_empty()
+                && self.settings.page.is_some_and(|page| page < CATEGORIES.len() && page != apps_page())
             {
                 frame.hits.push((Rect::new(content.right() - 132., content.y + 4., 132., 30.), Hit::ResetSection));
             }
@@ -1758,6 +1777,12 @@ impl Tileception {
                 offset += gap + sounds.height + 20.;
                 frame.sounds = Some(sounds);
             }
+            if self.settings.page.is_some_and(|page| page >= CATEGORIES.len())
+                && let Some(plugin) = self.settings_plugin_layout(content.x, offset, row_width)
+            {
+                offset += plugin.height + 20.;
+                frame.plugin = Some(plugin);
+            }
             frame.max_scroll = (offset - viewport(&frame).h + 20.).max(0.);
             let scroll = self.settings.scroll.min(frame.max_scroll);
             let shift = scroll_top - scroll;
@@ -1775,6 +1800,9 @@ impl Tileception {
             }
             if let Some(sounds) = &mut frame.sounds {
                 sounds.shift(shift);
+            }
+            if let Some(plugin) = &mut frame.plugin {
+                plugin.shift(shift);
             }
             let area = viewport(&frame);
             if let Some(top) = advanced_at {
@@ -1855,6 +1883,16 @@ impl Tileception {
                     .collect();
                 frame.hits.extend(hits);
             }
+            if let Some(plugin) = &frame.plugin {
+                let hits: Vec<_> = plugin
+                    .controls
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (rect, _))| rect.y >= area.y && rect.bottom() <= area.bottom())
+                    .map(|(index, (rect, _))| (*rect, Hit::Plugin(index)))
+                    .collect();
+                frame.hits.extend(hits);
+            }
         }
         if let Some((index, _)) = self.settings.dropdown {
             for (position, rect) in self.settings_dropdown_rects(&frame, index).into_iter().enumerate() {
@@ -1879,7 +1917,8 @@ impl Tileception {
         let pointer = Point::new(self.settings.pointer.0, self.settings.pointer.1);
         if pointer.x < frame.body.x && pointer.y >= frame.body.y + 70. && pointer.y < frame.body.bottom() - 96. {
             let visible = (frame.body.h - 166.).max(1.);
-            self.settings.nav_scroll = (self.settings.nav_scroll + amount).clamp(0., (nav_height() - visible).max(0.));
+            self.settings.nav_scroll =
+                (self.settings.nav_scroll + amount).clamp(0., (self.settings_nav_height() - visible).max(0.));
             self.schedule_render();
             return;
         }
@@ -2073,6 +2112,7 @@ impl Tileception {
     fn settings_activate(&mut self, hit: Hit, position: Option<f64>) {
         self.settings_connect_release();
         self.settings_network_release(hit);
+        self.settings_plugin_release(hit);
         if hit == Hit::Discard {
             self.settings.editing = None;
         } else if !self.settings_finish_edit() {
@@ -2144,6 +2184,7 @@ impl Tileception {
             | Hit::NetReveal
             | Hit::NetJoin
             | Hit::NetEditor => self.settings_network_activate(hit),
+            Hit::Plugin(index) => self.settings_plugin_activate(index),
             Hit::HomeReadings(row, choice) => match self.settings_home_choose_readings(row, choice) {
                 Ok(message) => {
                     self.settings.message = message;
@@ -2440,6 +2481,7 @@ impl Tileception {
         let page_navigation = self.settings.editor.is_none()
             && !self.settings_connect_typing()
             && !self.settings_network_typing()
+            && !self.settings_plugin_typing()
             && self.settings.keymap.is_none();
         if !page_navigation && mods.alt && sym == keysyms::KEY_Up {
             self.settings_key(keysyms::KEY_Escape, Mods::default());
@@ -2459,16 +2501,10 @@ impl Tileception {
                 return;
             }
             self.settings_leave_section();
-            let page = self.settings.page.map_or(
-                if sym == keysyms::KEY_Page_Down { 0 } else { CATEGORIES.len() - 1 },
-                |page| {
-                    if sym == keysyms::KEY_Page_Down {
-                        (page + 1) % CATEGORIES.len()
-                    } else {
-                        (page + CATEGORIES.len() - 1) % CATEGORIES.len()
-                    }
-                },
-            );
+            let pages = self.settings_page_count();
+            let page = self.settings.page.map_or(if sym == keysyms::KEY_Page_Down { 0 } else { pages - 1 }, |page| {
+                if sym == keysyms::KEY_Page_Down { (page + 1) % pages } else { (page + pages - 1) % pages }
+            });
             self.settings.nav_scroll = (page as f64 * 40. - (self.settings_frame().body.h - 206.)).max(0.);
             self.settings_activate(Hit::Page(Some(page)), None);
             self.schedule_render();
@@ -2486,6 +2522,9 @@ impl Tileception {
             return;
         }
         if self.settings_network_key(sym, mods) {
+            return;
+        }
+        if self.settings_plugin_key(sym, mods) {
             return;
         }
         if self.settings.editor.is_some() {
@@ -2563,6 +2602,10 @@ impl Tileception {
                     current.map_or(0, |index| (index + 1) % hits.len())
                 };
                 self.settings.focus = Some(hits[next].1);
+                // A plugin's field takes the keys as Tab reaches it.
+                if let Hit::Plugin(index) = hits[next].1 {
+                    self.settings_plugin_tab_into(index);
+                }
                 if matches!(hits[next].1, Hit::Field(_)) {
                     let area = viewport(&frame);
                     let rect = hits[next].0;
@@ -2643,12 +2686,12 @@ impl Tileception {
         painter.fill(Rect::new(frame.body.x, frame.body.y, 1., frame.body.h), theme.border, 0.);
         painter.fill(Rect::new(frame.panel.x, frame.panel.bottom() - 60., frame.panel.w, 1.), theme.border, 0.);
         let heading = if !state.query.is_empty() {
-            "Search results"
+            "Search results".to_string()
         } else {
-            state.page.map_or("Overview", |index| CATEGORIES[index].title)
+            state.page.map_or_else(|| "Overview".to_string(), |index| self.settings_page_info(index).0)
         };
         painter.text(
-            heading,
+            &heading,
             Rect::new(frame.content.x, frame.content.y, frame.content.w - 150., if compact { 30. } else { 38. }),
             Style::new(if compact { 22. } else { 27. }, theme.text).weight(500),
         );
@@ -2662,16 +2705,20 @@ impl Tileception {
             "Follow the steps below to connect your devices.".into()
         } else if state.page == Some(5) {
             self.settings_home_status()
+        } else if let Some((status, _)) = self.settings_plugin_status() {
+            status
         } else {
-            state
-                .page
-                .map_or("Changes stay a draft until you apply them.", |index| CATEGORIES[index].description)
-                .into()
+            state.page.map_or_else(
+                || "Changes stay a draft until you apply them.".to_string(),
+                |index| self.settings_page_info(index).2,
+            )
         };
+        // A plugin's status line is in the danger colour when it is bad news.
+        let bad = self.settings_plugin_status().is_some_and(|(_, good)| !good) && state.query.is_empty();
         painter.text(
             &subtitle,
             Rect::new(frame.content.x, frame.content.y + if compact { 30. } else { 42. }, frame.content.w - 150., 22.),
-            Style::new(12., theme.muted),
+            Style::new(12., if bad { theme.danger } else { theme.muted }),
         );
         painter.fill(
             Rect::new(frame.panel.x + 24., frame.body.y + 73., frame.body.x - frame.panel.x - 48., 1.),
@@ -2687,7 +2734,7 @@ impl Tileception {
                 (frame.body.h - 166.).max(1.),
             ),
             state.nav_scroll,
-            (nav_height() - (frame.body.h - 166.).max(1.)).max(0.),
+            (self.settings_nav_height() - (frame.body.h - 166.).max(1.)).max(0.),
             theme,
         );
         painter.clipped(viewport(&frame), |painter| {
@@ -2703,6 +2750,9 @@ impl Tileception {
             if let Some(sounds) = &frame.sounds {
                 self.settings_draw_sounds(painter, sounds);
             }
+            if let Some(plugin) = &frame.plugin {
+                self.settings_draw_plugin_page(painter, plugin, pointer);
+            }
         });
         for (rect, hit) in &frame.hits {
             let focused = state.focus == Some(*hit);
@@ -2715,8 +2765,9 @@ impl Tileception {
                     } else if hovered {
                         painter.fill(*rect, theme.surface, 6.);
                     }
-                    let (label, icon) = page.map_or(("Overview", glyph::OVERVIEW), |index| {
-                        (CATEGORIES[index].title, CATEGORIES[index].icon)
+                    let (label, icon) = page.map_or(("Overview".to_string(), glyph::OVERVIEW), |index| {
+                        let (title, icon, _) = self.settings_page_info(index);
+                        (title, icon)
                     });
                     let colour = if active {
                         theme.accent
@@ -2728,7 +2779,7 @@ impl Tileception {
                     painter.glyph(icon, Rect::new(rect.x + 10., rect.y, 20., rect.h), 18, colour);
                     if rect.w > 60. {
                         painter.text(
-                            label,
+                            &label,
                             Rect::new(rect.x + 40., rect.y, rect.w - 52., rect.h),
                             Style::new(12., colour),
                         );
@@ -2911,6 +2962,7 @@ impl Tileception {
                         | Hit::Discard
                         | Hit::ResetSection
                         | Hit::SoundPreview(..)
+                        | Hit::Plugin(_)
                 )
             {
                 painter
@@ -2968,6 +3020,7 @@ impl Tileception {
             && frame.home.is_none()
             && frame.apps.is_none()
             && frame.network.is_none()
+            && frame.plugin.is_none()
         {
             painter.text(
                 "Try a word such as accent, gap, bar or battery.",

@@ -187,6 +187,13 @@ pub(crate) struct FieldState {
     pub reveal: bool,
 }
 
+impl FieldState {
+    /// A field as it starts: holding its `value`, unless it is a secret.
+    pub(crate) fn starting(field: &Field) -> Self {
+        FieldState { input: crate::text_input::TextInput::new(field.initial()), reveal: false }
+    }
+}
+
 impl Drop for FieldState {
     fn drop(&mut self) {
         zeroize::Zeroize::zeroize(&mut self.input.text);
@@ -1669,7 +1676,7 @@ impl Tileception {
         let reveal = state.is_some_and(|state| state.reveal) || !field.secret;
         let size = theme.font_size * 0.92;
         let text_w = (laid.field.w - if field.secret { 70.0 } else { 20.0 }) as f32;
-        let empty = crate::text_input::TextInput::default();
+        let empty = crate::text_input::TextInput::new(field.initial());
         let input = state.map_or(&empty, |state| &state.input);
         if input.text.is_empty() {
             painter.text(

@@ -662,7 +662,11 @@ impl Tileception {
     /// Pasted text arriving for the open popover's field, as one line.
     pub(crate) fn popover_insert_paste(&mut self, text: &str) {
         if let Some((key, field)) = self.popover_field() {
-            let state = self.panel.fields.entry((key, field.key.clone())).or_default();
+            let state = self
+                .panel
+                .fields
+                .entry((key, field.key.clone()))
+                .or_insert_with(|| super::FieldState::starting(&field));
             state.input.hidden = field.secret && !state.reveal;
             state.input.paste(text);
             self.schedule_render();
@@ -672,9 +676,14 @@ impl Tileception {
     /// A press in a field: places the caret there, selecting on from it
     /// with `extend`, and offers what is selected for a middle click.
     pub(crate) fn field_press(&mut self, key: &BlockKey, field_id: &str, rect: Rect, point: Point, extend: bool) {
-        let secret = self.popover_field().is_some_and(|(_, field)| field.key == field_id && field.secret);
+        let field = self.popover_field().map(|(_, field)| field).filter(|field| field.key == field_id);
+        let secret = field.as_ref().is_some_and(|field| field.secret);
         let (font, size) = (self.theme.font.clone(), self.theme.font_size * 0.92);
-        let state = self.panel.fields.entry((key.clone(), field_id.to_string())).or_default();
+        let state = self
+            .panel
+            .fields
+            .entry((key.clone(), field_id.to_string()))
+            .or_insert_with(|| field.as_ref().map(super::FieldState::starting).unwrap_or_default());
         let hidden = secret && !state.reveal;
         state.input.hidden = hidden;
         let width = (rect.w - if secret { 70.0 } else { 20.0 }) as f32;
@@ -705,12 +714,15 @@ impl Tileception {
         let action = match (key.spot, action) {
             (Spot::Builtin(_), action) => action,
             (_, ActionKind::Tool { name, mut arguments }) => {
-                let text =
-                    self.panel.fields.get(&(key.clone(), field_id.to_string())).map(|state| state.input.text.clone());
+                let text = self
+                    .panel
+                    .fields
+                    .get(&(key.clone(), field_id.to_string()))
+                    .map_or_else(|| field.initial().to_string(), |state| state.input.text.clone());
                 if !arguments.is_object() {
                     arguments = serde_json::Value::Object(serde_json::Map::new());
                 }
-                if let (Some(map), Some(text)) = (arguments.as_object_mut(), text) {
+                if let Some(map) = arguments.as_object_mut() {
                     map.insert("text".into(), serde_json::Value::from(text));
                 }
                 ActionKind::Tool { name, arguments }
@@ -759,7 +771,11 @@ impl Tileception {
             }
             _ => {
                 let mut compose = self.panel.popover.compose.take();
-                let state = self.panel.fields.entry((key, field.key.clone())).or_default();
+                let state = self
+                    .panel
+                    .fields
+                    .entry((key, field.key.clone()))
+                    .or_insert_with(|| super::FieldState::starting(&field));
                 state.input.hidden = field.secret && !state.reveal;
                 let typed = state.input.key(&mut compose, sym, mods);
                 self.panel.popover.compose = compose;

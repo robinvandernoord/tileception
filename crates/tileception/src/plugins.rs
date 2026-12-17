@@ -50,6 +50,8 @@ pub enum Place {
     /// Tileception's own lock screen: readings only, so it never calls a
     /// tool.
     Lock,
+    /// A plugin's page in Settings: its buttons and switches.
+    Settings,
 }
 
 impl Place {
@@ -74,7 +76,7 @@ impl Place {
 /// The current request generation of every place; for places that do not
 /// cancel, the last request's number.
 #[derive(Default)]
-struct Generations([AtomicU64; 5]);
+struct Generations([AtomicU64; 6]);
 
 impl Generations {
     fn get(&self, place: Place) -> &AtomicU64 {
@@ -619,6 +621,9 @@ pub fn read_only(tool: &Value) -> bool {
 /// The resource holding a plugin's readings on the lock screen.
 pub const LOCK: &str = "tileception://lock";
 
+/// The resource holding a plugin's page in Settings.
+pub const SETTINGS: &str = "tileception://settings";
+
 /// What [`Host::handle`] changed.
 #[derive(Debug, Default)]
 pub struct Changed {
@@ -633,6 +638,8 @@ pub struct Changed {
     pub dashboard_plugin: Option<String>,
     /// The readings on the lock screen.
     pub lock: bool,
+    /// The plugins' pages in Settings.
+    pub pages: bool,
     /// Other resources read anew, as (plugin, uri).
     pub resources: Vec<(String, String)>,
 }
@@ -811,6 +818,8 @@ pub struct Host {
     doctor: BTreeMap<String, DoctorOffer>,
     /// Readings on the lock screen by plugin.
     locks: BTreeMap<String, Vec<crate::panel::block::Reading>>,
+    /// Pages in Settings by plugin.
+    pages: BTreeMap<String, crate::panel::block::Block>,
     /// Other resources by (plugin, uri), as last read.
     resources: BTreeMap<(String, String), Value>,
     /// Numbers for calls that are never cancelled, unique across places,
@@ -841,6 +850,7 @@ impl Host {
             dashboards: BTreeMap::new(),
             doctor: BTreeMap::new(),
             locks: BTreeMap::new(),
+            pages: BTreeMap::new(),
             resources: BTreeMap::new(),
             calls: AtomicU64::new(0),
         };
@@ -891,6 +901,7 @@ impl Host {
         self.dashboards.clear();
         self.doctor.clear();
         self.locks.clear();
+        self.pages.clear();
         self.resources.clear();
         let epoch = self.epoch;
         let settings = self.settings.clone();
@@ -913,6 +924,7 @@ impl Host {
             dashboard: reloaded,
             dashboard_plugin: None,
             lock: reloaded,
+            pages: reloaded,
             resources: Vec::new(),
         }
     }
@@ -944,6 +956,7 @@ impl Host {
             _ if uri == BAR => self.read_bar(plugin, value, &mut changed),
             _ if uri == DASHBOARD => self.read_dashboard(plugin, value, &mut changed),
             _ if uri == DOCTOR => self.read_doctor(plugin, value),
+            _ if uri == SETTINGS => self.read_page(plugin, value, &mut changed),
             _ => {
                 self.resources.insert((plugin.clone(), uri.clone()), value);
                 changed.resources.push((plugin, uri));
@@ -1021,6 +1034,20 @@ impl Host {
                 self.doctor.remove(&plugin);
             }
         }
+    }
+
+    /// A page in Settings: a block in the panel's format.
+    fn read_page(&mut self, plugin: String, value: Value, changed: &mut Changed) {
+        match serde_json::from_value::<crate::panel::block::Block>(value) {
+            Ok(page) => {
+                self.pages.insert(plugin, page);
+            }
+            Err(error) => {
+                tracing::warn!("Plugin {plugin}: invalid Settings page: {error}");
+                self.pages.remove(&plugin);
+            }
+        }
+        changed.pages = true;
     }
 
     /// Readings for the lock screen. They are kept whatever the lock
@@ -1103,6 +1130,14 @@ impl Host {
             .filter(|(_, config)| config.on_lock_screen())
             .filter_map(|(plugin_id, _)| self.locks.get(plugin_id))
             .flatten()
+            .collect()
+    }
+
+    /// The plugins' pages in Settings, in the user's order.
+    pub fn pages(&self) -> Vec<(&str, &crate::panel::block::Block)> {
+        self.arranged()
+            .into_iter()
+            .filter_map(|(plugin_id, _)| Some((plugin_id.as_str(), self.pages.get(plugin_id)?)))
             .collect()
     }
 
@@ -1306,6 +1341,12 @@ impl Host {
     pub fn prompt_tool(&self, plugin: String, name: String, arguments: Arguments, timeout: Duration) -> u64 {
         let terms = Terms { timeout, forget: true, secret: false };
         self.send_tool(Place::Launcher, plugin, name, arguments, terms)
+    }
+
+    /// Calls a tool for a plugin's page in Settings; arguments holding a
+    /// secret are sent without spare copies and wiped.
+    pub fn settings_tool(&self, plugin: String, name: String, arguments: Arguments) -> u64 {
+        self.send_tool(Place::Settings, plugin, name, arguments, Terms::default())
     }
 
     /// A number for a call that is never cancelled, for [`Host::tool_as`].
@@ -1665,6 +1706,9 @@ impl Tileception {
             }
             Event::DashboardClient { plugin, stream } => self.dashboard_client(plugin, stream),
             Event::Action { place: Place::Doctor, generation, result } => self.doctor_tool_answered(generation, result),
+            Event::Action { place: Place::Settings, generation, result } => {
+                self.settings_plugin_answered(generation, result)
+            }
             Event::Resource { epoch, plugin, uri, result } => {
                 let Some(plugins) = &mut self.plugins else { return };
                 let changed = plugins.handle_resource(epoch, plugin, uri, result);
@@ -1712,6 +1756,9 @@ impl Tileception {
         }
         if changed.bar {
             self.chip_popover_changed();
+        }
+        if changed.pages {
+            self.settings_plugin_pages_changed();
         }
         if changed.bar || (changed.cards && self.launcher.open) || (changed.lock && self.draws_lock_screen()) {
             self.schedule_render();
