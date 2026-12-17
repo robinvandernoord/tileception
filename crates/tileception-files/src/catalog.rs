@@ -590,7 +590,8 @@ fn conversions(selection: &Selection) -> Vec<Spec> {
             pdf_text("html", "Web page", "HTML"),
             pdf_text("docx", "Word document", "DOCX"),
             pdf_text("odt", "OpenDocument text", "ODT"),
-            format("xlsx", "Spreadsheet", "XLSX", How::Cannot("Needs table recognition, which is not built yet")),
+            format("xlsx", "Spreadsheet of its tables", "XLSX", How::Make(Recipe::PdfTables("xlsx"))),
+            format("csv", "Its tables as CSV", "CSV", How::Make(Recipe::PdfTables("csv"))),
             pdf_text("epub", "E-book", "EPUB"),
         ],
         Some(Kind::Document) => vec![
@@ -1291,7 +1292,8 @@ mod tests {
         assert_eq!(entry("docx").outcome, "report.docx");
         assert_eq!(entry("png").outcome, "report pages/");
         assert_eq!(entry("docx").status, Status::Ready);
-        assert!(matches!(&entry("xlsx").status, Status::Unavailable(why) if why.contains("table recognition")));
+        assert_eq!(entry("xlsx").status, Status::Ready);
+        assert_eq!(entry("csv").outcome, "report.csv");
         // Nothing installed: everything that runs a helper names it.
         let bare = LocalProvider::entries(&report, Family::Convert, &Caps::nothing());
         let docx = bare.iter().find(|entry| entry.key == "docx").unwrap();

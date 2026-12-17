@@ -249,6 +249,8 @@ pub enum Recipe {
     },
     /// A PDF's text, as plain text or through Pandoc into this format.
     PdfText(&'static str),
+    /// The tables in a PDF's text, as `csv` or `xlsx`.
+    PdfTables(&'static str),
     /// A spreadsheet's first sheet as `tsv`, `md` or `json`.
     Sheet(&'static str),
     /// Subtitles without their numbers and timings.
@@ -365,6 +367,8 @@ impl Recipe {
             }
             Recipe::PdfText(target) => need("pdftotext", "poppler-utils")
                 .or_else(|| if *target == "txt" { None } else { need("pandoc", "Pandoc") }),
+            Recipe::PdfTables("csv") => need("pdftotext", "poppler-utils"),
+            Recipe::PdfTables(_) => need("pdftotext", "poppler-utils").or_else(office),
             Recipe::Sheet(_) if all_in(&["csv", "tsv"]) => None,
             Recipe::Sheet(_) => office(),
             Recipe::SubtitleText => None,
@@ -487,6 +491,11 @@ pub enum Step {
         into: PathBuf,
         delimiter: u8,
         json: bool,
+    },
+    /// The tables in the words `pdftotext -tsv` found, as comma-separated rows.
+    PdfTables {
+        from: PathBuf,
+        into: PathBuf,
     },
     /// qpdf's arguments in a file only this user can read, so the password
     /// is in no command line; run as `qpdf @file`.
@@ -758,6 +767,20 @@ fn one(recipe: &Recipe, input: &Path, out: &Path, scratch: &Path, caps: &Caps) -
         Recipe::PdfText(target) => {
             let text = scratch.join("text.txt");
             vec![run_on("pdftotext", &[], &[input, &text]), pandoc(&text, out, target)]
+        }
+        Recipe::PdfTables(target) => {
+            let words = scratch.join("words.tsv");
+            let mut steps = vec![run_on("pdftotext", &["-tsv"], &[input, &words])];
+            if *target == "csv" {
+                steps.push(Step::PdfTables { from: words, into: out.into() });
+            } else {
+                let table = scratch.join("tables.csv");
+                steps.push(Step::PdfTables { from: words, into: table.clone() });
+                // English numbers, whatever the language of the desktop.
+                let infilter = "Text - txt - csv (StarCalc):44,34,76,1,,1033,false,true";
+                steps.extend(office(caps, &table, "xlsx:Calc MS Excel 2007 XML", Some(infilter), scratch, out)?);
+            }
+            steps
         }
         Recipe::Sheet(target) => {
             let mut steps = Vec::new();
@@ -1157,6 +1180,10 @@ fn take(step: &Step, log: &Path, handle: &Handle) -> Result<(), String> {
             let rows = parse_table(&text, *delimiter);
             std::fs::write(into, if *json { table_json(&rows) } else { table_markdown(&rows) }).map_err(failed)
         }
+        Step::PdfTables { from, into } => {
+            let text = std::fs::read_to_string(from).map_err(failed)?;
+            std::fs::write(into, crate::pdf_tables::tables_csv(&text)?).map_err(failed)
+        }
         Step::QpdfArguments { into, password, protect, input, out } => {
             use std::os::unix::fs::OpenOptionsExt;
             let (input, out) = (input.to_string_lossy(), out.to_string_lossy());
@@ -1505,6 +1532,16 @@ mod tests {
         assert_eq!(sheet.missing(&[PathBuf::from("/t/a.csv")], Naming::Format("json"), &nothing), None);
         let needs = sheet.missing(&[PathBuf::from("/t/a.xlsx")], Naming::Format("json"), &nothing);
         assert_eq!(needs.as_deref(), Some("Needs LibreOffice"));
+        // PDF tables need poppler, and LibreOffice only for a workbook.
+        let tables =
+            |target| Recipe::PdfTables(target).missing(&[PathBuf::from("/t/a.pdf")], Naming::Format(target), &some);
+        assert_eq!(tables("xlsx").as_deref(), Some("Needs poppler-utils"));
+        let mut poppler = Caps::nothing();
+        poppler.tools.insert("pdftotext".into());
+        let tables =
+            |target| Recipe::PdfTables(target).missing(&[PathBuf::from("/t/a.pdf")], Naming::Format(target), &poppler);
+        assert_eq!(tables("csv"), None);
+        assert_eq!(tables("xlsx").as_deref(), Some("Needs LibreOffice"));
     }
 
     #[test]
@@ -1688,6 +1725,42 @@ mod tests {
             assert_eq!(parsed[1]["qty"], 5);
             let tsv = finish(Recipe::Sheet("tsv"), Naming::Format("tsv"), &[&workbook[0]]);
             assert_eq!(std::fs::read_to_string(&tsv[0]).unwrap().lines().next(), Some("name\tqty"));
+        }
+
+        if caps.office().is_some() && caps.has("pdftotext") {
+            let page = sources.join("invoice.html");
+            std::fs::write(
+                &page,
+                "<html><body><h2>Invoice 17</h2><table border=\"1\" cellpadding=\"4\" cellspacing=\"0\" width=\"100%\">\
+                 <tr><th align=\"left\">Item</th><th>Qty</th><th align=\"right\">Amount</th></tr>\
+                 <tr><td>Consulting, March</td><td>12</td><td align=\"right\">15,000.00</td></tr>\
+                 <tr><td>Travel</td><td></td><td align=\"right\">320.40</td></tr>\
+                 <tr><td>Total</td><td></td><td align=\"right\">15,320.40</td></tr></table>\
+                 <p>Payment is due within 30 days.</p></body></html>",
+            )
+            .unwrap();
+            let pdf = finish(
+                Recipe::Office { filter: "pdf:writer_web_pdf_Export", infilter: None },
+                Naming::Format("pdf"),
+                &[&page],
+            );
+            let sheet = finish(Recipe::PdfTables("xlsx"), Naming::Format("xlsx"), &[&pdf[0]]);
+            assert!(std::fs::read(&sheet[0]).unwrap().starts_with(b"PK"));
+            let back = finish(Recipe::Sheet("tsv"), Naming::Copy("back", Some("tsv")), &[&sheet[0]]);
+            let rows = parse_table(&std::fs::read_to_string(&back[0]).unwrap(), b'\t');
+            let start = rows.iter().position(|row| row.first().is_some_and(|cell| cell == "Item")).unwrap();
+            // The amounts are numbers now, so their thousands separators are gone.
+            let expected = [
+                vec!["Item", "Qty", "Amount"],
+                vec!["Consulting, March", "12", "15000"],
+                vec!["Travel", "", "320.4"],
+                vec!["Total", "", "15320.4"],
+            ];
+            assert_eq!(&rows[start..start + 4], expected);
+            assert!(rows.iter().any(|row| row[0].starts_with("Payment is due")));
+            let csv = finish(Recipe::PdfTables("csv"), Naming::Format("csv"), &[&pdf[0]]);
+            let text = std::fs::read_to_string(&csv[0]).unwrap();
+            assert!(text.contains("\"Consulting, March\",12,\"15,000.00\"\n"), "{text}");
         }
 
         if caps.has("tar") && caps.has("gzip") {
