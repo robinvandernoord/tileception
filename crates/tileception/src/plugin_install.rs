@@ -184,6 +184,9 @@ pub struct Package {
     pub extras: Vec<String>,
     /// What it needs on the machine, in words, shown before installing.
     pub needs: Vec<String>,
+    /// The places it shows in from the start, such as `bar`: the manifest
+    /// Tileception writes for it switches them on.
+    pub places: Vec<String>,
     /// Its `requires-python`, passed to uv so it finds or fetches a Python.
     pub python: Option<String>,
 }
@@ -225,7 +228,13 @@ struct Metadata {
     extras: Vec<String>,
     #[serde(default)]
     needs: Vec<String>,
+    #[serde(default)]
+    places: Vec<String>,
 }
+
+/// The places a manifest can switch on by itself; the others show whenever
+/// a plugin offers them.
+const PLACES: [&str; 3] = ["bar", "lock", "dashboard"];
 
 /// Reads a plugin's `pyproject.toml`.
 pub fn package(text: &str) -> Result<Package, String> {
@@ -259,6 +268,9 @@ pub fn package(text: &str) -> Result<Package, String> {
     if let Some(extra) = metadata.extras.iter().find(|extra| !word(extra)) {
         return Err(format!("{extra} is not an extra"));
     }
+    if let Some(place) = metadata.places.iter().find(|place| !PLACES.contains(&place.as_str())) {
+        return Err(format!("{place} is not a place a plugin is switched on in; use {}", PLACES.join(", ")));
+    }
     if let Some(python) = &project.requires_python
         && !python.chars().all(|letter| letter.is_ascii_alphanumeric() || " <>=!~.,*".contains(letter))
     {
@@ -272,6 +284,7 @@ pub fn package(text: &str) -> Result<Package, String> {
         plugin_id,
         extras: metadata.extras,
         needs: metadata.needs,
+        places: metadata.places,
         python: project.requires_python,
     })
 }
@@ -553,6 +566,24 @@ fn minimal_manifest(command: &Path) -> String {
     format!("command = {quoted}\nargs = [\"serve\"]\n")
 }
 
+/// That manifest with the places the package asks for switched on, each by
+/// its block, as a bundled plugin's are.
+fn manifest_text(command: &Path, places: &[String]) -> String {
+    let mut text = minimal_manifest(command);
+    for place in PLACES.iter().filter(|place| places.iter().any(|wanted| wanted == *place)) {
+        text += &format!("\n[{place}]\n");
+    }
+    text
+}
+
+/// Whether a manifest is one Tileception wrote for this command: the
+/// minimal manifest, with nothing after it but place blocks.
+fn written_for(text: &str, command: &Path) -> bool {
+    text.strip_prefix(&minimal_manifest(command)).is_some_and(|rest| {
+        rest.lines().all(|line| line.is_empty() || PLACES.iter().any(|place| line == format!("[{place}]")))
+    })
+}
+
 /// Deletes a removed plugin's manifest if installing made it, and says so
 /// when it stays. Older records do not say who made it; the manifest
 /// Tileception writes itself is recognised by its text.
@@ -561,7 +592,7 @@ fn remove_manifest(installed: &Installed, manifest: &Path) -> Result<Option<Stri
         return Ok(None);
     }
     let ours = installed.wrote_manifest
-        || std::fs::read_to_string(manifest).is_ok_and(|text| text == minimal_manifest(&installed.command));
+        || std::fs::read_to_string(manifest).is_ok_and(|text| written_for(&text, &installed.command));
     if !ours {
         return Ok(Some(format!("kept existing {} from before installation", manifest.display())));
     }
@@ -1099,19 +1130,20 @@ impl Runner {
         if let Some(aside) = aside {
             aside.discard();
         }
-        // A manifest Tileception wrote for where the plugin was before.
+        // A manifest Tileception wrote for where the plugin was before, or
+        // for the places it asked for before.
+        let wanted = manifest_text(&command, &package.places);
         if let Some(installed) = &before
-            && installed.command != command
-            && std::fs::read_to_string(&manifest).is_ok_and(|text| text == minimal_manifest(&installed.command))
+            && std::fs::read_to_string(&manifest)
+                .is_ok_and(|text| written_for(&text, &installed.command) && text != wanted)
         {
-            std::fs::write(&manifest, minimal_manifest(&command))
-                .map_err(|error| format!("{}: {error}", manifest.display()))?;
+            std::fs::write(&manifest, &wanted).map_err(|error| format!("{}: {error}", manifest.display()))?;
         }
         if !command.is_file() {
             return Err(format!("{} did not install {}", package.name, command.display()));
         }
         self.step(format!("Running {} install, which may take a while", package.script));
-        self.setup(&package.plugin_id, &command)?;
+        self.setup(&package.plugin_id, &command, &package.places)?;
         record.plugins.get_mut(&package.plugin_id).expect("installation was recorded").commit =
             Some(lookup.commit.clone());
         record.save()?;
@@ -1129,8 +1161,9 @@ impl Runner {
         Ok((body, configure))
     }
 
-    /// `install --non-interactive`, then a manifest if the plugin wrote none.
-    fn setup(&self, plugin_id: &str, command: &Path) -> Result<(), String> {
+    /// `install --non-interactive`, then a manifest if the plugin wrote
+    /// none, with the places it asks for switched on.
+    fn setup(&self, plugin_id: &str, command: &Path, places: &[String]) -> Result<(), String> {
         let output = run(self.command(command, &["install", "--non-interactive"]), INSTALL_TIMEOUT)?;
         // argparse ends with 2 on an unknown option: an older plugin whose
         // `install` asks nothing without a terminal anyway.
@@ -1147,7 +1180,7 @@ impl Runner {
             if let Some(parent) = manifest.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
             }
-            std::fs::write(&manifest, minimal_manifest(command))
+            std::fs::write(&manifest, manifest_text(command, places))
                 .map_err(|error| format!("{}: {error}", manifest.display()))?;
         }
         Ok(())
@@ -1226,7 +1259,11 @@ impl Runner {
         // invoking it, including when uninstall or uv subsequently fails.
         let preserved = if !installed.wrote_manifest {
             match std::fs::read(&manifest) {
-                Ok(contents) if contents != minimal_manifest(&installed.command).as_bytes() => Some(contents),
+                Ok(contents)
+                    if !std::str::from_utf8(&contents).is_ok_and(|text| written_for(text, &installed.command)) =>
+                {
+                    Some(contents)
+                }
                 Ok(_) => None,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(format!("{}: {error}", manifest.display())),
@@ -1472,9 +1509,15 @@ impl Tileception {
         Ok(format!("{busy}. You'll get a notification when it finishes.\n"))
     }
 
-    /// Sets a plugin up again: asks its `status` for a setup prompt in the
-    /// background, then shows that or runs `configure` in a terminal.
+    /// Sets a plugin up again: opens its page in Settings when it offers
+    /// one, else asks its `status` for a setup prompt in the background,
+    /// then shows that or runs `configure` in a terminal.
     pub(crate) fn plugin_configure(&mut self, plugin_id: &str) -> Result<String, String> {
+        // A plugin with a page in Settings is set up there.
+        if let Some(page) = self.settings_plugin_page_of(plugin_id) {
+            self.open_settings_page(page);
+            return Ok(format!("Opened {plugin_id}'s page in Settings\n"));
+        }
         if !Record::load().plugins.contains_key(plugin_id) {
             return Err(format!("{plugin_id} was not installed from a repository"));
         }
@@ -1678,6 +1721,29 @@ needs = ["the 2fas CLI"]
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_package_can_switch_its_places_on() {
+        let pyproject = |places: &str| {
+            format!(
+                "[project]\nname = \"lamps\"\n[project.scripts]\nlamps = \"m:main\"\n[tool.tileception]\nplaces = {places}\n"
+            )
+        };
+        let lamps = package(&pyproject(r#"["lock", "bar"]"#)).expect("places are read");
+        assert_eq!(lamps.places, ["lock", "bar"]);
+        assert!(package(&pyproject(r#"["launcher"]"#)).is_err_and(|error| error.contains("launcher")));
+        let command = Path::new("/home/me/.local/bin/lamps");
+        let text = manifest_text(command, &lamps.places);
+        // In a fixed order, each an empty block, which the config can still
+        // switch off.
+        assert_eq!(text, format!("{}\n[bar]\n\n[lock]\n", minimal_manifest(command)));
+        let config: crate::plugins::PluginConfig = toml::from_str(&text).expect("a manifest");
+        assert!(config.in_bar() && config.on_lock_screen() && !config.on_dashboard());
+        // Tileception knows it wrote it, places and all, but not another.
+        assert!(written_for(&text, command) && written_for(&minimal_manifest(command), command));
+        assert!(!written_for(&format!("{text}[doctor]\nenabled = false\n"), command));
+        assert!(!written_for(&text, Path::new("/elsewhere/lamps")));
     }
 
     #[test]

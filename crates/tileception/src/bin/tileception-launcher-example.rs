@@ -1,7 +1,8 @@
 //! A credential-free stdio MCP launcher plugin. Try `echo hello` in the
 //! launcher. Its "Call remember tool" action keeps the text on a card under
 //! the launcher, with buttons to copy and to forget it; "Try a prompt" shows
-//! a prompt.
+//! a prompt. Its page in Settings, "Echo example", has a field of each kind,
+//! a switch and buttons, and says what is wrong with a field.
 
 use std::io::{BufRead, Write};
 
@@ -13,6 +14,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = std::io::stdout();
     // What the remember tool was last given: the card under the launcher.
     let mut remembered: Option<String> = None;
+    // What the Settings page saved.
+    let mut saved = Saved::default();
     for line in input.lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;
         let Some(request_id) = request.get("id") else {
@@ -30,12 +33,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {"name":"remember","description":"Keep a text on a card under the launcher","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},
                 {"name":"forget","description":"Remove the card","inputSchema":{"type":"object"}},
                 {"name":"pretend_key","description":"Pretend to wait for a security key","inputSchema":{"type":"object"}},
-                {"name":"echo_form","description":"Echo a prompt's fields","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"secret":{"type":"string"}}}}
+                {"name":"echo_form","description":"Echo a prompt's fields","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"secret":{"type":"string"}}}},
+                {"name":"save","description":"Save the example's settings","inputSchema":{"type":"object","properties":{"greeting":{"type":"string"},"token":{"type":"string"},"language":{"type":"string"}}}},
+                {"name":"test","description":"Check the example's token","inputSchema":{"type":"object","properties":{"token":{"type":"string"}}}},
+                {"name":"shout","description":"Switch shouting on or off","inputSchema":{"type":"object"}}
             ]}),
             "resources/list" => {
-                json!({"resources":[{"uri":CARDS,"name":"Launcher cards","mimeType":"application/json"}]})
+                json!({"resources":[
+                    {"uri":CARDS,"name":"Launcher cards","mimeType":"application/json"},
+                    {"uri":PAGE,"name":"Settings page","mimeType":"application/json"}
+                ]})
             }
             "resources/subscribe" => json!({}),
+            "resources/read" if request["params"]["uri"] == PAGE => {
+                json!({"contents":[{"uri":PAGE,"mimeType":"application/json","text":page(&saved).to_string()}]})
+            }
             "resources/read" => {
                 let cards: Vec<Value> = remembered.iter().map(|text| card(text)).collect();
                 json!({"contents":[{"uri":CARDS,"mimeType":"application/json","text":json!({"cards":cards}).to_string()}]})
@@ -64,6 +76,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let answer = json!({"jsonrpc":"2.0","id":request_id,"result":tool(json!({"ok":true}))});
                     let changed =
                         json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":CARDS}});
+                    writeln!(output, "{answer}\n{changed}")?;
+                    output.flush()?;
+                    continue;
+                }
+                // The Settings page's buttons get every field by its id.
+                "save" => {
+                    let greeting = arguments["greeting"].as_str().unwrap_or_default().trim();
+                    let token = arguments["token"].as_str().unwrap_or_default();
+                    let mut errors = serde_json::Map::new();
+                    if greeting.is_empty() {
+                        errors.insert("greeting".into(), json!("Type a greeting to save"));
+                    }
+                    if token == "wrong" {
+                        errors.insert("token".into(), json!("This token was refused; try another"));
+                    }
+                    if !errors.is_empty() {
+                        tool(json!({"errors":errors,"status":"Nothing saved: check the fields","good":false}))
+                    } else {
+                        saved.greeting = greeting.to_string();
+                        saved.language = arguments["language"].as_str().unwrap_or("en").to_string();
+                        // An empty secret keeps the token saved before.
+                        if !token.is_empty() {
+                            saved.token = true;
+                        }
+                        let answer = json!({"jsonrpc":"2.0","id":request_id,"result":tool(json!({"status":"Saved"}))});
+                        let changed =
+                            json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":PAGE}});
+                        writeln!(output, "{answer}\n{changed}")?;
+                        output.flush()?;
+                        continue;
+                    }
+                }
+                "test" => match arguments["token"].as_str().unwrap_or_default() {
+                    "" if saved.token => tool(json!({"status":"The saved token works"})),
+                    "" => tool(json!({"errors":{"token":"Type a token to test"}})),
+                    "wrong" => {
+                        tool(json!({"errors":{"token":"This token was refused"},"status":"Test failed","good":false}))
+                    }
+                    _ => tool(json!({"status":"This token works; save to keep it"})),
+                },
+                "shout" => {
+                    saved.shout = !saved.shout;
+                    let answer = json!({"jsonrpc":"2.0","id":request_id,"result":tool(json!({}))});
+                    let changed =
+                        json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":PAGE}});
                     writeln!(output, "{answer}\n{changed}")?;
                     output.flush()?;
                     continue;
@@ -121,6 +178,47 @@ fn prompt() -> Value {
          "fields":[{"name":"name","label":"Name"},{"name":"secret","label":"Secret","secret":true}],
          "submit":"Copy","tool":"echo_form","alternate":{"title":"Wait for the key","step":"key"}}
     ]})
+}
+
+/// What the example's Settings page saved.
+#[derive(Default)]
+struct Saved {
+    greeting: String,
+    language: String,
+    /// A token was saved; it is never sent back.
+    token: bool,
+    shout: bool,
+}
+
+/// The resource holding the plugin's page in Settings.
+const PAGE: &str = "tileception://settings";
+
+/// The page: a field of each kind, a switch and buttons, in the panel
+/// block's format. The footer's text is the page's status line.
+fn page(saved: &Saved) -> Value {
+    let language = if saved.language.is_empty() { "en" } else { saved.language.as_str() };
+    let status = if saved.greeting.is_empty() {
+        "Not saved yet".to_string()
+    } else {
+        format!("Saved greeting: {}", saved.greeting)
+    };
+    json!({"title":"Echo example","icon":"glyph:chat","summary":"What the echo example says",
+      "views":[{"items":[
+        {"type":"text","text":"Nothing here leaves this machine. Saving needs a greeting; the token wrong is refused."},
+        {"type":"field","id":"greeting","label":"Greeting","detail":"Shown before what you echo.",
+         "placeholder":"Hello","value":saved.greeting},
+        {"type":"field","id":"language","label":"Language","value":language,
+         "options":[{"title":"English","value":"en"},{"title":"Nederlands","value":"nl"},{"title":"Deutsch","value":"de"}]},
+        {"type":"group","title":"Account","items":[
+          {"type":"field","id":"token","label":"Token","secret":true,"saved":saved.token,
+           "placeholder":"Not set"},
+          {"type":"row","id":"shout","title":"Shout","detail":"Echo in capitals","enabled":true,
+           "switch":{"on":saved.shout,"action":{"type":"tool","name":"shout"}}},
+          {"type":"buttons","buttons":[{"title":"Test token","enabled":true,"action":{"type":"tool","name":"test"}}]}
+        ]}
+      ]}],
+      "footer":{"text":status,"good":!saved.greeting.is_empty(),
+        "actions":[{"title":"Save","primary":true,"enabled":true,"action":{"type":"tool","name":"save"}}]}})
 }
 
 /// The resource holding the cards under the launcher.
