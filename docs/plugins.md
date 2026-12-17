@@ -25,9 +25,9 @@ These plugins ship inside the `tileception` binary and need no installation:
   `[home] enabled = true`.
 - `folders`: `z` in the launcher, for often visited folders.
 - `timers`: `timer` in the launcher, with a card under the launcher for each
-  timer. The launcher also hands sentences such as "set a timer for 10
-  minutes" to it. [Using Tileception](usage.md#launcher-and-notifications)
-  describes it.
+  timer. It also [answers](#answers-without-a-prefix) sentences such as "set
+  a timer for 10 minutes" typed without its prefix. [Using
+  Tileception](usage.md#launcher-and-notifications) describes it.
 - `bluetooth`: the Bluetooth block and its bar chip.
 
 They are ordinary plugins: Tileception starts each as `tileception plugin <id>`,
@@ -137,6 +137,7 @@ args = ["--stdio"]
 [launcher]
 # prefixes = ["weather", "w"]
 # cards = false
+# answers = false
 [bar]
 # enabled = false
 [dashboard]
@@ -165,6 +166,8 @@ Each block switches on a place:
 
 - The panel block shows whenever the plugin offers one.
 - Cards under the launcher show unless `[launcher]` says `cards = false`.
+  A plugin that offers [answers](#answers-without-a-prefix) gets what is
+  typed without its prefix unless `[launcher]` says `answers = false`.
 - Bar chips show only with a `[bar]` block.
 - Dashboard items show only with a `[dashboard]` block.
   `surface = true` lets the plugin [draw its own items](#dashboard-surfaces).
@@ -179,7 +182,8 @@ Without `prefixes`, the plugin's own from `launcher_info` apply. An empty list
 switches its launcher source off. A prefix is a nonempty word other than
 `plugin` and `plugins`, matched case-sensitively at the start of the query and followed by
 whitespace: `echo` alone still searches apps, while `echo hello` asks the
-plugin. Plugins never see queries without their prefix.
+plugin. Plugins never see queries without their prefix, unless they offer
+[answers](#answers-without-a-prefix).
 
 Config overrides win over user manifests, which win over system manifests,
 which win over bundled plugins. Within one level, plugin IDs sort
@@ -327,6 +331,11 @@ Implement two [MCP tools](https://modelcontextprotocol.io/specification/2025-06-
   {"name":"Echo","description":"Echo text","icon":"edit-copy","prefixes":["echo"]}
   ```
 
+  `"ranked": true` [ranks its rows by use](#ranking-by-use), and
+  `"answers": true` asks it about [what is typed without a
+  prefix](#answers-without-a-prefix). A plugin that only answers may have
+  no prefixes.
+
 * `launcher_search({"prefix":"echo","query":"hello"})` gets the matched prefix
   and the rest of the query separately, and returns rows:
 
@@ -342,6 +351,19 @@ A row needs a `title`. Its optional fields:
   multiple actions open a picker). Rows without actions are informational.
 - `completion`: text inserted into the search field when you press **Tab**.
 - `alternate`: an action for Ctrl+Enter.
+- `id`: stable across searches, for [ranking by use](#ranking-by-use).
+- `shortcut`: a key combination drawn as a keycap at the right, such as
+  `Super+Enter`, as command rows show theirs. It is only shown; Tileception
+  does not bind it.
+- `swatch`: a colour, `#rrggbb`, drawn in place of the icon, as colour
+  answers show.
+- `character`: up to four characters drawn on a tile in place of the icon,
+  as character answers show. Put the character's name in `title`.
+- `large`: draws the title larger and bold, as answers do.
+
+The launcher's own answers are rows in this format: a sum is
+`{"title":"4","detail":"2 + 2","icon":"glyph:calculator","large":true}`
+with a copy action, a colour has a `swatch` and a character a `character`.
 
 The footer shows Tab and Ctrl+Enter when a row has them. Tileception keeps up
 to 64 rows and 16 actions per row, and skips invalid rows and actions,
@@ -378,7 +400,35 @@ persistence](configuration.md#clipboard) does not keep it, and handoff does
 not offer it to linked machines, which then hold nothing from this machine's
 clipboard until the next copy. Pasting on this machine works as usual.
 
-#### Prompts
+#### Ranking by use
+
+A source whose `launcher_info` says `"ranked": true` has its rows ranked as
+apps are: rows whose title matches what follows the prefix better go
+first, then the rows chosen most often, then those chosen most lately;
+rows that tie keep the plugin's order. A row counts as chosen when one of
+its actions runs, by the plugin's ID and the row's `id`, so give the same
+thing the same `id` in every search; rows without one are never counted.
+Rows appended later stay below. The counts are kept in
+`$XDG_STATE_HOME/tileception/launcher-row-usage.toml`, at most 500 rows
+over all plugins, the least lately used going first.
+
+#### Answers without a prefix
+
+A plugin whose `launcher_info` says `"answers": true` is asked about what is
+typed without a prefix, as Timers is about "set a timer for 10 minutes":
+
+* `launcher_answer({"query":"set a timer for 10 minutes"})` returns
+  `{"rows":[...]}` in the same format as `launcher_search`, usually none.
+
+Answer only what is clearly meant for the plugin, and quickly: these are
+asked at every key, from three characters on, apart from `>` commands,
+`:` characters, paths and `plugins`. The launcher shows its own results at
+once and never waits. Answers that arrive within 100 milliseconds go above
+them, in plugin order, up to two rows per plugin and three in all; later
+ones are dropped. A plugin that answers late three times in a row is not
+asked again until plugins reload. A new key cancels the question before,
+like a search. Since every word typed in the launcher reaches the plugin,
+only offer answers when the plugin needs them.
 
 A `prompt` action replaces the plugin's results with a small dialog, for
 example to unlock a vault. It works in rows, action lists and `alternate`, not
