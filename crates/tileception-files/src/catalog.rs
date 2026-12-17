@@ -375,7 +375,6 @@ enum Asks {
 const EDITOR_OPENS: [&str; 3] = ["png", "jpg", "webp"];
 
 const NEEDS_EDITOR: &str = "Needs an editor, which is not built yet";
-const NO_WRITER: &str = "No Linux program writes this format";
 const NOT_BUILT: &str = "Not built yet";
 
 struct Spec {
@@ -590,6 +589,7 @@ fn conversions(selection: &Selection) -> Vec<Spec> {
             pdf_text("rtf", "Rich text", "RTF"),
             pdf_text("html", "Web page", "HTML"),
             pdf_text("docx", "Word document", "DOCX"),
+            pdf_text("odt", "OpenDocument text", "ODT"),
             format("xlsx", "Spreadsheet", "XLSX", How::Cannot("Needs table recognition, which is not built yet")),
             pdf_text("epub", "E-book", "EPUB"),
         ],
@@ -603,7 +603,7 @@ fn conversions(selection: &Selection) -> Vec<Spec> {
             document("html", "Web page", "HTML"),
             document("epub", "E-book", "EPUB"),
             convert_to("png", "Pages as PNG", "PNG", Folder("pages"), pages("png", 150)),
-            format("pages", "Apple Pages", "PAGES", How::Cannot(NO_WRITER)),
+            format("doc", "Word 97-2003 document", "DOC", office("doc:MS Word 97")),
         ],
         Some(Kind::Slides) => vec![
             format("pdf", "PDF", "PDF", office("pdf:impress_pdf_Export")),
@@ -611,7 +611,7 @@ fn conversions(selection: &Selection) -> Vec<Spec> {
             format("odp", "OpenDocument slides", "ODP", office("odp:impress8")),
             convert_to("jpg", "Slides as JPEG", "JPG", Folder("slides"), pages("jpeg", 150)),
             convert_to("png", "Slides as PNG", "PNG", Folder("slides"), pages("png", 150)),
-            format("key", "Apple Keynote", "KEY", How::Cannot(NO_WRITER)),
+            format("ppt", "PowerPoint 97-2003", "PPT", office("ppt:MS PowerPoint 97")),
         ],
         Some(Kind::Spreadsheet) => vec![
             format("xlsx", "Excel workbook", "XLSX", office("xlsx:Calc MS Excel 2007 XML")),
@@ -627,7 +627,7 @@ fn conversions(selection: &Selection) -> Vec<Spec> {
             format("html", "Web page", "HTML", office("html:HTML (StarCalc)")),
             format("json", "JSON", "JSON", How::Make(Recipe::Sheet("json"))),
             format("pdf", "PDF", "PDF", office("pdf:calc_pdf_Export")),
-            format("numbers", "Apple Numbers", "NUMBERS", How::Cannot(NO_WRITER)),
+            format("xls", "Excel 97-2003 workbook", "XLS", office("xls:MS Excel 97")),
         ],
         Some(Kind::Subtitles) => vec![
             format("srt", "SubRip", "SRT", ffmpeg(&[], &[])),

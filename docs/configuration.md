@@ -384,8 +384,8 @@ layout, tables or pictures. **Join clips** expects clips of the same size and
 kind, such as from one camera. Trimming, cropping and redacting video, trimming
 and bleeping audio, organizing PDF pages and editing tags
 need editors Tileception does not have; they are listed but not built, as is
-**Keep on a shelf**. Apple's Pages, Keynote and Numbers can be read by
-LibreOffice but not written.
+**Keep on a shelf**. Apple's Pages, Keynote and Numbers files can be converted
+from, through LibreOffice, but not to.
 
 Under **Alt**, **Copy path** (one path per line for several files), **Show in
 file manager**, **Open a terminal here**, **Copy to the clipboard** (paste the
