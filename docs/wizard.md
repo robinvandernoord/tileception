@@ -133,7 +133,8 @@ Choose a mode below the input field, or use `/mode`:
 Ask is the initial default. Tweak can read Tileception's config and state
 folders, edit files in its config folder, and approve `tileception msg tree`,
 `reload`, `plugins reload`, `volume`, `mic`, `brightness`, `media` and `home`
-commands (which switch smart home devices), `tileception home status`,
+commands (which switch smart home devices), `tileception home status`
+(the same as `tileception-home status`),
 `tileception config set home.enabled true|false`, and `tileception greeter
 show` and `get`, which read the login screen's settings. Other permission
 requests are shown for approval, a greeter change (`tileception greeter set`)
@@ -181,8 +182,9 @@ say:
 | Yolo  | Every call goes ahead                                                  |
 
 Tweak treats the smart home's tools like the `tileception msg home` commands
-it already runs; a plugin installed in place of the bundled `home` plugin is
-not trusted that way. Other plugins' tools ask in Tweak even when marked
+it already runs, when it is Tileception's own `tileception-home` installed
+beside `tileception`; a plugin installed in its place is not trusted that
+way. Other plugins' tools ask in Tweak even when marked
 read-only: the mark is the plugin's own claim. Unanswered tool calls time out
 and are denied after ten minutes, or sooner if the agent cancels the request.
 While the screen is locked, plugin

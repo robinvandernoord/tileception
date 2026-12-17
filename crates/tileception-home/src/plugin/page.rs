@@ -14,7 +14,7 @@ use tileception_home::{cloud::Credentials, model::Model, store::CloudAccess};
 use super::*;
 
 /// The resource holding the page.
-pub const PAGE: &str = crate::plugins::SETTINGS;
+pub const PAGE: &str = tileception_plugin::SETTINGS;
 
 /// Its title, which `settings` actions name.
 pub const TITLE: &str = "Smart home";
@@ -299,7 +299,7 @@ impl HomePlugin {
             let result = (|| {
                 let credentials =
                     Credentials { client_id: client_id.clone(), secret: secret.clone(), region: region.clone() };
-                let mut file = crate::home::import_devices(&path, credentials, heard.is_none(), &mut |progress| {
+                let mut file = crate::cli::import_devices(&path, credentials, heard.is_none(), &mut |progress| {
                     if !cancelled.load(Ordering::Relaxed) {
                         tell((progress.to_string(), true), false);
                     }
@@ -364,7 +364,7 @@ impl HomePlugin {
     pub(super) fn cloud_use(&mut self, arguments: &Value) -> Result<Value, String> {
         let sensors = arguments["use"] == "sensors";
         let path = self.path.clone().ok_or("No config directory for the device file")?;
-        let now = crate::home::switch_cloud_use(&path, sensors)?;
+        let now = crate::cli::switch_cloud_use(&path, sensors)?;
         let what = if sensors { "Reading cloud sensors" } else { "Refreshing at startup" };
         if let Some(notifier) = &self.notifier {
             notifier.changed(PAGE);
@@ -426,7 +426,7 @@ mod tests {
         );
         assert_eq!(page["footer"]["good"], false);
         // The page parses as a page.
-        let block: crate::panel::block::Block = serde_json::from_value(page).unwrap();
+        let block: tileception_plugin::block::Block = serde_json::from_value(page).unwrap();
         assert_eq!(block.title, TITLE);
     }
 

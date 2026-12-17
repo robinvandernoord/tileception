@@ -4,6 +4,7 @@
 #
 #   target/deb/tileception_<version>_<arch>.deb          the session
 #   target/deb/tileception-dbgsym_<version>_<arch>.deb    its debug symbols
+#   target/deb/tileception-home_<version>_<arch>.deb      the smart home plugin
 #
 # The compositor is built with the `dist` profile (fat LTO, one codegen unit),
 # then its debug info is split off into the -dbgsym package and the shipped
@@ -71,15 +72,17 @@ if [ -n "$cargo_target" ]; then
     export "CARGO_TARGET_${target_env}_LINKER=$DEB_HOST_GNU_TYPE-gcc"
     export PKG_CONFIG_ALLOW_CROSS=1
     export PKG_CONFIG_LIBDIR="/usr/lib/$DEB_HOST_MULTIARCH/pkgconfig:/usr/share/pkgconfig"
-    cargo build --locked --profile dist -p tileception -p tileception-updates --target "$cargo_target"
+    cargo build --locked --profile dist -p tileception -p tileception-updates -p tileception-home --target "$cargo_target"
     scripts/build-clipboard-helper.sh --package --target "$cargo_target"
     built="$target_dir/$cargo_target/dist/tileception"
     built_updates_helper="$target_dir/$cargo_target/dist/tileception-updates-helper"
+    built_home="$target_dir/$cargo_target/dist/tileception-home"
 else
-    cargo build --locked --profile dist -p tileception -p tileception-updates
+    cargo build --locked --profile dist -p tileception -p tileception-updates -p tileception-home
     scripts/build-clipboard-helper.sh --package
     built="$target_dir/dist/tileception"
     built_updates_helper="$target_dir/dist/tileception-updates-helper"
+    built_home="$target_dir/dist/tileception-home"
 fi
 
 out="${DEB_OUT:-$target_dir/deb}"
@@ -194,7 +197,7 @@ group() {
 recommends=$(group runtime | grep -vx -e xwayland -e dbus-daemon | paste -sd, - | sed 's/,/, /g')
 # The repository's key and source (build-keyring-deb.sh), so key changes reach
 # installs from the apt repository; a .deb installed by hand goes without.
-recommends="tileception-archive-keyring, $recommends"
+recommends="tileception-archive-keyring, tileception-home, $recommends"
 suggests=$(group optional | paste -sd, - | sed 's/,/, /g')
 # For the login screen, `tileception --greeter`.
 suggests="greetd, $suggests"
@@ -284,6 +287,39 @@ for dir in "$root" "$dbg"; do
     (cd "$dir" && find . \( -path ./DEBIAN -o -path ./etc \) -prune -o -type f -print | sed 's|^\./||' | sort \
         | xargs -r md5sum > DEBIAN/md5sums)
 done
+
+# The smart home plugin, a package of its own: its program and the manifest
+# that starts it, switched off until switched on in Settings > Plugins.
+home="$out/staging-$arch/tileception-home"
+rm -rf "$home"
+mkdir -p "$home/DEBIAN"
+install -D -m 755 "$built_home" "$home/usr/bin/tileception-home"
+"${binutils_prefix}strip" --strip-unneeded "$home/usr/bin/tileception-home"
+install -D -m 644 resources/plugins/home.toml "$home/usr/share/tileception/plugins/home.toml"
+mkdir -p "$home/usr/share/doc"
+ln -s "$package" "$home/usr/share/doc/tileception-home"
+abs_home=$(realpath "$home/usr/bin/tileception-home")
+home_shlibs=$(cd "$shlibs_dir" && dpkg-shlibdeps -O "$abs_home" | sed -n 's/^shlibs:Depends=//p')
+cat > "$home/DEBIAN/control" <<EOF
+Package: tileception-home
+Version: $version
+Architecture: $arch
+Maintainer: $maintainer
+Installed-Size: $(installed_size "$home")
+Depends: $home_shlibs, tileception (= $version)
+Section: x11
+Priority: optional
+Homepage: https://github.com/robinvandernoord/tileception
+Description: smart home plugin for Tileception
+ Controls Tuya lights, plugs and air conditioners on the local network from
+ Tileception's notification panel, bar and launcher, and shows the indoor
+ temperature on its lock screen. Switch it on in Settings > Plugins.
+EOF
+(cd "$home" && find . -path ./DEBIAN -prune -o -type f -print | sed 's|^\./||' | sort \
+    | xargs -r md5sum > DEBIAN/md5sums)
+home_deb="$out/tileception-home_${version}_$arch.deb"
+dpkg-deb --root-owner-group -Zxz --build "$home" "$home_deb"
+echo "Built $home_deb"
 
 deb="$out/${package}_${version}_$arch.deb"
 dbg_deb="$out/${package}-dbgsym_${version}_$arch.deb"

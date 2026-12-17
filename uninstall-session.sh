@@ -58,7 +58,7 @@ fi
 
 portals="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal/tileception-portals.conf"
 wlr_portal="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal-wlr/Tileception"
-for f in "$bindir/tileception" "$bindir/tileception-clip-persist" "$bindir/tileception-session" "$bindir/tileception-power" "$bindir/tileception-screenshot" "$bindir/tileception-setup" "$HOME/.local/share/doc/tileception/clipboard-helper-NOTICES.txt" "$HOME/.local/share/fastfetch/logos/tileception" "$HOME/.local/share/tileception/xdg/fastfetch/config.jsonc" "$portals"; do
+for f in "$bindir/tileception" "$bindir/tileception-home" "$HOME/.local/share/tileception/plugins/home.toml" "$bindir/tileception-clip-persist" "$bindir/tileception-session" "$bindir/tileception-power" "$bindir/tileception-screenshot" "$bindir/tileception-setup" "$HOME/.local/share/doc/tileception/clipboard-helper-NOTICES.txt" "$HOME/.local/share/fastfetch/logos/tileception" "$HOME/.local/share/tileception/xdg/fastfetch/config.jsonc" "$portals"; do
     if [ -e "$f" ]; then
         rm -f "$f"
         echo "Removed $f"

@@ -939,8 +939,10 @@ out. Fetch the keys once with a free project on the
 your app account's data center, and link your app account under **Devices**,
 **Link App Account**.
 
-The smart home is a plugin, off until you switch **Home** on in **Settings >
-Plugins**. Its page, **Settings > Smart home**, then walks through this in
+The smart home is a plugin of its own, `tileception-home`, from the package of
+the same name (`sudo apt install tileception-home`; the `tileception` package
+recommends it, and `./install-session.sh` installs it too). It is off until
+you switch **Smart home** on in **Settings > Plugins**. Its page, **Settings > Smart home**, then walks through this in
 steps, with a how-to and fixes for the usual problems. Enter the project's
 Access ID and Access Secret, choose its data center and press **Connect**:
 your devices are saved with their homes, rooms and local keys to
@@ -965,7 +967,7 @@ on or off without importing again.
 The same import runs in a terminal:
 
 ```sh
-tileception home import
+tileception-home import
 ```
 
 It asks for the Access ID, data center and Access Secret. `--client-id`,
@@ -981,15 +983,14 @@ enabled = true
 ```
 
 `tileception msg home enable` writes that, and `disable` switches it off the
-same way. The older `[home] enabled = true` still switches it on. This starts
-the bundled `home` plugin, which shows the panel block, `home` in the launcher and a bar
+same way. This starts the `home` plugin, which shows the panel block, `home` in the launcher and a bar
 chip while something is on. It connects again when the device file changes, so
 a new import needs no restart.
 
 If your account has several homes, the panel shows the one whose devices answer
-on the network you are on. `devices` points to a different device file; see the
-[default config](../crates/tileception/src/default-config.toml).
-`tileception home status` lists the imported devices and whether they answer,
+on the network you are on. To use a different device file, give the plugin
+its path: `args = ["serve", "--devices", "~/devices.json"]` under
+`[plugins.home]`. `tileception-home status` lists the imported devices and whether they answer,
 and `tileception msg home why <name>` explains why one is unreachable and what
 to check. The climate widget draws a trend line of the last six hours of room
 temperature and target under itself, and each temperature or humidity sensor
@@ -999,6 +1000,24 @@ sensors as they are polled) and kept in
 both temperature and humidity, **History** on the Smart home page in Settings
 chooses which of them the trend shows; the choice is kept with the device in
 the device file and survives imports and refreshes.
+
+### From before the smart home was a plugin
+
+Up to this version the smart home was part of the `tileception` program and
+was set up under `[home]`. That section still works, with a warning in the
+log and under `plugins` in the launcher:
+
+- `[home] enabled = true` switches the plugin on, as `[plugins.home]
+  enabled = true` does. `[plugins.home] enabled` wins when both are there.
+- `[home] devices = "..."` gives the plugin that device file, as
+  `args = ["serve", "--devices", "..."]` under `[plugins.home]` does.
+
+Your device file, `~/.config/tileception/home-devices.json`, and the history
+stay where they are. Without the `tileception-home` package nothing of the
+smart home shows, and `plugins` in the launcher says why; the `tileception`
+package recommends it, so an upgrade with apt brings it along. `tileception
+home ...` hands its words to `tileception-home`, and `tileception msg home ...`
+still works as before.
 
 ## Wizard
 

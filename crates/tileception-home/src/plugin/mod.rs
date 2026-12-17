@@ -27,15 +27,15 @@ use tileception_home::{
 
 mod page;
 
-use crate::{
-    home::{HomeCommand, Wanted},
-    panel::block::{
+use tileception_plugin::{
+    ActionKind, BAR, DOCTOR, LOCK, PANEL,
+    block::{
         Bar, BarChip, Block, Card, Choice, Choices, Footer, FooterAction, Group, Item, Level, LevelLook, Line, Lock,
         Notice, Reading, Row, Stepper, Switch, Tint, Trend, View,
     },
-    plugins::{ActionKind, BAR, DOCTOR, LOCK, PANEL},
-    ui::ago,
 };
+
+use crate::cli::{HomeCommand, Wanted};
 use tileception_plugin::serve::{Notifier, Plugin, tool};
 
 /// How often the device file is checked for changes.
@@ -85,7 +85,7 @@ impl HomePlugin {
     pub fn new(args: &[String]) -> Result<Self, String> {
         let devices = args.iter().position(|arg| arg == "--devices").and_then(|index| args.get(index + 1));
         let path = match devices {
-            Some(path) => Some(crate::wallpaper::expand_home(path)),
+            Some(path) => Some(expand_home(path)),
             None => store::default_path(),
         };
         Ok(Self {
@@ -557,7 +557,7 @@ impl HomePlugin {
 
     /// `tileception msg home ...`, parsed by the compositor's rules.
     fn command(&mut self, text: &str) -> Result<String, String> {
-        let command = crate::home::parse(text)?;
+        let command = crate::cli::parse(text)?;
         if self.service.is_none() {
             return Err(self.unavailable());
         }
@@ -822,6 +822,25 @@ impl Plugin for HomePlugin {
     }
 }
 
+/// A path with `~/` for the home folder, as config files write it.
+fn expand_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// How long ago, in a word or two: now, 5 min, 2 h, 3 d.
+fn ago(when: SystemTime) -> String {
+    let secs = when.elapsed().map(|duration| duration.as_secs()).unwrap_or(0);
+    match secs {
+        0..=59 => "now".into(),
+        60..=3599 => format!("{} min", secs / 60),
+        3600..=86_399 => format!("{} h", secs / 3600),
+        _ => format!("{} d", secs / 86_400),
+    }
+}
+
 fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
 }
@@ -1042,7 +1061,7 @@ fn warmth(percent: u32) -> &'static str {
 }
 
 /// What a device's row says under its name.
-pub(crate) fn device_detail(device: &Device) -> String {
+pub fn device_detail(device: &Device) -> String {
     if device.pending {
         return "Switching...".into();
     }

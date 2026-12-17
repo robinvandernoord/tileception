@@ -20,12 +20,6 @@ you trust.
 
 These plugins ship inside the `tileception` binary and need no installation:
 
-- `home`: the [smart home](configuration.md#smart-home) block, `home` in the
-  launcher, its bar chip, the indoor temperature on the [lock
-  screen](#lock-screen), tools for the Wizard's agent and its [page in
-  Settings](#settings-page). It is off until switched on in **Settings >
-  Plugins** (`[plugins.home] enabled = true`); `[home] enabled = true`
-  still switches it on too.
 - `folders`: `z` in the launcher, for often visited folders.
 - `timers`: `timer` in the launcher, with a card under the launcher for each
   timer. The launcher also hands sentences such as "set a timer for 10
@@ -37,6 +31,18 @@ They are ordinary plugins: Tileception starts each as `tileception plugin <id>`,
 which speaks MCP over stdio like any other plugin. Configure or disable
 them in `[plugins.<id>]` like any other plugin. A manifest with the same ID
 replaces the bundled plugin.
+
+The [smart home](configuration.md#smart-home) is a plugin of its own, the
+`tileception-home` program from the package of the same name, which the
+`tileception` package recommends. Its manifest,
+`/usr/share/tileception/plugins/home.toml`
+([`resources/plugins/home.toml`](../resources/plugins/home.toml)), starts
+`tileception-home serve` with its bar chip and lock screen reading on, and
+the plugin itself off until switched on in **Settings > Plugins**
+(`[plugins.home] enabled = true`). It offers the home block, `home` in the
+launcher, tools for the Wizard's agent and its [page in
+Settings](#settings-page), all through the protocol below; it is written in
+Rust with the formats and MCP server of the `tileception-plugin` crate.
 
 ## Installing from GitHub
 
@@ -963,7 +969,7 @@ the JSON. The Wizard's calls have the usual three-second deadline once allowed.
 
 A `tileception://lock` resource holds readings for Tileception's own lock
 screen, for plugins with a `[lock]` block. Without the block, nothing of the
-plugin shows there, whatever it offers. The bundled smart home plugin offers
+plugin shows there, whatever it offers. The smart home plugin offers
 the indoor temperature:
 
 ```json

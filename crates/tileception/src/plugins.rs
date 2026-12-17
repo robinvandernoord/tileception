@@ -226,6 +226,27 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// The `[home]` section from before the smart home was a plugin of its
+    /// own, as `[plugins.home]`: `enabled = true` switches the plugin on and
+    /// `devices` gives it another device file, unless `[plugins.home]` says
+    /// otherwise. Each says so in the plugins' diagnostics.
+    pub fn older_home(&mut self, home: &crate::home::HomeConfig) {
+        let plugin = crate::home::PLUGIN;
+        if home.enabled {
+            self.warnings.push(format!("[home] enabled is now [plugins.{plugin}] enabled; it still switches it on"));
+            let entry = self.plugins.entry(plugin.to_string()).or_default();
+            entry.enabled.get_or_insert(true);
+        }
+        if let Some(devices) = &home.devices {
+            self.warnings
+                .push(format!("[home] devices is now args = [\"serve\", \"--devices\", ...] in [plugins.{plugin}]"));
+            let entry = self.plugins.entry(plugin.to_string()).or_default();
+            entry.args.get_or_insert_with(|| vec!["serve".into(), "--devices".into(), devices.clone()]);
+        }
+    }
+}
+
 /// Moves top-level `prefixes` into the `[launcher]` block.
 fn normalize(plugin_id: &str, mut config: PluginConfig, warnings: &mut Vec<String>) -> PluginConfig {
     if let Some(prefixes) = config.prefixes.take() {
@@ -396,7 +417,7 @@ pub struct Listed {
     pub plugin: String,
     /// Not switched off by `enabled = false`.
     pub enabled: bool,
-    /// One of the plugins inside Tileception.
+    /// One of Tileception's own: bundled, or its smart home program.
     pub bundled: bool,
 }
 
@@ -977,9 +998,10 @@ impl Host {
         Some((doctor_tools(listed, offer, config.doctor.as_ref()), offer.instructions.clone()))
     }
 
-    /// Whether the plugin is the bundled one of that name, not a replacement.
+    /// Whether the plugin is Tileception's own of that name, bundled or its
+    /// smart home program, not a replacement.
     pub fn bundled(&self, plugin: &str) -> bool {
-        self.order.iter().any(|(plugin_id, config)| plugin_id == plugin && crate::bundled::is_bundled(plugin, config))
+        self.order.iter().any(|(plugin_id, config)| plugin_id == plugin && crate::bundled::is_own(plugin, config))
     }
 
     /// A resource as last read.
@@ -1001,7 +1023,7 @@ impl Host {
                         self.listed.push(Listed {
                             plugin: plugin_id.clone(),
                             enabled: config.enabled != Some(false),
-                            bundled: crate::bundled::is_bundled(&plugin_id, &config),
+                            bundled: crate::bundled::is_own(&plugin_id, &config),
                         });
                     }
                     if config.dashboard.is_some() && (config.enabled == Some(false) || !config.on_dashboard()) {
@@ -1411,10 +1433,8 @@ impl Tileception {
 
     pub fn plugin_settings(&self) -> Settings {
         let mut settings = Settings::new(&self.config.file.plugins, &self.config.file.launcher);
-        let home = &self.config.file.home;
+        settings.older_home(&self.config.file.home);
         settings.bundled = crate::bundled::Options {
-            home: home.enabled,
-            home_devices: home.devices.clone(),
             bluetooth_no_reconnect: !self.config.file.bluetooth.reconnect,
             timers_unsaved: self.nested || self.headless.is_some(),
         };
@@ -1888,6 +1908,15 @@ fn discover(settings: Settings) -> (Vec<(String, PluginConfig)>, Vec<String>) {
         let (priority, base) = manifests.entry(plugin_id).or_default();
         *priority = 3;
         overlay(base, config);
+    }
+    // Switched on from before it was a plugin of its own, without its
+    // package: say what is missing rather than that a command is.
+    let plugin = crate::home::PLUGIN;
+    if manifests.get(plugin).is_some_and(|(_, config)| config.command.is_none() && config.enabled != Some(false)) {
+        manifests.remove(plugin);
+        diagnostics.push(format!(
+            "Plugin {plugin}: the smart home is a plugin of its own now: install the tileception-home package"
+        ));
     }
     let mut values: Vec<_> = manifests.into_iter().collect();
     values.sort_by(|(left_id, (left, _)), (right_id, (right, _))| right.cmp(left).then(left_id.cmp(right_id)));
@@ -2851,20 +2880,14 @@ mod tests {
         // Not with a launcher source or bar chips: only with a [lock] block.
         assert!(!settings.plugins["plain"].on_lock_screen());
         assert!(settings.plugins["shown"].on_lock_screen());
-        // The bundled home manifest has the block; the config switches it off
-        // and keeps the rest of the manifest.
-        let options = crate::bundled::Options { home: true, ..crate::bundled::Options::default() };
-        let mut home = crate::bundled::manifests(&options)
-            .unwrap()
-            .into_iter()
-            .find_map(|(plugin_id, config)| (plugin_id == "home").then_some(config))
-            .unwrap();
+        // The home manifest has the block; the config switches it off and
+        // keeps the rest of the manifest.
+        let mut home: PluginConfig =
+            toml::from_str("command = \"tileception-home\"\nargs = [\"serve\"]\nenabled = false\n[bar]\n[lock]\n")
+                .unwrap();
         assert!(home.on_lock_screen() && home.in_bar());
         let manifests = crate::bundled::manifests(&crate::bundled::Options::default()).unwrap();
-        assert!(
-            manifests.iter().all(|(plugin_id, config)| !config.on_lock_screen() || plugin_id == "home"),
-            "only home"
-        );
+        assert!(manifests.iter().all(|(_, config)| !config.on_lock_screen()), "none of the bundled");
         overlay(&mut home, settings.plugins["home"].clone());
         assert!(!home.on_lock_screen() && home.in_bar());
         assert!(home.command.is_some());
@@ -2872,6 +2895,27 @@ mod tests {
         let manifest: PluginConfig = toml::from_str("command = \"weather\"\n[lock]\n").unwrap();
         assert!(manifest.on_lock_screen());
         assert!(toml::from_str::<PluginConfig>("[lock]\nprefixes = [\"w\"]\n").is_err());
+    }
+
+    #[test]
+    fn the_older_home_section_switches_the_plugin_on() {
+        let older = crate::home::HomeConfig { enabled: true, devices: Some("~/devices.json".into()) };
+        let mut settings = Settings::new(&BTreeMap::new(), &LauncherConfig::default());
+        settings.older_home(&older);
+        let home = &settings.plugins["home"];
+        assert_eq!(home.enabled, Some(true));
+        assert_eq!(home.args.as_deref(), Some(&["serve", "--devices", "~/devices.json"].map(String::from)[..]));
+        assert_eq!(settings.warnings.len(), 2);
+        // [plugins.home] wins over it.
+        let plugins: BTreeMap<String, PluginConfig> =
+            toml::from_str::<BTreeMap<String, PluginConfig>>("[home]\nenabled = false\n").unwrap();
+        let mut settings = Settings::new(&plugins, &LauncherConfig::default());
+        settings.older_home(&older);
+        assert_eq!(settings.plugins["home"].enabled, Some(false));
+        // Without it, nothing changes.
+        let mut settings = Settings::new(&BTreeMap::new(), &LauncherConfig::default());
+        settings.older_home(&crate::home::HomeConfig::default());
+        assert!(settings.plugins.is_empty() && settings.warnings.is_empty());
     }
 
     #[test]
