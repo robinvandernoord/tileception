@@ -665,7 +665,7 @@ items outside groups in cards of their own. A `rule` starts a new card.
    {"type":"field","id":"room","label":"Room","value":"living",
     "options":[{"title":"Living room","value":"living"},{"title":"Kitchen","value":"kitchen"}]},
    {"type":"group","title":"Account","items":[
-     {"type":"field","id":"key","label":"API key","secret":true,"placeholder":"Saved"},
+     {"type":"field","id":"key","label":"API key","secret":true,"saved":true,"placeholder":"Not set"},
      {"type":"row","id":"sensors","title":"Read sensors","detail":"Every minute","enabled":true,
       "switch":{"on":true,"action":{"type":"tool","name":"sensors"}}},
      {"type":"buttons","buttons":[{"title":"Test","enabled":true,"action":{"type":"tool","name":"test"}}]}]}]}],
@@ -708,8 +708,11 @@ own arguments. **Enter** in a field without a `submit` runs the page's
 
 What is typed stays on the page until it is left, whatever the plugin sends
 meanwhile: a field shows the page's `value` until it is edited. A secret is
-sent once and then emptied, and never comes back from the plugin; send an
-empty secret to mean "keep the saved one". While a tool runs, the page's
+sent once and then emptied, and never comes back from the plugin: an empty
+secret means "keep the saved one". Set `"saved": true` on a secret field
+while the plugin holds a value for it, and the empty field reads **Saved**
+instead of its placeholder. A secret the page sent reads **Saved** too once
+the tool answers without an error for it, until the page is left. While a tool runs, the page's
 buttons and switches wait for its answer, within the usual three seconds,
 so start long work, such as connecting, in the background and report it
 in the status line. The page goes to the plugin at once: Apply and Discard

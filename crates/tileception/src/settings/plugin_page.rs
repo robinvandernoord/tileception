@@ -64,8 +64,11 @@ pub(super) struct Page {
     /// good news, with the page's own status line then: the answer holds
     /// until the plugin changes that.
     status: Option<(Status, Option<Status>)>,
-    /// Calls not answered yet.
-    waiting: Vec<u64>,
+    /// Calls not answered yet, with the secrets each sent.
+    waiting: Vec<(u64, Vec<String>)>,
+    /// Secrets saved by a call that answered without an error for them,
+    /// which read as saved until the page is left.
+    saved: std::collections::HashSet<String>,
 }
 
 impl Page {
@@ -206,6 +209,12 @@ fn fields(block: &Block) -> Vec<&Field> {
         collect(&view.items, &mut found);
     }
     found
+}
+
+/// Whether an empty secret reads as saved: the plugin says one is, or
+/// it took one from this page.
+fn reads_saved(field: &Field, saved: &std::collections::HashSet<String>) -> bool {
+    field.secret && (field.saved || saved.contains(&field.key))
 }
 
 /// The page's own status line: its footer's text, and whether that is
@@ -610,12 +619,18 @@ impl Tileception {
             .collect();
         let secrets: Vec<String> =
             fields(block).into_iter().filter(|field| field.secret).map(|field| field.key.clone()).collect();
+        // The secrets sent with something in them: saved, once answered.
+        let filled: Vec<String> = secrets
+            .iter()
+            .filter(|key| self.settings.plugin_page.fields.get(*key).is_some_and(|state| !state.input.text.is_empty()))
+            .cloned()
+            .collect();
         let arguments = with_values(&arguments, values);
         let arguments = if secret { crate::plugins::Arguments::secret(arguments) } else { arguments.into() };
         let Some(plugins) = &self.plugins else { return };
         let call = plugins.settings_tool(plugin, name, arguments);
         let page = &mut self.settings.plugin_page;
-        page.waiting.push(call);
+        page.waiting.push((call, filled));
         // A secret is sent once; it is not kept on the page.
         for key in secrets {
             if let Some(mut state) = page.fields.remove(&key) {
@@ -629,11 +644,13 @@ impl Tileception {
     /// fields, and the status line says what the answer says.
     pub(crate) fn settings_plugin_answered(&mut self, call: u64, result: Result<Value, String>) {
         let page = &mut self.settings.plugin_page;
-        let Some(place) = page.waiting.iter().position(|waiting| *waiting == call) else { return };
-        page.waiting.remove(place);
+        let Some(place) = page.waiting.iter().position(|(waiting, _)| *waiting == call) else { return };
+        let (_, filled) = page.waiting.remove(place);
         let answered = match result {
             Ok(answer) => {
                 let (errors, status) = read_answer(&answer);
+                // A secret the plugin took without complaint is saved now.
+                page.saved.extend(filled.into_iter().filter(|key| !errors.contains_key(key)));
                 page.errors = errors;
                 status
             }
@@ -895,7 +912,10 @@ impl Tileception {
                     let starting = crate::text_input::TextInput::new(field.initial());
                     let typed = state.map_or(&starting, |state| &state.input);
                     if typed.text.is_empty() && !typing {
-                        painter.text(&field.placeholder, text, Style::new(12., theme.muted.alpha(0.7)));
+                        // A saved secret says so, rather than its placeholder.
+                        let saved = reads_saved(field, &page.saved);
+                        let placeholder = if saved { "Saved" } else { field.placeholder.as_str() };
+                        painter.text(placeholder, text, Style::new(12., theme.muted.alpha(0.7)));
                     }
                     let (shown, cursor, anchor) = if reveal {
                         (typed.text.clone(), typed.cursor, typed.anchor)
@@ -1093,6 +1113,26 @@ mod tests {
         assert!(errors.is_empty());
         assert_eq!(status, Some(("Connected".into(), true)));
         assert_eq!(read_answer(&serde_json::json!({"saved": true})).1, None);
+    }
+
+    #[test]
+    fn a_saved_secret_reads_as_saved() {
+        let block = page(
+            r#"{"views":[{"items":[
+                {"type":"field","id":"key","label":"Key","secret":true,"saved":true,"placeholder":"Not set"},
+                {"type":"field","id":"other","label":"Other","secret":true,"placeholder":"Not set"},
+                {"type":"field","id":"name","label":"Name","saved":true}]}]}"#,
+        );
+        let found = fields(&block);
+        let none = std::collections::HashSet::new();
+        assert!(reads_saved(found[0], &none));
+        assert!(!reads_saved(found[1], &none));
+        // Once this page saved it, it reads as saved too.
+        assert!(reads_saved(found[1], &["other".to_string()].into_iter().collect()));
+        // Only secrets keep their value to themselves.
+        assert!(!reads_saved(found[2], &none));
+        // The saved value itself never comes to the page.
+        assert_eq!(found[0].initial(), "");
     }
 
     #[test]

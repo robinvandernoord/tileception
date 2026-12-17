@@ -146,6 +146,10 @@ pub struct Field {
     pub value: String,
     /// Shown as dots, with Show and Hide beside it.
     pub secret: bool,
+    /// For a secret: a value is saved, which the plugin keeps to itself.
+    /// The empty field then reads as saved rather than as its placeholder,
+    /// and sending it empty keeps the saved one.
+    pub saved: bool,
     /// On a Settings page, a choice instead of text: the `value` is one of
     /// these options' values.
     pub options: Vec<FieldOption>,

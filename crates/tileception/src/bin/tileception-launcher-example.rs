@@ -210,8 +210,8 @@ fn page(saved: &Saved) -> Value {
         {"type":"field","id":"language","label":"Language","value":language,
          "options":[{"title":"English","value":"en"},{"title":"Nederlands","value":"nl"},{"title":"Deutsch","value":"de"}]},
         {"type":"group","title":"Account","items":[
-          {"type":"field","id":"token","label":"Token","secret":true,
-           "placeholder":if saved.token { "Saved; type to replace it" } else { "Not set" }},
+          {"type":"field","id":"token","label":"Token","secret":true,"saved":saved.token,
+           "placeholder":"Not set"},
           {"type":"row","id":"shout","title":"Shout","detail":"Echo in capitals","enabled":true,
            "switch":{"on":saved.shout,"action":{"type":"tool","name":"shout"}}},
           {"type":"buttons","buttons":[{"title":"Test token","enabled":true,"action":{"type":"tool","name":"test"}}]}

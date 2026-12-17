@@ -1680,7 +1680,7 @@ impl Tileception {
         let input = state.map_or(&empty, |state| &state.input);
         if input.text.is_empty() {
             painter.text(
-                &field.placeholder,
+                if field.secret && field.saved { "Saved" } else { &field.placeholder },
                 Rect::new(laid.field.x + 10.0, laid.field.y, f64::from(text_w), laid.field.h),
                 Style::new(size, theme.muted.alpha(0.7)),
             );
