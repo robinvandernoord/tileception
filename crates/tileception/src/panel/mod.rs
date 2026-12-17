@@ -529,14 +529,34 @@ impl Tileception {
         }
     }
 
-    /// `tileception msg plugin <id> panel ...`.
+    /// `tileception msg plugin <id> panel ...`: folding is the panel
+    /// block's; a view and a row are chosen in the plugin's chip popover
+    /// while one is open, as that is the block in front, else in its panel
+    /// block.
     pub(crate) fn panel_command(&mut self, plugin: &str, command: PanelCommand) -> Result<String, String> {
+        let key = self.command_block(plugin);
         match command {
             PanelCommand::Fold(folded) => self.panel_fold(plugin, folded),
-            PanelCommand::View(title) => self.panel_view(plugin, &title),
-            PanelCommand::Select(row) => self.panel_select(plugin, &row),
+            PanelCommand::View(title) => self.block_view(&key?, &title),
+            PanelCommand::Select(row) => self.block_select(&key?, &row),
         }
         .map(|()| String::new())
+    }
+
+    /// The block a panel command chooses in: the plugin's open chip
+    /// popover, else its panel block.
+    fn command_block(&self, plugin: &str) -> Result<BlockKey, String> {
+        if let Some(key) = self
+            .panel
+            .popover
+            .key
+            .as_ref()
+            .filter(|key| self.chip_popover_open() && key.plugin == plugin && matches!(key.spot, Spot::Chip(_)))
+        {
+            return Ok(key.clone());
+        }
+        self.panel_block(plugin).ok_or_else(|| format!("plugin {plugin} has no panel block"))?;
+        Ok(BlockKey::panel(plugin))
     }
 
     /// Folds or unfolds a plugin's block.
@@ -548,21 +568,21 @@ impl Tileception {
     }
 
     /// Chooses a block's view by title, case aside.
-    pub(crate) fn panel_view(&mut self, plugin: &str, title: &str) -> Result<(), String> {
-        let block = self.panel_block(plugin).ok_or_else(|| format!("plugin {plugin} has no panel block"))?;
+    fn block_view(&mut self, key: &BlockKey, title: &str) -> Result<(), String> {
+        let block = self.block(key).ok_or("the block is gone")?;
         let view = block
             .views
             .iter()
             .position(|view| view.title.eq_ignore_ascii_case(title))
             .ok_or_else(|| format!("no view called {title:?}"))?;
-        self.panel.blocks.entry(BlockKey::panel(plugin)).or_default().view = view;
+        self.panel.blocks.entry(key.clone()).or_default().view = view;
         self.schedule_render();
         Ok(())
     }
 
     /// Selects a row by id or title, showing its level bars.
-    pub(crate) fn panel_select(&mut self, plugin: &str, name: &str) -> Result<(), String> {
-        let block = self.panel_block(plugin).ok_or_else(|| format!("plugin {plugin} has no panel block"))?;
+    fn block_select(&mut self, key: &BlockKey, name: &str) -> Result<(), String> {
+        let block = self.block(key).ok_or("the block is gone")?;
         let mut rows = Vec::new();
         for view in &block.views {
             collect_rows(&view.items, &mut rows);
@@ -571,8 +591,8 @@ impl Tileception {
             .iter()
             .find(|row| row.key == name || row.title.eq_ignore_ascii_case(name.trim()))
             .ok_or_else(|| format!("no row called {name:?}"))?;
-        let key = row.key.clone();
-        self.panel.blocks.entry(BlockKey::panel(plugin)).or_default().selected = Some(key);
+        let selected = row.key.clone();
+        self.panel.blocks.entry(key.clone()).or_default().selected = Some(selected);
         self.schedule_render();
         Ok(())
     }

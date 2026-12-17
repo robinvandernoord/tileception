@@ -574,8 +574,11 @@ tileception msg plugin home panel view All      # a view by its title
 tileception msg plugin home panel select lamp   # a row by id or title
 ```
 
-Selecting a row shows its level bars. Each answers with an error when the
-plugin has no block, or no such view or row.
+Selecting a row shows its level bars. While one of the plugin's [chip
+popovers](#bar-chips) is open, `view` and `select` choose in that popover,
+the block in front; `fold` and `unfold` always act on the panel block, as
+popovers do not fold. Each answers with an error when the plugin has no
+block, or no such view or row.
 
 Users can drag blocks into another order (see [Using
 Tileception](usage.md#arranging-the-panels-blocks)). The order is saved in
