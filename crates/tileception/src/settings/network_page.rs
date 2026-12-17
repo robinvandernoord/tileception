@@ -301,7 +301,7 @@ impl Tileception {
                         self.settings.scroll = (self.settings.scroll + below).min(frame.max_scroll);
                     }
                 } else {
-                    self.settings.message = format!("Joining {name}\u{2026}");
+                    self.settings.message = format!("Joining {name}...");
                     self.settings.error = false;
                     self.network_connect(network, None);
                 }
@@ -359,7 +359,7 @@ impl Tileception {
         }
         page.password.text.zeroize();
         page.password.clear();
-        self.settings.message = format!("Joining {name}\u{2026}");
+        self.settings.message = format!("Joining {name}...");
         self.settings.error = false;
         let in_range = self.network.snapshot.networks.iter().find(|network| network.name() == name).cloned();
         match in_range {
@@ -526,7 +526,7 @@ impl Tileception {
         if snapshot.networks.is_empty()
             && let Some(card) = available
         {
-            painter.text("Looking for networks\u{2026}", Rect::new(card.x + 18., card.y, card.w - 36., card.h), small);
+            painter.text("Looking for networks...", Rect::new(card.x + 18., card.y, card.w - 36., card.h), small);
         }
         let last = frame.available.len().saturating_sub(1);
         for (position, (row, join, index)) in frame.available.iter().enumerate() {

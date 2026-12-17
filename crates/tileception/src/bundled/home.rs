@@ -536,9 +536,18 @@ impl HomePlugin {
                     continue;
                 }
                 let any_on = switchable.iter().any(|device| is_on(device));
+                let detail = if switchable.len() == 1 {
+                    match switchable[0].kind {
+                        Kind::Light => "1 light".to_string(),
+                        Kind::Plug => "1 plug".to_string(),
+                        _ => "1 device".to_string(),
+                    }
+                } else {
+                    format!("{} lights and plugs", switchable.len())
+                };
                 rows.push(json!({
                     "title": format!("{room}: {}", if any_on { "switch off" } else { "switch on" }),
-                    "detail": format!("{} lights and plugs", switchable.len()),
+                    "detail": detail,
                     "icon": "glyph:home",
                     "actions": [{ "title": if any_on { "Switch off" } else { "Switch on" }, "type": "tool", "name": "room",
                                   "arguments": { "room": room, "on": !any_on } }],
@@ -654,7 +663,7 @@ impl HomePlugin {
             Reach::Unreachable { since, why } => format!(
                 "{} has been unreachable for {} ({why}). Make sure it's powered on and on this network (its \
                  address updates automatically from network broadcasts). A checksum or handshake error means \
-                 the stored local key is outdated \u{2014} run `tileception home import` to refresh keys.",
+                 the stored local key is outdated; run `tileception home import` to refresh keys.",
                 device.name,
                 ago(*since)
             ),

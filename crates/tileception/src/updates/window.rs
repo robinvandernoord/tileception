@@ -688,7 +688,7 @@ impl Tileception {
                 }
                 let muted = updates.skipped.len() + snapshot.held.len();
                 if muted > 0 {
-                    rows.push(Row::Heading("Skipped and held".into(), "Not installed until you allow them".into()));
+                    rows.push(Row::Heading("Skipped and held".into(), "not installed until you allow them".into()));
                     rows.extend((0..muted).map(Row::Muted));
                 }
             }
@@ -1849,6 +1849,7 @@ impl Tileception {
                     (0, _) => "Up to date".to_string(),
                     (1, 0) => "1 update".to_string(),
                     (count, 0) => format!("{count} updates"),
+                    (1, security) => format!("1 update, {security} for security"),
                     (count, security) => format!("{count} updates, {security} for security"),
                 },
                 String::new(),
@@ -2138,7 +2139,7 @@ impl Tileception {
                             "monospace",
                         );
                         let (state, tint) = if *index == 0 {
-                            ("testing\u{2026}", theme.accent)
+                            ("testing...", theme.accent)
                         } else {
                             ("waiting", theme.muted.alpha(0.7))
                         };

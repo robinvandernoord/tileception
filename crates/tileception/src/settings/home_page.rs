@@ -333,14 +333,16 @@ impl Tileception {
                 places.dedup();
                 places.len()
             };
+            let count = listed.len();
+            let noun = if count == 1 { "device" } else { "devices" };
             let subtitle = if !self.settings_home_connected() {
+                let them = if count == 1 { "it" } else { "them" };
                 format!(
-                    "{} devices imported. Switch on Smart home in the panel above and apply to connect to them.",
-                    listed.len()
+                    "{count} {noun} imported. Switch on Smart home in the panel above and apply to connect to {them}."
                 )
             } else {
                 let homes = if homes > 1 { format!(" in {homes} homes") } else { String::new() };
-                format!("{} devices{homes}; {answering} online.", listed.len())
+                format!("{count} {noun}{homes}; {answering} online.")
             };
             frame.cards.push(Card {
                 rect: Rect::new(left, start, width, cursor - start),

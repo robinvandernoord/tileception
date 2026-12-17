@@ -991,7 +991,7 @@ impl Tileception {
             .filter(|key| counted || key.as_str() != NOTIFICATIONS_KEY)
             .map(|key| Offer {
                 title: titles.get(key).cloned().unwrap_or_else(|| title_of(key)),
-                detail: "Hidden \u{2014} click to restore",
+                detail: "Hidden. Click to restore.",
                 click: Click::Restore(key.clone()),
             })
             .collect();
@@ -1379,7 +1379,7 @@ impl Tileception {
                     let inner = self.draw_frame(painter, slot.rect, &surface.title, plugin);
                     if !self.dashboard_surface_drawn(plugin, &surface.key) {
                         let style = Style::new(theme.font_size * 0.9, theme.muted).align(Align::Centre);
-                        painter.text("Starting…", inner, style);
+                        painter.text("Starting...", inner, style);
                     }
                 }
             }

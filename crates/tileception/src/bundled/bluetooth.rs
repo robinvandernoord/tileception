@@ -493,7 +493,7 @@ impl BluetoothPlugin {
         items.extend(paired.iter().map(|device| Item::Row(row(device, shared.connecting.contains(&device.path)))));
         if shared.searching {
             let nearby = state.nearby();
-            let detail = if nearby.is_empty() { "Searching\u{2026}" } else { "Click a switch to pair" };
+            let detail = if nearby.is_empty() { "Searching..." } else { "Click a switch to pair" };
             items.push(Item::Group(Group {
                 title: "Nearby".into(),
                 detail: Some(detail.into()),
@@ -847,7 +847,7 @@ fn prompt_card(prompt: &Prompt, state: &State) -> Card {
 
 fn nearby_detail(device: &Device, pairing: bool) -> &'static str {
     match device.rssi {
-        _ if pairing => "Pairing\u{2026}",
+        _ if pairing => "Pairing...",
         Some(rssi) if rssi >= -60 => "Close by",
         Some(rssi) if rssi >= -80 => "In range",
         Some(_) => "Far away",
@@ -1060,7 +1060,7 @@ fn watch_answers(
 fn detail(device: &Device, connecting: bool) -> String {
     let status = match (device.connected, connecting) {
         (true, _) => "Connected",
-        (false, true) => "Connecting\u{2026}",
+        (false, true) => "Connecting...",
         (false, false) => "Not connected",
     };
     match device.battery.filter(|_| device.connected) {
@@ -1897,7 +1897,7 @@ mod tests {
         let mouse = row(state.device(MOUSE).unwrap(), true);
         let switch = mouse.switch.unwrap();
         assert!(!switch.checked && switch.pending);
-        assert_eq!(mouse.detail, "Connecting\u{2026}");
+        assert_eq!(mouse.detail, "Connecting...");
         assert_eq!(switch.action, Some(tool_action("toggle", json!({ "device": MOUSE }))));
     }
 
