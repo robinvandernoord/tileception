@@ -219,7 +219,8 @@ brightness_step = 5
 # How far volume may be boosted past 100% (up to 200). Boosted volume shows
 # in the warning colour; loud boosts can distort.
 max_volume = 150
-# A small card at the bottom of the screen when a level or playback changes.
+# A small card at the bottom of the screen when a level or playback changes,
+# or when a plugin shows one.
 osd = true
 osd_timeout_ms = 1500
 

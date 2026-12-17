@@ -90,7 +90,8 @@ const LOCAL_CATEGORY: &str = "x-tileception.local";
 /// The category of questions waiting for an answer, which stay off a lock screen.
 const PROMPT_CATEGORY: &str = "x-tileception.prompt";
 
-/// The category of the built-in alarms (Timers), which ring until dismissed.
+/// The category of alarms, which ring until dismissed: Timers' and any
+/// other program's, as `docs/plugins.md` describes for plugins.
 pub const ALARM_CATEGORY: &str = "x-tileception.alarm";
 
 /// How many notifications Page Up and Page Down scroll the panel by.
