@@ -3696,9 +3696,9 @@ dependencies = [
  "tileception-auth",
  "tileception-core",
  "tileception-handoff",
- "tileception-home",
  "tileception-media",
  "tileception-notify",
+ "tileception-plugin",
  "tileception-updates",
  "toml",
  "toml_edit",
@@ -3774,6 +3774,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tileception-plugin",
  "tracing",
  "ureq",
  "zeroize",
@@ -3796,6 +3797,14 @@ dependencies = [
  "ammonia",
  "serde",
  "zbus",
+]
+
+[[package]]
+name = "tileception-plugin"
+version = "0.31.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

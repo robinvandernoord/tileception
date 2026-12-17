@@ -25,20 +25,19 @@ use tileception_home::{
     store::{self, DeviceFile, Readings},
 };
 
-use super::{Notifier, Plugin, tool};
-use crate::{
-    home::{HomeCommand, Wanted},
-    panel::block::{
+mod page;
+
+use tileception_plugin::{
+    ActionKind, BAR, DOCTOR, LOCK, PANEL,
+    block::{
         Bar, BarChip, Block, Card, Choice, Choices, Footer, FooterAction, Group, Item, Level, LevelLook, Line, Lock,
         Notice, Reading, Row, Stepper, Switch, Tint, Trend, View,
     },
-    plugins::{ActionKind, BAR, DOCTOR, LOCK, PANEL},
-    ui::ago,
 };
 
-/// The device list for Settings: names, places, how each answers, and the
-/// addresses heard on the network.
-pub const DEVICES: &str = "tileception://home/devices";
+use crate::cli::{HomeCommand, Wanted};
+use tileception_plugin::serve::{Notifier, Plugin, tool};
+
 /// How often the device file is checked for changes.
 const WATCH: Duration = Duration::from_secs(2);
 
@@ -78,13 +77,15 @@ pub struct HomePlugin {
     notifier: Option<Notifier>,
     /// Ends the startup refresh when the file changes meanwhile.
     refreshing: Option<Arc<AtomicBool>>,
+    /// An import started on the Settings page.
+    import: page::Shared,
 }
 
 impl HomePlugin {
     pub fn new(args: &[String]) -> Result<Self, String> {
         let devices = args.iter().position(|arg| arg == "--devices").and_then(|index| args.get(index + 1));
         let path = match devices {
-            Some(path) => Some(crate::wallpaper::expand_home(path)),
+            Some(path) => Some(expand_home(path)),
             None => store::default_path(),
         };
         Ok(Self {
@@ -98,6 +99,7 @@ impl HomePlugin {
             climate: None,
             notifier: None,
             refreshing: None,
+            import: page::Shared::default(),
         })
     }
 
@@ -134,7 +136,7 @@ impl HomePlugin {
                 notifier.changed(PANEL);
                 notifier.changed(BAR);
                 notifier.changed(LOCK);
-                notifier.changed(DEVICES);
+                notifier.changed(page::PAGE);
             }
         }));
     }
@@ -454,40 +456,6 @@ impl HomePlugin {
         }
     }
 
-    /// Every device for Settings, with the addresses heard on the network.
-    fn devices(&self) -> Value {
-        let devices: Vec<Value> = self
-            .snapshot()
-            .iter()
-            .map(|device| {
-                let place =
-                    [device.home.clone(), device.room.clone()].into_iter().flatten().collect::<Vec<_>>().join(", ");
-                json!({
-                    "name": device.name,
-                    "place": place,
-                    "status": device_detail(device),
-                    "answering": reachable(device),
-                })
-            })
-            .collect();
-        let discovered: Vec<Value> = self
-            .service
-            .as_ref()
-            .map(HomeService::discovered)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(device_id, host, version)| {
-                json!({ "device_id": device_id, "host": host.to_string(), "version": version.map(|version| version.as_str().to_string()) })
-            })
-            .collect();
-        json!({
-            "connected": self.service.is_some(),
-            "problem": self.problem.map(Problem::text),
-            "devices": devices,
-            "discovered": discovered,
-        })
-    }
-
     /// `home words` in the launcher.
     fn search(&mut self, query: &str) -> Value {
         if let Some(problem) = self.problem {
@@ -589,7 +557,7 @@ impl HomePlugin {
 
     /// `tileception msg home ...`, parsed by the compositor's rules.
     fn command(&mut self, text: &str) -> Result<String, String> {
-        let command = crate::home::parse(text)?;
+        let command = crate::cli::parse(text)?;
         if self.service.is_none() {
             return Err(self.unavailable());
         }
@@ -694,7 +662,7 @@ impl Plugin for HomePlugin {
         status["annotations"] = json!({ "readOnlyHint": true });
         let mut why = tool("why", "Why a device is unreachable, and what to check", &["device"]);
         why["annotations"] = json!({ "readOnlyHint": true });
-        json!([
+        let mut tools = vec![
             tool("launcher_info", "Launcher metadata", &[]),
             tool("launcher_search", "Devices and rooms matching the words", &["prefix", "query"]),
             set,
@@ -706,7 +674,9 @@ impl Plugin for HomePlugin {
             tool("command", "Run a `tileception msg home` command, such as `status` or `why Lamp`", &["text"]),
             status,
             why,
-        ])
+        ];
+        tools.extend(page::tools());
+        Value::Array(tools)
     }
 
     fn call(&mut self, name: &str, arguments: &Value) -> Result<Value, String> {
@@ -791,6 +761,10 @@ impl Plugin for HomePlugin {
                 Ok(json!({ "ok": true }))
             }
             "command" => self.command(&text("text")).map(|text| json!({ "text": text })),
+            "connect" => self.start_import(arguments),
+            "stop" => Ok(self.stop_import()),
+            "readings" => self.choose_readings(arguments),
+            "cloud_use" => self.cloud_use(arguments),
             "status" => self.command("status").map(|text| json!({ "text": text })),
             "why" => {
                 if self.service.is_none() {
@@ -807,8 +781,8 @@ impl Plugin for HomePlugin {
             (PANEL, "Smart home block"),
             (BAR, "Smart home chip"),
             (LOCK, "Indoor temperature on the lock screen"),
-            (DEVICES, "Smart home devices"),
             (DOCTOR, "Smart home tools for the Wizard"),
+            (page::PAGE, "Smart home settings"),
         ]
     }
 
@@ -818,8 +792,8 @@ impl Plugin for HomePlugin {
             PANEL => serde_json::to_value(self.block()).map_err(|error| error.to_string()),
             BAR => serde_json::to_value(self.bar()).map_err(|error| error.to_string()),
             LOCK => serde_json::to_value(self.lock()).map_err(|error| error.to_string()),
-            DEVICES => Ok(self.devices()),
             DOCTOR => Ok(doctor_offer()),
+            page::PAGE => Ok(self.page()),
             _ => Err(format!("no resource {uri}")),
         }
     }
@@ -840,11 +814,30 @@ impl Plugin for HomePlugin {
                         notifier.changed(PANEL);
                         notifier.changed(BAR);
                         notifier.changed(LOCK);
-                        notifier.changed(DEVICES);
+                        notifier.changed(page::PAGE);
                     }
                 }
             });
         }
+    }
+}
+
+/// A path with `~/` for the home folder, as config files write it.
+fn expand_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// How long ago, in a word or two: now, 5 min, 2 h, 3 d.
+fn ago(when: SystemTime) -> String {
+    let secs = when.elapsed().map(|duration| duration.as_secs()).unwrap_or(0);
+    match secs {
+        0..=59 => "now".into(),
+        60..=3599 => format!("{} min", secs / 60),
+        3600..=86_399 => format!("{} h", secs / 3600),
+        _ => format!("{} d", secs / 86_400),
     }
 }
 
@@ -1068,7 +1061,7 @@ fn warmth(percent: u32) -> &'static str {
 }
 
 /// What a device's row says under its name.
-pub(crate) fn device_detail(device: &Device) -> String {
+pub fn device_detail(device: &Device) -> String {
     if device.pending {
         return "Switching...".into();
     }
@@ -1123,7 +1116,7 @@ mod tests {
     use super::*;
 
     /// A plugin on the simulated household, connected until all answer.
-    fn simulated() -> (HomePlugin, tileception_home::sim::Household) {
+    pub(super) fn simulated() -> (HomePlugin, tileception_home::sim::Household) {
         let household = tileception_home::sim::household().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "tileception-home-plugin-{}-{:?}",

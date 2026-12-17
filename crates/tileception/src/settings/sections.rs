@@ -219,17 +219,17 @@ impl Tileception {
 
     pub(super) fn section_is_page(&self) -> bool {
         self.settings.section.as_ref().is_some_and(|screen| {
-            matches!((self.settings.page, screen.kind), (Some(8), Kind::Displays) | (Some(9), Kind::Sharing))
+            matches!((self.settings.page, screen.kind), (Some(7), Kind::Displays) | (Some(8), Kind::Sharing))
         })
     }
 
     pub(super) fn open_settings_page_section(&mut self) {
         self.settings_plugin_arrive();
-        if self.settings.page == Some(5) {
-            self.settings_home_arrive();
-        }
         if self.settings.page == Some(apps_page()) {
             self.settings_load_apps();
+        }
+        if self.settings.page == Some(plugins_page::plugins_page()) {
+            self.settings_plugins_arrive();
         }
         if self.settings.page == Some(network_page::network_page()) {
             self.network_request(crate::network::manager::Request::Scan);
@@ -238,8 +238,8 @@ impl Tileception {
             return;
         }
         let key = match self.settings.page {
-            Some(8) => "outputs",
-            Some(9) => "handoff",
+            Some(7) => "outputs",
+            Some(8) => "handoff",
             _ => return,
         };
         if let Some(index) = FIELDS.iter().position(|field| field.key == key) {

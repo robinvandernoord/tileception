@@ -94,6 +94,38 @@ pub fn add_plugin(file: &Path, plugin_id: &str, command: &str, args: &[String], 
     write(file, &doc)
 }
 
+/// Switches a plugin on or off: `[plugins.<id>] enabled`, leaving the rest
+/// of its table and the file as they are.
+pub fn set_plugin_enabled(file: &Path, plugin_id: &str, enabled: bool) -> Result<(), String> {
+    let mut doc = read(file)?;
+    switch_plugin(&mut doc, plugin_id, enabled)?;
+    write(file, &doc)
+}
+
+fn switch_plugin(doc: &mut DocumentMut, plugin_id: &str, enabled: bool) -> Result<(), String> {
+    let plugins = doc
+        .entry("plugins")
+        .or_insert_with(|| {
+            let mut plugins = toml_edit::Table::new();
+            plugins.set_implicit(true);
+            Item::Table(plugins)
+        })
+        .as_table_mut()
+        .ok_or("[plugins] is not a table")?;
+    let entry = plugins
+        .entry(plugin_id)
+        .or_insert_with(|| {
+            let mut entry = toml_edit::Table::new();
+            entry.set_position(Some(isize::MAX));
+            Item::Table(entry)
+        })
+        .as_table_mut()
+        .ok_or_else(|| format!("[plugins.{plugin_id}] is not a table"))?;
+    entry.set_implicit(false);
+    entry["enabled"] = toml_edit::value(enabled);
+    Ok(())
+}
+
 /// Switches a plugin's dashboard items on: `[plugins.<id>.dashboard]
 /// enabled = true`, and with `plugin` also `[plugins.<id>] enabled = true`.
 pub fn show_plugin_dashboard(file: &Path, plugin_id: &str, plugin: bool) -> Result<(), String> {
@@ -739,7 +771,21 @@ fn add(doc: &mut DocumentMut, key: &str, text: &str) -> Result<bool, String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
+
     use super::*;
+
+    #[test]
+    fn plugins_switch_on_and_off_in_their_table() {
+        let mut doc = parse("[theme]\nradius = 4\n\n[plugins.odoo]\ncommand = \"odoo\"\n").expect("parses");
+        switch_plugin(&mut doc, "odoo", false).expect("switches");
+        switch_plugin(&mut doc, "home", true).expect("switches");
+        let text = doc.to_string();
+        assert!(text.contains("[plugins.odoo]\ncommand = \"odoo\"\nenabled = false\n"), "{text}");
+        assert!(text.contains("[plugins.home]\nenabled = true\n"), "{text}");
+        assert!(text.starts_with("[theme]\nradius = 4\n"), "{text}");
+        switch_plugin(&mut doc, "odoo", true).expect("switches");
+        assert!(doc.to_string().contains("command = \"odoo\"\nenabled = true\n"));
+    }
 
     fn doc(text: &str) -> DocumentMut {
         text.parse().unwrap()

@@ -9,17 +9,16 @@ use tileception_core::{Point, Rect, WindowId};
 pub(crate) mod client;
 mod closing;
 mod colour;
-mod connect;
 mod defaults_page;
 mod display_preview;
 mod editor;
-mod home_page;
 mod interaction;
 mod keymap;
 mod network_page;
 mod notifications_page;
 mod overview;
 mod plugin_page;
+mod plugins_page;
 mod refresh;
 pub(crate) mod sections;
 
@@ -92,12 +91,6 @@ const CATEGORIES: &[Category] = &[
         icon: glyph::POWER,
     },
     Category {
-        title: "Smart home",
-        summary: "Connection & device import",
-        description: "Smart-home connection and import settings.",
-        icon: glyph::HOME,
-    },
-    Category {
         title: "Lock & session",
         summary: "Locker & session behaviour",
         description: "Lock screen and session settings.",
@@ -138,6 +131,12 @@ const CATEGORIES: &[Category] = &[
         summary: "Sound settings & mode end times",
         description: "Switch notification modes in the notification panel.",
         icon: glyph::BELL,
+    },
+    Category {
+        title: plugins_page::TITLE,
+        summary: "Switch plugins on and off",
+        description: "Switch plugins on and off. Changes apply immediately.",
+        icon: glyph::PLUG,
     },
 ];
 
@@ -266,7 +265,7 @@ const FIELDS: &[Field] = &[
     ),
     field(2, "shell.bar_minimap", "Layout minimap", "A small map of your window tree in the bar.", Control::Toggle),
     field(
-        11,
+        10,
         "shell.bar_network",
         "Network chip",
         "Show connection status in the bar. Click it to join a network.",
@@ -434,52 +433,38 @@ const FIELDS: &[Field] = &[
     field(4, "battery.alerts", "Low battery alerts", "Notifications at 20, 15 and 10 percent.", Control::Toggle),
     field(
         5,
-        "home.enabled",
-        "Smart home in the panel",
-        "Show connected devices in the notification panel.",
-        Control::Toggle,
-    ),
-    field(
-        5,
-        "home.devices",
-        "Device file",
-        "Leave empty to use the default home-devices.json path.",
-        Control::Path(&[crate::file_chooser::Pick::File]),
-    ),
-    field(
-        6,
         "shell.lock",
         "Lock screen",
         "Built-in, off, or an external lock screen command.",
         Control::Choice(&["builtin", "none"]),
     ),
     field(
-        6,
+        5,
         "general.lock_command",
         "Lock command",
         "Optional custom command. {wallpaper} expands to the wallpaper path.",
         Control::Text,
     ),
     field(
-        6,
+        5,
         "lock.notifications",
         "Notifications when locked",
         "Choose what the lock screen shows: nothing, a count, app names or full notifications.",
         Control::Choice(&["none", "count", "apps", "full"]),
     ),
-    field(6, "general.suspend_enabled", "Allow suspend", "Show suspend in the power menu.", Control::Toggle),
-    field(6, "general.welcome", "Welcome launcher", "Show the launcher on an empty desktop.", Control::Toggle),
-    field(7, "general.autostart", "Autostart commands", "Commands run once when the session starts.", Control::Section),
+    field(5, "general.suspend_enabled", "Allow suspend", "Show suspend in the power menu.", Control::Toggle),
+    field(5, "general.welcome", "Welcome launcher", "Show the launcher on an empty desktop.", Control::Toggle),
+    field(6, "general.autostart", "Autostart commands", "Commands run once when the session starts.", Control::Section),
     field(
-        7,
+        6,
         "general.default_binds",
         "Built-in shortcuts",
         "Include the built-in bindings; custom shortcuts override them.",
         Control::Toggle,
     ),
-    field(7, "binds", "Keyboard & gesture shortcuts", "Record shortcuts and choose their actions.", Control::Section),
-    field(7, "general.terminal", "Default terminal", "Terminal command used by the desktop.", Control::Text),
-    field(7, "launch_args", "Application arguments", "Extra arguments by desktop file name.", Control::Section),
+    field(6, "binds", "Keyboard & gesture shortcuts", "Record shortcuts and choose their actions.", Control::Section),
+    field(6, "general.terminal", "Default terminal", "Terminal command used by the desktop.", Control::Text),
+    field(6, "launch_args", "Application arguments", "Extra arguments by desktop file name.", Control::Section),
     field(0, "theme.font", "Interface font", "Font family used by built-in panels.", Control::Text),
     field(
         0,
@@ -591,28 +576,28 @@ const FIELDS: &[Field] = &[
         Control::Section,
     ),
     field(
-        6,
+        5,
         "greeter.share",
         "Share appearance with login screen",
         "Publish this session's accent and wallpaper.",
         Control::Toggle,
     ),
     field(
-        8,
+        7,
         "outputs",
         "Displays",
         "Arrange and scale displays. Set screen areas and how the pointer crosses edges.",
         Control::Section,
     ),
     field(
-        8,
+        7,
         "general.stretch_screen_edges",
         "Full-edge pointer crossing",
         "Map the whole screen edge proportionally onto the neighboring screen or shared computer.",
         Control::Toggle,
     ),
-    field(8, "touchscreens", "Touchscreens", "Choose the display each touchscreen controls.", Control::Section),
-    field(9, "handoff", "Sharing", "Connect computers to share mouse, keyboard and clipboard.", Control::Section),
+    field(7, "touchscreens", "Touchscreens", "Choose the display each touchscreen controls.", Control::Section),
+    field(8, "handoff", "Sharing", "Connect computers to share mouse, keyboard and clipboard.", Control::Section),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -635,16 +620,6 @@ enum Hit {
     Close,
     Option(usize, usize),
     EditDocument,
-    /// Smart home: the how-to and troubleshooting, a link to Tuya's
-    /// platform, and fetching the devices again.
-    HomeGuide,
-    HomeTrouble,
-    HomeLink(usize),
-    HomeRefresh,
-    HomeCloud(bool),
-    /// A device's history readings: the device's row on the page, and the
-    /// choice of temperature, humidity or both.
-    HomeReadings(usize, usize),
     /// Default apps: an entry's application button, one of its menu's
     /// applications, and showing all file types.
     AppDefault(usize),
@@ -669,6 +644,10 @@ enum Hit {
     SoundPreview(crate::sound::Family, crate::sound::Clip),
     /// A control on a plugin's page, by its place on the page.
     Plugin(usize),
+    /// Plugins: a plugin's switch, and the button to its own page, by its
+    /// place in the list.
+    PluginOn(usize),
+    PluginOpen(usize),
 }
 
 #[derive(Default)]
@@ -706,7 +685,6 @@ pub struct Settings {
     parked_editors: Vec<editor::Editor>,
     editor_epoch: u64,
     config_scroll: f64,
-    home_cloud_labels: [String; 2],
     /// Default apps: the entries as last read, whether every file type
     /// shows, and the open menu with its highlighted application.
     apps: Vec<defaults_page::Entry>,
@@ -716,21 +694,7 @@ pub struct Settings {
     apps_pending: Vec<defaults_page::Pending>,
     /// Network: the hidden network's form.
     network: network_page::Page,
-    /// Smart home: devices were imported, so the page shows them instead of
-    /// the setup steps.
-    home_ready: bool,
-    /// The how-to and the troubleshooting are unfolded.
-    home_guide: bool,
-    home_trouble: bool,
-    /// Names and places from the device file, while not connected.
-    home_listed: Vec<(String, String)>,
-    /// The devices that report both temperature and humidity, with the
-    /// readings their history shows.
-    home_readings: Vec<home_page::ReadingsChoice>,
-    /// The device file keeps cloud access, so its options can change.
-    home_cloud_saved: bool,
     needs_reload: bool,
-    connect: Option<connect::Connect>,
     section: Option<sections::model::Screen>,
     parked_sections: Vec<sections::model::Screen>,
     identify_until: Option<std::time::Instant>,
@@ -747,6 +711,8 @@ pub struct Settings {
     sound_preview: Option<(crate::sound::Family, crate::sound::Clip, std::time::Instant)>,
     /// A plugin's page: what was typed and what the plugin answered.
     plugin_page: plugin_page::Page,
+    /// Plugins: where each installed plugin came from, by id.
+    plugin_sources: std::collections::HashMap<String, String>,
 }
 
 fn values(file: &ConfigFile) -> Result<Vec<Option<toml::Value>>, String> {
@@ -928,8 +894,6 @@ struct Frame {
     /// Each group's heading and the card holding its rows.
     groups: Vec<(&'static str, Rect)>,
     advanced: Option<Rect>,
-    /// The Smart home page's steps or devices, below its rows.
-    home: Option<home_page::HomeFrame>,
     /// The Default apps page's rows.
     apps: Option<defaults_page::AppsFrame>,
     /// The Network page's cards.
@@ -938,6 +902,8 @@ struct Frame {
     sounds: Option<notifications_page::SoundsFrame>,
     /// A plugin's page.
     plugin: Option<plugin_page::PluginFrame>,
+    /// The Plugins page's list.
+    plugins_list: Option<plugins_page::PluginsFrame>,
     /// The battery colour thresholds, under their row on Power & battery.
     levels: Vec<(Rect, usize)>,
     max_scroll: f64,
@@ -1111,8 +1077,6 @@ impl Settings {
                     // Full-edge crossing lives in the Displays screen, beside the arrangement.
                     self.page == Some(field.category)
                         && (self.advanced_appearance || !advanced_appearance(field.key))
-                        // Smart home's rows wait until devices are set up.
-                        && (self.home_ready || !field.key.starts_with("home."))
                         && field.key != "general.stretch_screen_edges"
                 } else {
                     format!("{} {} {}", field.label, field.description, field.key).to_lowercase().contains(&query)
@@ -1248,7 +1212,6 @@ impl Tileception {
         self.settings.defaults = defaults;
         self.settings.document_before = text.clone();
         self.settings.document_draft = text;
-        self.settings.home_cloud_labels = [self.settings_home_cloud_label(true), self.settings_home_cloud_label(false)];
         Ok(())
     }
 
@@ -1351,7 +1314,7 @@ impl Tileception {
         self.settings_page_count() as f64 * 40.
     }
 
-    /// Opens Settings on one page, such as Smart home from the panel.
+    /// Opens Settings on one page, such as a plugin's from the panel.
     pub fn open_settings_page(&mut self, page: usize) {
         if !self.settings.open {
             self.toggle_settings();
@@ -1459,8 +1422,7 @@ impl Tileception {
     }
 
     /// Forgets unapplied changes and every screen, editor and picker that
-    /// holds some. A smart-home import that is still running carries on and
-    /// finishes in the background.
+    /// holds some.
     fn settings_drop_draft(&mut self) {
         let settings = &mut self.settings;
         settings.close_confirm = None;
@@ -1476,9 +1438,6 @@ impl Tileception {
         settings.plugin_page = plugin_page::Page::default();
         settings.draft.clone_from(&settings.before);
         settings.document_draft.clone_from(&settings.document_before);
-        if settings.connect.as_ref().is_none_or(|form| !form.busy()) {
-            settings.connect = None;
-        }
         self.settings_discard_apps();
     }
 
@@ -1662,11 +1621,11 @@ impl Tileception {
             config: None,
             groups: Vec::new(),
             advanced: None,
-            home: None,
             sounds: None,
             apps: None,
             network: None,
             plugin: None,
+            plugins_list: None,
             levels: Vec::new(),
             max_scroll: 0.,
         };
@@ -1704,7 +1663,9 @@ impl Tileception {
             // Default apps and plugins' pages are not config.toml settings:
             // nothing to restore.
             if self.settings.query.is_empty()
-                && self.settings.page.is_some_and(|page| page < CATEGORIES.len() && page != apps_page())
+                && self.settings.page.is_some_and(|page| {
+                    page < CATEGORIES.len() && page != apps_page() && page != plugins_page::plugins_page()
+                })
             {
                 frame.hits.push((Rect::new(content.right() - 132., content.y + 4., 132., 30.), Hit::ResetSection));
             }
@@ -1753,12 +1714,6 @@ impl Tileception {
                 advanced_at = Some(offset + 18.);
                 offset += 62.;
             }
-            if self.settings.page == Some(5) && self.settings.query.is_empty() {
-                let gap = if rows.is_empty() { 0. } else { 20. };
-                let home = self.settings_home_layout(content.x, offset + gap, row_width);
-                offset += gap + home.height + 20.;
-                frame.home = Some(home);
-            }
             if self.settings.page == Some(apps_page()) && self.settings.query.is_empty() {
                 // Room for the first card's heading.
                 let apps = self.settings_apps_layout(content.x, offset + 24., row_width);
@@ -1777,6 +1732,11 @@ impl Tileception {
                 offset += gap + sounds.height + 20.;
                 frame.sounds = Some(sounds);
             }
+            if self.settings.page == Some(plugins_page::plugins_page()) && self.settings.query.is_empty() {
+                let list = self.settings_plugins_layout(content.x, offset, row_width);
+                offset += list.height + 20.;
+                frame.plugins_list = Some(list);
+            }
             if self.settings.page.is_some_and(|page| page >= CATEGORIES.len())
                 && let Some(plugin) = self.settings_plugin_layout(content.x, offset, row_width)
             {
@@ -1789,9 +1749,6 @@ impl Tileception {
             for (_, rect) in &mut frame.groups {
                 rect.y += shift;
             }
-            if let Some(home) = &mut frame.home {
-                home.shift(shift);
-            }
             if let Some(apps) = &mut frame.apps {
                 apps.shift(shift);
             }
@@ -1803,6 +1760,9 @@ impl Tileception {
             }
             if let Some(plugin) = &mut frame.plugin {
                 plugin.shift(shift);
+            }
+            if let Some(list) = &mut frame.plugins_list {
+                list.shift(shift);
             }
             let area = viewport(&frame);
             if let Some(top) = advanced_at {
@@ -1845,13 +1805,6 @@ impl Tileception {
                     }
                 }
             }
-            if let Some(home) = &frame.home {
-                for (rect, hit) in &home.buttons {
-                    if rect.y >= area.y && rect.bottom() <= area.bottom() {
-                        frame.hits.push((*rect, *hit));
-                    }
-                }
-            }
             if let Some(apps) = &frame.apps {
                 let mut hits = Vec::new();
                 for (row, index) in &apps.rows {
@@ -1877,6 +1830,14 @@ impl Tileception {
             }
             if let Some(network) = &frame.network {
                 let hits: Vec<_> = network
+                    .hits()
+                    .into_iter()
+                    .filter(|(rect, _)| rect.y >= area.y && rect.bottom() <= area.bottom())
+                    .collect();
+                frame.hits.extend(hits);
+            }
+            if let Some(list) = &frame.plugins_list {
+                let hits: Vec<_> = list
                     .hits()
                     .into_iter()
                     .filter(|(rect, _)| rect.y >= area.y && rect.bottom() <= area.bottom())
@@ -1930,8 +1891,6 @@ impl Tileception {
             self.section_scroll(amount);
             return;
         }
-        // The page scrolls under the credentials form; its list closes.
-        self.settings_connect_scrolled();
         if self.settings.editor.is_some() {
             self.settings_editor_scroll(amount);
             return;
@@ -2110,7 +2069,6 @@ impl Tileception {
     }
 
     fn settings_activate(&mut self, hit: Hit, position: Option<f64>) {
-        self.settings_connect_release();
         self.settings_network_release(hit);
         self.settings_plugin_release(hit);
         if hit == Hit::Discard {
@@ -2139,22 +2097,6 @@ impl Tileception {
                 self.settings.config_scroll = 0.;
             }
             Hit::AdvancedAppearance => self.settings.advanced_appearance = !self.settings.advanced_appearance,
-            Hit::HomeGuide => self.settings.home_guide = !self.settings.home_guide,
-            Hit::HomeTrouble => self.settings.home_trouble = !self.settings.home_trouble,
-            Hit::HomeLink(index) => {
-                if let Some((_, url)) = home_page::LINKS.get(index) {
-                    self.spawn("xdg-open", &[(*url).to_string()]);
-                }
-            }
-            Hit::HomeRefresh => {
-                self.open_settings_connect();
-                // With a saved secret there is nothing to ask: refresh at once.
-                if self.settings.connect.as_ref().is_some_and(|form| form.has_stored_secret()) {
-                    self.start_settings_connect();
-                }
-                // The form opens at the bottom of the page: bring it into view.
-                self.settings.scroll = self.settings_frame().max_scroll;
-            }
             Hit::AppDefault(entry) => {
                 if self.settings.apps_menu.is_some_and(|(open, _)| open == entry) {
                     self.settings.apps_menu = None;
@@ -2185,27 +2127,7 @@ impl Tileception {
             | Hit::NetJoin
             | Hit::NetEditor => self.settings_network_activate(hit),
             Hit::Plugin(index) => self.settings_plugin_activate(index),
-            Hit::HomeReadings(row, choice) => match self.settings_home_choose_readings(row, choice) {
-                Ok(message) => {
-                    self.settings.message = message;
-                    self.settings.error = false;
-                }
-                Err(error) => {
-                    self.settings.message = error;
-                    self.settings.error = true;
-                }
-            },
-            Hit::HomeCloud(sensors) => match self.settings_home_cloud(sensors) {
-                Ok(()) => {
-                    self.settings.message = self.settings_home_cloud_label(sensors);
-                    self.settings.home_cloud_labels =
-                        [self.settings_home_cloud_label(true), self.settings_home_cloud_label(false)];
-                }
-                Err(error) => {
-                    self.settings.message = error;
-                    self.settings.error = true;
-                }
-            },
+            Hit::PluginOn(_) | Hit::PluginOpen(_) => self.settings_plugins_activate(hit),
             Hit::Option(index, position) => {
                 let options = self.settings.options(index);
                 if let Some(option) = options.get(position) {
@@ -2479,7 +2401,6 @@ impl Tileception {
             return;
         }
         let page_navigation = self.settings.editor.is_none()
-            && !self.settings_connect_typing()
             && !self.settings_network_typing()
             && !self.settings_plugin_typing()
             && self.settings.keymap.is_none();
@@ -2516,9 +2437,6 @@ impl Tileception {
         }
         if self.settings.section.is_some() {
             self.section_key(sym, mods);
-            return;
-        }
-        if self.settings_connect_key(sym, mods) {
             return;
         }
         if self.settings_network_key(sym, mods) {
@@ -2701,10 +2619,6 @@ impl Tileception {
                 1 => format!("1 setting matches \"{}\".", state.query),
                 count => format!("{count} settings match \"{}\".", state.query),
             }
-        } else if state.page == Some(5) && !state.home_ready {
-            "Follow the steps below to connect your devices.".into()
-        } else if state.page == Some(5) {
-            self.settings_home_status()
         } else if let Some((status, _)) = self.settings_plugin_status() {
             status
         } else {
@@ -2738,9 +2652,6 @@ impl Tileception {
             theme,
         );
         painter.clipped(viewport(&frame), |painter| {
-            if let Some(home) = &frame.home {
-                self.settings_draw_home_page(painter, home);
-            }
             if let Some(apps) = &frame.apps {
                 self.settings_draw_apps_page(painter, apps, pointer);
             }
@@ -2752,6 +2663,9 @@ impl Tileception {
             }
             if let Some(plugin) = &frame.plugin {
                 self.settings_draw_plugin_page(painter, plugin, pointer);
+            }
+            if let Some(list) = &frame.plugins_list {
+                self.settings_draw_plugins_page(painter, list, pointer);
             }
         });
         for (rect, hit) in &frame.hits {
@@ -2853,69 +2767,6 @@ impl Tileception {
                     }
                     painter.glyph(glyph::CLOSE, *rect, 18, if hovered { theme.text } else { theme.muted });
                 }
-                Hit::HomeReadings(row, choice) => {
-                    let (label, chosen) = self.settings_home_readings_button(row, choice);
-                    let look = if chosen { Look::Primary } else { Look::Plain };
-                    painter.button(*rect, Button::new(label, look).focused(focused), hovered);
-                }
-                Hit::HomeCloud(sensors) => {
-                    let label = &state.home_cloud_labels[usize::from(!sensors)];
-                    let enabled = label.ends_with(": on");
-                    painter.shape(
-                        *rect,
-                        Shape { border_width: 1., border: theme.border, ..Shape::filled(theme.surface, 6.) },
-                    );
-                    painter.text(
-                        label.split(':').next().unwrap_or(label),
-                        Rect::new(rect.x + 12., rect.y, rect.w - 60., rect.h),
-                        Style::new(11., theme.text),
-                    );
-                    let switch = Rect::new(rect.right() - 46., rect.y + 7., 34., 20.);
-                    painter.shape(
-                        switch,
-                        Shape {
-                            radius: 10.,
-                            fill: if enabled {
-                                theme.accent_fill()
-                            } else {
-                                (theme.surface_raised, theme.surface_raised)
-                            },
-                            ..Default::default()
-                        },
-                    );
-                    painter.fill(
-                        Rect::new(switch.x + if enabled { 17. } else { 3. }, switch.y + 3., 14., 14.),
-                        if enabled { theme.on_accent } else { theme.muted },
-                        7.,
-                    );
-                }
-                Hit::HomeGuide | Hit::HomeTrouble | Hit::HomeLink(_) | Hit::HomeRefresh => {
-                    let (label, unfolded) = self.settings_home_label(*hit);
-                    let primary = matches!(hit, Hit::HomeRefresh);
-                    painter.shape(
-                        *rect,
-                        Shape {
-                            border_width: 1.,
-                            border: if focused {
-                                theme.accent
-                            } else if hovered {
-                                theme.muted
-                            } else {
-                                theme.border
-                            },
-                            ..Shape::filled(if primary { theme.surface_raised } else { theme.surface }, 6.)
-                        },
-                    );
-                    let text = Rect::new(rect.x + 12., rect.y, rect.w - 36., rect.h);
-                    painter.text(&label, text, Style::new(11.5, theme.text));
-                    let icon = match unfolded {
-                        Some(true) => glyph::CHEVRON_UP,
-                        Some(false) => glyph::CHEVRON_DOWN,
-                        None if matches!(hit, Hit::HomeLink(_)) => glyph::ARROW_RIGHT,
-                        None => glyph::RESTART,
-                    };
-                    painter.glyph(icon, Rect::new(rect.right() - 28., rect.y, 20., rect.h), 13, theme.muted);
-                }
                 Hit::SoundPreview(family, clip) => {
                     let playing = self.settings_previewing(family, clip);
                     let sign = if playing { glyph::STOP } else { glyph::PLAY };
@@ -2963,6 +2814,8 @@ impl Tileception {
                         | Hit::ResetSection
                         | Hit::SoundPreview(..)
                         | Hit::Plugin(_)
+                        | Hit::PluginOn(_)
+                        | Hit::PluginOpen(_)
                 )
             {
                 painter
@@ -3017,10 +2870,10 @@ impl Tileception {
         });
         if (state.page.is_some() || !state.query.is_empty())
             && state.selected().is_empty()
-            && frame.home.is_none()
             && frame.apps.is_none()
             && frame.network.is_none()
             && frame.plugin.is_none()
+            && frame.plugins_list.is_none()
         {
             painter.text(
                 "Try a word such as accent, gap, bar or battery.",
@@ -3237,21 +3090,17 @@ impl Tileception {
                 ("Power saver at", number("battery.power_saver_at", "%")),
             ],
             5 => vec![
-                ("In the panel", switch("home.enabled")),
-                ("Status", if self.settings_home_ready() { self.settings_home_status() } else { "Not set up".into() }),
-            ],
-            6 => vec![
                 ("Lock screen", text("shell.lock", "Built-in")),
                 ("Suspend", if state.flag("general.suspend_enabled") { "Allowed" } else { "Hidden" }.into()),
                 ("Login screen look", switch("greeter.share")),
             ],
-            7 => vec![
+            6 => vec![
                 ("Built-in shortcuts", switch("general.default_binds")),
                 ("Shortcuts in config", count("binds", "shortcut", "shortcuts")),
                 ("Autostart", count("general.autostart", "command", "commands")),
                 ("Terminal", text("general.terminal", "System default")),
             ],
-            8 => vec![
+            7 => vec![
                 ("Displays", format!("{} connected", self.all_outputs().len())),
                 ("Full-edge crossing", switch("general.stretch_screen_edges")),
             ],

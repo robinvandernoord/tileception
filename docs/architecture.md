@@ -38,6 +38,8 @@ crates/
   tileception-acp/     # ACP Registry, agent installs and the ACP client
   tileception-handoff/ # handoff protocol: discovery, handshake, wire format
   tileception-updates/ # pending APT updates, kernels, release checks, apt history
+  tileception-plugin/  # the plugin formats and an MCP server over stdio, shared with plugins
+  tileception-home/    # Tuya devices on the local network, and the smart home plugin, tileception-home
 resources/             # session launcher, login screen entry, power menu, portal config
 packaging/             # Debian packaging
 website/               # tileception.space and the /install script
@@ -71,8 +73,9 @@ language as the bindings.
   those needing compositor state (apps, windows, commands, app details, `>`,
   the colour picker) and the capture, Do not disturb and media chips stay
   built in.
-- Retiring `tileception msg home`; it stays as a shorthand for the home
-  plugin's `command` tool, beside `tileception msg plugin home ...`.
+- Retiring `tileception msg home`; it stays as a shorthand for the
+  `tileception-home` plugin's `command` tool, beside `tileception msg plugin
+  home ...`, and `tileception home` hands its words to `tileception-home`.
 - Plugins installed from GitHub release archives; `plugins add` installs
   Python packages with uv(env) only.
 - Putting a tiled Wizard window back in its old place in the layout when it

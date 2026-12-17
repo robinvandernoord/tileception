@@ -21,13 +21,13 @@ use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
 use zbus::message::Type;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
-use super::{Notifier, Plugin, tool};
 use crate::{
     panel::block::{
         Bar, BarChip, Block, Card, Choice, Choices, Footer, FooterAction, Group, Item, Notice, Row, Switch, Tint, View,
     },
     plugins::{ActionKind, BAR, PANEL},
 };
+use tileception_plugin::serve::{Notifier, Plugin, tool};
 
 const BLUEZ: &str = "org.bluez";
 const ADAPTER: &str = "org.bluez.Adapter1";
@@ -2204,7 +2204,7 @@ mod tests {
         let mut plugin = BluetoothPlugin::new(&[]);
         let (sender, _changes) = mpsc::channel();
         let client = bus.connect();
-        plugin.run(client.clone(), Some(client), false, Notifier { sender });
+        plugin.run(client.clone(), Some(client), false, Notifier::new(sender));
         let agents = bluez.object_server().interface::<_, fake::AgentManager>("/org/bluez").unwrap().get().0.clone();
         wait_for("the agent", || agents.lock().unwrap().is_some());
         wait_for("the phone", || plugin.shared().state.device(fake::PHONE).is_some());
@@ -2282,7 +2282,7 @@ mod tests {
         let mut plugin = BluetoothPlugin::new(&[]);
         let (sender, _changes) = mpsc::channel();
         let client = bus.connect();
-        plugin.run(client.clone(), Some(client), false, Notifier { sender });
+        plugin.run(client.clone(), Some(client), false, Notifier::new(sender));
         let status = |plugin: &mut BluetoothPlugin| {
             plugin.call("command", &json!({ "text": "" })).unwrap()["text"].as_str().unwrap().to_string()
         };
@@ -2368,7 +2368,7 @@ mod tests {
         let mut plugin = BluetoothPlugin::new(&[]);
         let (sender, _changes) = mpsc::channel();
         let client = bus.connect();
-        plugin.run(client.clone(), Some(client), false, Notifier { sender });
+        plugin.run(client.clone(), Some(client), false, Notifier::new(sender));
         let status =
             |plugin: &mut BluetoothPlugin| plugin.call("command", &json!({ "text": "" })).unwrap()["text"].to_string();
         wait_for("both connected", || {

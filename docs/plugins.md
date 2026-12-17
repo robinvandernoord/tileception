@@ -20,10 +20,6 @@ you trust.
 
 These plugins ship inside the `tileception` binary and need no installation:
 
-- `home`: the [smart home](configuration.md#smart-home) block, `home` in the
-  launcher, its bar chip, the indoor temperature on the [lock
-  screen](#lock-screen) and tools for the Wizard's agent. It runs while
-  `[home] enabled = true`.
 - `folders`: `z` in the launcher, for often visited folders.
 - `timers`: `timer` in the launcher, with a card under the launcher for each
   timer. The launcher also hands sentences such as "set a timer for 10
@@ -35,6 +31,18 @@ They are ordinary plugins: Tileception starts each as `tileception plugin <id>`,
 which speaks MCP over stdio like any other plugin. Configure or disable
 them in `[plugins.<id>]` like any other plugin. A manifest with the same ID
 replaces the bundled plugin.
+
+The [smart home](configuration.md#smart-home) is a plugin of its own, the
+`tileception-home` program from the package of the same name, which the
+`tileception` package recommends. Its manifest,
+`/usr/share/tileception/plugins/home.toml`
+([`resources/plugins/home.toml`](../resources/plugins/home.toml)), starts
+`tileception-home serve` with its bar chip and lock screen reading on, and
+the plugin itself off until switched on in **Settings > Plugins**
+(`[plugins.home] enabled = true`). It offers the home block, `home` in the
+launcher, tools for the Wizard's agent and its [page in
+Settings](#settings-page), all through the protocol below; it is written in
+Rust with the formats and MCP server of the `tileception-plugin` crate.
 
 ## Installing from GitHub
 
@@ -88,6 +96,12 @@ same repository again is allowed.
 | `plugins configure [id]`  | Opens a plugin's [page in Settings](#settings-page), else runs its setup again |
 | `plugins update [id]`     | Updates one plugin, or all of them                                     |
 | `plugins remove [id]`     | Removes a plugin                                                       |
+
+**Settings > Plugins** lists every plugin Tileception found, bundled or
+installed, with a switch that writes `[plugins.<id>] enabled` to
+`config.toml` at once, and a **Settings** button for a plugin that is on and
+has a [page of its own](#settings-page). A plugin's page shows only while it
+is on, so that is where a plugin is switched on first.
 
 `[id]` can be the start of a plugin ID; the launcher lists the installed
 plugins that match. The same works from a shell or a key binding:
@@ -648,7 +662,7 @@ the keyboard.
 ### Settings page
 
 The `tileception://settings` resource is the plugin's page in Settings. It
-is listed in Settings' sidebar after Tileception's own pages, in the panel's
+is listed, while the plugin is on, in Settings' sidebar after Tileception's own pages, in the panel's
 order, with the block's `icon` and `title`; the `summary` is the line under
 the page's title. `tileception msg plugins configure <id>` and a `settings`
 action with the page's title or the plugin's ID open it. The page is a
@@ -955,7 +969,7 @@ the JSON. The Wizard's calls have the usual three-second deadline once allowed.
 
 A `tileception://lock` resource holds readings for Tileception's own lock
 screen, for plugins with a `[lock]` block. Without the block, nothing of the
-plugin shows there, whatever it offers. The bundled smart home plugin offers
+plugin shows there, whatever it offers. The smart home plugin offers
 the indoor temperature:
 
 ```json

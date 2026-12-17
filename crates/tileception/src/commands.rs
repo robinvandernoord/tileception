@@ -87,8 +87,8 @@ pub enum Command {
     Select(Vec<tileception_core::WindowId>),
     /// Volume, brightness and media players; these also work while locked.
     Media(crate::media::Control),
-    /// The smart home devices, with the command's text for the plugin.
-    Home(crate::home::HomeCommand, String),
+    /// The smart home plugin: its own words, or the command's text for it.
+    Home(String),
     /// Calls a plugin's tool with JSON arguments.
     Plugin {
         plugin: String,
@@ -314,7 +314,7 @@ Sound, light and media:
   brightness up|down|set .. the screen's backlight
   media <what>              play-pause, play, pause, next, previous or stop
 
-Smart home ([home] in config.toml):
+Smart home (the tileception-home plugin):
   home                      list the devices with their state
   home why <name>           why a device is unreachable, and what to check
   home on|off|toggle <name> switch a light, plug or air conditioner
@@ -326,7 +326,7 @@ Smart home ([home] in config.toml):
   home all-off              switch off every light and plug
   home select <name>        show a light's sliders in the panel
   home fold|unfold|rooms|all  the panel block's folding and view
-  home enable|disable       switch the [home] block on or off in config.toml
+  home enable|disable       switch the plugin on or off ([plugins.home] enabled)
 
 Plugins:
   plugins reload            rediscover manifests and restart plugins without changing config
@@ -502,7 +502,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
             return Ok(Command::Select(ids));
         }
         "volume" | "mic" | "brightness" | "media" => return crate::media::parse(verb, &args).map(Command::Media),
-        "home" => return crate::home::parse(rest).map(|command| Command::Home(command, rest.trim().to_string())),
+        "home" => return Ok(Command::Home(rest.trim().to_string())),
         "settings" if rest.is_empty() => return Ok(Command::Settings),
         // The Wizard was called the Doctor; its old name still works.
         "wizard" | "doctor" => {
@@ -777,7 +777,7 @@ impl Tileception {
             Command::InstalledPlugins => return Ok(crate::plugin_install::listing()),
             Command::Unlock => self.force_unlock(),
             Command::Media(control) => return self.media_command(control),
-            Command::Home(command, text) => return self.home_command(command, &text),
+            Command::Home(text) => return self.home_command(&text),
             Command::Plugin { plugin, tool, arguments } => return self.plugin_command(&plugin, &tool, arguments),
             Command::PluginAdd(add) => return self.add_plugin(add),
             Command::Battery => return Ok(self.battery_status()),

@@ -1,0 +1,13 @@
+# The smart home plugin: Tuya lights, plugs, air conditioners and sensors on
+# your network. The tileception-home package installs it as
+# /usr/share/tileception/plugins/home.toml; install-session.sh copies it to
+# ~/.local/share/tileception/plugins with the program's absolute path.
+command = "tileception-home"
+args = ["serve"]
+# Off until switched on in Settings > Plugins ([plugins.home] enabled = true).
+enabled = false
+
+# Its chip in the bar and the indoor temperature on the lock screen.
+[bar]
+
+[lock]

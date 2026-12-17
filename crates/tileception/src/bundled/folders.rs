@@ -8,8 +8,8 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{Plugin, tool};
 use crate::jumps;
+use tileception_plugin::serve::{Plugin, tool};
 
 /// Rows per search, as many as the launcher shows.
 const ROWS: usize = 64;

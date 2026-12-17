@@ -19,10 +19,10 @@ type Span = (u16, u16);
 /// The cards, one for each of the first pages in `CATEGORIES` (card `i`
 /// opens page `i`), in three columns: Appearance, with its preview, is two
 /// rows high.
-const WIDE: [Span; 10] = [(1, 2), (1, 1), (1, 1), (2, 1), (1, 1), (1, 1), (1, 1), (2, 1), (1, 1), (3, 1)];
+const WIDE: [Span; 9] = [(1, 2), (1, 1), (1, 1), (2, 1), (1, 1), (2, 1), (2, 1), (1, 1), (3, 1)];
 
 /// The same cards in two columns.
-const TWO: [Span; 10] = [(2, 1), (1, 1), (1, 1), (2, 1), (1, 1), (1, 1), (1, 1), (1, 1), (2, 1), (2, 1)];
+const TWO: [Span; 9] = [(2, 1), (1, 1), (1, 1), (2, 1), (1, 1), (1, 1), (1, 1), (1, 1), (2, 1)];
 
 /// Rows of the two-column grid, and of the three-column one below its
 /// first two.

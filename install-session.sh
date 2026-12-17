@@ -37,11 +37,16 @@ sudo -v
 bindir="$HOME/.local/bin"
 # dev-install (Cargo.toml) rebuilds faster after an edit than release.
 build=target/dev-install/tileception
-cargo plane build --profile dev-install -p tileception -p tileception-updates
+cargo plane build --profile dev-install -p tileception -p tileception-updates -p tileception-home
 scripts/build-clipboard-helper.sh target/dev-install
 mkdir -p "$bindir"
 install -m 755 "$build" "$bindir/tileception"
 install -m 755 target/dev-install/tileception-clip-persist "$bindir/tileception-clip-persist"
+# The smart home plugin, with a manifest that finds it wherever PATH is.
+install -m 755 target/dev-install/tileception-home "$bindir/tileception-home"
+mkdir -p "$HOME/.local/share/tileception/plugins"
+sed "s|^command = .*|command = \"$bindir/tileception-home\"|" resources/plugins/home.toml \
+    > "$HOME/.local/share/tileception/plugins/home.toml"
 install -D -m 644 packaging/clipboard-helper-NOTICES.txt \
     "$HOME/.local/share/doc/tileception/clipboard-helper-NOTICES.txt"
 install -m 755 resources/tileception-session "$bindir/tileception-session"
