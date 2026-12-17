@@ -368,6 +368,21 @@ through ImageMagick. A picture larger than the screen is
 shown at the size that fits and saved at its own size. See-through parts are
 saved on the dark backdrop they are shown on.
 
+A video's **Crop** and **Redact** open the same picker on a still frame of
+the video, taken a tenth of the way in (at most five seconds), since the
+first frames are often black. For **Crop**, all of the frame is selected:
+drag its handles or a new area, and **Crop video** (or Enter) keeps that
+area. For **Redact**, drag a box over each part to hide, and **Hide areas**
+(or Enter) covers them with pixelated blocks of their average colour, as
+the picture editor's redaction does; Ctrl+Z takes a box back. Esc cancels.
+The other drawing tools, Copy, Save and Record are not offered there. The
+copy is made by FFmpeg, `clip cropped.mp4` or `clip redacted.mp4`, and goes
+where other results go. An area stays where it was put for the whole video
+and does not follow anything that moves, so check that what you hide stays
+inside its box. The video is re-encoded with its format's usual encoder;
+the sound is copied as it is, and other streams, such as subtitles, are
+left out of a redacted copy. It takes one video at a time.
+
 **Protect with a password** and **Remove the password** ask in Tileception's
 password prompt and need `qpdf`. The password reaches qpdf through a file only
 you can read, removed when the copy is made, and is never stored. The copy
@@ -380,7 +395,7 @@ Each makes a copy; run one on its result for a stronger effect.
 
 Some limits to know about. Text taken from a PDF keeps its words but not its
 layout, tables or pictures. **Join clips** expects clips of the same size and
-kind, such as from one camera. Trimming, cropping and redacting video, trimming
+kind, such as from one camera. Trimming video, trimming
 and bleeping audio, organizing PDF pages and editing tags
 need editors Tileception does not have; they are listed but not built, as is
 **Keep on a shelf**. Apple's Pages, Keynote and Numbers files can be converted
@@ -449,13 +464,19 @@ tileception-files list photo.png              # what can be done, and what is mi
 tileception-files run convert:webp photo.png  # prints the path of the result
 tileception-files run actions:move --to ~/Pictures photo.png
 echo secret | tileception-files run tools:password --password-stdin report.pdf
+tileception-files frame clip.mp4 still.png    # a still, and its size in pixels
+tileception-files run tools:video_crop --region 20,10,640,360 clip.mp4
+tileception-files run tools:video_redact --region 40,40,200,80 --region 600,20,120,60 clip.mp4
 tileception-files devices                     # nearby LocalSend devices
 tileception-files send --to "Pixel 8" photo.png
 tileception-files receive --folder ~/Inbox
 ```
 
-Results go beside the originals. Crop, Annotate and Redact need the desktop's
-editor and are not offered there.
+Results go beside the originals. A video's areas are given as `--region
+left,top,width,height` in the video's pixels, as the still from `frame`
+shows them; they are rounded to even numbers and cut to the video. A
+picture's Crop, Annotate and Redact need the desktop's editor and are not
+offered there.
 
 The same actions also run through `tileception msg`, which shows the
 notifications a drag would. Results are saved beside the originals:
