@@ -430,8 +430,8 @@ commands under `[binds]`.
 ### Plugins
 
 Plugins are executables that speak MCP over stdio. They add launcher sources,
-cards under the launcher, panel blocks, bar chips, dashboard items and readings
-on the lock screen. The smart home, Bluetooth, `z` folders and timers are
+cards under the launcher, panel blocks, bar chips, dashboard items, readings
+on the lock screen and pages in Settings. The smart home, Bluetooth, `z` folders and timers are
 bundled plugins. Each plugin has a `[plugins.<id>]` table:
 
 ```toml
@@ -457,6 +457,11 @@ Type `plugins add owner/repo` in the launcher to install a plugin from GitHub.
 [Plugins](plugins.md) covers installing, manifests, every `[plugins.<id>]`
 field and writing your own. Only install plugins you trust, as with autostart
 commands.
+
+A plugin with settings of its own lists a page in Settings' sidebar, after
+Tileception's pages. What you set there goes to the plugin when you press
+its buttons, not to `config.toml`: the plugin keeps it, and Apply and Discard
+leave it alone.
 
 ### System tray
 
