@@ -95,13 +95,15 @@ pub enum Command {
         tool: String,
         arguments: serde_json::Value,
     },
+    /// Folds, switches the view of or selects in a plugin's panel block.
+    PluginPanel {
+        plugin: String,
+        command: crate::panel::PanelCommand,
+    },
     /// Writes `[plugins.<id>]` for a command to config.toml.
     PluginAdd(crate::plugins::Add),
     /// Prints the battery's charge and the border colour it gives.
     Battery,
-    /// For the bundled Bluetooth plugin: status, on, off, reconnect,
-    /// connect or disconnect.
-    Bluetooth(String),
     /// Lists tray entries; debug entries can be added or replaced by count.
     Tray,
     /// Prints how much the image caches hold.
@@ -182,10 +184,10 @@ Inspecting:
   focus-output <name>       direct input and desktop bindings to this screen
   move-output <name>        move the focused/selected windows to this screen
   battery                   print battery charge and its border colour
-  bluetooth                 list Bluetooth adapters and paired devices
-  bluetooth on|off          switch Bluetooth on or off
-  bluetooth connect <name>  connect a paired device (also: disconnect)
-  bluetooth reconnect       reconnect devices that were connected before
+  plugin bluetooth status   list Bluetooth adapters and paired devices
+  plugin bluetooth command {\"text\": \"on\"}
+                            switch Bluetooth on; the text can also be off,
+                            connect <name>, disconnect <name> or reconnect
   network status            print the wired connection and the Wi-Fi networks
   tray                      list visible tray entries and the configured limit
   caches                    print the image caches' sizes and texture memory
@@ -324,8 +326,6 @@ Smart home ([home] in config.toml):
   home mode <name> <mode>   auto, cool, heat, dry or fan
   home fan <name> <speed>   auto, quiet, low, mid, high or strong
   home all-off              switch off every light and plug
-  home select <name>        show a light's sliders in the panel
-  home fold|unfold|rooms|all  the panel block's folding and view
   home enable|disable       switch the [home] block on or off in config.toml
 
 Plugins:
@@ -343,6 +343,12 @@ Plugins:
   plugin <id> <tool> [json] call a plugin's tool with a JSON object of
                             arguments and print its answer, such as
                             plugin home toggle {\"device\": \"Lamp\"}
+  plugin <id> panel fold|unfold
+  plugin <id> panel view <title>
+  plugin <id> panel select <row>
+                            fold a plugin's block in the notification panel,
+                            show one of its views, or select a row by id or
+                            title, showing its level bars
 
 Simulated input (headless or nested only):
   pointer <x> <y>           move the pointer
@@ -409,6 +415,12 @@ fn plugins_command(noun: &str, rest: &str, args: &[&str]) -> Result<Command, Str
         }
         (Some(Verb::Add), command) => crate::plugins::Add::parse(command).map(Command::PluginAdd),
         (Some(_), _) => Err(PLUGINS_USAGE.into()),
+        (None, [panel, ..]) if noun == "plugin" && *panel == "panel" => {
+            let after = rest.trim_start().strip_prefix(*word).unwrap_or_default().trim_start();
+            let after = after.strip_prefix("panel").unwrap_or_default();
+            let command = crate::panel::PanelCommand::parse(after)?;
+            Ok(Command::PluginPanel { plugin: (*word).into(), command })
+        }
         (None, _) if noun == "plugin" => {
             let (plugin, tool, arguments) = tool_call(rest)?;
             Ok(Command::Plugin { plugin, tool, arguments })
@@ -462,7 +474,6 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "unlock" => return Ok(Command::Unlock),
         "battery" => return Ok(Command::Battery),
         "updates" => return crate::updates::parse(&args).map(Command::Updates),
-        "bluetooth" => return Ok(Command::Bluetooth(rest.to_string())),
         "network" => {
             return match args.as_slice() {
                 [] => Ok(Command::Network(NetworkCommand::Card)),
@@ -779,11 +790,9 @@ impl Tileception {
             Command::Media(control) => return self.media_command(control),
             Command::Home(command, text) => return self.home_command(command, &text),
             Command::Plugin { plugin, tool, arguments } => return self.plugin_command(&plugin, &tool, arguments),
+            Command::PluginPanel { plugin, command } => return self.panel_command(&plugin, command),
             Command::PluginAdd(add) => return self.add_plugin(add),
             Command::Battery => return Ok(self.battery_status()),
-            Command::Bluetooth(text) => {
-                return self.plugin_command("bluetooth", "command", serde_json::json!({ "text": text }));
-            }
             Command::Tray => return Ok(self.tray_status()),
             Command::Caches => return Ok(self.cache_status()),
             Command::Dashboard(args) => return self.dashboard_command(&args),
@@ -1010,5 +1019,27 @@ mod tests {
         );
         assert!(parse("plugin add").is_err());
         assert!(matches!(parse("plugin home toggle"), Ok(Command::Plugin { .. })));
+    }
+
+    #[test]
+    fn parses_panel_commands() {
+        use crate::panel::PanelCommand;
+        let panel = |plugin: &str, command| Ok(Command::PluginPanel { plugin: plugin.into(), command });
+        assert_eq!(parse("plugin home panel fold"), panel("home", PanelCommand::Fold(true)));
+        assert_eq!(parse("plugin  bluetooth   panel unfold "), panel("bluetooth", PanelCommand::Fold(false)));
+        assert_eq!(parse("plugin home panel view All"), panel("home", PanelCommand::View("All".into())));
+        assert_eq!(
+            parse("plugin home panel select Living room lamp"),
+            panel("home", PanelCommand::Select("Living room lamp".into()))
+        );
+        for wrong in
+            ["plugin home panel", "plugin home panel view", "plugin home panel fold now", "plugin home panel open"]
+        {
+            assert_eq!(parse(wrong).map(drop), Err(crate::panel::PANEL_USAGE.into()), "{wrong}");
+        }
+        // A tool called panel-something is still a tool.
+        assert!(matches!(parse("plugin home panels"), Ok(Command::Plugin { .. })));
+        // The hidden Bluetooth shorthand is gone: its tools are called like any plugin's.
+        assert!(parse("bluetooth status").is_err());
     }
 }

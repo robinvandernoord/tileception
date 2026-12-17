@@ -251,7 +251,7 @@ const FIELDS: &[Field] = &[
         2,
         "shell.bar",
         "Desktop bar",
-        "Built-in, off, or keep your external command.",
+        "Built-in, off, or an external command.",
         Control::Choice(&["builtin", "none"]),
     ),
     field(
@@ -288,7 +288,7 @@ const FIELDS: &[Field] = &[
         2,
         "shell.notifications",
         "Notifications",
-        "Built-in notifications or your external command.",
+        "Built-in, off, or an external command.",
         Control::Choice(&["builtin", "none"]),
     ),
     field(
@@ -344,7 +344,7 @@ const FIELDS: &[Field] = &[
         2,
         "shell.polkit",
         "Password prompt",
-        "Use Tileception's password prompt for polkit requests or let another agent handle them.",
+        "Use Tileception's password prompt for administrator requests (polkit), or let another agent handle them.",
         Control::Choice(&["builtin", "none"]),
     ),
     field(3, "keyboard.layout", "Keyboard layout", "Choose a layout and variant.", Control::Keyboard),
@@ -481,7 +481,7 @@ const FIELDS: &[Field] = &[
         "Include the built-in bindings; custom shortcuts override them.",
         Control::Toggle,
     ),
-    field(7, "binds", "Keyboard & gesture shortcuts", "Record shortcuts and choose their actions.", Control::Section),
+    field(7, "binds", "Keyboard and gesture shortcuts", "Record shortcuts and choose their actions.", Control::Section),
     field(7, "general.terminal", "Default terminal", "Terminal command used by the desktop.", Control::Text),
     field(7, "launch_args", "Application arguments", "Extra arguments by desktop file name.", Control::Section),
     field(0, "theme.font", "Interface font", "Font family used by built-in panels.", Control::Text),
@@ -612,7 +612,7 @@ const FIELDS: &[Field] = &[
         8,
         "general.stretch_screen_edges",
         "Full-edge pointer crossing",
-        "Map the whole screen edge proportionally onto the neighboring screen or shared computer.",
+        "Map the whole screen edge proportionally onto the neighbouring screen or shared computer.",
         Control::Toggle,
     ),
     field(8, "touchscreens", "Touchscreens", "Choose the display each touchscreen controls.", Control::Section),
@@ -3323,7 +3323,7 @@ impl Tileception {
                 );
                 painter.text(
                     if state.parked_sections.iter().any(|screen| screen.field == index) {
-                        "Edited, continue"
+                        "Continue editing"
                     } else {
                         "Open"
                     },

@@ -89,7 +89,7 @@ impl Client {
 impl Client {
     /// Signs in with the project's credentials.
     fn sign_in(credentials: Credentials) -> Result<Client, String> {
-        let host = host(&credentials.region).ok_or_else(|| format!("unknown data center; use {REGIONS}"))?;
+        let host = host(&credentials.region).ok_or_else(|| format!("unknown data centre; use {REGIONS}"))?;
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(20)))
             .http_status_as_error(false)

@@ -1,5 +1,10 @@
 //! The small card at the bottom of the screen after a volume, brightness or
-//! media key: the new level, what is playing, or why nothing happened.
+//! media key, or from a plugin: the new level, what is playing, a short
+//! text, or why nothing happened.
+//!
+//! Levels and messages, the built-in ones included, are described in the
+//! plugins' on-screen display format ([`block::Osd`]) and drawn by one
+//! function; only the media card, with its cover art, has its own.
 
 use std::time::Instant;
 
@@ -9,8 +14,9 @@ use tileception_media::Status;
 
 use crate::{
     Tileception,
-    controls::{level_bar, value_label, volume_glyph},
+    controls::{level_bar, value_label, volume_icon},
     media::OsdKind,
+    panel::block,
     render::OutputElement,
     ui::{Painter, Style, ease_out, glyph},
 };
@@ -18,25 +24,76 @@ use crate::{
 const FADE_IN: f64 = 0.12;
 const FADE_OUT: f64 = 0.25;
 
+/// Something to say instead of a level.
+fn problem(text: &str) -> block::Osd {
+    block::Osd { icon: Some("glyph:alert".into()), text: Some(text.into()), alert: true, ..block::Osd::default() }
+}
+
 impl Tileception {
     /// Whether the card is still (fading) on screen.
     pub fn osd_visible(&self) -> bool {
-        self.media.osd.is_some_and(|osd| Instant::now() < osd.until + std::time::Duration::from_secs_f64(FADE_OUT))
+        self.media
+            .osd
+            .as_ref()
+            .is_some_and(|osd| Instant::now() < osd.until + std::time::Duration::from_secs_f64(FADE_OUT))
+    }
+
+    /// A built-in card in the on-screen display format; none for the media
+    /// card, which draws the cover art.
+    fn builtin_osd(&self, kind: &OsdKind) -> Option<block::Osd> {
+        let snapshot = &self.media.snapshot;
+        let theme = &self.theme;
+        let level = |icon: &str, title: &str, percent: u32, max: u32, muted: bool, boost: bool| {
+            let boosted = boost && percent > 100 && !muted;
+            block::Osd {
+                title: title.into(),
+                icon: Some(icon.into()),
+                value: Some(percent),
+                label: Some(value_label(percent, muted, boost, theme).0),
+                dim: muted,
+                alert: boosted,
+                max: Some(max),
+                ..block::Osd::default()
+            }
+        };
+        Some(match kind {
+            OsdKind::Volume if !snapshot.audio.connected => problem("No sound server"),
+            OsdKind::Volume => match &snapshot.audio.output {
+                Some(out) => {
+                    let max = self.config.file.media.max_volume();
+                    let name = if out.percent > 100 && !out.muted { "Volume boosted" } else { "Volume" };
+                    level(volume_icon(out.percent, out.muted), name, out.percent, max, out.muted, true)
+                }
+                None => problem("No audio output"),
+            },
+            OsdKind::Mic => match &snapshot.audio.input {
+                Some(mic) => {
+                    let icon = if mic.muted { "glyph:mic_off" } else { "glyph:mic" };
+                    level(icon, "Microphone", mic.percent, 100, mic.muted, false)
+                }
+                None => problem("No microphone"),
+            },
+            OsdKind::Brightness => match &snapshot.backlight {
+                Some(backlight) => level("glyph:sun", "Brightness", backlight.percent, 100, false, false),
+                None => problem("No adjustable backlight"),
+            },
+            OsdKind::Media => return None,
+            OsdKind::Plugin(_, osd) => (**osd).clone(),
+        })
     }
 
     pub fn osd_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
-        let Some(osd) = self.media.osd.filter(|_| self.osd_visible()) else { return Vec::new() };
-        let theme = &self.theme;
-        let snapshot = &self.media.snapshot;
+        let Some(osd) = self.media.osd.as_ref().filter(|_| self.osd_visible()) else { return Vec::new() };
         let now = Instant::now();
         let shown = ease_out(now.duration_since(osd.shown).as_secs_f64() / FADE_IN);
         let leaving = now.saturating_duration_since(osd.until).as_secs_f64() / FADE_OUT;
         let alpha = (shown * (1.0 - leaving).clamp(0.0, 1.0)) as f32;
 
+        let media = osd.kind == OsdKind::Media;
         let screen = self.output_rect();
-        let width: f64 = if osd.kind == OsdKind::Media { 380.0 } else { 320.0 };
+        let width: f64 = if media { 380.0 } else { 320.0 };
         let width = width.min(screen.w - 24.0);
-        let height = if osd.kind == OsdKind::Media { 84.0 } else { 68.0 };
+        let height = if media { 84.0 } else { 68.0 };
         let bottom =
             self.strip_now().map_or(screen.bottom() - 72.0, |strip| (strip.y - 12.0).min(screen.bottom() - 72.0));
         let card = Rect::new(screen.x + (screen.w - width) / 2.0, bottom - height, width, height);
@@ -45,108 +102,111 @@ impl Tileception {
         painter.offset = (0.0, (1.0 - shown) * 12.0);
         painter.popup(card);
 
-        let icon = Rect::new(card.x + 14.0, card.y + (card.h - 40.0) / 2.0, 40.0, 40.0);
-        let text_x = icon.right() + 14.0;
-        let text_w = card.right() - 16.0 - text_x;
-        let title = Rect::new(text_x, card.y + 12.0, text_w - 60.0, 22.0);
-        let value = Rect::new(card.right() - 16.0 - 60.0, card.y + 12.0, 60.0, 22.0);
-        let bar = Rect::new(text_x, card.y + 38.0, text_w, 16.0);
-        let heading = Style::new(theme.font_size, theme.text).bold();
-
-        // Something to say instead of a level.
-        let problem = |painter: &mut Painter, message: &str| {
-            painter.fill(icon, theme.surface_raised, 20.0);
-            painter.glyph(glyph::ALERT, icon, 18, theme.warning);
-            painter.text(message, Rect::new(text_x, card.y, text_w, card.h), Style::new(theme.font_size, theme.text));
-        };
-        let level = |painter: &mut Painter,
-                     symbol: &'static str,
-                     name: &str,
-                     percent: u32,
-                     max: u32,
-                     muted: bool,
-                     boost: bool| {
-            let boosted = boost && percent > 100 && !muted;
-            painter.fill(icon, if boosted { theme.warning.alpha(0.18) } else { theme.surface_raised }, 20.0);
-            painter.glyph(
-                symbol,
-                icon,
-                18,
-                if muted {
-                    theme.muted
-                } else if boosted {
-                    theme.warning
-                } else {
-                    theme.accent
-                },
-            );
-            painter.text(name, title, heading);
-            let (label, colour) = value_label(percent, muted, boost, theme);
-            let style = Style::new(theme.font_size, colour).bold();
-            let (label_width, _) = painter.measure(&label, value.w, style);
-            painter.text(&label, Rect::new(value.right() - label_width, value.y, label_width, value.h), style);
-            level_bar(painter, bar, percent, max, muted, None);
-        };
-
-        match osd.kind {
-            OsdKind::Volume if !snapshot.audio.connected => problem(&mut painter, "No sound server"),
-            OsdKind::Volume => match &snapshot.audio.output {
-                Some(out) => {
-                    let max = self.config.file.media.max_volume();
-                    let name = if out.percent > 100 && !out.muted { "Volume boosted" } else { "Volume" };
-                    level(&mut painter, volume_glyph(out.percent, out.muted), name, out.percent, max, out.muted, true);
-                }
-                None => problem(&mut painter, "No audio output"),
-            },
-            OsdKind::Mic => match &snapshot.audio.input {
-                Some(mic) => {
-                    let symbol = if mic.muted { glyph::MIC_OFF } else { glyph::MIC };
-                    level(&mut painter, symbol, "Microphone", mic.percent, 100, mic.muted, false);
-                }
-                None => problem(&mut painter, "No microphone"),
-            },
-            OsdKind::Brightness => match &snapshot.backlight {
-                Some(backlight) => level(&mut painter, glyph::SUN, "Brightness", backlight.percent, 100, false, false),
-                None => problem(&mut painter, "No adjustable backlight"),
-            },
-            OsdKind::Media => match snapshot.media.active() {
-                Some(player) => {
-                    let art = Rect::new(card.x + 12.0, card.y + 12.0, 60.0, 60.0);
-                    self.draw_art(&mut painter, art, player);
-                    let info_x = art.right() + 14.0;
-                    let info_width = card.right() - 16.0 - 36.0 - info_x;
-                    let title = if player.title.is_empty() { player.identity.as_str() } else { player.title.as_str() };
-                    painter.text(title, Rect::new(info_x, card.y + 12.0, info_width, 22.0), heading);
-                    if !player.artist.is_empty() {
-                        painter.text(
-                            &player.artist,
-                            Rect::new(info_x, card.y + 34.0, info_width, 20.0),
-                            Style::new(theme.font_size * 0.92, theme.muted),
-                        );
-                    }
-                    painter.text(
-                        &player.identity,
-                        Rect::new(info_x, card.y + 54.0, info_width, 18.0),
-                        Style::new(theme.font_size * 0.85, theme.muted),
-                    );
-                    let status = Rect::new(card.right() - 16.0 - 32.0, card.y + (card.h - 32.0) / 2.0, 32.0, 32.0);
-                    let symbol = match player.status {
-                        Status::Playing => glyph::PLAY,
-                        Status::Paused => glyph::PAUSE,
-                        Status::Stopped => glyph::STOP,
-                    };
-                    painter.fill(status, theme.surface_raised, 16.0);
-                    painter.glyph(
-                        symbol,
-                        status,
-                        14,
-                        if player.status == Status::Playing { theme.accent } else { theme.muted },
-                    );
-                }
-                None if !snapshot.media.connected => problem(&mut painter, "Media players unavailable"),
-                None => problem(&mut painter, "No media player running"),
-            },
+        match self.builtin_osd(&osd.kind) {
+            Some(described) => draw_osd(&mut painter, card, &described),
+            None => self.draw_media_osd(&mut painter, card),
         }
         painter.finish()
+    }
+
+    /// What is playing, with its cover art.
+    fn draw_media_osd(&self, painter: &mut Painter, card: Rect) {
+        let theme = &self.theme;
+        let snapshot = &self.media.snapshot;
+        let heading = Style::new(theme.font_size, theme.text).bold();
+        match snapshot.media.active() {
+            Some(player) => {
+                let art = Rect::new(card.x + 12.0, card.y + 12.0, 60.0, 60.0);
+                self.draw_art(painter, art, player);
+                let info_x = art.right() + 14.0;
+                let info_width = card.right() - 16.0 - 36.0 - info_x;
+                let title = if player.title.is_empty() { player.identity.as_str() } else { player.title.as_str() };
+                painter.text(title, Rect::new(info_x, card.y + 12.0, info_width, 22.0), heading);
+                if !player.artist.is_empty() {
+                    painter.text(
+                        &player.artist,
+                        Rect::new(info_x, card.y + 34.0, info_width, 20.0),
+                        Style::new(theme.font_size * 0.92, theme.muted),
+                    );
+                }
+                painter.text(
+                    &player.identity,
+                    Rect::new(info_x, card.y + 54.0, info_width, 18.0),
+                    Style::new(theme.font_size * 0.85, theme.muted),
+                );
+                let status = Rect::new(card.right() - 16.0 - 32.0, card.y + (card.h - 32.0) / 2.0, 32.0, 32.0);
+                let symbol = match player.status {
+                    Status::Playing => glyph::PLAY,
+                    Status::Paused => glyph::PAUSE,
+                    Status::Stopped => glyph::STOP,
+                };
+                painter.fill(status, theme.surface_raised, 16.0);
+                painter.glyph(
+                    symbol,
+                    status,
+                    14,
+                    if player.status == Status::Playing { theme.accent } else { theme.muted },
+                );
+            }
+            None if !snapshot.media.connected => draw_osd(painter, card, &problem("Media players unavailable")),
+            None => draw_osd(painter, card, &problem("No media player running")),
+        }
+    }
+}
+
+/// A card in the on-screen display format: an icon, then a title with a
+/// level bar and its label, a title over a short text, or the text alone.
+fn draw_osd(painter: &mut Painter, card: Rect, osd: &block::Osd) {
+    let theme = painter.theme();
+    let icon = Rect::new(card.x + 14.0, card.y + (card.h - 40.0) / 2.0, 40.0, 40.0);
+    let text_x = icon.right() + 14.0;
+    let text_w = card.right() - 16.0 - text_x;
+    let label_w = 60.0;
+    let title = Rect::new(text_x, card.y + 12.0, text_w - label_w, 22.0);
+    let label = Rect::new(card.right() - 16.0 - label_w, card.y + 12.0, label_w, 22.0);
+    let below = Rect::new(text_x, card.y + 38.0, text_w, 16.0);
+    let heading = Style::new(theme.font_size, theme.text).bold();
+
+    let symbol = osd.icon.as_deref().and_then(glyph::named).unwrap_or(glyph::PLUG);
+    let colour = if osd.alert {
+        theme.warning
+    } else if osd.dim {
+        theme.muted
+    } else {
+        theme.accent
+    };
+    painter.fill(icon, if osd.alert { theme.warning.alpha(0.18) } else { theme.surface_raised }, 20.0);
+    painter.glyph(symbol, icon, 18, colour);
+
+    let text = osd.text.as_deref().filter(|text| !text.trim().is_empty());
+    if osd.title.trim().is_empty() {
+        // A message on its own, such as why a key did nothing.
+        let alone = Style::new(theme.font_size, theme.text);
+        painter.text(text.unwrap_or_default(), Rect::new(text_x, card.y, text_w, card.h), alone);
+        return;
+    }
+    if osd.value.is_none() && text.is_none() {
+        painter.text(&osd.title, Rect::new(text_x, card.y, text_w, card.h), heading);
+        return;
+    }
+    painter.text(&osd.title, if osd.value_label().is_some() { title } else { Rect { w: text_w, ..title } }, heading);
+    if let Some(words) = osd.value_label() {
+        let colour = if osd.alert {
+            theme.warning
+        } else if osd.dim {
+            theme.muted
+        } else {
+            theme.text
+        };
+        let style = Style::new(theme.font_size, colour).bold();
+        let (width, _) = painter.measure(&words, label.w, style);
+        painter.text(&words, Rect::new(label.right() - width, label.y, width, label.h), style);
+    }
+    match osd.value {
+        Some(value) => level_bar(painter, below, value, osd.max.unwrap_or(100), osd.dim, None),
+        None => {
+            let style = Style::new(theme.font_size * 0.92, theme.muted);
+            painter.text(text.unwrap_or_default(), Rect::new(text_x, below.y - 2.0, text_w, 20.0), style);
+        }
     }
 }

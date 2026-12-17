@@ -452,6 +452,13 @@ pub mod glyph {
             "wifi-2" => WIFI_2,
             "wifi-3" => WIFI,
             "ethernet" => ETHERNET,
+            "sun" => SUN,
+            "mic" => MIC,
+            "mic_off" => MIC_OFF,
+            "volume_off" => VOLUME_OFF,
+            "volume_none" => VOLUME_NONE,
+            "volume_low" => VOLUME_LOW,
+            "volume_high" => VOLUME_HIGH,
             _ => PLUG,
         })
     }

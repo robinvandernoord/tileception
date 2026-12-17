@@ -575,12 +575,9 @@ impl Tileception {
         if self.updates.holds_power() {
             let waits = match self.updates.power_after() {
                 Some(action) => {
-                    format!(
-                        "{} follows when the updates are installed. Choose it again to call it off.",
-                        action.label()
-                    )
+                    format!("{} will run once updates finish. Choose it again to cancel.", action.label())
                 }
-                None => "Updates are installing: restarting, switching off, suspending and logging out wait for them."
+                None => "Updates are installing. Restart, power off, suspend and log out will wait until they finish."
                     .to_string(),
             };
             painter.text(

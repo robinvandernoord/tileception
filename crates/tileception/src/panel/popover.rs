@@ -31,7 +31,7 @@ const FOOTER: f64 = 38.0;
 #[derive(Default)]
 pub(crate) struct ChipPopover {
     pub(crate) zoom: Zoom,
-    key: Option<BlockKey>,
+    pub(super) key: Option<BlockKey>,
     focus: Focus,
     /// The list's chosen row, by its place in the whole list; it stays
     /// lit while Tab is on a button.
