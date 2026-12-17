@@ -183,6 +183,8 @@ pub struct Tileception {
     pub drag: Option<crate::drag::LocalDrag>,
     /// File actions running in the background, and their results on the way.
     pub file_jobs: crate::file_delivery::FileJobs,
+    /// Files kept aside to drag out later.
+    pub shelf: crate::shelf_strip::Shelf,
     /// Scrolling not yet turned into wheel binding steps.
     pub wheel_accum: (f64, f64),
     /// The touchpad gesture in progress.
@@ -436,6 +438,7 @@ impl Tileception {
             move_drag: None,
             drag: None,
             file_jobs: Default::default(),
+            shelf: crate::shelf_strip::Shelf::load(),
             resize_drag: None,
             wheel_accum: (0.0, 0.0),
             gesture: None,

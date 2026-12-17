@@ -320,10 +320,14 @@ impl ClientDndGrabHandler for Tileception {
     }
 }
 
-/// Tileception's own drags carry another machine's drag on here, or drop
-/// a file action's result on the window it was let go of over.
+/// Tileception's own drags carry another machine's drag on here, drop a
+/// file action's result on the window it was let go of over, or take files
+/// off the shelf.
 impl ServerDndGrabHandler for Tileception {
     fn dropped(&mut self, _seat: Seat<Self>) {
+        if self.shelf_serving() {
+            return self.shelf_dropped();
+        }
         if self.delivering_files() {
             return self.file_delivery_dropped();
         }
@@ -331,6 +335,9 @@ impl ServerDndGrabHandler for Tileception {
     }
 
     fn cancelled(&mut self, _seat: Seat<Self>) {
+        if self.shelf_serving() {
+            return self.shelf_drag_cancelled();
+        }
         if self.delivering_files() {
             return self.file_delivery_refused();
         }
@@ -338,6 +345,9 @@ impl ServerDndGrabHandler for Tileception {
     }
 
     fn send(&mut self, mime_type: String, fd: std::os::fd::OwnedFd, _seat: Seat<Self>) {
+        if self.shelf_serving() {
+            return self.shelf_drag_send(&mime_type, fd);
+        }
         if self.delivering_files() {
             return self.file_delivery_send(&mime_type, fd);
         }
@@ -345,6 +355,9 @@ impl ServerDndGrabHandler for Tileception {
     }
 
     fn finished(&mut self, _seat: Seat<Self>) {
+        if self.shelf_serving() {
+            return self.shelf_forget_drag();
+        }
         if self.delivering_files() {
             return self.file_delivery_finished();
         }

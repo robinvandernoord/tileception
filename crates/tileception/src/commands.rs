@@ -58,6 +58,8 @@ pub enum Command {
     LocalSendReceive(Option<std::path::PathBuf>),
     /// Stop receiving files from LocalSend devices.
     LocalSendStop,
+    /// Lists, fills, empties or drops from the file shelf.
+    Shelf(crate::shelf::ShelfCommand),
     /// Gives the newest popup with buttons the keyboard, or gives it back.
     AnswerNotification,
     /// A key pressed while a popup has the keyboard (not available as text).
@@ -284,6 +286,13 @@ Shell:
                             Downloads); again to stop. Stops by itself
                             after [localsend] idle_minutes without a transfer
   localsend-stop            stop taking files from LocalSend devices
+  shelf                     list what is on the file shelf, numbered from 1
+  shelf add <file>...       keep files on the shelf as one item (full paths,
+                            no spaces)
+  shelf remove <n>          take item <n> off the shelf
+  shelf clear               empty the shelf
+  shelf drop <n> <x> <y>    drop item <n>'s files on the window at a point,
+                            as dragging it there would
   file-send-to <n> <device> send the files of search <n> for nearby devices
                             to the device at that place in its list (from 0)
   pick-colour               pick a colour from the screen and copy it as hex
@@ -626,6 +635,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
             let folder = rest.trim();
             return Ok(Command::LocalSendReceive((!folder.is_empty()).then(|| folder.into())));
         }
+        "shelf" => return crate::shelf::parse(&args).map(Command::Shelf),
         "localsend-stop" if rest.is_empty() => return Ok(Command::LocalSendStop),
         "localsend-stop" => return Err(format!("localsend-stop takes no arguments, not {rest:?}")),
         "file-send-to" => {
@@ -812,6 +822,7 @@ impl Tileception {
             Command::FileSendTo(asked, device) => self.send_files_to(asked, device)?,
             Command::LocalSendReceive(folder) => return self.localsend_receive(folder),
             Command::LocalSendStop => self.localsend_stop(),
+            Command::Shelf(command) => return self.shelf_command(command),
             Command::AnswerNotification => self.answer_notification(),
             Command::NotificationKey(sym, mods) => self.notification_key(sym, mods),
             Command::ColourPickKey(sym, mods) => self.colour_pick_key(sym, mods),
