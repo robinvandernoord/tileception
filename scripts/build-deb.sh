@@ -218,8 +218,8 @@ recommends=$(group runtime | grep -vx -e xwayland -e dbus-daemon | paste -sd, - 
 # together and talk to each other, so only the same version will do.
 recommends="tileception-archive-keyring, $files_package (= $version), $recommends"
 # What the file actions run: all of it optional, each action saying what it
-# misses. curl sends to LocalSend devices and openssl makes the certificate
-# for it, which is little to ask for by default.
+# misses. openssl makes the certificate this machine shows LocalSend
+# devices, which is little to ask for by default.
 files_suggests=$(group files | grep -vx -e openssl | paste -sd, - | sed 's/,/, /g')
 suggests=$(group optional | paste -sd, - | sed 's/,/, /g')
 # For the login screen, `tileception --greeter`.
@@ -299,7 +299,7 @@ Architecture: $arch
 Maintainer: $maintainer
 Installed-Size: $(installed_size "$files_root")
 Depends: $files_shlibs
-Recommends: curl, openssl
+Recommends: openssl
 Suggests: $files_suggests
 Breaks: $package (<< $version)
 Section: utils

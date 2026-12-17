@@ -451,8 +451,7 @@ impl Spec {
             }
             How::Ask(Asks::Device) => {
                 asks = Some(Asks::Device);
-                let status = if caps.has("curl") { Status::Ready } else { Status::Unavailable("Needs curl".into()) };
-                (status, None)
+                (Status::Ready, None)
             }
             How::Make(recipe) => {
                 let status =

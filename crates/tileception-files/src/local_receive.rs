@@ -82,8 +82,6 @@ pub struct Identity {
     key: PrivateKeyDer<'static>,
     /// The certificate's SHA-256 in capital hex, as LocalSend writes it.
     pub fingerprint: String,
-    /// The folder its files are kept in.
-    folder: PathBuf,
 }
 
 impl Identity {
@@ -116,18 +114,14 @@ impl Identity {
         let unreadable = |what: &str| format!("the {what} in {} cannot be read", folder.display());
         let certificate = CertificateDer::from_pem_file(&certificate).map_err(|_| unreadable("certificate"))?;
         let key = PrivateKeyDer::from_pem_file(&key).map_err(|_| unreadable("key"))?;
-        let fingerprint = Sha256::digest(certificate.as_ref()).iter().map(|byte| format!("{byte:02X}")).collect();
-        Ok(Identity { certificate, key, fingerprint, folder: folder.to_path_buf() })
+        let fingerprint = fingerprint_of(&certificate);
+        Ok(Identity { certificate, key, fingerprint })
     }
 
-    /// The same certificate for the sending side, which shows it to the
-    /// devices it sends to.
-    pub fn shown(&self) -> local_send::Shown {
-        local_send::Shown {
-            certificate: self.folder.join("cert.pem"),
-            key: self.folder.join("key.pem"),
-            fingerprint: self.fingerprint.clone(),
-        }
+    /// The certificate and its key for the sending side, which shows them
+    /// to the devices it sends to.
+    pub(crate) fn shown(&self) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        (self.certificate.clone(), self.key.clone_key())
     }
 
     fn tls(&self) -> Result<Arc<rustls::ServerConfig>, String> {
@@ -141,6 +135,12 @@ impl Identity {
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Arc::new(config))
     }
+}
+
+/// A certificate's SHA-256 in capital hex: what LocalSend names a device
+/// by over HTTPS.
+pub(crate) fn fingerprint_of(certificate: &[u8]) -> String {
+    Sha256::digest(certificate).iter().map(|byte| format!("{byte:02X}")).collect()
 }
 
 /// Where this machine keeps its LocalSend certificate.
@@ -472,6 +472,59 @@ fn take_body(stream: &mut impl BufRead, body: Body, into: &mut impl Write, limit
     }
 }
 
+/// Reads a device's answer to a request: its code and what came with it,
+/// at most `limit` bytes.
+pub(crate) fn read_answer(stream: &mut impl BufRead, limit: u64) -> std::io::Result<(u32, Vec<u8>)> {
+    let broken = || std::io::Error::new(std::io::ErrorKind::InvalidData, "the answer is not as HTTP has it");
+    loop {
+        let mut head = Vec::new();
+        loop {
+            let before = head.len();
+            let read = stream.take((HEAD_LIMIT - before) as u64 + 1).read_until(b'\n', &mut head)?;
+            if read == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            if head.len() > HEAD_LIMIT {
+                return Err(broken());
+            }
+            if &head[before..] == b"\r\n" || &head[before..] == b"\n" {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&head);
+        let mut lines = head.lines();
+        let first = lines.next().unwrap_or_default();
+        let code: u32 = first.split_whitespace().nth(1).and_then(|code| code.parse().ok()).ok_or_else(broken)?;
+        // A go-ahead before the answer itself.
+        if (100..200).contains(&code) {
+            continue;
+        }
+        let mut body = None;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else { continue };
+            match name.trim().to_ascii_lowercase().as_str() {
+                "content-length" => body = Some(Body::Length(value.trim().parse().map_err(|_| broken())?)),
+                "transfer-encoding" if value.to_ascii_lowercase().contains("chunked") => body = Some(Body::Chunked),
+                _ => {}
+            }
+        }
+        let mut said = Vec::new();
+        match body {
+            Some(body) => {
+                take_body(stream, body, &mut said, limit)?;
+            }
+            None if code == 204 || code == 304 => {}
+            // Neither said: what comes until the device closes the
+            // connection, which some close without a word over TLS.
+            None => match stream.take(limit).read_to_end(&mut said) {
+                Err(error) if error.kind() != std::io::ErrorKind::UnexpectedEof => return Err(error),
+                _ => {}
+            },
+        }
+        return Ok((code, said));
+    }
+}
+
 /// Carries a request out: the answer's code and body.
 fn answer(
     request: &Request,
@@ -643,7 +696,9 @@ fn take_file(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
-    use std::{ffi::OsString, sync::mpsc};
+    use std::sync::mpsc;
+
+    use crate::local_send::{Device, Peer, Wait};
 
     use super::*;
 
@@ -705,23 +760,31 @@ mod tests {
         Command::new(program).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
     }
 
-    fn real_curl(args: Vec<OsString>, printed: &Path) -> Result<(), String> {
-        let out = std::fs::File::create(printed).unwrap();
-        let status = Command::new("curl").args(args).stdin(Stdio::null()).stdout(out).status().unwrap();
-        if status.success() { Ok(()) } else { Err(format!("curl failed: {status}")) }
+    /// A receiver on a port of its own, and what it reports.
+    fn listening(into: &Path, identity: &Identity) -> (Receiver, u16, mpsc::Receiver<Event>) {
+        let (events, heard) = mpsc::channel();
+        let events = Mutex::new(events);
+        let receiver = start(into.to_path_buf(), Duration::from_secs(60), identity, Some(0), move |event| {
+            let _ = events.lock().unwrap().send(event);
+        })
+        .unwrap();
+        let Event::Listening { port, .. } = heard.recv_timeout(Duration::from_secs(20)).unwrap() else {
+            panic!("not listening")
+        };
+        (receiver, port, heard)
     }
 
-    /// The sending side of this very program, and curl sending in pieces
-    /// as the LocalSend app does, against a receiver with a real
-    /// certificate.
+    /// The sending side of this very program, showing its certificate to a
+    /// receiver that shows the one announced, and a device that sends in
+    /// pieces as the LocalSend app does.
     #[test]
     fn files_sent_over_tls_arrive_in_the_folder() {
-        if !has("curl") || !has("openssl") {
+        if !has("openssl") {
             return;
         }
         let root = std::env::temp_dir().join(format!("tileception-receive-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("tmp")).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
         let identity = Identity::load_or_make(&root.join("identity")).unwrap();
         assert_eq!(identity.fingerprint.len(), 64);
         assert_eq!(identity.fingerprint, identity.fingerprint.to_uppercase());
@@ -736,67 +799,59 @@ mod tests {
         let shown = String::from_utf8_lossy(&shown.stdout).replace(':', "");
         assert!(shown.trim().ends_with(&identity.fingerprint), "{shown}");
 
-        let (events, heard) = mpsc::channel();
-        let events = Mutex::new(events);
         let into = root.join("into");
-        let receiver = start(into.clone(), Duration::from_secs(60), &identity, Some(0), move |event| {
-            let _ = events.lock().unwrap().send(event);
-        })
-        .unwrap();
+        let (receiver, port, heard) = listening(&into, &identity);
         let wait = Duration::from_secs(20);
-        let Event::Listening { port, .. } = heard.recv_timeout(wait).unwrap() else { panic!("not listening") };
-
         std::fs::create_dir_all(root.join("out/trip")).unwrap();
         std::fs::write(root.join("out/trip/a.txt"), b"first").unwrap();
         std::fs::write(root.join("out/big.bin"), vec![9u8; 400_000]).unwrap();
         // One that is there already keeps its place.
         std::fs::create_dir_all(&into).unwrap();
         std::fs::write(into.join("big.bin"), b"old").unwrap();
-        let peer = local_send::Peer::for_test("This machine", IpAddr::V4(Ipv4Addr::LOCALHOST), port, true);
-        let sent = local_send::send(
-            &peer,
-            None,
-            Some(&identity.shown()),
-            &[root.join("out/trip"), root.join("out/big.bin")],
-            &root.join("tmp"),
-            &mut real_curl,
-        );
+        // Announced in small letters, which is the same fingerprint.
+        let peer = Peer::for_test("This machine", IpAddr::V4(Ipv4Addr::LOCALHOST), port, true)
+            .announcing(&identity.fingerprint.to_lowercase());
+        let sent =
+            local_send::send(&peer, None, Some(&identity), &[root.join("out/trip"), root.join("out/big.bin")], &|| {
+                false
+            });
         assert_eq!(sent, Ok(2));
         assert!(matches!(heard.recv_timeout(wait).unwrap(), Event::Offered { count: 2, .. }));
         let Event::Received { files, complete, .. } = heard.recv_timeout(wait).unwrap() else { panic!("not received") };
         assert!(complete);
         assert_eq!(files, [into.join("trip/a.txt"), into.join("big 2.bin")]);
         assert_eq!(std::fs::read(into.join("trip/a.txt")).unwrap(), b"first");
-        assert_eq!(std::fs::read(into.join("big 2.bin")).unwrap().len(), 400_000);
+        assert_eq!(std::fs::read(into.join("big 2.bin")).unwrap(), vec![9u8; 400_000]);
         assert_eq!(std::fs::read(into.join("big.bin")).unwrap(), b"old");
 
         // In pieces, without a length, as the LocalSend app sends.
-        let api = format!("https://127.0.0.1:{port}/api/localsend/v2");
+        let device = Device::new(&peer, None).unwrap();
         let offer = r#"{"info":{"alias":"Phone"},"files":{"x":{"id":"x","fileName":"../.hidden/note.txt","size":5}}}"#;
-        let asked = Command::new("curl")
-            .args(["-sS", "-k", "-H", "Content-Type: application/json", "--data-binary", offer])
-            .arg(format!("{api}/prepare-upload"))
-            .output()
+        let (code, reply) = device
+            .post(
+                "prepare-upload",
+                "application/json",
+                &mut offer.as_bytes(),
+                offer.len() as u64,
+                Wait::ForUser,
+                &|| false,
+            )
             .unwrap();
-        let reply: Value = serde_json::from_slice(&asked.stdout).unwrap();
+        assert_eq!(code, 200);
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
         let (session, token) = (reply["sessionId"].as_str().unwrap(), reply["files"]["x"].as_str().unwrap());
-        let upload = format!("{api}/upload?sessionId={session}&fileId=x&token={token}");
-        let wrong = Command::new("curl")
-            .args(["-sS", "-k", "-o", "/dev/null", "-w", "%{http_code}", "--data-binary", "nope"])
-            .arg(format!("{api}/upload?sessionId={session}&fileId=x&token=wrong"))
-            .output()
-            .unwrap();
-        assert_eq!(wrong.stdout, b"403");
-        let mut piped = Command::new("curl")
-            .args(["-sS", "-k", "-o", "/dev/null", "-w", "%{http_code}", "-H", "Transfer-Encoding: chunked"])
-            .args(["-X", "POST", "-T", "-"])
-            .arg(&upload)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        piped.stdin.take().unwrap().write_all(b"hello").unwrap();
-        assert_eq!(piped.wait_with_output().unwrap().stdout, b"200");
+        let within = Wait::Within(wait);
+        let wrong = format!("upload?sessionId={session}&fileId=x&token=wrong");
+        let (code, _) =
+            device.post(&wrong, "application/octet-stream", &mut "nope".as_bytes(), 4, within, &|| false).unwrap();
+        assert_eq!(code, 403);
+        let mut link = device.connect().unwrap();
+        let upload = format!(
+            "POST /api/localsend/v2/upload?sessionId={session}&fileId=x&token={token} HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n"
+        );
+        link.write_all(upload.as_bytes()).unwrap();
+        link.flush().unwrap();
+        assert_eq!(read_answer(&mut BufReader::new(link), 1024).unwrap().0, 200);
         assert!(matches!(heard.recv_timeout(wait).unwrap(), Event::Offered { count: 1, .. }));
         let Event::Received { from, files, .. } = heard.recv_timeout(wait).unwrap() else { panic!("not received") };
         assert_eq!(from, "Phone");
@@ -805,6 +860,49 @@ mod tests {
 
         receiver.stop();
         assert_eq!(heard.recv_timeout(wait).unwrap(), Event::Stopped(Ok(())));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A device that shows another certificate than the one it announced
+    /// is not sent to, as LocalSend has it.
+    #[test]
+    fn a_device_that_shows_another_certificate_is_not_sent_to() {
+        if !has("openssl") {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("tileception-receive-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let identity = Identity::load_or_make(&root.join("identity")).unwrap();
+        let other = Identity::load_or_make(&root.join("other")).unwrap();
+        assert_ne!(identity.fingerprint, other.fingerprint);
+        let into = root.join("into");
+        let (receiver, port, heard) = listening(&into, &identity);
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        std::fs::write(root.join("out/a.txt"), b"a").unwrap();
+        let peer = Peer::for_test("Phone", IpAddr::V4(Ipv4Addr::LOCALHOST), port, true);
+        let refused = local_send::send(
+            &peer.clone().announcing(&other.fingerprint),
+            None,
+            Some(&identity),
+            &[root.join("out/a.txt")],
+            &|| false,
+        );
+        assert_eq!(
+            refused,
+            Err("Phone shows another certificate than the one it announced, so nothing was sent".into())
+        );
+        // Nothing was offered: the next event is the one the right
+        // certificate brings.
+        let sent = local_send::send(
+            &peer.announcing(&identity.fingerprint),
+            None,
+            Some(&identity),
+            &[root.join("out/a.txt")],
+            &|| false,
+        );
+        assert_eq!(sent, Ok(1));
+        assert!(matches!(heard.recv_timeout(Duration::from_secs(20)).unwrap(), Event::Offered { count: 1, .. }));
+        receiver.stop();
         let _ = std::fs::remove_dir_all(&root);
     }
 
