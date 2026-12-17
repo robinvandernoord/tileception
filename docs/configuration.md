@@ -406,10 +406,17 @@ contrast**, **Fix light automatically**, **More colour** and **Less colour**.
 Each makes a copy; run one on its result for a stronger effect.
 
 Some limits to know about. Text taken from a PDF keeps its words but not its
-layout, tables or pictures. **Join clips** expects clips of the same size and
-kind, such as from one camera. Trimming video, and trimming and bleeping
-audio, need editors Tileception does not have; they are listed but not built,
-as is **Keep on a shelf**. Apple's Pages, Keynote and Numbers files can be converted
+layout, tables or pictures. **Spreadsheet** and **CSV** from a PDF look for
+tables by where the words sit, with no ruling lines and no recognition of
+scanned pages: they suit invoices, statements and simple reports, put every
+page in one sheet with a blank row between pages, and for anything that is not
+a table give one row per line, split at wide gaps. A PDF without text stops
+with a message to make it searchable first. Numbers become numeric cells
+when they are written the English way (1,234.50). **Join clips** expects clips
+of the same size and kind, such as from one camera. Trimming video, and
+trimming and bleeping audio, need editors Tileception does not have; they are
+listed but not built, as is **Keep on a shelf**. Apple's Pages, Keynote and
+Numbers files can be converted
 from, through LibreOffice, but not to.
 
 Under **Alt**, **Copy path** (one path per line for several files), **Show in
