@@ -319,8 +319,10 @@ impl Connection {
         if !window.canvas.paint(picture) {
             return;
         }
+        // Mark only the received tiles as dirty. Redrawing empty regions of the
+        // tile canvas could cover video.
         if resized {
-            window.dirty = vec![Area { left: 0, top: 0, width: picture.width, height: picture.height }];
+            window.dirty.clear();
         }
         window.dirty.extend(picture.tiles.iter().map(|tile| Area {
             left: tile.left,

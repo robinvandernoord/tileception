@@ -2506,12 +2506,26 @@ class SharedWindow {
     return { across: across - this.#slide.x, down: down - this.#slide.y };
   }
 
-  picture(event, client) {
+  // Scale the previous screen image to fit until the new image replaces it.
+  #resize({ width, height }) {
     const canvas = this.#canvas;
-    if (canvas.width !== event.width || canvas.height !== event.height) {
-      canvas.width = event.width;
-      canvas.height = event.height;
+    if (canvas.width === width && canvas.height === height) return;
+    let before = null;
+    if (this.#screen && canvas.width > 1) {
+      before = document.createElement("canvas");
+      before.width = canvas.width;
+      before.height = canvas.height;
+      before.getContext("2d").drawImage(canvas, 0, 0);
     }
+    canvas.width = width;
+    canvas.height = height;
+    if (before) this.#context.drawImage(before, 0, 0, width, height);
+    this.#covers = [];
+    if (this.#screen) this.#fit();
+  }
+
+  picture(event, client) {
+    this.#resize(event);
     for (const area of event.dirty) {
       const pixels = client.pixels(this.#id, area);
       if (!pixels) continue;
@@ -2569,9 +2583,11 @@ class SharedWindow {
       return;
     }
     this.#waitingForKey = false;
+    // The first video frame at the new size can arrive before its tiles.
+    this.#resize(event);
     this.#videos++;
     const timestamp = ++this.#frames * 1000;
-    this.#timing.set(timestamp, { area: event.area, queued: performance.now() });
+    this.#timing.set(timestamp, { area: event.area, width: event.width, height: event.height, queued: performance.now() });
     try {
       this.#decoder.decode(new EncodedVideoChunk({ type: event.key ? "key" : "delta", timestamp, data: event.data }));
     } catch (error) {
@@ -2592,8 +2608,11 @@ class SharedWindow {
         const timing = this.#timing.get(frame.timestamp);
         this.#timing.delete(frame.timestamp);
         if (timing) {
-          const { area } = timing;
-          this.#context.drawImage(frame, 0, 0, area.width, area.height, area.left, area.top, area.width, area.height);
+          const { area, width, height } = timing;
+          // Skip frames whose dimensions no longer match the canvas.
+          if (width === this.#canvas.width && height === this.#canvas.height) {
+            this.#context.drawImage(frame, 0, 0, area.width, area.height, area.left, area.top, area.width, area.height);
+          }
           this.#cover(frame.timestamp / 1000);
           this.#measure(performance.now() - timing.queued);
         }

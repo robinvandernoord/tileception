@@ -75,7 +75,13 @@ with the wire format in `tileception-handoff`).
   waiting for a steady frame rate: sent as tiles, such changes keep the rate too
   low to ever count as video, and megabytes pile up until the page is given up.
   When the area stands still it is sent exactly, in pieces with room for newer
-  pictures between them.
+  pictures between them. The sender drops pending tiles only where new video
+  covers them. If only part of the area keeps moving, the sender streams video
+  for that part and sends lossless tiles for the rest.
+- When a browser screen changes size, for example after zooming, the browser
+  scales the last image to fit until an image at the new size arrives. The tile
+  buffer holds only tile pixels. The browser redraws from that buffer only
+  where it received tiles, leaving any video visible.
 - The bridge to browsers keeps at most 512 KiB on its way (`SEND_WINDOW`). Data
   already handed to QUIC can no longer be replaced by a newer picture.
 - Menus and other popups are part of their window's picture, placed from the
