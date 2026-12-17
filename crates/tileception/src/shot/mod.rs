@@ -162,7 +162,9 @@ impl Original {
         }
         // The screen's first pixel, counted in the picture's.
         let screen = ((f64::from(shown_left) * grow).round() as i32, (f64::from(shown_top) * grow).round() as i32);
-        let source = marks::Source { rgba: self.pixels.as_raw(), width, height, left: screen.0, top: screen.1 };
+        let rgb = Some([BACKDROP[0], BACKDROP[1], BACKDROP[2]]);
+        let source =
+            marks::Source { rgba: self.pixels.as_raw(), width, height, left: screen.0, top: screen.1, behind: rgb };
         let origin = (screen.0 + left as i32, screen.1 + top as i32);
         Some((source, (left, top, right - left, bottom - top), origin, scale * grow))
     }
@@ -189,19 +191,27 @@ fn open_picture(path: &Path) -> Result<image::DynamicImage, String> {
     image::load_from_memory_with_format(&converted.stdout, image::ImageFormat::Png).map_err(|error| error.to_string())
 }
 
-/// Puts a picture on the backdrop, so see-through parts are saved as they
-/// are shown.
-fn flatten(picture: &mut image::RgbaImage) {
-    for pixel in picture.pixels_mut() {
-        let alpha = u32::from(pixel[3]);
-        if alpha < 255 {
-            for channel in 0..3 {
-                let mixed = u32::from(pixel[channel]) * alpha + u32::from(BACKDROP[channel]) * (255 - alpha);
-                pixel[channel] = ((mixed + 127) / 255) as u8;
-            }
-            pixel[3] = 255;
-        }
+/// The part `area` of `source` with `marks` drawn into it, as straight
+/// RGBA pixels, width and height. The screen comes out opaque. A picture
+/// file (`see_through`) keeps its alpha: its pixels stay as they are where
+/// nothing is drawn, and the marks go over them.
+fn marked_pixels(
+    (source, area, origin, scale): Placed<'_>,
+    marks: &[Mark],
+    see_through: bool,
+    text: &mut marks::DrawText<'_>,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let (width, height) = (area.2, area.3);
+    if !see_through {
+        let mut pixmap = marks::crop(&source, area).ok_or("the area is off the screen")?;
+        marks::draw(&mut pixmap, origin, scale, marks, Some(&source), text);
+        return Ok((pixmap.take(), width, height));
     }
+    let mut rgba = marks::cut(&source, area).ok_or("the area is outside the picture")?;
+    let mut layer = resvg::tiny_skia::Pixmap::new(width, height).ok_or("the area is outside the picture")?;
+    marks::draw(&mut layer, origin, scale, marks, Some(&source), text);
+    marks::over(&mut rgba, &layer);
+    Ok((rgba, width, height))
 }
 
 pub use tileception_files::catalog::Editing;
@@ -236,7 +246,8 @@ struct Still {
 
 impl Still {
     fn source(&self) -> marks::Source<'_> {
-        marks::Source { rgba: &self.rgba, width: self.width as u32, height: self.height as u32, left: 0, top: 0 }
+        let (width, height) = (self.width as u32, self.height as u32);
+        marks::Source { rgba: &self.rgba, width, height, left: 0, top: 0, behind: None }
     }
 
     /// The colour at a pixel, or none outside the screen.
@@ -273,7 +284,7 @@ fn picture_on_backdrop(picture: &image::RgbaImage, screen: (u32, u32)) -> (Vec<u
     let shown = if (width, height) == picture.dimensions() {
         std::borrow::Cow::Borrowed(picture)
     } else {
-        std::borrow::Cow::Owned(image::imageops::resize(picture, width, height, image::imageops::FilterType::Triangle))
+        std::borrow::Cow::Owned(export::scale(picture, width, height, image::imageops::FilterType::Triangle))
     };
     let (left, top) = ((screen.0 - width) / 2, (screen.1 - height) / 2);
     let mut canvas = image::RgbaImage::from_pixel(screen.0, screen.1, image::Rgba(BACKDROP));
@@ -884,11 +895,7 @@ impl Tileception {
             return tracing::error!("picture editor: {error}");
         }
         let started = std::thread::Builder::new().name("tileception-picture-open".into()).spawn(move || {
-            let loaded = open_picture(&opened).map(|picture| {
-                let mut picture = picture.to_rgba8();
-                flatten(&mut picture);
-                picture
-            });
+            let loaded = open_picture(&opened).map(|picture| picture.to_rgba8());
             let _ = sender.send(loaded);
         });
         if let Err(error) = started {
@@ -1671,7 +1678,8 @@ impl Tileception {
         }
     }
 
-    /// The selection with its marks, as opaque RGBA pixels, width and height.
+    /// The selection with its marks, as straight RGBA pixels, width and
+    /// height: opaque for the screen, with its own alpha for a picture file.
     fn shot_pixels(&self, shot: &Shot) -> Result<(Vec<u8>, u32, u32), String> {
         let still = shot.still.as_ref().ok_or("the screen was not captured")?;
         let selection = shot.selection.ok_or("nothing was selected")?;
@@ -1680,14 +1688,12 @@ impl Tileception {
             Some(original) => original.place(area, still.scale).ok_or("the area is outside the picture")?,
             None => (still.source(), area, (area.0 as i32, area.1 as i32), still.scale),
         };
-        let mut pixmap = marks::crop(&source, area).ok_or("the area is off the screen")?;
         let font = self.theme.font.clone();
         let mut text = self.text.borrow_mut();
-        marks::draw(&mut pixmap, origin, scale, &shot.marks, Some(&source), &mut |words, size, colour| {
+        let placed = (source, area, origin, scale);
+        marked_pixels(placed, &shot.marks, shot.picture.is_some(), &mut |words, size, colour| {
             text.pixels(words, &font, size, colour, true)
-        });
-        let (width, height) = (pixmap.width(), pixmap.height());
-        Ok((pixmap.take(), width, height))
+        })
     }
 
     /// Says where a file was saved, with buttons to show it in its folder
@@ -2472,10 +2478,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
+    /// A picture shown at its own size at the screen's top left, and all
+    /// of it placed for saving.
+    fn whole(pixels: image::RgbaImage) -> Original {
+        let (width, height) = pixels.dimensions();
+        Original { path: PathBuf::from("/tmp/logo.png"), pixels, shown: (0, 0, width, height), target: None }
+    }
+
+    fn saved(original: &Original, marks: &[Mark]) -> Vec<u8> {
+        let (width, height) = original.pixels.dimensions();
+        let placed = original.place((0, 0, width, height), 1.0).unwrap();
+        let (rgba, out_w, out_h) = marked_pixels(placed, marks, true, &mut |_, _, _| None).unwrap();
+        assert_eq!((out_w, out_h), (width, height));
+        rgba
+    }
+
+    /// See-through in the middle, half see-through orange at the left
+    /// column, opaque green at the right.
+    fn logo() -> image::RgbaImage {
+        image::RgbaImage::from_fn(8, 8, |column, _| {
+            image::Rgba(match column {
+                0 => [200, 100, 50, 128],
+                7 => [0, 255, 0, 255],
+                _ => [255, 255, 255, 0],
+            })
+        })
+    }
+
     #[test]
-    fn a_see_through_picture_is_saved_on_the_backdrop() {
-        let mut picture = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 255, 255, 0]));
-        flatten(&mut picture);
-        assert_eq!(picture.get_pixel(0, 0).0, BACKDROP);
+    fn a_see_through_picture_keeps_its_alpha_when_saved() {
+        let original = whole(logo());
+        let rgba = saved(&original, &[]);
+        assert_eq!(rgba, original.pixels.as_raw().as_slice());
+        // Written as PNG and WebP and read back, the same pixels.
+        for format in [Format::Png, Format::Webp] {
+            let file = export::encode(&rgba, 8, 8, format).unwrap();
+            let decoded = image::load_from_memory(&file).unwrap().to_rgba8();
+            for (back, kept) in decoded.pixels().zip(original.pixels.pixels()) {
+                assert_eq!(back[3], kept[3], "{format:?}");
+                if kept[3] > 0 {
+                    assert_eq!(back, kept, "{format:?}");
+                }
+            }
+        }
+        // A crop of part of it keeps it too.
+        let (source, area, origin, scale) = original.place((0, 0, 4, 4), 1.0).unwrap();
+        let (part, ..) = marked_pixels((source, area, origin, scale), &[], true, &mut |_, _, _| None).unwrap();
+        assert_eq!(&part[..4], [200, 100, 50, 128]);
+        assert_eq!(&part[4..8], [255, 255, 255, 0]);
+    }
+
+    #[test]
+    fn a_mark_over_a_see_through_picture_is_opaque() {
+        let original = whole(image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 0, 0])));
+        let mark = Mark::Rectangle {
+            start: Point::new(4.0, 4.0),
+            end: Point::new(16.0, 16.0),
+            colour: [255, 0, 0],
+            width: 2.0,
+        };
+        let rgba = saved(&original, &[mark]);
+        let pixel = |column: usize, row: usize| &rgba[(row * 20 + column) * 4..][..4];
+        assert_eq!(pixel(4, 10), [255, 0, 0, 255]);
+        // Inside and around it, still see-through.
+        assert_eq!(pixel(10, 10)[3], 0);
+        assert_eq!(pixel(0, 0)[3], 0);
+        // A highlighter is as translucent as it is.
+        let stroke = Mark::Highlighter {
+            points: vec![Point::new(0.0, 10.0), Point::new(20.0, 10.0)],
+            colour: [0, 0, 255],
+            width: 2.0,
+        };
+        let rgba = saved(&original, &[stroke]);
+        assert_eq!(&rgba[(10 * 20 + 10) * 4..][..4], [0, 0, 255, 110]);
+    }
+
+    #[test]
+    fn a_redaction_over_a_see_through_picture_hides_it() {
+        let original = whole(logo());
+        let mark = Mark::Redact { start: Point::new(0.0, 0.0), end: Point::new(8.0, 8.0) };
+        let rgba = saved(&original, &[mark]);
+        // One opaque block, the colour the picture is shown in on the backdrop.
+        let first: [u8; 4] = rgba[..4].try_into().unwrap();
+        assert_eq!(first[3], 255);
+        assert!(rgba.as_chunks::<4>().0.iter().all(|pixel| *pixel == first));
+        assert_ne!(first, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_see_through_picture_is_put_on_white_as_a_jpg() {
+        let rgba = saved(&whole(logo()), &[]);
+        let file = export::encode(&rgba, 8, 8, Format::Jpg(100)).unwrap();
+        let decoded = image::load_from_memory(&file).unwrap().to_rgba8();
+        let middle = decoded.get_pixel(4, 4).0;
+        assert!(middle.iter().all(|channel| *channel >= 250), "{middle:?}");
+    }
+
+    #[test]
+    fn opaque_pictures_and_the_screen_stay_opaque() {
+        let opaque = whole(image::RgbaImage::from_pixel(6, 6, image::Rgba([10, 20, 30, 255])));
+        assert_eq!(saved(&opaque, &[]), opaque.pixels.as_raw().as_slice());
+        // The screen's alpha is not looked at: it comes out opaque.
+        let rgba: Vec<u8> = (0..16u8).flat_map(|offset| [offset, offset, offset, 0]).collect();
+        let source = marks::Source { rgba: &rgba, width: 4, height: 4, left: 0, top: 0, behind: None };
+        let placed = (source, (0, 0, 4, 4), (0, 0), 1.0);
+        let (pixels, ..) = marked_pixels(placed, &[], false, &mut |_, _, _| None).unwrap();
+        assert!(pixels.as_chunks::<4>().0.iter().enumerate().all(|(index, pixel)| {
+            let value = index as u8;
+            *pixel == [value, value, value, 255]
+        }));
     }
 }
