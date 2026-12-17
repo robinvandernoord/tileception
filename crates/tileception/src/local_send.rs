@@ -22,8 +22,8 @@ use std::{
 use serde_json::{Value, json};
 
 /// The protocol's multicast group and port.
-const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
-const PORT: u16 = 53317;
+pub(crate) const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
+pub(crate) const PORT: u16 = 53317;
 const VERSION: &str = "2.1";
 /// How long a search listens for devices.
 pub const SEARCH: Duration = Duration::from_millis(2000);
@@ -63,6 +63,11 @@ impl Peer {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(alias: &str, address: IpAddr, port: u16, https: bool) -> Peer {
+        Peer { alias: alias.into(), address, port, https, model: None, fingerprint: String::new() }
+    }
+
     /// The name with what tells two devices of one name apart.
     pub fn label(&self) -> String {
         match &self.model {
@@ -84,13 +89,13 @@ impl Peer {
 }
 
 /// How this machine introduces itself.
-struct Sender {
-    alias: String,
-    fingerprint: String,
+pub(crate) struct Sender {
+    pub(crate) alias: String,
+    pub(crate) fingerprint: String,
 }
 
 impl Sender {
-    fn new() -> Sender {
+    pub(crate) fn new() -> Sender {
         let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
         let name = name.trim();
         let mut random = [0u8; 16];
@@ -102,7 +107,9 @@ impl Sender {
         }
     }
 
-    fn info(&self, port: u16) -> Value {
+    /// What devices are told: where this machine listens, and whether
+    /// over HTTPS.
+    pub(crate) fn info(&self, port: u16, https: bool) -> Value {
         json!({
             "alias": self.alias,
             "version": VERSION,
@@ -110,7 +117,7 @@ impl Sender {
             "deviceType": "desktop",
             "fingerprint": self.fingerprint,
             "port": port,
-            "protocol": "http",
+            "protocol": if https { "https" } else { "http" },
             "download": false,
         })
     }
@@ -142,7 +149,7 @@ impl Found {
 }
 
 /// This machine's addresses on its networks.
-fn addresses() -> Vec<Ipv4Addr> {
+pub(crate) fn addresses() -> Vec<Ipv4Addr> {
     let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
     let mut addresses: Vec<Ipv4Addr> = interfaces
         .iter()
@@ -160,7 +167,7 @@ fn addresses() -> Vec<Ipv4Addr> {
 /// A socket on the protocol's port, shared with a LocalSend that runs
 /// here, or on any port when that one cannot be had: answers on the group
 /// are then missed, and devices are heard through the listener only.
-fn group_socket(own: bool) -> Option<UdpSocket> {
+pub(crate) fn group_socket(own: bool) -> Option<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let shared = || {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
@@ -176,7 +183,7 @@ fn group_socket(own: bool) -> Option<UdpSocket> {
 }
 
 /// Says on every network that this machine looks for devices.
-fn announce(socket: &UdpSocket, message: &[u8], addresses: &[Ipv4Addr]) {
+pub(crate) fn announce(socket: &UdpSocket, message: &[u8], addresses: &[Ipv4Addr]) {
     let group = SocketAddrV4::new(GROUP, PORT);
     if addresses.is_empty() {
         let _ = socket.send_to(message, group);
@@ -210,10 +217,10 @@ fn discover_among(wait: Duration, own: bool) -> Vec<Peer> {
     if addresses.is_empty() {
         let _ = socket.join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED);
     }
-    let mut hello = sender.info(port);
+    let mut hello = sender.info(port, false);
     hello["announce"] = Value::Bool(true);
     let hello = hello.to_string();
-    let answer = sender.info(port).to_string();
+    let answer = sender.info(port, false).to_string();
     let started = Instant::now();
     let mut found = Found::default();
     let mut said = 0;
@@ -360,7 +367,7 @@ fn prepare_body(sender: &Sender, items: &[Item]) -> String {
             (item.key.clone(), file)
         })
         .collect();
-    json!({ "info": sender.info(PORT), "files": files }).to_string()
+    json!({ "info": sender.info(PORT, false), "files": files }).to_string()
 }
 
 /// The session and the token of each file the device takes.
@@ -586,7 +593,7 @@ mod tests {
         });
         let (stream, from) = listener.accept().unwrap();
         let sender = Sender { alias: "desk".into(), fingerprint: "mine".into() };
-        let body = registered(stream, &sender.info(port).to_string()).unwrap();
+        let body = registered(stream, &sender.info(port, false).to_string()).unwrap();
         let mut found = Found::default();
         found.add(&sender, &body, from.ip());
         assert_eq!(found.sorted()[0].alias, "Tablet");

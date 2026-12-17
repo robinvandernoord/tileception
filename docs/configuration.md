@@ -353,6 +353,7 @@ suggests them, and `make deps` offers them:
 | Removing a picture's background | [`rembg`](https://github.com/danielgatis/rembg), installed with `pip` |
 | Moving to the Trash | `libglib2.0-bin` |
 | Sending to a nearby device | `curl` |
+| Receiving from LocalSend | `openssl`, for its certificate |
 
 Formats also depend on how a helper was built: an FFmpeg without `libx264`
 cannot make MP4, and an ImageMagick without HEIC support cannot write HEIC.
@@ -396,11 +397,43 @@ that has [LocalSend](https://localsend.org/) open on the same network.
 Tileception looks for devices for two seconds, then a notification asks which
 one, with a button for each. The device asks its own user whether to accept;
 after that the files go over, and the notification's **Cancel** stops them. A
-folder is sent as the files in it. Tileception only sends: it does not show up
-as a receiver on other devices. A device with a PIN set makes Tileception's
+folder is sent as the files in it. A device with a PIN set makes Tileception's
 password prompt ask for it, and again when it was wrong. Devices are found by multicast, which guest networks and some
 VPNs block. As in LocalSend itself, the device's self-signed certificate is
 not checked, so use it on networks you trust.
+
+### Receiving from LocalSend
+
+Tileception takes files from LocalSend devices only while you ask it to:
+
+```sh
+tileception msg localsend-receive                  # into Downloads
+tileception msg localsend-receive /home/you/Inbox  # into this folder
+tileception msg localsend-stop
+```
+
+Bind the first one to a key to have it at hand; running it again stops it.
+While it listens, this machine is listed in LocalSend on nearby devices under
+its hostname, and a notification with a **Stop** button says so. Whatever a
+device sends is taken without asking and lands in the folder, a folder sent
+as a folder; a name that is taken gets a number, as in `photo 2.jpg`, and
+nothing is ever overwritten. A notification shows what arrived. Listening
+stops by itself after 10 minutes without a transfer.
+
+```toml
+[localsend]
+folder = "~/Inbox"   # where files go when the command names none
+idle_minutes = 30    # how long without a transfer before it stops
+```
+
+Because nothing is asked, anyone on the same network can send while it
+listens: start it when you expect something, on a network you trust. Names
+that devices give cannot leave the folder, and a leading dot is dropped, so
+no hidden file can be planted. Transfers are encrypted with a certificate
+made on first use by `openssl`, kept in `~/.local/state/tileception/localsend`,
+which is what devices check this machine by. It listens on port 53317, or on
+another when LocalSend itself is running here; a firewall has to let that
+port and multicast through.
 
 The same actions run without a drag through `tileception msg`, for scripts and
 file manager menus. Results are saved beside the originals:

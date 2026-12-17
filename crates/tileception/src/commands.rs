@@ -53,6 +53,11 @@ pub enum Command {
     /// Send the files a search for nearby devices was made for to one of
     /// the devices it found: the search's number and the device's place.
     FileSendTo(u64, usize),
+    /// Start receiving files from LocalSend devices into this folder (the
+    /// configured one when none is named), or stop when already receiving.
+    LocalSendReceive(Option<std::path::PathBuf>),
+    /// Stop receiving files from LocalSend devices.
+    LocalSendStop,
     /// Gives the newest popup with buttons the keyboard, or gives it back.
     AnswerNotification,
     /// A key pressed while a popup has the keyboard (not available as text).
@@ -273,6 +278,12 @@ Shell:
   file-action <family>:<key> <file>...  carry one out, such as convert:webp or tools:rotate_left
   file-actions              list the file actions that are running
   file-action-cancel <n>    stop a running file action
+  localsend-receive [folder]
+                            take files that devices with LocalSend send, into
+                            the folder (default: [localsend] folder, or
+                            Downloads); again to stop. Stops by itself
+                            after [localsend] idle_minutes without a transfer
+  localsend-stop            stop taking files from LocalSend devices
   file-send-to <n> <device> send the files of search <n> for nearby devices
                             to the device at that place in its list (from 0)
   pick-colour               pick a colour from the screen and copy it as hex
@@ -611,6 +622,12 @@ pub fn parse(line: &str) -> Result<Command, String> {
             let number = rest.parse().map_err(|_| format!("file-action-cancel needs a job number, not {rest:?}"))?;
             return Ok(Command::FileActionCancel(number));
         }
+        "localsend-receive" => {
+            let folder = rest.trim();
+            return Ok(Command::LocalSendReceive((!folder.is_empty()).then(|| folder.into())));
+        }
+        "localsend-stop" if rest.is_empty() => return Ok(Command::LocalSendStop),
+        "localsend-stop" => return Err(format!("localsend-stop takes no arguments, not {rest:?}")),
         "file-send-to" => {
             let usage = || format!("file-send-to needs a search number and a device number, not {rest:?}");
             let (asked, device) = rest.split_once(' ').ok_or_else(usage)?;
@@ -793,6 +810,8 @@ impl Tileception {
             Command::FileActions => return Ok(self.file_jobs_status()),
             Command::FileActionCancel(number) => self.cancel_file_job(number)?,
             Command::FileSendTo(asked, device) => self.send_files_to(asked, device)?,
+            Command::LocalSendReceive(folder) => return self.localsend_receive(folder),
+            Command::LocalSendStop => self.localsend_stop(),
             Command::AnswerNotification => self.answer_notification(),
             Command::NotificationKey(sym, mods) => self.notification_key(sym, mods),
             Command::ColourPickKey(sym, mods) => self.colour_pick_key(sym, mods),

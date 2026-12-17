@@ -32,6 +32,8 @@ pub struct ConfigFile {
     /// Plugins by ID, overriding their manifests.
     pub plugins: BTreeMap<String, crate::plugins::PluginConfig>,
     pub clipboard: crate::clipboard::ClipboardConfig,
+    /// Receiving files from LocalSend devices.
+    pub localsend: crate::local_receive::ReceiveConfig,
     pub theme: crate::theme::ThemeFile,
     pub keyboard: Keyboard,
     pub touchpad: crate::gestures::TouchpadConfig,

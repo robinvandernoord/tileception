@@ -43,6 +43,7 @@ use crate::{
     file_chooser::Pick,
     file_jobs::{self, Handle, Job, Outcome, Output, Recipe},
     launcher::Clip,
+    local_receive,
     local_send::{self, Peer},
 };
 
@@ -77,6 +78,18 @@ pub struct FileJobs {
     sends: HashMap<u64, Asked>,
     /// Where the files were let go of whose password is being asked for.
     asked_target: Option<Target>,
+    /// Files from LocalSend devices are being taken.
+    receiving: Option<Receiving>,
+}
+
+/// Listening for files from LocalSend devices (`local_receive.rs`).
+struct Receiving {
+    receiver: local_receive::Receiver,
+    folder: PathBuf,
+    idle_minutes: u32,
+    /// The notification that says so, with the button that stops it.
+    notification: Option<u32>,
+    events: smithay::reexports::calloop::RegistrationToken,
 }
 
 /// Files that wait for the device they go to.
@@ -113,6 +126,36 @@ fn subject(paths: &[PathBuf]) -> String {
     match paths {
         [one] => one.file_name().map_or_else(|| one.display().to_string(), |name| name.to_string_lossy().into_owned()),
         several => format!("{} items", several.len()),
+    }
+}
+
+/// A path from the config file, with `~` for the home folder.
+fn home_path(text: &str) -> PathBuf {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    match text.strip_prefix('~') {
+        Some("") => home,
+        Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(text),
+    }
+}
+
+/// The folder downloads go to: the one the desktop's settings name, or
+/// `Downloads` in the home folder.
+fn downloads_folder() -> PathBuf {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let settings = std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
+    let listed = std::fs::read_to_string(settings.join("user-dirs.dirs")).unwrap_or_default();
+    downloads_in(&listed, &home)
+}
+
+/// The downloads folder a `user-dirs.dirs` file names.
+fn downloads_in(listed: &str, home: &std::path::Path) -> PathBuf {
+    let named = listed.lines().find_map(|line| line.trim().strip_prefix("XDG_DOWNLOAD_DIR="));
+    let named = named.map(|value| value.trim().trim_matches('"'));
+    match named.map(|value| (value.strip_prefix("$HOME"), value)) {
+        Some((Some(rest), _)) if !rest.trim_matches('/').is_empty() => home.join(rest.trim_start_matches('/')),
+        Some((None, value)) if value.starts_with('/') => PathBuf::from(value),
+        _ => home.join("Downloads"),
     }
 }
 
@@ -300,6 +343,101 @@ impl Tileception {
             }
             // Without the staging folder there is still the original's.
             Err(_) => self.deliver_made(title, name, bytes, beside, None, preview),
+        }
+    }
+
+    /// Starts taking files that devices with LocalSend send, into `folder`
+    /// or the configured one; stops when already taking them.
+    pub(crate) fn localsend_receive(&mut self, folder: Option<PathBuf>) -> Result<String, String> {
+        if self.file_jobs.receiving.is_some() {
+            self.localsend_stop();
+            return Ok("stopping".into());
+        }
+        let config = self.config.file.localsend.clone();
+        let folder = folder.or_else(|| config.folder.as_deref().map(home_path)).unwrap_or_else(downloads_folder);
+        if !folder.is_absolute() {
+            return Err(format!("{} is not a full path", folder.display()));
+        }
+        let identity = local_receive::Identity::load_or_make(&local_receive::identity_folder())?;
+        let (sender, events) = channel::channel::<local_receive::Event>();
+        let events = self
+            .loop_handle
+            .insert_source(events, |event, _, state| {
+                if let channel::Event::Msg(event) = event {
+                    state.localsend_event(event);
+                }
+            })
+            .map_err(|error| format!("cannot hear from the receiver: {error}"))?;
+        let idle_minutes = config.idle_minutes.max(1);
+        let idle = Duration::from_secs(u64::from(idle_minutes) * 60);
+        let sender = std::sync::Mutex::new(sender);
+        let report = move |event| {
+            if let Ok(sender) = sender.lock() {
+                let _ = sender.send(event);
+            }
+        };
+        let receiver = match local_receive::start(folder.clone(), idle, &identity, None, report) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.loop_handle.remove(events);
+                return Err(error);
+            }
+        };
+        let said = format!("receiving into {}", folder.display());
+        self.file_jobs.receiving = Some(Receiving { receiver, folder, idle_minutes, notification: None, events });
+        Ok(said)
+    }
+
+    /// Stops taking files from LocalSend devices.
+    pub(crate) fn localsend_stop(&mut self) {
+        if let Some(receiving) = &self.file_jobs.receiving {
+            receiving.receiver.stop();
+        }
+    }
+
+    fn localsend_event(&mut self, event: local_receive::Event) {
+        use local_receive::Event;
+        match event {
+            Event::Listening { alias, port } => {
+                tracing::info!("localsend: listening as {alias} on port {port}");
+                let Some(receiving) = &self.file_jobs.receiving else { return };
+                let body = format!(
+                    "This machine is listed as {alias} in LocalSend on other devices. What they send goes to {}. \
+                     Stops after {} minutes without a transfer.",
+                    receiving.folder.display(),
+                    receiving.idle_minutes
+                );
+                let buttons = vec![("Stop", Some(Command::LocalSendStop))];
+                let notification = self.notify_locally_with("Receiving from LocalSend", &body, Urgency::Low, buttons);
+                if let Some(receiving) = &mut self.file_jobs.receiving {
+                    receiving.notification = Some(notification);
+                }
+            }
+            Event::Offered { from, count } => tracing::info!("localsend: {from} sends {count} file(s)"),
+            Event::Received { from, files, complete } => {
+                let Some(first) = files.first() else { return };
+                let what = match files.len() {
+                    1 => first.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
+                    count => format!("{count} files"),
+                };
+                let summary = if complete {
+                    format!("{what} from {from}")
+                } else {
+                    format!("{what} from {from}; the rest did not arrive")
+                };
+                self.notify_saved(&summary, first, None);
+            }
+            Event::Stopped(ended) => {
+                let Some(receiving) = self.file_jobs.receiving.take() else { return };
+                self.loop_handle.remove(receiving.events);
+                if let Some(notification) = receiving.notification {
+                    self.close_local_notification(notification);
+                }
+                match ended {
+                    Ok(()) => self.notify_locally("No longer receiving from LocalSend", "", Urgency::Low),
+                    Err(error) => self.notify_locally("Receiving from LocalSend stopped", &error, Urgency::Normal),
+                };
+            }
         }
     }
 
@@ -630,6 +768,17 @@ fn staged(path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn received_files_go_to_the_downloads_folder_the_desktop_names() {
+        let home = std::path::Path::new("/home/me");
+        assert_eq!(downloads_in("", home), home.join("Downloads"));
+        let listed = "XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Inbox\"\n";
+        assert_eq!(downloads_in(listed, home), home.join("Inbox"));
+        assert_eq!(downloads_in("XDG_DOWNLOAD_DIR=\"/data/in\"", home), PathBuf::from("/data/in"));
+        // Set to the home folder itself means there is none.
+        assert_eq!(downloads_in("XDG_DOWNLOAD_DIR=\"$HOME/\"", home), home.join("Downloads"));
+    }
 
     #[test]
     fn notifications_name_what_is_worked_on() {

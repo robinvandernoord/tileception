@@ -79,6 +79,15 @@ autostart = []
 # Keeps only the latest copy in memory; no history or middle-click selection.
 persist = false
 
+[localsend]
+# `tileception msg localsend-receive` lists this machine in LocalSend on
+# nearby devices and takes what they send, without asking, until it is
+# stopped or nothing came for a while. Where the files go when the command
+# names no folder; unset, the Downloads folder.
+# folder = "~/Downloads"
+# Minutes without a transfer after which receiving stops by itself.
+# idle_minutes = 10
+
 [theme]
 # Tide: flat graphite with a teal to blue accent. Colours are #rrggbb or
 # #rrggbbaa.
