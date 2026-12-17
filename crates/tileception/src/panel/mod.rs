@@ -34,6 +34,8 @@ use crate::{
 };
 
 const ROW: f64 = 40.0;
+/// A card's image, in place of its icon.
+const CARD_IMAGE: f64 = 32.0;
 const SLIDER: f64 = 28.0;
 const HEADING: f64 = 24.0;
 const HEADER: f64 = 32.0;
@@ -141,6 +143,40 @@ pub struct Panel {
     pub(crate) chip_order: Option<Vec<String>>,
     /// A chip held down, perhaps being dragged elsewhere in the bar.
     pub(crate) chip_drag: Option<ChipDrag>,
+    /// Scrolling over level bars not yet worth a whole step.
+    wheel: f64,
+    /// The level the wheel last moved, until the plugin's block says so.
+    wheeled: Option<Wheeled>,
+}
+
+/// A level bar moved by the wheel: its value is shown, and stepped from,
+/// until the plugin's block has caught up.
+#[derive(Clone)]
+struct Wheeled {
+    key: BlockKey,
+    row: String,
+    level: usize,
+    value: u32,
+    sent: Instant,
+}
+
+/// How long a wheeled level shows its own value before the block's again.
+const WHEELED_FOR: f64 = 1.0;
+/// How far a wheel step moves a level bar with numbers.
+const LEVEL_STEP: u32 = 5;
+
+/// A level's value after `steps` wheel steps, positive downwards: by
+/// [`LEVEL_STEP`], or to the next word for a level with `steps` words.
+fn level_stepped(level: &Level, from: u32, steps: i32) -> u32 {
+    let words = level.steps.len() as i64;
+    if words == 0 {
+        let moved = i64::from(from) - i64::from(steps) * i64::from(LEVEL_STEP);
+        return moved.clamp(0, 100) as u32;
+    }
+    // The first value that reads as the word that many words along.
+    let word = (i64::from(from.min(100)) * words / 100).min(words - 1);
+    let chosen = (word - i64::from(steps)).clamp(0, words - 1);
+    ((chosen * 100 + words - 1) / words) as u32
 }
 
 /// A bar chip held: a click when let go where it was, else a drag that
@@ -620,6 +656,43 @@ impl Tileception {
         true
     }
 
+    /// The wheel over a plugin's level bar in `layout` steps it, as over
+    /// the sound sliders. Returns whether it was over one.
+    pub(crate) fn panel_level_scroll(
+        &mut self,
+        layout: &PanelLayout,
+        point: Point,
+        amount: f64,
+        discrete: bool,
+    ) -> bool {
+        let Some((key, level)) = layout.blocks.iter().find_map(|laid| {
+            let level = laid.levels.iter().find(|level| {
+                let left = level.track.x - 112.0;
+                Rect::new(left, level.track.y, level.label.right() - left, level.track.h).contains(point)
+            })?;
+            Some((laid.key.clone(), level))
+        }) else {
+            return false;
+        };
+        let steps = crate::controls::wheel_steps(&mut self.panel.wheel, amount, discrete);
+        if steps == 0 {
+            return true;
+        }
+        let value = level_stepped(&level.level, level.value, steps);
+        if value != level.value {
+            self.panel.wheeled = Some(Wheeled {
+                key: key.clone(),
+                row: level.row.clone(),
+                level: level.index,
+                value,
+                sent: Instant::now(),
+            });
+            self.panel_send_level(&key, &level.row, level.index, value);
+            self.schedule_render();
+        }
+        true
+    }
+
     /// The layout holding a block: the panel's, or its chip's popover.
     fn blocks_laid(&self, key: &BlockKey) -> PanelLayout {
         if key.popover() {
@@ -898,8 +971,18 @@ impl Tileception {
                 *cursor += height;
                 if selected {
                     for (index, level) in row.levels.iter().enumerate() {
-                        let value = match &self.panel.drag {
-                            Some(drag) if drag.key == *key && drag.row == row.key && drag.level == index => drag.value,
+                        let value = match (&self.panel.drag, &self.panel.wheeled) {
+                            (Some(drag), _) if drag.key == *key && drag.row == row.key && drag.level == index => {
+                                drag.value
+                            }
+                            (_, Some(wheeled))
+                                if wheeled.key == *key
+                                    && wheeled.row == row.key
+                                    && wheeled.level == index
+                                    && wheeled.sent.elapsed().as_secs_f64() < WHEELED_FOR =>
+                            {
+                                wheeled.value
+                            }
                             _ => level.value,
                         };
                         laid.levels.push(LevelLayout {
@@ -1875,7 +1958,13 @@ impl Tileception {
             .shape(laid.rect, Shape { border_width: 1.0, border: theme.border, ..Shape::filled(fill, theme.radius) });
         let main = Rect::new(laid.rect.x, laid.title.y - 4.0, laid.rect.w, CARD - 16.0);
         let (_, colour) = tint(theme, card.tint);
-        painter.glyph(icon(card.icon.as_deref()), Rect::new(main.x + 6.0, main.y, 28.0, main.h), 20, colour);
+        let picture = card.image.as_deref().and_then(|src| self.card_picture(src));
+        if let Some((buffer, size)) = picture {
+            let room = Rect::new(main.x + 2.0, main.y + (main.h - CARD_IMAGE) / 2.0, CARD_IMAGE, CARD_IMAGE);
+            painter.image_scaled(&buffer, size, crate::dashboard::fit(size, room));
+        } else {
+            painter.glyph(icon(card.icon.as_deref()), Rect::new(main.x + 6.0, main.y, 28.0, main.h), 20, colour);
+        }
         if !card.value.is_empty() {
             painter.text(
                 &card.value,
@@ -2272,6 +2361,29 @@ pub(crate) fn draw_switch(painter: &mut Painter, track: Rect, lit: bool, pending
 #[allow(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wheel_steps_level_bars_as_it_steps_sliders() {
+        let mut scrolled = 0.0;
+        // A notch is a step, upwards raising the level.
+        assert_eq!(crate::controls::wheel_steps(&mut scrolled, -1.0, true), -1);
+        // A touchpad adds up to a step every 24 pixels.
+        assert_eq!(crate::controls::wheel_steps(&mut scrolled, 20.0, false), 0);
+        assert_eq!(crate::controls::wheel_steps(&mut scrolled, 30.0, false), 2);
+        assert!((scrolled - 2.0).abs() < 1e-9);
+
+        let plain = Level { value: 40, ..Level::default() };
+        assert_eq!(level_stepped(&plain, 40, -1), 45);
+        assert_eq!(level_stepped(&plain, 40, 3), 25);
+        assert_eq!(level_stepped(&plain, 98, -2), 100);
+        assert_eq!(level_stepped(&plain, 3, 1), 0);
+        let words = Level { steps: vec!["Warm".into(), "Neutral".into(), "Cool".into()], ..Level::default() };
+        // One notch is the next word.
+        assert_eq!(words.label(level_stepped(&words, 0, -1)), "Neutral");
+        assert_eq!(words.label(level_stepped(&words, 50, -1)), "Cool");
+        assert_eq!(words.label(level_stepped(&words, 100, 1)), "Neutral");
+        assert_eq!(level_stepped(&words, 100, -1), 67);
+    }
 
     #[test]
     fn hidden_secrets_show_one_dot_per_character() {

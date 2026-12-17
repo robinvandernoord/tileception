@@ -1701,6 +1701,10 @@ impl Tileception {
     }
 
     fn plugins_changed(&mut self, changed: Changed) {
+        if changed.panels || changed.cards || changed.bar {
+            // Cards may show pictures, decoded off this thread.
+            self.picture_ping();
+        }
         if changed.routes {
             self.launcher_routes_changed();
         }
