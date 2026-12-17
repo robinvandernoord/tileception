@@ -270,6 +270,8 @@ pub enum Recipe {
     PdfCompress(&'static str),
     /// qpdf's `--rotate`: `+90`, `-90` or `+180`.
     PdfRotate(&'static str),
+    /// A copy with some of the pages, or in another order.
+    PdfPages(Pages),
     /// A text layer over a scanned PDF.
     PdfSearchable,
     /// A copy that needs this password to open.
@@ -287,6 +289,58 @@ pub enum Recipe {
     MoveTo(PathBuf),
     /// The files themselves to a nearby device (`local_send.rs`).
     Send(crate::local_send::Peer, Option<Secret>),
+}
+
+/// Which pages a PDF copy keeps, and in what order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pages {
+    DropFirst,
+    DropLast,
+    Reverse,
+    Odd,
+    Even,
+    /// qpdf's page ranges, as `Pages::order` has checked them.
+    Order(String),
+}
+
+impl Pages {
+    /// An order the caller wrote, such as `3,1,2` or `z-1`: only what a
+    /// qpdf page range may hold, and nothing a qpdf option could be.
+    pub fn order(text: &str) -> Result<Pages, String> {
+        let bad = || format!("{text:?} is not a page order; write pages like 3,1,2 or 5-8,z (z is the last page)");
+        for group in text.split(',') {
+            let numbers = group.strip_suffix(":odd").or_else(|| group.strip_suffix(":even")).unwrap_or(group);
+            let starts =
+                numbers.chars().next().is_some_and(|first| first.is_ascii_digit() || first == 'z' || first == 'r');
+            if !starts || !numbers.chars().all(|letter| letter.is_ascii_digit() || matches!(letter, 'z' | 'r' | '-')) {
+                return Err(bad());
+            }
+        }
+        Ok(Pages::Order(text.to_string()))
+    }
+
+    /// The range to give qpdf for a PDF of this many pages, or why nothing
+    /// would be left of it.
+    pub fn range(&self, count: u32) -> Result<String, &'static str> {
+        const LONELY: &str = "has only one page, so nothing would be left";
+        match self {
+            Pages::DropFirst if count < 2 => Err(LONELY),
+            Pages::DropFirst => Ok("2-z".into()),
+            Pages::DropLast if count < 2 => Err(LONELY),
+            Pages::DropLast => Ok("1-r2".into()),
+            Pages::Reverse if count < 2 => Err("has only one page, so there is no order to reverse"),
+            Pages::Reverse => Ok("z-1".into()),
+            Pages::Odd => Ok("1-z:odd".into()),
+            Pages::Even if count < 2 => Err("has only one page, so it has no even pages"),
+            Pages::Even => Ok("1-z:even".into()),
+            Pages::Order(range) => Ok(range.clone()),
+        }
+    }
+}
+
+/// qpdf's arguments to copy these pages of `input` into `out`.
+fn pages_arguments(input: &Path, out: &Path, range: &str) -> Vec<OsString> {
+    vec![input.into(), "--pages".into(), ".".into(), range.into(), "--".into(), out.into()]
 }
 
 /// A password on its way to a helper. It is never printed.
@@ -383,9 +437,11 @@ impl Recipe {
             Recipe::PdfMerge => Some("Needs poppler-utils or qpdf".into()),
             Recipe::PdfSplit if caps.has("pdfseparate") || caps.has("qpdf") => None,
             Recipe::PdfSplit => Some("Needs poppler-utils or qpdf".into()),
-            Recipe::PdfCompress("lossless") | Recipe::PdfRotate(_) | Recipe::PdfProtect(_) | Recipe::PdfUnlock(_) => {
-                need("qpdf", "qpdf")
-            }
+            Recipe::PdfCompress("lossless")
+            | Recipe::PdfRotate(_)
+            | Recipe::PdfPages(_)
+            | Recipe::PdfProtect(_)
+            | Recipe::PdfUnlock(_) => need("qpdf", "qpdf"),
             Recipe::PdfCompress(_) => need("gs", "Ghostscript"),
             Recipe::PdfSearchable => need("ocrmypdf", "OCRmyPDF"),
             Recipe::Strip => inputs.iter().find_map(|input| match Media::from_path(input) {
@@ -486,6 +542,12 @@ pub enum Step {
         into: PathBuf,
         delimiter: u8,
         json: bool,
+    },
+    /// A PDF's pages by qpdf, once it is known how many it has.
+    PdfPages {
+        input: PathBuf,
+        out: PathBuf,
+        pages: Pages,
     },
     /// qpdf's arguments in a file only this user can read, so the password
     /// is in no command line; run as `qpdf @file`.
@@ -819,6 +881,7 @@ fn one(recipe: &Recipe, input: &Path, out: &Path, scratch: &Path, caps: &Caps) -
             let rotate = format!("--rotate={angle}");
             vec![run_on("qpdf", &[&rotate], &[input, out])]
         }
+        Recipe::PdfPages(pages) => vec![Step::PdfPages { input: input.into(), out: out.into(), pages: pages.clone() }],
         Recipe::PdfSearchable => vec![run_on("ocrmypdf", &["--skip-text"], &[input, out])],
         Recipe::PdfProtect(password) | Recipe::PdfUnlock(password) => {
             let arguments = scratch.join("qpdf-arguments");
@@ -1150,6 +1213,15 @@ fn take(step: &Step, log: &Path, handle: &Handle) -> Result<(), String> {
             let rows = parse_table(&text, *delimiter);
             std::fs::write(into, if *json { table_json(&rows) } else { table_markdown(&rows) }).map_err(failed)
         }
+        Step::PdfPages { input, out, pages } => {
+            let name = display_name(input);
+            let range = pages.range(page_count(input)?).map_err(|why| format!("{name} {why}"))?;
+            run_program("qpdf", &pages_arguments(input, out, &range), None, None, log, handle)?;
+            if page_count(out)? == 0 {
+                return Err(format!("{range} leaves no pages of {name}"));
+            }
+            Ok(())
+        }
         Step::QpdfArguments { into, password, protect, input, out } => {
             use std::os::unix::fs::OpenOptionsExt;
             let (input, out) = (input.to_string_lossy(), out.to_string_lossy());
@@ -1181,6 +1253,24 @@ fn take(step: &Step, log: &Path, handle: &Handle) -> Result<(), String> {
         Step::Run { program, args, dir, stdout } => {
             run_program(program, args, dir.as_deref(), stdout.as_deref(), log, handle)
         }
+    }
+}
+
+/// How many pages qpdf finds in a PDF.
+fn page_count(pdf: &Path) -> Result<u32, String> {
+    let counted = Command::new("qpdf")
+        .arg("--show-npages")
+        .arg(pdf)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("cannot run qpdf: {error}"))?;
+    let said = String::from_utf8_lossy(&counted.stdout);
+    match said.trim().parse() {
+        Ok(count) if counted.status.success() => Ok(count),
+        _ => Err(match last_line(&String::from_utf8_lossy(&counted.stderr)).as_str() {
+            "" => format!("qpdf cannot count the pages of {}", display_name(pdf)),
+            line => format!("qpdf: {line}"),
+        }),
     }
 }
 
@@ -1549,6 +1639,48 @@ mod tests {
         assert!(parsed[1]["note"].is_null());
     }
 
+    #[test]
+    fn page_presets_pick_ranges_and_refuse_to_leave_nothing() {
+        assert_eq!(Pages::DropFirst.range(3), Ok("2-z".into()));
+        assert_eq!(Pages::DropLast.range(2), Ok("1-r2".into()));
+        assert_eq!(Pages::Reverse.range(2), Ok("z-1".into()));
+        assert_eq!(Pages::Odd.range(1), Ok("1-z:odd".into()));
+        assert_eq!(Pages::Even.range(2), Ok("1-z:even".into()));
+        for pages in [Pages::DropFirst, Pages::DropLast, Pages::Reverse, Pages::Even] {
+            assert!(pages.range(1).unwrap_err().contains("only one page"), "{pages:?}");
+        }
+        let args = pages_arguments(Path::new("/d/a.pdf"), Path::new("/s/out.pdf"), "3,1");
+        assert_eq!(args, ["/d/a.pdf", "--pages", ".", "3,1", "--", "/s/out.pdf"].map(OsString::from));
+        let planned = plan(
+            &job(Recipe::PdfPages(Pages::Odd), Naming::Copy("odd", None), &["/d/a.pdf"]),
+            Path::new("/s"),
+            &Caps::everything(),
+        )
+        .unwrap();
+        assert!(
+            planned.steps.iter().any(|step| matches!(step, Step::PdfPages { pages: Pages::Odd, .. })),
+            "{planned:?}"
+        );
+        let missing = Recipe::PdfPages(Pages::Odd).missing(
+            &[PathBuf::from("/d/a.pdf")],
+            Naming::Copy("odd", None),
+            &Caps::nothing(),
+        );
+        assert_eq!(missing.as_deref(), Some("Needs qpdf"));
+    }
+
+    #[test]
+    fn page_orders_hold_only_what_a_range_may() {
+        for good in ["3,1,2", "1-z", "z-1", "r2,1", "1-z:odd", "2-5:even,1", "12"] {
+            assert_eq!(Pages::order(good), Ok(Pages::Order(good.into())), "{good}");
+        }
+        for bad in
+            ["", ",", "1,,2", "-1", "--pages", "1-2:odds", "1;2", "x3", "1 2", "a", "../x", ":odd", "1:odd:odd", "1\n2"]
+        {
+            assert!(Pages::order(bad).is_err(), "{bad:?}");
+        }
+    }
+
     /// Runs real helpers on small files they make themselves. Each part is
     /// skipped where its helper is not installed.
     #[test]
@@ -1607,6 +1739,80 @@ mod tests {
                 let asks = Command::new("qpdf").arg("--requires-password").arg(&open[0]).status().unwrap();
                 assert_eq!(asks.code(), Some(2), "the copy still asks for a password");
                 assert_eq!(format!("{:?}", Recipe::PdfProtect(secret())), "PdfProtect(Secret)");
+            }
+            if caps.has("qpdf") {
+                // Pages told apart by their width: 120, 140, 160, 180.
+                let tall = |width: u32| {
+                    let one = sources.join(format!("page-{width}.pdf"));
+                    let mut text = String::from("%PDF-1.4\n");
+                    let objects = [
+                        "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+                        "<</Type/Pages/Kids[3 0 R]/Count 1>>".to_string(),
+                        format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 {width} 200]>>"),
+                    ];
+                    let mut offsets = Vec::new();
+                    for (number, object) in objects.iter().enumerate() {
+                        offsets.push(text.len());
+                        text.push_str(&format!("{} 0 obj\n{object}\nendobj\n", number + 1));
+                    }
+                    let table = text.len();
+                    text.push_str("xref\n0 4\n0000000000 65535 f \n");
+                    for offset in offsets {
+                        text.push_str(&format!("{offset:010} 00000 n \n"));
+                    }
+                    text.push_str(&format!("trailer\n<</Size 4/Root 1 0 R>>\nstartxref\n{table}\n%%EOF\n"));
+                    std::fs::write(&one, text).unwrap();
+                    one
+                };
+                let widths = |pdf: &Path| -> Vec<u32> {
+                    let shown = Command::new("qpdf").arg("--json=2").arg(pdf).output().unwrap();
+                    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+                    let pages = shown["pages"].as_array().unwrap();
+                    let size = |page: &serde_json::Value| {
+                        let object = page["object"].as_str().unwrap().to_string();
+                        shown["qpdf"][1][&format!("obj:{object}")]["value"]["/MediaBox"][2].as_u64().unwrap() as u32
+                    };
+                    pages.iter().map(size).collect()
+                };
+                let single: Vec<_> = [120, 140, 160, 180].map(tall).into();
+                let four = sources.join("four.pdf");
+                let mut gather = Command::new("qpdf");
+                gather.arg("--empty").arg("--pages").args(&single).arg("--").arg(&four);
+                assert!(gather.status().unwrap().success());
+                assert_eq!(widths(&four), [120, 140, 160, 180]);
+                let mut kept = |pages: Pages, word: &'static str, from: &Path| {
+                    widths(&finish(Recipe::PdfPages(pages), Naming::Copy(word, None), &[from])[0])
+                };
+                assert_eq!(kept(Pages::DropFirst, "a", &four), [140, 160, 180]);
+                assert_eq!(kept(Pages::DropLast, "b", &four), [120, 140, 160]);
+                assert_eq!(kept(Pages::Reverse, "c", &four), [180, 160, 140, 120]);
+                assert_eq!(kept(Pages::Odd, "d", &four), [120, 160]);
+                assert_eq!(kept(Pages::Even, "e", &four), [140, 180]);
+                assert_eq!(kept(Pages::order("3,1,1,z").unwrap(), "f", &four), [160, 120, 120, 180]);
+                // Nothing would be left: a clear reason, and no copy.
+                let lone = &single[0];
+                let mut tries = 0;
+                let mut fail = |recipe: Recipe, inputs: &[&Path]| {
+                    tries += 1;
+                    let inputs = inputs.iter().map(|input| input.to_path_buf()).collect();
+                    let job = Job {
+                        action: "test:test".into(),
+                        recipe,
+                        naming: Naming::Copy("g", None),
+                        inputs,
+                        label: "Test".into(),
+                    };
+                    match carry_out(&job, &root.join(format!("failed-{tries}")), &Handle::default()) {
+                        Outcome::Failed(why) => why,
+                        other => panic!("expected a failure, got {other:?}"),
+                    }
+                };
+                for pages in [Pages::DropFirst, Pages::DropLast, Pages::Even] {
+                    let ends = fail(Recipe::PdfPages(pages), &[lone]);
+                    assert!(ends.contains("page-120.pdf has only one page"), "{ends}");
+                }
+                assert!(fail(Recipe::PdfPages(Pages::order("9").unwrap()), &[&four]).contains("out of range"));
+                assert!(!sources.join("page-120 g.pdf").exists());
             }
             if caps.has("pdfunite") || caps.has("qpdf") {
                 let merged = finish(Recipe::PdfMerge, Naming::Copy("merged", None), &[&pdf[0], &pdf[0]]);

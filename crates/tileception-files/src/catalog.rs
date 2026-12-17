@@ -17,7 +17,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::jobs::{Caps, Job, Naming, Recipe, extension};
+use crate::jobs::{Caps, Job, Naming, Pages, Recipe, extension};
 
 /// The three groups of actions, in the order the wheel goes through them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -856,6 +856,7 @@ fn tools(selection: &Selection) -> Vec<Spec> {
         Some(Kind::Pdf) => {
             let compress = |setting: &'static str| How::Make(Recipe::PdfCompress(setting));
             let rotate = |angle: &'static str| How::Make(Recipe::PdfRotate(angle));
+            let pages = |which| How::Make(Recipe::PdfPages(which));
             vec![
                 tool(
                     "compress",
@@ -893,7 +894,39 @@ fn tools(selection: &Selection) -> Vec<Spec> {
                     2,
                 ),
                 tool("split", "Split into pages", "Split", icon::SPLIT, Folder("pages"), How::Make(Recipe::PdfSplit)),
-                tool("organize", "Organize pages", "Pages", icon::SPLIT, Copy("organized", None), editor()),
+                tool(
+                    "drop_first",
+                    "Remove the first page",
+                    "No first page",
+                    icon::SPLIT,
+                    Copy("without first page", None),
+                    pages(Pages::DropFirst),
+                ),
+                tool(
+                    "drop_last",
+                    "Remove the last page",
+                    "No last page",
+                    icon::SPLIT,
+                    Copy("without last page", None),
+                    pages(Pages::DropLast),
+                ),
+                tool(
+                    "reverse",
+                    "Reverse the page order",
+                    "Reverse",
+                    icon::SPLIT,
+                    Copy("reversed", None),
+                    pages(Pages::Reverse),
+                ),
+                tool("odd", "Keep odd pages", "Odd pages", icon::SPLIT, Copy("odd pages", None), pages(Pages::Odd)),
+                tool(
+                    "even",
+                    "Keep even pages",
+                    "Even pages",
+                    icon::SPLIT,
+                    Copy("even pages", None),
+                    pages(Pages::Even),
+                ),
                 tool(
                     "rotate_right",
                     "Rotate pages right",
