@@ -38,6 +38,7 @@ crates/
   tileception-acp/     # ACP Registry, agent installs and the ACP client
   tileception-handoff/ # handoff protocol: discovery, handshake, wire format
   tileception-updates/ # pending APT updates, kernels, release checks, apt history
+  tileception-plugin/  # the plugin formats and an MCP server over stdio, shared with plugins
 resources/             # session launcher, login screen entry, power menu, portal config
 packaging/             # Debian packaging
 website/               # tileception.space and the /install script

@@ -18,8 +18,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Notifier, Plugin, tool};
 use crate::plugins::LAUNCHER;
+use tileception_plugin::serve::{Notifier, Plugin, tool};
 
 /// The longest timer: a day.
 const LONGEST: u64 = 24 * 60 * 60;

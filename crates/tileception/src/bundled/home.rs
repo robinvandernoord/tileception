@@ -27,7 +27,6 @@ use tileception_home::{
 
 mod page;
 
-use super::{Notifier, Plugin, tool};
 use crate::{
     home::{HomeCommand, Wanted},
     panel::block::{
@@ -37,6 +36,7 @@ use crate::{
     plugins::{ActionKind, BAR, DOCTOR, LOCK, PANEL},
     ui::ago,
 };
+use tileception_plugin::serve::{Notifier, Plugin, tool};
 
 /// How often the device file is checked for changes.
 const WATCH: Duration = Duration::from_secs(2);
