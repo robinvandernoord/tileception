@@ -1,25 +1,29 @@
 //! Sending files to a nearby device that runs LocalSend, over the local
-//! network: finding the devices and the requests of an upload. Tileception
-//! only sends; it is not listed as a receiver on other devices.
+//! network: finding the devices and the requests of an upload
+//! (`local_receive.rs` is the receiving side).
 //!
 //! This follows version 2 of the LocalSend protocol. Devices are found by
 //! announcing on its multicast group; they answer with a request to a
-//! small listener opened for the search, or on the group. The upload is
-//! carried by `curl`, as a step of a file job (`file_jobs.rs`), so it is
-//! cancelled like any other. Receivers use certificates they signed
-//! themselves, which is why `curl` is told not to check them: as in
-//! LocalSend itself, the network is trusted to be the one the device is on.
+//! small listener opened for the search, or on the group. Files go
+//! straight to the device over HTTPS, in a step of a file job, so they
+//! are cancelled like any other. Devices sign their own certificates, so
+//! none is checked against an authority: as in LocalSend itself, what is
+//! checked is that the device shows the certificate whose fingerprint it
+//! announced, and this machine shows its own, which current LocalSend
+//! asks every sender for.
 
 use std::{
     collections::HashMap,
-    ffi::OsString,
-    io::{Read, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
+
+use crate::local_receive::Identity;
 
 /// The protocol's multicast group and port.
 pub(crate) const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
@@ -68,6 +72,12 @@ impl Peer {
         Peer { alias: alias.into(), address, port, https, model: None, fingerprint: String::new() }
     }
 
+    /// The same device, announcing this fingerprint.
+    #[cfg(test)]
+    pub(crate) fn announcing(self, fingerprint: &str) -> Peer {
+        Peer { fingerprint: fingerprint.into(), ..self }
+    }
+
     /// The name with what tells two devices of one name apart.
     pub fn label(&self) -> String {
         match &self.model {
@@ -76,15 +86,6 @@ impl Peer {
             }
             _ => self.alias.clone(),
         }
-    }
-
-    fn api(&self, route: &str) -> String {
-        let scheme = if self.https { "https" } else { "http" };
-        let host = match self.address {
-            IpAddr::V4(address) => address.to_string(),
-            IpAddr::V6(address) => format!("[{address}]"),
-        };
-        format!("{scheme}://{host}:{}/api/localsend/v2/{route}", self.port)
     }
 }
 
@@ -404,152 +405,312 @@ fn in_query(value: &str) -> String {
     out
 }
 
-/// What every request to a device has: quiet, no certificate checked
-/// (devices sign their own), the address taken as written, the answer's
-/// code printed, and no proxy, which has no business between two devices
-/// on one network.
-const CURL: [&str; 9] = ["-sS", "-k", "-g", "--noproxy", "*", "--connect-timeout", "6", "-w", "%{http_code}"];
+/// How long a device gets to take a connection, and to take or give each
+/// piece of a request after that.
+const CONNECT: Duration = Duration::from_secs(6);
+const PATIENCE: Duration = Duration::from_secs(60);
+/// How often a send that waits for the device's user looks whether it was
+/// stopped.
+const LOOK: Duration = Duration::from_millis(250);
+/// The pieces a file is sent in, and the largest answer read from a device.
+const PIECE: usize = 256 * 1024;
+const ANSWER_LIMIT: u64 = 1024 * 1024;
 
-/// Runs `curl` with these arguments, what it prints going to the file.
-pub type Curl<'a> = dyn FnMut(Vec<OsString>, &Path) -> Result<(), String> + 'a;
-
-fn answer_code(file: &Path) -> Result<u32, String> {
-    let said = std::fs::read_to_string(file).unwrap_or_default();
-    said.trim().parse().map_err(|_| "the device did not answer".to_string())
+/// Takes the certificate a device shows, which it signed itself, but only
+/// the one it announced when it announced one: over HTTPS a device's
+/// fingerprint is the SHA-256 of its certificate.
+#[derive(Debug)]
+struct Announced {
+    fingerprint: Option<String>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
-/// `curl`'s arguments for a request whose answer's code is printed. No
-/// certificate is checked: devices sign their own.
-fn request(address: String, shown: &[OsString], rest: &[&std::ffi::OsStr]) -> Vec<OsString> {
-    let mut args: Vec<OsString> = CURL.map(OsString::from).to_vec();
-    args.extend(shown.iter().cloned());
-    args.extend(rest.iter().map(|argument| argument.to_os_string()));
-    args.push(address.into());
-    args
+impl rustls::client::danger::ServerCertVerifier for Announced {
+    fn verify_server_cert(
+        &self,
+        shown: &rustls::pki_types::CertificateDer<'_>,
+        _between: &[rustls::pki_types::CertificateDer<'_>],
+        _name: &rustls::pki_types::ServerName<'_>,
+        _stapled: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        match &self.fingerprint {
+            Some(announced) if !announced.eq_ignore_ascii_case(&crate::local_receive::fingerprint_of(shown)) => {
+                Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure))
+            }
+            _ => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        shown: &rustls::pki_types::CertificateDer<'_>,
+        signed: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, shown, signed, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        shown: &rustls::pki_types::CertificateDer<'_>,
+        signed: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, shown, signed, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
 }
 
-/// The certificate this machine shows a device it sends to, which current
-/// LocalSend asks every sender for, and the fingerprint that names it: the
-/// one this machine is also received on (`local_receive.rs`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Shown {
-    pub certificate: PathBuf,
-    pub key: PathBuf,
-    pub fingerprint: String,
+/// A device's fingerprint when it is one of a certificate: 64 hex digits.
+/// Over plain HTTP it is any random word.
+fn of_certificate(fingerprint: &str) -> Option<String> {
+    let hex = fingerprint.len() == 64 && fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit());
+    hex.then(|| fingerprint.to_string())
+}
+
+/// A connection to a device, plain or over TLS.
+pub(crate) enum Link {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Link {
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Link::Plain(stream) => stream,
+            Link::Tls(stream) => &stream.sock,
+        }
+    }
+}
+
+impl Read for Link {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Link::Plain(stream) => stream.read(buf),
+            Link::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for Link {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Link::Plain(stream) => stream.write(buf),
+            Link::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Link::Plain(stream) => stream.flush(),
+            Link::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+/// How long the answer to a request may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// As long as the device's user takes, unless the send is stopped.
+    ForUser,
+    Within(Duration),
+}
+
+/// How requests reach one device.
+pub(crate) struct Device<'a> {
+    peer: &'a Peer,
+    tls: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl<'a> Device<'a> {
+    /// `identity` is the certificate this machine shows: current LocalSend
+    /// takes files only from a sender that shows one.
+    pub(crate) fn new(peer: &'a Peer, identity: Option<&Identity>) -> Result<Device<'a>, String> {
+        if !peer.https {
+            return Ok(Device { peer, tls: None });
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let announced = Announced { fingerprint: of_certificate(&peer.fingerprint), provider: provider.clone() };
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| error.to_string())?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(announced));
+        let mut config = match identity {
+            Some(identity) => {
+                let (certificate, key) = identity.shown();
+                builder
+                    .with_client_auth_cert(vec![certificate], key)
+                    .map_err(|error| format!("this machine's certificate cannot be used: {error}"))?
+            }
+            None => builder.with_no_client_auth(),
+        };
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Device { peer, tls: Some(Arc::new(config)) })
+    }
+
+    /// What a broken connection is reported as.
+    fn lost(&self, error: std::io::Error) -> String {
+        let inner = error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>());
+        let refused = rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure);
+        if inner == Some(&refused) {
+            format!("{} shows another certificate than the one it announced, so nothing was sent", self.peer.alias)
+        } else {
+            format!("the connection to {} broke: {error}", self.peer.alias)
+        }
+    }
+
+    /// A connection straight to the device, with its TLS handshake done.
+    /// The device is on this network, so no proxy the environment names
+    /// comes between.
+    pub(crate) fn connect(&self) -> Result<Link, String> {
+        let unreachable = |error: std::io::Error| format!("{} cannot be reached: {error}", self.peer.alias);
+        let mut stream = TcpStream::connect_timeout(&SocketAddr::new(self.peer.address, self.peer.port), CONNECT)
+            .map_err(unreachable)?;
+        stream.set_read_timeout(Some(PATIENCE)).map_err(unreachable)?;
+        stream.set_write_timeout(Some(PATIENCE)).map_err(unreachable)?;
+        let _ = stream.set_nodelay(true);
+        let Some(tls) = &self.tls else { return Ok(Link::Plain(stream)) };
+        let name = rustls::pki_types::ServerName::IpAddress(self.peer.address.into());
+        let mut connection = rustls::ClientConnection::new(tls.clone(), name).map_err(|error| error.to_string())?;
+        while connection.is_handshaking() {
+            connection.complete_io(&mut stream).map_err(|error| self.lost(error))?;
+        }
+        Ok(Link::Tls(Box::new(rustls::StreamOwned::new(connection, stream))))
+    }
+
+    /// One request, on a connection of its own. `body` is what to send and
+    /// `length` how much of it; `stopped` is asked between its pieces, and
+    /// while the device's user is waited for. The answer's code and what
+    /// came with it.
+    pub(crate) fn post(
+        &self,
+        route: &str,
+        kind: &str,
+        body: &mut dyn Read,
+        length: u64,
+        wait: Wait,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<(u32, Vec<u8>), String> {
+        if stopped() {
+            return Err("stopped".into());
+        }
+        let mut link = self.connect()?;
+        let host = match self.peer.address {
+            IpAddr::V4(address) => address.to_string(),
+            IpAddr::V6(address) => format!("[{address}]"),
+        };
+        let head = format!(
+            "POST /api/localsend/v2/{route} HTTP/1.1\r\nHost: {host}:{}\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n",
+            self.peer.port
+        );
+        link.write_all(head.as_bytes()).map_err(|error| self.lost(error))?;
+        // In pieces, so a large file is not held in memory and a stop is
+        // heard between them.
+        let mut piece = vec![0u8; usize::try_from(length).unwrap_or(PIECE).min(PIECE)];
+        let mut left = length;
+        while left > 0 {
+            if stopped() {
+                return Err("stopped".into());
+            }
+            let wanted = piece.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            let read = body.read(&mut piece[..wanted]).map_err(|error| error.to_string())?;
+            if read == 0 {
+                return Err("a file became shorter while it was sent".into());
+            }
+            link.write_all(&piece[..read]).map_err(|error| self.lost(error))?;
+            left -= read as u64;
+        }
+        link.flush().map_err(|error| self.lost(error))?;
+        let mut answer = BufReader::new(link);
+        match wait {
+            Wait::Within(patience) => answer.get_ref().socket().set_read_timeout(Some(patience)),
+            Wait::ForUser => answer.get_ref().socket().set_read_timeout(Some(LOOK)),
+        }
+        .map_err(|error| self.lost(error))?;
+        if wait == Wait::ForUser {
+            // No time limit: the device waits for its user to say yes.
+            loop {
+                match answer.fill_buf() {
+                    Ok(_) => break,
+                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        if stopped() {
+                            return Err("stopped".into());
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(error) => return Err(self.lost(error)),
+                }
+            }
+            answer.get_ref().socket().set_read_timeout(Some(PATIENCE)).map_err(|error| self.lost(error))?;
+        }
+        crate::local_receive::read_answer(&mut answer, ANSWER_LIMIT).map_err(|error| self.lost(error))
+    }
 }
 
 /// Sends what was dragged to a device, which first asks its user. The
 /// number of files it took: it may take only some, or have them all.
+/// `identity` is the certificate this machine shows, and `stopped` is asked
+/// along the way whether to go on.
 pub fn send(
     peer: &Peer,
     pin: Option<&str>,
-    shown: Option<&Shown>,
+    identity: Option<&Identity>,
     inputs: &[PathBuf],
-    scratch: &Path,
-    curl: &mut Curl<'_>,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<usize, String> {
-    let mut sender = Sender::new();
-    let mut certificate: Vec<OsString> = Vec::new();
-    if let Some(shown) = shown.filter(|_| peer.https) {
-        // The device holds the name this machine gives itself against the
-        // certificate it shows.
-        sender.fingerprint = shown.fingerprint.clone();
-        certificate = vec!["--cert".into(), shown.certificate.clone().into(), "--key".into(), shown.key.clone().into()];
-    }
     let items = items(inputs)?;
     if items.is_empty() {
         return Err("there are no files in it to send".into());
     }
-    let asked = scratch.join("send-request.json");
-    let answer = scratch.join("send-answer.json");
-    let code = scratch.join("send-code.txt");
-    std::fs::write(&asked, prepare_body(&sender, &items)).map_err(|error| error.to_string())?;
-    let mut body = OsString::from("@");
-    body.push(&asked);
-    // The address goes to curl in a file only this user reads: with a PIN
-    // in it, it is not for the list of running programs.
-    let address = match pin {
-        Some(pin) => format!("{}?pin={}", peer.api("prepare-upload"), in_query(pin)),
-        None => peer.api("prepare-upload"),
-    };
-    let settings = scratch.join("send-address.txt");
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&settings)
-            .map_err(|error| error.to_string())?;
-        file.write_all(format!("url = \"{address}\"\n").as_bytes()).map_err(|error| error.to_string())?;
+    let mut sender = Sender::new();
+    if let Some(identity) = identity.filter(|_| peer.https) {
+        // The device holds the name this machine gives itself against the
+        // certificate it shows.
+        sender.fingerprint = identity.fingerprint.clone();
     }
-    // No time limit: the device waits for its user to say yes.
-    let mut prepare: Vec<OsString> = CURL.map(OsString::from).to_vec();
-    prepare.extend(certificate.iter().cloned());
-    prepare.extend(["-H", "Content-Type: application/json", "--data-binary"].map(OsString::from));
-    prepare.push(body);
-    prepare.extend([OsString::from("-o"), answer.clone().into_os_string(), OsString::from("-K")]);
-    prepare.push(settings.clone().into_os_string());
-    let asked_device = curl(prepare, &code);
-    let _ = std::fs::remove_file(&settings);
-    asked_device?;
-    match answer_code(&code)? {
+    let device = Device::new(peer, identity)?;
+    let asked = prepare_body(&sender, &items);
+    // Inside TLS, the PIN can go in the address.
+    let route = match pin {
+        Some(pin) => format!("prepare-upload?pin={}", in_query(pin)),
+        None => "prepare-upload".to_string(),
+    };
+    let length = asked.len() as u64;
+    let (code, answer) =
+        device.post(&route, "application/json", &mut asked.as_bytes(), length, Wait::ForUser, stopped)?;
+    match code {
         200 => {}
         204 => return Ok(0),
         other => return Err(refusal(other, &peer.alias)),
     }
-    let (session, tokens) = accepted(&std::fs::read_to_string(&answer).unwrap_or_default())?;
+    let (session, tokens) = accepted(&String::from_utf8_lossy(&answer))?;
     if tokens.is_empty() {
         return Err(format!("{} took none of the files", peer.alias));
     }
     let mut sent = 0;
     for item in &items {
         let Some(token) = tokens.get(&item.key) else { continue };
-        let address = format!(
-            "{}?sessionId={}&fileId={}&token={}",
-            peer.api("upload"),
-            in_query(&session),
-            in_query(&item.key),
-            in_query(token)
-        );
-        // -T sends the file as it is read, whatever its size.
-        let upload = request(
-            address,
-            &certificate,
-            &[
-                "-o".as_ref(),
-                "/dev/null".as_ref(),
-                "-X".as_ref(),
-                "POST".as_ref(),
-                "-H".as_ref(),
-                "Content-Type: application/octet-stream".as_ref(),
-                "-H".as_ref(),
-                "Expect:".as_ref(),
-                "-T".as_ref(),
-                item.path.as_os_str(),
-            ],
-        );
-        let outcome = curl(upload, &code).and_then(|()| match answer_code(&code)? {
-            200 => Ok(()),
-            other => Err(format!("{} stopped at {} ({other})", peer.alias, item.name)),
-        });
+        let route =
+            format!("upload?sessionId={}&fileId={}&token={}", in_query(&session), in_query(&item.key), in_query(token));
+        let outcome = std::fs::File::open(&item.path)
+            .map_err(|error| format!("{}: {error}", item.path.display()))
+            .and_then(|mut file| {
+                let kind = "application/octet-stream";
+                device.post(&route, kind, &mut file, item.size, Wait::Within(PATIENCE), stopped)
+            })
+            .and_then(|(code, _)| match code {
+                200 => Ok(()),
+                other => Err(format!("{} stopped at {} ({other})", peer.alias, item.name)),
+            });
         if let Err(error) = outcome {
             // Tell the device, which otherwise keeps waiting.
-            let address = format!("{}?sessionId={}", peer.api("cancel"), in_query(&session));
-            let cancel = request(
-                address,
-                &certificate,
-                &[
-                    "-o".as_ref(),
-                    "/dev/null".as_ref(),
-                    "--max-time".as_ref(),
-                    "3".as_ref(),
-                    "-X".as_ref(),
-                    "POST".as_ref(),
-                ],
-            );
-            let _ = curl(cancel, &code);
+            let route = format!("cancel?sessionId={}", in_query(&session));
+            let _ = device.post(&route, "application/json", &mut std::io::empty(), 0, Wait::Within(CONNECT), &|| false);
             return Err(error);
         }
         sent += 1;
@@ -560,9 +721,9 @@ pub fn send(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
-    use std::{
-        process::{Command, Stdio},
-        sync::{Arc, Mutex},
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
     };
 
     use super::*;
@@ -585,8 +746,8 @@ mod tests {
         let peers = found.sorted();
         assert_eq!(peers.iter().map(Peer::label).collect::<Vec<_>>(), ["Apple", "Nice Orange (Pixel 8)"]);
         assert!(!peers[0].https);
-        assert_eq!(peers[0].api("upload"), "http://127.0.0.1:8080/api/localsend/v2/upload");
-        assert_eq!(peers[1].api("cancel"), "https://192.168.1.20:53317/api/localsend/v2/cancel");
+        assert_eq!((peers[0].address, peers[0].port), (local(), 8080));
+        assert!(peers[1].https);
     }
 
     #[test]
@@ -699,12 +860,20 @@ mod tests {
                 let mut stream = stream.unwrap();
                 let mut request = Vec::new();
                 let mut chunk = [0u8; 4096];
-                let (head, mut body) = loop {
-                    let length = stream.read(&mut chunk).unwrap();
+                let Some((head, mut body)) = (loop {
+                    let length = stream.read(&mut chunk).unwrap_or(0);
+                    if length == 0 {
+                        break None;
+                    }
                     request.extend_from_slice(&chunk[..length]);
                     if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                        break (String::from_utf8_lossy(&request[..end]).into_owned(), request[end + 4..].to_vec());
+                        break Some((
+                            String::from_utf8_lossy(&request[..end]).into_owned(),
+                            request[end + 4..].to_vec(),
+                        ));
                     }
+                }) else {
+                    continue;
                 };
                 let length: usize = head
                     .lines()
@@ -713,8 +882,14 @@ mod tests {
                     })
                     .unwrap_or(0);
                 while body.len() < length {
-                    let read = stream.read(&mut chunk).unwrap();
-                    body.extend_from_slice(&chunk[..read]);
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => body.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                // A request the sender broke off is not taken.
+                if body.len() < length {
+                    continue;
                 }
                 let first = head.lines().next().unwrap().to_string();
                 // One that answers 401 wants the PIN 4821.
@@ -738,31 +913,17 @@ mod tests {
                 let code = if first.contains("/prepare-upload") { answers } else { 200 };
                 let reply =
                     format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
-                stream.write_all(reply.as_bytes()).unwrap();
+                let _ = stream.write_all(reply.as_bytes());
             }
         });
         port
     }
 
-    fn real_curl(args: Vec<OsString>, printed: &Path) -> Result<(), String> {
-        let out = std::fs::File::create(printed).unwrap();
-        let status = Command::new("curl").args(args).stdin(Stdio::null()).stdout(out).status().unwrap();
-        if status.success() { Ok(()) } else { Err(format!("curl failed: {status}")) }
-    }
-
-    fn has_curl() -> bool {
-        Command::new("curl").arg("--version").stdout(Stdio::null()).status().is_ok_and(|status| status.success())
-    }
-
     #[test]
     fn files_reach_a_receiver_that_takes_them() {
-        if !has_curl() {
-            return;
-        }
         let folder = std::env::temp_dir().join(format!("tileception-send-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(folder.join("tmp")).unwrap();
-        // A name curl would read as a pattern, were it allowed to.
+        std::fs::create_dir_all(&folder).unwrap();
         let odd = folder.join("report [final] {v2}.txt");
         std::fs::write(&odd, b"the report").unwrap();
         let big = folder.join("big.bin");
@@ -779,7 +940,7 @@ mod tests {
             model: None,
             fingerprint: String::new(),
         };
-        let sent = send(&peer, None, None, &[odd, big, skipped], &folder.join("tmp"), &mut real_curl).unwrap();
+        let sent = send(&peer, None, None, &[odd, big, skipped], &|| false).unwrap();
         assert_eq!(sent, 2);
         let taken = taken.lock().unwrap();
         assert_eq!(taken.len(), 2);
@@ -795,13 +956,9 @@ mod tests {
 
     #[test]
     fn a_receiver_with_a_pin_takes_files_sent_with_it() {
-        if !has_curl() {
-            return;
-        }
         let folder = std::env::temp_dir().join(format!("tileception-send-pin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
-        let scratch = folder.join("tmp");
-        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("a.txt");
         std::fs::write(&file, b"a").unwrap();
         let taken = Taken::default();
@@ -815,23 +972,18 @@ mod tests {
             fingerprint: String::new(),
         };
         let files = [file];
-        assert_eq!(send(&peer, None, None, &files, &scratch, &mut real_curl).unwrap_err(), PIN_ASKED);
-        assert_eq!(send(&peer, Some("0000"), None, &files, &scratch, &mut real_curl).unwrap_err(), PIN_ASKED);
-        assert_eq!(send(&peer, Some("4821"), None, &files, &scratch, &mut real_curl), Ok(1));
+        assert_eq!(send(&peer, None, None, &files, &|| false).unwrap_err(), PIN_ASKED);
+        assert_eq!(send(&peer, Some("0000"), None, &files, &|| false).unwrap_err(), PIN_ASKED);
+        assert_eq!(send(&peer, Some("4821"), None, &files, &|| false), Ok(1));
         assert_eq!(taken.lock().unwrap().len(), 1);
-        // The address with the PIN in it is not left behind.
-        assert!(!scratch.join("send-address.txt").exists());
         let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
     fn a_receiver_that_declines_is_named() {
-        if !has_curl() {
-            return;
-        }
         let folder = std::env::temp_dir().join(format!("tileception-send-no-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(folder.join("tmp")).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("a.txt");
         std::fs::write(&file, b"a").unwrap();
         let port = receiver(Arc::default(), 403);
@@ -843,8 +995,40 @@ mod tests {
             model: None,
             fingerprint: String::new(),
         };
-        let refused = send(&peer, None, None, &[file], &folder.join("tmp"), &mut real_curl).unwrap_err();
+        let refused = send(&peer, None, None, &[file], &|| false).unwrap_err();
         assert_eq!(refused, "Phone declined");
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_send_that_is_stopped_goes_no_further_and_tells_the_device() {
+        let folder = std::env::temp_dir().join(format!("tileception-send-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a.bin");
+        std::fs::write(&file, vec![1u8; 3 * PIECE]).unwrap();
+        let taken = Taken::default();
+        let port = receiver(taken.clone(), 200);
+        let peer = Peer::for_test("Phone", local(), port, false);
+        // Asked before the request that asks the device and its one piece,
+        // before the upload, and before each of its pieces: it stops
+        // after the first.
+        let asked = AtomicUsize::new(0);
+        let stopped = || asked.fetch_add(1, Ordering::SeqCst) >= 4;
+        assert_eq!(send(&peer, None, None, &[file], &stopped).unwrap_err(), "stopped");
+        // Only the cancel came whole.
+        let taken = taken.lock().unwrap();
+        assert_eq!(taken.len(), 1);
+        assert!(taken[0].0.contains("/cancel?sessionId=session%201 "), "{}", taken[0].0);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn only_a_certificate_fingerprint_holds_a_device_to_its_certificate() {
+        let hash = "a1".repeat(32);
+        assert_eq!(of_certificate(&hash), Some(hash));
+        assert_eq!(of_certificate("3f9c2e1d7b"), None);
+        assert_eq!(of_certificate(&"g".repeat(64)), None);
+        assert_eq!(of_certificate(""), None);
     }
 }

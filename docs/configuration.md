@@ -352,8 +352,7 @@ changes nothing and drops nothing. On Debian, Ubuntu and Mint the
 | Archives | `zip`, `unzip`, `tar`, `p7zip-full` for RAR and 7z |
 | Removing a picture's background | [`rembg`](https://github.com/danielgatis/rembg), installed with `pip` |
 | Moving to the Trash | `libglib2.0-bin` |
-| Sending to a nearby device | `curl` |
-| Receiving from LocalSend | `openssl`, for its certificate |
+| Sending to and receiving from LocalSend | `openssl`, for this machine's certificate |
 
 Formats also depend on how a helper was built: an FFmpeg without `libx264`
 cannot make MP4, and an ImageMagick without HEIC support cannot write HEIC.
@@ -399,8 +398,12 @@ one, with a button for each. The device asks its own user whether to accept;
 after that the files go over, and the notification's **Cancel** stops them. A
 folder is sent as the files in it. A device with a PIN set makes Tileception's
 password prompt ask for it, and again when it was wrong. Devices are found by multicast, which guest networks and some
-VPNs block. As in LocalSend itself, the device's self-signed certificate is
-not checked, so use it on networks you trust.
+VPNs block. The files go straight to the device over HTTPS, past any proxy
+set for the desktop. As in LocalSend itself, the device signs its own
+certificate, and Tileception sends only to a device that shows the
+certificate whose fingerprint it announced. This machine shows its own
+certificate too, which current LocalSend asks every sender for; without
+`openssl` there is none, and only older LocalSend versions take the files.
 
 ### Receiving from LocalSend
 

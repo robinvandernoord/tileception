@@ -29,7 +29,7 @@ use std::{
 const CAPS_AGE: Duration = Duration::from_secs(20);
 
 /// The helper programs looked for in `PATH`.
-const TOOLS: [&str; 27] = [
+const TOOLS: [&str; 26] = [
     "ffmpeg",
     "magick",
     "convert",
@@ -56,7 +56,6 @@ const TOOLS: [&str; 27] = [
     "xz",
     "7z",
     "gio",
-    "curl",
 ];
 
 /// What this machine can run.
@@ -399,7 +398,7 @@ impl Recipe {
             Recipe::Join | Recipe::Segments(_) => need("ffmpeg", "FFmpeg"),
             Recipe::Trash => need("gio", "gio (libglib2.0-bin)"),
             Recipe::MoveTo(_) => None,
-            Recipe::Send(..) => need("curl", "curl"),
+            Recipe::Send(..) => None,
         }
     }
 }
@@ -508,7 +507,6 @@ pub enum Step {
         /// The PIN the device asks for, once it has asked.
         pin: Option<Secret>,
         inputs: Vec<PathBuf>,
-        scratch: PathBuf,
     },
 }
 
@@ -624,12 +622,7 @@ pub fn plan(job: &Job, stage: &Path, caps: &Caps) -> Result<Plan, String> {
         }
         Recipe::Trash => plan.steps.push(run_on("gio", &["trash", "--"], &inputs)),
         Recipe::Send(peer, pin) => {
-            plan.steps.push(Step::Send {
-                peer: peer.clone(),
-                pin: pin.clone(),
-                inputs: job.inputs.clone(),
-                scratch: scratch.clone(),
-            });
+            plan.steps.push(Step::Send { peer: peer.clone(), pin: pin.clone(), inputs: job.inputs.clone() });
         }
         Recipe::MoveTo(folder) => {
             let mut taken = HashSet::new();
@@ -1178,15 +1171,12 @@ fn take(step: &Step, log: &Path, handle: &Handle) -> Result<(), String> {
             }
             std::fs::write(into, list).map_err(failed)
         }
-        Step::Send { peer, pin, inputs, scratch } => {
-            let mut curl =
-                |args: Vec<OsString>, printed: &Path| run_program("curl", &args, None, Some(printed), log, handle);
+        Step::Send { peer, pin, inputs } => {
             let pin = pin.as_ref().map(|pin| pin.0.as_str());
             // Without openssl there is no certificate to show: devices
             // with an older LocalSend take the files all the same.
             let identity = crate::local_receive::Identity::load_or_make(&crate::local_receive::identity_folder()).ok();
-            let shown = identity.as_ref().map(crate::local_receive::Identity::shown);
-            crate::local_send::send(peer, pin, shown.as_ref(), inputs, scratch, &mut curl).map(|_| ())
+            crate::local_send::send(peer, pin, identity.as_ref(), inputs, &|| handle.cancelled()).map(|_| ())
         }
         Step::Run { program, args, dir, stdout } => {
             run_program(program, args, dir.as_deref(), stdout.as_deref(), log, handle)
