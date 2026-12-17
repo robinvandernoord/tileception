@@ -367,7 +367,7 @@ battery and the sound, light and media commands work.
 ";
 
 /// `<plugin id> <tool> [json object]`, as `plugin` takes it.
-fn tool_call(rest: &str) -> Result<(String, String, serde_json::Value), String> {
+pub(crate) fn tool_call(rest: &str) -> Result<(String, String, serde_json::Value), String> {
     let mut parts = rest.trim().splitn(3, char::is_whitespace);
     let plugin = parts.next().filter(|plugin| !plugin.is_empty()).ok_or("plugin needs a plugin id and a tool")?;
     let tool = parts.next().ok_or("plugin needs a tool after the plugin id")?;

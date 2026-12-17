@@ -1245,23 +1245,83 @@ fn describe_key(key: &str) -> String {
     key.into()
 }
 
+/// What the running plugins say about themselves, for labelling the
+/// commands that reach them: their names and their tools' descriptions.
+pub(crate) trait PluginLabels {
+    /// The plugin's name, when it is running.
+    fn plugin_name(&self, plugin: &str) -> Option<String>;
+    /// What a plugin's tool does, from its `tools/list` entry.
+    fn tool_description(&self, plugin: &str, tool: &str) -> Option<String>;
+}
+
+/// No plugins: their commands are labelled by their words.
+impl PluginLabels for () {
+    fn plugin_name(&self, _plugin: &str) -> Option<String> {
+        None
+    }
+
+    fn tool_description(&self, _plugin: &str, _tool: &str) -> Option<String> {
+        None
+    }
+}
+
+impl PluginLabels for crate::plugins::Host {
+    fn plugin_name(&self, plugin: &str) -> Option<String> {
+        self.display_name(plugin)
+    }
+
+    fn tool_description(&self, plugin: &str, tool: &str) -> Option<String> {
+        crate::plugins::Host::tool_description(self, plugin, tool).map(String::from)
+    }
+}
+
 /// What a binding's command or commands do, in a few words.
-pub(super) fn describe_action(value: &Value) -> String {
+pub(super) fn describe_action(value: &Value, plugins: &dyn PluginLabels) -> String {
     match value {
-        Value::String(command) => describe_command(command),
+        Value::String(command) => describe_command(command, plugins),
         Value::Array(commands) => {
-            let parts: Vec<_> = commands.iter().filter_map(Value::as_str).map(describe_command).collect();
+            let parts: Vec<_> =
+                commands.iter().filter_map(Value::as_str).map(|command| describe_command(command, plugins)).collect();
             if parts.is_empty() { "No action".into() } else { parts.join(", then ") }
         }
         _ => "No action".into(),
     }
 }
 
-fn describe_command(command: &str) -> String {
+/// `plugin <id> <tool> [json]` as its tool says what it does, with the
+/// values it is given: "Switch a device on or off (Desk lamp)".
+fn describe_tool_call(rest: &str, plugins: &dyn PluginLabels) -> Option<String> {
+    let (plugin, tool, arguments) = crate::commands::tool_call(rest).ok()?;
+    let description = plugins.tool_description(&plugin, &tool)?;
+    let description = description.trim().trim_end_matches('.');
+    let mut description = description.lines().next().unwrap_or(description).to_string();
+    let values: Vec<String> = arguments
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, value)| match value {
+            serde_json::Value::String(text) if !text.is_empty() => Some(text.clone()),
+            serde_json::Value::Number(number) => Some(number.to_string()),
+            serde_json::Value::Bool(flag) => Some(if *flag { "on" } else { "off" }.into()),
+            _ => None,
+        })
+        .collect();
+    if !values.is_empty() {
+        description = format!("{description} ({})", values.join(", "));
+    }
+    Some(description)
+}
+
+fn describe_command(command: &str, plugins: &dyn PluginLabels) -> String {
     let command = command.trim();
     let (name, rest) =
         command.split_once(char::is_whitespace).map_or((command, ""), |(name, rest)| (name, rest.trim()));
     let first = rest.split_whitespace().next().unwrap_or("");
+    if name == "plugin"
+        && let Some(described) = describe_tool_call(rest, plugins)
+    {
+        return described;
+    }
     let text = match (name, first) {
         ("", _) => "No action",
         ("none", _) => "Disabled",
@@ -1343,9 +1403,13 @@ fn describe_command(command: &str) -> String {
         ("media", "next") => "Next track",
         ("media", "previous") => "Previous track",
         ("media", "stop") => "Stop playback",
-        ("home", _) => "Smart home",
         ("colour-scheme" | "color-scheme", _) => "Colour scheme",
         _ => {
+            // A plugin's own command, such as `bluetooth status`: its name,
+            // then what it is told.
+            if let Some(plugin) = plugins.plugin_name(name) {
+                return if rest.is_empty() { plugin } else { format!("{plugin}: {rest}") };
+            }
             let mut text = command.replace('-', " ");
             if let Some(first) = text.get_mut(0..1) {
                 first.make_ascii_uppercase();
@@ -1360,6 +1424,43 @@ fn describe_command(command: &str) -> String {
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
     use super::*;
+
+    /// Plugins as the shortcuts editor sees them: timers and a lamp plugin.
+    struct Running;
+
+    impl PluginLabels for Running {
+        fn plugin_name(&self, plugin: &str) -> Option<String> {
+            match plugin {
+                "home" => Some("Lamps".into()),
+                "timers" => Some("Timers".into()),
+                _ => None,
+            }
+        }
+
+        fn tool_description(&self, plugin: &str, tool: &str) -> Option<String> {
+            match (plugin, tool) {
+                ("home", "toggle") => Some("Switch a device on or off.".into()),
+                ("timers", "start") => Some("Start a timer\nwith more said here".into()),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_commands_are_labelled_by_their_tools() {
+        let label = |command: &str| describe_action(&Value::String(command.into()), &Running);
+        assert_eq!(label(r#"plugin home toggle {"device": "Desk lamp"}"#), "Switch a device on or off (Desk lamp)");
+        assert_eq!(label(r#"plugin timers start {"minutes": 10, "loud": true}"#), "Start a timer (on, 10)");
+        assert_eq!(label("plugin timers start"), "Start a timer");
+        // A plugin's own command word names the plugin, as `home` did.
+        assert_eq!(label("home toggle Desk lamp"), "Lamps: toggle Desk lamp");
+        assert_eq!(label("home"), "Lamps");
+        // Without the plugin running, the words say it.
+        assert_eq!(describe_action(&Value::String("home toggle Desk lamp".into()), &()), "Home toggle Desk lamp");
+        assert_eq!(describe_action(&Value::String("plugin home toggle".into()), &()), "Plugin home toggle");
+        // Tileception's own commands keep their labels.
+        assert_eq!(label("lock"), "Lock the screen");
+    }
 
     fn displays(source: &str) -> Screen {
         let field = FIELDS.iter().position(|field| field.key == "outputs").unwrap();

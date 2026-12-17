@@ -1141,6 +1141,26 @@ impl Host {
             .collect()
     }
 
+    /// A running plugin's name as people see it: its Settings page's
+    /// title, else its launcher source's name, else its id.
+    pub fn display_name(&self, plugin: &str) -> Option<String> {
+        let Some(Ok(described)) = self.infos.get(plugin) else { return None };
+        let page = self.pages.get(plugin).map(|page| page.title.trim()).filter(|title| !title.is_empty());
+        let source = described.launcher.as_ref().map(|info| info.name.trim()).filter(|name| !name.is_empty());
+        Some(page.or(source).unwrap_or(plugin).to_string())
+    }
+
+    /// What a plugin's tool says it does, from its `tools/list` entry.
+    pub fn tool_description(&self, plugin: &str, tool: &str) -> Option<&str> {
+        let Some(Ok(described)) = self.infos.get(plugin) else { return None };
+        described
+            .tools
+            .iter()
+            .find(|entry| entry["name"] == tool)
+            .and_then(|entry| entry["description"].as_str())
+            .filter(|description| !description.trim().is_empty())
+    }
+
     /// Puts the plugins with blocks in this order, keeping the others'
     /// places, and saves it.
     pub fn arrange_panels(&mut self, shown: &[&str]) {

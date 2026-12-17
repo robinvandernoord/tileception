@@ -1,6 +1,14 @@
 use super::*;
 
 impl Tileception {
+    /// What the running plugins say about themselves, for labels.
+    fn plugin_labels(&self) -> &dyn model::PluginLabels {
+        match &self.plugins {
+            Some(host) => host,
+            None => &(),
+        }
+    }
+
     pub(super) fn section_layout(&self) -> Layout {
         // A screen covers the page area next to the sidebar exactly, so it
         // reads as a page opened from Settings rather than a window over it.
@@ -298,7 +306,7 @@ impl Tileception {
                             Style::new(12., theme.text).weight(500),
                         );
                         painter.text(
-                            &model::describe_action(&row.value),
+                            &model::describe_action(&row.value, self.plugin_labels()),
                             Rect::new(rect.x + 10., rect.y + 25., rect.w - 20., 20.),
                             Style::new(10., theme.muted),
                         );
@@ -506,7 +514,10 @@ impl Tileception {
                                     if value.is_empty() {
                                         "Choose...".into()
                                     } else if screen.kind == Kind::Shortcuts {
-                                        model::describe_action(&toml::Value::String(value.clone()))
+                                        model::describe_action(
+                                            &toml::Value::String(value.clone()),
+                                            self.plugin_labels(),
+                                        )
                                     } else {
                                         value.clone()
                                     }
