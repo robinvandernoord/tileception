@@ -93,6 +93,8 @@ pub enum Command {
     PowerMenuKey(u32),
     /// A key pressed in the feedback confirmation.
     FeedbackKey(u32, crate::config::Mods),
+    /// A key pressed in the range selector of a file action.
+    RangePickKey(u32, crate::config::Mods),
     /// Process launcher input after Smithay releases its keyboard lock.
     LauncherKey(u32, crate::config::Mods),
     Settings,
@@ -861,6 +863,7 @@ impl Tileception {
             Command::GameMode(command) => return self.game_mode_command(command),
             Command::Feedback(title) => self.send_feedback(&title),
             Command::FeedbackKey(sym, mods) => self.feedback_key(sym, mods),
+            Command::RangePickKey(sym, mods) => self.range_pick_key(sym, mods),
             Command::DuckKey(sym, mods) => self.duck_key(sym, mods),
             Command::Network(command) => return self.network_command(command),
             Command::NetworkKey(sym, mods) => self.network_key(sym, mods),

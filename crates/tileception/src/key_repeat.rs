@@ -32,6 +32,7 @@ impl Repeat {
                 | Command::NetworkKey(sym, mods)
                 | Command::DoctorKey(sym, mods)
                 | Command::FeedbackKey(sym, mods)
+                | Command::RangePickKey(sym, mods)
                 | Command::UpdatesKey(sym, mods)
                 | Command::SettingsKey(sym, mods) => edits(*sym, *mods),
                 Command::PowerMenuKey(sym) => edits(*sym, Mods::default()),
@@ -130,6 +131,7 @@ impl Tileception {
                     Command::DoctorKey(..) => self.doctor_has_keys(),
                     Command::PowerMenuKey(_) => self.power_menu.is_some(),
                     Command::FeedbackKey(sym, mods) => self.feedback_key_repeats(*sym, *mods),
+                    Command::RangePickKey(sym, mods) => self.range_pick_key_repeats(*sym, *mods),
                     Command::ColourPickKey(..) => self.colour_pick.is_some(),
                     Command::ShotKey(..) => self.shot.is_some(),
                     Command::NotificationKey(..) => self.notifications.answering.is_some(),

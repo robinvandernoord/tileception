@@ -3,8 +3,10 @@
 //!
 //! ```text
 //! tileception-files list <file>...
-//! tileception-files run <action> [--to <folder>] [--password-stdin] [--order <pages>] [--region <area>]... <file>...
+//! tileception-files run <action> [--to <folder>] [--password-stdin] [--order <pages>] [--region <area>]...
+//!                        [--start <time> --end <time>] <file>...
 //! tileception-files frame <video> <out.png> [--at <seconds>]
+//! tileception-files probe [--preview <png>] <file>
 //! tileception-files devices [--json]
 //! tileception-files send --to <device> [--pin-stdin] <file>...
 //! tileception-files receive [--folder <folder>] [--idle-minutes <n>] [--json]
@@ -27,6 +29,7 @@ use tileception_files::{
     jobs::{self, Caps, Handle, Job, Outcome, Secret},
     local_receive::{self, Event, Identity},
     local_send::{self, Peer},
+    media,
     request::Request,
     video_region::{self, Region},
 };
@@ -54,6 +57,14 @@ tileception-files: conversions, tools and file actions, and LocalSend
                             JSON; its pixels are those --region counts in
       --at <seconds>        where to take it (default: a tenth in, at most
                             five seconds)
+      --start <time>        where the part tools:trim keeps, or that
+      --end <time>          tools:bleep and tools:silence cover, starts and
+                            ends: 90, 1:30, 1:02:03.5 or 1m30s
+  probe <file>              how long a video or recording plays, and
+                            whether it has a picture and sound, as JSON
+      --preview <png>       also write a strip of frames, or the sound's
+                            waveform, there
+      --size <w>x<h>        how big the preview is (default: 960x72)
   devices [--json]          nearby devices that have LocalSend open
       --this-machine        also a LocalSend that runs on this machine
   send --to <device> <file>...
@@ -81,6 +92,7 @@ fn main() -> ExitCode {
         "run" => run(arguments),
         "job" => job(),
         "frame" => frame(arguments),
+        "probe" => probe(arguments),
         "devices" => devices(&arguments),
         "send" => send(arguments),
         "receive" => receive(arguments),
@@ -177,6 +189,14 @@ fn run(mut arguments: Vec<String>) -> Result<(), String> {
     while let Some(area) = option(&mut arguments, "--region")? {
         areas.push(Region::parse(&area)?);
     }
+    let time = |text: Option<String>, name: &str| -> Result<Option<u64>, String> {
+        text.map(|text| {
+            media::parse_time(&text).ok_or_else(|| format!("{name} needs a time such as 1:30 or 90, not {text:?}"))
+        })
+        .transpose()
+    };
+    let start = time(option(&mut arguments, "--start")?, "--start")?;
+    let end = time(option(&mut arguments, "--end")?, "--end")?;
     if arguments.is_empty() {
         return Err("run needs an action, then files".into());
     }
@@ -189,6 +209,10 @@ fn run(mut arguments: Vec<String>) -> Result<(), String> {
     }
     if !areas.is_empty() {
         request.regions = video_areas(&request.inputs, &areas)?;
+    }
+    if start.is_some() || end.is_some() {
+        let (start, end) = (start.unwrap_or(0), end.ok_or("--start needs --end too")?);
+        request.span = Some(media::Span::new(start, end).ok_or("--end has to be after --start")?);
     }
     finish(&request.job(&Caps::current())?)
 }
@@ -246,6 +270,24 @@ fn job() -> Result<(), String> {
     };
     jobs::tidy_stage(&asked.stage, &outcome);
     println!("{}", serde_json::to_string(&outcome).map_err(|error| error.to_string())?);
+    Ok(())
+}
+
+fn probe(mut arguments: Vec<String>) -> Result<(), String> {
+    let preview = option(&mut arguments, "--preview")?;
+    let size = option(&mut arguments, "--size")?;
+    let (width, height) = match size {
+        Some(size) => size
+            .split_once('x')
+            .and_then(|(width, height)| Some((width.parse::<u32>().ok()?, height.parse::<u32>().ok()?)))
+            .filter(|(width, height)| (16..=4096).contains(width) && (16..=1024).contains(height))
+            .ok_or_else(|| format!("--size needs a size such as 960x72, not {size:?}"))?,
+        None => (960, 72),
+    };
+    let [file] = files(&arguments)?.try_into().map_err(|_| "probe takes one file".to_string())?;
+    let preview = preview.map(|preview| std::path::absolute(&preview).unwrap_or_else(|_| preview.into()));
+    let probed = media::probe(&file, preview.as_deref(), width, height)?;
+    println!("{}", serde_json::to_string(&probed).map_err(|error| error.to_string())?);
     Ok(())
 }
 
