@@ -196,7 +196,9 @@ impl Tileception {
 
     /// Counts choosing a row of a source ranked by use.
     pub(super) fn count_row_use(&mut self, plugin: &str, row: &Row) {
-        let Some(key) = row.id.as_deref().filter(|_| self.ranked_source(plugin)).map(|id| usage_key(plugin, id)) else {
+        let Some(key) =
+            row.key.as_deref().filter(|_| self.ranked_source(plugin)).map(|row_id| usage_key(plugin, row_id))
+        else {
             return;
         };
         let usage = &mut self.launcher.row_usage;
@@ -209,8 +211,8 @@ impl Tileception {
 }
 
 /// Where a row's use is counted: by plugin and row id.
-fn usage_key(plugin: &str, id: &str) -> String {
-    format!("{plugin}/{id}")
+fn usage_key(plugin: &str, row_id: &str) -> String {
+    format!("{plugin}/{row_id}")
 }
 
 /// Keeps the `most` rows used most lately.
@@ -230,7 +232,7 @@ fn forget_oldest(usage: &mut HashMap<String, Usage>, most: usize) {
 /// such as rows never chosen, keep the plugin's order.
 pub(super) fn ranked(mut rows: Vec<Row>, query: &str, plugin: &str, usage: &HashMap<String, Usage>) -> Vec<Row> {
     let query = query.trim().to_lowercase();
-    let used = |row: &Row| row.id.as_deref().and_then(|id| usage.get(&usage_key(plugin, id)));
+    let used = |row: &Row| row.key.as_deref().and_then(|row_id| usage.get(&usage_key(plugin, row_id)));
     rows.sort_by(|left, right| {
         let matched = |row: &Row| quality(&query, &row.title.to_lowercase()).unwrap_or(4);
         let (left_used, right_used) = (used(left), used(right));
@@ -309,7 +311,7 @@ pub(super) fn swatch(text: &str) -> Option<[u8; 3]> {
     if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
-    let part = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok();
+    let part = |start: usize| u8::from_str_radix(&hex[start..start + 2], 16).ok();
     Some([part(0)?, part(2)?, part(4)?])
 }
 
@@ -326,8 +328,8 @@ pub(super) fn tile(text: &str) -> String {
 mod tests {
     use super::*;
 
-    fn row(id: Option<&str>, title: &str) -> Row {
-        Row { id: id.map(str::to_string), title: title.into(), ..Row::default() }
+    fn row(row_id: Option<&str>, title: &str) -> Row {
+        Row { key: row_id.map(str::to_string), title: title.into(), ..Row::default() }
     }
 
     #[test]
@@ -389,7 +391,7 @@ mod tests {
             { "title": "Smile", "character": "\u{1f600}" },
         ]}))
         .unwrap();
-        assert_eq!(sent[0].id.as_deref(), Some("red"));
+        assert_eq!(sent[0].key.as_deref(), Some("red"));
         assert_eq!(sent[0].shortcut.as_deref(), Some("Super+R"));
         assert_eq!(swatch(sent[0].swatch.as_deref().unwrap()), Some([255, 0, 0]));
         assert_eq!(sent[1].character.as_deref(), Some("\u{1f600}"));

@@ -301,8 +301,8 @@ fn overlay(base: &mut PluginConfig, overlay: PluginConfig) {
 pub struct Row {
     /// Stable across searches: what ranking by use counts uses by, for a
     /// source that asks for it.
-    #[serde(default)]
-    pub id: Option<String>,
+    #[serde(default, rename = "id")]
+    pub key: Option<String>,
     pub title: String,
     #[serde(default)]
     pub detail: String,
