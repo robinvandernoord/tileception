@@ -352,6 +352,7 @@ impl Tileception {
         // Over the strip, which it can stand on.
         elements.extend(self.duck_elements(renderer));
         if active {
+            elements.extend(self.shelf_elements(renderer));
             elements.extend(self.strip_elements(renderer, feedback));
             elements.extend(self.selection_elements(renderer));
             elements.extend(self.pin_elements(renderer));

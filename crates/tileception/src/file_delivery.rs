@@ -194,6 +194,19 @@ fn prune_stages() {
     }
 }
 
+impl FileJobs {
+    /// Whether a result is being dropped on its window.
+    pub(crate) fn delivering(&self) -> bool {
+        self.delivery.is_some()
+    }
+
+    /// Another drag of Tileception's own starts: what the last result's
+    /// drop offered is not read any more.
+    pub(crate) fn forget_served(&mut self) {
+        self.served = None;
+    }
+}
+
 impl Tileception {
     /// Carries out what a chosen action means. `target` is where the files
     /// were let go of, when that was over a program's window.
@@ -245,6 +258,9 @@ impl Tileception {
             Effect::Send { files } => self.find_send_devices(files),
             Effect::PickRegion { file, redact } => self.take_video_frame(file, redact, target),
             Effect::PickRange { file, cut, label } => self.open_range_pick(file, cut, label, target),
+            Effect::Shelf(files) => {
+                self.shelf_add(files);
+            }
             Effect::Nothing => {
                 tracing::info!("file actions: {label} is not available; the drop was called off");
             }
@@ -711,6 +727,7 @@ impl Tileception {
         let mime_types = ["text/uri-list", "text/plain;charset=utf-8", "text/plain"].map(String::from).to_vec();
         let metadata = SourceMetadata { mime_types, dnd_action: DndAction::Copy };
         let start = GrabStartData { focus: None, button: BTN_LEFT, location: target.location };
+        self.shelf_forget_drag();
         self.file_jobs.served = Some(outputs.iter().map(|output| output.staged.clone()).collect());
         self.file_jobs.delivery = Some(Delivery {
             title,

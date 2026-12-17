@@ -554,6 +554,7 @@ fn describe(entry: &Entry, selection: &Selection) -> (String, String) {
                 "path" if selection.count() > 1 => format!("Release to copy the paths of {}", selection.subject()),
                 "path" => format!("Release to copy the path of {}", selection.subject()),
                 "reveal" => format!("Release to show {} in the file manager", selection.subject()),
+                "shelf" => format!("Release to keep {} on the shelf", selection.subject()),
                 "terminal" => {
                     let folder =
                         selection.folder().map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
