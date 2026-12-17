@@ -428,6 +428,8 @@ pub mod glyph {
             "plus" => PLUS,
             "minus" => MINUS,
             "check" => CHECK,
+            "calculator" => CALCULATOR,
+            "calendar" => CALENDAR,
             "close" => CLOSE,
             _ => PLUG,
         })

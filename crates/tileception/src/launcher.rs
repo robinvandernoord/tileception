@@ -6,6 +6,7 @@
 //! command and see its output.
 
 mod prompt;
+mod rows;
 
 use std::{
     collections::HashMap,
@@ -34,7 +35,7 @@ use smithay::wayland::selection::{
 
 use crate::{
     Tileception,
-    answers::{self, Answer, Look, Place},
+    answers::{self, Answer, Place},
     power::PowerAction,
     render::OutputElement,
     shapes::Shape,
@@ -495,12 +496,15 @@ pub struct Launcher {
     routes_changed: bool,
     /// A program asks what to share: the launcher lists only that.
     pick: Option<crate::share_pick::Pick>,
+    /// Plugins' answers to what is typed without a prefix.
+    answers: rows::Answers,
+    /// How often and how lately rows of sources ranked by use were chosen,
+    /// by plugin and row id.
+    row_usage: HashMap<String, Usage>,
 }
 
 impl Default for Launcher {
     fn default() -> Self {
-        let usage: HashMap<String, StoredUsage> =
-            std::fs::read_to_string(usage_path()).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default();
         Self {
             open: false,
             home: false,
@@ -533,12 +537,9 @@ impl Default for Launcher {
             prompt_serial: 0,
             routes_changed: false,
             pick: None,
-            usage: usage
-                .into_iter()
-                .map(|(app_id, value)| {
-                    (app_id, Usage { count: value.count, last_used: UNIX_EPOCH + Duration::from_secs(value.last_used) })
-                })
-                .collect(),
+            usage: rows::load_usage(&usage_path()),
+            answers: rows::Answers::default(),
+            row_usage: rows::load_usage(&rows::row_usage_path()),
         }
     }
 }
@@ -687,6 +688,7 @@ impl Tileception {
 
     /// Plugins came, went or changed their prefixes.
     pub(crate) fn launcher_routes_changed(&mut self) {
+        self.answers_forgiven();
         // An open prompt stays: refreshing would close it, and a setup prompt
         // opens just as the plugins it belongs to are being discovered.
         // Leaving it searches again.
@@ -701,11 +703,24 @@ impl Tileception {
     pub(crate) fn launcher_plugin_event(&mut self, event: crate::plugins::Event) {
         use crate::plugins::Event;
         match event {
+            Event::Answers { generation, plugin, result } => self.plugin_answered(generation, plugin, result),
             Event::Rows { generation, plugin, result } => {
                 if !self.launcher.open || self.launcher.plugin_query.as_ref() != Some(&(generation, plugin.clone())) {
                     return;
                 }
                 self.launcher.plugin_pending = false;
+                let result = result.map(|rows| {
+                    if !self.ranked_source(&plugin) {
+                        return rows;
+                    }
+                    let text = self.launcher.input.text.trim_start();
+                    let query = self
+                        .plugins
+                        .as_ref()
+                        .and_then(|plugins| plugins.matches(text))
+                        .map_or("", |(_, prefix)| text[prefix.len()..].trim());
+                    rows::ranked(rows, query, &plugin, &self.launcher.row_usage)
+                });
                 self.launcher.plugin_rows = match result {
                     Ok(rows) if rows.is_empty() => vec![Entry::PluginStatus("No plugin results".into())],
                     Ok(rows) => rows.into_iter().map(|row| Entry::Plugin { plugin: plugin.clone(), row }).collect(),
@@ -953,6 +968,8 @@ impl Tileception {
         self.launcher.plugin_query = None;
         self.launcher.plugin_pending = false;
         self.launcher.open = false;
+        // Closed, nobody is asked; earlier answers go.
+        self.ask_for_answers();
         self.launcher.home = false;
         self.launcher.selecting = false;
         self.force_keyboard_focus_sync();
@@ -986,6 +1003,7 @@ impl Tileception {
                 self.launcher.plugin_rows.push(Entry::PluginStatus("Searching plugin".into()));
             }
         }
+        self.ask_for_answers();
         self.launcher.entries = self.launcher_entries();
         self.launcher.selected = 0;
         self.launcher.first = 0;
@@ -1163,15 +1181,10 @@ impl Tileception {
         // A stable sort keeps each kind's own order among equals.
         ranked.sort_by_key(|(quality, kind, _)| (*quality, *kind));
 
-        // A sentence such as "set a timer for 10 minutes" is the timers
-        // plugin's to carry out; plugins themselves only get their prefix.
-        let timer = self
-            .plugins
-            .as_ref()
-            .filter(|plugins| plugins.running(TIMERS))
-            .and_then(|_| crate::bundled::timers::understood(text, unix_now()))
-            .map(|row| Entry::Plugin { plugin: TIMERS.into(), row });
-        let mut entries: Vec<Entry> = timer.into_iter().chain(found.into_iter().map(Entry::Answer)).collect();
+        // Plugins' answers to the words, such as Timers' to "set a timer
+        // for 10 minutes", go first, as they come.
+        let answered = launcher.answers.rows.iter().cloned();
+        let mut entries: Vec<Entry> = answered.chain(found.into_iter().map(Entry::Answer)).collect();
         let room = MAX_ROWS.saturating_sub(entries.len()).max(2);
         entries.extend(ranked.into_iter().take(room).map(|(_, _, entry)| entry));
         // Sums and conversions are answers, not questions for the doctor.
@@ -1516,7 +1529,9 @@ impl Tileception {
             }
             Entry::Detail { app, row } => self.launch_detail(&app, row),
             Entry::Plugin { plugin, row } => {
-                if self.launcher.plugin_pending {
+                if self.launcher.plugin_pending
+                    || self.stale_answer(&Entry::Plugin { plugin: plugin.clone(), row: row.clone() })
+                {
                     return;
                 }
                 let kind = if mods.ctrl
@@ -1534,6 +1549,7 @@ impl Tileception {
                 } else {
                     return;
                 };
+                self.count_row_use(&plugin, &row);
                 if let crate::plugins::ActionKind::Prompt { prompt } = kind {
                     // In a result's actions, the row stands for one action.
                     let origin = self.launcher.plugin_actions.as_ref().map_or(row, |(_, listed)| listed.clone());
@@ -2046,28 +2062,7 @@ impl Tileception {
         let entry = self.launcher.usage.entry(app_id.to_string()).or_insert(Usage { count: 0, last_used: UNIX_EPOCH });
         entry.count = entry.count.saturating_add(1);
         entry.last_used = SystemTime::now();
-        let stored: HashMap<_, _> = self
-            .launcher
-            .usage
-            .iter()
-            .map(|(app_id, usage)| {
-                (
-                    app_id.clone(),
-                    StoredUsage {
-                        count: usage.count,
-                        last_used: usage.last_used.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
-                    },
-                )
-            })
-            .collect();
-        if let Ok(data) = toml::to_string(&stored) {
-            let path = usage_path();
-            if let Some(parent) = path.parent()
-                && let Err(error) = std::fs::create_dir_all(parent).and_then(|_| std::fs::write(&path, data))
-            {
-                tracing::warn!("could not save launcher usage: {error}");
-            }
-        }
+        rows::save_usage(&self.launcher.usage, &usage_path(), "launcher usage");
     }
 
     /// Brings a window into view: restored when minimized, else focused,
@@ -2790,46 +2785,19 @@ impl Tileception {
             Entry::Command(index) => {
                 let command = &COMMANDS[*index];
                 glyph_box(painter, command.glyph, theme.accent);
-                right = self.shortcut(command.does);
-                let detail = match command.does {
-                    Does::Line("terminal") => format!("Opens {}", self.terminal),
-                    Does::Line("do-not-disturb") => {
-                        let enabled = self.do_not_disturb();
-                        format!("Tileception \u{b7} now {}", if enabled { "on" } else { "off" })
-                    }
-                    Does::Power(_) => "Tileception \u{b7} opens the power menu to confirm".into(),
-                    Does::Line("feedback") => "Preview and confirm a new GitHub issue".into(),
-                    _ => "Tileception".into(),
-                };
-                (command.name.to_string(), Some(detail))
+                let row = self.command_row(command);
+                right = row.shortcut;
+                (row.title, Some(row.detail))
             }
             Entry::Answer(answer) => {
-                match answer.look {
-                    Look::Sum => glyph_box(painter, glyph::CALCULATOR, theme.accent),
-                    Look::Clock => glyph_box(painter, glyph::CLOCK, theme.accent),
-                    Look::Calendar => glyph_box(painter, glyph::CALENDAR, theme.accent),
-                    Look::Colour([red, green, blue]) => {
-                        let colour =
-                            Colour([f32::from(red) / 255.0, f32::from(green) / 255.0, f32::from(blue) / 255.0, 1.0]);
-                        painter.shape(
-                            icon,
-                            Shape { border_width: 1.0, border: theme.border, ..Shape::filled(colour, theme.radius) },
-                        );
-                    }
-                    Look::Character => {
-                        painter.fill(icon, theme.surface_raised, theme.radius);
-                        painter.text(
-                            &answer.title,
-                            icon,
-                            Style::new(theme.font_size * 1.3, theme.text).align(Align::Centre),
-                        );
-                    }
+                let row = rows::answer_row(answer);
+                self.draw_row_icon(painter, icon, &row, None, false);
+                copied = self.row_copied(&row);
+                if row.large {
+                    title_style = Style::new(theme.font_size * 1.15, theme.text).bold();
                 }
-                copied = self.launcher.just_copied(&answer.copy);
-                title_style = Style::new(theme.font_size * 1.15, theme.text).bold();
-                let title = if answer.look == Look::Character { answer.detail.clone() } else { answer.title.clone() };
-                let detail = if answer.look == Look::Character { None } else { Some(answer.detail.clone()) };
-                (title, detail)
+                right = row.shortcut;
+                (row.title, Some(row.detail))
             }
             Entry::Place(place) => {
                 let glyph = if place.link {
@@ -2846,30 +2814,18 @@ impl Tileception {
                 glyph_box(painter, glyph::TERMINAL, theme.accent);
                 (format!("Run {line}"), Some("Shows output here; Ctrl+Enter to run in a terminal".into()))
             }
-            Entry::Plugin { row, .. } => {
+            Entry::Plugin { plugin, row } => {
                 let fallback = self
-                    .launcher
-                    .plugin_query
+                    .plugins
                     .as_ref()
-                    .and_then(|(_, plugin_id)| {
-                        self.plugins.as_ref()?.routes.iter().find(|route| &route.plugin_id == plugin_id)
-                    })
+                    .and_then(|plugins| plugins.routes.iter().find(|route| &route.plugin_id == plugin))
                     .and_then(|route| route.info.icon.as_deref());
-                // A result's actions show what each one does; results show
-                // their own icon, else the plugin's.
-                let action = row.actions.first().filter(|_| self.launcher.plugin_actions.is_some());
-                let named = row.icon.as_deref().or(fallback);
-                if let Some(action) = action {
-                    glyph_box(painter, plugin_action_glyph(&action.kind), theme.accent);
-                } else if let Some(glyph) = named.and_then(glyph::named) {
-                    glyph_box(painter, glyph, theme.accent);
-                } else if let Some(buffer) = named.and_then(|name| self.launcher.icon(name, 32)) {
-                    painter.image(&buffer, (icon.x, icon.y));
-                } else {
-                    glyph_box(painter, glyph::PLUG, theme.accent);
+                self.draw_row_icon(painter, icon, row, fallback, self.launcher.plugin_actions.is_some());
+                copied = self.row_copied(row);
+                if row.large {
+                    title_style = Style::new(theme.font_size * 1.15, theme.text).bold();
                 }
-                copied = row.actions.iter().any(|action| matches!(&action.kind, crate::plugins::ActionKind::Copy { text, .. } if self.launcher.just_copied(text)))
-                    || self.launcher.copied_row.as_ref().is_some_and(|(copied, when)| copied == row && when.elapsed() < COPIED_FOR);
+                right = row.shortcut.clone();
                 (row.title.clone(), Some(row.detail.clone()))
             }
             Entry::PluginStatus(message) => {
@@ -2941,6 +2897,78 @@ impl Tileception {
             None => {
                 painter.text(&title, Rect::new(text_x, row.y, text_w, row.h), title_style);
             }
+        }
+    }
+
+    /// A row's icon in the row format: a colour swatch, a character's tile,
+    /// what its action does while a result's actions are listed, its icon
+    /// or the source's, and the plug without any.
+    fn draw_row_icon(
+        &self,
+        painter: &mut Painter,
+        icon: Rect,
+        row: &crate::plugins::Row,
+        fallback: Option<&str>,
+        listing_actions: bool,
+    ) {
+        let theme = &self.theme;
+        let glyph_box = |painter: &mut Painter, glyph: &'static str| {
+            painter.fill(icon, theme.surface_raised, theme.radius);
+            painter.glyph(glyph, icon, 18, theme.accent);
+        };
+        if let Some([red, green, blue]) = row.swatch.as_deref().and_then(rows::swatch) {
+            let colour = Colour([f32::from(red) / 255.0, f32::from(green) / 255.0, f32::from(blue) / 255.0, 1.0]);
+            painter
+                .shape(icon, Shape { border_width: 1.0, border: theme.border, ..Shape::filled(colour, theme.radius) });
+            return;
+        }
+        if let Some(character) = row.character.as_deref().map(rows::tile).filter(|tile| !tile.is_empty()) {
+            painter.fill(icon, theme.surface_raised, theme.radius);
+            painter.text(&character, icon, Style::new(theme.font_size * 1.3, theme.text).align(Align::Centre));
+            return;
+        }
+        let named = row.icon.as_deref().or(fallback);
+        if let Some(action) = row.actions.first().filter(|_| listing_actions) {
+            glyph_box(painter, plugin_action_glyph(&action.kind));
+        } else if let Some(glyph) = named.and_then(glyph::named) {
+            glyph_box(painter, glyph);
+        } else if let Some(buffer) = named.and_then(|name| self.launcher.icon(name, 32)) {
+            painter.image(&buffer, (icon.x, icon.y));
+        } else {
+            glyph_box(painter, glyph::PLUG);
+        }
+    }
+
+    /// Whether Enter just copied what a row copies, or a prompt opened from
+    /// it ended in a copy.
+    fn row_copied(&self, row: &crate::plugins::Row) -> bool {
+        row.actions.iter().any(|action| {
+            matches!(&action.kind, crate::plugins::ActionKind::Copy { text, .. } if self.launcher.just_copied(text))
+        }) || self
+            .launcher
+            .copied_row
+            .as_ref()
+            .is_some_and(|(copied, when)| copied == row && when.elapsed() < COPIED_FOR)
+    }
+
+    /// One of Tileception's commands as a row: its name, what it does and
+    /// the shortcut bound to it.
+    fn command_row(&self, command: &Builtin) -> crate::plugins::Row {
+        let detail = match command.does {
+            Does::Line("terminal") => format!("Opens {}", self.terminal),
+            Does::Line("do-not-disturb") => {
+                let enabled = self.do_not_disturb();
+                format!("Tileception \u{b7} now {}", if enabled { "on" } else { "off" })
+            }
+            Does::Power(_) => "Tileception \u{b7} opens the power menu to confirm".into(),
+            Does::Line("feedback") => "Preview and confirm a new GitHub issue".into(),
+            _ => "Tileception".into(),
+        };
+        crate::plugins::Row {
+            title: command.name.to_string(),
+            detail,
+            shortcut: self.shortcut(command.does),
+            ..crate::plugins::Row::default()
         }
     }
 
@@ -3314,7 +3342,6 @@ const CAPTION_H: f64 = 32.0;
 const ROW_H: f64 = 54.0;
 const FOOTER_H: f64 = 44.0;
 /// The bundled plugin that plain sentences about timers go to.
-const TIMERS: &str = "timers";
 /// Between the cards under the launcher.
 const CARD_GAP: f64 = 8.0;
 /// Rows of results at most, besides "Ask the Wizard".

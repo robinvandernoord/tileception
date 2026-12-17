@@ -50,6 +50,9 @@ pub enum Place {
     /// Tileception's own lock screen: readings only, so it never calls a
     /// tool.
     Lock,
+    /// Answers to what is typed without a prefix, from the plugins that
+    /// opted in.
+    Answers,
 }
 
 impl Place {
@@ -67,14 +70,14 @@ impl Place {
     /// Whether a new request cancels the place's earlier ones. The panel's
     /// clicks and commands all go through; each gets its own number.
     fn cancels(self) -> bool {
-        self == Place::Launcher
+        matches!(self, Place::Launcher | Place::Answers)
     }
 }
 
 /// The current request generation of every place; for places that do not
 /// cancel, the last request's number.
 #[derive(Default)]
-struct Generations([AtomicU64; 5]);
+struct Generations([AtomicU64; 6]);
 
 impl Generations {
     fn get(&self, place: Place) -> &AtomicU64 {
@@ -153,6 +156,9 @@ pub struct LauncherOptions {
     pub prefixes: Option<Vec<String>>,
     /// `false` hides the plugin's cards under the launcher.
     pub cards: Option<bool>,
+    /// `false` stops asking the plugin about what is typed without its
+    /// prefix, when it offers answers.
+    pub answers: Option<bool>,
 }
 
 /// A plugin's `[bar]` block.
@@ -287,13 +293,34 @@ fn overlay(base: &mut PluginConfig, overlay: PluginConfig) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One launcher result. Plugins send these; the launcher's own answers
+/// are drawn from the same format, so a plugin row can show what they do:
+/// a shortcut's keycap, a colour swatch or a character in place of the
+/// icon, and a larger title.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Row {
+    /// Stable across searches: what ranking by use counts uses by, for a
+    /// source that asks for it.
+    #[serde(default)]
+    pub id: Option<String>,
     pub title: String,
     #[serde(default)]
     pub detail: String,
     #[serde(default)]
     pub icon: Option<String>,
+    /// A key combination shown as a keycap at the right, such as
+    /// `Super+Enter`.
+    #[serde(default)]
+    pub shortcut: Option<String>,
+    /// A colour drawn in place of the icon, as `#rrggbb`.
+    #[serde(default)]
+    pub swatch: Option<String>,
+    /// A character or two drawn in place of the icon, such as an emoji.
+    #[serde(default)]
+    pub character: Option<String>,
+    /// The title is drawn larger and bold, as for an answer.
+    #[serde(default)]
+    pub large: bool,
     #[serde(default)]
     pub actions: Vec<Action>,
     /// What Tab puts in the launcher's field.
@@ -554,6 +581,14 @@ pub struct Info {
     #[serde(default)]
     pub icon: Option<String>,
     pub prefixes: Vec<String>,
+    /// Rows with an `id` are ranked by how often and how lately they were
+    /// chosen, as apps are.
+    #[serde(default)]
+    pub ranked: bool,
+    /// The plugin answers what is typed without its prefix, through
+    /// `launcher_answer`.
+    #[serde(default)]
+    pub answers: bool,
 }
 
 /// What a plugin offers, from `tools/list` and `resources/list`.
@@ -566,6 +601,9 @@ pub struct Described {
     /// Its `tools/list` entries.
     pub tools: Vec<Value>,
 }
+
+/// The most rows one plugin answers with for what is typed without a prefix.
+pub const ANSWER_ROWS: usize = 2;
 
 /// The resource holding a plugin's panel block.
 pub const PANEL: &str = "tileception://panel";
@@ -681,6 +719,12 @@ pub enum Event {
         plugin: String,
         result: Result<Vec<Row>, String>,
     },
+    /// A plugin's answer to what is typed without a prefix.
+    Answers {
+        generation: u64,
+        plugin: String,
+        result: Result<Vec<Row>, String>,
+    },
     /// Additional rows for an already answered search, appended without moving selection.
     MoreRows {
         generation: u64,
@@ -696,6 +740,7 @@ pub enum Event {
 
 enum Request {
     Search { generation: u64, prefix: String, query: String },
+    Answer { generation: u64, query: String },
     Tool { place: Place, generation: u64, name: String, arguments: Arguments, terms: Terms },
 }
 
@@ -798,6 +843,9 @@ pub struct Host {
     /// Workers of earlier configurations, still ending.
     retired: Vec<JoinHandle<()>>,
     pub routes: Vec<Route>,
+    /// Plugins that answer what is typed without a prefix, in priority
+    /// order.
+    pub answerers: Vec<String>,
     pub diagnostics: Vec<String>,
     /// Panel blocks by plugin.
     panels: BTreeMap<String, crate::panel::block::Block>,
@@ -834,6 +882,7 @@ impl Host {
             workers: BTreeMap::new(),
             retired: Vec::new(),
             routes: Vec::new(),
+            answerers: Vec::new(),
             diagnostics: Vec::new(),
             panels: BTreeMap::new(),
             bars: BTreeMap::new(),
@@ -1202,6 +1251,7 @@ impl Host {
     fn route(&mut self) {
         let mut diagnostics = self.found.clone();
         let mut routes = Vec::new();
+        let mut answerers = Vec::new();
         let mut claimed = BTreeMap::<String, String>::new();
         for (plugin_id, config) in &self.order {
             let info = match self.infos.get(plugin_id) {
@@ -1240,10 +1290,14 @@ impl Host {
                 claimed.insert(prefix.clone(), plugin_id.clone());
                 true
             });
-            if prefixes.is_empty() {
-                diagnostics.push(format!("Plugin {plugin_id}: no usable prefixes"));
-            } else {
+            let answers = info.answers && config.launcher.as_ref().and_then(|launcher| launcher.answers) != Some(false);
+            if answers {
+                answerers.push(plugin_id.clone());
+            }
+            if !prefixes.is_empty() {
                 routes.push(Route { plugin_id: plugin_id.clone(), info: info.clone(), prefixes });
+            } else if !answers {
+                diagnostics.push(format!("Plugin {plugin_id}: no usable prefixes"));
             }
         }
         if self.order.iter().all(|(plugin_id, _)| self.infos.contains_key(plugin_id)) {
@@ -1254,6 +1308,7 @@ impl Host {
                 .workers
                 .keys()
                 .filter(|plugin_id| !routes.iter().any(|route: &Route| &route.plugin_id == *plugin_id))
+                .filter(|plugin_id| !answerers.contains(*plugin_id))
                 .filter(|plugin_id| {
                     !self
                         .infos
@@ -1269,6 +1324,7 @@ impl Host {
             }
         }
         self.routes = routes;
+        self.answerers = answerers;
         self.diagnostics = diagnostics;
     }
 
@@ -1293,6 +1349,22 @@ impl Host {
         let worker = self.workers.get(&route.plugin_id)?;
         worker.send(Request::Search { generation, prefix: prefix.into(), query: text[prefix.len()..].trim().into() });
         Some((generation, route.plugin_id.clone()))
+    }
+
+    /// Asks the plugins that answer without a prefix about `text`, apart
+    /// from those in `skipped`, cancelling earlier questions. Their rows
+    /// come back as [`Event::Answers`] with the returned generation; none
+    /// when nobody is asked.
+    pub fn answer(&self, text: &str, skipped: &[String]) -> Option<u64> {
+        let generation = self.cancel(Place::Answers);
+        let mut asked = false;
+        for plugin in self.answerers.iter().filter(|plugin| !skipped.contains(plugin)) {
+            if let Some(worker) = self.workers.get(plugin) {
+                worker.send(Request::Answer { generation, query: text.into() });
+                asked = true;
+            }
+        }
+        asked.then_some(generation)
     }
 
     /// Calls a plugin's tool from a place; the result comes back as
@@ -1645,9 +1717,10 @@ impl Tileception {
 
     fn plugin_event(&mut self, event: Event) {
         match event {
-            Event::Rows { .. } | Event::MoreRows { .. } | Event::Action { place: Place::Launcher, .. } => {
-                self.launcher_plugin_event(event)
-            }
+            Event::Rows { .. }
+            | Event::MoreRows { .. }
+            | Event::Answers { .. }
+            | Event::Action { place: Place::Launcher, .. } => self.launcher_plugin_event(event),
             Event::Notification { plugin, method, params } if method == "notifications/tileception/launcher_append" => {
                 if let Some(generation) = params["generation"].as_u64()
                     && let Ok(rows) = parse_rows(params)
@@ -1880,6 +1953,29 @@ impl Source {
                     )
                     .and_then(parse_rows);
                 (current.load(Ordering::Relaxed) == generation).then(|| Event::Rows {
+                    generation,
+                    plugin: self.name.clone(),
+                    result,
+                })
+            }
+            Request::Answer { generation, query } => {
+                let current = generations.get(Place::Answers);
+                if current.load(Ordering::Relaxed) != generation {
+                    return None;
+                }
+                let result = self
+                    .invoke(
+                        "launcher_answer",
+                        json!({"query":query,"_meta":{"tileception/generation":generation}}),
+                        current,
+                        generation,
+                    )
+                    .and_then(parse_rows)
+                    .map(|mut rows| {
+                        rows.truncate(ANSWER_ROWS);
+                        rows
+                    });
+                (current.load(Ordering::Relaxed) == generation).then(|| Event::Answers {
                     generation,
                     plugin: self.name.clone(),
                     result,
@@ -2764,7 +2860,14 @@ mod tests {
 
     #[test]
     fn a_prefix_needs_a_space() {
-        let info = Info { name: "Folders".into(), description: String::new(), icon: None, prefixes: vec![] };
+        let info = Info {
+            name: "Folders".into(),
+            description: String::new(),
+            icon: None,
+            prefixes: vec![],
+            ranked: false,
+            answers: false,
+        };
         let routes = [Route { plugin_id: "folders".into(), info, prefixes: vec!["z".into()] }];
         assert_eq!(route_for(&routes, "z ").map(|(_, prefix)| prefix), Some("z"));
         assert_eq!(route_for(&routes, "z proj web").map(|(_, prefix)| prefix), Some("z"));
@@ -2911,7 +3014,7 @@ mod tests {
         assert!(settings.plugins["plain"].launcher_cards());
         assert!(!settings.plugins["hidden"].launcher_cards());
         // A manifest's prefixes stay when the config only hides its cards.
-        let launcher = LauncherOptions { prefixes: Some(vec!["t".into()]), cards: None };
+        let launcher = LauncherOptions { prefixes: Some(vec!["t".into()]), cards: None, answers: None };
         let mut manifest = PluginConfig { launcher: Some(launcher), ..PluginConfig::default() };
         assert!(manifest.launcher_cards());
         overlay(&mut manifest, settings.plugins["hidden"].clone());
@@ -3046,6 +3149,59 @@ mod tests {
         assert!(settings.plugins.values().all(|config| config.prefixes.is_none()));
         assert!(settings.warnings.iter().any(|warning| warning == "[launcher.plugins.old] is now [plugins.old]"));
         assert_eq!(settings.warnings.len(), 4);
+    }
+
+    #[test]
+    fn answers_are_few_and_only_for_the_current_question() {
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    mid = message.get('id')
+    method = message.get('method')
+    if method == 'initialize':
+        result = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}}
+    elif method == 'tools/call':
+        query = message['params']['arguments']['query']
+        rows = [{'title': f'{query} {n}'} for n in range(5)]
+        result = {'structuredContent': {'rows': rows}}
+    else:
+        continue
+    print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': result}), flush=True)
+"#;
+        let (_wake, reader) = UnixDatagram::pair().unwrap();
+        let mut source = Source {
+            name: "answers".into(),
+            config: PluginConfig {
+                command: Some("python3".into()),
+                args: Some(vec!["-u".into(), "-c".into(), script.into()]),
+                ..Default::default()
+            },
+            session: None,
+            retry_after: Instant::now(),
+            stopping: Arc::new(AtomicBool::new(false)),
+            environment: Arc::new(RwLock::new(Vec::new())),
+            wake: Arc::new(reader),
+            resources: Vec::new(),
+            dirty: std::collections::BTreeSet::new(),
+            events: None,
+        };
+        let generations = Generations::default();
+        generations.get(Place::Answers).store(4, Ordering::Relaxed);
+        // An earlier question is not even asked.
+        assert!(source.serve(Request::Answer { generation: 3, query: "tea".into() }, &generations).is_none());
+        let Some(Event::Answers { generation, plugin, result }) =
+            source.serve(Request::Answer { generation: 4, query: "tea".into() }, &generations)
+        else {
+            panic!("an answer");
+        };
+        assert_eq!((generation, plugin.as_str()), (4, "answers"));
+        let titles: Vec<String> = result.unwrap().into_iter().map(|row| row.title).collect();
+        assert_eq!(titles, ["tea 0", "tea 1"]);
+        assert_eq!(titles.len(), ANSWER_ROWS);
+        // Answers have their own generation: a launcher search does not cancel them.
+        assert!(Place::Answers.cancels());
+        assert_ne!(Place::Answers as usize, Place::Launcher as usize);
     }
 
     #[test]
