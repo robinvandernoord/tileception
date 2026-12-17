@@ -211,6 +211,19 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Marks the action as one that cannot run when it is carried out by
+    /// the `tileception-files` program and that program is not installed.
+    /// What the compositor does by itself, such as copying a path or
+    /// opening the picture editor, stays as it is.
+    pub fn without_program(&mut self) {
+        let by_program = self.recipe.is_some()
+            || matches!(self.asks, Some(Asks::Password { .. } | Asks::Device))
+            || (self.family == Family::Actions && self.key == "move");
+        if by_program && self.status == Status::Ready {
+            self.status = Status::Unavailable("Needs the tileception-files package".into());
+        }
+    }
+
     /// What happens first, for an action that asks the person for
     /// something before it makes its result.
     pub fn asks_first(&self) -> Option<&'static str> {
@@ -1344,6 +1357,20 @@ mod tests {
         let bare = LocalProvider::entries(&scan, Family::Tools, &Caps::nothing());
         let annotate = bare.iter().find(|entry| entry.key == "annotate").unwrap();
         assert_eq!(annotate.status, Status::Unavailable("Needs ImageMagick to open this format".into()));
+        // Without the program that carries actions out, only what the
+        // compositor does itself is left.
+        let mut alone = LocalProvider::entries(&photo, Family::Tools, &caps);
+        alone.extend(LocalProvider::entries(&photo, Family::Actions, &caps));
+        alone.iter_mut().for_each(Entry::without_program);
+        let state = |key: &str| alone.iter().find(|entry| entry.key == key).unwrap().status.clone();
+        let needs = Status::Unavailable("Needs the tileception-files package".into());
+        assert_eq!(state("crop"), Status::Ready);
+        assert_eq!(state("path"), Status::Ready);
+        assert_eq!(state("copy_files"), Status::Ready);
+        assert_eq!(state("brighter"), needs);
+        assert_eq!(state("move"), needs);
+        assert_eq!(state("send"), needs);
+        assert_eq!(state("trash"), needs);
         // Light and colour are presets.
         let brighter = tool(&photo, "brighter");
         assert!(matches!(LocalProvider.run(&photo, &brighter), Effect::Run(Job { recipe: Recipe::Magick(_), .. })));
