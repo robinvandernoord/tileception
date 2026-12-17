@@ -150,7 +150,7 @@ jobs:
           COMPONENT: ${{ needs.version.outputs.component }}
           DEB_VERSION: ${{ needs.version.outputs.deb }}
         run: |
-          packages=tileception
+          packages="tileception tileception-files"
           [ "$COMPONENT" != main ] || packages="$packages tileception-archive-keyring"
           curl -fsS -o /dev/null "$APT_URL/tileception.gpg"
           for suite in dist/*; do

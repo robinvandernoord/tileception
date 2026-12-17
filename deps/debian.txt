@@ -37,8 +37,11 @@ pkexec                  # installing updates as root through polkit (tileception
 playerctl               # media keys (play, pause, next, previous)
 wireplumber             # volume keys through wpctl
 
-# Helpers for the file actions shown while dragging files (general.file_actions).
-# An action whose helper is missing is listed with what it needs.
+[files]
+# Helpers for file actions: the conversions and tools shown while dragging
+# files (general.file_actions) and run by tileception-files. An action whose
+# helper is missing is listed with what it needs. The tileception-files
+# package suggests these.
 ffmpeg                  # audio, video and subtitle conversions and tools
 imagemagick             # image conversions and tools, collages
 poppler-utils           # PDF pages, text, merging and splitting
