@@ -67,6 +67,7 @@ mod jumps;
 mod key_repeat;
 mod launcher;
 mod layers;
+mod local_receive;
 mod local_send;
 mod lock;
 mod markdown;

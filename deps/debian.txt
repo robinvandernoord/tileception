@@ -56,6 +56,7 @@ zip                     # ZIP archives
 unzip                   # unpacking ZIP archives
 p7zip-full              # unpacking RAR and 7z archives
 libglib2.0-bin          # gio, for moving files to the Trash
+openssl                 # the certificate for receiving from LocalSend devices
 
 # Only for `make video`, the promo video (scripts/promo); not in the default
 # groups. On Ubuntu, chromium is a snap: install it with snap instead.
