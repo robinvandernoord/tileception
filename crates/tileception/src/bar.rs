@@ -1154,7 +1154,7 @@ impl Tileception {
                 Some((seq, message)) => {
                     self.bar.seen_error = seq;
                     self.ask_doctor(&format!(
-                        "Tileception logged this error: \u{201c}{message}\u{201d}. What does it mean, and how do I fix it?"
+                        "Tileception logged this error: \"{message}\". What does it mean, and how do I fix it?"
                     ));
                 }
                 None => self.toggle_doctor(),
@@ -2038,7 +2038,7 @@ impl Tileception {
             } else {
                 let end = LocalTime::at(event.end).filter(|_| event.end > event.start);
                 let times = match end {
-                    Some(end) => format!("{} \u{2013} {}", start.clock(), end.clock()),
+                    Some(end) => format!("{} - {}", start.clock(), end.clock()),
                     None => start.clock(),
                 };
                 when = if when.is_empty() { times } else { format!("{when}, {times}") };

@@ -1461,7 +1461,7 @@ impl Tileception {
         } else {
             painter.text(
                 match state.page {
-                    super::PalettePage::More => "More…",
+                    super::PalettePage::More => "More...",
                     super::PalettePage::ConfirmFirmware => "Restart into UEFI settings?",
                     super::PalettePage::Main if greeter.locked() => "Power and media",
                     super::PalettePage::Main => "Power, sessions, people",

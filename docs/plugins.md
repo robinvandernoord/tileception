@@ -7,6 +7,9 @@ Plugins are programs that speak MCP over stdio. A plugin can add:
 - a block in the notification panel;
 - chips in the bar;
 - readings on the [lock screen](#lock-screen);
+- the [on-screen display](#on-screen-display), such as a light's brightness
+  after a key binding;
+- [alarms](#alarms) that ring until dismissed;
 - items on the [dashboard](#dashboard), including surfaces it draws itself;
 - tools that scripts call with `tileception msg plugin`;
 - tools for [the Wizard's agent](#wizard-tools).
@@ -28,7 +31,9 @@ These plugins ship inside the `tileception` binary and need no installation:
   timer. The launcher also hands sentences such as "set a timer for 10
   minutes" to it. [Using Tileception](usage.md#launcher-and-notifications)
   describes it.
-- `bluetooth`: the Bluetooth block and its bar chip.
+- `bluetooth`: the Bluetooth block and its bar chip, `bt` in the launcher,
+  and tools such as `status`, `connect` and `power` for
+  `tileception msg plugin bluetooth`.
 
 They are ordinary plugins: Tileception starts each as `tileception plugin <id>`,
 which speaks MCP over stdio like any other plugin. Configure or disable
@@ -313,10 +318,12 @@ symbols: `folder`, `file`, `globe`, `terminal`, `copy`, `home`, `search`,
 `bulb`, `drop`, `thermometer`, `snowflake`, `flame`, `fan`, `wifi_off`,
 `bluetooth`, `headphones`, `headset`, `speaker`, `mouse`, `keyboard`,
 `gamepad`, `phone`, `laptop`, `monitor`, `camera`, `bell`, `lock`, `clock`,
-`play`, `pause`, `stop`, `next`, `previous`, `plus`, `minus`, `check` and
-`close`, `alert`, `restart`, `update`, `at`, `chat` (the Wizard's), `message`, `external`, `calendar`, `wifi`, `wifi-0` to
-`wifi-3` (signal strength, drawn over a dimmed `wifi`) and `ethernet`. Panel
-blocks, cards, bar chips and lock screen readings only draw `glyph:` icons.
+`play`, `pause`, `stop`, `next`, `previous`, `plus`, `minus`, `check`,
+`close`, `alert`, `restart`, `update`, `at`, `chat` (the Wizard's),
+`message`, `external`, `calendar`, `wifi`, `wifi-0` to `wifi-3` (signal
+strength, drawn over a dimmed `wifi`), `ethernet`, `sun`, `mic`, `mic_off`,
+`volume_off`, `volume_none`, `volume_low` and `volume_high`. Panel blocks,
+cards, bar chips and lock screen readings only draw `glyph:` icons.
 
 ### Launcher
 
@@ -557,6 +564,18 @@ everything the user should be able to use.
   `faded`.
 - Actions take the launcher's action shapes, except `prompt`. Panel tool calls
   never cancel each other.
+
+Scripts and key bindings fold, switch and select in any plugin's block with
+`tileception msg plugin <id> panel`, as a click would:
+
+```sh
+tileception msg plugin home panel fold          # or unfold
+tileception msg plugin home panel view All      # a view by its title
+tileception msg plugin home panel select lamp   # a row by id or title
+```
+
+Selecting a row shows its level bars. Each answers with an error when the
+plugin has no block, or no such view or row.
 
 Users can drag blocks into another order (see [Using
 Tileception](usage.md#arranging-the-panels-blocks)). The order is saved in
@@ -892,12 +911,61 @@ included. They never show on the login screen, nor on the screen of an external
 locker such as swaylock, which draws only itself. Launcher sources never reach
 the lock screen; only this resource does.
 
+### On-screen display
+
+A plugin shows the small card at the bottom of the screen, where volume and
+brightness keys show theirs, by sending a notification:
+
+```json
+{"jsonrpc":"2.0","method":"notifications/tileception/osd",
+ "params":{"title":"Desk lamp","icon":"glyph:bulb","value":40,"unit":"%"}}
+```
+
+Send it in answer to something the user did, such as a key binding that calls
+one of the plugin's tools with `tileception msg plugin`. The card is the one
+the built-in levels use, described the same way:
+
+- `title` in bold, with `icon`, a `glyph:` icon.
+- `value`, a level from 0 to 100 drawn as a bar under the title. Its label at
+  the title's right takes `unit` or `steps` as a [panel level](#panel-block)
+  does; `label` says something else there instead, such as `Off`.
+- `text`, a short line under the title instead of a bar, such as
+  `{"title":"Living room","text":"Scene: Evening"}`, or on its own without a
+  title.
+- `dim` draws the icon and the bar muted, as for something switched off;
+  `alert` draws the icon and the label in the warning colour, for a problem.
+
+A card needs a `title` or a `text`; each is cut after 64 characters. Another
+card from the same plugin replaces the one showing without fading in again,
+as a held volume key does. The card shows for `osd_timeout_ms`, and not at
+all with `[media] osd = false`. A plugin's card never shows while the screen
+is locked.
+
+### Alarms
+
+A notification with the category `x-tileception.alarm` rings, in the
+notification sound's family, until it is dismissed, for up to two minutes.
+Timers' alarms use it. It also rings in Silent mode when the user allows
+alarms there (`alarms_in_silent`), and stays quiet in Do not disturb. Send it
+with critical urgency, as Timers does, so its banner stays up and also shows
+in Do not disturb:
+
+```sh
+notify-send --app-name=Tea --urgency=critical --category=x-tileception.alarm "Tea is ready"
+```
+
+Any program can send one through `org.freedesktop.Notifications`; plugins
+need no manifest block for it. Use it for things the user asked to be woken
+for, such as an alarm or a reminder, and ordinary notifications for the rest.
+
 ### Commands
 
 `tileception msg plugin <id> <tool> [json]` calls a plugin's tool with a JSON
 object of arguments, for scripts and key bindings. It prints the result's
 `text` field, or the whole JSON without one, and waits up to five seconds. A
-plugin with the ID `add` cannot be called this way.
+plugin with the ID `add` cannot be called this way, and a tool called `panel`
+neither: `tileception msg plugin <id> panel ...` acts on the plugin's [panel
+block](#panel-block).
 
 ## Making a plugin installable
 

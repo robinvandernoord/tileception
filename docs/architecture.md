@@ -19,6 +19,7 @@ reimplementation: it copies behaviour, not code or assets (icons, copy text).
 | Distribution     | Native `.deb` packages through `apt.tileception.space`, with CI publishing to a separate APT host backed by object storage and a CDN. The website and `/install` script deploy separately to the small OVH host.                             |
 | File manager     | Thunar, recommended by `tileception-desktop`. On Ubuntu 26.04, Nautilus pulls in GNOME Shell and GDM, and GDM competes with greetd. The ISO removes Ubuntu's Nautilus along with GNOME Shell. Folders open in Thunar first, and in Nautilus where only Nautilus is installed. |
 | App appearance   | Tileception signals light or dark mode through its portal backend (`color-scheme`). GTK3 ignores that, so the session also switches the GSettings `gtk-theme` key to its installed `-dark` variant and restores the previous value (`gtk_theme.rs`). `GTK_USE_PORTAL=1` is not used because it also moves GTK3 file dialogs to the portal and GTK3 waits on the portal at startup. |
+| Plugin formats   | Built-in items are described in the plugin formats and drawn through the same code as plugin items: the on-screen display's levels and messages, panel blocks and cards. Where a built-in item needs something a format cannot say, the format is extended; plugins do not get a copy of the feature. Commands that act on a block (`tileception msg plugin <id> panel`) work for every plugin, not as shorthands for one. |
 | Memory           | Systemd drop-ins set `MemoryLow=256M` on `user.slice`, `user-.slice`, and `session-.scope` (shared across login sessions) to keep the compositor out of swap. Launched apps run in `app-tileception-*.scope` under `app.slice` (`systemd-run --user --scope`) so they don't consume that budget; the compositor, Xwayland, plugins, helpers, and power/lock commands stay in logind's session scope for polkit, session tracking, and backlight access. |
 | Plugin parity    | Built-in features use the plugin formats and views: a bar chip, its popover, a panel block or a card is described in the same format whoever offers it, and drawn by the same code. When a built-in feature needs something the format cannot say, the format gets it, so plugins can do it too. Bar chips share one view (`bar.rs` `draw_chip`), and every chip's popover, the Updates, Network and calendar cards included, is a block drawn and handled by `panel/popover.rs`. |
 
@@ -71,7 +72,9 @@ language as the bindings.
   the colour picker) and the capture, Do not disturb and media chips stay
   built in.
 - Retiring `tileception msg home`; it stays as a shorthand for the home
-  plugin's `command` tool, beside `tileception msg plugin home ...`.
+  plugin's `command` tool, beside `tileception msg plugin home ...`. Folding,
+  views and selection in its block are `tileception msg plugin home panel`,
+  as for every plugin.
 - Plugins installed from GitHub release archives; `plugins add` installs
   Python packages with uv(env) only.
 - Putting a tiled Wizard window back in its old place in the layout when it

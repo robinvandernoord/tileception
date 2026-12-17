@@ -66,6 +66,36 @@ const SEND_INTERVAL: f64 = 1.0 / 8.0;
 /// Below the blocks, before Do not disturb.
 const GAP: f64 = 10.0;
 
+/// `tileception msg plugin <id> panel ...`: what the user can do to any
+/// plugin's block by hand, from a script or a key binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelCommand {
+    /// `fold` (true) or `unfold`.
+    Fold(bool),
+    /// `view <title>`: one of the block's views.
+    View(String),
+    /// `select <row>`: a row by its id or title, showing its level bars.
+    Select(String),
+}
+
+pub const PANEL_USAGE: &str = "panel takes fold, unfold, view <title> or select <row>";
+
+impl PanelCommand {
+    /// Parses what follows `panel`.
+    pub fn parse(rest: &str) -> Result<Self, String> {
+        let rest = rest.trim();
+        let (verb, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let tail = tail.trim();
+        match (verb, tail.is_empty()) {
+            ("fold", true) => Ok(PanelCommand::Fold(true)),
+            ("unfold", true) => Ok(PanelCommand::Fold(false)),
+            ("view", false) => Ok(PanelCommand::View(tail.into())),
+            ("select", false) => Ok(PanelCommand::Select(tail.into())),
+            _ => Err(PANEL_USAGE.into()),
+        }
+    }
+}
+
 /// A button above the notification history that Tab can reach: one of the
 /// media card's, or one on a plugin's card.
 #[derive(Debug, Clone, PartialEq)]
@@ -499,7 +529,17 @@ impl Tileception {
         }
     }
 
-    /// Folds or unfolds a plugin's block, as `tileception msg home fold`.
+    /// `tileception msg plugin <id> panel ...`.
+    pub(crate) fn panel_command(&mut self, plugin: &str, command: PanelCommand) -> Result<String, String> {
+        match command {
+            PanelCommand::Fold(folded) => self.panel_fold(plugin, folded),
+            PanelCommand::View(title) => self.panel_view(plugin, &title),
+            PanelCommand::Select(row) => self.panel_select(plugin, &row),
+        }
+        .map(|()| String::new())
+    }
+
+    /// Folds or unfolds a plugin's block.
     pub(crate) fn panel_fold(&mut self, plugin: &str, folded: bool) -> Result<(), String> {
         let active = self.panel_block(plugin).ok_or_else(|| format!("plugin {plugin} has no panel block"))?.active;
         self.panel.blocks.entry(BlockKey::panel(plugin)).or_default().fold = Some((folded, active));

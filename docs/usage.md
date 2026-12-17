@@ -478,7 +478,7 @@ notifications arrive.
 
 - **Sound** shows banners and plays notification sounds.
 - **Silent** (the default) shows banners with sound off. Turn on **Alarms still
-  ring** in the Silent menu to hear alarms from Timers.
+  ring** in the Silent menu to hear alarms, such as those from Timers.
 - **Do not disturb** silences notifications and hides ordinary banners.
   Critical notifications, including Timers alarms, still show a banner.
 
@@ -519,8 +519,9 @@ working while the panel has the keyboard.
 The bell button on each card sets the sound for that app. Choose **Like other
 apps** for the default family, pick Vibes, Knock or Breath, or choose **Off**.
 The panel saves the choice in [`[notifications.app_sounds]`](configuration.md#notifications).
-Apps that send the `suppress-sound` hint stay quiet. When a Timers alarm
-sounds, it repeats until you dismiss the notification, for up to two minutes.
+Apps that send the `suppress-sound` hint stay quiet. When an alarm, such as
+one from Timers or [a plugin](plugins.md#alarms), sounds, it repeats until you
+dismiss the notification, for up to two minutes.
 
 The eye button on a card in the panel decides whether that app's
 notifications show in full on Tileception's own lock screen: open when they

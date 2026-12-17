@@ -479,10 +479,10 @@ impl Greeter {
         list.extend([
             (Action::Suspend, "Suspend".to_string()),
             (Action::Restart, "Restart".to_string()),
-            (Action::PowerOff, "Shut down".to_string()),
+            (Action::PowerOff, "Power off".to_string()),
         ]);
         if !self.locked() && std::path::Path::new("/sys/firmware/efi").exists() {
-            list.push((Action::More, "More…".to_string()));
+            list.push((Action::More, "More...".to_string()));
             if !query.trim().is_empty() {
                 list.push((Action::Firmware, "Restart into UEFI".to_string()));
             }
@@ -1292,7 +1292,7 @@ impl Tileception {
                     greeter.failed_at = Some(Instant::now());
                     let body = if greeter.other() {
                         greeter.named = false;
-                        format!("Authentication failed for \u{201c}{login}\u{201d}")
+                        format!("Authentication failed for \"{login}\"")
                     } else {
                         format!("Wrong password for {login} ({} attempt)", ordinal(greeter.attempts))
                     };
