@@ -182,8 +182,10 @@ shlibs=$(cd "$shlibs_dir" && dpkg-shlibdeps -O "$abs_bin" "$abs_helper" "$abs_up
     | sed -n 's/^shlibs:Depends=//p')
 
 # Companion programs, from deps/debian.txt: Xwayland is required, the rest of
-# the runtime group is recommended (apt installs it by default) and the
-# optional group is suggested. dbus-daemon is only there for the tests.
+# the runtime group and the recommended group are recommended (apt installs
+# them by default) and the optional group is suggested. dbus-daemon is only
+# there for the tests. A package named differently per release (`new|old`)
+# becomes alternatives, so one .deb suits each of them.
 group() {
     awk -v group="$1" '
         /^\[/ { g = substr($0, 2, length($0) - 2); next }
@@ -195,6 +197,8 @@ recommends=$(group runtime | grep -vx -e xwayland -e dbus-daemon | paste -sd, - 
 # The repository's key and source (build-keyring-deb.sh), so key changes reach
 # installs from the apt repository; a .deb installed by hand goes without.
 recommends="tileception-archive-keyring, $recommends"
+recommended=$(group recommended | sed 's/|/ | /g' | paste -sd, - | sed 's/,/, /g')
+recommends="$recommends${recommended:+, $recommended}"
 suggests=$(group optional | paste -sd, - | sed 's/,/, /g')
 # For the login screen, `tileception --greeter`.
 suggests="greetd, $suggests"
