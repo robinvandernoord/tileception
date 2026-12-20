@@ -83,8 +83,111 @@ pub fn pack(header: &Header, pixels: &[u8], changed: &[Area]) -> Vec<Picture> {
     messages
 }
 
+/// What the other machine shows of a picture, kept by the sender.
+///
+/// Programs often redraw all of a window without changing a pixel, for example
+/// when the pointer enters a part of it. The damage then covers the whole
+/// window; comparing with what went before leaves only what really changed.
+#[derive(Debug, Default)]
+pub struct Shown {
+    width: u32,
+    height: u32,
+    /// RGBA rows, `UNKNOWN` where the other machine may show anything.
+    pixels: Vec<u8>,
+}
+
+/// A see-through pixel with a colour, which no window draws. Should one do so
+/// all the same, not sending it is not visible.
+const UNKNOWN: [u8; 4] = [1, 2, 3, 0];
+
+impl Shown {
+    /// The other machine starts over: everything goes again.
+    pub fn reset(&mut self) {
+        *self = Shown::default();
+    }
+
+    /// Something other than exact pixels went for `area`, such as video.
+    pub fn forget(&mut self, area: Area) {
+        let right = area.left.saturating_add(area.width).min(self.width) as usize;
+        let bottom = area.top.saturating_add(area.height).min(self.height) as usize;
+        let (left, stride) = (area.left as usize, self.width as usize * 4);
+        if left >= right {
+            return;
+        }
+        for line in area.top as usize..bottom {
+            let row = &mut self.pixels[line * stride + left * 4..line * stride + right * 4];
+            row.as_chunks_mut::<4>().0.fill(UNKNOWN);
+        }
+    }
+
+    /// The parts of `areas` that differ from what the other machine shows. It
+    /// counts as shown from now on, so the caller has to send them all.
+    pub fn differences(&mut self, width: u32, height: u32, pixels: &[u8], areas: &[Area]) -> Vec<Area> {
+        if pixels.len() != width as usize * height as usize * 4 {
+            self.reset();
+            return areas.to_vec();
+        }
+        if (width, height) != (self.width, self.height) {
+            self.width = width;
+            self.height = height;
+            self.pixels = UNKNOWN.repeat(width as usize * height as usize);
+        }
+        let differing = changes(&self.pixels, pixels, width, height, areas);
+        let stride = width as usize * 4;
+        for area in &differing {
+            for line in (area.top..area.top + area.height).map(|line| line as usize) {
+                let start = line * stride + area.left as usize * 4;
+                let row = start..start + area.width as usize * 4;
+                self.pixels[row.clone()].copy_from_slice(&pixels[row]);
+            }
+        }
+        differing
+    }
+
+    /// The same, without counting it as shown.
+    pub fn look(&self, width: u32, height: u32, pixels: &[u8], areas: &[Area]) -> Vec<Area> {
+        if (width, height) != (self.width, self.height) {
+            return areas.to_vec();
+        }
+        changes(&self.pixels, pixels, width, height, areas)
+    }
+}
+
+/// The parts of `areas` where two pictures of the same size differ; all of
+/// them for pictures of another size.
+pub fn changes(before: &[u8], after: &[u8], width: u32, height: u32, areas: &[Area]) -> Vec<Area> {
+    let size = width as usize * height as usize * 4;
+    if before.len() != size || after.len() != size {
+        return areas.to_vec();
+    }
+    let tiles = areas.iter().flat_map(|area| cut(*area, width, height));
+    tiles.filter_map(|tile| change(before, after, width, tile)).collect()
+}
+
+/// The smallest part of `tile` around everything that differs.
+fn change(before: &[u8], after: &[u8], width: u32, tile: Area) -> Option<Area> {
+    let stride = width as usize * 4;
+    let row = tile.width as usize * 4;
+    let (mut top, mut bottom, mut left, mut right) = (None, 0, row, 0);
+    for line in tile.top..tile.top + tile.height {
+        let start = line as usize * stride + tile.left as usize * 4;
+        let (new, old) = (&after[start..start + row], &before[start..start + row]);
+        if new == old {
+            continue;
+        }
+        top.get_or_insert(line);
+        bottom = line + 1;
+        let differs = |(new, old): (&u8, &u8)| new != old;
+        left = left.min(new.iter().zip(old).position(differs).unwrap_or(row));
+        right = right.max(new.iter().zip(old).rposition(differs).map_or(0, |last| last + 1));
+    }
+    let top = top?;
+    let (left, right) = (left as u32 / 4, (right as u32).div_ceil(4));
+    Some(Area { left: tile.left + left, top, width: right - left, height: bottom - top })
+}
+
 /// An area clipped to the picture and cut into tiles.
-fn cut(area: Area, width: u32, height: u32) -> Vec<Area> {
+pub fn cut(area: Area, width: u32, height: u32) -> Vec<Area> {
     let right = area.left.saturating_add(area.width).min(width);
     let bottom = area.top.saturating_add(area.height).min(height);
     let mut tiles = Vec::new();
@@ -124,14 +227,24 @@ pub fn pack_rgba(width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
     Some(lz4_flex::compress_prepend_size(pixels)).filter(|packed| packed.len() <= PICTURE_BUDGET)
 }
 
+/// Decompresses exactly `length` bytes. The size the sender claims is only
+/// compared: the memory taken is what the picture's checked size needs.
+fn decompress(packed: &[u8], length: usize) -> Option<Vec<u8>> {
+    let (claimed, block) = lz4_flex::block::uncompressed_size(packed).ok()?;
+    if claimed != length {
+        return None;
+    }
+    let mut pixels = vec![0; length];
+    (lz4_flex::block::decompress_into(block, &mut pixels).ok()? == length).then_some(pixels)
+}
+
 /// A received small picture's RGBA rows, when they make sense.
 pub fn unpack_rgba(width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
     let fits = width > 0 && height > 0 && width <= LARGEST_SMALL && height <= LARGEST_SMALL;
     if !fits || pixels.len() > PICTURE_BUDGET {
         return None;
     }
-    let pixels = lz4_flex::decompress_size_prepended(pixels).ok()?;
-    (pixels.len() == width as usize * height as usize * 4).then_some(pixels)
+    decompress(pixels, width as usize * height as usize * 4)
 }
 
 /// A pointer picture of RGBA rows, ready to send: the usual arrow instead
@@ -166,27 +279,41 @@ pub struct Canvas {
 }
 
 impl Canvas {
+    /// Makes the picture this size, starting afresh when it was another.
+    /// False for a size no picture has.
+    pub fn fit(&mut self, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 || width > LARGEST || height > LARGEST {
+            return false;
+        }
+        if (width, height) != (self.width, self.height) {
+            self.width = width;
+            self.height = height;
+            self.pixels = vec![0; width as usize * height as usize * 4];
+        }
+        true
+    }
+
     /// Paints one message's tiles, starting afresh when the size changed.
     /// False when the message does not make sense; nothing is painted then.
     pub fn paint(&mut self, picture: &Picture) -> bool {
-        if picture.width == 0 || picture.height == 0 || picture.width > LARGEST || picture.height > LARGEST {
+        if !self.fit(picture.width, picture.height) {
             return false;
         }
-        if (picture.width, picture.height) != (self.width, self.height) {
-            self.width = picture.width;
-            self.height = picture.height;
-            self.pixels = vec![0; picture.width as usize * picture.height as usize * 4];
-        }
         let fits = |tile: &Tile| {
-            tile.left.checked_add(tile.width).is_some_and(|right| right <= self.width)
+            (1..=TILE_WIDTH).contains(&tile.width)
+                && (1..=TILE_HEIGHT).contains(&tile.height)
+                && tile.left.checked_add(tile.width).is_some_and(|right| right <= self.width)
                 && tile.top.checked_add(tile.height).is_some_and(|bottom| bottom <= self.height)
         };
         let mut rows = Vec::with_capacity(picture.tiles.len());
         for tile in &picture.tiles {
-            let Ok(decompressed) = lz4_flex::decompress_size_prepended(&tile.pixels) else { return false };
-            if !fits(tile) || decompressed.len() != tile.width as usize * tile.height as usize * 4 {
+            // Each tile's place and size before its pixels.
+            if !fits(tile) {
                 return false;
             }
+            let Some(decompressed) = decompress(&tile.pixels, tile.width as usize * tile.height as usize * 4) else {
+                return false;
+            };
             rows.push(decompressed);
         }
         let stride = self.width as usize * 4;
@@ -269,6 +396,32 @@ mod tests {
     }
 
     #[test]
+    fn a_redraw_without_changes_sends_nothing() {
+        let (width, height) = (300, 170);
+        let whole = Area { left: 0, top: 0, width, height };
+        let mut shown = Shown::default();
+        let mut pixels = noise(width, height, 3);
+        let all = shown.differences(width, height, &pixels, &[whole]);
+        assert_eq!(all.iter().map(|area| area.width * area.height).sum::<u32>(), width * height);
+        assert_eq!(shown.differences(width, height, &pixels, &[whole]), []);
+        // Two pixels of one tile: the smallest part around both.
+        for (column, line) in [(140, 10), (150, 12)] {
+            let start = ((line * width + column) * 4) as usize;
+            pixels[start] ^= 0x55;
+        }
+        let part = Area { left: 140, top: 10, width: 11, height: 3 };
+        assert_eq!(shown.differences(width, height, &pixels, &[whole]), [part]);
+        assert_eq!(shown.differences(width, height, &pixels, &[whole]), []);
+        // Video went there: the exact pixels go again.
+        shown.forget(part);
+        assert_eq!(shown.differences(width, height, &pixels, &[whole]), [part]);
+        shown.forget(Area { left: 400, top: 0, width: 10, height: 10 });
+        // Another size, or a receiver that starts over.
+        shown.reset();
+        assert_eq!(shown.differences(width, height, &pixels, &[whole]), all);
+    }
+
+    #[test]
     fn many_small_tiles_still_fit_one_noise_message_each() {
         let (width, height) = (4096, 4096);
         let pixels = vec![0; width as usize * height as usize * 4];
@@ -299,22 +452,60 @@ mod tests {
         assert!(messages[0].last && messages[0].tiles.is_empty());
     }
 
+    /// A picture of 256 by 256 pixels with one tile.
+    fn with_tile(left: u32, top: u32, width: u32, height: u32, pixels: Vec<u8>) -> Picture {
+        Picture {
+            window: 1,
+            serial: 1,
+            width: 256,
+            height: 256,
+            scale: 1.0,
+            body: Area { left: 0, top: 0, width: 256, height: 256 },
+            popups: Vec::new(),
+            grab: false,
+            tiles: vec![Tile { left, top, width, height, pixels }],
+            last: true,
+        }
+    }
+
+    fn packed(length: usize) -> Vec<u8> {
+        lz4_flex::compress_prepend_size(&vec![7; length])
+    }
+
     #[test]
     fn tiles_outside_the_picture_are_refused() {
         let mut canvas = Canvas::default();
-        let pixels = lz4_flex::compress_prepend_size(&[0; 16]);
-        let picture = Picture {
-            window: 1,
-            serial: 1,
-            width: 4,
-            height: 4,
-            scale: 1.0,
-            body: Area { left: 0, top: 0, width: 4, height: 4 },
-            popups: Vec::new(),
-            grab: false,
-            tiles: vec![Tile { left: 3, top: 3, width: 2, height: 2, pixels }],
-            last: true,
-        };
-        assert!(!canvas.paint(&picture));
+        assert!(canvas.paint(&with_tile(254, 254, 2, 2, packed(16))));
+        assert!(!canvas.paint(&with_tile(255, 255, 2, 2, packed(16))));
+        assert!(!canvas.paint(&with_tile(u32::MAX, 0, 2, 2, packed(16))));
+    }
+
+    #[test]
+    fn empty_and_oversized_tiles_are_refused() {
+        let mut canvas = Canvas::default();
+        assert!(!canvas.paint(&with_tile(0, 0, 0, 1, packed(0))));
+        assert!(!canvas.paint(&with_tile(0, 0, 0, 0, packed(0))));
+        assert!(!canvas.paint(&with_tile(0, 0, 1, 0, packed(0))));
+        assert!(!canvas.paint(&with_tile(0, 0, TILE_WIDTH + 1, 1, packed((TILE_WIDTH as usize + 1) * 4))));
+        assert!(!canvas.paint(&with_tile(0, 0, 1, TILE_HEIGHT + 1, packed((TILE_HEIGHT as usize + 1) * 4))));
+    }
+
+    #[test]
+    fn pixels_of_another_size_than_the_tile_are_refused() {
+        let mut canvas = Canvas::default();
+        assert!(!canvas.paint(&with_tile(0, 0, 2, 2, packed(12))));
+        assert!(!canvas.paint(&with_tile(0, 0, 2, 2, packed(20))));
+        assert!(!canvas.paint(&with_tile(0, 0, 2, 2, Vec::new())));
+        // Claims the right size, and holds more or less than that.
+        for length in [12_usize, 20] {
+            let mut lying = packed(length);
+            lying[..4].copy_from_slice(&16_u32.to_le_bytes());
+            assert!(!canvas.paint(&with_tile(0, 0, 2, 2, lying)));
+        }
+        // Claims far more than any tile has, without taking the memory.
+        let mut huge = packed(16);
+        huge[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(unpack_rgba(2, 2, &huge), None);
+        assert!(!canvas.paint(&with_tile(0, 0, 2, 2, huge)));
     }
 }

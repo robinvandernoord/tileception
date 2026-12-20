@@ -8,13 +8,31 @@ description = "Sharing input and the clipboard between Tileception machines"
 [lints]
 workspace = true
 
+# Without features this is the protocol alone (messages, the handshake and
+# the encrypted channel, pictures), with no I/O: it builds for wasm, where
+# the browser client uses it. The compositor takes the default.
+[features]
+default = ["service", "web"]
+# Connections between machines: TCP, mDNS and threads, and video through
+# the system's OpenH264.
+service = ["dep:getrandom", "dep:libloading", "dep:mdns-sd", "dep:tracing"]
+# The certificate browsers pin, which both sides derive from the week.
+cert = ["dep:p256", "dep:sha2"]
+# Browsers connecting over WebTransport, next to the TCP listener.
+web = ["service", "cert", "dep:tokio", "dep:wtransport"]
+
 [dependencies]
-getrandom = "0.3"
+getrandom = { version = "0.3", optional = true }
+libloading = { version = "0.8", optional = true }
 lz4_flex = "0.11"
-mdns-sd = "0.21"
+mdns-sd = { version = "0.21", optional = true }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"], optional = true }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
+sha2 = { version = "0.10", optional = true }
 snow = "0.10"
 spake2 = "0.4"
-tracing = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"], optional = true }
+tracing = { version = "0.1", optional = true }
+wtransport = { version = "0.7", default-features = false, features = ["ring", "quinn"], optional = true }
 zeroize = "1"

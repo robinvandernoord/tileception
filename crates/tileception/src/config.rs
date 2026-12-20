@@ -52,6 +52,8 @@ pub struct ConfigFile {
     pub bluetooth: crate::bundled::bluetooth::BluetoothConfig,
     pub shell: crate::shell::ShellConfig,
     pub duck: crate::duck::DuckConfig,
+    /// Computer use: agents seeing the screen and using windows.
+    pub computer: crate::computer::ComputerConfig,
     /// Formats and sizes for area screenshots.
     pub capture: crate::shot::CaptureConfig,
     /// `[wizard]`, once called `[doctor]`, which still works.
@@ -747,6 +749,7 @@ impl Tileception {
             self.publish_greeter_card();
         }
         self.configure_touchpads();
+        self.computer_startup();
         // Also lays everything out again.
         if let Err(error) = self.configure_outputs() {
             self.config.file.outputs = old.outputs;

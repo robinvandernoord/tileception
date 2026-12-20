@@ -329,10 +329,12 @@ impl Tileception {
         true
     }
 
-    /// Whether input from this machine may be used here now. Waking the
-    /// screen takes the input, as it does locally.
-    fn remote_input_allowed(&mut self, peer: PeerId) -> bool {
-        self.handoff.active_edge(peer).is_some() && !self.is_locked() && !self.idle_activity()
+    /// Whether input from this machine may be used here now: one linked at
+    /// an edge, or watching this machine's screen. Waking the screen takes
+    /// the input, as it does locally.
+    pub(crate) fn remote_input_allowed(&mut self, peer: PeerId) -> bool {
+        let sharing = self.handoff.active_edge(peer).is_some() || self.handoff.watches.watching(peer);
+        sharing && !self.is_locked() && !self.idle_activity()
     }
 
     pub(crate) fn remote_enter(&mut self, peer: PeerId, along: f64) {

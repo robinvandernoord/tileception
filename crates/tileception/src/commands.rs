@@ -115,6 +115,8 @@ pub enum Command {
     Doctor(Option<String>),
     /// Pretend input, for scripted tests (headless or nested only).
     Inject(crate::inject::Inject),
+    /// Computer use: observe the screen, or run a list of actions.
+    Computer(crate::computer::ComputerCommand),
     /// Makes this ACP Registry agent the doctor's.
     DoctorUse(String),
     /// How much the doctor's agent may do without asking.
@@ -145,8 +147,8 @@ pub enum Command {
     DuckKey(u32, crate::config::Mods),
     /// The network card, Wi-Fi and the network's status.
     Network(NetworkCommand),
-    /// A key pressed while the network card is open (not available as text).
-    NetworkKey(u32, crate::config::Mods),
+    /// A key for the open popover's field (not available as text).
+    PopoverKey(u32, crate::config::Mods),
     /// A key pressed while the notification panel has the keyboard (not available as text).
     NotificationPanelKey(u32, crate::config::Mods),
     /// Tells applications to use their dark or light style, until the
@@ -279,10 +281,27 @@ Shell:
                             place a machine at an edge (left, right, top,
                             bottom), as dragging its card there does
   handoff dismiss [machine] stop sharing with a machine, or decline it
-  handoff retry             ask again about machines declined before
+  handoff retry [machine]   share again with those declined or stopped before
   handoff resume            share again after a lock paused it
   handoff home              bring input back (also Ctrl+Super+Escape)
   handoff reclaim [machine] bring this machine's windows back from others
+  handoff mirror [machine]  show a Tileception computer's screen in a window
+                            omit the name if only one computer is connected
+  handoff unmirror [machine]
+                            close a mirror window, optionally by computer name
+  handoff unwatch [name]    stop all mirror viewers or a named computer or browser
+                            name an extending browser to stop it too
+  handoff browsers          list paired browsers, and which mirror this screen
+  handoff mode <browser> mirror|extend
+                            mirror this screen in a browser, or extend onto it
+  handoff pairing mirror|extend
+                            set the mode for the browser waiting for a pairing code
+  handoff forget <browser>  unpair a browser
+  computer observe [JSON]   list windows and capture a screenshot by default
+                            skip the screenshot with {\"image\": false}
+  computer act JSON         run actions and report the resulting screen
+  computer check            check whether computer use is allowed and ask if needed
+  computer stop             stop computer use and revoke access
   updates                   list pending updates and other maintenance tasks
   updates check             refresh the package lists (asks for your password)
   updates install [security|package...]
@@ -351,7 +370,9 @@ Simulated input (headless or nested only):
   press [left|right|middle] press and hold a mouse button (for dragging); pair
                             with release
   release [left|right|middle]
-  scroll <notches>          scroll the mouse wheel (negative scrolls up)
+  scroll <notches> [horizontal]
+                            scroll the mouse wheel (negative scrolls up, or
+                            left with horizontal)
   key <combo> [hold <ms>]   press a key (e.g. Return or Super+slash),
                             optionally holding for <ms>
   keydown <key>             hold a key down (keydown Alt, then press and
@@ -542,6 +563,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         | "gesture" | "touch" => {
             return crate::inject::parse(verb, rest).map(Command::Inject);
         }
+        "computer" => return crate::computer::parse(rest).map(Command::Computer),
         "colour-scheme" | "color-scheme" => {
             return crate::theme::ColourScheme::parse(rest).map(Command::ColourScheme);
         }
@@ -792,6 +814,7 @@ impl Tileception {
             Command::DoctorKey(sym, mods) => self.doctor_key(sym, mods),
             Command::DoctorUse(agent_id) => self.use_doctor_agent(agent_id),
             Command::Inject(input) => self.inject(input)?,
+            Command::Computer(command) => return self.computer(command),
             Command::DoctorMode(mode) => self.set_doctor_mode(mode),
             Command::DoctorTools { token, plugin } => return self.doctor_tools_command(&token, &plugin),
             Command::DoctorCall { token, plugin, tool, arguments } => {
@@ -803,7 +826,9 @@ impl Tileception {
             Command::FeedbackKey(sym, mods) => self.feedback_key(sym, mods),
             Command::DuckKey(sym, mods) => self.duck_key(sym, mods),
             Command::Network(command) => return self.network_command(command),
-            Command::NetworkKey(sym, mods) => self.network_key(sym, mods),
+            Command::PopoverKey(sym, mods) => {
+                self.chip_popover_key(sym, mods);
+            }
             Command::NotificationPanelKey(sym, mods) => self.notification_panel_key(sym, mods),
             Command::PowerMenuKey(sym) => self.power_menu_key(sym),
             Command::LauncherKey(sym, mods) => self.launcher_key(sym, mods),

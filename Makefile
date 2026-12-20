@@ -1,6 +1,6 @@
 # Tileception: common tasks. `make` on its own lists them.
 
-.PHONY: help tools codespace container deps check-deps build clean test fmt lint install uninstall setup install-greeter uninstall-greeter try-greeter nested video deb deb-docker release changelog
+.PHONY: help tools codespace container deps check-deps build clean test fmt lint install uninstall setup install-greeter uninstall-greeter try-greeter nested web video deb deb-docker release changelog
 
 # The binary bootstrap installs here, including when CARGO_HOME is customised.
 export PATH := $(if $(CARGO_HOME),$(CARGO_HOME),$(HOME)/.cargo)/bin:$(PATH)
@@ -26,6 +26,8 @@ help:
 	@echo "make uninstall-greeter  switch back to the previous login screen and remove it"
 	@echo "make try-greeter        run the greeter on a spare console, login screen untouched"
 	@echo "make nested      run a development build in a window"
+	@echo "make web         build the browser client into crates/tileception-handoff-web/public"
+	@echo "                 (needs the wasm32 target and wasm-bindgen-cli 0.2.100)"
 	@echo "make video       record and edit the promo video (target/promo;"
 	@echo "                 MUSIC=track.mp3 adds music, SCENES='2 4' re-records some)"
 	@echo "make deb         build optimised .deb packages for this system"
@@ -50,7 +52,7 @@ CODESPACE_ARGS ?= --ram 16 --idle-timeout 30
 
 codespace: tools
 	cargo plane --remote codespace setup codespace -y $(CODESPACE_ARGS)
-	cargo plane --remote codespace exec sh -c 'set -eu; sudo apt-get update; sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y $$(scripts/deps.sh list build) dbus-daemon fonts-dejavu-core; scripts/deps.sh check build'
+	cargo plane --remote codespace exec sh -c 'set -eu; sudo apt-get update; sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y $$(scripts/deps.sh list build recommended) dbus-daemon fonts-dejavu-core; scripts/deps.sh check build recommended'
 	@echo "Codespace server is fully prepared and ready to build Tileception."
 
 # A Docker or Podman build container on your own SSH host. The build
@@ -93,11 +95,15 @@ clean:
 
 # Support libraries keep independent workspaces. Cargo does not run dependency
 # tests, so run their tests and checks explicitly too.
-CRATES := $(wildcard crates/tileception-apps crates/tileception-notify crates/tileception-auth)
+CRATES := $(wildcard crates/tileception-apps crates/tileception-notify crates/tileception-auth crates/tileception-handoff-web)
+
+# Fail the video codec tests if they cannot load OpenH264.
+# Set REQUIRE_OPENH264=0 to allow those tests to skip when the library is unavailable.
+REQUIRE_OPENH264 ?= 1
 
 test: tools
-	cargo plane exec scripts/deps.sh check build
-	cargo plane test --workspace
+	cargo plane exec scripts/deps.sh check build $(if $(filter 1,$(REQUIRE_OPENH264)),recommended)
+	cargo plane exec env TILECEPTION_REQUIRE_OPENH264=$(REQUIRE_OPENH264) cargo test --workspace
 	@for c in $(CRATES); do echo "== $$c"; (cd $$c && cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test) || exit 1; done
 
 fmt: tools
@@ -135,6 +141,14 @@ try-greeter: tools
 nested: tools
 	scripts/build-clipboard-helper.sh target/dev-install
 	cargo plane run --profile dev-install -p tileception -- --nested
+
+# The browser client: the handoff protocol compiled to wasm, with its
+# JavaScript glue in public/pkg beside the page.
+WEB := crates/tileception-handoff-web
+web: tools
+	cd $(WEB) && cargo plane build --release --target wasm32-unknown-unknown
+	wasm-bindgen --target web --no-typescript --out-dir $(WEB)/public/pkg \
+		$(WEB)/target/wasm32-unknown-unknown/release/tileception_handoff_web.wasm
 
 # The promo video: headless demo sessions recorded scene by scene, then cut
 # together. The duck scene asks a real agent (PROMO_AGENT, codex-acp by
