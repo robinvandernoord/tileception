@@ -13,9 +13,9 @@ use smithay::{
 
 use crate::Tileception;
 
-const BTN_LEFT: u32 = 0x110;
-const BTN_RIGHT: u32 = 0x111;
-const BTN_MIDDLE: u32 = 0x112;
+pub(crate) const BTN_LEFT: u32 = 0x110;
+pub(crate) const BTN_RIGHT: u32 = 0x111;
+pub(crate) const BTN_MIDDLE: u32 = 0x112;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Inject {
@@ -28,8 +28,9 @@ pub enum Inject {
     Click { position: Option<(f64, f64)>, button: u32 },
     /// Presses or lets go of a button, as a mouse does: held, it drags.
     Button { button: u32, pressed: bool },
-    /// Turns the mouse wheel this many notches, down for more than 0.
-    Scroll(f64),
+    /// Scrolls the wheel by this many notches. Positive values scroll down
+    /// or, with `horizontal`, right.
+    Scroll { notches: f64, horizontal: bool },
     /// A key combination such as `Super+slash` or `Return`, let go at once
     /// or after `hold` milliseconds, as a held key is (Super+D peeks).
     Key { combo: String, hold: Option<u32> },
@@ -88,8 +89,9 @@ pub fn parse(verb: &str, rest: &str) -> Result<Inject, String> {
             Ok(Inject::Click { position, button })
         }
         "scroll" => match args[..] {
-            [notches] => Ok(Inject::Scroll(number(notches)?)),
-            _ => Err("scroll needs a number of notches, below 0 for up".into()),
+            [notches] => Ok(Inject::Scroll { notches: number(notches)?, horizontal: false }),
+            [notches, "horizontal"] => Ok(Inject::Scroll { notches: number(notches)?, horizontal: true }),
+            _ => Err("scroll needs a number of notches, below 0 for up, and horizontal for sideways".into()),
         },
         "key" => match args[..] {
             [combo] => Ok(Inject::Key { combo: combo.to_string(), hold: None }),
@@ -144,7 +146,7 @@ pub fn parse(verb: &str, rest: &str) -> Result<Inject, String> {
 }
 
 /// The left-hand key for a modifier's short name (`Super`, `Alt`), if it is one.
-fn modifier_key(name: &str) -> Option<&'static str> {
+pub(crate) fn modifier_key(name: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
         "super" | "logo" | "win" => Some("Super_L"),
         "shift" => Some("Shift_L"),
@@ -155,7 +157,7 @@ fn modifier_key(name: &str) -> Option<&'static str> {
 }
 
 /// A key by its xkb name, ignoring case when the exact name is unknown.
-fn keysym(name: &str) -> xkb::Keysym {
+pub(crate) fn keysym(name: &str) -> xkb::Keysym {
     let sym = xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS);
     if sym.raw() == 0 { xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE) } else { sym }
 }
@@ -182,6 +184,39 @@ impl Keys {
         self.locate(sym, 0, 2).map(|(code, level)| (code, level == 1))
     }
 
+    /// The keys a combination such as `ctrl+s` or `Return` holds, and the
+    /// key it then presses; Shift is held for a key that needs it.
+    pub(crate) fn combo(&self, combo: &str) -> Result<(Vec<Keycode>, Keycode), String> {
+        let mut parts: Vec<&str> = combo.split('+').map(str::trim).collect();
+        let key = parts.pop().ok_or("empty key")?;
+        let mut held = Vec::new();
+        for modifier in parts {
+            let name = modifier_key(modifier).ok_or_else(|| format!("unknown modifier {modifier:?}"))?;
+            held.push(self.find(xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS)).ok_or(name)?.0);
+        }
+        // A modifier on its own, such as a tap of Super, by its key's name.
+        let name = modifier_key(key).unwrap_or(key);
+        let (code, shift) = self.find(keysym(name)).ok_or_else(|| format!("no key gives {key:?}"))?;
+        if shift && held.is_empty() {
+            held.extend(self.find(xkb::Keysym::Shift_L).map(|shift_key| shift_key.0));
+        }
+        Ok((held, code))
+    }
+
+    /// The keys that type `text`, one press per character, with Shift held
+    /// where a character needs it.
+    pub(crate) fn typing(&self, text: &str) -> Result<Vec<(Vec<Keycode>, Keycode)>, String> {
+        let shift = self.find(xkb::Keysym::Shift_L).map(|shift_key| shift_key.0);
+        text.chars()
+            .map(|character| {
+                let sym = xkb::utf32_to_keysym(character as u32);
+                let (code, shifted) = self.find(sym).ok_or_else(|| format!("no key types {character:?}"))?;
+                let held: Vec<Keycode> = if shifted { shift.into_iter().collect() } else { Vec::new() };
+                Ok((held, code))
+            })
+            .collect()
+    }
+
     /// The key that gives a keysym in `layout`, and the shift level it is on,
     /// looking at the first `levels`: 1 is Shift, 2 AltGr, 3 both.
     pub(crate) fn locate(&self, sym: xkb::Keysym, layout: u32, levels: u32) -> Option<(Keycode, u32)> {
@@ -206,10 +241,27 @@ impl Tileception {
         if self.headless.is_none() && !self.nested {
             return Err("pretend input only works headless or nested".into());
         }
+        self.pretend(input)
+    }
+
+    /// Input on the person's seat, as theirs is: for scripts headless or
+    /// nested, and for an agent the person allowed where its own seat
+    /// cannot go (`computer_seat.rs`).
+    pub(crate) fn pretend(&mut self, input: Inject) -> Result<(), String> {
         let time = (self.now() * 1000.0) as u32;
         // This machine's own input, as a device's would be when it stays here.
         if self.handoff.forwarding.is_none() {
             self.used_here();
+            if matches!(
+                input,
+                Inject::Pointer(..)
+                    | Inject::Motion(..)
+                    | Inject::Click { .. }
+                    | Inject::Button { .. }
+                    | Inject::Scroll { .. }
+            ) {
+                self.mouse_used();
+            }
         }
         match input {
             Inject::Pointer(x_pos, y_pos) => {
@@ -249,17 +301,7 @@ impl Tileception {
             }
             Inject::Key { combo, hold } => {
                 let keys = Keys::new(&self.config.file.keyboard).ok_or("no keymap")?;
-                let mut parts: Vec<&str> = combo.split('+').map(str::trim).collect();
-                let key = parts.pop().ok_or("empty key")?;
-                let mut held = Vec::new();
-                for modifier in parts {
-                    let name = modifier_key(modifier).ok_or_else(|| format!("unknown modifier {modifier:?}"))?;
-                    held.push(keys.find(xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS)).ok_or(name)?.0);
-                }
-                let (code, shift) = keys.find(keysym(key)).ok_or_else(|| format!("no key gives {key:?}"))?;
-                if shift && held.is_empty() {
-                    held.extend(keys.find(xkb::Keysym::Shift_L).map(|shift_key| shift_key.0));
-                }
+                let (held, code) = keys.combo(&combo)?;
                 match hold {
                     None => self.tap(&held, code, time),
                     Some(millis) => self.hold(held, code, millis, time),
@@ -274,11 +316,7 @@ impl Tileception {
             }
             Inject::Type(text) => {
                 let keys = Keys::new(&self.config.file.keyboard).ok_or("no keymap")?;
-                let shift = keys.find(xkb::Keysym::Shift_L).map(|shift_key| shift_key.0);
-                for (index, character) in text.chars().enumerate() {
-                    let sym = xkb::utf32_to_keysym(character as u32);
-                    let (code, shifted) = keys.find(sym).ok_or_else(|| format!("no key types {character:?}"))?;
-                    let held: Vec<Keycode> = if shifted { shift.into_iter().collect() } else { Vec::new() };
+                for (index, (held, code)) in keys.typing(&text)?.into_iter().enumerate() {
                     self.tap(&held, code, time + 4 * index as u32);
                 }
             }
@@ -289,14 +327,17 @@ impl Tileception {
             Inject::GestureLift => self.gesture_end(false, time),
             Inject::Touch { from, target } => self.inject_touch(from, target, time),
             // As a wheel reports it: 120ths of a notch, and 15 pixels a notch.
-            Inject::Scroll(notches) => self.on_axis(&crate::input::AxisInput {
-                source: smithay::backend::input::AxisSource::Wheel,
-                time,
-                horizontal: None,
-                vertical: Some(notches * 15.0),
-                horizontal_v120: None,
-                vertical_v120: Some(notches * 120.0),
-            }),
+            Inject::Scroll { notches, horizontal } => {
+                let (pixels, v120) = (Some(notches * 15.0), Some(notches * 120.0));
+                self.on_axis(&crate::input::AxisInput {
+                    source: smithay::backend::input::AxisSource::Wheel,
+                    time,
+                    horizontal: if horizontal { pixels } else { None },
+                    vertical: if horizontal { None } else { pixels },
+                    horizontal_v120: if horizontal { v120 } else { None },
+                    vertical_v120: if horizontal { None } else { v120 },
+                })
+            }
         }
         Ok(())
     }
@@ -362,7 +403,8 @@ mod tests {
         assert!(parse("key", "Super+d hold").is_err());
         assert!(parse("key", "Super+d hold soon").is_err());
         assert!(parse("key", "Super+d Return").is_err());
-        assert_eq!(parse("scroll", "-2"), Ok(Inject::Scroll(-2.0)));
+        assert_eq!(parse("scroll", "-2"), Ok(Inject::Scroll { notches: -2.0, horizontal: false }));
+        assert_eq!(parse("scroll", "3 horizontal"), Ok(Inject::Scroll { notches: 3.0, horizontal: true }));
         assert!(parse("scroll", "").is_err());
         assert_eq!(parse("type", "make gaps smaller"), Ok(Inject::Type("make gaps smaller".into())));
         assert!(parse("pointer", "1").is_err());

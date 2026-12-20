@@ -234,6 +234,7 @@ impl Tileception {
                 self.close_calendar();
                 self.close_minimap();
                 self.close_network();
+                self.close_chip_popover();
                 self.close_tray();
                 self.tray.open = !open;
             }
@@ -253,6 +254,7 @@ impl Tileception {
             self.close_calendar();
             self.close_minimap();
             self.close_network();
+            self.close_chip_popover();
             self.tray.open = true;
             self.tray.offset = 0;
             self.tray.menu = Some(Menu {
@@ -283,6 +285,7 @@ impl Tileception {
             self.close_calendar();
             self.close_minimap();
             self.close_network();
+            self.close_chip_popover();
             self.tray.open = true;
             self.tray.offset = 0;
             self.tray.menu = Some(Menu {

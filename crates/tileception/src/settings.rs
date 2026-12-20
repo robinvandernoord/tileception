@@ -3199,7 +3199,10 @@ impl Tileception {
                 ("Terminal", text("general.terminal", "System default")),
             ],
             8 => vec![
-                ("Displays", format!("{} connected", self.all_outputs().len())),
+                (
+                    "Displays",
+                    format!("{} connected", self.connected_monitors().iter().filter(|monitor| monitor.enabled).count()),
+                ),
                 ("Full-edge crossing", switch("general.stretch_screen_edges")),
             ],
             _ => vec![("Sharing", switch("handoff.enabled")), ("Computers", self.handoff.peers.len().to_string())],

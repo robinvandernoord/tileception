@@ -161,6 +161,15 @@ impl Tileception {
             }
         }
         if screen.kind == Kind::Sharing {
+            let shown = Rect::new(list.x, list.y - 34., list.w, list.h + 34.);
+            for (index, row) in self.sharing_rows().iter().enumerate() {
+                for (place, action) in row.actions.iter().enumerate() {
+                    let rect = sharing_peer_button(list, screen.list_scroll, index, place, row.actions.len());
+                    if rect.y >= shown.y && rect.bottom() <= shown.bottom() {
+                        hits.push((rect, Action::Peer(row.peer, *action)));
+                    }
+                }
+            }
             let rect = Rect::new(body.x, body.y + height - screen.scroll + 4., body.w, 30.);
             if rect.y >= body.y && rect.bottom() <= body.bottom() {
                 hits.push((rect, Action::Advanced));
@@ -248,7 +257,7 @@ impl Tileception {
                 painter,
                 area,
                 screen.list_scroll,
-                (430. + self.handoff.peers.len() as f64 * 48. - layout.list.h).max(0.),
+                (sharing_height(self.sharing_rows().len()) - layout.list.h).max(0.),
                 theme,
             );
         } else {
@@ -652,6 +661,23 @@ impl Tileception {
                 );
                 continue;
             }
+            if let Action::Peer(peer, wanted) = *action {
+                let label = match wanted {
+                    PeerAction::ShowScreen => "Show its screen",
+                    PeerAction::HideScreen => "Hide its screen",
+                    PeerAction::Mirror => "Mirror instead",
+                    PeerAction::Extend => "Extend instead",
+                    PeerAction::Allow => "Allow again",
+                    PeerAction::BringBack => "Bring back",
+                    PeerAction::Forget if screen.forgetting == Some(peer) => "Confirm",
+                    PeerAction::Forget => "Forget",
+                };
+                let look = if wanted == PeerAction::Forget { Look::Warning } else { Look::Plain };
+                let hover = rect.contains(Point::new(self.settings.pointer.0, self.settings.pointer.1));
+                let focused = screen.focus == Some(*action);
+                painter.button(*rect, Button::new(label, look).focused(focused), hover);
+                continue;
+            }
             if *action == Action::Advanced {
                 painter.shape(
                     *rect,
@@ -877,12 +903,13 @@ impl Tileception {
             top += 96.;
         }
         painter.text(
-            "Connected computers",
+            "Computers and browsers",
             Rect::new(area.x, top, area.w, 30.),
             Style::new(12., theme.text).weight(500),
         );
         top += 32.;
-        if self.handoff.peers.is_empty() {
+        let rows = self.sharing_rows();
+        if rows.is_empty() {
             painter.text(
                 if self
                     .settings
@@ -898,16 +925,10 @@ impl Tileception {
                 Style::new(11., theme.muted).lines(3),
             );
         }
-        for peer in self.handoff.peers.values() {
-            let status = match &peer.link {
-                crate::handoff::Link::Linked { paused: Some(_), .. } => "Paused",
-                crate::handoff::Link::Linked { .. } => "Connected",
-                crate::handoff::Link::Asking { .. } => "Waiting for placement",
-                crate::handoff::Link::Dismissed => "Declined",
-            };
-            painter.text(&peer.name, Rect::new(area.x, top, area.w, 24.), Style::new(12., theme.text));
-            painter.text(status, Rect::new(area.x, top + 24., area.w, 20.), Style::new(10., theme.muted));
-            top += 48.;
+        for row in &rows {
+            painter.text(&row.name, Rect::new(area.x, top, area.w, 24.), Style::new(12., theme.text));
+            painter.text(&row.status, Rect::new(area.x, top + 24., area.w, 20.), Style::new(10., theme.muted));
+            top += PEER_ROW;
         }
     }
 
@@ -952,6 +973,33 @@ impl Tileception {
             }
         });
     }
+}
+
+/// How tall a computer's or browser's row is on the Sharing page.
+const PEER_ROW: f64 = 80.;
+
+/// How tall the Sharing page's list is with `peers` in it.
+pub(super) fn sharing_height(peers: usize) -> f64 {
+    430. + peers as f64 * PEER_ROW
+}
+
+/// Where the button at `place` of `count` is for the computer or browser at
+/// `index` in the Sharing page's list.
+fn sharing_peer_button(list: Rect, scroll: f64, index: usize, place: usize, count: usize) -> Rect {
+    // As drawn: the steps, the heading, then a row each.
+    let top = list.y - 20. - scroll + 36. + 3. * 96. + 32. + index as f64 * PEER_ROW;
+    let gap = 8.;
+    let width = (list.w - 28. - gap * (count as f64 - 1.)) / count as f64;
+    Rect::new(list.x + 14. + place as f64 * (width + gap), top + 46., width, 28.)
+}
+
+/// How far the Sharing page's list is scrolled to have the computer or
+/// browser at `index` of `count` in view, as little as it takes.
+pub(super) fn sharing_scroll_to(list: Rect, scroll: f64, index: usize, count: usize) -> f64 {
+    let button = sharing_peer_button(list, 0., index, 0, 1);
+    // Its name is above its buttons, and the list is shown from 34 above.
+    let (top, bottom) = (button.y - 46. - (list.y - 34.), button.bottom() + 6. - list.bottom());
+    scroll.max(bottom).min(top).clamp(0., (sharing_height(count) - list.h).max(0.))
 }
 
 pub(in crate::settings) fn draw_scrollbar(
@@ -999,5 +1047,27 @@ fn segments(field: &Field, width: f64) -> Option<&Vec<(String, String)>> {
             Some(options)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sharing_list_scrolls_to_a_peer_that_is_out_of_view() {
+        let list = Rect::new(24., 134., 200., 260.);
+        let in_view = |scroll, index| {
+            let button = sharing_peer_button(list, scroll, index, 0, 2);
+            button.y - 46. >= list.y - 34. && button.bottom() <= list.bottom()
+        };
+        assert!(!in_view(0., 0));
+        for index in [0, 3, 5] {
+            // From the top, from the end and from where it is already.
+            let down = sharing_scroll_to(list, 0., index, 6);
+            let back = sharing_scroll_to(list, sharing_height(6) - list.h, index, 6);
+            assert!(in_view(down, index) && in_view(back, index), "peer {index}");
+            assert!((sharing_scroll_to(list, down, index, 6) - down).abs() < 1e-9);
+        }
     }
 }

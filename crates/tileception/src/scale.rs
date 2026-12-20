@@ -307,6 +307,14 @@ impl Tileception {
     /// Target scale for `output`, in priority order: `TILECEPTION_SCALE`,
     /// its `[outputs]` entry (monitor or connector), `[outputs."*"]`, or a DPI guess.
     pub fn wanted_scale(&self, output: &Output) -> f64 {
+        // A browser's page knows its own, unless its screen has an entry.
+        if let Some(scale) = self.handoff.screens.scale_of(output) {
+            let setting = self.output_entry(&self.config.file.outputs, output).map(|entry| entry.scale);
+            return match setting {
+                Some(ScaleSetting::Fixed(fixed)) => tidy(fixed),
+                _ => scale,
+            };
+        }
         if let Some(scale) = std::env::var("TILECEPTION_SCALE").ok().and_then(|value| value.trim().parse::<f64>().ok())
         {
             return tidy(scale);

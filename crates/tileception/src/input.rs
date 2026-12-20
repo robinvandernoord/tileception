@@ -24,6 +24,8 @@ use crate::{
 };
 
 pub(crate) const BTN_LEFT: u32 = 0x110;
+/// Escape, as xkb numbers it.
+const ESCAPE: u32 = 9;
 pub(crate) const BTN_RIGHT: u32 = 0x111;
 pub(crate) const BTN_MIDDLE: u32 = 0x112;
 /// Pixels the pointer must travel before a press becomes a drag.
@@ -168,6 +170,15 @@ impl Tileception {
         ) {
             self.used_here();
         }
+        if matches!(
+            event,
+            InputEvent::PointerMotionAbsolute { .. }
+                | InputEvent::PointerMotion { .. }
+                | InputEvent::PointerButton { .. }
+                | InputEvent::PointerAxis { .. }
+        ) {
+            self.mouse_used();
+        }
         if self.handoff.away
             && matches!(
                 event,
@@ -292,6 +303,14 @@ impl Tileception {
             }
             self.forward_key(peer, code, key_state, time);
         } else if visible {
+            // The way home from another machine works from a browser too.
+            if code.raw() == ESCAPE && key_state == KeyState::Pressed {
+                let mods = self.seat.get_keyboard().map(|keyboard| keyboard.modifier_state()).unwrap_or_default();
+                if mods.logo && mods.ctrl && !mods.alt && !mods.shift && self.mouse_comes_home() {
+                    self.tap_armed = None;
+                    return;
+                }
+            }
             self.deliver_key(code, key_state, time);
         }
     }
@@ -509,9 +528,10 @@ impl Tileception {
                 return FilterResult::Intercept(vec![Command::DuckKey(sym, Mods::from_state(mods))]);
             }
             // Before the welcome screen, which is the launcher too.
-            if panels && state.network.zoom.open && (!state.launcher.open || state.launcher.home) {
-                // The network card has the keyboard while it is open; Super
-                // shortcuts and keys that do not type still work.
+            if panels && state.popover_typing() && (!state.launcher.open || state.launcher.home) {
+                // A popover with a field, such as the network's password,
+                // has the keyboard while it is open; Super shortcuts and
+                // keys that do not type still work.
                 let mut bound = held;
                 if state.nested && bound.alt && !bound.logo {
                     bound.alt = false;
@@ -524,9 +544,9 @@ impl Tileception {
                 if let Some(commands) = commands.filter(|matched| !matched.is_empty() && !types(sym)) {
                     return FilterResult::Intercept(commands.to_vec());
                 }
-                return FilterResult::Intercept(vec![Command::NetworkKey(sym, Mods::from_state(mods))]);
+                return FilterResult::Intercept(vec![Command::PopoverKey(sym, Mods::from_state(mods))]);
             }
-            if panels && state.updates_popover_key(sym, held) {
+            if panels && state.chip_popover_key(sym, held) {
                 return FilterResult::Intercept(Vec::new());
             }
             if panels
@@ -596,7 +616,10 @@ impl Tileception {
             }
             if sym == keysyms::KEY_Escape
                 && held == Mods::default()
-                && (state.close_calendar() || state.close_minimap() || state.close_updates_popover())
+                && (state.close_calendar()
+                    || state.close_minimap()
+                    || state.close_updates_popover()
+                    || state.close_chip_popover())
             {
                 return FilterResult::Intercept(Vec::new());
             }
@@ -861,6 +884,14 @@ impl Tileception {
             return;
         }
         if !self.is_locked() && self.power_menu.is_none() && self.tray.open && self.bar_motion(pos, time) {
+            return;
+        }
+        // A popover lies over the welcome screen and the dashboard, so what
+        // is being selected in its field comes before them.
+        if !self.is_locked() && self.power_menu.is_none() && self.popover_field_drag(point) {
+            let pointer = self.seat.get_pointer().expect("seat has a pointer");
+            pointer.motion(self, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
+            pointer.frame(self);
             return;
         }
         // A held dashboard item follows the pointer; the plugins' surfaces
@@ -1167,7 +1198,7 @@ impl Tileception {
             return;
         }
         if self.power_menu.is_none()
-            && (self.tray.open || self.network.zoom.open || state == ButtonState::Released)
+            && (self.tray.open || self.chip_popover_open() || state == ButtonState::Released)
             && self.bar_button(button, state == ButtonState::Pressed)
         {
             return;
@@ -1676,9 +1707,20 @@ impl Tileception {
     /// An implicit grab retains its press origin, so its motion must also be
     /// expressed relative to the press using the grabbed window's scale.
     pub(crate) fn scaled_pointer_motion(&self, pos: Point<f64, Logical>, grab_scale: (f64, f64)) -> ClientMotion {
+        self.scaled_motion_of(self.seat.get_pointer().as_ref(), pos, grab_scale)
+    }
+
+    /// [`Tileception::scaled_pointer_motion`] for any seat's pointer: the
+    /// agent's has grabs of its own.
+    pub(crate) fn scaled_motion_of(
+        &self,
+        pointer: Option<&smithay::input::pointer::PointerHandle<Self>>,
+        pos: Point<f64, Logical>,
+        grab_scale: (f64, f64),
+    ) -> ClientMotion {
         let mut under = self.surface_under(pos);
         let mut location = pos;
-        if let Some(start) = self.seat.get_pointer().and_then(|pointer| pointer.grab_start_data())
+        if let Some(start) = pointer.and_then(|pointer| pointer.grab_start_data())
             && start.focus.is_some()
         {
             location = start.location
@@ -1832,7 +1874,7 @@ impl AxisInput {
 }
 
 /// Keys that work whatever the config says.
-fn builtin(held: Mods, sym: u32, raw: u32, in_overview: bool) -> Option<Command> {
+pub(crate) fn builtin(held: Mods, sym: u32, raw: u32, in_overview: bool) -> Option<Command> {
     let plain = held == Mods::default();
     if in_overview && plain && sym == keysyms::KEY_Escape {
         return Some(Command::Action(Action::ExitOverview));

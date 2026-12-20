@@ -140,9 +140,7 @@ impl Tileception {
             return Ok(format!("home.enabled = {value} in {}", path.display()));
         }
         if !self.config.file.home.enabled {
-            return Err("the smart home is switched off: set enabled = true under [home], \
-                 or run `tileception msg home enable`"
-                .into());
+            return Err("the smart home is switched off: turn it on in Settings > Smart home".into());
         }
         match command {
             HomeCommand::Fold(folded) => self.panel_fold(PLUGIN, folded).map(|()| String::new()),

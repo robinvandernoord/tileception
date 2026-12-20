@@ -1,11 +1,16 @@
 //! Xwayland: X11 programs run as clients of an X server that is itself a
 //! Wayland client of Tileception. Their windows are arranged like any other.
 
-use std::{os::unix::io::OwnedFd, process::Stdio};
+use std::{
+    collections::{HashMap, VecDeque},
+    os::unix::io::OwnedFd,
+    process::Stdio,
+    time::{Duration, Instant},
+};
 
 use smithay::{
     delegate_xwayland_shell,
-    utils::{Logical, Rectangle},
+    utils::{Logical, Point, Rectangle},
     wayland::{
         selection::{
             SelectionTarget,
@@ -27,6 +32,54 @@ use smithay::{
 };
 
 use crate::{Tileception, focus::KeyboardFocus};
+
+/// How long a move asked of Xwayland counts as on its way. The X server
+/// answers within milliseconds; one it never reports (it changed nothing, or
+/// the window went) must not stand in for where the window is for ever.
+const MOVE_WAIT: Duration = Duration::from_secs(1);
+
+/// A place a menu was asked to move to, and when.
+type Asked = (Point<i32, Logical>, Instant);
+
+/// Where X11 menus were asked to go, by X window, until the X server reports
+/// each move. Several can be on their way at once, and the reports come one
+/// by one: where a menu is going is the last place asked, whichever earlier
+/// move was just reported, so the next move starts from there.
+#[derive(Default)]
+pub struct OverlayMoves {
+    asked: HashMap<u32, VecDeque<Asked>>,
+}
+
+impl OverlayMoves {
+    /// A move of `window` to `place` was sent.
+    pub(crate) fn asked(&mut self, window: u32, place: Point<i32, Logical>, now: Instant) {
+        self.asked.entry(window).or_default().push_back((place, now));
+    }
+
+    /// The X server reported `window` at `place`: the move there arrived,
+    /// and so did those asked before it. A place that was not asked for (its
+    /// program moved it) leaves the moves still on their way as they are.
+    pub(crate) fn reported(&mut self, window: u32, place: Point<i32, Logical>) {
+        let Some(moves) = self.asked.get_mut(&window) else { return };
+        if let Some(arrived) = moves.iter().position(|(asked, _)| *asked == place) {
+            moves.drain(..=arrived);
+        }
+        if moves.is_empty() {
+            self.asked.remove(&window);
+        }
+    }
+
+    /// Where `window` is going: the last place asked that is still on its
+    /// way.
+    pub(crate) fn heading(&self, window: u32, now: Instant) -> Option<Point<i32, Logical>> {
+        let (place, since) = self.asked.get(&window)?.back()?;
+        (now.saturating_duration_since(*since) < MOVE_WAIT).then_some(*place)
+    }
+
+    pub(crate) fn forget(&mut self, window: u32) {
+        self.asked.remove(&window);
+    }
+}
 
 impl Tileception {
     /// Starts Xwayland; X11 programs can run once it reports ready.
@@ -95,7 +148,12 @@ impl Tileception {
     /// with in smithay, missing any move or resize before the map. What X
     /// said at the map stands in until X reports a change.
     pub(crate) fn overlay_geometry(&self, overlay: &X11Surface) -> Rectangle<i32, Logical> {
-        self.x11_overlay_geometry.get(&overlay.window_id()).copied().unwrap_or_else(|| overlay.geometry())
+        let known = self.x11_overlay_geometry.get(&overlay.window_id()).copied().unwrap_or_else(|| overlay.geometry());
+        // On its way somewhere else, as this machine asked.
+        match self.x11_overlay_moves.heading(overlay.window_id(), Instant::now()) {
+            Some(place) => Rectangle::new(place, known.size),
+            None => known,
+        }
     }
 
     /// Place an X11 menu in the same scaled coordinates as its owning window.
@@ -172,6 +230,27 @@ impl Tileception {
             Ok(Err(_)) => {}
             Err(error) => {
                 tracing::warn!("lost the connection asking Xwayland where its menus are: {error}");
+                self.x11_query = None;
+            }
+        }
+    }
+
+    /// Moves an X11 menu or tooltip to `place` on the X screen. The window
+    /// manager's connection (smithay's) refuses to place windows that place
+    /// themselves, so this goes through our own, as any client's may. What
+    /// was asked stands in until X reports that move (`OverlayMoves`).
+    pub(crate) fn move_overlay(&mut self, overlay: &X11Surface, place: Rectangle<i32, Logical>) {
+        use x11rb::{
+            connection::Connection as _,
+            protocol::xproto::{ConfigureWindowAux, ConnectionExt as _},
+        };
+        let Some(connection) = self.x11_query() else { return };
+        let aux = ConfigureWindowAux::new().x(place.loc.x).y(place.loc.y);
+        let sent = connection.configure_window(overlay.window_id(), &aux).map(drop).and_then(|()| connection.flush());
+        match sent {
+            Ok(()) => self.x11_overlay_moves.asked(overlay.window_id(), place.loc, Instant::now()),
+            Err(error) => {
+                tracing::warn!("lost the connection moving a menu in Xwayland: {error}");
                 self.x11_query = None;
             }
         }
@@ -273,6 +352,7 @@ impl XwmHandler for Tileception {
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
         self.x11_overlays.retain(|overlay| overlay != &window);
         self.x11_overlay_geometry.remove(&window.window_id());
+        self.x11_overlay_moves.forget(window.window_id());
         self.handoff.windows.overlay_gone(&window);
         if let Some(window_id) = self.x11_window_id(&window) {
             self.forget_window(window_id);
@@ -285,6 +365,7 @@ impl XwmHandler for Tileception {
     fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
         self.x11_overlays.retain(|overlay| overlay != &window);
         self.x11_overlay_geometry.remove(&window.window_id());
+        self.x11_overlay_moves.forget(window.window_id());
         self.x11_refused_configure.remove(&window.window_id());
         self.handoff.windows.overlay_gone(&window);
         if let Some(window_id) = self.x11_window_id(&window) {
@@ -350,11 +431,12 @@ impl XwmHandler for Tileception {
         &mut self,
         _xwm: XwmId,
         window: X11Surface,
-        _geometry: Rectangle<i32, Logical>,
+        geometry: Rectangle<i32, Logical>,
         _above: Option<u32>,
     ) {
         if window.is_override_redirect() {
             self.x11_overlay_geometry.remove(&window.window_id());
+            self.x11_overlay_moves.reported(window.window_id(), geometry.loc);
         }
     }
 
@@ -470,5 +552,71 @@ impl XwmHandler for Tileception {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MENU: u32 = 0x40_0100;
+
+    fn place(left: i32, top: i32) -> Point<i32, Logical> {
+        (left, top).into()
+    }
+
+    #[test]
+    fn a_late_report_of_an_earlier_move_does_not_lose_a_later_one() {
+        let mut moves = OverlayMoves::default();
+        let now = Instant::now();
+        assert_eq!(moves.heading(MENU, now), None);
+        // Its window moves twice before the X server reports anything.
+        moves.asked(MENU, place(700, 300), now);
+        moves.asked(MENU, place(700, 500), now);
+        // The first move is reported: the menu is still going to the second
+        // place, and a third move starts from there, not from the first.
+        moves.reported(MENU, place(700, 300));
+        assert_eq!(moves.heading(MENU, now), Some(place(700, 500)));
+        moves.asked(MENU, place(100, 500), now);
+        moves.reported(MENU, place(700, 500));
+        assert_eq!(moves.heading(MENU, now), Some(place(100, 500)));
+        // With the last report, the X server's word is the menu's place.
+        moves.reported(MENU, place(100, 500));
+        assert_eq!(moves.heading(MENU, now), None);
+    }
+
+    #[test]
+    fn a_report_of_a_later_move_covers_the_ones_before_it() {
+        let mut moves = OverlayMoves::default();
+        let now = Instant::now();
+        moves.asked(MENU, place(10, 10), now);
+        moves.asked(MENU, place(20, 10), now);
+        moves.asked(MENU, place(30, 10), now);
+        moves.reported(MENU, place(20, 10));
+        assert_eq!(moves.heading(MENU, now), Some(place(30, 10)));
+    }
+
+    #[test]
+    fn a_place_nobody_asked_for_leaves_moves_on_their_way() {
+        let mut moves = OverlayMoves::default();
+        let now = Instant::now();
+        moves.asked(MENU, place(10, 10), now);
+        // The program moved its own menu meanwhile, or another menu moved.
+        moves.reported(MENU, place(55, 66));
+        moves.reported(MENU + 1, place(10, 10));
+        assert_eq!(moves.heading(MENU, now), Some(place(10, 10)));
+        assert_eq!(moves.heading(MENU + 1, now), None);
+    }
+
+    #[test]
+    fn a_move_never_reported_is_given_up_and_a_closed_menu_forgotten() {
+        let mut moves = OverlayMoves::default();
+        let now = Instant::now();
+        moves.asked(MENU, place(10, 10), now);
+        assert_eq!(moves.heading(MENU, now + MOVE_WAIT - Duration::from_millis(1)), Some(place(10, 10)));
+        assert_eq!(moves.heading(MENU, now + MOVE_WAIT), None);
+        moves.asked(MENU, place(20, 10), now);
+        moves.forget(MENU);
+        assert_eq!(moves.heading(MENU, now), None);
     }
 }

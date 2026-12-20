@@ -156,6 +156,7 @@ impl SessionLockHandler for Tileception {
         confirmation.lock();
         self.force_keyboard_focus_sync();
         self.handoff_lock_changed();
+        self.computer_lock_changed();
         self.sleep_check(false);
     }
 
@@ -166,6 +167,7 @@ impl SessionLockHandler for Tileception {
         tracing::info!("session unlocked");
         self.lock = LockState::Unlocked;
         self.force_keyboard_focus_sync();
+        self.handoff_lock_changed();
     }
 
     fn new_surface(&mut self, surface: LockSurface, wl_output: WlOutput) {
@@ -191,6 +193,7 @@ impl Tileception {
             self.end_greeter_keymap();
             self.greeter = None;
             self.force_keyboard_focus_sync();
+            self.handoff_lock_changed();
         }
     }
 

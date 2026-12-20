@@ -1628,23 +1628,28 @@ fn point_in(line: &str) -> Option<(f64, f64)> {
 }
 
 /// The screen scaled for sending, as PNG, with its thumbnails.
+///
+/// Scaled with `thumbnail`, which averages the pixels each one covers: as
+/// legible as a triangle filter for a screen of text, and three to four
+/// times faster on a large screen. The question waits for this.
 fn prepare_shot(mut rgba: Vec<u8>, width: u32, height: u32) -> Option<Prepared> {
-    use image::imageops::FilterType;
     // The scene has no meaningful alpha.
     for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
     let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(width, height, rgba)?);
-    let sent =
-        if width.max(height) > SEND_SIZE { image.resize(SEND_SIZE, SEND_SIZE, FilterType::Triangle) } else { image };
+    let sent = if width.max(height) > SEND_SIZE { image.thumbnail(SEND_SIZE, SEND_SIZE) } else { image };
     let mut png = Vec::new();
     image::DynamicImage::ImageRgb8(sent.to_rgb8())
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .map_err(|err| tracing::warn!("duck screenshot: {err}"))
         .ok()?;
-    let thumb = sent.resize_to_fill(THUMB, THUMB, FilterType::Triangle).to_rgba8();
+    // Square: the middle of the screen, as `resize_to_fill` would crop it.
+    let side = sent.width().min(sent.height());
+    let middle = sent.crop_imm((sent.width() - side) / 2, (sent.height() - side) / 2, side, side);
+    let thumb = middle.thumbnail_exact(THUMB, THUMB).to_rgba8();
     let thumb = (thumb.as_raw().clone(), thumb.width(), thumb.height());
-    let preview = sent.resize(PREVIEW.0, PREVIEW.1, FilterType::Triangle).to_rgba8();
+    let preview = sent.thumbnail(PREVIEW.0, PREVIEW.1).to_rgba8();
     let preview = (preview.as_raw().clone(), preview.width(), preview.height());
     Some(Prepared { png, sent: (sent.width(), sent.height()), thumb, preview })
 }
