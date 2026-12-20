@@ -25,7 +25,9 @@ for (const $compare of document.querySelectorAll(".compare")) {
     }
   });
   for (const name of ["pointerup", "pointercancel"]) {
-    $compare.addEventListener(name, () => $compare.classList.remove("dragging"));
+    $compare.addEventListener(name, () =>
+      $compare.classList.remove("dragging"),
+    );
   }
   $compare.addEventListener("keydown", (event) => {
     const now = Number($compare.getAttribute("aria-valuenow"));
@@ -68,7 +70,9 @@ function enlarge($media) {
   $zoom.showModal();
 }
 
-for (const $media of document.querySelectorAll(".media > img, .media > video")) {
+for (const $media of document.querySelectorAll(
+  ".media > img, .media > video",
+)) {
   $media.tabIndex = 0;
   $media.setAttribute("role", "button");
   $media.setAttribute("aria-haspopup", "dialog");

@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/../public"
 fail() { echo "check: $*" >&2; exit 1; }
 
-for f in index.html 404.html .htaccess install setup robots.txt sitemap.xml site.webmanifest \
+for f in index.html 404.html install setup robots.txt sitemap.xml site.webmanifest \
          favicon.svg favicon.ico apple-touch-icon.png icon-192.png icon-512.png og.png \
          assets/site.css assets/zoom.js assets/changelog.css assets/changelog.js \
          assets/download.css changelog/index.html download/index.html; do
@@ -57,12 +57,13 @@ PY
 
 sh -n install
 # The installer fetches setup from the site; it must be the script the packages
-# ship, so it is a link to it (deploy.sh uploads the file it points to).
+# ship, so it is a link to it (the Dockerfile copies the file it points to).
 [ "$(readlink setup)" = ../../resources/tileception-setup ] \
   || fail "setup must be a symlink to ../../resources/tileception-setup"
 sh -n setup
 uv run ../tools/changelog.py --check
-# The download page is made at deploy from the ISOs' manifest; it must render.
+# The download page is made from the ISOs' manifest when the image is built;
+# it must render.
 sample=$(mktemp)
 python3 ../tools/downloads.py --manifest ../tools/downloads-sample.json --out "$sample" >/dev/null
 grep -q 'tileception-ubuntu-26.04.1-amd64.iso' "$sample" || fail "the download page lists no ISO from the sample"
