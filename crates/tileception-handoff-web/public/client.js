@@ -231,14 +231,6 @@ function sameAddress(first, second) {
   );
 }
 
-// A private address: Firefox refuses WebTransport to these from a public
-// page (Mozilla bug 2093779).
-function isPrivate(host) {
-  return /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|\[f[cd]|\[fe80|.*\.local$)/i.test(
-    host,
-  );
-}
-
 export class Client extends EventTarget {
   state = "idle";
   machine = null;
@@ -372,13 +364,8 @@ export class Client extends EventTarget {
       !("VideoDecoder" in window) && "WebCodecs",
     ].filter(Boolean);
     if (missing.length) {
-      const firefoxAndroid =
-        /Android/.test(navigator.userAgent) &&
-        /Firefox/.test(navigator.userAgent);
       throw new Error(
-        firefoxAndroid
-          ? "Firefox on Android does not support what this page needs. Use Chrome, Edge, Vivaldi or another Chromium browser."
-          : `This page needs ${missing.join(", ")}. Use a recent Chrome, Edge or Vivaldi.`,
+        `This page needs ${missing.join(", ")}. Use a Chromium-based browser such as Chrome, Edge or Vivaldi. Unfortunately, Firefox and Safari aren't supported.`,
       );
     }
     await init();
@@ -672,11 +659,11 @@ export class Client extends EventTarget {
         return;
       }
       this.#close();
-      const firefox = /Firefox\//.test(navigator.userAgent) && isPrivate(host);
+      const firefox = /Firefox\//.test(navigator.userAgent);
       this.#state(
         "error",
         firefox
-          ? "Firefox blocks connections from this page to addresses on your local network (Mozilla bug 2093779). Use your machine's IPv6 address, or a Chromium browser such as Chrome, Edge or Vivaldi."
+          ? "Unfortunately, Firefox and Safari aren't supported. Use a Chromium-based browser such as Chrome, Edge or Vivaldi."
           : `No answer from ${address}. Check the address. On that machine, make sure Tileception is running, Allow browsers is on in Settings > Sharing, and the firewall allows UDP port ${port}. If this browser asked for local network access, allow it.`,
       );
       return;
@@ -987,7 +974,7 @@ export class Client extends EventTarget {
     if (was === "connecting" && link.record) {
       this.#state(
         "error",
-        `${this.machine?.name ?? "The machine"} no longer recognises this browser, or no longer allows browsers. Forget the machine in Settings > Machines here, then connect again to pair.`,
+        `${this.machine?.name ?? "The machine"} no longer recognises this browser or no longer allows browsers. Check Allow browsers in Settings > Sharing on that computer, then reconnect. If this message returns, choose Forget next to the computer in the browser's Settings > Machines. Reconnect for a new code.`,
       );
       return;
     }
