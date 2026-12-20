@@ -34,6 +34,8 @@ use crate::{
 };
 
 const ROW: f64 = 40.0;
+/// A card's image, in place of its icon.
+const CARD_IMAGE: f64 = 32.0;
 const SLIDER: f64 = 28.0;
 const HEADING: f64 = 24.0;
 const HEADER: f64 = 32.0;
@@ -65,6 +67,36 @@ const ROW_TREND: f64 = 72.0;
 const SEND_INTERVAL: f64 = 1.0 / 8.0;
 /// Below the blocks, before Do not disturb.
 const GAP: f64 = 10.0;
+
+/// Actions on any plugin's panel block through `tileception msg plugin <id> panel ...`, whether run
+/// directly, in a script or from a key binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelCommand {
+    /// `fold` (true) or `unfold`.
+    Fold(bool),
+    /// `view <title>`: one of the block's views.
+    View(String),
+    /// `select <row>`: a row by its id or title, showing its level bars.
+    Select(String),
+}
+
+pub const PANEL_USAGE: &str = "Use panel fold, panel unfold, panel view <title> or panel select <row>";
+
+impl PanelCommand {
+    /// Parses the subcommand and arguments after `panel`.
+    pub fn parse(rest: &str) -> Result<Self, String> {
+        let rest = rest.trim();
+        let (verb, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let tail = tail.trim();
+        match (verb, tail.is_empty()) {
+            ("fold", true) => Ok(PanelCommand::Fold(true)),
+            ("unfold", true) => Ok(PanelCommand::Fold(false)),
+            ("view", false) => Ok(PanelCommand::View(tail.into())),
+            ("select", false) => Ok(PanelCommand::Select(tail.into())),
+            _ => Err(PANEL_USAGE.into()),
+        }
+    }
+}
 
 /// A button above the notification history that Tab can reach: one of the
 /// media card's, or one on a plugin's card.
@@ -141,6 +173,40 @@ pub struct Panel {
     pub(crate) chip_order: Option<Vec<String>>,
     /// A chip held down, perhaps being dragged elsewhere in the bar.
     pub(crate) chip_drag: Option<ChipDrag>,
+    /// Accumulated scroll input on level bars that has yet to reach a full step.
+    wheel: f64,
+    /// Latest level set by the wheel while waiting for the plugin to update its block.
+    wheeled: Option<Wheeled>,
+}
+
+/// Uses the latest wheel-adjusted value for display and further scrolling until the plugin updates
+/// the block.
+#[derive(Clone)]
+struct Wheeled {
+    key: BlockKey,
+    row: String,
+    level: usize,
+    value: u32,
+    sent: Instant,
+}
+
+/// Time before a wheel-adjusted level falls back to the block's value.
+const WHEELED_FOR: f64 = 1.0;
+/// Change per wheel step on a numeric level bar.
+const LEVEL_STEP: u32 = 5;
+
+/// Returns the level after `steps` wheel steps, positive downwards. Each step moves by
+/// [`LEVEL_STEP`] or to the next label on a level with `steps` labels.
+fn level_stepped(level: &Level, from: u32, steps: i32) -> u32 {
+    let words = level.steps.len() as i64;
+    if words == 0 {
+        let moved = i64::from(from) - i64::from(steps) * i64::from(LEVEL_STEP);
+        return moved.clamp(0, 100) as u32;
+    }
+    // Find the first value that maps to the target label.
+    let word = (i64::from(from.min(100)) * words / 100).min(words - 1);
+    let chosen = (word - i64::from(steps)).clamp(0, words - 1);
+    ((chosen * 100 + words - 1) / words) as u32
 }
 
 /// A bar chip held: a click when let go where it was, else a drag that
@@ -194,6 +260,15 @@ impl Default for FieldState {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         FieldState { input: Default::default(), reveal: false, serial }
+    }
+}
+
+impl FieldState {
+    /// Initializes the field with its `value` or leaves a secret field empty.
+    pub(crate) fn starting(field: &Field) -> Self {
+        let mut state = FieldState::default();
+        state.input = crate::text_input::TextInput::new(field.initial());
+        state
     }
 }
 
@@ -544,7 +619,35 @@ impl Tileception {
         }
     }
 
-    /// Folds or unfolds a plugin's block, as `tileception msg home fold`.
+    /// Handles `tileception msg plugin <id> panel ...`. Folding always affects the panel block.
+    /// View changes and row selections target the open chip popover or fall back to the panel
+    /// block.
+    pub(crate) fn panel_command(&mut self, plugin: &str, command: PanelCommand) -> Result<String, String> {
+        let key = self.command_block(plugin);
+        match command {
+            PanelCommand::Fold(folded) => self.panel_fold(plugin, folded),
+            PanelCommand::View(title) => self.block_view(&key?, &title),
+            PanelCommand::Select(row) => self.block_select(&key?, &row),
+        }
+        .map(|()| String::new())
+    }
+
+    /// Returns the open chip popover or falls back to the plugin's panel block.
+    fn command_block(&self, plugin: &str) -> Result<BlockKey, String> {
+        if let Some(key) = self
+            .panel
+            .popover
+            .key
+            .as_ref()
+            .filter(|key| self.chip_popover_open() && key.plugin == plugin && matches!(key.spot, Spot::Chip(_)))
+        {
+            return Ok(key.clone());
+        }
+        self.panel_block(plugin).ok_or_else(|| format!("plugin {plugin} has no panel block"))?;
+        Ok(BlockKey::panel(plugin))
+    }
+
+    /// Folds or unfolds a plugin's block.
     pub(crate) fn panel_fold(&mut self, plugin: &str, folded: bool) -> Result<(), String> {
         let active = self.panel_block(plugin).ok_or_else(|| format!("plugin {plugin} has no panel block"))?.active;
         self.panel.blocks.entry(BlockKey::panel(plugin)).or_default().fold = Some((folded, active));
@@ -553,21 +656,21 @@ impl Tileception {
     }
 
     /// Chooses a block's view by title, case aside.
-    pub(crate) fn panel_view(&mut self, plugin: &str, title: &str) -> Result<(), String> {
-        let block = self.panel_block(plugin).ok_or_else(|| format!("plugin {plugin} has no panel block"))?;
+    fn block_view(&mut self, key: &BlockKey, title: &str) -> Result<(), String> {
+        let block = self.block(key).ok_or("plugin block is no longer available")?;
         let view = block
             .views
             .iter()
             .position(|view| view.title.eq_ignore_ascii_case(title))
             .ok_or_else(|| format!("no view called {title:?}"))?;
-        self.panel.blocks.entry(BlockKey::panel(plugin)).or_default().view = view;
+        self.panel.blocks.entry(key.clone()).or_default().view = view;
         self.schedule_render();
         Ok(())
     }
 
     /// Selects a row by id or title, showing its level bars.
-    pub(crate) fn panel_select(&mut self, plugin: &str, name: &str) -> Result<(), String> {
-        let block = self.panel_block(plugin).ok_or_else(|| format!("plugin {plugin} has no panel block"))?;
+    fn block_select(&mut self, key: &BlockKey, name: &str) -> Result<(), String> {
+        let block = self.block(key).ok_or("plugin block is no longer available")?;
         let mut rows = Vec::new();
         for view in &block.views {
             collect_rows(&view.items, &mut rows);
@@ -576,8 +679,8 @@ impl Tileception {
             .iter()
             .find(|row| row.key == name || row.title.eq_ignore_ascii_case(name.trim()))
             .ok_or_else(|| format!("no row called {name:?}"))?;
-        let key = row.key.clone();
-        self.panel.blocks.entry(BlockKey::panel(plugin)).or_default().selected = Some(key);
+        let selected = row.key.clone();
+        self.panel.blocks.entry(key.clone()).or_default().selected = Some(selected);
         self.schedule_render();
         Ok(())
     }
@@ -662,6 +765,43 @@ impl Tileception {
         }
         let Some(drag) = self.panel.drag.take() else { return false };
         self.panel_send_level(&drag.key, &drag.row, drag.level, drag.value);
+        true
+    }
+
+    /// Adjusts a plugin level bar in `layout` with the same scroll steps as sound sliders. Returns
+    /// whether the pointer was over a level bar.
+    pub(crate) fn panel_level_scroll(
+        &mut self,
+        layout: &PanelLayout,
+        point: Point,
+        amount: f64,
+        discrete: bool,
+    ) -> bool {
+        let Some((key, level)) = layout.blocks.iter().find_map(|laid| {
+            let level = laid.levels.iter().find(|level| {
+                let left = level.track.x - 112.0;
+                Rect::new(left, level.track.y, level.label.right() - left, level.track.h).contains(point)
+            })?;
+            Some((laid.key.clone(), level))
+        }) else {
+            return false;
+        };
+        let steps = crate::controls::wheel_steps(&mut self.panel.wheel, amount, discrete);
+        if steps == 0 {
+            return true;
+        }
+        let value = level_stepped(&level.level, level.value, steps);
+        if value != level.value {
+            self.panel.wheeled = Some(Wheeled {
+                key: key.clone(),
+                row: level.row.clone(),
+                level: level.index,
+                value,
+                sent: Instant::now(),
+            });
+            self.panel_send_level(&key, &level.row, level.index, value);
+            self.schedule_render();
+        }
         true
     }
 
@@ -947,8 +1087,18 @@ impl Tileception {
                 *cursor += height;
                 if selected {
                     for (index, level) in row.levels.iter().enumerate() {
-                        let value = match &self.panel.drag {
-                            Some(drag) if drag.key == *key && drag.row == row.key && drag.level == index => drag.value,
+                        let value = match (&self.panel.drag, &self.panel.wheeled) {
+                            (Some(drag), _) if drag.key == *key && drag.row == row.key && drag.level == index => {
+                                drag.value
+                            }
+                            (_, Some(wheeled))
+                                if wheeled.key == *key
+                                    && wheeled.row == row.key
+                                    && wheeled.level == index
+                                    && wheeled.sent.elapsed().as_secs_f64() < WHEELED_FOR =>
+                            {
+                                wheeled.value
+                            }
                             _ => level.value,
                         };
                         laid.levels.push(LevelLayout {
@@ -1718,11 +1868,11 @@ impl Tileception {
         let reveal = state.is_some_and(|state| state.reveal) || !field.secret;
         let size = theme.font_size * 0.92;
         let text_w = (laid.field.w - if field.secret { 70.0 } else { 20.0 }) as f32;
-        let empty = crate::text_input::TextInput::default();
+        let empty = crate::text_input::TextInput::new(field.initial());
         let input = state.map_or(&empty, |state| &state.input);
         if input.text.is_empty() {
             painter.text(
-                &field.placeholder,
+                if field.secret && field.saved { "Saved" } else { &field.placeholder },
                 Rect::new(laid.field.x + 10.0, laid.field.y, f64::from(text_w), laid.field.h),
                 Style::new(size, theme.muted.alpha(0.7)),
             );
@@ -1924,7 +2074,13 @@ impl Tileception {
             .shape(laid.rect, Shape { border_width: 1.0, border: theme.border, ..Shape::filled(fill, theme.radius) });
         let main = Rect::new(laid.rect.x, laid.title.y - 4.0, laid.rect.w, CARD - 16.0);
         let (_, colour) = tint(theme, card.tint);
-        painter.glyph(icon(card.icon.as_deref()), Rect::new(main.x + 6.0, main.y, 28.0, main.h), 20, colour);
+        let picture = card.image.as_deref().and_then(|src| self.card_picture(src));
+        if let Some((buffer, size)) = picture {
+            let room = Rect::new(main.x + 2.0, main.y + (main.h - CARD_IMAGE) / 2.0, CARD_IMAGE, CARD_IMAGE);
+            painter.image_scaled(&buffer, size, crate::dashboard::fit(size, room));
+        } else {
+            painter.glyph(icon(card.icon.as_deref()), Rect::new(main.x + 6.0, main.y, 28.0, main.h), 20, colour);
+        }
         if !card.value.is_empty() {
             painter.text(
                 &card.value,
@@ -2321,6 +2477,29 @@ pub(crate) fn draw_switch(painter: &mut Painter, track: Rect, lit: bool, pending
 #[allow(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wheel_steps_level_bars_as_it_steps_sliders() {
+        let mut scrolled = 0.0;
+        // One wheel notch is one step. Scrolling up raises the level.
+        assert_eq!(crate::controls::wheel_steps(&mut scrolled, -1.0, true), -1);
+        // Accumulate one step per 24 pixels of touchpad scrolling.
+        assert_eq!(crate::controls::wheel_steps(&mut scrolled, 20.0, false), 0);
+        assert_eq!(crate::controls::wheel_steps(&mut scrolled, 30.0, false), 2);
+        assert!((scrolled - 2.0).abs() < 1e-9);
+
+        let plain = Level { value: 40, ..Level::default() };
+        assert_eq!(level_stepped(&plain, 40, -1), 45);
+        assert_eq!(level_stepped(&plain, 40, 3), 25);
+        assert_eq!(level_stepped(&plain, 98, -2), 100);
+        assert_eq!(level_stepped(&plain, 3, 1), 0);
+        let words = Level { steps: vec!["Warm".into(), "Neutral".into(), "Cool".into()], ..Level::default() };
+        // One wheel notch moves to the next label.
+        assert_eq!(words.label(level_stepped(&words, 0, -1)), "Neutral");
+        assert_eq!(words.label(level_stepped(&words, 50, -1)), "Cool");
+        assert_eq!(words.label(level_stepped(&words, 100, 1)), "Neutral");
+        assert_eq!(level_stepped(&words, 100, -1), 67);
+    }
 
     #[test]
     fn hidden_secrets_show_one_dot_per_character() {

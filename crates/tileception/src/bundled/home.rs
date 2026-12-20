@@ -618,9 +618,7 @@ impl HomePlugin {
                 self.send(device.device_id, change)?;
                 Ok(String::new())
             }
-            HomeCommand::Select(_) | HomeCommand::Fold(_) | HomeCommand::View(_) | HomeCommand::Enable(_) => {
-                Err("Tileception handles this command itself".into())
-            }
+            HomeCommand::Enable(_) => Err("Tileception handles this command".into()),
         }
     }
 
@@ -1016,6 +1014,7 @@ fn climate_card(device: &Device, devices: &[Device], shown: Reports) -> Card {
         detail: humidity.map(|humidity| format!("{humidity:.0}% humidity")),
         value: device.state.temperature.map(degrees).unwrap_or_else(|| "-".into()),
         icon: Some(icon.into()),
+        image: None,
         tint,
         lit,
         enabled: device.reach == Reach::Online,

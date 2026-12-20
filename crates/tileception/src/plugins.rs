@@ -50,6 +50,10 @@ pub enum Place {
     /// Tileception's own lock screen: readings only, so it never calls a
     /// tool.
     Lock,
+    /// Actions for buttons and switches on a plugin's Settings page.
+    Settings,
+    /// Answers to queries without a prefix from participating plugins.
+    Answers,
 }
 
 impl Place {
@@ -67,14 +71,14 @@ impl Place {
     /// Whether a new request cancels the place's earlier ones. The panel's
     /// clicks and commands all go through; each gets its own number.
     fn cancels(self) -> bool {
-        self == Place::Launcher
+        matches!(self, Place::Launcher | Place::Answers)
     }
 }
 
 /// The current request generation of every place; for places that do not
 /// cancel, the last request's number.
 #[derive(Default)]
-struct Generations([AtomicU64; 5]);
+struct Generations([AtomicU64; 7]);
 
 impl Generations {
     fn get(&self, place: Place) -> &AtomicU64 {
@@ -153,6 +157,8 @@ pub struct LauncherOptions {
     pub prefixes: Option<Vec<String>>,
     /// `false` hides the plugin's cards under the launcher.
     pub cards: Option<bool>,
+    /// Set to `false` to stop sending unprefixed queries to a plugin with answers enabled.
+    pub answers: Option<bool>,
 }
 
 /// A plugin's `[bar]` block.
@@ -287,13 +293,31 @@ fn overlay(base: &mut PluginConfig, overlay: PluginConfig) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Launcher result shared by plugins and built-in answers. Supports a shortcut keycap, a swatch or
+/// character in place of the icon, and a larger title.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Row {
+    /// Stable ID across searches for sources that opt into usage ranking.
+    #[serde(default, rename = "id")]
+    pub key: Option<String>,
     pub title: String,
     #[serde(default)]
     pub detail: String,
     #[serde(default)]
     pub icon: Option<String>,
+    /// A key combination shown as a keycap at the right, such as
+    /// `Super+Enter`.
+    #[serde(default)]
+    pub shortcut: Option<String>,
+    /// A colour drawn in place of the icon, as `#rrggbb`.
+    #[serde(default)]
+    pub swatch: Option<String>,
+    /// A character or two drawn in place of the icon, such as an emoji.
+    #[serde(default)]
+    pub character: Option<String>,
+    /// Shows the title in larger, bold text, as in answers.
+    #[serde(default)]
+    pub large: bool,
     #[serde(default)]
     pub actions: Vec<Action>,
     /// What Tab puts in the launcher's field.
@@ -554,6 +578,12 @@ pub struct Info {
     #[serde(default)]
     pub icon: Option<String>,
     pub prefixes: Vec<String>,
+    /// Ranks rows with an `id` by frequency and recency of use, as with apps.
+    #[serde(default)]
+    pub ranked: bool,
+    /// Enables `launcher_answer` for queries without the plugin's prefix.
+    #[serde(default)]
+    pub answers: bool,
 }
 
 /// What a plugin offers, from `tools/list` and `resources/list`.
@@ -566,6 +596,9 @@ pub struct Described {
     /// Its `tools/list` entries.
     pub tools: Vec<Value>,
 }
+
+/// Maximum answer rows per plugin for a query without a prefix.
+pub const ANSWER_ROWS: usize = 2;
 
 /// The resource holding a plugin's panel block.
 pub const PANEL: &str = "tileception://panel";
@@ -619,6 +652,9 @@ pub fn read_only(tool: &Value) -> bool {
 /// The resource holding a plugin's readings on the lock screen.
 pub const LOCK: &str = "tileception://lock";
 
+/// Resource URI for a plugin's Settings page.
+pub const SETTINGS: &str = "tileception://settings";
+
 /// What [`Host::handle`] changed.
 #[derive(Debug, Default)]
 pub struct Changed {
@@ -633,6 +669,8 @@ pub struct Changed {
     pub dashboard_plugin: Option<String>,
     /// The readings on the lock screen.
     pub lock: bool,
+    /// The plugins' pages in Settings.
+    pub pages: bool,
     /// Other resources read anew, as (plugin, uri).
     pub resources: Vec<(String, String)>,
 }
@@ -681,6 +719,12 @@ pub enum Event {
         plugin: String,
         result: Result<Vec<Row>, String>,
     },
+    /// Plugin response to a query without a prefix.
+    Answers {
+        generation: u64,
+        plugin: String,
+        result: Result<Vec<Row>, String>,
+    },
     /// Additional rows for an already answered search, appended without moving selection.
     MoreRows {
         generation: u64,
@@ -696,6 +740,7 @@ pub enum Event {
 
 enum Request {
     Search { generation: u64, prefix: String, query: String },
+    Answer { generation: u64, query: String },
     Tool { place: Place, generation: u64, name: String, arguments: Arguments, terms: Terms },
 }
 
@@ -798,6 +843,8 @@ pub struct Host {
     /// Workers of earlier configurations, still ending.
     retired: Vec<JoinHandle<()>>,
     pub routes: Vec<Route>,
+    /// Plugins that answer queries without a prefix, in priority order.
+    pub answerers: Vec<String>,
     pub diagnostics: Vec<String>,
     /// Panel blocks by plugin.
     panels: BTreeMap<String, crate::panel::block::Block>,
@@ -811,6 +858,8 @@ pub struct Host {
     doctor: BTreeMap<String, DoctorOffer>,
     /// Readings on the lock screen by plugin.
     locks: BTreeMap<String, Vec<crate::panel::block::Reading>>,
+    /// Pages in Settings by plugin.
+    pages: BTreeMap<String, crate::panel::block::Block>,
     /// Other resources by (plugin, uri), as last read.
     resources: BTreeMap<(String, String), Value>,
     /// Numbers for calls that are never cancelled, unique across places,
@@ -834,6 +883,7 @@ impl Host {
             workers: BTreeMap::new(),
             retired: Vec::new(),
             routes: Vec::new(),
+            answerers: Vec::new(),
             diagnostics: Vec::new(),
             panels: BTreeMap::new(),
             bars: BTreeMap::new(),
@@ -841,6 +891,7 @@ impl Host {
             dashboards: BTreeMap::new(),
             doctor: BTreeMap::new(),
             locks: BTreeMap::new(),
+            pages: BTreeMap::new(),
             resources: BTreeMap::new(),
             calls: AtomicU64::new(0),
         };
@@ -891,6 +942,7 @@ impl Host {
         self.dashboards.clear();
         self.doctor.clear();
         self.locks.clear();
+        self.pages.clear();
         self.resources.clear();
         let epoch = self.epoch;
         let settings = self.settings.clone();
@@ -913,6 +965,7 @@ impl Host {
             dashboard: reloaded,
             dashboard_plugin: None,
             lock: reloaded,
+            pages: reloaded,
             resources: Vec::new(),
         }
     }
@@ -944,6 +997,7 @@ impl Host {
             _ if uri == BAR => self.read_bar(plugin, value, &mut changed),
             _ if uri == DASHBOARD => self.read_dashboard(plugin, value, &mut changed),
             _ if uri == DOCTOR => self.read_doctor(plugin, value),
+            _ if uri == SETTINGS => self.read_page(plugin, value, &mut changed),
             _ => {
                 self.resources.insert((plugin.clone(), uri.clone()), value);
                 changed.resources.push((plugin, uri));
@@ -1021,6 +1075,20 @@ impl Host {
                 self.doctor.remove(&plugin);
             }
         }
+    }
+
+    /// Settings page in the panel block format.
+    fn read_page(&mut self, plugin: String, value: Value, changed: &mut Changed) {
+        match serde_json::from_value::<crate::panel::block::Block>(value) {
+            Ok(page) => {
+                self.pages.insert(plugin, page);
+            }
+            Err(error) => {
+                tracing::warn!("Plugin {plugin}: invalid Settings page: {error}");
+                self.pages.remove(&plugin);
+            }
+        }
+        changed.pages = true;
     }
 
     /// Readings for the lock screen. They are kept whatever the lock
@@ -1104,6 +1172,34 @@ impl Host {
             .filter_map(|(plugin_id, _)| self.locks.get(plugin_id))
             .flatten()
             .collect()
+    }
+
+    /// The plugins' pages in Settings, in the user's order.
+    pub fn pages(&self) -> Vec<(&str, &crate::panel::block::Block)> {
+        self.arranged()
+            .into_iter()
+            .filter_map(|(plugin_id, _)| Some((plugin_id.as_str(), self.pages.get(plugin_id)?)))
+            .collect()
+    }
+
+    /// Returns a running plugin's display name. Uses its Settings page title, launcher source name
+    /// or plugin ID in that order.
+    pub fn display_name(&self, plugin: &str) -> Option<String> {
+        let Some(Ok(described)) = self.infos.get(plugin) else { return None };
+        let page = self.pages.get(plugin).map(|page| page.title.trim()).filter(|title| !title.is_empty());
+        let source = described.launcher.as_ref().map(|info| info.name.trim()).filter(|name| !name.is_empty());
+        Some(page.or(source).unwrap_or(plugin).to_string())
+    }
+
+    /// Returns the tool description from its `tools/list` entry.
+    pub fn tool_description(&self, plugin: &str, tool: &str) -> Option<&str> {
+        let Some(Ok(described)) = self.infos.get(plugin) else { return None };
+        described
+            .tools
+            .iter()
+            .find(|entry| entry["name"] == tool)
+            .and_then(|entry| entry["description"].as_str())
+            .filter(|description| !description.trim().is_empty())
     }
 
     /// Puts the plugins with blocks in this order, keeping the others'
@@ -1202,6 +1298,7 @@ impl Host {
     fn route(&mut self) {
         let mut diagnostics = self.found.clone();
         let mut routes = Vec::new();
+        let mut answerers = Vec::new();
         let mut claimed = BTreeMap::<String, String>::new();
         for (plugin_id, config) in &self.order {
             let info = match self.infos.get(plugin_id) {
@@ -1240,10 +1337,14 @@ impl Host {
                 claimed.insert(prefix.clone(), plugin_id.clone());
                 true
             });
-            if prefixes.is_empty() {
-                diagnostics.push(format!("Plugin {plugin_id}: no usable prefixes"));
-            } else {
+            let answers = info.answers && config.launcher.as_ref().and_then(|launcher| launcher.answers) != Some(false);
+            if answers {
+                answerers.push(plugin_id.clone());
+            }
+            if !prefixes.is_empty() {
                 routes.push(Route { plugin_id: plugin_id.clone(), info: info.clone(), prefixes });
+            } else if !answers {
+                diagnostics.push(format!("Plugin {plugin_id}: no usable prefixes"));
             }
         }
         if self.order.iter().all(|(plugin_id, _)| self.infos.contains_key(plugin_id)) {
@@ -1254,6 +1355,7 @@ impl Host {
                 .workers
                 .keys()
                 .filter(|plugin_id| !routes.iter().any(|route: &Route| &route.plugin_id == *plugin_id))
+                .filter(|plugin_id| !answerers.contains(*plugin_id))
                 .filter(|plugin_id| {
                     !self
                         .infos
@@ -1269,6 +1371,7 @@ impl Host {
             }
         }
         self.routes = routes;
+        self.answerers = answerers;
         self.diagnostics = diagnostics;
     }
 
@@ -1295,6 +1398,21 @@ impl Host {
         Some((generation, route.plugin_id.clone()))
     }
 
+    /// Cancels earlier requests and sends `text` to plugins with answers enabled, excluding
+    /// `skipped`. Returns the generation used in [`Event::Answers`], or none if no plugin was
+    /// queried.
+    pub fn answer(&self, text: &str, skipped: &[String]) -> Option<u64> {
+        let generation = self.cancel(Place::Answers);
+        let mut asked = false;
+        for plugin in self.answerers.iter().filter(|plugin| !skipped.contains(plugin)) {
+            if let Some(worker) = self.workers.get(plugin) {
+                worker.send(Request::Answer { generation, query: text.into() });
+                asked = true;
+            }
+        }
+        asked.then_some(generation)
+    }
+
     /// Calls a plugin's tool from a place; the result comes back as
     /// [`Event::Action`] with the returned number.
     pub fn tool(&self, place: Place, plugin: String, name: String, arguments: Value) -> u64 {
@@ -1306,6 +1424,12 @@ impl Host {
     pub fn prompt_tool(&self, plugin: String, name: String, arguments: Arguments, timeout: Duration) -> u64 {
         let terms = Terms { timeout, forget: true, secret: false };
         self.send_tool(Place::Launcher, plugin, name, arguments, terms)
+    }
+
+    /// Calls a tool for a plugin's Settings page. Sends secret arguments without extra copies and
+    /// wipes them.
+    pub fn settings_tool(&self, plugin: String, name: String, arguments: Arguments) -> u64 {
+        self.send_tool(Place::Settings, plugin, name, arguments, Terms::default())
     }
 
     /// A number for a call that is never cancelled, for [`Host::tool_as`].
@@ -1645,14 +1769,21 @@ impl Tileception {
 
     fn plugin_event(&mut self, event: Event) {
         match event {
-            Event::Rows { .. } | Event::MoreRows { .. } | Event::Action { place: Place::Launcher, .. } => {
-                self.launcher_plugin_event(event)
-            }
+            Event::Rows { .. }
+            | Event::MoreRows { .. }
+            | Event::Answers { .. }
+            | Event::Action { place: Place::Launcher, .. } => self.launcher_plugin_event(event),
             Event::Notification { plugin, method, params } if method == "notifications/tileception/launcher_append" => {
                 if let Some(generation) = params["generation"].as_u64()
                     && let Ok(rows) = parse_rows(params)
                 {
                     self.launcher_plugin_event(Event::MoreRows { generation, plugin, rows });
+                }
+            }
+            Event::Notification { plugin, method, params } if method == "notifications/tileception/osd" => {
+                match crate::panel::block::Osd::from_plugin(params) {
+                    Ok(osd) => self.show_plugin_osd(&plugin, osd),
+                    Err(error) => tracing::warn!("Plugin {plugin}: invalid on-screen display: {error}"),
                 }
             }
             Event::Action { place: Place::Panel, result, .. } => {
@@ -1665,6 +1796,9 @@ impl Tileception {
             }
             Event::DashboardClient { plugin, stream } => self.dashboard_client(plugin, stream),
             Event::Action { place: Place::Doctor, generation, result } => self.doctor_tool_answered(generation, result),
+            Event::Action { place: Place::Settings, generation, result } => {
+                self.settings_plugin_answered(generation, result)
+            }
             Event::Resource { epoch, plugin, uri, result } => {
                 let Some(plugins) = &mut self.plugins else { return };
                 let changed = plugins.handle_resource(epoch, plugin, uri, result);
@@ -1701,6 +1835,10 @@ impl Tileception {
     }
 
     fn plugins_changed(&mut self, changed: Changed) {
+        if changed.panels || changed.cards || changed.bar {
+            // Decode card images on a separate thread.
+            self.picture_ping();
+        }
         if changed.routes {
             self.launcher_routes_changed();
         }
@@ -1712,6 +1850,9 @@ impl Tileception {
         }
         if changed.bar {
             self.chip_popover_changed();
+        }
+        if changed.pages {
+            self.settings_plugin_pages_changed();
         }
         if changed.bar || (changed.cards && self.launcher.open) || (changed.lock && self.draws_lock_screen()) {
             self.schedule_render();
@@ -1883,6 +2024,29 @@ impl Source {
                     )
                     .and_then(parse_rows);
                 (current.load(Ordering::Relaxed) == generation).then(|| Event::Rows {
+                    generation,
+                    plugin: self.name.clone(),
+                    result,
+                })
+            }
+            Request::Answer { generation, query } => {
+                let current = generations.get(Place::Answers);
+                if current.load(Ordering::Relaxed) != generation {
+                    return None;
+                }
+                let result = self
+                    .invoke(
+                        "launcher_answer",
+                        json!({"query":query,"_meta":{"tileception/generation":generation}}),
+                        current,
+                        generation,
+                    )
+                    .and_then(parse_rows)
+                    .map(|mut rows| {
+                        rows.truncate(ANSWER_ROWS);
+                        rows
+                    });
+                (current.load(Ordering::Relaxed) == generation).then(|| Event::Answers {
                     generation,
                     plugin: self.name.clone(),
                     result,
@@ -2767,7 +2931,14 @@ mod tests {
 
     #[test]
     fn a_prefix_needs_a_space() {
-        let info = Info { name: "Folders".into(), description: String::new(), icon: None, prefixes: vec![] };
+        let info = Info {
+            name: "Folders".into(),
+            description: String::new(),
+            icon: None,
+            prefixes: vec![],
+            ranked: false,
+            answers: false,
+        };
         let routes = [Route { plugin_id: "folders".into(), info, prefixes: vec!["z".into()] }];
         assert_eq!(route_for(&routes, "z ").map(|(_, prefix)| prefix), Some("z"));
         assert_eq!(route_for(&routes, "z proj web").map(|(_, prefix)| prefix), Some("z"));
@@ -2914,7 +3085,7 @@ mod tests {
         assert!(settings.plugins["plain"].launcher_cards());
         assert!(!settings.plugins["hidden"].launcher_cards());
         // A manifest's prefixes stay when the config only hides its cards.
-        let launcher = LauncherOptions { prefixes: Some(vec!["t".into()]), cards: None };
+        let launcher = LauncherOptions { prefixes: Some(vec!["t".into()]), cards: None, answers: None };
         let mut manifest = PluginConfig { launcher: Some(launcher), ..PluginConfig::default() };
         assert!(manifest.launcher_cards());
         overlay(&mut manifest, settings.plugins["hidden"].clone());
@@ -3049,6 +3220,59 @@ mod tests {
         assert!(settings.plugins.values().all(|config| config.prefixes.is_none()));
         assert!(settings.warnings.iter().any(|warning| warning == "[launcher.plugins.old] is now [plugins.old]"));
         assert_eq!(settings.warnings.len(), 4);
+    }
+
+    #[test]
+    fn answers_are_few_and_only_for_the_current_question() {
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    mid = message.get('id')
+    method = message.get('method')
+    if method == 'initialize':
+        result = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}}
+    elif method == 'tools/call':
+        query = message['params']['arguments']['query']
+        rows = [{'title': f'{query} {n}'} for n in range(5)]
+        result = {'structuredContent': {'rows': rows}}
+    else:
+        continue
+    print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': result}), flush=True)
+"#;
+        let (_wake, reader) = UnixDatagram::pair().unwrap();
+        let mut source = Source {
+            name: "answers".into(),
+            config: PluginConfig {
+                command: Some("python3".into()),
+                args: Some(vec!["-u".into(), "-c".into(), script.into()]),
+                ..Default::default()
+            },
+            session: None,
+            retry_after: Instant::now(),
+            stopping: Arc::new(AtomicBool::new(false)),
+            environment: Arc::new(RwLock::new(Vec::new())),
+            wake: Arc::new(reader),
+            resources: Vec::new(),
+            dirty: std::collections::BTreeSet::new(),
+            events: None,
+        };
+        let generations = Generations::default();
+        generations.get(Place::Answers).store(4, Ordering::Relaxed);
+        // Skip requests from an earlier generation.
+        assert!(source.serve(Request::Answer { generation: 3, query: "tea".into() }, &generations).is_none());
+        let Some(Event::Answers { generation, plugin, result }) =
+            source.serve(Request::Answer { generation: 4, query: "tea".into() }, &generations)
+        else {
+            panic!("an answer");
+        };
+        assert_eq!((generation, plugin.as_str()), (4, "answers"));
+        let titles: Vec<String> = result.unwrap().into_iter().map(|row| row.title).collect();
+        assert_eq!(titles, ["tea 0", "tea 1"]);
+        assert_eq!(titles.len(), ANSWER_ROWS);
+        // Answers have their own generation: a launcher search does not cancel them.
+        assert!(Place::Answers.cancels());
+        assert_ne!(Place::Answers as usize, Place::Launcher as usize);
     }
 
     #[test]

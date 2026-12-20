@@ -329,13 +329,10 @@ impl Tileception {
         }) else {
             return controls.rect.contains(point);
         };
-        // A wheel notch is a step; on a touchpad, every 24 pixels are.
-        self.media.scrolled += if discrete { amount.signum() * 24.0 } else { amount };
-        let steps = (self.media.scrolled / 24.0).trunc();
+        let steps = f64::from(wheel_steps(&mut self.media.scrolled, amount, discrete));
         if steps == 0.0 {
             return true;
         }
-        self.media.scrolled -= steps * 24.0;
         let count = steps.abs() as u32;
         let adjust = if steps < 0.0 { Adjust::Up(None) } else { Adjust::Down(None) };
         for _ in 0..count {
@@ -653,13 +650,27 @@ pub fn media_card_layout(left: f64, top: f64, width: f64) -> MediaCard {
     }
 }
 
+/// Returns whole scroll steps for panel sliders and plugin level bars. Each wheel notch or 24
+/// touchpad pixels counts as one step. Down is positive. Stores the remainder in `scrolled`.
+pub fn wheel_steps(scrolled: &mut f64, amount: f64, discrete: bool) -> i32 {
+    *scrolled += if discrete { amount.signum() * 24.0 } else { amount };
+    let steps = (*scrolled / 24.0).trunc();
+    *scrolled -= steps * 24.0;
+    steps as i32
+}
+
 /// The speaker icon for a level.
 pub fn volume_glyph(value: u32, muted: bool) -> &'static str {
+    glyph::named(volume_icon(value, muted)).unwrap_or(glyph::VOLUME_HIGH)
+}
+
+/// Returns the `glyph:` name for [`volume_glyph`] in the on-screen display format.
+pub fn volume_icon(value: u32, muted: bool) -> &'static str {
     match value {
-        _ if muted => glyph::VOLUME_OFF,
-        0 => glyph::VOLUME_NONE,
-        1..=50 => glyph::VOLUME_LOW,
-        _ => glyph::VOLUME_HIGH,
+        _ if muted => "glyph:volume_off",
+        0 => "glyph:volume_none",
+        1..=50 => "glyph:volume_low",
+        _ => "glyph:volume_high",
     }
 }
 

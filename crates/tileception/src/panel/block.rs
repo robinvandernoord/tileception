@@ -144,14 +144,46 @@ pub struct Field {
     pub key: String,
     /// Above the field.
     pub label: String,
+    /// Help text below the field label in Settings.
+    pub detail: String,
     /// In the empty field.
     pub placeholder: String,
+    /// Initial text, such as the current setting. Secret fields always start empty.
+    pub value: String,
     /// Shown as dots, with Show and Hide beside it.
     pub secret: bool,
-    /// The button after it and Enter, such as Join.
+    /// Whether the plugin has a saved secret. An empty field shows Saved in place of the
+    /// placeholder. Submitting an empty field keeps the saved value.
+    pub saved: bool,
+    /// Options for a Settings choice field. Its `value` matches one of these options.
+    pub options: Vec<FieldOption>,
+    /// Submit action for the adjacent button or Enter, such as Join. In Settings, choosing an
+    /// option also submits.
     pub submit: Option<FooterAction>,
     /// The button before the submit button and Escape, such as Cancel.
     pub cancel: Option<FooterAction>,
+}
+
+impl Field {
+    /// Returns the initial text, or an empty string for a secret field.
+    pub fn initial(&self) -> &str {
+        if self.secret { "" } else { &self.value }
+    }
+}
+
+/// Choice option with a display title and submitted value.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FieldOption {
+    pub title: String,
+    /// Submitted value. Defaults to the title.
+    pub value: Option<String>,
+}
+
+impl FieldOption {
+    pub fn value(&self) -> &str {
+        self.value.as_deref().unwrap_or(&self.title)
+    }
 }
 
 /// A large line over a small one, such as the time over the date.
@@ -280,11 +312,75 @@ pub enum LevelLook {
 impl Level {
     /// What the bar says for a value.
     pub fn label(&self, value: u32) -> String {
-        if self.steps.is_empty() {
-            return format!("{value}{}", self.unit);
+        level_label(value, &self.unit, &self.steps)
+    }
+}
+
+/// Formats a value with its unit or the matching step label.
+fn level_label(value: u32, unit: &str, steps: &[String]) -> String {
+    if steps.is_empty() {
+        return format!("{value}{unit}");
+    }
+    let index = (value.min(100) as usize * steps.len() / 100).min(steps.len() - 1);
+    steps[index].clone()
+}
+
+/// On-screen display card at the bottom of the screen. Plugins send
+/// `notifications/tileception/osd`. Volume, microphone and brightness cards use the same format.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Osd {
+    pub title: String,
+    pub icon: Option<String>,
+    /// Level from 0 to 100. The bar sits below the title and the label sits to its right.
+    pub value: Option<u32>,
+    /// After the number, such as `%`.
+    pub unit: String,
+    /// Step labels in place of the number, as on a panel level.
+    pub steps: Vec<String>,
+    /// Override for the label to the right of the title, such as Muted.
+    pub label: Option<String>,
+    /// Short message below the title when there is no value, or on its own.
+    pub text: Option<String>,
+    /// Mutes the icon and bar to show the level is off.
+    pub dim: bool,
+    /// Colours the icon and label as a warning when there is a problem or the level exceeds its
+    /// safe range.
+    pub alert: bool,
+    /// Extends the scale past 100 for boosted volume. Plugin levels always end at 100.
+    #[serde(skip)]
+    pub max: Option<u32>,
+}
+
+/// Character limit for each on-screen display title, label and message.
+const OSD_TEXT: usize = 64;
+
+impl Osd {
+    /// Parses a plugin card, caps its level at 100 and truncates text to fit.
+    pub fn from_plugin(params: serde_json::Value) -> Result<Self, String> {
+        let mut osd: Osd = serde_json::from_value(params).map_err(|error| error.to_string())?;
+        if osd.title.trim().is_empty() && osd.text.as_deref().is_none_or(|text| text.trim().is_empty()) {
+            return Err("an on-screen display needs a title or message".into());
         }
-        let index = (value.min(100) as usize * self.steps.len() / 100).min(self.steps.len() - 1);
-        self.steps[index].clone()
+        osd.value = osd.value.map(|value| value.min(100));
+        osd.max = None;
+        for text in [Some(&mut osd.title), osd.label.as_mut(), osd.text.as_mut()].into_iter().flatten() {
+            *text = shortened(text.trim(), OSD_TEXT);
+        }
+        Ok(osd)
+    }
+
+    /// Returns the override label or the formatted value to show beside the title.
+    pub fn value_label(&self) -> Option<String> {
+        self.label.clone().or_else(|| self.value.map(|value| level_label(value, &self.unit, &self.steps)))
+    }
+}
+
+/// Truncates `text` after `most` characters and appends an ellipsis if truncated.
+fn shortened(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((end, _)) => format!("{}\u{2026}", text[..end].trim_end()),
+        None => text.to_string(),
     }
 }
 
@@ -302,6 +398,9 @@ pub struct Card {
     /// The big reading, such as the room temperature.
     pub value: String,
     pub icon: Option<String>,
+    /// Image in place of the icon, such as cover art or an avatar. Accepts an absolute path or a
+    /// `data:image/...;base64,` URI and applies the dashboard image limits.
+    pub image: Option<String>,
     pub tint: Tint,
     /// Whether it is on: the stepper's value and chosen options stand out.
     pub lit: bool,
@@ -487,11 +586,7 @@ impl Reading {
     /// What the lock screen says: the title and the value, cut short.
     pub fn label(&self) -> String {
         let label = format!("{} {}", self.title.trim(), self.value.trim());
-        let label = label.trim();
-        match label.char_indices().nth(LOCK_LABEL) {
-            Some((end, _)) => format!("{}\u{2026}", label[..end].trim_end()),
-            None => label.to_string(),
-        }
+        shortened(label.trim(), LOCK_LABEL)
     }
 }
 
@@ -590,6 +685,35 @@ mod tests {
         assert!((card.progress.unwrap().share() - 0.355).abs() < 1e-9);
         assert!((Progress { value: 250.0 }.share() - 1.0).abs() < 1e-9);
         assert!(Progress { value: f64::NAN }.share().abs() < 1e-9);
+    }
+
+    #[test]
+    fn reads_a_plugin_osd() {
+        let osd = Osd::from_plugin(serde_json::json!({
+            "title": "Desk lamp", "icon": "glyph:bulb", "value": 140, "unit": "%", "max": 200
+        }))
+        .unwrap();
+        // Cap plugin levels at 100 regardless of the supplied maximum.
+        assert_eq!(osd.value, Some(100));
+        assert_eq!(osd.max, None);
+        assert_eq!(osd.value_label().as_deref(), Some("100%"));
+
+        let warmth = Osd::from_plugin(serde_json::json!({
+            "title": "Warmth", "value": 10, "steps": ["Warm", "Neutral", "Cool"]
+        }))
+        .unwrap();
+        assert_eq!(warmth.value_label().as_deref(), Some("Warm"));
+
+        let text = Osd::from_plugin(serde_json::json!({ "text": "Scene: Evening", "label": "x" })).unwrap();
+        assert_eq!(text.value, None);
+        assert_eq!(text.value_label().as_deref(), Some("x"));
+
+        let long = Osd::from_plugin(serde_json::json!({ "title": "a".repeat(200) })).unwrap();
+        assert_eq!(long.title.chars().count(), OSD_TEXT + 1);
+
+        assert!(Osd::from_plugin(serde_json::json!({ "title": " ", "text": "" })).is_err());
+        assert!(Osd::from_plugin(serde_json::json!({ "title": "Lamp", "value": -3 })).is_err());
+        assert!(Osd::from_plugin(serde_json::json!("Lamp")).is_err());
     }
 
     #[test]
