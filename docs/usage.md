@@ -741,7 +741,12 @@ keyboard.
   browser will extend or mirror your screen. **Mirror instead** (or **Extend
   instead**) switches before you type the code. Change it later with the
   **Extend** and **Mirror** switch in the page's Settings panel, or with the
-  browser's button in **Settings > Sharing** on your machine. On a phone or
+  browser's button in **Settings > Sharing** on your machine. A paired browser
+  can reconnect at any time. To approve a mirroring request, choose **Allow**
+  in the notification. Pairing and choosing **Mirror** in
+  **Settings > Sharing** also grant approval. An approved browser can reconnect
+  and mirror without a prompt within 15 minutes of disconnecting, such as
+  when a phone wakes from sleep. On a phone or
   tablet, pinch to zoom into the screen and drag with two fingers to move
   around; with a mouse, Ctrl and the wheel zoom. The machine then sends a
   sharper picture of the part you see. Three or four fingers swipe and pinch as on

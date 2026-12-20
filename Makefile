@@ -52,7 +52,7 @@ CODESPACE_ARGS ?= --ram 16 --idle-timeout 30
 
 codespace: tools
 	cargo plane --remote codespace setup codespace -y $(CODESPACE_ARGS)
-	cargo plane --remote codespace exec sh -c 'set -eu; sudo apt-get update; sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y $$(scripts/deps.sh list build) dbus-daemon fonts-dejavu-core; scripts/deps.sh check build'
+	cargo plane --remote codespace exec sh -c 'set -eu; sudo apt-get update; sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y $$(scripts/deps.sh list build recommended) dbus-daemon fonts-dejavu-core; scripts/deps.sh check build recommended'
 	@echo "Codespace server is fully prepared and ready to build Tileception."
 
 # A Docker or Podman build container on your own SSH host. The build
@@ -97,9 +97,13 @@ clean:
 # tests, so run their tests and checks explicitly too.
 CRATES := $(wildcard crates/tileception-apps crates/tileception-notify crates/tileception-auth crates/tileception-handoff-web)
 
+# Fail the video codec tests if they cannot load OpenH264.
+# Set REQUIRE_OPENH264=0 to allow those tests to skip when the library is unavailable.
+REQUIRE_OPENH264 ?= 1
+
 test: tools
-	cargo plane exec scripts/deps.sh check build
-	cargo plane test --workspace
+	cargo plane exec scripts/deps.sh check build $(if $(filter 1,$(REQUIRE_OPENH264)),recommended)
+	cargo plane exec env TILECEPTION_REQUIRE_OPENH264=$(REQUIRE_OPENH264) cargo test --workspace
 	@for c in $(CRATES); do echo "== $$c"; (cd $$c && cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test) || exit 1; done
 
 fmt: tools

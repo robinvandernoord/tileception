@@ -64,7 +64,8 @@ uses cargo-plane 0.2's unattended setup to reuse the configured `codespace`
 remote or create one when needed. New machines request at least 16 GB of RAM
 (normally 4 CPUs) and a 30-minute idle timeout. Setup installs the basic remote
 Rust build tools. The target then runs `apt-get update` on that machine and
-installs only this project's build dependencies and `dbus-daemon` for tests.
+installs only this project's build and test dependencies. Tests need OpenH264
+for handoff video and `dbus-daemon` for a private session bus.
 It always selects the named `codespace` remote, even if another builder is
 currently selected. Repeating the target refreshes dependencies on the same
 machine. Creation options do not resize an existing Codespace.
@@ -108,6 +109,11 @@ Replace `cargo build`, `check`, `test`, `clippy`, `run` and `fmt` with
 `cargo plane build`, `check`, `test`, `clippy`, `run` and `fmt` respectively,
 preserving arguments and the `--` separator. Formatting still runs locally;
 `make deps` prepares the local rustfmt and Clippy components.
+
+`make test` checks for OpenH264 on the builder and runs the workspace tests
+with `TILECEPTION_REQUIRE_OPENH264=1`. The handoff video tests fail if they
+cannot load the library. Run `make test REQUIRE_OPENH264=0` to let them skip
+when OpenH264 is unavailable.
 
 `tileception-apps`, `tileception-auth`, `tileception-notify` and
 `tileception-handoff-web` have independent workspaces. Root `--workspace` commands do not check or test them. Run commands

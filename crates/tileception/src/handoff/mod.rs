@@ -603,9 +603,13 @@ impl Tileception {
                 entry.features = features;
                 entry.browser = browser;
                 let asking = entry.link != Link::Dismissed || !self.handoff.prompt.dismissed.contains(&peer);
-                // A browser paired to mirror is shown the screen straight away.
+                // Prompt the local user before mirroring if the browser lacks approval.
                 let mirror =
                     browser && asking && self.handoff.service.as_ref().is_some_and(|service| service.web_mirrors(peer));
+                if mirror && !self.handoff.watches.may_mirror(peer) {
+                    self.ask_before_mirroring(peer);
+                    return;
+                }
                 if mirror {
                     // A new connection: its picture starts over.
                     self.stop_watch(peer, false);
@@ -628,6 +632,7 @@ impl Tileception {
             }
             Event::Received { peer, message } => self.handoff_message(peer, message),
             Event::Disconnected { peer } => {
+                self.handoff.watches.left(peer);
                 self.stop_watch(peer, false);
                 self.withdraw_retry(peer);
                 if self.handoff.forwarding == Some(peer) {
@@ -657,7 +662,9 @@ impl Tileception {
                     self.close_local_notification(pairing.notification);
                 }
             }
-            Event::Paired { name } => {
+            Event::Paired { peer, name } => {
+                // Entering the pairing code approves mirroring on the first connection.
+                self.handoff.watches.allow(peer, false);
                 let body = "It can connect from now on. To remove it, choose Forget in Settings > Sharing.";
                 self.notify_locally(&format!("Paired with {name}"), body, Urgency::Normal);
             }
@@ -1006,7 +1013,11 @@ impl Tileception {
         for &peer in peers {
             self.set_dismissed(peer, false);
             if !self.handoff.connected(peer) {
-                // Nothing to ask or show until it connects, as any other.
+                // Wait for the peer to reconnect. If it is a browser set to
+                // mirror, approve mirroring for its next connection.
+                if self.handoff.service.as_ref().is_some_and(|service| service.web_mirrors(peer)) {
+                    self.handoff.watches.allow(peer, false);
+                }
                 self.handoff.peers.remove(&peer);
                 continue;
             }
@@ -1020,6 +1031,7 @@ impl Tileception {
                 continue;
             }
             if self.handoff.service.as_ref().is_some_and(|service| service.web_mirrors(peer)) {
+                self.handoff.watches.allow(peer, true);
                 self.set_browser_mirror(peer, true);
             } else {
                 // Its page stops saying that sharing was stopped.
@@ -1114,6 +1126,9 @@ impl Tileception {
                         client.name.eq_ignore_ascii_case(&browser) || format!("{:016x}", client.peer) == browser
                     })
                     .ok_or_else(|| format!("no paired browser called {browser:?}"))?;
+                if mirror {
+                    self.handoff.watches.allow(client.peer, self.handoff.connected(client.peer));
+                }
                 self.switch_browser_mirror(client.peer, mirror);
             }
             HandoffCommand::Pairing(mirror) => {

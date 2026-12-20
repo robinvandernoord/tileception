@@ -427,10 +427,13 @@ system's library: a path that does not exist leaves it without video, which is
 how to try the fallback to tiles and a mix of machines with and without the
 library, and a library unpacked from another release's package tries that
 version (`dpkg -x libopenh264-8_*.deb dir`). The codec's tests load the same
-way, so they can be run against each version too. Where no library loads, they
-pass untested and print `skipped` with the reason, unless
-`TILECEPTION_REQUIRE_OPENH264=1` is set, which turns that into a failure (CI
-sets it and installs `libopenh264-7`). `tileception msg handoff` shows whether
+way, so they can be run against each version too. If the codec tests cannot
+load OpenH264, they fail with `TILECEPTION_REQUIRE_OPENH264=1`. Otherwise,
+they print `skipped` and give the reason.
+`make test` checks for OpenH264 on the builder and sets that variable.
+`make deps` and `make codespace` install the library. Run
+`make test REQUIRE_OPENH264=0` to let the codec tests skip when OpenH264
+is unavailable. `tileception msg handoff` shows whether
 video is on and, per window shown elsewhere, how many bytes went as tiles and
 as video.
 

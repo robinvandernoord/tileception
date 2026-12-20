@@ -617,6 +617,9 @@ impl Tileception {
                 Link::Linked { .. } if self.handoff.screens.has(peer) => "Extends this desktop",
                 Link::Linked { .. } => "Connected",
                 Link::Asking { .. } => "Waiting for placement",
+                Link::Dismissed if entry.browser && !self.handoff.prompt.dismissed.contains(&peer) => {
+                    "Waiting for you to allow mirroring"
+                }
                 Link::Dismissed if entry.browser => "Stopped",
                 Link::Dismissed => "Declined",
                 Link::Mirror => "Mirroring this screen",
@@ -676,7 +679,11 @@ impl Tileception {
         match action {
             PeerAction::ShowScreen => return self.mirror_peer(peer),
             PeerAction::HideScreen => return self.unmirror_peer(peer),
-            PeerAction::Mirror => self.switch_browser_mirror(peer, true),
+            PeerAction::Mirror => {
+                let connected = self.handoff.connected(peer);
+                self.handoff.watches.allow(peer, connected);
+                self.switch_browser_mirror(peer, true);
+            }
             PeerAction::Extend => self.switch_browser_mirror(peer, false),
             PeerAction::Allow => self.retry_peers(&[peer]),
             PeerAction::BringBack => {

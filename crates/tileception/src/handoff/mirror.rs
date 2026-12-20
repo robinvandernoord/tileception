@@ -1,9 +1,12 @@
 //! Mirroring: this machine's whole screen shown on another machine, as a
 //! window there, or filling a browser's page.
 //!
-//! A machine asks with `Message::Mirror`; a browser paired to mirror is
-//! shown the screen as soon as it connects. The screen it watches is the one
-//! in use when it asked. Its frame, with the pointer, is drawn into a
+//! A machine requests mirroring with `Message::Mirror`. A paired browser can
+//! reconnect at any time. It can mirror on connection if the local user
+//! recently approved it, including by pairing it. If the browser lacks
+//! approval when it connects or switches from extending to mirroring,
+//! Tileception prompts the local user. Mirroring shows the screen that was
+//! active at the time of the request. Its frame, with the pointer, is drawn into a
 //! texture of its own the way a projector's mirror is (`mirroring.rs`), then
 //! scaled to the size the viewer has for it and sent as the window `MIRROR`
 //! through a picture stream like any shared window's (`stream.rs`). The
@@ -83,6 +86,10 @@ impl Watch {
     }
 }
 
+/// How long mirroring approval lasts after disconnect. Phone tabs often
+/// sleep and reconnect.
+const ALLOWED_AFTER: Duration = Duration::from_secs(15 * 60);
+
 /// A picture that stays unanswered this long is worth a line in the log.
 const NOTED: Duration = Duration::from_secs(3);
 
@@ -91,11 +98,43 @@ pub(crate) struct Watches {
     pub(crate) by_peer: BTreeMap<PeerId, Watch>,
     /// The notification that offers to stop them, while it shows.
     notice: Option<u32>,
-    /// The notifications that offer to allow a stopped browser again.
+    /// Notifications for resuming sharing or approving mirroring.
     pub(crate) retries: BTreeMap<PeerId, u32>,
+    /// Mirroring approval by browser. `None` means the browser is connected.
+    /// Otherwise the timestamp marks disconnection or approval while offline.
+    allowed: BTreeMap<PeerId, Option<Instant>>,
 }
 
 impl Watches {
+    /// Approves mirroring now if `connected` is true, or on the next
+    /// connection within `ALLOWED_AFTER`.
+    pub(crate) fn allow(&mut self, peer: PeerId, connected: bool) {
+        self.allowed.insert(peer, if connected { None } else { Some(Instant::now()) });
+    }
+
+    /// Starts the `ALLOWED_AFTER` grace period when an approved browser disconnects.
+    pub(crate) fn left(&mut self, peer: PeerId) {
+        if let Some(away) = self.allowed.get_mut(&peer) {
+            *away = Some(Instant::now());
+        }
+    }
+
+    /// Checks the connected browser's mirroring approval and removes it if expired.
+    pub(crate) fn may_mirror(&mut self, peer: PeerId) -> bool {
+        match self.allowed.get(&peer) {
+            Some(None) => true,
+            Some(Some(away)) if away.elapsed() < ALLOWED_AFTER => {
+                self.allowed.insert(peer, None);
+                true
+            }
+            Some(Some(_)) => {
+                self.allowed.remove(&peer);
+                false
+            }
+            None => false,
+        }
+    }
+
     pub(crate) fn watching(&self, peer: PeerId) -> bool {
         self.by_peer.contains_key(&peer)
     }
@@ -258,18 +297,68 @@ impl Tileception {
             }
             return;
         }
+        let waiting = !self.handoff.prompt.dismissed.contains(&peer);
         if entry.link == Link::Dismissed {
-            // Stopped from here: only this machine's user takes that back,
-            // and is asked to. Saying so again puts the page's own switch back.
             if let Some(service) = &self.handoff.service {
                 service.set_web_mirror(peer, mirror);
             }
+            if waiting && !mirror {
+                // A browser waiting for mirroring approval can switch to extending.
+                self.withdraw_retry(peer);
+                self.retry_peers(&[peer]);
+                return;
+            }
+            // Reset the page's switch and prompt the local user, who must
+            // approve mirroring or resume stopped sharing.
             self.handoff.send(peer, Message::Dismissed);
-            self.offer_retry(peer);
+            if waiting {
+                self.ask_to_mirror(peer);
+            } else {
+                self.offer_retry(peer);
+            }
+            return;
+        }
+        if mirror && !self.handoff.watches.may_mirror(peer) {
+            // Record the browser's requested mode while the local user decides.
+            if let Some(service) = &self.handoff.service {
+                service.set_web_mirror(peer, true);
+            }
+            self.ask_before_mirroring(peer);
             return;
         }
         // A browser switches between mirroring and extending for good.
         self.switch_browser_mirror(peer, mirror);
+    }
+
+    /// Pauses all sharing while the browser waits for mirroring approval.
+    /// This pause is temporary and is never saved as a stop.
+    pub(crate) fn ask_before_mirroring(&mut self, peer: PeerId) {
+        let Some(entry) = self.handoff.peers.get_mut(&peer) else { return };
+        let was_linked = !matches!(entry.link, Link::Dismissed | Link::Asking { ours: None, theirs: _ });
+        entry.link = Link::Dismissed;
+        self.handoff.send(peer, Message::Dismissed);
+        if was_linked {
+            // Return the browser's windows to the local desktop, as when mirroring starts.
+            self.unlink(peer);
+            self.windows_peer_gone(peer);
+            self.handoff.edges.forget(peer);
+        }
+        self.stop_watch(peer, true);
+        self.drop_browser_screen(peer);
+        self.ask_to_mirror(peer);
+        self.schedule_render();
+    }
+
+    /// Asks the local user to approve screen mirroring for the browser.
+    fn ask_to_mirror(&mut self, peer: PeerId) {
+        let Some(name) = self.handoff.peers.get(&peer).map(|entry| entry.name.clone()) else { return };
+        self.withdraw_retry(peer);
+        let body = "It is paired with this computer. Allow it to see this screen and use its pointer and keyboard?";
+        let allow = crate::commands::Command::Handoff(HandoffCommand::Retry(Some(format!("{peer:016x}"))));
+        let buttons = vec![("Allow", Some(allow)), ("Ignore", None)];
+        let summary = format!("{name} wants to mirror this screen");
+        let notice = self.notify_locally_with(&summary, body, Urgency::Critical, buttons);
+        self.handoff.watches.retries.insert(peer, notice);
     }
 
     /// A paired browser mirrors this machine's screen from now on, or
@@ -716,6 +805,28 @@ impl Tileception {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browser_mirrors_without_asking_only_soon_after_a_yes() {
+        let mut watches = Watches::default();
+        // A browser paired long ago or requesting mirroring on its own needs approval.
+        assert!(!watches.may_mirror(1));
+        // Pairing grants approval for the first connection.
+        watches.allow(1, false);
+        assert!(watches.may_mirror(1));
+        // Approval lasts through the connection and a quick reconnect.
+        assert!(watches.may_mirror(1));
+        watches.left(1);
+        assert!(watches.may_mirror(1));
+        // After the grace period expires, each request needs approval.
+        watches.left(1);
+        watches.allowed.insert(1, Some(Instant::now() - ALLOWED_AFTER));
+        assert!(!watches.may_mirror(1));
+        assert!(!watches.may_mirror(1));
+        // Disconnecting grants no approval to an unapproved browser.
+        watches.left(2);
+        assert!(!watches.may_mirror(2));
+    }
 
     #[test]
     fn a_picture_fits_what_the_viewer_has_and_keeps_its_shape() {
