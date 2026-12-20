@@ -2185,7 +2185,7 @@ show_notification_count = true</pre>
           ).join("");
           return `<div class="title">Session</div><div class="rows">${rows}</div>
     <div class="powerrow"><span class="pbtn" data-act="suspend" title="Suspend">${I("moon")}</span><span class="pbtn" data-act="restart" title="Restart">${I("restart")}</span>
-    <span class="pbtn" data-act="shutdown" title="Shut down">${I("power")}</span><small><span class="k">Super</span> more actions</small></div>`;
+    <span class="pbtn" data-act="shutdown" title="Power off">${I("power")}</span><small><span class="k">Super</span> more actions</small></div>`;
         }
         function bar() {
           const c = clock();
@@ -2220,7 +2220,7 @@ show_notification_count = true</pre>
           list.push(
             { l: "Suspend", i: "moon", run: () => power("Suspending") },
             { l: "Restart", i: "restart", run: () => power("Restarting") },
-            { l: "Shut down", i: "power", run: () => power("Shutting down") },
+            { l: "Power off", i: "power", run: () => power("Shutting down") },
           );
           if (m === "greeter") {
             list.push({
