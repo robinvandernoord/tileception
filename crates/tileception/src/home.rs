@@ -127,9 +127,9 @@ impl Tileception {
             .collect()
     }
 
-    /// `tileception msg home ...`: folding, the view and the selection are
-    /// the panel's; what reaches devices goes to the plugin, which answers
-    /// later.
+    /// Sends device commands from `tileception msg home ...` to the plugin for an asynchronous
+    /// reply. Run `tileception msg plugin home panel ...` to fold the block, switch views or select
+    /// a row.
     pub fn home_command(&mut self, command: HomeCommand, text: &str) -> Result<String, String> {
         if let HomeCommand::Enable(wanted) = command {
             let value = if wanted { "true" } else { "false" };
@@ -142,14 +142,7 @@ impl Tileception {
         if !self.config.file.home.enabled {
             return Err("the smart home is switched off: turn it on in Settings > Smart home".into());
         }
-        match command {
-            HomeCommand::Fold(folded) => self.panel_fold(PLUGIN, folded).map(|()| String::new()),
-            HomeCommand::View(all) => {
-                self.panel_view(PLUGIN, if all { "All" } else { "Rooms" }).map(|()| String::new())
-            }
-            HomeCommand::Select(name) => self.panel_select(PLUGIN, &name).map(|()| String::new()),
-            _ => self.plugin_command(PLUGIN, "command", json!({ "text": text })),
-        }
+        self.plugin_command(PLUGIN, "command", json!({ "text": text }))
     }
 }
 
@@ -167,10 +160,6 @@ pub enum HomeCommand {
     /// Why a device is unreachable, and what to check.
     Why(String),
     Set(String, Wanted),
-    Select(String),
-    Fold(bool),
-    /// `true` for one list, `false` for rooms.
-    View(bool),
     AllOff,
     /// Writes `enabled` under `[home]` in config.toml.
     Enable(bool),
@@ -203,7 +192,6 @@ pub fn parse(rest: &str) -> Result<HomeCommand, String> {
         "toggle" => HomeCommand::Set(named()?, Wanted::Toggle),
         "on" => HomeCommand::Set(named()?, Wanted::Change(Change::Switch(true))),
         "off" => HomeCommand::Set(named()?, Wanted::Change(Change::Switch(false))),
-        "select" => HomeCommand::Select(named()?),
         "brightness" => {
             let (name, value) = valued()?;
             HomeCommand::Set(name, Wanted::Change(Change::Brightness(percent(&value)?.max(1))))
@@ -241,10 +229,9 @@ pub fn parse(rest: &str) -> Result<HomeCommand, String> {
             HomeCommand::Set(name, Wanted::Change(Change::Fan(speed)))
         }
         "all-off" => HomeCommand::AllOff,
-        "fold" => HomeCommand::Fold(true),
-        "unfold" => HomeCommand::Fold(false),
-        "rooms" => HomeCommand::View(false),
-        "all" => HomeCommand::View(true),
+        "select" | "fold" | "unfold" | "rooms" | "all" => {
+            return Err(format!("`home {sub}` has moved. Use `tileception msg plugin home panel ...`."));
+        }
         "enable" => HomeCommand::Enable(true),
         "disable" => HomeCommand::Enable(false),
         other => return Err(format!("unknown home command {other:?}")),
@@ -640,6 +627,10 @@ mod tests {
             Ok(HomeCommand::Set("Airco".into(), Wanted::Change(Change::Target(21.5))))
         );
         assert!(parse("brightness Couch 200").is_err());
+        // The panel command handles folding, view changes and row selection.
+        for moved in ["fold", "unfold", "rooms", "all", "select Couch"] {
+            assert!(parse(moved).is_err_and(|error| error.contains("plugin home panel")), "{moved}");
+        }
         assert!(parse("toggle").is_err());
     }
 }

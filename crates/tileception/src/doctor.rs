@@ -5753,10 +5753,10 @@ fn doctor_context(mode: &str) -> String {
          - Plugins may also give you tools as MCP servers named after them, such as `home` for the smart \
          home. Prefer those tools to the matching commands. Tileception asks the user before each call as the \
          permission mode says; a declined call did nothing.\n\
-         - Bluetooth: `tileception msg bluetooth` lists adapters and paired devices with their state, and says \
-         what is wrong when Bluetooth cannot be used (bluetooth.service not running, no adapter, blocked by \
-         rfkill, switched off). `bluetooth on|off`, `connect|disconnect|forget <name>`, `search` and \
-         `pair <name>` act on it. Failed connections show a notification with the reason; sound output follows \
+         - Bluetooth: `tileception msg plugin bluetooth status` lists adapters and paired devices with their \
+         state, and says what is wrong when Bluetooth cannot be used (bluetooth.service not running, no adapter, \
+         blocked by rfkill or turned off). `tileception msg plugin bluetooth command '{{\"text\": \"<words>\"}}'` acts \
+         on it, with `on`, `off`, `connect|disconnect|forget <name>`, `search` or `pair <name>` as the words. Failed connections show a notification with the reason; sound output follows \
          the sound server (PipeWire/WirePlumber).\n\
          - When an app's dialog never opens (Save as, Open file, a permission prompt), one possible cause is \
          the desktop portal's GTK backend not running, if the app asks the portal for it. Check `systemctl --user \
