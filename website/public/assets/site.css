@@ -685,10 +685,10 @@ html.zoom.portrait .l0 {
     "nav nav nav" 80px "head head head" 430px "lede lede lede" 1fr "yel yel portal" calc(
       344px * var(--hr) - 124px
     )
-    "red red portal" 110px / 170px 330px 344px;
+    "blu blu portal" 110px / 170px 330px 344px;
 }
 html.zoom.portrait .l0 > .a-wht,
-html.zoom.portrait .l0 > .a-blu {
+html.zoom.portrait .l0 > .a-red {
   display: none;
 }
 html.zoom.portrait .l0 .links {
@@ -1041,6 +1041,40 @@ html.zoom.portrait .glyph {
 }
 html.zoom.portrait .a-keys > .blk {
   position: relative;
+}
+
+/* The newest feature, on the start page's blue tile. */
+a.news {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: flex-start;
+  gap: 0.6em;
+}
+html.zoom a.news {
+  padding: 0.9em 0.6em;
+}
+.news .tag {
+  font-size: 0.36em;
+  white-space: nowrap;
+}
+.news-go {
+  font: 900 1.2em/0.9 var(--f-display);
+  text-transform: uppercase;
+}
+html.zoom.portrait a.news {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 0.8em;
+  padding: 0 0.9em;
+}
+html.zoom.portrait .news .tag {
+  font-size: 0.36em;
+}
+html.zoom.portrait .news-go {
+  font-size: 0.95em;
+  white-space: nowrap;
 }
 
 /* The ending: a big way back, and the mini start page marks where you are. */
