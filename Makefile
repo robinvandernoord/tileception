@@ -1,6 +1,6 @@
 # Tileception: common tasks. `make` on its own lists them.
 
-.PHONY: help tools codespace container deps check-deps build clean test fmt lint install uninstall setup install-greeter uninstall-greeter try-greeter nested web video deb deb-docker release changelog
+.PHONY: help tools codespace container deps check-deps build clean test fmt lint install uninstall setup install-greeter uninstall-greeter try-greeter nested web video deb deb-docker release changelog lockfiles
 
 # The binary bootstrap installs here, including when CARGO_HOME is customised.
 export PATH := $(if $(CARGO_HOME),$(CARGO_HOME),$(HOME)/.cargo)/bin:$(PATH)
@@ -34,6 +34,7 @@ help:
 	@echo "make deb-docker  build .deb packages per release in containers"
 	@echo "make release     release a new version with vommit, then write its changelog entry"
 	@echo "                 (VOMMIT_ARGS='--patch' passes options to vommit, such as --noop)"
+	@echo "make lockfiles   relock the independent crates on the workspace version"
 	@echo "make changelog   write the changelog page's entry for the latest release"
 	@echo "                 with Claude Code (VERSION=0.19.0 picks one, FORCE=1 rewrites)"
 
@@ -180,8 +181,16 @@ release: tools
 	vommit release $(VOMMIT_ARGS) || exit $$?; \
 	after=$$(git describe --tags --abbrev=0 2>/dev/null); \
 	if [ "$$after" = "$$before" ]; then echo "No new tag, so no changelog entry."; exit 0; fi; \
+	scripts/relock.sh || \
+		echo "$$after is released, but crate lockfiles are stale: run make lockfiles to try again." >&2; \
 	scripts/changelog/entry.sh "$$after" || \
 		echo "$$after is released, but its changelog entry is not: run make changelog VERSION=$$after to try again." >&2
+
+# tileception-handoff-web is its own workspace but depends on
+# tileception-handoff, whose version is the workspace version. Its lockfile
+# records that version, so a release leaves it stale until it is relocked.
+lockfiles:
+	scripts/relock.sh
 
 changelog: tools
 	scripts/changelog/entry.sh $(VERSION)
