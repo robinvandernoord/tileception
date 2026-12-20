@@ -4,6 +4,19 @@ The release notes with screenshots are on [tileception.space/changelog](https://
 
 <!-- next-version-placeholder -->
 
+## v0.32.0 (2026-12-20)
+
+### Features
+* **ui:** add shared popover interactions
+* **computer:** enable Wizard and agents to use the computer
+* **handoff:** add web-based handoff
+
+### Fix
+* **copy:** improve interface wording and singular counts
+
+### Documentation
+* **tileception:** update user and developer documentation
+
 ## v0.31.0 (2026-12-10)
 
 ### Features
