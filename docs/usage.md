@@ -750,9 +750,16 @@ keyboard.
   instead** before typing the code to change the mode. Change it later with the
   **Extend** and **Mirror** switch in the page's Settings panel, or with the
   **Mirror instead** or **Extend instead** button on the browser's row in
-  **Settings > Sharing** on your machine. On a phone or
-  tablet, pinch to zoom into the screen and drag with two fingers to move
-  around; with a mouse, Ctrl and the wheel zoom. The machine then sends a
+  **Settings > Sharing** on your machine.
+
+  A paired browser can reconnect at any time. To approve a mirroring request,
+  choose **Allow** in the notification. Pairing or choosing **Mirror instead**
+  in **Settings > Sharing** also grants approval. An approved browser can
+  reconnect and mirror without prompting you for up to 15 minutes after it
+  disconnects, such as when a phone wakes from sleep.
+
+  On a phone or tablet, pinch to zoom and drag with two fingers to move around.
+  With a mouse, hold Ctrl and scroll to zoom. The machine then sends a
   sharper picture of the visible area. Swipe or pinch with three or four fingers
   to use the machine's [touchscreen gestures](#touchscreen). If a gesture has
   no touchscreen binding, Tileception uses its touchpad binding. For example,

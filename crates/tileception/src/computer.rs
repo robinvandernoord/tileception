@@ -42,6 +42,8 @@ use crate::{Tileception, inject::Inject};
 const QUIET: Duration = Duration::from_millis(150);
 /// The least time given to a program to start answering an action.
 const FIRST_LOOK: Duration = Duration::from_millis(60);
+/// Extra time for the key release timer to fire after the hold duration.
+const HOLD_MARGIN: Duration = Duration::from_millis(50);
 /// The most an action waits for the screen to settle.
 const SETTLE_CAP: Duration = Duration::from_secs(3);
 /// How often the screen is checked while waiting.
@@ -113,7 +115,8 @@ impl Default for Look {
     }
 }
 
-/// One action, in screen coordinates (logical pixels).
+/// An action with positions in logical screen pixels. Pointer actions can hold
+/// `modifiers` such as `shift` or `ctrl`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
@@ -124,12 +127,28 @@ pub enum Step {
         y_pos: f64,
         #[serde(default)]
         button: Button,
+        #[serde(default)]
+        modifiers: Vec<String>,
     },
     DoubleClick {
         #[serde(rename = "x")]
         x_pos: f64,
         #[serde(rename = "y")]
         y_pos: f64,
+        #[serde(default)]
+        button: Button,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    TripleClick {
+        #[serde(rename = "x")]
+        x_pos: f64,
+        #[serde(rename = "y")]
+        y_pos: f64,
+        #[serde(default)]
+        button: Button,
+        #[serde(default)]
+        modifiers: Vec<String>,
     },
     Move {
         #[serde(rename = "x")]
@@ -141,6 +160,32 @@ pub enum Step {
         from: (f64, f64),
         #[serde(rename = "to")]
         target: (f64, f64),
+        #[serde(default)]
+        button: Button,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    /// Holds a button and its modifiers until the matching `MouseUp` or the
+    /// end of the action sequence.
+    MouseDown {
+        #[serde(rename = "x")]
+        x_pos: f64,
+        #[serde(rename = "y")]
+        y_pos: f64,
+        #[serde(default)]
+        button: Button,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    /// Releases the held button and its modifiers. Moves the pointer first if
+    /// coordinates are provided.
+    MouseUp {
+        #[serde(default, rename = "x")]
+        x_pos: Option<f64>,
+        #[serde(default, rename = "y")]
+        y_pos: Option<f64>,
+        #[serde(default)]
+        button: Button,
     },
     Scroll {
         #[serde(rename = "x")]
@@ -148,11 +193,23 @@ pub enum Step {
         #[serde(rename = "y")]
         y_pos: f64,
         notches: f64,
+        /// Scroll horizontally. Positive values scroll right.
+        #[serde(default)]
+        horizontal: bool,
+        #[serde(default)]
+        modifiers: Vec<String>,
     },
     /// Text typed as keys.
     Type(String),
     /// A key or combination such as `Return` or `ctrl+s`.
     Key(String),
+    /// Holds a key or combination for `ms` milliseconds, for example to repeat
+    /// a key or keep a preview visible.
+    HoldKey {
+        key: String,
+        #[serde(rename = "ms")]
+        millis: u64,
+    },
     /// Milliseconds to wait, for something that takes long to start.
     Wait(u64),
     /// Waits until a window whose title or app contains `window` (in any
@@ -181,6 +238,14 @@ pub enum Button {
 }
 
 impl Button {
+    fn name(self) -> &'static str {
+        match self {
+            Button::Left => "left",
+            Button::Right => "right",
+            Button::Middle => "middle",
+        }
+    }
+
     fn code(self) -> u32 {
         match self {
             Button::Left => crate::inject::BTN_LEFT,
@@ -214,6 +279,10 @@ pub fn parse(rest: &str) -> Result<ComputerCommand, String> {
             if let Some(millis) = act.actions.iter().map(Step::longest).find(|millis| *millis > LONGEST_WAIT) {
                 return Err(format!("computer act: a wait of {millis} ms is longer than {LONGEST_WAIT} ms"));
             }
+            let modifiers = act.actions.iter().flat_map(Step::modifiers);
+            if let Some(unknown) = modifiers.into_iter().find(|name| crate::inject::modifier_key(name).is_none()) {
+                return Err(format!("computer act: {unknown:?} is not a modifier: use shift, ctrl, alt or super"));
+            }
             Ok(ComputerCommand::Act(act.actions, act.look))
         }
         "check" if json.is_empty() => Ok(ComputerCommand::Check),
@@ -230,35 +299,69 @@ fn look_from(json: &str) -> Result<Look, String> {
     Ok(look)
 }
 
+/// Builds events to press `modifiers` in order or release them in reverse.
+fn hold(modifiers: &[String], pressed: bool) -> Vec<Inject> {
+    let held = modifiers.iter().map(|key| Inject::HoldKey { key: key.clone(), pressed });
+    if pressed { held.collect() } else { held.rev().collect() }
+}
+
 impl Step {
-    /// The pretend input this step is, in order; `Wait` is none.
+    /// Returns the input events for this step in order. `Wait` produces no
+    /// events. For `MouseUp`, `Tileception::computer_next` releases the
+    /// modifiers recorded for the matching `MouseDown`.
     fn inputs(&self) -> Vec<Inject> {
-        let click = |position, button: Button| Inject::Click { position, button: button.code() };
+        // Move first so the target under the pointer receives the modifiers.
+        let around = |modifiers: &[String], place: (f64, f64), middle: Vec<Inject>| {
+            let mut inputs = vec![Inject::Pointer(place.0, place.1)];
+            inputs.extend(hold(modifiers, true));
+            inputs.extend(middle);
+            inputs.extend(hold(modifiers, false));
+            inputs
+        };
+        let clicks = |count, button: Button| vec![Inject::Click { position: None, button: button.code() }; count];
+        let press = |button: Button, pressed| Inject::Button { button: button.code(), pressed };
         match self {
-            Step::Click { x_pos, y_pos, button } => vec![click(Some((*x_pos, *y_pos)), *button)],
-            Step::DoubleClick { x_pos, y_pos } => {
-                vec![click(Some((*x_pos, *y_pos)), Button::Left), click(None, Button::Left)]
+            Step::Click { x_pos, y_pos, button, modifiers } => around(modifiers, (*x_pos, *y_pos), clicks(1, *button)),
+            Step::DoubleClick { x_pos, y_pos, button, modifiers } => {
+                around(modifiers, (*x_pos, *y_pos), clicks(2, *button))
+            }
+            Step::TripleClick { x_pos, y_pos, button, modifiers } => {
+                around(modifiers, (*x_pos, *y_pos), clicks(3, *button))
             }
             Step::Move { x_pos, y_pos } => vec![Inject::Pointer(*x_pos, *y_pos)],
-            Step::Drag { from, target } => {
-                let mut inputs = vec![
-                    Inject::Pointer(from.0, from.1),
-                    Inject::Button { button: crate::inject::BTN_LEFT, pressed: true },
-                ];
+            Step::Drag { from, target, button, modifiers } => {
+                let mut middle = vec![press(*button, true)];
                 // In steps, as a hand moves: programs start a drag past a threshold.
                 for step in 1..=8 {
                     let along = f64::from(step) / 8.0;
-                    inputs.push(Inject::Pointer(
+                    middle.push(Inject::Pointer(
                         from.0 + (target.0 - from.0) * along,
                         from.1 + (target.1 - from.1) * along,
                     ));
                 }
-                inputs.push(Inject::Button { button: crate::inject::BTN_LEFT, pressed: false });
+                middle.push(press(*button, false));
+                around(modifiers, *from, middle)
+            }
+            Step::MouseDown { x_pos, y_pos, button, modifiers } => {
+                let mut inputs = vec![Inject::Pointer(*x_pos, *y_pos)];
+                inputs.extend(hold(modifiers, true));
+                inputs.push(press(*button, true));
                 inputs
             }
-            Step::Scroll { x_pos, y_pos, notches } => vec![Inject::Pointer(*x_pos, *y_pos), Inject::Scroll(*notches)],
+            Step::MouseUp { x_pos, y_pos, button } => {
+                let moved = x_pos.zip(*y_pos).map(|(x_pos, y_pos)| Inject::Pointer(x_pos, y_pos));
+                moved.into_iter().chain([press(*button, false)]).collect()
+            }
+            Step::Scroll { x_pos, y_pos, notches, horizontal, modifiers } => {
+                around(modifiers, (*x_pos, *y_pos), vec![Inject::Scroll { notches: *notches, horizontal: *horizontal }])
+            }
             Step::Type(text) => vec![Inject::Type(text.clone())],
             Step::Key(combo) => vec![Inject::Key { combo: combo.replace(' ', ""), hold: None }],
+            Step::HoldKey { key, millis } => {
+                // Parsing rejects durations above `LONGEST_WAIT`.
+                let millis = u32::try_from(*millis).unwrap_or(u32::MAX);
+                vec![Inject::Key { combo: key.replace(' ', ""), hold: Some(millis) }]
+            }
             Step::Wait(_) | Step::WaitFor { .. } | Step::Settle(_) => Vec::new(),
         }
     }
@@ -266,8 +369,20 @@ impl Step {
     /// The longest this step may wait, in milliseconds.
     fn longest(&self) -> u64 {
         match self {
-            Step::Wait(millis) | Step::WaitFor { timeout: millis, .. } => *millis,
+            Step::Wait(millis) | Step::WaitFor { timeout: millis, .. } | Step::HoldKey { millis, .. } => *millis,
             _ => 0,
+        }
+    }
+
+    fn modifiers(&self) -> &[String] {
+        match self {
+            Step::Click { modifiers, .. }
+            | Step::DoubleClick { modifiers, .. }
+            | Step::TripleClick { modifiers, .. }
+            | Step::Drag { modifiers, .. }
+            | Step::MouseDown { modifiers, .. }
+            | Step::Scroll { modifiers, .. } => modifiers,
+            _ => &[],
         }
     }
 }
@@ -328,6 +443,9 @@ struct Run {
     /// A window that opened, to give the agent's keyboard to.
     take: Option<u64>,
     stopped: Option<String>,
+    /// Buttons and modifiers held by `MouseDown` until the matching `MouseUp`
+    /// or until the run ends for any reason.
+    held: Vec<(Button, Vec<String>)>,
 }
 
 /// A finished observation's text, waiting for its picture.
@@ -421,9 +539,36 @@ impl Tileception {
         }
     }
 
+    /// Sends one input event. Returns `true` for the shared seat path,
+    /// `false` for the agent seat or headless and nested fallback, or a delivery error.
+    fn computer_give(&mut self, input: Inject) -> Result<bool, String> {
+        match self.computer_input(&input) {
+            crate::computer_seat::Reach::Done => Ok(false),
+            crate::computer_seat::Reach::Shared => Ok(true),
+            // In headless or nested sessions, nobody else uses the user's seat.
+            crate::computer_seat::Reach::Not(_) if !self.computer_real() => self.inject(input).map(|()| false),
+            crate::computer_seat::Reach::Not(why) => Err(why),
+        }
+    }
+
+    /// Takes the active run and releases its held buttons and modifiers.
+    /// This prevents stuck drags and modifiers that affect the user's typing.
+    fn computer_end_run(&mut self) -> Option<Run> {
+        let mut run = self.computer.run.take()?;
+        for (button, modifiers) in std::mem::take(&mut run.held).into_iter().rev() {
+            let release = Inject::Button { button: button.code(), pressed: false };
+            for input in std::iter::once(release).chain(hold(&modifiers, false)) {
+                if let Err(why) = self.computer_give(input) {
+                    tracing::warn!("computer use: could not let go: {why}");
+                }
+            }
+        }
+        Some(run)
+    }
+
     /// Ends the actions running and the observations not sent yet.
     fn computer_cancel(&mut self, reason: &str) {
-        if let Some(run) = self.computer.run.take() {
+        if let Some(run) = self.computer_end_run() {
             let (done, total) = (run.done, run.total);
             self.reply_later(run.request, Err(format!("{reason}, after {done} of {total} actions")));
         }
@@ -524,6 +669,7 @@ impl Tileception {
                     current: None,
                     take: None,
                     stopped: None,
+                    held: Vec::new(),
                 });
                 // From the event loop: the reply can only be sent once this
                 // command has returned, and the first action may fail.
@@ -581,7 +727,7 @@ impl Tileception {
         self.computer_lock_changed();
         let Some(run) = self.computer.run.as_mut() else { return };
         let Some(step) = run.steps.pop_front() else {
-            let run = self.computer.run.take().expect("checked above");
+            let run = self.computer_end_run().expect("checked above");
             let mut report = json!({ "ran": run.done, "of": run.total, "waited_ms": run.waited });
             if let Some(reason) = run.stopped {
                 report["stopped"] = reason.into();
@@ -600,34 +746,48 @@ impl Tileception {
         let now = Instant::now();
         run.acted = now;
         run.earliest = now + FIRST_LOOK;
-        if let Step::Wait(millis) = step {
-            run.earliest = now + Duration::from_millis(millis);
+        match step {
+            Step::Wait(millis) => run.earliest = now + Duration::from_millis(millis),
+            // Allow the key release timer to fire before the next action.
+            Step::HoldKey { millis, .. } => run.earliest = now + Duration::from_millis(millis) + HOLD_MARGIN,
+            _ => {}
         }
         run.current = Some(step.clone());
-        let pretend = !self.computer_real();
-        for input in step.inputs() {
-            let reached = self.computer_input(&input);
-            let failed = match reached {
-                crate::computer_seat::Reach::Done => None,
-                crate::computer_seat::Reach::Shared => {
-                    if let Some(run) = self.computer.run.as_mut() {
-                        run.shared += 1;
-                    }
-                    None
-                }
-                // Headless or nested, nobody else uses the person's seat.
-                crate::computer_seat::Reach::Not(_) if pretend => self.inject(input).err(),
-                crate::computer_seat::Reach::Not(why) => Some(why),
-            };
-            if let Some(why) = failed {
-                if let Some(run) = self.computer.run.as_mut() {
-                    run.stopped = Some(format!("the next action was not done: {why}"));
-                    run.steps.clear();
-                }
-                // Straight on to the observation, without waiting.
-                self.computer_next();
-                return;
+        let mut inputs = Ok(step.inputs());
+        match &step {
+            Step::MouseDown { button, .. } if run.held.iter().any(|(held, _)| held == button) => {
+                inputs = Err(format!("the {} button is already held", button.name()));
             }
+            Step::MouseDown { button, modifiers, .. } => run.held.push((*button, modifiers.clone())),
+            Step::MouseUp { button, .. } => match run.held.iter().position(|(held, _)| held == button) {
+                Some(index) => {
+                    let (_, modifiers) = run.held.remove(index);
+                    if let Ok(inputs) = inputs.as_mut() {
+                        inputs.extend(hold(&modifiers, false));
+                    }
+                }
+                None => inputs = Err(format!("the {} button is not held: use mouse_down first", button.name())),
+            },
+            _ => {}
+        }
+        let given = inputs.and_then(|inputs| {
+            for input in inputs {
+                if self.computer_give(input)?
+                    && let Some(run) = self.computer.run.as_mut()
+                {
+                    run.shared += 1;
+                }
+            }
+            Ok(())
+        });
+        if let Err(why) = given {
+            if let Some(run) = self.computer.run.as_mut() {
+                run.stopped = Some(format!("the next action was not done: {why}"));
+                run.steps.clear();
+            }
+            // Observe immediately after a failed action.
+            self.computer_next();
+            return;
         }
         let watch = self.computer_watch();
         if let Some(run) = self.computer.run.as_mut() {
@@ -660,7 +820,7 @@ impl Tileception {
         let Some(request) = self.computer.run.as_ref().map(|run| run.request) else { return true };
         if !self.reply_awaited(request) {
             // Timed out, or given up by its sender.
-            self.computer.run = None;
+            self.computer_end_run();
             return true;
         }
         if let Some((found, window, timeout)) = &wanted {
@@ -930,10 +1090,10 @@ mod tests {
         .unwrap();
         let ComputerCommand::Act(steps, look) = command else { panic!("not act") };
         assert_eq!(steps.len(), 6);
-        assert_eq!(steps[0], Step::Click { x_pos: 10.0, y_pos: 20.0, button: Button::Left });
+        assert_eq!(steps[0], Step::Click { x_pos: 10.0, y_pos: 20.0, button: Button::Left, modifiers: vec![] });
         assert_eq!(steps[1], Step::Type("hello".into()));
         assert_eq!(steps[3], Step::Wait(500));
-        assert_eq!(steps[4], Step::Click { x_pos: 1.0, y_pos: 2.0, button: Button::Right });
+        assert_eq!(steps[4], Step::Click { x_pos: 1.0, y_pos: 2.0, button: Button::Right, modifiers: vec![] });
         assert_eq!(look.max, (1024, 768));
         assert!(look.image);
     }
@@ -988,11 +1148,85 @@ mod tests {
 
     #[test]
     fn a_drag_moves_in_steps_between_press_and_release() {
-        let inputs = Step::Drag { from: (0.0, 0.0), target: (80.0, 0.0) }.inputs();
+        let inputs =
+            Step::Drag { from: (0.0, 0.0), target: (80.0, 0.0), button: Button::Left, modifiers: vec![] }.inputs();
         assert_eq!(inputs.first(), Some(&Inject::Pointer(0.0, 0.0)));
         assert_eq!(inputs[1], Inject::Button { button: crate::inject::BTN_LEFT, pressed: true });
         assert_eq!(inputs[2], Inject::Pointer(10.0, 0.0));
         assert_eq!(inputs.last(), Some(&Inject::Button { button: crate::inject::BTN_LEFT, pressed: false }));
+    }
+
+    #[test]
+    fn modifiers_are_held_around_the_pointer_action_after_it_moves() {
+        let ComputerCommand::Act(steps, _) = parse(
+            r#"act {"actions": [{"click": {"x": 5, "y": 6, "modifiers": ["shift", "ctrl"]}},
+                {"drag": {"from": [0, 0], "to": [8, 0], "button": "middle", "modifiers": ["alt"]}}]}"#,
+        )
+        .unwrap() else {
+            panic!("not act")
+        };
+        let hold = |key: &str, pressed| Inject::HoldKey { key: key.into(), pressed };
+        assert_eq!(
+            steps[0].inputs(),
+            vec![
+                Inject::Pointer(5.0, 6.0),
+                hold("shift", true),
+                hold("ctrl", true),
+                Inject::Click { position: None, button: crate::inject::BTN_LEFT },
+                hold("ctrl", false),
+                hold("shift", false),
+            ]
+        );
+        let drag = steps[1].inputs();
+        assert_eq!(
+            drag[..3],
+            [
+                Inject::Pointer(0.0, 0.0),
+                hold("alt", true),
+                Inject::Button { button: crate::inject::BTN_MIDDLE, pressed: true },
+            ]
+        );
+        assert_eq!(
+            drag[drag.len() - 2..],
+            [Inject::Button { button: crate::inject::BTN_MIDDLE, pressed: false }, hold("alt", false),]
+        );
+        let unknown = parse(r#"act {"actions": [{"click": {"x": 1, "y": 1, "modifiers": ["hyper"]}}]}"#);
+        assert!(unknown.unwrap_err().contains("not a modifier"));
+    }
+
+    #[test]
+    fn clicks_count_and_take_any_button() {
+        let ComputerCommand::Act(steps, _) = parse(
+            r#"act {"actions": [{"triple_click": {"x": 1, "y": 2}},
+                {"double_click": {"x": 1, "y": 2, "button": "right"}}]}"#,
+        )
+        .unwrap() else {
+            panic!("not act")
+        };
+        let clicks = |inputs: Vec<Inject>, button| {
+            inputs.iter().filter(|input| **input == Inject::Click { position: None, button }).count()
+        };
+        assert_eq!(clicks(steps[0].inputs(), crate::inject::BTN_LEFT), 3);
+        assert_eq!(clicks(steps[1].inputs(), crate::inject::BTN_RIGHT), 2);
+    }
+
+    #[test]
+    fn a_button_and_a_key_can_be_held() {
+        let ComputerCommand::Act(steps, _) = parse(
+            r#"act {"actions": [{"mouse_down": {"x": 1, "y": 2, "modifiers": ["alt"]}}, {"move": {"x": 50, "y": 2}},
+                {"mouse_up": {}}, {"hold_key": {"key": "super+d", "ms": 600}},
+                {"scroll": {"x": 1, "y": 2, "notches": 3, "horizontal": true}}]}"#,
+        )
+        .unwrap() else {
+            panic!("not act")
+        };
+        assert_eq!(steps[0].inputs().last(), Some(&Inject::Button { button: crate::inject::BTN_LEFT, pressed: true }));
+        // `computer_next` releases the modifiers recorded for the held button.
+        assert_eq!(steps[2].inputs(), vec![Inject::Button { button: crate::inject::BTN_LEFT, pressed: false }]);
+        assert_eq!(steps[3].inputs(), vec![Inject::Key { combo: "super+d".into(), hold: Some(600) }]);
+        assert_eq!(steps[3].longest(), 600);
+        assert_eq!(steps[4].inputs()[1], Inject::Scroll { notches: 3.0, horizontal: true });
+        assert!(parse(r#"act {"actions": [{"hold_key": {"key": "a", "ms": 99000}}]}"#).unwrap_err().contains("longer"));
     }
 
     #[test]

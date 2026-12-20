@@ -251,19 +251,37 @@ switches on as a screen reader does (`org.a11y.Status` `IsEnabled`): GTK, Qt
 and Chromium-based programs list their controls then. Their places are
 relative to their own window, so the server matches each window's frame by
 process id and title and places it where the compositor draws the window.
-Through `computer-mcp`, `click`, `double_click`, `move` and `scroll` take an
-`element` instead of `x` and `y`; `press` gives an element its first action
-and `fill` replaces a field's text, both without the pointer, followed by a
-`settle` step that waits for that window. Pressing reaches Chromium-based
-programs, which do not take the agent's seat; filling does not, as they offer
-no editable text. GTK 4.14 reports its controls a few pixels off (17 right,
-5 down in a tiled window), so a click on a small one by id can miss.
+With `computer-mcp`, you can pass an `element` instead of `x` and `y` to
+`click`, `double_click`, `triple_click`, `move`, `scroll`, `mouse_down` and
+`mouse_up`. Use `press` to invoke an element's first action or `fill` to replace
+a field's text without using the pointer. Both actions run a `settle` step
+afterward to wait for the window. Chromium-based programs don't accept input
+from the agent's seat. You can still use `press` through accessibility.
+`fill` is unavailable because those programs expose no editable text.
+GTK 4.14 reports control positions 17 pixels to the right and 5 pixels down
+in a tiled window, so clicking a small control by ID can miss.
 
-An action is one of `click` (`x`, `y`, `button`), `double_click`, `move`,
-`drag` (`from`, `to`), `scroll` (`x`, `y`, `notches`), `type`, `key` (such
-as `Return` or `ctrl+s`), `wait` (milliseconds) and `wait_for` (`window`,
-part of a title or app id, and `timeout`, 10 seconds unless given). In `msg computer`,
-coordinates are screen coordinates; `computer-mcp` converts them from the
+You can use the following actions.
+
+- `click`, `double_click` and `triple_click` take `x`, `y` and `button`.
+- `move` moves the pointer. `drag` takes `from`, `to` and `button`.
+- `mouse_down` takes `x`, `y` and `button`. `mouse_up` releases that `button`.
+  Pass `x` and `y` to move before releasing.
+- `scroll` takes `x`, `y` and `notches`. Set `horizontal` to scroll sideways.
+- `type` enters text. `key` presses a key or shortcut such as `Return` or
+  `ctrl+shift+t`. `hold_key` holds `key` for `ms` milliseconds.
+- `wait` pauses for the given number of milliseconds. `wait_for` takes a
+  `window` (part of a title or app ID) and a `timeout` (10 seconds by default).
+
+All pointer actions except `move` and `mouse_up` accept `modifiers`, such as
+`["shift"]` for Shift+click. Tileception moves the pointer before pressing
+the modifiers so they reach the program receiving the pointer action. When
+a modifier is Super, the action uses the user's seat so Tileception can
+handle its Super+pointer bindings. A button and its modifiers stay held
+from `mouse_down` to the matching `mouse_up`. Tileception releases anything
+still held when the sequence finishes, stops early or times out.
+
+`msg computer` uses screen coordinates. `computer-mcp` converts them from the
 last full screenshot's pixels. After each action the compositor waits until
 no window has drawn more than 32x32 pixels for 150 ms, at most 3 seconds;
 `waited_ms` in the reply says how long each took and `unsettled` how many hit
@@ -409,10 +427,13 @@ system's library: a path that does not exist leaves it without video, which is
 how to try the fallback to tiles and a mix of machines with and without the
 library, and a library unpacked from another release's package tries that
 version (`dpkg -x libopenh264-8_*.deb dir`). The codec's tests load the same
-way, so they can be run against each version too. Where no library loads, they
-pass untested and print `skipped` with the reason, unless
-`TILECEPTION_REQUIRE_OPENH264=1` is set, which turns that into a failure (CI
-sets it and installs `libopenh264-7`). `tileception msg handoff` shows whether
+way, so they can be run against each version too. If the codec tests cannot
+load OpenH264, they fail with `TILECEPTION_REQUIRE_OPENH264=1`. Otherwise,
+they print `skipped` and give the reason.
+`make test` checks for OpenH264 on the builder and sets that variable.
+`make deps` and `make codespace` install the library. Run
+`make test REQUIRE_OPENH264=0` to let the codec tests skip when OpenH264
+is unavailable. `tileception msg handoff` shows whether
 video is on and, per window shown elsewhere, how many bytes went as tiles and
 as video.
 

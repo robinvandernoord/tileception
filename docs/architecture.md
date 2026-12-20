@@ -239,7 +239,13 @@ taking its windows (`crates/tileception/src/handoff/mirror.rs`).
   in its own pixels, keeping the screen's shape and never larger than the
   screen. A browser that zooms in asks for a larger picture.
 - Whether a browser extends or mirrors is chosen in the pairing prompt and
-  kept with the browser (`handoff-browsers-<port>`). A machine mirrors on
+  kept with the browser (`handoff-browsers-<port>`). Pairing stays valid
+  indefinitely. The local user can approve mirroring by pairing, choosing
+  **Allow** in the notification when the browser connects or requests
+  mirroring, or choosing Mirror on the machine. Approval lasts while the
+  browser is connected and for 15 minutes after it disconnects
+  (`ALLOWED_AFTER` in `mirror.rs`). Extending requires no mirroring approval
+  and shows only the windows the user drags to the browser. A machine mirrors on
   request and shows the picture letterboxed in an ordinary window.
 - Mirroring does not need an edge: watchers get input and the clipboard while
   they watch, even with the edge card dismissed. The watched machine always

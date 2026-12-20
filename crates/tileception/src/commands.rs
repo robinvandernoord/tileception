@@ -370,7 +370,9 @@ Simulated input (headless or nested only):
   press [left|right|middle] press and hold a mouse button (for dragging); pair
                             with release
   release [left|right|middle]
-  scroll <notches>          scroll the mouse wheel (negative scrolls up)
+  scroll <notches> [horizontal]
+                            scroll the mouse wheel (negative scrolls up, or
+                            left with horizontal)
   key <combo> [hold <ms>]   press a key (e.g. Return or Super+slash),
                             optionally holding for <ms>
   keydown <key>             hold a key down (keydown Alt, then press and

@@ -53,6 +53,10 @@ pub struct AgentSeat {
     /// The program it works in the person's way: their keyboard focus is put
     /// back there before it types, in case they clicked elsewhere meanwhile.
     shared_window: Option<WindowId>,
+    /// Keys held for a pointer action, such as Shift for Shift+click, and
+    /// whether each uses the user's seat. While any held key uses that seat,
+    /// pointer input uses it too so the program receives both together.
+    held_keys: Vec<(String, bool)>,
 }
 
 /// How an input was given.
@@ -98,6 +102,7 @@ impl Tileception {
                 held_shared: false,
                 person_at: None,
                 shared_window: None,
+                held_keys: Vec::new(),
             });
         }
         self.computer.seat.as_mut().expect("made above")
@@ -186,7 +191,7 @@ impl Tileception {
                     self.computer_motion((*x_pos, *y_pos).into(), time);
                 }
                 let pos = self.computer_seat().pointer;
-                if self.shared_at(pos) {
+                if self.pointer_shared(pos) {
                     self.computer_seat().keys_shared = true;
                     self.computer_seat().shared_window = self.program_window_at(pos);
                     let click = Inject::Click { position: Some((pos.x, pos.y)), button: *button };
@@ -200,8 +205,11 @@ impl Tileception {
             }
             Inject::Button { button, pressed } => {
                 let pos = self.computer_seat().pointer;
-                let shared =
-                    if *pressed { self.shared_at(pos) } else { std::mem::take(&mut self.computer_seat().held_shared) };
+                let shared = if *pressed {
+                    self.pointer_shared(pos)
+                } else {
+                    std::mem::take(&mut self.computer_seat().held_shared)
+                };
                 if *pressed {
                     self.computer_seat().held_shared = shared;
                     self.computer_seat().keys_shared = shared;
@@ -224,24 +232,58 @@ impl Tileception {
                 };
                 self.as_person(&[Inject::Pointer(pos.x, pos.y), press], back)
             }
-            Inject::Scroll(notches) => {
+            Inject::Scroll { notches, horizontal } => {
                 let pos = self.computer_seat().pointer;
-                if self.shared_at(pos) {
-                    return self
-                        .as_person(&[Inject::Pointer(pos.x, pos.y), Inject::Scroll(*notches)], Some(self.pointer));
+                if self.pointer_shared(pos) {
+                    return self.as_person(&[Inject::Pointer(pos.x, pos.y), input.clone()], Some(self.pointer));
                 }
                 let Some(pointer) = self.computer_seat().seat.get_pointer() else {
                     return Reach::Not("no pointer".into());
                 };
+                let axis = if *horizontal { Axis::Horizontal } else { Axis::Vertical };
                 let frame = AxisFrame::new(time)
                     .source(AxisSource::Wheel)
-                    .value(Axis::Vertical, notches * 15.0)
-                    .v120(Axis::Vertical, (notches * 120.0) as i32);
+                    .value(axis, notches * 15.0)
+                    .v120(axis, (notches * 120.0) as i32);
                 pointer.axis(self, frame);
                 pointer.frame(self);
                 Reach::Done
             }
-            Inject::Key { combo, .. } => {
+            Inject::HoldKey { key, pressed: true } => {
+                let pos = self.computer_seat().pointer;
+                // Tileception handles Super+pointer bindings such as moving a window.
+                let logo = crate::inject::modifier_key(key) == Some("Super_L");
+                let shared = logo || self.shared_at(pos);
+                let reach = if shared {
+                    self.as_person(std::slice::from_ref(input), None)
+                } else {
+                    // Focus the window under the pointer so it receives the modifier.
+                    if let Some((surface, _)) = self.surface_under(pos)
+                        && self.computer_cannot_reach(&surface).is_none()
+                        && let Some(window) = self.window_of(&surface)
+                    {
+                        self.computer_focus_window(window);
+                    }
+                    self.computer_hold_key(key, KeyState::Pressed, time)
+                };
+                if !matches!(reach, Reach::Not(_)) {
+                    self.computer_seat().held_keys.push((key.clone(), shared));
+                }
+                reach
+            }
+            Inject::HoldKey { key, pressed: false } => {
+                let held = &mut self.computer_seat().held_keys;
+                let Some(index) = held.iter().rposition(|(name, _)| name == key) else {
+                    return Reach::Not(format!("{key} is not held"));
+                };
+                let (_, shared) = held.remove(index);
+                if shared {
+                    self.as_person(std::slice::from_ref(input), None)
+                } else {
+                    self.computer_hold_key(key, KeyState::Released, time)
+                }
+            }
+            Inject::Key { combo, hold } => {
                 let (tileceptions, ends_session) = self.combo_meaning(combo);
                 if ends_session {
                     return Reach::Not(format!("{combo} would end the person's session"));
@@ -261,7 +303,7 @@ impl Tileception {
                     return Reach::Not("no keymap".into());
                 };
                 match keys.combo(combo) {
-                    Ok(stroke) => self.computer_keys(&[stroke], time),
+                    Ok(stroke) => self.computer_keys(&[stroke], *hold, time),
                     Err(error) => Reach::Not(error),
                 }
             }
@@ -276,12 +318,32 @@ impl Tileception {
                     return Reach::Not("no keymap".into());
                 };
                 match keys.typing(text) {
-                    Ok(strokes) => self.computer_keys(&strokes, time),
+                    Ok(strokes) => self.computer_keys(&strokes, None, time),
                     Err(error) => Reach::Not(error),
                 }
             }
             _ => Reach::Not("the agent's seat does not do that".into()),
         }
+    }
+
+    /// Returns whether the target at `pos` or a held key requires the user's seat.
+    fn pointer_shared(&mut self, pos: Point<f64, Logical>) -> bool {
+        self.shared_at(pos) || self.computer_seat().held_keys.iter().any(|(_, shared)| *shared)
+    }
+
+    /// Presses or releases a key (`shift`, `a`) on the agent's keyboard for
+    /// a pointer action, using the current keyboard focus.
+    fn computer_hold_key(&mut self, key: &str, state: KeyState, time: u32) -> Reach {
+        let Some(keys) = crate::inject::Keys::new(&self.config.file.keyboard) else {
+            return Reach::Not("no keymap".into());
+        };
+        let code = match keys.combo(key) {
+            Ok((_, code)) => code,
+            Err(error) => return Reach::Not(error),
+        };
+        let Some(keyboard) = self.computer_seat().seat.get_keyboard() else { return Reach::Not("no keyboard".into()) };
+        keyboard.input::<(), _>(self, code, state, SERIAL_COUNTER.next_serial(), time, |_, _, _| FilterResult::Forward);
+        Reach::Done
     }
 
     /// Whether a click at `pos` goes the person's way: onto Tileception's
@@ -466,9 +528,10 @@ impl Tileception {
         self.apply_layout();
     }
 
-    /// Presses the keys of each stroke (held ones first) on the agent's
-    /// keyboard, in the agent's focused window.
-    fn computer_keys(&mut self, strokes: &[(Vec<Keycode>, Keycode)], time: u32) -> Reach {
+    /// Sends each keystroke to the agent's focused window, pressing modifiers
+    /// first. With `hold`, keeps the last keystroke's keys down for that many
+    /// milliseconds.
+    fn computer_keys(&mut self, strokes: &[(Vec<Keycode>, Keycode)], hold: Option<u32>, time: u32) -> Reach {
         // Never a guess, such as the window under its pointer: typing into
         // the wrong window can do harm.
         if self.computer_seat().focus.is_none() {
@@ -487,23 +550,55 @@ impl Tileception {
         }
         let Some(keyboard) = self.computer_seat().seat.get_keyboard() else { return Reach::Not("no keyboard".into()) };
         let mut time = time;
-        for (held, key) in strokes {
-            let mut press = |state: &mut Self, code: Keycode, key_state: KeyState| {
-                time += 1;
-                keyboard.input::<(), _>(state, code, key_state, SERIAL_COUNTER.next_serial(), time, |_, _, _| {
-                    FilterResult::Forward
-                });
-            };
+        let press = |state: &mut Self, code: Keycode, key_state: KeyState, time: &mut u32| {
+            *time += 1;
+            keyboard.input::<(), _>(state, code, key_state, SERIAL_COUNTER.next_serial(), *time, |_, _, _| {
+                FilterResult::Forward
+            });
+        };
+        for (index, (held, key)) in strokes.iter().enumerate() {
             for modifier in held {
-                press(self, *modifier, KeyState::Pressed);
+                press(self, *modifier, KeyState::Pressed, &mut time);
             }
-            press(self, *key, KeyState::Pressed);
-            press(self, *key, KeyState::Released);
+            press(self, *key, KeyState::Pressed, &mut time);
+            if let Some(millis) = hold.filter(|_| index + 1 == strokes.len()) {
+                self.computer_let_go_later(held.clone(), *key, millis);
+                continue;
+            }
+            press(self, *key, KeyState::Released, &mut time);
             for modifier in held.iter().rev() {
-                press(self, *modifier, KeyState::Released);
+                press(self, *modifier, KeyState::Released, &mut time);
             }
         }
         Reach::Done
+    }
+
+    /// Schedules the agent's keyboard to release `key`, then `held`, after
+    /// `millis` milliseconds without blocking the compositor.
+    fn computer_let_go_later(&mut self, held: Vec<Keycode>, key: Keycode, millis: u32) {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        let timer = Timer::from_duration(std::time::Duration::from_millis(u64::from(millis)));
+        let inserted = self.loop_handle.insert_source(timer, move |_, _, state| {
+            let Some(keyboard) = state.computer.seat.as_ref().and_then(|agent| agent.seat.get_keyboard()) else {
+                return TimeoutAction::Drop;
+            };
+            let mut time = (state.now() * 1000.0) as u32;
+            for code in std::iter::once(key).chain(held.iter().rev().copied()) {
+                time += 1;
+                keyboard.input::<(), _>(
+                    state,
+                    code,
+                    KeyState::Released,
+                    SERIAL_COUNTER.next_serial(),
+                    time,
+                    |_, _, _| FilterResult::Forward,
+                );
+            }
+            TimeoutAction::Drop
+        });
+        if let Err(error) = inserted {
+            tracing::warn!("computer use: could not time the held key: {error}");
+        }
     }
 
     /// Lets go of the agent's keyboard focus when its window closes.

@@ -28,8 +28,9 @@ pub enum Inject {
     Click { position: Option<(f64, f64)>, button: u32 },
     /// Presses or lets go of a button, as a mouse does: held, it drags.
     Button { button: u32, pressed: bool },
-    /// Turns the mouse wheel this many notches, down for more than 0.
-    Scroll(f64),
+    /// Scrolls the wheel by this many notches. Positive values scroll down
+    /// or, with `horizontal`, right.
+    Scroll { notches: f64, horizontal: bool },
     /// A key combination such as `Super+slash` or `Return`, let go at once
     /// or after `hold` milliseconds, as a held key is (Super+D peeks).
     Key { combo: String, hold: Option<u32> },
@@ -88,8 +89,9 @@ pub fn parse(verb: &str, rest: &str) -> Result<Inject, String> {
             Ok(Inject::Click { position, button })
         }
         "scroll" => match args[..] {
-            [notches] => Ok(Inject::Scroll(number(notches)?)),
-            _ => Err("scroll needs a number of notches, below 0 for up".into()),
+            [notches] => Ok(Inject::Scroll { notches: number(notches)?, horizontal: false }),
+            [notches, "horizontal"] => Ok(Inject::Scroll { notches: number(notches)?, horizontal: true }),
+            _ => Err("scroll needs a number of notches, below 0 for up, and horizontal for sideways".into()),
         },
         "key" => match args[..] {
             [combo] => Ok(Inject::Key { combo: combo.to_string(), hold: None }),
@@ -144,7 +146,7 @@ pub fn parse(verb: &str, rest: &str) -> Result<Inject, String> {
 }
 
 /// The left-hand key for a modifier's short name (`Super`, `Alt`), if it is one.
-fn modifier_key(name: &str) -> Option<&'static str> {
+pub(crate) fn modifier_key(name: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
         "super" | "logo" | "win" => Some("Super_L"),
         "shift" => Some("Shift_L"),
@@ -256,7 +258,7 @@ impl Tileception {
                     | Inject::Motion(..)
                     | Inject::Click { .. }
                     | Inject::Button { .. }
-                    | Inject::Scroll(..)
+                    | Inject::Scroll { .. }
             ) {
                 self.mouse_used();
             }
@@ -325,14 +327,17 @@ impl Tileception {
             Inject::GestureLift => self.gesture_end(false, time),
             Inject::Touch { from, target } => self.inject_touch(from, target, time),
             // As a wheel reports it: 120ths of a notch, and 15 pixels a notch.
-            Inject::Scroll(notches) => self.on_axis(&crate::input::AxisInput {
-                source: smithay::backend::input::AxisSource::Wheel,
-                time,
-                horizontal: None,
-                vertical: Some(notches * 15.0),
-                horizontal_v120: None,
-                vertical_v120: Some(notches * 120.0),
-            }),
+            Inject::Scroll { notches, horizontal } => {
+                let (pixels, v120) = (Some(notches * 15.0), Some(notches * 120.0));
+                self.on_axis(&crate::input::AxisInput {
+                    source: smithay::backend::input::AxisSource::Wheel,
+                    time,
+                    horizontal: if horizontal { pixels } else { None },
+                    vertical: if horizontal { None } else { pixels },
+                    horizontal_v120: if horizontal { v120 } else { None },
+                    vertical_v120: if horizontal { None } else { v120 },
+                })
+            }
         }
         Ok(())
     }
@@ -398,7 +403,8 @@ mod tests {
         assert!(parse("key", "Super+d hold").is_err());
         assert!(parse("key", "Super+d hold soon").is_err());
         assert!(parse("key", "Super+d Return").is_err());
-        assert_eq!(parse("scroll", "-2"), Ok(Inject::Scroll(-2.0)));
+        assert_eq!(parse("scroll", "-2"), Ok(Inject::Scroll { notches: -2.0, horizontal: false }));
+        assert_eq!(parse("scroll", "3 horizontal"), Ok(Inject::Scroll { notches: 3.0, horizontal: true }));
         assert!(parse("scroll", "").is_err());
         assert_eq!(parse("type", "make gaps smaller"), Ok(Inject::Type("make gaps smaller".into())));
         assert!(parse("pointer", "1").is_err());

@@ -487,7 +487,7 @@ function syncDeskEmpty() {
   if (state === "connected" && client && client.mirroring) {
     p.hidden = true;
   } else if (state === "connected" && client && client.stopped) {
-    p.textContent = `Sharing with this device is stopped on ${name}. On ${name}, choose Allow in the notification, or Allow again in Settings > Sharing.`;
+    p.textContent = `${name} shares nothing with this device until it is allowed there. On ${name}, choose Allow in the notification, or Allow again in Settings > Sharing.`;
     p.hidden = false;
   } else if (state === "connected") {
     p.textContent = `On ${name}, drag this device's card to the side of the screen where this device is.`;

@@ -133,6 +133,7 @@ pub enum Event {
     PairEnded,
     /// A browser is paired and may connect from now on.
     Paired {
+        peer: PeerId,
         name: String,
     },
 }
@@ -875,14 +876,8 @@ impl Shared {
         let mut key = [0; web::CLIENT_ID];
         let mut secret = Zeroizing::new([0; web::SECRET]);
         getrandom::fill(&mut key).and_then(|()| getrandom::fill(secret.as_mut_slice())).map_err(io::Error::other)?;
-        let client = WebClient {
-            peer: web::peer_of(&key),
-            name: name.clone(),
-            mirror,
-            stopped: false,
-            key,
-            secret: secret.clone(),
-        };
+        let peer = web::peer_of(&key);
+        let client = WebClient { peer, name: name.clone(), mirror, stopped: false, key, secret: secret.clone() };
         {
             let mut clients = lock(&web.clients);
             clients.retain(|known| known.peer != client.peer);
@@ -894,7 +889,7 @@ impl Shared {
         );
         secure::write_frame(stream, &channel.seal_bytes(&paired)?)?;
         tracing::info!("handoff: paired with {name}");
-        (self.notify)(Event::Paired { name });
+        (self.notify)(Event::Paired { peer, name });
         Ok(())
     }
 
@@ -1307,7 +1302,7 @@ mod tests {
         assert!(matches!(next(events), Event::PairEnded));
         let mut channel = channel.ok()?;
         let paired = Paired::decode(&channel.open_bytes(&secure::read_frame(&mut stream).ok()?).ok()?)?;
-        assert!(matches!(next(events), Event::Paired { name } if name == "Test browser"));
+        assert!(matches!(next(events), Event::Paired { name, .. } if name == "Test browser"));
         Some(paired)
     }
 

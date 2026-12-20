@@ -57,29 +57,53 @@ impl Frame {
 
 fn tools() -> Value {
     let element = json!({ "type": "string", "description": "An element id from the last list, such as e3" });
+    let button = json!({ "enum": ["left", "right", "middle"], "description": "Default left" });
+    let modifiers = json!({ "type": "array", "description": "Keys held during the action, such as [\"shift\"] \
+        for a Shift+click", "items": { "enum": ["shift", "ctrl", "alt", "super"] } });
     let point = json!({ "type": "object", "description": "x and y, or an element",
         "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "element": element } });
+    let clicking = |description: &str| {
+        json!({ "type": "object", "description": description,
+        "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "element": element,
+            "button": button, "modifiers": modifiers } })
+    };
     let pair = json!({ "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 });
     let action = json!({
         "description": "One action. Exactly one key per object.",
         "type": "object",
         "properties": {
-            "click": { "type": "object", "description": "x and y, or an element",
-                "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "element": element,
-                "button": { "enum": ["left", "right", "middle"] } } },
+            "click": clicking("x and y, or an element"),
             "press": { "type": "string", "description": "Presses an element by id without any pointer, so the \
                 person's focus stays put even in programs that only listen to their pointer, such as \
                 Chromium-based ones" },
             "fill": { "type": "object", "description": "Replaces the text of a field by element id, without typing",
                 "properties": { "element": element, "text": { "type": "string" } }, "required": ["element", "text"] },
-            "double_click": point,
+            "double_click": clicking("x and y, or an element"),
+            "triple_click": clicking("x and y, or an element: selects a line or paragraph in most programs"),
             "move": point,
-            "drag": { "type": "object", "properties": { "from": pair, "to": pair }, "required": ["from", "to"] },
+            "drag": { "type": "object", "properties": { "from": pair, "to": pair, "button": button,
+                "modifiers": modifiers }, "required": ["from", "to"] },
+            "mouse_down": clicking("Presses a button at x and y, or an element, and holds it (with its \
+                modifiers) until mouse_up: move in between to drag along a path or to look at a drag midway. \
+                Whatever is still held when the actions end is let go."),
+            "mouse_up": { "type": "object", "description": "Lets go of a held button and its modifiers, after \
+                moving to x and y or an element when given",
+                "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "element": element,
+                    "button": button } },
             "scroll": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" },
-                "notches": { "type": "number", "description": "Wheel notches, positive scrolls down" } },
-                "required": ["x", "y", "notches"] },
+                "element": element,
+                "notches": { "type": "number", "description": "Wheel notches, positive scrolls down (or right)" },
+                "horizontal": { "type": "boolean", "description": "Scroll sideways" },
+                "modifiers": modifiers },
+                "required": ["notches"] },
             "type": { "type": "string", "description": "Text to type" },
-            "key": { "type": "string", "description": "A key or combination: Return, Escape, Tab, ctrl+s, alt+F4" },
+            "key": { "type": "string", "description": "A key or combination: Return, Escape, Tab, ctrl+s, \
+                ctrl+shift+t, alt+F4" },
+            "hold_key": { "type": "object", "description": "Holds a key or combination down for ms \
+                milliseconds, to make it repeat or for a shortcut that acts while held",
+                "properties": { "key": { "type": "string" },
+                    "ms": { "type": "integer", "description": "At most 30000" } },
+                "required": ["key", "ms"] },
             "wait": { "type": "integer", "description": "Milliseconds to wait, at most 30000" },
             "wait_for": { "type": "object", "description": "Wait until a window whose title or app contains this text is open",
                 "properties": { "window": { "type": "string" },
@@ -339,44 +363,53 @@ impl Server {
     }
 }
 
-/// An action with its points converted from image pixels, or from an
-/// element's middle, to the screen.
+/// Converts an action's image coordinates or element center to screen coordinates.
 fn to_screen(step: &Value, frame: Frame, elements: &[Element]) -> Result<Value, String> {
     let object = step.as_object().filter(|object| object.len() == 1).ok_or("Each action is an object with one key.")?;
     let (kind, body) = object.iter().next().ok_or("Each action is an object with one key.")?;
     let mut body = body.clone();
-    let point = |x_pos: &Value, y_pos: &Value| -> Result<(f64, f64), String> {
-        let x_pos = x_pos.as_f64().ok_or("x must be a number")?;
-        let y_pos = y_pos.as_f64().ok_or("y must be a number")?;
-        Ok(frame.to_screen((x_pos, y_pos)))
-    };
+    // Release at the current pointer position unless mouse_up specifies a target.
+    let placed = body.get("x").is_some() || body.get("element").is_some();
     match kind.as_str() {
-        "click" | "double_click" | "move" | "scroll" => {
-            let (x_pos, y_pos) = match body.get("element").and_then(Value::as_str) {
-                Some(name) => {
-                    let index = name.strip_prefix('e').and_then(|number| number.parse::<usize>().ok());
-                    let element = index.and_then(|index| index.checked_sub(1)).and_then(|index| elements.get(index));
-                    element
-                        .ok_or_else(|| format!("There is no element {name} in the last list; observe again."))?
-                        .centre()
-                }
-                None => point(&body["x"], &body["y"])?,
-            };
-            if let Some(object) = body.as_object_mut() {
-                object.remove("element");
-            }
-            body["x"] = json!(x_pos);
-            body["y"] = json!(y_pos);
+        "click" | "double_click" | "triple_click" | "move" | "scroll" | "mouse_down" => {
+            convert_point(&mut body, frame, elements)?;
         }
+        "mouse_up" if placed => convert_point(&mut body, frame, elements)?,
         "drag" => {
             for end in ["from", "to"] {
-                let (x_pos, y_pos) = point(&body[end][0], &body[end][1])?;
+                let (x_pos, y_pos) = point(&body[end][0], &body[end][1], frame)?;
                 body[end] = json!([x_pos, y_pos]);
             }
         }
         _ => {}
     }
     Ok(json!({ kind.as_str(): body }))
+}
+
+/// Converts a point from image pixels to screen coordinates.
+fn point(x_pos: &Value, y_pos: &Value, frame: Frame) -> Result<(f64, f64), String> {
+    let x_pos = x_pos.as_f64().ok_or("x must be a number")?;
+    let y_pos = y_pos.as_f64().ok_or("y must be a number")?;
+    Ok(frame.to_screen((x_pos, y_pos)))
+}
+
+/// Sets an action's `x` and `y` to screen coordinates using its image
+/// coordinates or element center.
+fn convert_point(body: &mut Value, frame: Frame, elements: &[Element]) -> Result<(), String> {
+    let (x_pos, y_pos) = match body.get("element").and_then(Value::as_str) {
+        Some(name) => {
+            let index = name.strip_prefix('e').and_then(|number| number.parse::<usize>().ok());
+            let element = index.and_then(|index| index.checked_sub(1)).and_then(|index| elements.get(index));
+            element.ok_or_else(|| format!("There is no element {name} in the last list; observe again."))?.centre()
+        }
+        None => point(&body["x"], &body["y"], frame)?,
+    };
+    if let Some(object) = body.as_object_mut() {
+        object.remove("element");
+    }
+    body["x"] = json!(x_pos);
+    body["y"] = json!(y_pos);
+    Ok(())
 }
 
 /// The tool result: the picture, if any, and what to know about the windows.
@@ -568,6 +601,17 @@ mod tests {
         let sent: Value = serde_json::from_str(&asked.borrow()[1][2]).unwrap();
         assert_eq!(sent["actions"][0]["click"], json!({ "x": 200.0, "y": 100.0 }));
         assert_eq!(sent["actions"][1]["drag"]["to"], json!([20.0, 40.0]));
+    }
+
+    #[test]
+    fn a_mouse_up_lets_go_where_it_is_unless_placed() {
+        let frame = Frame { scale: 0.5, origin: (0.0, 0.0) };
+        let release = to_screen(&json!({ "mouse_up": { "button": "right" } }), frame, &[]).unwrap();
+        assert_eq!(release, json!({ "mouse_up": { "button": "right" } }));
+        let release = to_screen(&json!({ "mouse_up": { "x": 5, "y": 6 } }), frame, &[]).unwrap();
+        assert_eq!(release, json!({ "mouse_up": { "x": 10.0, "y": 12.0 } }));
+        let down = to_screen(&json!({ "mouse_down": { "x": 5, "y": 6, "modifiers": ["alt"] } }), frame, &[]).unwrap();
+        assert_eq!(down, json!({ "mouse_down": { "x": 10.0, "y": 12.0, "modifiers": ["alt"] } }));
     }
 
     #[test]
