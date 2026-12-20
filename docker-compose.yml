@@ -12,6 +12,10 @@ services:
       # /setup, which public/setup links to.
       additional_contexts:
         resources: resources
+      # Provenance attestations record the build time, giving each build a
+      # new image ID. Disable provenance so unchanged builds keep their IDs
+      # and `up` restarts only containers whose images changed.
+      provenance: false
     image: tileception-website
     # Build on every `up`: a pull or newly published ISOs are never missed,
     # and what did not change comes from Docker's cache.
@@ -35,6 +39,8 @@ services:
     build:
       context: .
       dockerfile: crates/tileception-handoff-web/Dockerfile
+      # Keep the image ID stable across unchanged builds, as for `website`.
+      provenance: false
     image: tileception-handoff-web
     # Build on every `up`, so a pull is never missed; unchanged sources
     # come from Docker's cache in seconds.

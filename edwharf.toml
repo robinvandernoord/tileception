@@ -1,0 +1,16 @@
+# On the tileception.space VPS, edwharf pulls new commits from master and
+# runs Docker Compose with docker-compose.yml to rebuild the website and
+# browser client from the checkout.
+[repo]
+fetch_every = "5m"
+fetch_jitter = "30s"
+deploy_timeout = "30m"
+post_pull_commands = [["docker", "compose", "up", "-d", "--remove-orphans"]]
+
+# The website build generates the download page from the published ISO
+# manifest. New ISOs are published after releases and by the weekly ISO run,
+# without a new commit. Rebuild the website regularly to show the new downloads.
+[tasks.refresh-downloads]
+every = "1h"
+command = ["docker", "compose", "up", "-d", "website"]
+timeout = "15m"
