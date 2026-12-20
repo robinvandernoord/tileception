@@ -120,12 +120,25 @@ Your messages, attachments and anything the agent reads, such as config files
 and log lines, are sent to the agent's provider. Session logs can contain window
 titles, paths and commands.
 
+## Seeing and using your screen
+
+Wizard's agent can look at your screen and use your windows, with a pointer
+and keyboard of its own next to yours, through Tileception's computer use
+tools. In a desktop session, you must approve screen access in every Wizard
+mode, including Yolo. Choose **Allow** in the notification on the agent's
+first attempt. The agent's provider can receive screenshots and
+window details returned by the tools. Click **Stop agent** in the bar to stop
+computer use and revoke screen access. Tileception prompts you for approval
+again on the agent's next request for access. See
+[Configuration](configuration.md#computer-use) for what the agent can and
+cannot reach.
+
 ## Permissions
 
 Choose a mode below the input field, or use `/mode`:
 
 | Mode                        | Automatic approvals                                   |
-|-----------------------------|-------------------------------------------------------|
+| --------------------------- | ----------------------------------------------------- |
 | Ask (`ask`)                 | None; changes and permission requests ask first       |
 | Tweak (`config` or `tweak`) | Tileception config edits and limited desktop commands |
 | Yolo (`yolo`)               | All agent permission requests                         |
@@ -174,11 +187,11 @@ dimming or setting them. Each plugin becomes an MCP server named after it
 Tileception, which decides by the Wizard's mode whatever the agent's own settings
 say:
 
-| Mode  | Plugin tool calls                                                      |
-|-------|------------------------------------------------------------------------|
-| Ask   | Every call asks, showing the plugin, the tool and its arguments        |
+| Mode  | Plugin tool calls                                                                   |
+| ----- | ----------------------------------------------------------------------------------- |
+| Ask   | Every call asks, showing the plugin, the tool and its arguments                     |
 | Tweak | Bundled plugins' tools marked read-only and the smart home's go ahead; the rest ask |
-| Yolo  | Every call goes ahead                                                  |
+| Yolo  | Every call goes ahead                                                               |
 
 Tweak treats the smart home's tools like the `tileception msg home` commands
 it already runs; a plugin installed in place of the bundled `home` plugin is
@@ -218,7 +231,7 @@ Wizard saves the image locally and includes its file path instead.
 ## Commands and settings
 
 | Command           | Action                                                    |
-|-------------------|-----------------------------------------------------------|
+| ----------------- | --------------------------------------------------------- |
 | `/help`           | List panel and agent commands                             |
 | `/agent`          | Choose an agent                                           |
 | `/model`          | Choose a model offered by the agent                       |

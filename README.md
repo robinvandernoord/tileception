@@ -9,15 +9,11 @@ group, and zoom back out to see the bigger picture.
 Written in Rust on [Smithay](https://smithay.github.io/), with Xwayland support
 for X11 applications.
 
-
-
 https://github.com/user-attachments/assets/c50f14f1-2a80-40f7-99ce-b32fb67fa9fa
-
-
 
 ![Four views of the same Tileception workspace, zooming from seven nested windows into a project preview, build log and review notes.](docs/assets/nested-workspace.png)
 
-*One workspace, four zoom levels. Captured in a nested session with fictional demo content.*
+_One workspace, four zoom levels. Captured in a nested session with fictional demo content._
 
 <a id="installing-as-a-session"></a>
 
@@ -102,6 +98,13 @@ components or use external tools such as Waybar, fuzzel and swaylock through the
 Wizard, an optional panel opened with **Super+/**, lets a coding agent of your
 choice answer questions about your setup and change it for you.
 
+Use a phone, tablet or another computer as an extra screen, or mirror your
+screen. In **Settings > Sharing**, turn on **Share mouse, keyboard and clipboard**,
+enter a **Shared passphrase**, and click **Apply changes**. On the same network,
+use a Chromium-based browser to open [web.tileception.space](https://web.tileception.space)
+and pair with a six-digit code.
+See [browser handoff setup](docs/usage.md#a-phone-or-tablet-as-an-extra-screen).
+
 Touchpad gestures, touchscreen input and fractional display scaling are supported
 too.
 
@@ -113,7 +116,7 @@ too.
 place so your current desktop can keep its Super shortcuts.
 
 | Shortcut          | Action                                               |
-|-------------------|------------------------------------------------------|
+| ----------------- | ---------------------------------------------------- |
 | Super             | Open the launcher                                    |
 | Super+T           | Open a terminal                                      |
 | Super+Arrow keys  | Focus a neighbouring window or group                 |

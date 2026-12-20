@@ -80,13 +80,13 @@ same repository again is allowed.
 
 ### Managing installed plugins
 
-| Launcher                  | Does                                                                   |
-| ------------------------- | ---------------------------------------------------------------------- |
-| `plugins`                 | Lists rows to add, configure and update plugins, then loaded sources and discovery errors |
-| `plugins list`            | Shows where each installed plugin came from and at which commit        |
-| `plugins configure [id]`  | Runs a plugin's setup again                                            |
-| `plugins update [id]`     | Updates one plugin, or all of them                                     |
-| `plugins remove [id]`     | Removes a plugin                                                       |
+| Launcher                 | Does                                                                                      |
+| ------------------------ | ----------------------------------------------------------------------------------------- |
+| `plugins`                | Lists rows to add, configure and update plugins, then loaded sources and discovery errors |
+| `plugins list`           | Shows where each installed plugin came from and at which commit                           |
+| `plugins configure [id]` | Runs a plugin's setup again                                                               |
+| `plugins update [id]`    | Updates one plugin, or all of them                                                        |
+| `plugins remove [id]`    | Removes a plugin                                                                          |
 
 `[id]` can be the start of a plugin ID; the launcher lists the installed
 plugins that match. The same works from a shell or a key binding:
@@ -289,12 +289,12 @@ to stderr, never stdout.
    resource listed, reads each one, and reads it again after each
    `notifications/resources/updated`.
 
-| Resource                 | Shows                                  |
-| ------------------------ | -------------------------------------- |
-| `tileception://panel`    | [Panel block](#panel-block)            |
-| `tileception://bar`      | [Bar chips](#bar-chips)                |
-| `tileception://launcher` | [Launcher cards](#launcher-cards)      |
-| `tileception://dashboard`| [Dashboard items](#dashboard)          |
+| Resource                  | Shows                             |
+| ------------------------- | --------------------------------- |
+| `tileception://panel`     | [Panel block](#panel-block)       |
+| `tileception://bar`       | [Bar chips](#bar-chips)           |
+| `tileception://launcher`  | [Launcher cards](#launcher-cards) |
+| `tileception://dashboard` | [Dashboard items](#dashboard)     |
 
 A plugin that offers neither a launcher source nor a resource is stopped.
 
@@ -314,24 +314,40 @@ symbols: `folder`, `file`, `globe`, `terminal`, `copy`, `home`, `search`,
 `bluetooth`, `headphones`, `headset`, `speaker`, `mouse`, `keyboard`,
 `gamepad`, `phone`, `laptop`, `monitor`, `camera`, `bell`, `lock`, `clock`,
 `play`, `pause`, `stop`, `next`, `previous`, `plus`, `minus`, `check` and
-`close`. Panel blocks, cards, bar chips and lock screen readings only draw `glyph:` icons.
+`close`, `alert`, `restart`, `update`, `at`, `chat` (the Wizard's), `message`, `external`, `calendar`, `wifi`, `wifi-0` to
+`wifi-3` (signal strength, drawn over a dimmed `wifi`) and `ethernet`. Panel
+blocks, cards, bar chips and lock screen readings only draw `glyph:` icons.
 
 ### Launcher
 
 Implement two [MCP tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools):
 
-* `launcher_info({})` returns the source's `name`, `description` and
+- `launcher_info({})` returns the source's `name`, `description` and
   `prefixes`, all required, and an optional default `icon`:
 
   ```json
-  {"name":"Echo","description":"Echo text","icon":"edit-copy","prefixes":["echo"]}
+  {
+    "name": "Echo",
+    "description": "Echo text",
+    "icon": "edit-copy",
+    "prefixes": ["echo"]
+  }
   ```
 
-* `launcher_search({"prefix":"echo","query":"hello"})` gets the matched prefix
+- `launcher_search({"prefix":"echo","query":"hello"})` gets the matched prefix
   and the rest of the query separately, and returns rows:
 
   ```json
-  {"rows":[{"title":"hello","detail":"Copy this text","icon":"edit-copy","actions":[{"title":"Copy","type":"copy","text":"hello"}]}]}
+  {
+    "rows": [
+      {
+        "title": "hello",
+        "detail": "Copy this text",
+        "icon": "edit-copy",
+        "actions": [{ "title": "Copy", "type": "copy", "text": "hello" }]
+      }
+    ]
+  }
   ```
 
 A row needs a `title`. Its optional fields:
@@ -359,15 +375,15 @@ Every action has a `title` and a `type`:
 {"title":"Unlock","type":"prompt","prompt":{"title":"Unlock vault","steps":[]}}
 ```
 
-| Type       | Does                                                                                      |
-| ---------- | ----------------------------------------------------------------------------------------- |
-| `copy`     | Copies `text` to the clipboard and leaves the launcher open                               |
-| `open`     | Opens a path or URL with `xdg-open`                                                       |
-| `run`      | Starts an executable with literal arguments and closes the launcher                       |
-| `tool`     | Calls a tool on the same plugin, keeps the launcher open and shows success or the error  |
-| `terminal` | Opens the user's terminal in a folder                                                     |
-| `settings` | Opens the Settings page with that title                                                   |
-| `prompt`   | Asks for input in the launcher; see [Prompts](#prompts)                                   |
+| Type       | Does                                                                                    |
+| ---------- | --------------------------------------------------------------------------------------- |
+| `copy`     | Copies `text` to the clipboard and leaves the launcher open                             |
+| `open`     | Opens a path or URL with `xdg-open`                                                     |
+| `run`      | Starts an executable with literal arguments and closes the launcher                     |
+| `tool`     | Calls a tool on the same plugin, keeps the launcher open and shows success or the error |
+| `terminal` | Opens the user's terminal in a folder                                                   |
+| `settings` | Opens the Settings page with that title                                                 |
+| `prompt`   | Asks for input in the launcher; see [Prompts](#prompts)                                 |
 
 A `tool` action's result cannot trigger further actions.
 
@@ -385,16 +401,37 @@ example to unlock a vault. It works in rows, action lists and `alternate`, not
 in panel blocks, bar chips or cards.
 
 ```json
-{"title":"Unlock","type":"prompt","prompt":{
-  "title":"Unlock vault","detail":"optional subtitle","icon":"glyph:lock",
-  "steps":[
-    {"id":"key","kind":"wait","text":"Touch your security key",
-     "tool":"unlock_key","arguments":{},"timeout":30,
-     "alternate":{"title":"Use passphrase instead","step":"password"}},
-    {"id":"password","kind":"fields","text":"optional explanation",
-     "fields":[{"name":"passphrase","label":"Passphrase","secret":true}],
-     "submit":"Unlock","tool":"unlock_password","arguments":{}}
-  ]}}
+{
+  "title": "Unlock",
+  "type": "prompt",
+  "prompt": {
+    "title": "Unlock vault",
+    "detail": "optional subtitle",
+    "icon": "glyph:lock",
+    "steps": [
+      {
+        "id": "key",
+        "kind": "wait",
+        "text": "Touch your security key",
+        "tool": "unlock_key",
+        "arguments": {},
+        "timeout": 30,
+        "alternate": { "title": "Use passphrase instead", "step": "password" }
+      },
+      {
+        "id": "password",
+        "kind": "fields",
+        "text": "optional explanation",
+        "fields": [
+          { "name": "passphrase", "label": "Passphrase", "secret": true }
+        ],
+        "submit": "Unlock",
+        "tool": "unlock_password",
+        "arguments": {}
+      }
+    ]
+  }
+}
 ```
 
 The prompt opens on its first step; Escape returns to the results. A prompt
@@ -435,7 +472,21 @@ in its arguments. A plugin can answer at once with what it has, then append
 rows as background work finishes:
 
 ```json
-{"jsonrpc":"2.0","method":"notifications/tileception/launcher_append","params":{"generation":123,"rows":[{"title":"Later result","actions":[{"title":"Open","type":"open","target":"https://example.org"}]}]}}
+{
+  "jsonrpc": "2.0",
+  "method": "notifications/tileception/launcher_append",
+  "params": {
+    "generation": 123,
+    "rows": [
+      {
+        "title": "Later result",
+        "actions": [
+          { "title": "Open", "type": "open", "target": "https://example.org" }
+        ]
+      }
+    ]
+  }
+}
 ```
 
 Echo the generation unchanged, and send additions only after the initial
@@ -456,17 +507,67 @@ panel. The plugin describes it; Tileception lays it out, draws it, and keeps
 folding, the chosen view and the selected row across updates.
 
 ```json
-{"title":"Home","icon":"glyph:home","summary":"all off","summary_open":"2 on",
- "active":2,
- "views":[{"title":"Rooms","items":[
-   {"type":"group","title":"Living room","detail":"21°","items":[
-     {"type":"row","id":"lamp","title":"Lamp","detail":"80%","icon":"glyph:bulb",
-      "tint":"warm","enabled":true,
-      "switch":{"on":true,"action":{"type":"tool","name":"toggle","arguments":{"device":"lamp"}}},
-      "levels":[{"title":"Brightness","value":80,"unit":"%",
-                 "action":{"type":"tool","name":"set","arguments":{"device":"lamp"}}}]}]}]}],
- "footer":{"text":"2 of 3 reachable","good":true,
-           "actions":[{"title":"All off","enabled":true,"action":{"type":"tool","name":"all_off"}}]}}
+{
+  "title": "Home",
+  "icon": "glyph:home",
+  "summary": "all off",
+  "summary_open": "2 on",
+  "active": 2,
+  "views": [
+    {
+      "title": "Rooms",
+      "items": [
+        {
+          "type": "group",
+          "title": "Living room",
+          "detail": "21°",
+          "items": [
+            {
+              "type": "row",
+              "id": "lamp",
+              "title": "Lamp",
+              "detail": "80%",
+              "icon": "glyph:bulb",
+              "tint": "warm",
+              "enabled": true,
+              "switch": {
+                "on": true,
+                "action": {
+                  "type": "tool",
+                  "name": "toggle",
+                  "arguments": { "device": "lamp" }
+                }
+              },
+              "levels": [
+                {
+                  "title": "Brightness",
+                  "value": 80,
+                  "unit": "%",
+                  "action": {
+                    "type": "tool",
+                    "name": "set",
+                    "arguments": { "device": "lamp" }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "footer": {
+    "text": "2 of 3 reachable",
+    "good": true,
+    "actions": [
+      {
+        "title": "All off",
+        "enabled": true,
+        "action": { "type": "tool", "name": "all_off" }
+      }
+    ]
+  }
+}
 ```
 
 `enabled` defaults to `false` on rows, cards, buttons and footer actions, and
@@ -478,17 +579,31 @@ everything the user should be able to use.
   `active` changes; folding by hand holds until it changes again.
 - `notice` (`{"text","action"}`) replaces the items, for example with a setup
   hint. Clicking the block runs its action.
+- `buttons` sit in the header, before the chevron: each with a `title` or
+  `icon`, `primary`, `warning`, `enabled` and `action`. A `switch` (`on`,
+  `pending`, `action`) goes after them. A block without a `title`, `icon` or
+  `buttons` has no header.
 - With more than one entry in `views`, the header gets a switch between them.
 - `footer` has a `text`, `good` (lights the dot before the text) and
   `actions`, each with a `title`, `enabled` and `action`.
-- Items are `group`, `row` and `card`. A group is a heading that folds its
-  `items` when clicked, with an optional `detail`.
+- Items are `group`, `row`, `card`, `banner`, `month`, `field`, `rule`,
+  `space`, `text`, `progress` and `buttons`. A group
+  is a heading that folds its `items` when clicked, with an optional
+  `detail`; with `visible`, it shows that many rows at a time, with a thin
+  bar for where they are, and in a popover the wheel scrolls through the
+  rest.
 - A row has an `id` (unique in the block, so the selection survives updates),
   `title`, `detail`, `icon`, `tint`, `dim` (dimmer title, for something
   switched off), `alert` (detail in the danger colour), `enabled`, an optional
   `switch` (`on`, `pending`, `action`), `levels`, and a `trend` like a card's,
   drawn small at the right of a row without a switch. Clicking a row with
   levels selects it and shows them.
+  A row can also have a `value` (a short reading at the right), an `action`
+  run when the row is clicked, `buttons` at the right, like a card's, and a
+  `mark`, a small `glyph:` icon at the right such as `glyph:lock`. In a
+  popover, a row with a `tag` is a compact line (the word in an outlined tag
+  in the row's tint, the detail after it, the value at the right), and a row
+  with `stripe` has a thin bar in its tint instead of the icon, as events do.
 - A level is a bar from 0 to 100 with `title`, `value`, and `unit` or `steps`
   (words spread over the range, such as Warm, Neutral and Cool), and `look`
   (`plain` or `warmth`). Dragging sends its tool action with `value` added to
@@ -502,7 +617,9 @@ everything the user should be able to use.
   - `title_action`, run when the title is clicked;
   - `buttons`, right of the title. Each has a `title`, `icon`, `primary`
     (filled with the accent, for the main button), `enabled` and `action`,
-    and shows its `glyph:` icon, or its title without one;
+    and shows its `glyph:` icon, or its title without one. With `hover`, a
+    button shows only while the pointer is over the card or the keyboard is
+    on it;
   - `stepper` (`value`, `minus`, `plus` actions) and `switch`, after the
     buttons;
   - `choices`: rows with a `title` and `options`, each with `title`,
@@ -512,6 +629,29 @@ everything the user should be able to use.
     second kind of reading, such as humidity beside temperature, in the
     second accent colour on its own scale;
   - `progress`: a bar along the bottom, `{"value": 0 to 100}`.
+- A `banner` is a large `title` over a `detail`, such as the time over the
+  date.
+- A `month` shows a month of days, Monday first, with week numbers: `year`,
+  `month` (1 to 12), and dates as `YYYY-MM-DD` for `today`, `selected` (ringed)
+  and `marked` (dotted). `previous` and `next` are the arrows, which the wheel
+  over the month also sends; `title_action` runs when the month's name is
+  clicked, and `day` when a day is: a `tool` action gets `date` added to its
+  arguments.
+- A `field` is a line of text to type in, edited as every Tileception field
+  is: `id`, `label`, `placeholder` and `secret` (shown as dots, with **Show**
+  and **Hide**). `submit` and `cancel` are buttons like the footer's; **Enter**
+  runs `submit` and **Escape** runs `cancel`. Tileception keeps the text, and
+  a `tool` submit gets it as `text` in its arguments; it is then forgotten, and
+  so is anything typed when the popover closes. A field has the keyboard while
+  its popover is open.
+- A `rule` is a line across; a `space` is `height` pixels of room; a `text`
+  is a `note` (small), a `message` (centred, where a list would be) or a
+  `caption` (small, centred, under buttons), chosen by `look`, in the danger
+  colour with `alert`; a `progress` is a bold `title`, a `detail` and a bar to
+  `value` (0 to 100); `buttons` are footer-like actions side by side, sharing
+  the width.
+- Footer actions can be `primary` (filled with the accent) or `warning`, and
+  are as wide as their titles.
 - Tints are `accent`, `cool`, `warm`, `danger`, `muted` (the default) and
   `faded`.
 - Actions take the launcher's action shapes, except `prompt`. Panel tool calls
@@ -528,14 +668,121 @@ order.
 ### Bar chips
 
 The `tileception://bar` resource holds the plugin's chips. They show left of
-the clock, in the panel's order, for plugins with a `[bar]` block:
+the clock for plugins with a `[bar]` block, among Tileception's own chips:
+after them, in the panel's order, until the user drags chips elsewhere. That
+order is kept in `$XDG_STATE_HOME/tileception/bar-order.toml`, nearest the
+clock first, with `network`, `updates`, `event` and `media` for Tileception's
+chips and `plugin:<id>` for all of a plugin's chips:
 
 ```json
-{"chips":[{"label":"Floor lamp","icon":"glyph:bulb","tint":"warm"}]}
+{ "chips": [{ "label": "Floor lamp", "icon": "glyph:bulb", "tint": "warm" }] }
 ```
 
-Clicking a chip runs its `action`. A chip without one opens the notification
-panel with the plugin's block unfolded. Return an empty list to show nothing.
+A chip has a `label`, an `icon` and a `tint`, and optionally:
+
+- `icon_only`: only the icon, without the pill and its label, like the bell.
+  The label then shows as the tooltip's title.
+- `badge`: a count over the icon's corner, like the bell's unread count.
+  Zero shows none, and counts past 99 show as 99+.
+- `tooltip`: `{"title","text"}`, shown while the pointer is over the chip.
+- `action`: what clicking it does.
+- `popover`: a block that opens under the chip when it is clicked.
+
+Clicking a chip runs its `action`. Without one, it opens its `popover`, or
+else the notification panel with the plugin's block unfolded. Return an
+empty list to show nothing.
+
+A popover is a [panel block](#panel-block) in the same format: header,
+views, groups, rows, cards, levels and footer, laid out and drawn by the same
+code as in the panel. It is never folded and cannot be dragged elsewhere.
+Clicking beside it, clicking its chip again or Escape closes it; an action
+that leaves for something else, such as `open`, closes it too, while `tool`
+and `copy` keep it open. It is as tall as its content, up to the screen's
+edge; items that do not fit are left out above the footer, so keep it short.
+To update it, send `notifications/resources/updated` for
+`tileception://bar`.
+
+```json
+{
+  "chips": [
+    {
+      "label": "Odoo",
+      "icon": "glyph:bell",
+      "icon_only": true,
+      "badge": 2,
+      "tooltip": { "title": "Odoo", "text": "1 mention, 1 unread chat" },
+      "popover": {
+        "title": "Odoo",
+        "icon": "glyph:bell",
+        "summary": "3 unread",
+        "views": [
+          {
+            "title": "Unread",
+            "items": [
+              {
+                "type": "card",
+                "id": "chat/210",
+                "title": "Rien Everts",
+                "detail": "test · 13:52",
+                "enabled": true,
+                "buttons": [
+                  {
+                    "title": "Open",
+                    "enabled": true,
+                    "action": {
+                      "type": "open",
+                      "target": "https://odoo.example/odoo/discuss"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "footer": {
+          "text": "Checked 14:07",
+          "good": true,
+          "actions": [
+            {
+              "title": "Refresh",
+              "enabled": true,
+              "action": { "type": "tool", "name": "refresh" }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
+```
+
+Built-in chips are drawn by the same code: the network chip is an icon-only
+chip, and the bell's count is drawn as a chip's badge is. The Updates,
+Network and calendar cards are popovers too, blocks in this format: anything
+they show, a plugin's popover can show.
+
+A popover's block can also say its `width` (360 by default), its `inset`
+from the edge (14), a `min_height`, and `rule`: a line under the header,
+which then is a list's heading with a smaller title and the switch beside it.
+A popover draws its header, rows and footer as the built-in cards do: a
+larger title, rows with `tint: "accent"` highlighted (bold title, accent
+detail), plain buttons, and the footer at the bottom under a line.
+
+In a popover, **Tab**, **Shift+Tab** and the arrow keys move between its
+controls: header buttons, rows that act, row switches, row and card buttons,
+month arrows and footer actions. **Enter** runs
+the chosen one, or the `primary` one before any is chosen; **Space** runs the
+chosen one. A group with `visible` is one stop: its first row is chosen
+when the popover opens and stays lit; the arrows, **Page Up**, **Page Down**,
+**Home** and **End** move through the whole list, scrolling it, and **Enter**
+runs the row's action (or its first button's). With more than one such group,
+the first has the keyboard and **Tab** goes to the next. Give its rows an `id`,
+so the chosen row stays chosen when their order changes. When the block changes,
+the chosen control stays chosen while it has the same `action`; a month's
+arrows, and a row with an `id` and its switch, stay chosen when their `action`
+changes too. Without a `primary` control,
+**Enter** runs the first of a row of `buttons`. While a field is shown, it has
+the keyboard.
 
 ### Launcher cards
 
@@ -543,14 +790,42 @@ The `tileception://launcher` resource holds cards shown under the launcher
 while it is open, such as the timers plugin's card for each timer:
 
 ```json
-{"cards":[{"id":"tea","title":"Tea","detail":"Timer running","value":"2:41",
-  "icon":"glyph:clock","tint":"accent","enabled":true,
-  "buttons":[
-    {"title":"Pause","icon":"glyph:pause","primary":true,"enabled":true,
-     "action":{"type":"tool","name":"pause","arguments":{"timer":"tea"}}},
-    {"title":"Stop","enabled":true,
-     "action":{"type":"tool","name":"stop","arguments":{"timer":"tea"}}}],
-  "progress":{"value":35}}]}
+{
+  "cards": [
+    {
+      "id": "tea",
+      "title": "Tea",
+      "detail": "Timer running",
+      "value": "2:41",
+      "icon": "glyph:clock",
+      "tint": "accent",
+      "enabled": true,
+      "buttons": [
+        {
+          "title": "Pause",
+          "icon": "glyph:pause",
+          "primary": true,
+          "enabled": true,
+          "action": {
+            "type": "tool",
+            "name": "pause",
+            "arguments": { "timer": "tea" }
+          }
+        },
+        {
+          "title": "Stop",
+          "enabled": true,
+          "action": {
+            "type": "tool",
+            "name": "stop",
+            "arguments": { "timer": "tea" }
+          }
+        }
+      ],
+      "progress": { "value": 35 }
+    }
+  ]
+}
 ```
 
 These are the panel block's cards, drawn the same way, up to four per plugin.
@@ -574,11 +849,26 @@ Plugins with a `[dashboard]` block put items on it from the
 `tileception://dashboard` resource:
 
 ```json
-{"items":[
-  {"type":"card","id":"tea","title":"Tea","value":"2:41","icon":"glyph:clock"},
-  {"type":"image","id":"radar","title":"Rain radar","size":"medium",
-   "src":"/home/me/.cache/radar.png","action":{"type":"open","target":"https://example.org/radar"}},
-  {"type":"surface","id":"lamp","title":"Lava lamp","size":"large"}]}
+{
+  "items": [
+    {
+      "type": "card",
+      "id": "tea",
+      "title": "Tea",
+      "value": "2:41",
+      "icon": "glyph:clock"
+    },
+    {
+      "type": "image",
+      "id": "radar",
+      "title": "Rain radar",
+      "size": "medium",
+      "src": "/home/me/.cache/radar.png",
+      "action": { "type": "open", "target": "https://example.org/radar" }
+    },
+    { "type": "surface", "id": "lamp", "title": "Lava lamp", "size": "large" }
+  ]
+}
 ```
 
 - `card` is the panel block's card, drawn the same way and as tall as its
@@ -748,8 +1038,10 @@ may use, from the plugin's `tools/list`, and what to tell the agent about
 them:
 
 ```json
-{"tools":["status","why","set","toggle"],
- "instructions":"The user's smart home devices. `status` lists them."}
+{
+  "tools": ["status", "why", "set", "toggle"],
+  "instructions": "The user's smart home devices. `status` lists them."
+}
 ```
 
 The Wizard gives its agent one MCP server per plugin, named after the plugin ID,
@@ -775,7 +1067,11 @@ plugin shows there, whatever it offers. The bundled smart home plugin offers
 the indoor temperature:
 
 ```json
-{"readings":[{"title":"Indoors","value":"21.5°","icon":"glyph:thermometer"}]}
+{
+  "readings": [
+    { "title": "Indoors", "value": "21.5°", "icon": "glyph:thermometer" }
+  ]
+}
 ```
 
 Readings are read-only: anyone at the locked screen can see them, so they take
@@ -806,13 +1102,13 @@ plugin with the ID `add` cannot be called this way.
 the package, or the one `[tool.tileception] script` names. The script takes
 these subcommands:
 
-| Subcommand                  | Does                                                                                  | Required              |
-| --------------------------- | ------------------------------------------------------------------------------------- | --------------------- |
-| `serve`                     | Speaks MCP on stdin and stdout; the manifest runs this                                | yes                   |
-| `install --non-interactive` | Writes the manifest and anything else it needs, such as systemd units, and asks nothing | yes                 |
-| `configure`                 | Asks what it needs in the terminal, then finishes what `install` could not            | when it has questions |
-| `status`                    | Prints JSON with `"configured"` (`true` or `false`), `"detail"` and an optional `"setup"` prompt | when it has `configure` |
-| `uninstall`                 | Undoes `install`: stops timers, removes units and the manifest. `--purge` also removes configuration and cache | yes |
+| Subcommand                  | Does                                                                                                           | Required                |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------- |
+| `serve`                     | Speaks MCP on stdin and stdout; the manifest runs this                                                         | yes                     |
+| `install --non-interactive` | Writes the manifest and anything else it needs, such as systemd units, and asks nothing                        | yes                     |
+| `configure`                 | Asks what it needs in the terminal, then finishes what `install` could not                                     | when it has questions   |
+| `status`                    | Prints JSON with `"configured"` (`true` or `false`), `"detail"` and an optional `"setup"` prompt               | when it has `configure` |
+| `uninstall`                 | Undoes `install`: stops timers, removes units and the manifest. `--purge` also removes configuration and cache | yes                     |
 
 `install --non-interactive` runs after every install and update, so it must be
 safe to run again. It has no terminal and must not wait for input. When it
@@ -855,13 +1151,31 @@ instead of a terminal. Add a `"setup"` key to the `status` output, holding a
 [prompt](#prompts) in the same shape a `prompt` action takes:
 
 ```json
-{"configured": false, "detail": "No API key yet",
- "setup": {"title": "Set up Odoo", "icon": "glyph:globe", "steps": [
-   {"id": "connect", "kind": "fields", "tool": "setup", "timeout": 30,
-    "submit": "Connect",
-    "fields": [
-      {"name": "web_url", "label": "Web URL", "value": "https://example.com"},
-      {"name": "api_key", "label": "API key", "secret": true}]}]}}
+{
+  "configured": false,
+  "detail": "No API key yet",
+  "setup": {
+    "title": "Set up Odoo",
+    "icon": "glyph:globe",
+    "steps": [
+      {
+        "id": "connect",
+        "kind": "fields",
+        "tool": "setup",
+        "timeout": 30,
+        "submit": "Connect",
+        "fields": [
+          {
+            "name": "web_url",
+            "label": "Web URL",
+            "value": "https://example.com"
+          },
+          { "name": "api_key", "label": "API key", "secret": true }
+        ]
+      }
+    ]
+  }
+}
 ```
 
 After an install or update with `"configured": false`, Tileception opens this

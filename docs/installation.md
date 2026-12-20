@@ -51,6 +51,12 @@ does not switch it to the Tileception greeter.
 See [Getting around](../README.md#getting-around) for the first shortcuts.
 In a nested window, use Alt in place of Super.
 
+The Tileception package recommends OpenH264 (`libopenh264`) for handoff
+video. Install it on both Tileception computers to enable H.264 when they
+share with each other. For browser handoff, install OpenH264 on the Tileception
+computer and use a browser with a compatible WebCodecs H.264 decoder.
+Tile-based sharing works without OpenH264.
+
 ### Update
 
 Updates arrive through your normal system updates. To update Tileception

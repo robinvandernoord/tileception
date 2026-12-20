@@ -163,6 +163,10 @@ scale = 2
 Scales from 0.5 to 4 are accepted. Larger values make text and interface elements
 bigger. Use `scale = "auto"` to return to automatic selection.
 
+For a browser used as an extra screen, find its `browser-` output name with
+`tileception msg outputs`. Use that name in an `[outputs]` entry to set a fixed
+scale.
+
 Some applications may lag at non-integer scales such as 1.25 or 1.5. Try 1 or 2
 if that happens. X11 applications running through Xwayland are enlarged from
 scale 1 and may look less sharp.
@@ -356,6 +360,18 @@ touch lands on the same spot of the source, and one on the black bars lands
 on the nearest edge of the picture.
 In **Settings > Displays**, choose **Mirror** for the screen that shows the
 other one.
+
+## Handoff
+
+If your config has no `[handoff] web` setting, **Allow browsers** is on by
+default. Browser connections require handoff and a shared passphrase.
+To disable browser access, clear **Allow browsers** in **Settings > Sharing**
+and click **Apply changes**, or set `web = false` under `[handoff]`.
+
+Handoff uses TCP for other Tileception computers and UDP for browsers, both
+on port 24850 by default. If you change `port` under `[handoff]`, include it
+when typing the computer's address in the browser, for example
+`192.168.1.20:24870` or `[fd00::20]:24870`.
 
 ## Desktop components
 
@@ -991,6 +1007,44 @@ sensors as they are polled) and kept in
 both temperature and humidity, **History** on the Smart home page in Settings
 chooses which of them the trend shows; the choice is kept with the device in
 the device file and survives imports and refreshes.
+
+## Computer use
+
+Agents can see your screen and use your windows: Wizard's agent, or any agent
+you give `tileception computer-mcp` as an MCP server (see
+[Development](development.md#computer-use) for the details). The first time an
+agent wants to look or act in a session, a notification asks you. **Allow**
+lets agents in until you log out or click **Stop agent** in the bar, which
+also stops what is running. **Don't allow**, or closing the notification,
+turns them away for five minutes. Locking the screen also stops what is
+running, and an agent gets no picture from then until you unlock it.
+
+An agent can click and type anywhere. In your windows it uses a pointer and
+keyboard of its own, next to yours: its pointer is the arrow with a small
+accent square, shown while it may use the screen. It types into the window it
+clicked last, or one that opened while it was acting, such as an app it
+started; that window shows as active, while your pointer, keyboard focus and
+layout stay as they are.
+
+Tileception's own panels, the bar and key bindings only know one pointer and
+keyboard, so there the agent uses yours, as if you did it: tapping Super opens
+the launcher for it, and its typing goes into the launcher. The same applies
+to programs that only listen to one mouse and keyboard, such as X11 programs
+and Chromium-based apps (Chrome, Electron). Clicking them moves your keyboard
+focus there, and back there before it types if you clicked elsewhere meanwhile;
+your pointer goes back where it was after each click. The agent cannot
+log out, restart Tileception, switch consoles or type on the lock screen.
+
+`computer-mcp` also switches accessibility on, as a screen reader does, so
+that programs list their buttons, fields and links for the agent.
+
+A program only takes the agent's pointer and keyboard if it starts after they
+exist. They are made when an agent first acts; to have them from login, set:
+
+```toml
+[computer]
+seat = true
+```
 
 ## Wizard
 
