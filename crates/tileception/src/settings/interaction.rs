@@ -56,6 +56,7 @@ impl Tileception {
             }
             let cursor = match hit {
                 Hit::Search | Hit::NetName | Hit::NetPassword => CursorIcon::Text,
+                Hit::Plugin(index) if self.settings_plugin_text_hit(&frame, *index) => CursorIcon::Text,
                 Hit::LevelAt(_) => CursorIcon::EwResize,
                 Hit::Field(index) => match FIELDS[*index].control {
                     Control::Text | Control::Colour => CursorIcon::Text,
@@ -184,6 +185,9 @@ impl Tileception {
         if self.settings_network_caret(&frame, point, extend) {
             return;
         }
+        if self.settings_plugin_caret(&frame, point, extend) {
+            return;
+        }
         if self.settings_connect_caret(point, extend) {
             return;
         }
@@ -222,6 +226,8 @@ impl Tileception {
             self.keymap_selected_text()
         } else if self.settings_network_typing() {
             self.settings_network_selected_text()
+        } else if self.settings_plugin_typing() {
+            self.settings_plugin_selected_text()
         } else if self.settings_connect_typing() {
             self.settings_connect_selected_text()
         } else if self.settings.editing.is_some() {

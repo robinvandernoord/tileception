@@ -475,6 +475,10 @@ impl Tileception {
         if self.settings_network_paste(text) {
             return;
         }
+        if self.settings_plugin_paste(text) {
+            self.schedule_render();
+            return;
+        }
         if self.settings.connect.is_some() {
             self.settings_connect_paste(text);
             return;
