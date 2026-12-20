@@ -98,6 +98,13 @@ components or use external tools such as Waybar, fuzzel and swaylock through the
 Wizard, an optional panel opened with **Super+/**, lets a coding agent of your
 choice answer questions about your setup and change it for you.
 
+Use a phone, tablet or another computer as an extra screen, or mirror your
+screen. In **Settings > Sharing**, turn on **Share mouse, keyboard and clipboard**,
+enter a **Shared passphrase**, and click **Apply changes**. On the same network,
+use a Chromium-based browser to open [web.tileception.space](https://web.tileception.space)
+and pair with a six-digit code.
+See [browser handoff setup](docs/usage.md#a-phone-or-tablet-as-an-extra-screen).
+
 Touchpad gestures, touchscreen input and fractional display scaling are supported
 too.
 

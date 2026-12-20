@@ -17,10 +17,13 @@ between views.
 
 ## Settings
 
-Settings keeps unapplied drafts while you move between categories. Back returns
-to the category and keeps the screen's draft, including unfinished input. Apply
-changes saves and applies it in one step; Discard screen explicitly removes that
-screen's edits since opening it.
+Choose **Back** to return to the category and keep the draft, including
+unfinished input. Choose **Continue editing** to reopen the draft. Click
+**Apply changes** to save and apply the edits, or **Discard changes** to undo
+the edits on that screen.
+
+On a touchscreen, use one finger to tap Settings controls or drag a control
+such as a screen in the display arrangement preview.
 
 If you close Settings with unapplied changes, you'll be asked to **Apply**
 (save and close, or press **Enter**), **Discard** (close without saving), or
@@ -659,41 +662,52 @@ on, and handoff shares that clipboard as usual.
 
 ### Video in a window on another machine
 
-A window you take to another machine through handoff keeps running on its own
-machine, which sends pictures of it. Ordinary windows are sent exactly, pixel
-for pixel. A part of a window that keeps changing as a whole, such as a film,
-a video call or a game, is sent as H.264 video instead while it moves: far
-less goes over the network, and it stays smooth on Wi-Fi. That part looks as
-video does, slightly soft, while it plays. About a third of a second after it
-stops or you pause it, it is sent exactly once more, so a paused frame, text
-and still pictures end sharp. The rest of the window, such as a player's
-controls or the page around a video, stays exact throughout. A part with
-see-through pixels is never sent as video, as video has no transparency; it
-stays exact.
+Alt-drag a window across a shared edge to move it to another Tileception
+computer. The window keeps running on the computer that opened it.
+If a disconnected computer still has your windows, choose **Bring back**
+on its row in **Settings > Sharing** to return them to your screen.
 
-This needs the OpenH264 library (`libopenh264`) on both machines. The package
-recommends it, so apt installs it by default. Where either machine lacks it,
-windows are sent exactly as before, which is correct but heavy for video.
+Tileception uses lossless tiles for small changes and usually for infrequent
+changes. It uses H.264 for areas with steady motion, such as a film or video
+call, to save bandwidth. On a slow link, it may also send a single large change
+as H.264. Once motion stops, Tileception sends lossless tiles to make the
+picture sharp again. Those tiles may arrive in pieces. H.264 areas must be
+opaque. Tiles preserve transparency and keep the rest of the window sharp.
+
+H.264 handoff between Tileception computers needs OpenH264 (`libopenh264`)
+on both computers. For browser handoff, the Tileception computer needs
+OpenH264 and the browser needs a compatible H.264 decoder in WebCodecs.
+The package recommends OpenH264, so apt installs it by default. When H.264
+is unavailable, handoff uses lossless tiles.
 [Troubleshooting](troubleshooting.md#video-in-a-window-on-another-machine-stutters)
 has more.
 
 ### A phone or tablet as an extra screen
 
-A tablet, phone or another computer without Tileception can be an extra screen
-of your machine, in a browser. Handoff must be on, with a
-passphrase, in **Settings > Sharing**; the browser never needs the passphrase. Open
-[web.tileception.space](https://web.tileception.space) in Chrome, Edge,
-Vivaldi or another Chromium browser on the same network, type your
-machine's address and choose **Connect**. The first time, your machine shows
-a six-digit code: type it in the page to pair. The browser remembers the
-machine from then on, and your machine remembers the browser.
+A tablet, phone or another computer can be an extra screen in a browser.
+Browser pairing needs Tileception 0.32 or later. In **Settings > Sharing**,
+turn on **Share mouse, keyboard and clipboard**, enter a **Shared passphrase**,
+and click **Apply changes**. If your config has no `[handoff] web` setting,
+**Allow browsers** is on by default. The browser pairs with a code and never
+needs the passphrase.
 
-Then, on your machine, drag the browser's card to the side of the screen where
-the device is, as for another machine. The page then shows a screen of your
-desktop, with its own bar and layout. The pointer crosses onto it at that edge,
+On the same network, open [web.tileception.space](https://web.tileception.space)
+in a Chromium-based browser (Chrome, Edge or Vivaldi, for example).
+Unfortunately, Firefox and Safari aren't supported. Type your machine's
+address and choose **Connect**. The first time, your machine shows a
+six-digit code. Type it in the page to pair. The browser and the machine
+remember each other for next time.
+
+On your machine, drag the browser's card to the edge of your screen nearest
+the device. The page shows an extra screen with its own bar and layout.
+The pointer crosses onto it at that edge,
 and you can drag windows there, put them side by side, resize and maximize them
-as on any screen. Touch works as on a touchscreen (see
-[Touchscreen](#touchscreen)), and a mouse and a keyboard on the device work too.
+as on any screen. A mouse and keyboard on the device work too. To set a fixed
+scale for that screen, see [Display scaling](configuration.md#display-scaling).
+
+In the page's **Settings > Input**, choose **Direct touch** to tap where you
+want to click, or **Trackpad** to move the pointer by dragging a finger.
+Choose **Full screen** in the page's panel to hide the browser controls.
 
 On a phone or tablet, a row of keys at the bottom has what an on-screen keyboard
 lacks. Tap **Super**, **Ctrl**, **Alt** or **Shift** to hold it for the next key
@@ -708,9 +722,6 @@ any time. A page that stays away for 15 seconds loses its screen: its windows
 move to your machine, and return when the page connects again. Locking your
 machine darkens the page.
 
-With a Tileception version on your machine from before this, the page shows each
-shared window by itself instead of a whole screen.
-
 The page has two clipboard switches, in **Settings > Clipboard**. **Send copied
 items to the machine**, on by default, gives your machine this device's copied
 text when you paste in the page. **Receive copied items from the machine**, off
@@ -719,17 +730,14 @@ by default, puts text you copy on your machine on this device's clipboard.
 
 The page's files come from web.tileception.space, but the connection goes
 straight to your machine over your network: windows, typing and the
-clipboard never pass through Tileception's servers. Browsers ask once for
-access to devices on your local network; allow it. Your machine's
-firewall must allow UDP port 24850, next to the TCP port that machines use.
+clipboard never pass through Tileception's servers. Allow local network
+access when the browser prompts you. Your machine's firewall must allow UDP
+on the handoff port (24850 by default). If you changed the port,
+[include it in the address](configuration.md#handoff).
 
-**Settings > Sharing** lists the paired browsers. **Forget**, then **Confirm**,
-removes one, and **Allow browsers** turns browsers off altogether (or set
-`web = false` under `[handoff]`).
-
-Firefox cannot connect to a machine's local address for now (Mozilla bug
-2093779); use the machine's IPv6 address if it has one, or a Chromium
-browser. Firefox on Android and Safari are not supported.
+**Settings > Sharing** lists the paired browsers. To unpair a browser, click
+**Forget**, then **Confirm**. To disable browser access, turn off **Allow browsers**
+and click **Apply changes**, or set `web = false` under `[handoff]`.
 
 ### Showing a whole screen elsewhere
 
@@ -737,29 +745,51 @@ Instead of adding a screen or showing separate windows, a browser or another
 machine can mirror your whole screen, live, and control it with its own pointer, touch and
 keyboard.
 
-- **A browser**: the notification with the pairing code says whether the
-  browser will extend or mirror your screen. **Mirror instead** (or **Extend
-  instead**) switches before you type the code. Change it later with the
+- **A browser**: check the pairing notification to see whether the browser
+  will extend or mirror your screen. Choose **Mirror instead** or **Extend
+  instead** before typing the code to change the mode. Change it later with the
   **Extend** and **Mirror** switch in the page's Settings panel, or with the
-  browser's button in **Settings > Sharing** on your machine. On a phone or
+  **Mirror instead** or **Extend instead** button on the browser's row in
+  **Settings > Sharing** on your machine. On a phone or
   tablet, pinch to zoom into the screen and drag with two fingers to move
   around; with a mouse, Ctrl and the wheel zoom. The machine then sends a
-  sharper picture of the part you see. Three or four fingers swipe and pinch as on
-  the machine's own touchscreen (see [Touchscreen](#touchscreen)), or as on
-  its touchpad for a gesture the touchscreen has no binding for, such as
-  four fingers up for the overview.
+  sharper picture of the visible area. Swipe or pinch with three or four fingers
+  to use the machine's [touchscreen gestures](#touchscreen). If a gesture has
+  no touchscreen binding, Tileception uses its touchpad binding. For example,
+  swipe up with four fingers for the overview.
 - **Another Tileception machine** opens your screen as a window: choose **Show
   its screen** for your machine there, in **Settings > Sharing**. Close the
-  window to stop.
+  window or choose **Hide its screen** to stop.
 
-While your screen is watched, a red mark in the bar names who is watching,
-and a thin red line runs around the screen. Click the mark to stop it. A
-browser stopped this way shares nothing until you allow it again, even after
-you log in again: choose **Allow** in the notification when it connects, or
-**Allow again** in **Settings > Sharing**, also while it is not connected.
+While your screen is watched, a red indicator in the bar names who is watching,
+and a thin red line runs around the screen. Click the red indicator, then choose
+**Stop** in the notification. A browser stopped this way shares nothing until
+you allow it again, even after you log in again. Choose **Allow** in the
+notification when it connects, or **Allow again** in **Settings > Sharing**
+even while it's disconnected.
 Another machine stopped this way can show your screen again. Nothing is sent
 and no input is taken while the screen is locked. The screen mirrored is the
 one in use when the mirror started.
+
+### Handoff commands
+
+Run these commands on your Tileception computer. Get browser names and IDs
+from `tileception msg handoff browsers` and local output names from
+`tileception msg outputs`. For `handoff edge`, use the ID of a connected
+browser in Extend mode. `handoff mode` and `handoff forget` accept names with
+spaces.
+
+| Command                                                                      | What it does                                                                                                            |
+| ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `tileception msg handoff browsers`                                           | List paired browsers and their modes.                                                                                   |
+| `tileception msg handoff edge <browser> <output> <left\|right\|top\|bottom>` | Place the browser at an edge of a local output.                                                                         |
+| `tileception msg handoff mode <browser> mirror\|extend`                      | Switch a paired browser between mirroring and extending.                                                                |
+| `tileception msg handoff pairing mirror\|extend`                             | Set the mode for the browser waiting for a pairing code.                                                                |
+| `tileception msg handoff forget <browser>`                                   | Unpair a browser.                                                                                                       |
+| `tileception msg handoff mirror [machine]`                                   | Show another Tileception computer's screen in a window. Omit the name if exactly one Tileception computer is connected. |
+| `tileception msg handoff unmirror [machine]`                                 | Close a mirror window. Give the computer's name to choose which one.                                                    |
+| `tileception msg handoff unwatch [name]`                                     | Stop all mirror viewers or a named computer or browser. Name an extending browser to stop it too.                       |
+| `tileception msg handoff retry [name]`                                       | Let previously stopped or declined browsers and computers share again. Give a name to allow just one.                   |
 
 ### Password manager auto-type
 
@@ -859,13 +889,15 @@ security updates and nine others. While updates install it shows progress,
 shows **Restart** when a reboot is needed, or displays an available Ubuntu
 release upgrade. When your system is up to date, the chip is hidden.
 
-Click the chip for a card with the updates by kind and three buttons:
-**Review**, **Install all** and **Security only**. **Enter** opens the
-Updates window to review them;
-**Tab**, **Shift+Tab** and the arrow keys move between the buttons, and
-**Escape** closes the card. The same keys work in the network card and the
-calendar. Installing needs an administrator: polkit asks for the password in
-Tileception's prompt and remembers it for a few minutes. See [Administrator rights](#administrator-rights).
+Click the chip for a card with the updates by kind. When updates are waiting,
+choose **Review** or **Install all**. **Security only** also appears when
+both security and other updates are waiting. While an update task is running
+or when no updates are waiting, choose **Open Updates** to open the Updates window.
+**Tab**, **Shift+Tab** and the arrow keys move between the buttons.
+Press **Enter** to activate the selected button or **Escape** to close the card.
+The same keys work in the network card and the calendar. Enter your
+administrator password in Tileception's polkit prompt to install updates.
+Polkit remembers it for a few minutes. See [Administrator rights](#administrator-rights).
 
 Tileception refreshes the package lists by itself every few hours, which
 needs no password. Automatic checks are skipped on metered connections or below
@@ -1072,11 +1104,13 @@ Click it, or type **Network** in the launcher, to open the network card:
 - **Disconnect** leaves the network you are on.
 
 **Tab**, **Shift+Tab** and the arrow keys move through the networks and the
-buttons; **Enter** joins the chosen network, and **Enter** or **Space**
-presses the chosen button. The wheel scrolls a long list. While it asks for a password,
-the field has the keyboard: **Enter** joins and **Escape** goes back. Otherwise
-**Escape** closes the card. If a password turns out wrong, the card asks for
-it again. **Network settings** at the bottom of the card opens
+buttons. **Page Up** and **Page Down** move a page at a time in the list.
+**Home** and **End** jump to the first and last networks. If a scan changes
+the order, the same network stays selected. Press **Enter** to join the chosen
+network. On a button, press **Enter** or **Space**. Scroll long lists with the
+wheel. In the password field, press **Enter** to join or **Escape** to go
+back. Elsewhere, press **Escape** to close the card. If the password was wrong,
+enter it again. Choose **Network settings** at the bottom of the card to open
 the Network page in Settings.
 
 The Network page lists the same networks with a **Join** button next to each,

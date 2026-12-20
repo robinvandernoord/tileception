@@ -285,13 +285,23 @@ Shell:
   handoff resume            share again after a lock paused it
   handoff home              bring input back (also Ctrl+Super+Escape)
   handoff reclaim [machine] bring this machine's windows back from others
-  handoff mirror [machine]  show another machine's whole screen here, as a
-                            window (handoff unmirror [machine] stops)
-  handoff unwatch [name]    stop the machines or browsers seeing this screen
+  handoff mirror [machine]  show a Tileception computer's screen in a window
+                            omit the name if only one computer is connected
+  handoff unmirror [machine]
+                            close a mirror window, optionally by computer name
+  handoff unwatch [name]    stop all mirror viewers or a named computer or browser
+                            name an extending browser to stop it too
   handoff browsers          list paired browsers, and which mirror this screen
   handoff mode <browser> mirror|extend
                             mirror this screen in a browser, or extend onto it
+  handoff pairing mirror|extend
+                            set the mode for the browser waiting for a pairing code
   handoff forget <browser>  unpair a browser
+  computer observe [JSON]   list windows and capture a screenshot by default
+                            skip the screenshot with {\"image\": false}
+  computer act JSON         run actions and report the resulting screen
+  computer check            check whether computer use is allowed and ask if needed
+  computer stop             stop computer use and revoke access
   updates                   list pending updates and other maintenance tasks
   updates check             refresh the package lists (asks for your password)
   updates install [security|package...]

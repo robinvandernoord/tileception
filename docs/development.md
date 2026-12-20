@@ -34,9 +34,9 @@ cargo plane test -p tileception-core
 
 ### Independent crates
 
-`tileception-apps`, `tileception-auth` and `tileception-notify` have independent
-workspaces. Root `--workspace` commands do not test or lint them; `make fmt`,
-`make test` and `make lint` include them explicitly.
+`tileception-apps`, `tileception-auth`, `tileception-notify` and
+`tileception-handoff-web` have independent workspaces. Run `make fmt`,
+`make test` and `make lint` from the root to include them.
 
 For an independent crate, run from that crate's directory. For example:
 
@@ -416,6 +416,8 @@ sets it and installs `libopenh264-7`). `tileception msg handoff` shows whether
 video is on and, per window shown elsewhere, how many bytes went as tiles and
 as video.
 
+For browser handoff, see the [browser client's headless test setup](../crates/tileception-handoff-web/README.md#try-it-headless).
+
 See [Troubleshooting](troubleshooting.md) for logs and runtime diagnostics.
 
 ## Promo video
@@ -481,11 +483,12 @@ installing a package, since both use the same session files.
 - [Release](../.github/workflows/release.yml) runs when a `v*` tag is pushed.
   It validates the version, builds packages and publishes them as described
   [below](#releases).
-- [Website](../.github/workflows/website.yml) checks changes to `website/` or
-  its workflow on pull requests and pushes to `master`. It can also run
-  manually. Passing runs on pushes to `master` deploy the site and installer,
-  then check the live endpoints. See the
-  [website guide](../website/README.md) for deployment settings.
+- [Website](../.github/workflows/website.yml) checks the site and builds its
+  Docker image. Changes to website files, deployment files or the workflow
+  trigger it on pull requests and pushes to `master`. It can also run manually.
+  To deploy, update the VPS checkout and run `docker compose up -d`. The Caddy
+  image build refreshes the download page from the published ISO manifest.
+  See the [website guide](../website/README.md#deployment) for deployment settings.
 
 The release workflow does not rerun the CI lint and test jobs; run the checks
 before releasing.
@@ -558,17 +561,17 @@ moves to `1.2.0` on the next upgrade, with no switch back needed.
 ### Internal crate versions
 
 The root `[workspace.package].version` is inherited by `tileception`,
-`tileception-core`, `tileception-media` and `tileception-acp`. Vommit updates
-that shared version and refreshes the workspace lockfile automatically.
+`tileception-core`, `tileception-media`, `tileception-acp`, `tileception-handoff`,
+`tileception-home` and `tileception-updates`. Vommit updates that shared
+version and refreshes the workspace lockfile automatically.
 
 Internal dependencies currently use `path` without a `version` requirement,
 so major and minor releases do not need separate dependency-range updates.
 If version requirements are added later, they must also accept the new crate
 versions.
 
-The independent `tileception-apps`, `tileception-auth` and `tileception-notify`
-crates have their own versions. They do not inherit the compositor's release
-version.
+The independent `tileception-apps`, `tileception-auth`, `tileception-notify`
+and `tileception-handoff-web` crates each set their own version.
 
 ## Documentation
 

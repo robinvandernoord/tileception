@@ -113,11 +113,12 @@ show-environment` with the `WAYLAND_DISPLAY` in a terminal of the session.
 
 ## Video in a window on another machine stutters
 
-A window shown on another machine through handoff sends a part that plays
-video as H.264, which needs the OpenH264 library on both machines. Without it
-the window is sent exactly, pixel for pixel, and a video can take more than
-the network carries. The [log](#find-the-logs) on each machine says at start
-which library was loaded, or why none was. Install it where it is missing:
+Handoff can use H.264 for video when both Tileception computers have OpenH264.
+For browser handoff, the Tileception computer needs OpenH264 and the browser
+needs a compatible H.264 decoder in WebCodecs. If H.264 is unavailable,
+handoff uses lossless tiles, which can use more bandwidth. Check the [startup log](#find-the-logs)
+on each Tileception computer for the library version or a load error.
+Install the library where it is missing:
 
 ```sh
 sudo apt install libopenh264-8 || sudo apt install libopenh264-7
@@ -129,16 +130,17 @@ sharing on that machine by logging out and in. A version Tileception does not
 know (older than 2.3 or newer than 2.7) is refused, with a line in the log that
 names it: please [report](#report-a-problem) that.
 
-With the library on both machines, a part smaller than 256 by 144 pixels, or
-one that does not change as a whole often enough to count as video, is still
-sent exactly.
+Tileception uses lossless tiles for areas smaller than 256 by 144 pixels
+and usually for infrequent changes. On a slow link, a large change may go
+as H.264 first. Once the picture is still, lossless tiles may arrive in pieces.
 
 ## A browser cannot connect
 
 A browser reaches your machine over UDP, on the handoff port (24850 unless
-you changed `port`). On the machine, check that **Allow browsers** is on in
-**Settings > Sharing**. Its firewall must allow that UDP port as well as the
-TCP port; with ufw:
+you changed `port`). On the Tileception computer, check **Allow browsers**
+in **Settings > Sharing**. If you turn it on, click **Apply changes**.
+The firewall must allow that UDP port. For the default
+port with ufw, run:
 
 ```sh
 sudo ufw allow 24850/udp
@@ -146,15 +148,16 @@ sudo ufw allow 24850/udp
 
 The page says what went wrong:
 
-- **No answer**: the address is wrong, the device is on another network, a
-  firewall blocks the UDP port, or the browser was refused access to the local
-  network (allow it in the browser's site settings and connect again).
-- **No longer recognises this browser**: the machine forgot the browser, or
-  **Allow browsers** is off there. Turn that on if needed, then forget the
-  machine in the page's **Settings > Machines** and connect again to pair with a
-  new code.
-- In Firefox, a machine's private address (such as `192.168.1.20`) cannot be
-  reached for now. Use a Chromium browser, or the machine's IPv6 address.
+- **No answer**. Check the address, the UDP port in your firewall and whether
+  both devices are on the same network. Allow local network access in the
+  browser's site settings and try again.
+- **No longer recognises this browser**.
+  Check **Allow browsers** in **Settings > Sharing** on the Tileception computer,
+  then reconnect. If the message returns, open **Settings > Machines** in the
+  browser, choose **Forget** next to the computer, and reconnect for a new code.
+
+Use a Chromium-based browser (Chrome, Edge or Vivaldi, for example).
+Unfortunately, Firefox and Safari aren't supported.
 
 No code shows up on the machine when another pairing is still waiting:
 only one browser pairs at a time, and a code expires after two minutes.

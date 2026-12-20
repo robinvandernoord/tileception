@@ -20,13 +20,13 @@ reimplementation: it copies behaviour, not code or assets (icons, copy text).
 | File manager     | Thunar, recommended by `tileception-desktop`. On Ubuntu 26.04, Nautilus pulls in GNOME Shell and GDM, and GDM competes with greetd. The ISO removes Ubuntu's Nautilus along with GNOME Shell. Folders open in Thunar first, and in Nautilus where only Nautilus is installed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | App appearance   | Tileception signals light or dark mode through its portal backend (`color-scheme`). GTK3 ignores that, so the session also switches the GSettings `gtk-theme` key to its installed `-dark` variant and restores the previous value (`gtk_theme.rs`). `GTK_USE_PORTAL=1` is not used because it also moves GTK3 file dialogs to the portal and GTK3 waits on the portal at startup.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | Memory           | Systemd drop-ins set `MemoryLow=256M` on `user.slice`, `user-.slice`, and `session-.scope` (shared across login sessions) to keep the compositor out of swap. Launched apps run in `app-tileception-*.scope` under `app.slice` (`systemd-run --user --scope`) so they don't consume that budget; the compositor, Xwayland, plugins, helpers, and power/lock commands stay in logind's session scope for polkit, session tracking, and backlight access.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| Handoff video    | Hybrid, decided on [issue #145](https://github.com/robinvandernoord/tileception/issues/145): windows travel as exact tiles, and only an area found to play video is sent as H.264, returning to exact tiles as soon as it is still. The encoder and decoder are the distribution's OpenH264 (`libopenh264`, loaded at run time and recommended by the package, never linked or bundled); x264 and GPL builds of libavcodec stay out. Where either machine lacks the library, handoff stays on tiles.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Handoff video    | Handoff sends windows as exact tiles. It sends moving video as H.264 and returns to exact tiles when the picture is still. Tileception loads the distribution's OpenH264 (`libopenh264`) at run time to encode and decode video. It never links or bundles the library, and the package only recommends it. Browser clients decode with WebCodecs. Handoff stays on tiles if a Tileception computer lacks OpenH264. x264 and GPL builds of libavcodec stay out.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Computer use     | One MCP server, `tileception computer-mcp`, for any agent: the Wizard, Claude Code, Codex or others. Its `act` takes a list of actions and answers with one screenshot, so an agent does several things per turn. After each action the compositor waits until no window draws more than 32x32 pixels for 150 ms (a blinking caret does not count), at most 3 s, instead of a fixed sleep; a window opening or closing stops the list. Pictures fit 1280x800 by default and coordinates are the picture's pixels. Actions go to a second `wl_seat` of the agent's own, so it works in windows alongside the person without moving their pointer, focus or layout. Tileception's own panels, bar and key bindings, plus single-seat programs (X11, Chromium), use the person's seat instead, putting the person's pointer back after a click; logging out, restarting and switching consoles are refused. A notification asks the person before an agent first looks or acts in a session, and only the person's click on it allows it: nothing an agent asks for runs before. |
 | Plugin parity    | Built-in features use the plugin formats and views: a bar chip, its popover, a panel block or a card is described in the same format whoever offers it, and drawn by the same code. When a built-in feature needs something the format cannot say, the format gets it, so plugins can do it too. Bar chips share one view (`bar.rs` `draw_chip`), and every chip's popover, the Updates, Network and calendar cards included, is a block drawn and handled by `panel/popover.rs`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 
 ## Workspace
 
-A Cargo workspace:
+The repository includes the root Cargo workspace and independent crates.
 
 ```
 crates/
@@ -38,6 +38,7 @@ crates/
   tileception-media/   # volume (PulseAudio protocol), MPRIS, backlight
   tileception-acp/     # ACP Registry, agent installs and the ACP client
   tileception-handoff/ # handoff protocol: discovery, handshake, wire format
+  tileception-handoff-web/ # browser handoff client and WebAssembly bindings
   tileception-updates/ # pending APT updates, kernels, release checks, apt history
 resources/             # session launcher, login screen entry, power menu, portal config
 packaging/             # Debian packaging
@@ -89,16 +90,17 @@ with the wire format in `tileception-handoff`).
   other machine shows them; when a window's place there changes, its open X11
   menus are moved by the same amount, so they stay with their window in the
   picture and under the pointer.
-- A part of a window that plays video goes as H.264 while it moves (see the
-  decision above). Per picture, the sender marks the 32-pixel cells that
-  changed; a patch of cells that changed in three quarters of the pictures of
-  the last second, at least 256 by 144 pixels and nearly a full rectangle, is
-  the video area, with the edges its changes had most often. Entering takes
-  most of a second on purpose, so typing, scrolling a little or a spinner
-  never start it. Leaving is quick: 300 ms after the area last changed as a
-  whole it is sent once as tiles, and after 2 s the encoder is given up. One
-  area per window. The thresholds are constants with tests in
-  `tileception-handoff/src/video/detect.rs`.
+- Tileception usually detects video from repeated changes. It may also encode
+  a large change immediately if sending tiles would take too long. For each
+  picture, the sender marks the 32-pixel cells with changes. It looks for a
+  nearly rectangular patch of at least 256 by 144 pixels. Its cells must change
+  in at least three quarters of the pictures in the last second. The sender uses
+  the most frequent edges of those changes for the video area. Detection takes
+  most of a second, so typing, short scrolls and spinners usually stay on tiles.
+  A lossless update becomes due after 300 ms without a change covering at least
+  half the video area. The sender drops the encoder after 2 s without such a
+  change. Each window has at most one video area. The thresholds and their tests
+  are in `tileception-handoff/src/video/detect.rs`.
 - The area's edges are made even, which 4:2:0 needs, and not aligned to
   16-pixel macroblocks: the codec pads to those inside, and exact edges keep
   the lossy picture from reaching into the text beside a video. An odd edge
@@ -117,13 +119,14 @@ with the wire format in `tileception-handoff`).
   every message of tiles. It keeps the last capture only while video plays
   (to send the area exactly once it stands still), and drops it when video
   ends.
-- The bit rate is fixed per area, 4 bits a second for each of its pixels
-  between 1 and 16 Mbit/s (8.3 Mbit/s for 1920x1080), with no B-frames and
-  nothing buffered. It does not follow the network: the next picture still
-  waits until the last one arrived, so a slow link lowers the frame rate, as
-  with tiles. A key frame starts a stream, and follows when the receiver says
-  it lost a frame; after a pause or a new connection the window starts over
-  with tiles.
+- The encoder's bitrate target stays fixed for a given area at 4 bits per
+  second per pixel, between 1 and 16 Mbit/s (8.3 Mbit/s for 1920x1080).
+  The encoder uses no B-frames and buffers no frames. Several pictures can
+  be in flight at once. When the sender reaches its limit on unacknowledged
+  pictures or bytes, it waits for acknowledgments. This can lower the frame
+  rate on slow links. The sender starts with a key frame and sends
+  another if the receiver reports a lost frame. After a pause or a new
+  connection, the window starts over with tiles.
 - Machines say what they can do in their hello, after the part older versions
   read (`Features` in `tileception-handoff/src/wire.rs`). Video is sent only
   to a machine that said it takes it, so machines with and without the

@@ -163,6 +163,10 @@ scale = 2
 Scales from 0.5 to 4 are accepted. Larger values make text and interface elements
 bigger. Use `scale = "auto"` to return to automatic selection.
 
+For a browser used as an extra screen, find its `browser-` output name with
+`tileception msg outputs`. Use that name in an `[outputs]` entry to set a fixed
+scale.
+
 Some applications may lag at non-integer scales such as 1.25 or 1.5. Try 1 or 2
 if that happens. X11 applications running through Xwayland are enlarged from
 scale 1 and may look less sharp.
@@ -356,6 +360,18 @@ touch lands on the same spot of the source, and one on the black bars lands
 on the nearest edge of the picture.
 In **Settings > Displays**, choose **Mirror** for the screen that shows the
 other one.
+
+## Handoff
+
+If your config has no `[handoff] web` setting, **Allow browsers** is on by
+default. Browser connections require handoff and a shared passphrase.
+To disable browser access, clear **Allow browsers** in **Settings > Sharing**
+and click **Apply changes**, or set `web = false` under `[handoff]`.
+
+Handoff uses TCP for other Tileception computers and UDP for browsers, both
+on port 24850 by default. If you change `port` under `[handoff]`, include it
+when typing the computer's address in the browser, for example
+`192.168.1.20:24870` or `[fd00::20]:24870`.
 
 ## Desktop components
 

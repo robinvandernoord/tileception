@@ -2,8 +2,9 @@
 
 The browser client for handoff: the page served at `web.tileception.space`.
 A phone, tablet or another computer opens it, pairs once with a code the
-machine shows, and can then show the machine's windows or its whole screen. The design
-decisions are in [Architecture](../../docs/architecture.md#browsers-as-handoff-clients).
+machine shows, and can then show the machine's windows or its whole screen.
+See [Architecture](../../docs/architecture.md#browsers-as-handoff-clients) for
+how browser handoff works.
 
 - `src/lib.rs`: the handoff protocol from `tileception-handoff` (SPAKE2, Noise,
   postcard) compiled to wasm, with the picture assembly. It exports a
@@ -36,11 +37,48 @@ make web
 python3 -m http.server -d crates/tileception-handoff-web/public 8771 --bind 127.0.0.1
 ```
 
-and open `http://localhost:8771` in a Chromium browser. Try it against a
-headless Tileception with `[handoff] web = true` as described in
-[Development](../../docs/development.md), and target that instance with
-`TILECEPTION_SOCKET` when placing the browser (`tileception msg handoff edge
-<id> <machine> right`).
+Open `http://localhost:8771` in a Chromium-based browser (Chrome, Edge or
+Vivaldi, for example).
+
+## Try it headless
+
+From the repository root, create a separate config and state directory for
+the test instance:
+
+```sh
+test_dir=$(mktemp -d)
+mkdir -p "$test_dir/config/tileception" "$test_dir/state"
+cat > "$test_dir/config/tileception/config.toml" <<'EOF'
+[handoff]
+enabled = true
+passphrase = "headless handoff test"
+port = 24870
+discovery = false
+web = true
+EOF
+XDG_CONFIG_HOME="$test_dir/config" XDG_STATE_HOME="$test_dir/state" \
+  dbus-run-session -- sh -c 'export TILECEPTION_NOTIFICATION_BUS="$DBUS_SESSION_BUS_ADDRESS"
+    exec cargo plane run -p tileception -- --headless'
+```
+
+In the page, connect to `127.0.0.1:24870`. Copy the socket path printed by
+the headless instance. In another terminal, run `cargo plane build -p tileception`
+from the repository root to build the CLI. For each `tileception
+msg` command, set `TILECEPTION_SOCKET` to the test socket. Take a screenshot
+to read the pairing code.
+
+```sh
+TILECEPTION_SOCKET=/path/to/test.sock ./target/debug/tileception msg screenshot /tmp/handoff-code.png
+```
+
+Enter the code in the browser. List paired browsers using the same socket.
+Replace `BROWSER_ID` with the ID from the list to place the browser at the
+right edge of the local `headless` output.
+
+```sh
+TILECEPTION_SOCKET=/path/to/test.sock ./target/debug/tileception msg handoff browsers
+TILECEPTION_SOCKET=/path/to/test.sock ./target/debug/tileception msg handoff edge BROWSER_ID headless right
+```
 
 ## Deploy
 

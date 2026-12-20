@@ -124,10 +124,12 @@ titles, paths and commands.
 
 Wizard's agent can look at your screen and use your windows, with a pointer
 and keyboard of its own next to yours, through Tileception's computer use
-tools. The first time it tries in a session, a notification asks you; it
-only goes ahead once you choose **Allow**. While it may use your screen, the
-bar shows **Stop agent**: click it to stop the agent and be asked again next
-time. See
+tools. In a desktop session, you must approve screen access in every Wizard
+mode, including Yolo. Choose **Allow** in the notification on the agent's
+first attempt. The agent's provider can receive screenshots and
+window details returned by the tools. Click **Stop agent** in the bar to stop
+computer use and revoke screen access. Tileception prompts you for approval
+again on the agent's next request for access. See
 [Configuration](configuration.md#computer-use) for what the agent can and
 cannot reach.
 
