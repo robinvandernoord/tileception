@@ -1,0 +1,43 @@
+version = "0.32.0"
+date = 2026-12-20
+lede = "You can now use a web browser on a phone, tablet or another computer as an extra screen for your desktop, or to mirror it. Agents such as Wizard's can also see your screen and use your windows once you allow them."
+
+[[features]]
+area = "handoff"
+title = "Use a browser on another device as an extra screen"
+text = "In **Settings > Sharing**, turn on **Share mouse, keyboard and clipboard** and set a **Shared passphrase**. Then open [web.tileception.space](https://web.tileception.space) in a Chromium-based browser on the same network, type your computer's address and enter the six-digit code your computer shows. The browser becomes a screen with its own bar, or mirrors your screen. Firefox and Safari aren't supported."
+
+[[features]]
+area = "computer"
+title = "Agents can ask to see your screen and use your windows"
+text = "Wizard's agent, or any agent with `tileception computer-mcp` set up as an MCP server, can see your screen, click and type. The first time, a notification asks you to allow it. The agent uses its own pointer and keyboard in your windows, so yours stay where they are. Click **Stop agent** in the bar to end its access."
+
+[features.media]
+kind = "image"
+src = "computer-after.jpg"
+alt = "A notification titled An agent wants to use your computer, with Allow and Don't allow buttons"
+caption = "The notification asks you before an agent can use your computer."
+
+[[features]]
+area = "handoff"
+title = "Show another computer's whole screen in a window"
+text = "In **Settings > Sharing**, choose **Show its screen** for another Tileception computer to see and control its screen. While someone watches your screen, a red indicator in the bar shows their name and a thin red line borders the screen. Click the indicator and choose **Stop** to stop sharing."
+
+[[features]]
+area = "handoff"
+title = "Smoother video in windows on another computer"
+text = "When a window on another computer shows continuous motion, such as a film or a video call, handoff now sends that area as H.264 video and sharpens it again once the motion stops. Both computers need OpenH264 (`libopenh264`), which the package recommends."
+
+[[features]]
+area = "ui"
+title = "Drag the bar's chips into a different order"
+text = "Drag a chip along the bar to move it. A line shows where it will go. You can mix Tileception's own chips with plugin chips, and the new order is saved. Clicking a chip without dragging still opens it."
+
+[[features]]
+area = "ui"
+title = "Consistent keyboard navigation in the bar's cards"
+text = "In the Updates, Network and calendar cards, Tab, Shift+Tab and the arrow keys move between items and buttons. Press Enter to activate the selected one and Escape to close the card. The network list also responds to Page Up, Page Down, Home, End and the mouse wheel."
+
+[[fixes]]
+area = "copy"
+text = "Counts of one now read \"1 update\" or \"1 device\" instead of \"1 updates\", and Settings now says **Continue editing** for a screen with unapplied changes."
