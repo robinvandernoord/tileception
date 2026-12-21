@@ -41,6 +41,15 @@ pub(super) struct PromptView {
 }
 
 impl PromptView {
+    /// While a step is in flight, its Waiting dots move on.
+    pub(super) fn due(&self, now: std::time::Instant) -> crate::redraw::Due {
+        if self.pending.is_some() {
+            crate::redraw::step(self.started, now, std::time::Duration::from_millis(400))
+        } else {
+            crate::redraw::Due::Never
+        }
+    }
+
     fn current(&self) -> &Step {
         &self.prompt.steps[self.step]
     }

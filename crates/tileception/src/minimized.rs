@@ -114,6 +114,13 @@ struct Card {
 }
 
 impl Tileception {
+    /// When the strip of the screen in use next changes by itself: sliding,
+    /// or going away after a peek.
+    pub(crate) fn strip_due(&self, _now: Instant) -> crate::redraw::Due {
+        let sliding = self.strip.changed.elapsed().as_secs_f64() < SLIDE;
+        crate::redraw::Due::every(sliding).min(crate::redraw::Due::when(self.strip.peek_until))
+    }
+
     /// Shows the strip for a moment, after a window was minimized.
     pub fn peek_minimized(&mut self) {
         self.strip.first = 0;

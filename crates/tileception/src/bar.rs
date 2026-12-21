@@ -68,6 +68,22 @@ const BOLT: &str = r#"<path d="M13 3L6 13h5l-1 8 7-10h-5z"/>"#;
 /// by [`ErrorWatch`].
 static LAST_ERROR: Mutex<Option<(u64, String)>> = Mutex::new(None);
 
+/// Wakes the event loop to draw the health light, at most once every
+/// [`ERROR_WAKE_EVERY`]: an error logged while drawing must not keep
+/// asking for frames. The light only turns on, so one frame shows it.
+static ERROR_WAKE: Mutex<Option<(smithay::reexports::calloop::ping::Ping, Option<Instant>)>> = Mutex::new(None);
+const ERROR_WAKE_EVERY: Duration = Duration::from_secs(1);
+
+/// Draws the health light when an error is logged from now on.
+pub fn watch_errors(handle: &smithay::reexports::calloop::LoopHandle<'static, Tileception>) {
+    let Ok((ping, source)) = smithay::reexports::calloop::ping::make_ping() else { return };
+    if handle.insert_source(source, |_, _, state| state.schedule_render()).is_ok()
+        && let Ok(mut wake) = ERROR_WAKE.lock()
+    {
+        *wake = Some((ping, None));
+    }
+}
+
 thread_local! {
     /// Errors logged now are expected and handled: see [`expecting_errors`].
     static EXPECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -114,6 +130,13 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorWatch {
         if let Ok(mut last) = LAST_ERROR.lock() {
             let seq = last.as_ref().map_or(1, |(seq, _)| seq + 1);
             *last = Some((seq, message.0.chars().take(400).collect()));
+        }
+        if let Ok(mut wake) = ERROR_WAKE.lock()
+            && let Some((ping, woken)) = wake.as_mut()
+            && woken.is_none_or(|woken| woken.elapsed() >= ERROR_WAKE_EVERY)
+        {
+            *woken = Some(Instant::now());
+            ping.ping();
         }
     }
 }
@@ -188,6 +211,11 @@ impl Bar {
         }
     }
 
+    /// Whether it is sliding in or out.
+    fn sliding(&self) -> bool {
+        self.changed.elapsed().as_secs_f64() < SLIDE
+    }
+
     fn set_revealed(&mut self, revealed: bool) {
         if revealed != self.revealed {
             self.level_then = self.reveal_level();
@@ -224,6 +252,11 @@ impl Zoom {
         } else {
             self.level_then * (1.0 - progress)
         }
+    }
+
+    /// Whether it is opening or closing, in an animation of `duration` seconds.
+    pub(crate) fn moving(&self, duration: f64) -> bool {
+        self.changed.elapsed().as_secs_f64() < duration
     }
 
     /// Starts animating open or closed. Returns `true` if the target state changed.
@@ -465,6 +498,29 @@ impl Tileception {
     /// Follows the camera and the pointer: reserves the edge or gives it to a
     /// framed window, and slides a hairline bar open while the pointer is at
     /// its edge. Called after each frame and on pointer motion.
+    /// When the bar of the screen in use next changes by itself: sliding,
+    /// a card zooming, the clock's next minute (which also moves the
+    /// calendar's chip on) and the capture chip going.
+    pub(crate) fn bar_due(&self, now: Instant) -> crate::redraw::Due {
+        use crate::redraw::Due;
+        let mut due = Due::every(
+            self.bar.sliding()
+                || self.bar.minimap.zoom.moving(self.bar.minimap.speed)
+                || self.panel.popover.zoom.moving(self.card_zoom()),
+        );
+        if self.calendar_open() {
+            // Its banner shows the seconds.
+            due = due.min(crate::redraw::next_second(now));
+        }
+        if self.bar_rect().is_some() {
+            due = due.min(crate::redraw::next_minute(now));
+            if let Some((captured, _)) = self.bar.capture {
+                due = due.min(Due::ahead(captured + CAPTURE_LINGER, now));
+            }
+        }
+        due
+    }
+
     pub fn update_bar(&mut self) {
         self.load_chip_order();
         let mode = self.bar_mode();

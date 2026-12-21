@@ -6,15 +6,22 @@
 //! pixels; `TILECEPTION_SCALE=1.5` (or `[outputs."headless"]`) its scale.
 //! `TILECEPTION_HEADLESS_MONITORS="DEL/DELL U2720Q/8XYZ123;GSM/LG HDR 4K/"`
 //! assigns synthetic EDID identities to headless outputs.
+//! `TILECEPTION_REDRAW_CHECK=1` builds every screen's scene at each tick and
+//! logs a change that a screen on DRM would not draw: one on a still screen
+//! that nothing asked for and that was not due (see [`crate::redraw`]).
 
-use std::{os::fd::OwnedFd, time::Duration};
+use std::{
+    collections::HashMap,
+    os::fd::OwnedFd,
+    time::{Duration, Instant},
+};
 
 use smithay::{
     backend::{
         allocator::gbm::GbmDevice,
         drm::{DrmDeviceFd, DrmNode},
         egl::{EGLContext, EGLDevice, EGLDisplay},
-        renderer::{ImportDma, ImportMemWl, gles::GlesRenderer},
+        renderer::{ImportDma, ImportMemWl, damage::OutputDamageTracker, gles::GlesRenderer},
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::calloop::{
@@ -30,6 +37,21 @@ use crate::Tileception;
 pub struct Headless {
     pub renderer: GlesRenderer,
     outputs: Vec<Output>,
+    /// With `TILECEPTION_REDRAW_CHECK`: what DRM would draw.
+    check: Option<RedrawCheck>,
+}
+
+/// Looks at every tick for changes a screen on DRM would miss: those on a
+/// still screen that nothing asked to draw and that were not due.
+#[derive(Default)]
+struct RedrawCheck {
+    trackers: HashMap<String, OutputDamageTracker>,
+    pacing: crate::redraw::Pacing,
+    /// What was due after the last tick.
+    next: Option<crate::redraw::Due>,
+    /// What came due while this tick's scenes were built: it may show in
+    /// the next tick's instead, which counts as due as well.
+    carried: Option<crate::redraw::Due>,
 }
 
 pub fn init(
@@ -132,7 +154,11 @@ pub fn init(
         state.connect_output(output.clone());
         outputs.push(output);
     }
-    state.headless = Some(Box::new(Headless { renderer, outputs }));
+    let check = std::env::var_os("TILECEPTION_REDRAW_CHECK").filter(|value| value != "0").map(|_| {
+        tracing::info!("headless: logging changes a still screen would not draw");
+        RedrawCheck::default()
+    });
+    state.headless = Some(Box::new(Headless { renderer, outputs, check }));
     if let Err(error) = state.configure_outputs() {
         tracing::error!("output configuration rejected; retaining startup displays: {error}");
     }
@@ -174,8 +200,62 @@ impl Tileception {
                 state.send_layer_frames(elapsed);
             });
         }
+        self.check_redraw(&mut headless);
         self.headless = Some(headless);
         self.release_all_fifo();
         self.after_frame();
+        let checking = self.headless.as_ref().is_some_and(|headless| headless.check.is_some());
+        let next = checking.then(|| self.next_due(Instant::now()));
+        if let Some(check) = self.headless.as_mut().and_then(|headless| headless.check.as_mut()) {
+            check.next = match (next, check.carried.take()) {
+                (Some(next), Some(carried)) => Some(next.min(carried)),
+                (next, _) => next,
+            };
+        }
+    }
+
+    /// With the redraw check on: whether this tick changed a screen, and a
+    /// warning when DRM would not have drawn that change.
+    fn check_redraw(&mut self, headless: &mut Headless) {
+        let Some(check) = headless.check.as_mut() else { return };
+        // On DRM a frame for something due is drawn once it is due, so it
+        // shows the change.
+        let started = Instant::now();
+        let mut changed = Vec::new();
+        for output in &headless.outputs {
+            if self.output_named(&output.name()).is_none() {
+                continue;
+            }
+            let damage = self.with_output(output, |state| {
+                if let Some(shapes) = state.shapes.get() {
+                    shapes.next_frame(state.output.as_ref());
+                }
+                let scene = state.scene(&mut headless.renderer, None);
+                let tracker =
+                    check.trackers.entry(output.name()).or_insert_with(|| OutputDamageTracker::from_output(output));
+                tracker
+                    .damage_output(1, &scene.elements)
+                    .ok()
+                    .and_then(|(damage, _)| damage.cloned())
+                    .unwrap_or_default()
+            });
+            if let Some(damage) = damage.filter(|damage| !damage.is_empty()) {
+                let bounds = damage.iter().copied().reduce(|one, other| one.merge(other));
+                changed.push((output.name(), bounds));
+            }
+        }
+        let asked = std::mem::take(&mut self.render_asked);
+        let now = Instant::now();
+        let due = self.take_duck_changed() | check.next.is_some_and(|next| next.reached(now));
+        check.carried = check.next.filter(|next| next.reached(now) && !next.reached(started));
+        if !changed.is_empty() && !asked && !due && check.pacing.still() {
+            tracing::warn!(
+                changed = ?changed,
+                next = ?check.next.map(|next| next.wait(now)),
+                "a still screen changed while nothing asked to draw it: what changed must ask for a frame \
+                 (schedule_render) or say when it is due (next_due)"
+            );
+        }
+        check.pacing.passed(!changed.is_empty(), asked, due);
     }
 }

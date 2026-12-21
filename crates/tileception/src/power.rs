@@ -153,6 +153,7 @@ impl Tileception {
     pub fn close_power_menu(&mut self) {
         if self.power_menu.take().is_some() {
             self.force_keyboard_focus_sync();
+            self.schedule_render();
         }
     }
 
@@ -479,6 +480,15 @@ impl Tileception {
         if !menu.wake_fresh {
             painter.fill(Rect::new(inner.x + width + 2.0, rect.y + 12.0, 2.0, rect.h - 24.0), theme.accent, 1.0);
         }
+    }
+
+    /// When the power menu next changes by itself: opening, and the time it
+    /// offers to wake at, which follows the clock.
+    pub(crate) fn power_menu_due(&self, now: std::time::Instant) -> crate::redraw::Due {
+        self.power_menu.as_ref().map_or(crate::redraw::Due::Never, |menu| {
+            crate::redraw::Due::until(menu.opened + std::time::Duration::from_millis(160), now)
+                .min(crate::redraw::next_minute(now))
+        })
     }
 
     pub fn power_menu_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {

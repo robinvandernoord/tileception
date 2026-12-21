@@ -375,6 +375,17 @@ impl crate::state::Tileception {
         self.wallpaper_rotation.folder.as_deref()
     }
 
+    /// Every frame while another picture fades in on the screen in use.
+    pub(crate) fn wallpaper_due(&self, _now: Instant) -> crate::redraw::Due {
+        let fading = self
+            .wallpaper
+            .picture
+            .as_ref()
+            .and_then(|picture| picture.previous.as_ref())
+            .is_some_and(|(_, since)| since.elapsed().as_secs_f64() < CROSSFADE);
+        crate::redraw::Due::every(fading)
+    }
+
     /// Picks another picture from the wallpaper folder when it is due, or
     /// at once with `next`, and shows it on every screen.
     pub fn rotate_wallpaper(&mut self, next: bool) {

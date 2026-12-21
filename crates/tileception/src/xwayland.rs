@@ -344,12 +344,16 @@ impl XwmHandler for Tileception {
 
     /// Menus and tooltips place themselves; they are drawn above everything.
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        // X11 changes come without a Wayland commit.
+        self.schedule_render();
         self.ask_overlay_geometry(&window);
         self.claim_overlay(&window);
         self.x11_overlays.push(window);
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        // X11 changes come without a Wayland commit.
+        self.schedule_render();
         self.x11_overlays.retain(|overlay| overlay != &window);
         self.x11_overlay_geometry.remove(&window.window_id());
         self.x11_overlay_moves.forget(window.window_id());
@@ -363,6 +367,8 @@ impl XwmHandler for Tileception {
     }
 
     fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        // X11 changes come without a Wayland commit.
+        self.schedule_render();
         self.x11_overlays.retain(|overlay| overlay != &window);
         self.x11_overlay_geometry.remove(&window.window_id());
         self.x11_overlay_moves.forget(window.window_id());
@@ -375,6 +381,8 @@ impl XwmHandler for Tileception {
 
     /// Refreshes foreign toplevel metadata when X11 title or class properties change.
     fn property_notify(&mut self, _xwm: XwmId, _window: X11Surface, property: WmWindowProperty) {
+        // X11 changes come without a Wayland commit.
+        self.schedule_render();
         if matches!(property, WmWindowProperty::Title | WmWindowProperty::Class) {
             self.mark_toplevels_dirty();
         }
@@ -434,6 +442,8 @@ impl XwmHandler for Tileception {
         geometry: Rectangle<i32, Logical>,
         _above: Option<u32>,
     ) {
+        // X11 changes come without a Wayland commit.
+        self.schedule_render();
         if window.is_override_redirect() {
             self.x11_overlay_geometry.remove(&window.window_id());
             self.x11_overlay_moves.reported(window.window_id(), geometry.loc);
@@ -461,6 +471,8 @@ impl XwmHandler for Tileception {
     }
 
     fn minimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        // X11 changes come without a Wayland commit.
+        self.schedule_render();
         if let Some(window_id) = self.x11_window_id(&window) {
             self.minimize_window(window_id);
             self.persist_layout();
@@ -468,6 +480,8 @@ impl XwmHandler for Tileception {
     }
 
     fn unminimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        // X11 changes come without a Wayland commit.
+        self.schedule_render();
         if let Some(window_id) = self.x11_window_id(&window)
             && let Some(area) = self.area_for_window(window_id)
         {

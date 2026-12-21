@@ -82,16 +82,6 @@ const COLOR_FORMATS: &[Fourcc] = &[Fourcc::Argb8888, Fourcc::Abgr8888];
 /// How long before the next refresh a frame is drawn: time enough to build
 /// it and for the GPU to finish it.
 const RENDER_BUDGET: Duration = Duration::from_millis(6);
-/// About one frame at 60 Hz.
-const FRAME: Duration = Duration::from_millis(16);
-/// Empty frames in a row, about a quarter of a second, before polling slows
-/// down after an animation: it may have a still frame now and then.
-const QUIET_FRAMES: u32 = 15;
-/// The same after a frame that was asked for (a commit, input): what it
-/// starts mostly asks again or shows at once, so it is looked after briefly.
-const ASKED_FRAMES: u32 = 3;
-/// The shortest wait for an animation's next change.
-const DUE_FLOOR: Duration = Duration::from_millis(4);
 /// How often a still screen is looked at for changes nothing asked to draw.
 const STILL_POLL: Duration = Duration::from_millis(100);
 
@@ -100,12 +90,18 @@ pub struct Udev {
     pub renderer: GlesRenderer,
     gpus: Vec<Gpu>,
     render_pending: bool,
-    /// The timer that looks again for changes while frames come out empty.
+    /// The timer that looks again for changes nothing asked to draw: a
+    /// grace frame after a change, or something due.
     poll: Option<RegistrationToken>,
-    /// Empty frames in a row, for backing the poll off on a still screen.
-    quiet: u32,
+    /// Whether the screen has been still, for the grace frames.
+    pacing: crate::redraw::Pacing,
     /// Something asked for the frame being made, rather than the poll.
     asked: bool,
+    /// The poll that fired was for something due ([`Tileception::next_due`]).
+    due: bool,
+    /// What was due after the last frame: a frame made once it is reached
+    /// (after a flip, say) is one for it too.
+    next: crate::redraw::Due,
 }
 
 impl Udev {
@@ -477,8 +473,10 @@ pub fn init(
         gpus,
         render_pending: false,
         poll: None,
-        quiet: 0,
+        pacing: Default::default(),
         asked: false,
+        due: false,
+        next: crate::redraw::Due::Never,
     }));
 
     // Input.
@@ -914,6 +912,7 @@ impl Tileception {
 
     /// Asks for a frame soon, unless one is already on its way.
     pub fn schedule_render(&mut self) {
+        self.render_asked = true;
         if let Some(udev) = self.udev.as_mut() {
             udev.asked = true;
         }
@@ -1113,6 +1112,8 @@ impl Tileception {
         // step shows that step.
         self.update_duck();
         let mut queued = false;
+        // The screens that queued a frame, for the log.
+        let mut changed: Vec<String> = Vec::new();
         // Fifo barriers of frames that will not flip, let go at the end.
         let mut release_now = Vec::new();
         let mut gpus = std::mem::take(&mut udev.gpus);
@@ -1208,6 +1209,7 @@ impl Tileception {
                                     match lit.drm_output.queue_frame(done) {
                                         Ok(()) => {
                                             queued = true;
+                                            changed.push(lit.output.name());
                                             lit.frame_pending = true;
                                             lit.lock_queued = state.is_locked();
                                             lit.in_flight = state.frame_buffers(&lit.output);
@@ -1284,45 +1286,17 @@ impl Tileception {
         }
         udev.gpus = gpus;
         let asked = std::mem::take(&mut udev.asked);
-        let duck_changed = self.take_duck_changed();
-        udev.quiet = match (queued, asked) {
-            // The duck's own steps come when duck_due says, not from looking
-            // every frame: they leave the count of still frames as it was.
-            (true, false) if duck_changed => udev.quiet,
-            (true, false) => 0,
-            (true, true) => QUIET_FRAMES - ASKED_FRAMES,
-            (false, _) => udev.quiet.saturating_add(1),
-        };
-        if udev
-            .gpus
-            .iter()
-            .flat_map(|gpu| &gpu.surfaces)
-            .any(|lit| lit.enabled && !lit.frame_pending && lit.render_timer.is_none())
-        {
-            // Nothing changed on screen: look again in about a frame, and
-            // less often once it has been still for a while. Input and
-            // client commits ask for a frame themselves.
-            let wait = if udev.quiet <= QUIET_FRAMES { FRAME } else { STILL_POLL };
-            let wait = match self.duck_due(Instant::now()) {
-                crate::duck::DuckDue::Never => wait,
-                crate::duck::DuckDue::Every => FRAME,
-                // Not sooner than a few milliseconds, should a due time
-                // stay in the past.
-                crate::duck::DuckDue::Due(due) => {
-                    wait.min(due.saturating_duration_since(Instant::now()).max(DUE_FLOOR))
-                }
-            };
-            udev.poll = self
-                .loop_handle
-                .insert_source(Timer::from_duration(wait), |_, _, state| {
-                    if let Some(udev) = state.udev.as_mut() {
-                        udev.poll = None;
-                    }
-                    state.request_render();
-                    TimeoutAction::Drop
-                })
-                .ok();
+        // The duck's own steps come when duck_due says, not from looking
+        // every frame: like anything due, they start no grace frames.
+        let due = std::mem::take(&mut udev.due) | self.take_duck_changed() | udev.next.reached(Instant::now());
+        if queued && !asked && !due && udev.pacing.still() {
+            tracing::warn!(
+                screens = changed.join(", "),
+                "a still screen changed while nothing asked to draw it: what changed must ask for a frame \
+                 (schedule_render) or say when it is due (next_due)"
+            );
         }
+        udev.pacing.passed(queued, asked, due);
         let all_locked_shown = self.is_locked()
             && udev.gpus.iter().flat_map(|gpu| &gpu.surfaces).filter(|lit| lit.enabled).all(|lit| lit.lock_shown);
         self.udev = Some(udev);
@@ -1333,6 +1307,43 @@ impl Tileception {
         }
         self.sleep_frame_queued(queued || !all_locked_shown);
         self.after_frame();
+        // After the housekeeping, which may have started something.
+        self.arm_poll();
+    }
+
+    /// Looks at the screens again without being asked: for a grace frame
+    /// after a change, and when something drawn is due to change. Screens
+    /// waiting for a flip draw after it anyway.
+    fn arm_poll(&mut self) {
+        let now = Instant::now();
+        let due = self.next_due(now);
+        let Some(udev) = self.udev.as_mut() else { return };
+        udev.next = due;
+        let waiting = udev
+            .gpus
+            .iter()
+            .flat_map(|gpu| &gpu.surfaces)
+            .any(|lit| lit.enabled && !lit.frame_pending && lit.render_timer.is_none());
+        if udev.poll.is_some() || !waiting {
+            return;
+        }
+        let next = match udev.pacing.next(due, now) {
+            Some((wait, true)) if wait <= STILL_POLL => Some((wait, true)),
+            _ if udev.pacing.still() => Some((STILL_POLL, false)),
+            next => next,
+        };
+        let Some((wait, due)) = next else { return };
+        udev.poll = self
+            .loop_handle
+            .insert_source(Timer::from_duration(wait), move |_, _, state| {
+                if let Some(udev) = state.udev.as_mut() {
+                    udev.poll = None;
+                    udev.due = due;
+                }
+                state.request_render();
+                TimeoutAction::Drop
+            })
+            .ok();
     }
 
     /// Draws a mirroring screen: its source's last frame, scaled to fit.

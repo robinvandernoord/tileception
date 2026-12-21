@@ -7,6 +7,7 @@ use tileception_core::{Point, Rect};
 use super::{Action, Auth, Greeter, access::Aid, rain, rain_gl, settings::Panel, settings::WallpaperFallback};
 use crate::{
     Tileception,
+    redraw::Due,
     render::OutputElement,
     shapes::Shape,
     theme::Colour,
@@ -133,6 +134,34 @@ fn body(rect: Rect) -> Rect {
 }
 
 impl Tileception {
+    /// When the login or lock screen next changes by itself: its rain,
+    /// fades, the shake after a wrong password, the waiting dots, its
+    /// carets, its clock and the machine's uptime.
+    pub(crate) fn greeter_due(&self, greeter: &Greeter, now: std::time::Instant) -> Due {
+        let within =
+            |since: std::time::Instant, seconds: f64| now.saturating_duration_since(since).as_secs_f64() < seconds;
+        let rain = wallpaper_fallback(greeter) == WallpaperFallback::Rain
+            && !greeter.aid_on(Aid::HighContrast)
+            && !greeter.file.reduce_motion;
+        let moving = rain
+            || greeter.leaving.is_some()
+            || greeter.busy()
+            || within(greeter.switched_at, CROSSFADE)
+            || greeter.failed_at.is_some_and(|failed_at| within(failed_at, 3.0))
+            || greeter.palette.as_ref().and_then(|palette| palette.opened).is_some_and(|opened| within(opened, 0.16));
+        let format = &greeter.file.clock_format;
+        let seconds = ["%S", "%T", "%r", "%X", "%c", "%s", "%+"].iter().any(|part| format.contains(part));
+        let clock = if seconds { crate::redraw::next_second(now) } else { crate::redraw::next_minute(now) };
+        let caret = if greeter.palette.is_some() {
+            crate::redraw::caret(self.start, now)
+        } else if greeter.focus == Panel::Login {
+            crate::redraw::caret(greeter.typed_at, now)
+        } else {
+            Due::Never
+        };
+        Due::every(moving).min(clock).min(caret).min(uptime_due(now))
+    }
+
     fn greeter_scene(&self) -> Scene {
         let screen = self.output_rect();
         let bar = Rect::new(screen.x, screen.y, screen.w, BAR_H);
@@ -1770,15 +1799,29 @@ fn describe_login(days: i64, time: &str, date: &str, dated: &str) -> Option<Stri
     })
 }
 
+/// How long since the machine started, suspend included, in whole seconds.
+fn uptime() -> Option<std::time::Duration> {
+    Some(std::time::Duration::from_secs(boot_time()?.as_secs()))
+}
+
 /// How long since the machine started, suspend included.
 #[allow(unsafe_code, reason = "boot time comes from libc's clock_gettime")]
-fn uptime() -> Option<std::time::Duration> {
+fn boot_time() -> Option<std::time::Duration> {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: clock_gettime only writes the caller-owned `now`.
     if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
         return None;
     }
-    Some(std::time::Duration::from_secs(u64::try_from(now.tv_sec).ok()?))
+    Some(std::time::Duration::new(u64::try_from(now.tv_sec).ok()?, u32::try_from(now.tv_nsec).ok()?))
+}
+
+/// When the uptime shown next changes: at its next whole minute.
+fn uptime_due(now: std::time::Instant) -> Due {
+    boot_time().map_or(Due::Never, |since_boot| {
+        let into = since_boot.as_nanos() % 60_000_000_000;
+        let left = u64::try_from(60_000_000_000 - into).unwrap_or(0);
+        Due::Then(now + std::time::Duration::from_nanos(left) + std::time::Duration::from_millis(2))
+    })
 }
 
 /// The host, how long it has been up and its kernel, such as

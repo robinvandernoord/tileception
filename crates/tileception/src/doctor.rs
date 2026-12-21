@@ -557,7 +557,7 @@ pub struct Doctor {
     /// A new window takes the same place.
     pub float: Option<Rect>,
     /// The window's client while it is open, and its window once mapped.
-    client: Option<Client>,
+    pub(crate) client: Option<Client>,
     window: Option<WindowId>,
     /// The window's size, and the pointer in it.
     pub size: (f64, f64),
@@ -1158,6 +1158,28 @@ const EXAMPLES: [&str; 3] =
     ["Make the gaps between windows smaller", "Use Ghostty as my terminal", "Why is my wallpaper not showing?"];
 
 impl Tileception {
+    /// When the Wizard next changes by itself: sliding in, its caret, its
+    /// waiting dots and a Copied mark going. Drawn in a window, it is drawn
+    /// only when it changes, but its client still looks for changes.
+    pub(crate) fn doctor_due(&self, now: Instant) -> crate::redraw::Due {
+        use crate::redraw::Due;
+        let doctor = &self.doctor;
+        if !doctor.open {
+            return Due::Never;
+        }
+        let mut due = Due::every(!doctor.windowed && doctor.opened.elapsed().as_secs_f64() < 0.2);
+        if !doctor.windowed {
+            due = due.min(crate::redraw::caret(doctor.edited, now));
+        }
+        if doctor.busy {
+            due = due.min(crate::redraw::step(doctor.edited, now, std::time::Duration::from_millis(334)));
+        }
+        if let Some((_, since)) = &doctor.copied {
+            due = due.min(Due::ahead(*since + COPIED_FOR, now));
+        }
+        due
+    }
+
     /// The `doctor` command: opens the panel (taking the keyboard), or
     /// closes it when it already has the keyboard. Popped out, it focuses
     /// the window, or closes it when it is focused already.

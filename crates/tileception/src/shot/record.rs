@@ -392,6 +392,18 @@ struct Controls {
 }
 
 impl Tileception {
+    /// While recording, its dot blinks and its time counts the seconds.
+    pub(crate) fn recording_due(&self, now: Instant) -> crate::redraw::Due {
+        self.recording.as_ref().map_or(crate::redraw::Due::Never, |recording| {
+            let second = Duration::from_secs(1);
+            crate::redraw::toggle(recording.started, now, second, Duration::from_millis(700)).min(crate::redraw::step(
+                recording.started,
+                now,
+                second,
+            ))
+        })
+    }
+
     /// Starts recording `rect` (points) of the active screen, with the
     /// sounds in `sources`.
     pub fn start_recording(&mut self, rect: Rect, sources: Sources) {

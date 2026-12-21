@@ -274,6 +274,11 @@ fn encode(text: &str) -> String {
 }
 
 impl Tileception {
+    /// The caret of the feedback form blinks.
+    pub(crate) fn feedback_due(&self, now: Instant) -> crate::redraw::Due {
+        self.feedback.as_ref().map_or(crate::redraw::Due::Never, |feedback| crate::redraw::caret(feedback.edited, now))
+    }
+
     /// Shows the confirmation without collecting optional details or opening a browser.
     pub fn send_feedback(&mut self, title: &str) {
         self.open_feedback(title, None);
