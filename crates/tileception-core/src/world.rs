@@ -926,6 +926,12 @@ impl World {
         self.camera.progress(now) < 1.0
     }
 
+    /// Whether the camera moves by itself at `now`: a move under way that no
+    /// gesture holds. A held camera moves only when the fingers do.
+    pub fn moves_by_itself(&self, now: f64) -> bool {
+        self.camera.held.is_none() && self.is_animating(now)
+    }
+
     /// Jumps to the end of the current camera move.
     pub fn finish_animation(&mut self) {
         self.camera.from = self.camera.target;
@@ -2602,6 +2608,8 @@ mod tests {
         assert!(world.view(1.0).approx_eq(&world.view(5.0), 1e-9));
         assert!(world.view(5.0).approx_eq(&start.zoom_lerp(&target, 0.5), 1e-9));
         assert!(world.is_animating(5.0));
+        // Nor do they need a frame while the fingers rest.
+        assert!(!world.moves_by_itself(5.0));
 
         // Cancelled: framing and focus go back, the camera glides home.
         world.restore_navigation(before.clone(), 5.0);
@@ -2620,6 +2628,7 @@ mod tests {
         assert_eq!(world.framed(), second_tile);
         assert!(world.view(20.0).approx_eq(&start.zoom_lerp(&target, 0.75), 1e-9));
         assert!(world.is_animating(20.01));
+        assert!(world.moves_by_itself(20.01));
         assert!(world.view(20.0 + 0.05).approx_eq(&target, 1e-9));
     }
 

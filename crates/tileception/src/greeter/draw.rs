@@ -149,9 +149,11 @@ impl Tileception {
             || within(greeter.switched_at, CROSSFADE)
             || greeter.failed_at.is_some_and(|failed_at| within(failed_at, 3.0))
             || greeter.palette.as_ref().and_then(|palette| palette.opened).is_some_and(|opened| within(opened, 0.16));
-        let format = &greeter.file.clock_format;
-        let seconds = ["%S", "%T", "%r", "%X", "%c", "%s", "%+"].iter().any(|part| format.contains(part));
-        let clock = if seconds { crate::redraw::next_second(now) } else { crate::redraw::next_minute(now) };
+        let clock = if shows_seconds(&greeter.file.clock_format) {
+            crate::redraw::next_second(now)
+        } else {
+            crate::redraw::next_minute(now)
+        };
         let caret = if greeter.palette.is_some() {
             crate::redraw::caret(self.start, now)
         } else if greeter.focus == Panel::Login {
@@ -159,7 +161,13 @@ impl Tileception {
         } else {
             Due::Never
         };
-        Due::every(moving).min(clock).min(caret).min(uptime_due(now))
+        // The ages of what came in while away ("now", "1 min").
+        let away = self
+            .lock_screen_notifications()
+            .1
+            .iter()
+            .fold(Due::Never, |due, (notification, _)| due.min(crate::ui::ago_due(notification.created, now)));
+        Due::every(moving).min(clock).min(caret).min(uptime_due(now)).min(away)
     }
 
     fn greeter_scene(&self) -> Scene {
@@ -1763,6 +1771,20 @@ fn format_tm(format: &str, datetime: &libc::tm) -> String {
     String::from_utf8_lossy(&buffer[..written.min(buffer.len())]).into_owned()
 }
 
+/// Whether a clock in strftime's `format` shows seconds, with any flag or
+/// modifier (`%S`, `%-S`, `%OS`, `%T`, `%c`...): asked of strftime itself, by
+/// formatting two times a second apart.
+fn shows_seconds(format: &str) -> bool {
+    // SAFETY: libc::tm is plain data, and all zeroes is a valid value.
+    #[allow(unsafe_code, reason = "a zeroed libc::tm to format")]
+    let mut datetime: libc::tm = unsafe { std::mem::zeroed() };
+    (datetime.tm_year, datetime.tm_mday, datetime.tm_hour, datetime.tm_min) = (126, 1, 12, 30);
+    datetime.tm_sec = 10;
+    let before = format_tm(format, &datetime);
+    datetime.tm_sec = 11;
+    before != format_tm(format, &datetime)
+}
+
 /// When someone last logged in, `timestamp` seconds since 1970, said the way the
 /// rest of the sentence "Last login ..." needs: "today at 09:12",
 /// "yesterday at 18:02", "3 days ago", "last week" or "on 12 October".
@@ -1915,6 +1937,16 @@ mod tests {
         let mut datetime: libc::tm = unsafe { std::mem::zeroed() };
         (datetime.tm_year, datetime.tm_mon, datetime.tm_mday, datetime.tm_wday) = (year - 1900, month, mday, wday);
         datetime
+    }
+
+    #[test]
+    fn a_clock_shows_seconds_with_any_flag() {
+        for format in ["%H:%M:%S", "%H:%M:%OS", "%H:%M:%-S", "%T", "%r", "%_S"] {
+            assert!(shows_seconds(format), "{format}");
+        }
+        for format in ["%H:%M", "%-I:%M %p", "%R", "100%%S"] {
+            assert!(!shows_seconds(format), "{format}");
+        }
     }
 
     /// The filled rectangles of an SVG made of plain `<rect>`s, scaled by

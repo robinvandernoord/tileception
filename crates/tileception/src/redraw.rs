@@ -197,7 +197,8 @@ impl Tileception {
         if let Some(greeter) = self.greeter.as_deref()
             && self.is_locked()
         {
-            return self.greeter_due(greeter, now);
+            // The volume and brightness card and shake-to-find show on it too.
+            return self.greeter_due(greeter, now).min(self.osd_due(now)).min(self.shake_due(now));
         }
         Due::every(self.fade_in != crate::render::FadeIn::Off)
             .min(self.osd_due(now))
@@ -218,7 +219,9 @@ impl Tileception {
     /// minimized windows, its wallpaper, its view and the notification cards
     /// it shows.
     fn screen_due(&mut self, now: Instant) -> Due {
-        let moving = self.world.is_animating(self.now());
+        // A gesture holding the view partway asks for a frame as the fingers
+        // move; while they rest nothing changes.
+        let moving = self.world.moves_by_itself(self.now());
         Due::every(moving)
             .min(self.bar_due(now))
             .min(self.strip_due(now))
