@@ -534,16 +534,23 @@ impl Tileception {
     }
 
     fn listen(display: Display<Tileception>, event_loop: &mut EventLoop<'static, Tileception>) -> OsString {
-        let socket = ListeningSocketSource::new_auto().expect("a free wayland socket name");
-        let name = socket.socket_name().to_os_string();
         let handle = event_loop.handle();
-        handle
-            .insert_source(socket, |stream, _, state| {
-                if let Err(err) = state.display_handle.insert_client(stream, Arc::new(ClientState::default())) {
-                    tracing::warn!("rejected client: {err}");
-                }
-            })
-            .expect("socket source");
+        // Tests connect their programs directly, so they need no socket and
+        // no XDG_RUNTIME_DIR to put it in.
+        let name = if cfg!(test) {
+            OsString::from("wayland-test")
+        } else {
+            let socket = ListeningSocketSource::new_auto().expect("a free wayland socket name");
+            let name = socket.socket_name().to_os_string();
+            handle
+                .insert_source(socket, |stream, _, state| {
+                    if let Err(err) = state.display_handle.insert_client(stream, Arc::new(ClientState::default())) {
+                        tracing::warn!("rejected client: {err}");
+                    }
+                })
+                .expect("socket source");
+            name
+        };
         handle
             .insert_source(Generic::new(display, Interest::READ, Mode::Level), |_, display, state| {
                 #[allow(

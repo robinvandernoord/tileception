@@ -233,13 +233,7 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(windows: usize) -> Option<Self> {
-        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
-            // CI provides one, so a pass there means the test ran.
-            assert!(std::env::var_os("CI").is_none(), "the compositor needs XDG_RUNTIME_DIR for its socket");
-            eprintln!("skipped: the compositor needs XDG_RUNTIME_DIR for its socket");
-            return None;
-        }
+    fn new(windows: usize) -> Self {
         let mut event_loop = EventLoop::try_new().expect("event loop");
         let display = Display::new().expect("display");
         let config = crate::config::Config::parse(crate::config::DEFAULT).expect("default config");
@@ -272,7 +266,7 @@ impl Desktop {
                 && desktop.state.windows.len() == windows
                 && (windows > 1 || desktop.state.surface_under(centre).is_some())
         });
-        Some(desktop)
+        desktop
     }
 
     fn centre(&self) -> Point<f64, Logical> {
@@ -354,7 +348,7 @@ fn scrolled(log: &[String]) -> f64 {
 
 #[test]
 fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
-    let Some(mut desktop) = Desktop::new(1) else { return };
+    let mut desktop = Desktop::new(1);
     desktop.take();
 
     // Two fingers pan down, in frames of both fingers, as a touchscreen sends.
@@ -526,7 +520,7 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
 
 #[test]
 fn two_fingers_on_different_windows_stay_touch() {
-    let Some(mut desktop) = Desktop::new(2) else { return };
+    let mut desktop = Desktop::new(2);
     let (left, right) = ((-200.0, 0.0), (200.0, 0.0));
     let window = |desktop: &Desktop, offset| {
         let (surface, _) = desktop.state.surface_under(desktop.point_at(offset))?;
