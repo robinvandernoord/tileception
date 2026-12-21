@@ -535,8 +535,8 @@ impl Tileception {
 
     fn listen(display: Display<Tileception>, event_loop: &mut EventLoop<'static, Tileception>) -> OsString {
         let handle = event_loop.handle();
-        // Tests connect their programs directly, so they need no socket and
-        // no XDG_RUNTIME_DIR to put it in.
+        // Tests connect clients directly, so they need neither a listening socket nor
+        // `XDG_RUNTIME_DIR`.
         let name = if cfg!(test) {
             OsString::from("wayland-test")
         } else {

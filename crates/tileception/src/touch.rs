@@ -9,17 +9,16 @@
 //! program they started on), and in Overview a two-finger pinch, which zooms
 //! into the tile under it or leaves Overview.
 //!
-//! Two fingers that land together on a program and pan, moving the same way
-//! without spreading or closing, become scrolling there (`AxisSource::Finger`,
-//! as from a touchpad), with the content following the fingers. Many programs
-//! take wl_touch without handling it, such as VTE terminals, whose toolkit
-//! turns the first finger into a mouse button, so a drag selects instead of
-//! scrolling. Both fingers go to the program first, so a pinch or a rotation
-//! stays its own; only once the pan is clear does Tileception take the
-//! program's touch back (lifting the first finger, cancelling the other) and
-//! scroll instead. One finger is never taken. Another machine's window gets
-//! the first finger as the mouse, since its touch stays here, and two fingers
-//! panning over it scroll it too.
+//! A two-finger pan sends touchpad-style scroll events (`AxisSource::Finger`). Both
+//! fingers land together and move in the same direction at roughly the same distance
+//! apart. Content follows the fingers. Many programs, including VTE terminals, receive
+//! `wl_touch` events without handling them. Their toolkit turns the first touch into a
+//! mouse press, so dragging selects text. Tileception sends both touches to the program
+//! first, leaving pinches and rotations with the program. Once it detects a pan,
+//! Tileception sends a lift for the first finger, cancels the second touch, and starts
+//! scrolling. Single-finger input keeps its original handling. Touch events stay on the
+//! local machine for remote windows. The first finger acts as the mouse, and a
+//! two-finger pan scrolls the remote window.
 
 use std::collections::HashMap;
 
@@ -51,18 +50,16 @@ const PINCH_IN: f64 = 0.7;
 const PINCH_OUT: f64 = 1.4;
 /// Fingers landing within this many milliseconds of the first form one gesture.
 const TOGETHER_MS: u32 = 400;
-/// How far the first finger may have moved when the second lands for the two
-/// to be watched for a pan.
+/// Movement limit for the first finger when the second lands and pan tracking begins.
 const PAN_STILL: f64 = 8.0;
-/// How far both fingers travel before a two-finger pan counts.
+/// Minimum travel per finger to recognize a two-finger pan.
 const PAN_TRAVEL: f64 = 10.0;
-/// How much their distance may change in a pan, as a fraction.
+/// Maximum fractional change in distance between the fingers during a pan.
 const PAN_SPREAD: f64 = 0.15;
-/// How alike their directions must be in a pan: the cosine of the angle
-/// between them.
+/// Minimum cosine of the angle between the two fingers' directions during a pan.
 const PAN_ALIGN: f64 = 0.7;
-/// How long two fingers may look like something other than a pan, in
-/// milliseconds, before it is settled when one of them has not moved since.
+/// Milliseconds to wait before ruling out a pan if one finger has stayed still since
+/// the first frame classified as another gesture.
 const DOUBT_MS: u32 = 100;
 
 /// Explicit device-name to connector mapping; no display matching heuristics.
@@ -89,9 +86,10 @@ pub struct Touch {
     fingers: HashMap<TouchSlot, Finger>,
     /// When the first finger of this touch went down.
     first_down: u32,
-    /// The time of the latest finger event, for what a frame sends.
+    /// Timestamp of the latest finger event, used for events sent during frame
+    /// processing.
     time: u32,
-    /// Two fingers on a program, watched for a pan.
+    /// The pair of fingers being tracked for a pan over a program.
     watch: Option<Watch>,
 }
 
@@ -99,31 +97,29 @@ pub struct Touch {
 #[derive(Debug, Clone, Copy)]
 struct Watch {
     slots: [TouchSlot; 2],
-    /// Where each was when the second one landed.
+    /// Both finger positions when the second finger landed.
     start: [Point<f64, Logical>; 2],
-    /// Their middle at the last frame, from where a scroll they turn out to
-    /// be starts.
+    /// Midpoint in the previous frame, used to calculate the first scroll delta.
     centre: Point<f64, Logical>,
-    /// The fingers last looked like something else. Some screens, such as a
-    /// handoff browser screen, send each finger in a frame of its own, so a
-    /// pan may look like a pinch until the other finger catches up.
+    /// Tracks motion since the fingers first appeared to form another gesture. Some
+    /// screens, such as a handoff browser screen, send each finger in a separate frame.
+    /// A pan can look like a pinch until the second update arrives.
     doubt: Option<Doubt>,
 }
 
-/// Since when two watched fingers look like something other than a pan, and
-/// which of them moved since.
+/// Timestamp of the first frame classified as a different gesture and flags for each
+/// finger's movement since then.
 #[derive(Debug, Clone, Copy)]
 struct Doubt {
     since: u32,
     moved: [bool; 2],
 }
 
-/// What a finger landing somewhere touches, so two fingers on different
-/// windows are not taken for one pan.
+/// Touch target used to keep fingers on different windows from forming one pan.
 #[derive(Debug, Clone, PartialEq)]
 enum Touched {
     Window(WindowId),
-    /// A surface of no window, such as a panel.
+    /// A surface outside any window, such as a panel.
     Surface(WlSurface),
 }
 
@@ -143,29 +139,30 @@ enum Mode {
     Edge(TouchSlot, Edge),
     /// Several fingers that Tileception took for a gesture.
     Gesture { count: usize, centre: Point<f64, Logical>, spread: f64 },
-    /// Two fingers panning over a program, which scrolls; the middle of the
-    /// fingers was last at `centre`. Fingers that join later play no part.
-    /// The pointer stays at `anchor`, where the scroll started, so every
-    /// scroll and the stop reach the same window.
+    /// Active two-finger scroll. The previous midpoint is `centre`, and only the
+    /// original two fingers control scrolling. Scroll events go to the window at
+    /// `anchor`, the pointer position at the start of the scroll. The stop event goes
+    /// to that window too.
     Scroll { slots: [TouchSlot; 2], centre: Point<f64, Logical>, anchor: Point<f64, Logical> },
     /// A gesture ran; ignore the fingers until all are lifted.
     Done,
 }
 
-/// What two fingers on a program are doing, so far.
+/// Current classification of a two-finger gesture over a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TwoFingers {
-    /// Not far enough yet to tell.
+    /// Too little movement to classify the gesture.
     Unsure,
-    /// Both move the same way, keeping their distance: a scroll.
+    /// Scroll. Both fingers move in the same direction and stay roughly the same
+    /// distance apart.
     Pan,
-    /// Anything else, such as a pinch, a rotation or one finger staying
-    /// still: the program's own.
+    /// Keep sending touch to the program for other gestures, such as pinches,
+    /// rotations, or motion with only one finger.
     Other,
 }
 
-/// Tells a two-finger pan from a pinch or a rotation, from where the fingers
-/// were when the second landed and where they are now.
+/// Classifies a two-finger gesture by comparing the current positions with the
+/// positions when the second finger landed.
 fn pan(start: [Point<f64, Logical>; 2], now: [Point<f64, Logical>; 2]) -> TwoFingers {
     let distance =
         |first: Point<f64, Logical>, second: Point<f64, Logical>| (first.x - second.x).hypot(first.y - second.y);
@@ -180,7 +177,8 @@ fn pan(start: [Point<f64, Logical>; 2], now: [Point<f64, Logical>; 2]) -> TwoFin
         let alike = (first.x * second.x + first.y * second.y) / (first_travel * second_travel);
         return if alike >= PAN_ALIGN { TwoFingers::Pan } else { TwoFingers::Other };
     }
-    // One finger went on while the other stayed.
+    // One finger can travel far enough to rule out a pan before the other reaches the
+    // minimum.
     if first_travel.max(second_travel) >= 2.0 * PAN_TRAVEL { TwoFingers::Other } else { TwoFingers::Unsure }
 }
 
@@ -267,8 +265,7 @@ impl Tileception {
         };
         let mut mode = mode;
         if let Mode::Edge(first, _) = mode {
-            // A second finger: not an edge swipe after all, but it may still
-            // be a pan.
+            // A second finger rules out an edge swipe and may start a pan.
             self.touch_unedge(first, time);
             let Some(now) = self.touch.mode else { return };
             mode = now;
@@ -293,8 +290,8 @@ impl Tileception {
                 self.cancel_touch_press(time);
                 self.touch_take(count);
             }
-            // Another machine's window takes the first finger as the mouse;
-            // two fingers may still pan it.
+            // Use the first finger as the mouse for a remote window. A two-finger pan
+            // can still scroll it.
             Mode::Pointer(_) if together && count == 2 && !self.is_locked() && self.pointer_on_remote() => {
                 self.touch_watch_start(slot, pos);
             }
@@ -303,8 +300,8 @@ impl Tileception {
         }
     }
 
-    /// Watches a second finger and the first for a pan, if the first was
-    /// still waiting and both are on the same window.
+    /// Starts tracking a possible pan when the first finger has barely moved and both
+    /// fingers touch the same window.
     fn touch_watch_start(&mut self, slot: TouchSlot, pos: Point<f64, Logical>) {
         let first = self.touch.fingers.iter().find(|(other, _)| **other != slot).map(|(slot, first)| (*slot, *first));
         let Some((first_slot, first)) = first else { return };
@@ -319,8 +316,8 @@ impl Tileception {
         self.touch.watch = Some(Watch { slots: [first_slot, slot], start: [first.now, pos], centre, doubt: None });
     }
 
-    /// The window a finger here touches: a program's, or another machine's
-    /// when the finger is the mouse for it.
+    /// Returns the local touch target at the point, or the remote window there when
+    /// touch acts as the mouse.
     fn touched(&self, pos: Point<f64, Logical>) -> Option<Touched> {
         if matches!(self.touch.mode, Some(Mode::Pointer(_))) {
             return self.remote_under(pos).map(Touched::Window);
@@ -516,8 +513,8 @@ impl Tileception {
             // A finger lifted before the gesture counted: the rest would
             // move its middle, so it ends here.
             Some(Mode::Gesture { .. }) => self.touch.mode = Some(Mode::Done),
-            // The scroll ends with the first of its fingers lifted, and the
-            // program goes on with its own kinetic scrolling.
+            // Stop scrolling when either pan finger lifts so the program can continue
+            // with kinetic scrolling.
             Some(Mode::Scroll { slots, .. }) if slots.contains(&slot) => {
                 self.touch_scroll_stop(time);
                 self.touch.mode = Some(Mode::Done);
@@ -545,15 +542,15 @@ impl Tileception {
     pub(crate) fn touch_frame(&mut self) {
         match self.touch.mode {
             Some(Mode::Client) => {
-                // Decided before the frame: smithay cancels only fingers
-                // with events not yet framed.
+                // Check for a pan before sending the frame. Smithay only cancels
+                // touches with unframed events.
                 self.touch_watch();
                 if self.touch.mode == Some(Mode::Client) {
                     let touch = self.seat.get_touch().expect("seat has touch");
                     touch.frame(self);
                 }
             }
-            // A finger that is the mouse for another machine's window.
+            // This finger acts as the mouse for a remote window.
             Some(Mode::Pointer(_)) => self.touch_watch(),
             Some(Mode::Scroll { slots, centre, anchor }) => {
                 let now = self.touch_centre(slots);
@@ -566,13 +563,13 @@ impl Tileception {
         }
     }
 
-    /// The middle of two fingers.
+    /// Returns the current midpoint of the two fingers.
     fn touch_centre(&self, slots: [TouchSlot; 2]) -> Point<f64, Logical> {
         shape(slots.iter().filter_map(|slot| self.touch.fingers.get(slot)).map(|finger| &finger.now)).0
     }
 
-    /// Takes two fingers that pan over a program for scrolling, once a frame
-    /// shows they do.
+    /// Switches a program's touch input to scrolling when a frame confirms a two-finger
+    /// pan.
     fn touch_watch(&mut self) {
         let Some(watch) = self.touch.watch else { return };
         let [first, second] = watch.slots;
@@ -586,8 +583,8 @@ impl Tileception {
         let centre = self.touch_centre(watch.slots);
         match pan(watch.start, [first_now.now, second_now.now]) {
             TwoFingers::Unsure => self.touch.watch = Some(Watch { centre, doubt: None, ..watch }),
-            // Settled once both fingers moved since it began to look so, or
-            // after a while if one of them stays.
+            // Rule out a pan once both fingers have moved since the first frame
+            // classified as another gesture, or after a timeout if one stays still.
             TwoFingers::Other
                 if watch
                     .doubt
@@ -601,22 +598,23 @@ impl Tileception {
             }
             TwoFingers::Pan if matches!(self.touch.mode, Some(Mode::Pointer(_))) => {
                 self.touch.watch = None;
-                // The mouse button lets go, as the first finger's touch is
-                // lifted below.
+                // Release the emulated mouse button. For local touch, the branch below
+                // sends a lift for the first finger.
                 self.on_button(BTN_LEFT, ButtonState::Released, time);
                 self.touch_scroll_start(watch);
             }
             TwoFingers::Pan => {
                 self.touch.watch = None;
                 let touch = self.seat.get_touch().expect("seat has touch");
-                // GTK makes the first finger a mouse button, and GTK3 and GTK4
-                // VTE keep it pressed through a cancel and go on selecting
-                // with the pointer, so that finger is lifted instead.
+                // GTK turns the first touch into a mouse press. VTE on GTK3 and GTK4
+                // keeps that button pressed after a cancel and continues selecting with
+                // the pointer. Send a lift for the first finger to release the button.
                 touch.motion(self, None, &MotionEvent { slot: first, location: first_now.now, time });
                 touch.up(self, &UpEvent { slot: first, serial: SERIAL_COUNTER.next_serial(), time });
                 touch.frame(self);
-                // Smithay cancels only fingers with an event since the last
-                // frame, so the other gets one where it is.
+                // Send a motion at the second finger's current position so Smithay
+                // includes it in the cancel. Smithay cancels only touches with an event
+                // since the last frame.
                 touch.motion(self, None, &MotionEvent { slot: second, location: second_now.now, time });
                 touch.cancel(self);
                 self.touch_scroll_start(watch);
@@ -624,12 +622,12 @@ impl Tileception {
         }
     }
 
-    /// Scrolls with two watched fingers from here on, under their middle,
-    /// starting with how far they moved in this frame.
+    /// Starts scrolling at the midpoint of the two tracked fingers and applies their
+    /// movement from the current frame.
     fn touch_scroll_start(&mut self, watch: Watch) {
         let centre = self.touch_centre(watch.slots);
         self.touch.mode = Some(Mode::Scroll { slots: watch.slots, centre, anchor: centre });
-        // The scrolling goes to what is under the fingers.
+        // Move the pointer to the midpoint to target the surface under the fingers.
         self.on_motion(centre, self.touch.time);
         if centre != watch.centre {
             self.touch_scroll_by(centre - watch.centre);
@@ -643,9 +641,9 @@ impl Tileception {
         self.touch_scroll(moved(delta.x), moved(delta.y));
     }
 
-    /// Scrolls what is under the fingers, as a touchpad would.
+    /// Sends touchpad-style scrolling to the target under the fingers.
     fn touch_scroll(&mut self, horizontal: Option<f64>, vertical: Option<f64>) {
-        // The mouse may have moved meanwhile; the scroll stays where it began.
+        // Restore the pointer to the start of the scroll if the mouse moved.
         if let Some(Mode::Scroll { anchor, .. }) = self.touch.mode
             && self.pointer != anchor
         {
@@ -664,7 +662,7 @@ impl Tileception {
         }
     }
 
-    /// Ends a scroll, so the program may scroll on by itself.
+    /// Sends a scroll stop so the program can continue with kinetic scrolling.
     fn touch_scroll_stop(&mut self, time: u32) {
         self.touch.time = time;
         self.touch_scroll(Some(0.0), Some(0.0));
@@ -800,9 +798,9 @@ mod tests {
         // Spreading and closing.
         assert_eq!(pan(start, points((80.0, 100.0), (220.0, 100.0))), TwoFingers::Other);
         assert_eq!(pan(start, points((112.0, 100.0), (188.0, 100.0))), TwoFingers::Other);
-        // Turning around their middle.
+        // Rotation around the midpoint.
         assert_eq!(pan(start, points((100.0, 115.0), (200.0, 85.0))), TwoFingers::Other);
-        // One finger still while the other turns around it.
+        // Rotation around a stationary finger.
         assert_eq!(pan(start, points((100.0, 100.0), (198.0, 122.0))), TwoFingers::Other);
     }
 

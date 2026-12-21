@@ -1,5 +1,5 @@
-//! The two-finger pan as a program sees it: a real Wayland client in a
-//! window, which records the touch and pointer events it gets.
+//! Records incoming touch and pointer events in a real Wayland client window during a
+//! two-finger pan.
 
 use std::{
     fs::File,
@@ -30,7 +30,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 use crate::Tileception;
 
-/// What the program got, one line per event.
+/// Client event log, one line per event.
 type Log = Arc<Mutex<Vec<String>>>;
 
 struct Program {
@@ -200,7 +200,7 @@ delegate_noop!(Program: ignore wl_shm::WlShm);
 delegate_noop!(Program: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Program: ignore wl_buffer::WlBuffer);
 
-/// Runs a program with `count` windows until the compositor goes away.
+/// Runs a client with `count` windows until the compositor disconnects.
 fn run_program(stream: UnixStream, count: usize, log: Log, mapped: Arc<AtomicUsize>) {
     let connection = Connection::from_socket(stream).expect("connection");
     let (globals, mut queue) = registry_queue_init::<Program>(&connection).expect("registry");
@@ -224,7 +224,7 @@ fn run_program(stream: UnixStream, count: usize, log: Log, mapped: Arc<AtomicUsi
     while queue.blocking_dispatch(&mut program).is_ok() {}
 }
 
-/// A compositor with one screen and the program's windows on it.
+/// A compositor with one output displaying the client's windows.
 struct Desktop {
     event_loop: EventLoop<'static, Tileception>,
     state: Tileception,
@@ -278,14 +278,17 @@ impl Desktop {
     fn until(&mut self, done: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done(self) {
-            assert!(Instant::now() < deadline, "timed out; the program got {:?}", self.log.lock().expect("log"));
+            assert!(
+                Instant::now() < deadline,
+                "Timed out waiting for the test condition. Client events: {:?}",
+                self.log.lock().expect("log")
+            );
             self.event_loop.dispatch(Some(Duration::from_millis(5)), &mut self.state).expect("dispatch");
             let _ = self.state.display_handle.flush_clients();
         }
     }
 
-    /// Lets the program read everything sent so far and returns it,
-    /// starting afresh.
+    /// Dispatches pending events, then returns and clears the client's event log.
     fn take(&mut self) -> Vec<String> {
         let _ = self.state.display_handle.flush_clients();
         let deadline = Instant::now() + Duration::from_millis(300);
@@ -324,7 +327,7 @@ impl Desktop {
         self.state.touch_frame();
     }
 
-    /// Lets the next touch count as new.
+    /// Advances the clock so the next touch starts a new gesture.
     fn pause(&mut self) {
         self.time += 2000;
     }
@@ -338,7 +341,7 @@ fn position(log: &[String], line: &str) -> usize {
     log.iter().position(|candidate| candidate == line).unwrap_or_else(|| panic!("no {line:?} in {log:?}"))
 }
 
-/// The vertical scrolling the program got, apart from stops.
+/// Sums the client's vertical scroll deltas, excluding stop events.
 fn scrolled(log: &[String]) -> f64 {
     log.iter()
         .filter_map(|line| line.strip_prefix("axis VerticalScroll "))
@@ -351,7 +354,7 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
     let mut desktop = Desktop::new(1);
     desktop.take();
 
-    // Two fingers pan down, in frames of both fingers, as a touchscreen sends.
+    // Pan down with both fingers updating in each touchscreen frame.
     desktop.down(0, (-50.0, 0.0));
     desktop.down(1, (50.0, 0.0));
     desktop.frame();
@@ -371,21 +374,22 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
     // Both fingers reach the program as touch first.
     assert_eq!(count(&before_lift, "touch down 0"), 1, "{before_lift:?}");
     assert_eq!(count(&before_lift, "touch down 1"), 1, "{before_lift:?}");
-    // Then the first finger is lifted, the other cancelled, and the rest scrolls.
+    // Then the client gets a lift for the first finger, a cancel for the second, and
+    // scroll events.
     let lifted = position(&before_lift, "touch up 0");
     let cancel = position(&before_lift, "touch cancel");
     let finger = position(&before_lift, "axis source Finger");
     assert!(position(&before_lift, "touch down 1") < lifted && lifted < cancel && cancel < finger, "{before_lift:?}");
     assert!(!before_lift.iter().any(|line| line.starts_with("pointer button")), "{before_lift:?}");
-    // The content follows the fingers: down on the screen scrolls up.
+    // A downward pan scrolls up so the content follows the fingers.
     assert!(scrolled(&before_lift) < -10.0, "{before_lift:?}");
     assert!(!before_lift.iter().any(|line| line.starts_with("axis stop")), "{before_lift:?}");
     // Lifting stops the scroll, and no more touch arrives.
     assert!(lift.iter().any(|line| line == "axis stop VerticalScroll"), "{lift:?}");
     assert!(!lift.iter().any(|line| line.starts_with("touch")), "{lift:?}");
 
-    // A screen that sends each finger in a frame of its own, as a handoff
-    // browser screen does, still pans.
+    // A pan still scrolls when each finger arrives in a separate frame, as on a handoff
+    // browser screen.
     desktop.pause();
     desktop.down(0, (-50.0, 0.0));
     desktop.frame();
@@ -406,8 +410,7 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
     assert_eq!(count(&alternating, "touch cancel"), 1, "{alternating:?}");
     assert!(alternating.iter().any(|line| line == "axis stop HorizontalScroll"), "{alternating:?}");
 
-    // On such a screen one finger may send two frames before the other
-    // catches up; that is still a pan.
+    // A pan still scrolls if one finger updates in two frames before the other updates.
     desktop.pause();
     desktop.down(0, (-50.0, 0.0));
     desktop.frame();
@@ -426,8 +429,8 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
     let uneven = desktop.take();
     assert_eq!(count(&uneven, "touch cancel"), 1, "{uneven:?}");
 
-    // A pan recognised in one frame and lifted right away still scrolls as
-    // far as the fingers went.
+    // Scroll by the full finger travel even if both fingers lift immediately after pan
+    // detection.
     desktop.pause();
     desktop.down(0, (-50.0, 0.0));
     desktop.down(1, (50.0, 0.0));
@@ -443,8 +446,7 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
     assert!((scrolled(&quick) + 24.0).abs() < 0.01, "{quick:?}");
     assert!(quick.iter().any(|line| line == "axis stop VerticalScroll"), "{quick:?}");
 
-    // A finger that joins late plays no part: it moves nothing, and lifting
-    // it does not stop the scroll.
+    // A late third finger neither moves nor stops the scroll.
     desktop.pause();
     desktop.down(0, (-50.0, 0.0));
     desktop.down(1, (50.0, 0.0));
@@ -473,7 +475,7 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
     let lift = desktop.take();
     assert!(lift.iter().any(|line| line == "axis stop VerticalScroll"), "{lift:?}");
 
-    // A pinch stays the program's touch, from start to end.
+    // The client receives touch events throughout a pinch.
     desktop.pause();
     desktop.down(0, (-50.0, 0.0));
     desktop.down(1, (50.0, 0.0));
@@ -493,8 +495,8 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
     assert_eq!(count(&pinch, "touch up 1"), 1, "{pinch:?}");
     assert!(!pinch.iter().any(|line| line.starts_with("axis")), "{pinch:?}");
 
-    // A pan that starts on the screen edge, over a fullscreen window, is not
-    // an edge swipe but still a pan.
+    // A pan starting at the screen edge of a fullscreen window scrolls the window
+    // without triggering an edge swipe.
     let fullscreen = crate::commands::parse("fullscreen").expect("command");
     desktop.state.execute(fullscreen).expect("fullscreen");
     let edge = desktop.centre().x - 4.0;

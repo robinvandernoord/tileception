@@ -1497,7 +1497,7 @@ impl Tileception {
         true
     }
 
-    /// Whether the pointer is over another machine's window.
+    /// Returns whether the pointer is over another machine's window.
     pub(crate) fn pointer_on_remote(&self) -> bool {
         self.handoff.windows.hovered.is_some()
     }

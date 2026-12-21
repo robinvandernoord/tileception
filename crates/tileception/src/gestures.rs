@@ -185,8 +185,9 @@ pub fn parse_key(name: &str) -> Option<Result<u32, String>> {
     parse_gesture(name, false).map(|gesture| gesture.map(GestureKey::key))
 }
 
-/// As `parse_key`, also allowing two-finger touch pinches and swipes, which
-/// Tileception only takes in Overview or as scrolling: for scripted tests.
+/// Parses the same gestures as `parse_key` and also accepts two-finger touch pinches
+/// and swipes for scripted tests. Tileception handles those two-finger gestures only in
+/// Overview or for scrolling.
 pub fn parse_gesture(name: &str, test: bool) -> Option<Result<GestureKey, String>> {
     let lower = name.to_ascii_lowercase();
     let (touch, lower) = match lower.strip_prefix("touch") {
