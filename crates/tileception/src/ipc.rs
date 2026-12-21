@@ -2,15 +2,17 @@
 //! links. `tileception msg <command>` sends one command and prints the reply.
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
+    rc::Rc,
     time::Duration,
 };
 
 use smithay::reexports::calloop::{
-    EventLoop, Interest, Mode, PostAction,
+    EventLoop, Interest, Mode, PostAction, RegistrationToken,
     generic::Generic,
     timer::{TimeoutAction, Timer},
 };
@@ -31,7 +33,7 @@ pub fn listen(event_loop: &mut EventLoop<'static, Tileception>, path: &PathBuf) 
         .handle()
         .insert_source(Generic::new(listener, Interest::READ, Mode::Level), |_, listener, state| {
             while let Ok((stream, _)) = listener.accept() {
-                if let Err(err) = serve(state, stream) {
+                if let Err(err) = accept(state, stream) {
                     tracing::warn!("ipc: {err}");
                 }
             }
@@ -105,12 +107,95 @@ impl Tileception {
     }
 }
 
-fn serve(state: &mut Tileception, stream: UnixStream) -> std::io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+/// How long a client may take to send its command.
+const REQUEST_WAIT: Duration = Duration::from_millis(500);
+/// Long enough for the screens and windows `pick-source` lists.
+const REQUEST_LIMIT: usize = 64 * 1024;
+
+/// A connection whose command has not fully arrived.
+struct Incoming {
+    stream: UnixStream,
+    bytes: Vec<u8>,
+    /// The source that reads it, removed when [`REQUEST_WAIT`] is over.
+    source: Option<RegistrationToken>,
+    /// The timer for [`REQUEST_WAIT`], removed once the command is read.
+    timer: Option<RegistrationToken>,
+}
+
+/// Reads a new connection's command as it arrives, without waiting for it:
+/// a client that connects and is then slow to write (a busy computer
+/// scheduling it late) must not hold up the compositor.
+fn accept(state: &mut Tileception, stream: UnixStream) -> std::io::Result<()> {
+    stream.set_nonblocking(true)?;
+    let watched = stream.try_clone()?;
+    let incoming = Rc::new(RefCell::new(Some(Incoming { stream, bytes: Vec::new(), source: None, timer: None })));
+    let reading = Rc::clone(&incoming);
+    let source = state
+        .loop_handle
+        .insert_source(Generic::new(watched, Interest::READ, Mode::Level), move |_, _, state| {
+            let mut slot = reading.borrow_mut();
+            let Some(pending) = slot.as_mut() else { return Ok(PostAction::Remove) };
+            match read_request(&pending.stream, &mut pending.bytes) {
+                Ok(false) => return Ok(PostAction::Continue),
+                Ok(true) => {}
+                Err(err) => tracing::warn!("ipc: {err}"),
+            }
+            let Some(Incoming { stream, bytes, timer, .. }) = slot.take() else { return Ok(PostAction::Remove) };
+            drop(slot);
+            if let Some(timer) = timer {
+                state.loop_handle.remove(timer);
+            }
+            if let Err(err) = request_line(&bytes).and_then(|line| serve(state, stream, &line)) {
+                tracing::warn!("ipc: {err}");
+            }
+            Ok(PostAction::Remove)
+        })
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    let expiring = Rc::clone(&incoming);
+    let timer = state.loop_handle.insert_source(Timer::from_duration(REQUEST_WAIT), move |_, _, state| {
+        if let Some(Incoming { source: Some(source), .. }) = expiring.borrow_mut().take() {
+            state.loop_handle.remove(source);
+            tracing::warn!("ipc: no whole command within {} ms", REQUEST_WAIT.as_millis());
+        }
+        TimeoutAction::Drop
+    });
+    if let Some(pending) = incoming.borrow_mut().as_mut() {
+        pending.source = Some(source);
+        pending.timer = timer.ok();
+    }
+    Ok(())
+}
+
+/// Reads what has arrived of a command; `true` once it is whole: a line,
+/// [`REQUEST_LIMIT`] bytes, or everything up to the end of the stream.
+fn read_request(mut stream: &UnixStream, bytes: &mut Vec<u8>) -> std::io::Result<bool> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(true),
+            Ok(read) => {
+                bytes.extend_from_slice(&chunk[..read]);
+                if chunk[..read].contains(&b'\n') || bytes.len() >= REQUEST_LIMIT {
+                    return Ok(true);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// The command in what a client sent: its first line, at most
+/// [`REQUEST_LIMIT`] bytes.
+fn request_line(bytes: &[u8]) -> std::io::Result<String> {
     let mut line = String::new();
-    // Long enough for the screens and windows `pick-source` lists.
-    BufReader::new(&stream).take(64 * 1024).read_line(&mut line)?;
+    BufReader::new(bytes).take(REQUEST_LIMIT as u64).read_line(&mut line)?;
+    Ok(line)
+}
+
+fn serve(state: &mut Tileception, stream: UnixStream, line: &str) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
     state.ipc.deferred = None;
     let reply = match handle(state, line.trim()) {
         Ok(text) => text,
@@ -300,6 +385,33 @@ pub fn request(args: &[String]) -> std::io::Result<String> {
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_is_read_as_it_arrives() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut bytes = Vec::new();
+        // Nothing sent yet: not whole, and reading does not wait.
+        assert!(!read_request(&server, &mut bytes).unwrap());
+        client.write_all(b"focus ").unwrap();
+        assert!(!read_request(&server, &mut bytes).unwrap());
+        client.write_all(b"left\nignored").unwrap();
+        assert!(read_request(&server, &mut bytes).unwrap());
+        assert_eq!(request_line(&bytes).unwrap(), "focus left\n");
+    }
+
+    #[test]
+    fn a_command_ends_with_the_stream_or_the_limit() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client.write_all(b"tree").unwrap();
+        drop(client);
+        let mut bytes = Vec::new();
+        assert!(read_request(&server, &mut bytes).unwrap());
+        assert_eq!(request_line(&bytes).unwrap(), "tree");
+        let long = vec![b'x'; REQUEST_LIMIT + 10];
+        assert_eq!(request_line(&long).unwrap().len(), REQUEST_LIMIT);
+    }
 
     #[test]
     fn plugin_add_refuses_arguments_that_would_be_split() {
