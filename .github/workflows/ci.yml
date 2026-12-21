@@ -32,6 +32,7 @@ jobs:
             .
             crates/tileception-apps
             crates/tileception-auth
+            crates/tileception-handoff-web
             crates/tileception-notify
       - name: Configure cargo-plane for local builds
         run: |
@@ -57,6 +58,7 @@ jobs:
             .
             crates/tileception-apps
             crates/tileception-auth
+            crates/tileception-handoff-web
             crates/tileception-notify
       - name: Configure cargo-plane for local builds
         run: |
