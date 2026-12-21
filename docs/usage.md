@@ -1172,6 +1172,14 @@ their touchpad equivalents.
 In the overview, a two-finger pinch out zooms into a tile; pinching in leaves
 the overview. Ordinary touches on application windows are passed to the app.
 
+Two fingers moved together over a window scroll it, with the content following
+the fingers, as on a phone. This works in programs that don't handle touch
+themselves, such as GNOME Terminal, Ptyxis and other VTE terminals, where one
+finger selects text. Pinches and rotations still go to the app, so pinch-zoom
+in a browser or a map works as before. One finger always goes to the app.
+The same applies to a phone or tablet extending the desktop through the web
+page in Direct touch mode.
+
 The [default configuration](../crates/tileception/src/default-config.toml) lists
 all gesture bindings and touchpad options.
 

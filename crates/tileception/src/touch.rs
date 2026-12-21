@@ -8,12 +8,22 @@
 //! land together (`TouchSwipe3Left`, `TouchPinch3In`, taken back from the
 //! program they started on), and in Overview a two-finger pinch, which zooms
 //! into the tile under it or leaves Overview.
+//!
+//! Two fingers that land together on a program and pan, moving the same way
+//! without spreading or closing, become scrolling there (`AxisSource::Finger`,
+//! as from a touchpad), with the content following the fingers. Many programs
+//! take wl_touch without handling it, such as VTE terminals, whose toolkit
+//! turns the first finger into a mouse button, so a drag selects instead of
+//! scrolling. Both fingers go to the program first, so a pinch or a rotation
+//! stays its own; only once the pan is clear does Tileception take the
+//! program's touch back (lifting the first finger, cancelling the other) and
+//! scroll instead. One finger is never taken.
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use smithay::{
-    backend::input::{ButtonState, TouchSlot},
+    backend::input::{AxisSource, ButtonState, TouchSlot},
     input::{
         pointer::ButtonEvent,
         touch::{DownEvent, MotionEvent, UpEvent},
@@ -25,7 +35,7 @@ use smithay::{
 use crate::{
     Tileception,
     gestures::{Edge, GestureKey, Motion},
-    input::BTN_LEFT,
+    input::{AxisInput, BTN_LEFT},
 };
 
 /// How close to a screen edge, in points, a touch must start to be an edge swipe.
@@ -38,6 +48,16 @@ const PINCH_IN: f64 = 0.7;
 const PINCH_OUT: f64 = 1.4;
 /// Fingers landing within this many milliseconds of the first form one gesture.
 const TOGETHER_MS: u32 = 400;
+/// How far the first finger may have moved when the second lands for the two
+/// to be watched for a pan.
+const PAN_STILL: f64 = 8.0;
+/// How far both fingers travel before a two-finger pan counts.
+const PAN_TRAVEL: f64 = 10.0;
+/// How much their distance may change in a pan, as a fraction.
+const PAN_SPREAD: f64 = 0.15;
+/// How alike their directions must be in a pan: the cosine of the angle
+/// between them.
+const PAN_ALIGN: f64 = 0.7;
 
 /// Explicit device-name to connector mapping; no display matching heuristics.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -63,6 +83,11 @@ pub struct Touch {
     fingers: HashMap<TouchSlot, Finger>,
     /// When the first finger of this touch went down.
     first_down: u32,
+    /// The time of the latest finger event, for what a frame sends.
+    time: u32,
+    /// Two fingers on a program, watched for a pan, with where each was when
+    /// the second one landed.
+    watch: Option<[(TouchSlot, Point<f64, Logical>); 2]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -81,8 +106,43 @@ enum Mode {
     Edge(TouchSlot, Edge),
     /// Several fingers that Tileception took for a gesture.
     Gesture { count: usize, centre: Point<f64, Logical>, spread: f64 },
+    /// Two fingers panning over a program, which scrolls; the middle of the
+    /// fingers was last at `centre`.
+    Scroll { centre: Point<f64, Logical> },
     /// A gesture ran; ignore the fingers until all are lifted.
     Done,
+}
+
+/// What two fingers on a program are doing, so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TwoFingers {
+    /// Not far enough yet to tell.
+    Unsure,
+    /// Both move the same way, keeping their distance: a scroll.
+    Pan,
+    /// Anything else, such as a pinch, a rotation or one finger staying
+    /// still: the program's own.
+    Other,
+}
+
+/// Tells a two-finger pan from a pinch or a rotation, from where the fingers
+/// were when the second landed and where they are now.
+fn pan(start: [Point<f64, Logical>; 2], now: [Point<f64, Logical>; 2]) -> TwoFingers {
+    let distance =
+        |first: Point<f64, Logical>, second: Point<f64, Logical>| (first.x - second.x).hypot(first.y - second.y);
+    let apart = distance(start[0], start[1]);
+    if apart > 1.0 && (distance(now[0], now[1]) / apart - 1.0).abs() > PAN_SPREAD {
+        return TwoFingers::Other;
+    }
+    let first = now[0] - start[0];
+    let second = now[1] - start[1];
+    let (first_travel, second_travel) = (first.x.hypot(first.y), second.x.hypot(second.y));
+    if first_travel.min(second_travel) >= PAN_TRAVEL {
+        let alike = (first.x * second.x + first.y * second.y) / (first_travel * second_travel);
+        return if alike >= PAN_ALIGN { TwoFingers::Pan } else { TwoFingers::Other };
+    }
+    // One finger went on while the other stayed.
+    if first_travel.max(second_travel) >= 2.0 * PAN_TRAVEL { TwoFingers::Other } else { TwoFingers::Unsure }
 }
 
 /// The middle of the fingers and their mean distance from it.
@@ -151,6 +211,8 @@ impl Tileception {
 
     pub(crate) fn touch_down(&mut self, slot: TouchSlot, pos: Point<f64, Logical>, time: u32) {
         self.tap_armed = None;
+        self.touch.time = time;
+        self.touch.watch = None;
         self.touch.fingers.insert(slot, Finger { start: pos, now: pos });
         let Some(mode) = self.touch.mode else {
             self.touch.first_down = time;
@@ -175,6 +237,20 @@ impl Tileception {
             Mode::Client if together && count >= 3 && !self.is_locked() => {
                 let touch = self.seat.get_touch().expect("seat has touch");
                 touch.cancel(self);
+                self.touch_take(count);
+            }
+            Mode::Client if together && count == 2 && !self.is_locked() => {
+                self.touch_down_more(slot, pos, time);
+                // Watched for a pan only if the first finger was still waiting.
+                let first = self.touch.fingers.iter().find(|(other, _)| **other != slot);
+                if let Some((first_slot, first)) = first
+                    && (first.now - first.start).x.hypot((first.now - first.start).y) < PAN_STILL
+                {
+                    self.touch.watch = Some([(*first_slot, first.now), (slot, pos)]);
+                }
+            }
+            Mode::Scroll { .. } if together && count >= 3 && !self.is_locked() => {
+                self.touch_scroll_stop(time);
                 self.touch_take(count);
             }
             Mode::Pointer(_) if together && (count >= 3 || self.world.in_overview()) && !self.is_locked() => {
@@ -271,6 +347,7 @@ impl Tileception {
 
     pub(crate) fn touch_motion(&mut self, slot: TouchSlot, pos: Point<f64, Logical>, time: u32) {
         let Some(finger) = self.touch.fingers.get_mut(&slot) else { return };
+        self.touch.time = time;
         finger.now = pos;
         let finger = *finger;
         match self.touch.mode {
@@ -358,8 +435,15 @@ impl Tileception {
             // A finger lifted before the gesture counted: the rest would
             // move its middle, so it ends here.
             Some(Mode::Gesture { .. }) => self.touch.mode = Some(Mode::Done),
+            // The scroll ends with the first finger lifted, and the program
+            // goes on with its own kinetic scrolling.
+            Some(Mode::Scroll { .. }) => {
+                self.touch_scroll_stop(time);
+                self.touch.mode = Some(Mode::Done);
+            }
             _ => self.touch_lift(slot, time),
         }
+        self.touch.watch = None;
         self.touch.fingers.remove(&slot);
         if self.touch.fingers.is_empty() {
             self.touch.mode = None;
@@ -378,10 +462,85 @@ impl Tileception {
     }
 
     pub(crate) fn touch_frame(&mut self) {
-        if self.touch.mode == Some(Mode::Client) {
-            let touch = self.seat.get_touch().expect("seat has touch");
-            touch.frame(self);
+        match self.touch.mode {
+            Some(Mode::Client) => {
+                // Decided before the frame: smithay cancels only fingers
+                // with events not yet framed.
+                self.touch_watch();
+                if self.touch.mode == Some(Mode::Client) {
+                    let touch = self.seat.get_touch().expect("seat has touch");
+                    touch.frame(self);
+                }
+            }
+            Some(Mode::Scroll { centre }) => {
+                let (now, _) = shape(self.touch.fingers.values().map(|finger| &finger.now));
+                if now != centre {
+                    self.touch.mode = Some(Mode::Scroll { centre: now });
+                    // The content follows the fingers.
+                    let delta = now - centre;
+                    // An axis without movement would read as a stop.
+                    let moved = |amount: f64| Some(-amount).filter(|amount| *amount != 0.0);
+                    self.touch_scroll(moved(delta.x), moved(delta.y));
+                }
+            }
+            _ => {}
         }
+    }
+
+    /// Takes two fingers that pan over a program for scrolling, once a frame
+    /// shows they do.
+    fn touch_watch(&mut self) {
+        let Some([(first, first_start), (second, second_start)]) = self.touch.watch else { return };
+        let (Some(first_now), Some(second_now)) =
+            (self.touch.fingers.get(&first).copied(), self.touch.fingers.get(&second).copied())
+        else {
+            self.touch.watch = None;
+            return;
+        };
+        match pan([first_start, second_start], [first_now.now, second_now.now]) {
+            TwoFingers::Unsure => {}
+            TwoFingers::Other => self.touch.watch = None,
+            TwoFingers::Pan => {
+                self.touch.watch = None;
+                let touch = self.seat.get_touch().expect("seat has touch");
+                let time = self.touch.time;
+                // GTK makes the first finger a mouse button, and GTK3 and GTK4
+                // VTE keep it pressed through a cancel and go on selecting
+                // with the pointer, so that finger is lifted instead.
+                touch.motion(self, None, &MotionEvent { slot: first, location: first_now.now, time });
+                touch.up(self, &UpEvent { slot: first, serial: SERIAL_COUNTER.next_serial(), time });
+                touch.frame(self);
+                // Smithay cancels only fingers with an event since the last
+                // frame, so the other gets one where it is.
+                touch.motion(self, None, &MotionEvent { slot: second, location: second_now.now, time });
+                touch.cancel(self);
+                let (centre, _) = shape(self.touch.fingers.values().map(|finger| &finger.now));
+                self.touch.mode = Some(Mode::Scroll { centre });
+                // The scrolling goes to what is under the fingers.
+                self.on_motion(centre, self.touch.time);
+            }
+        }
+    }
+
+    /// Scrolls what is under the fingers, as a touchpad would.
+    fn touch_scroll(&mut self, horizontal: Option<f64>, vertical: Option<f64>) {
+        let event = AxisInput {
+            source: AxisSource::Finger,
+            time: self.touch.time,
+            horizontal,
+            vertical,
+            horizontal_v120: None,
+            vertical_v120: None,
+        };
+        if !self.scroll_to_owner(&event) {
+            self.deliver_axis(&event);
+        }
+    }
+
+    /// Ends a scroll, so the program may scroll on by itself.
+    fn touch_scroll_stop(&mut self, time: u32) {
+        self.touch.time = time;
+        self.touch_scroll(Some(0.0), Some(0.0));
     }
 
     pub(crate) fn touch_cancel(&mut self, time: u32) {
@@ -391,8 +550,10 @@ impl Tileception {
                 touch.cancel(self);
             }
             Some(Mode::Pointer(_)) => self.cancel_touch_press(time),
+            Some(Mode::Scroll { .. }) => self.touch_scroll_stop(time),
             _ => {}
         }
+        self.touch.watch = None;
         self.touch.fingers.clear();
     }
 
@@ -480,6 +641,45 @@ pub(crate) fn map_absolute_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn points(first: (f64, f64), second: (f64, f64)) -> [Point<f64, Logical>; 2] {
+        [first.into(), second.into()]
+    }
+
+    #[test]
+    fn two_fingers_moving_together_pan() {
+        let start = points((100.0, 100.0), (200.0, 100.0));
+        assert_eq!(pan(start, points((100.0, 112.0), (200.0, 111.0))), TwoFingers::Pan);
+        assert_eq!(pan(start, points((88.0, 100.0), (189.0, 102.0))), TwoFingers::Pan);
+        assert_eq!(pan(start, points((109.0, 109.0), (208.0, 108.0))), TwoFingers::Pan);
+    }
+
+    #[test]
+    fn a_short_move_waits() {
+        let start = points((100.0, 100.0), (200.0, 100.0));
+        assert_eq!(pan(start, start), TwoFingers::Unsure);
+        assert_eq!(pan(start, points((100.0, 106.0), (200.0, 104.0))), TwoFingers::Unsure);
+        assert_eq!(pan(start, points((100.0, 115.0), (200.0, 104.0))), TwoFingers::Unsure);
+    }
+
+    #[test]
+    fn pinches_and_rotations_stay_with_the_program() {
+        let start = points((100.0, 100.0), (200.0, 100.0));
+        // Spreading and closing.
+        assert_eq!(pan(start, points((80.0, 100.0), (220.0, 100.0))), TwoFingers::Other);
+        assert_eq!(pan(start, points((112.0, 100.0), (188.0, 100.0))), TwoFingers::Other);
+        // Turning around their middle.
+        assert_eq!(pan(start, points((100.0, 115.0), (200.0, 85.0))), TwoFingers::Other);
+        // One finger still while the other turns around it.
+        assert_eq!(pan(start, points((100.0, 100.0), (198.0, 122.0))), TwoFingers::Other);
+    }
+
+    #[test]
+    fn a_pan_allows_some_change_in_distance() {
+        let start = points((100.0, 100.0), (200.0, 100.0));
+        assert_eq!(pan(start, points((98.0, 115.0), (208.0, 113.0))), TwoFingers::Pan);
+        assert_eq!(pan(start, points((96.0, 115.0), (212.0, 113.0))), TwoFingers::Other);
+    }
 
     #[test]
     fn absolute_position_follows_all_output_transforms() {
