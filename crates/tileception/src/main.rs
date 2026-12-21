@@ -108,6 +108,7 @@ mod shot;
 mod shrink;
 mod sleep;
 mod sound;
+mod stall;
 mod state;
 mod text;
 mod text_input;
@@ -363,6 +364,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     config::watch(&event_loop.handle(), config_path);
     memory::watch(&event_loop.handle());
+    stall::watch(&event_loop.handle());
     wallpaper::watch(&event_loop.handle());
     let socket = ipc::socket_path(&state.socket_name.to_string_lossy());
     ipc::listen(&mut event_loop, &socket)?;
