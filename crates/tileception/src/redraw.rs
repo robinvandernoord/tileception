@@ -197,12 +197,11 @@ impl Tileception {
         if let Some(greeter) = self.greeter.as_deref()
             && self.is_locked()
         {
-            return self.greeter_due(greeter, now).min(self.notifications_due(now));
+            return self.greeter_due(greeter, now);
         }
         Due::every(self.fade_in != crate::render::FadeIn::Off)
             .min(self.osd_due(now))
             .min(self.game_toast_due(now))
-            .min(self.notifications_due(now))
             .min(self.launcher_due(now))
             .min(self.media_due(now))
             .min(self.feedback_due(now))
@@ -216,10 +215,15 @@ impl Tileception {
     }
 
     /// What changes by itself on the screen in use: its bar, its strip of
-    /// minimized windows, its wallpaper and its view.
+    /// minimized windows, its wallpaper, its view and the notification cards
+    /// it shows.
     fn screen_due(&mut self, now: Instant) -> Due {
         let moving = self.world.is_animating(self.now());
-        Due::every(moving).min(self.bar_due(now)).min(self.strip_due(now)).min(self.wallpaper_due(now))
+        Due::every(moving)
+            .min(self.bar_due(now))
+            .min(self.strip_due(now))
+            .min(self.wallpaper_due(now))
+            .min(self.notifications_due(now))
     }
 
     /// Sends the frame callbacks of what `output` shows: its windows (also

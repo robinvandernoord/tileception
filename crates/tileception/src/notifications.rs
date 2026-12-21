@@ -162,32 +162,24 @@ impl crate::ui::PointerAction for PointerAction {
 }
 
 impl Tileception {
-    /// When the cards on screen next change by themselves: a popup slides
-    /// in and shows how long it has left, and each card says how long ago
-    /// it came.
+    /// When the cards on this screen next change by themselves: a popup
+    /// slides in and shows how long it has left, and each card says how long
+    /// ago it came. Only the cards drawn count, as [`Self::notification_cards`]
+    /// lays them out: a panel can hold more than a fixed number of cards,
+    /// and a popup that does not fit is not drawn. Call in the output's
+    /// context.
     pub fn notifications_due(&self, now: Instant) -> crate::redraw::Due {
         use crate::redraw::Due;
-        if self.notifications.open {
-            return self
-                .notifications
-                .history
-                .iter()
-                .rev()
-                .skip(self.notifications.offset)
-                .take(16)
-                .fold(Due::Never, |due, notification| due.min(crate::ui::ago_due(notification.created, now)));
+        if !self.notifications_here() {
+            return Due::Never;
         }
-        self.notifications
-            .active
-            .values()
-            .filter(|notification| {
-                notification.show_popup && self.lock_shows(notification).is_none_or(|shown| shown >= Shown::Apps)
-            })
-            .fold(Due::Never, |due, notification| {
-                let sliding = notification.created.elapsed().is_ok_and(|age| age.as_secs_f64() < 0.24);
-                due.min(Due::every(sliding || notification.expires.is_some()))
-                    .min(crate::ui::ago_due(notification.created, now))
-            })
+        self.notification_cards().iter().fold(Due::Never, |due, card| {
+            let notification = &card.notification;
+            let moving = card.popup
+                && (notification.expires.is_some()
+                    || notification.created.elapsed().is_ok_and(|age| age.as_secs_f64() < 0.24));
+            due.min(Due::every(moving)).min(crate::ui::ago_due(notification.created, now))
+        })
     }
 
     pub fn start_notifications(&mut self, address: Option<String>) {

@@ -231,14 +231,12 @@ impl Tileception {
                 if let Some(shapes) = state.shapes.get() {
                     shapes.next_frame(state.output.as_ref());
                 }
-                let scene = state.scene(&mut headless.renderer, None);
+                // With the pointer on top, as DRM draws it.
+                let mut elements = state.drawn_pointer(&mut headless.renderer);
+                elements.extend(state.scene(&mut headless.renderer, None).elements);
                 let tracker =
                     check.trackers.entry(output.name()).or_insert_with(|| OutputDamageTracker::from_output(output));
-                tracker
-                    .damage_output(1, &scene.elements)
-                    .ok()
-                    .and_then(|(damage, _)| damage.cloned())
-                    .unwrap_or_default()
+                tracker.damage_output(1, &elements).ok().and_then(|(damage, _)| damage.cloned()).unwrap_or_default()
             });
             if let Some(damage) = damage.filter(|damage| !damage.is_empty()) {
                 let bounds = damage.iter().copied().reduce(|one, other| one.merge(other));
