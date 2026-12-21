@@ -191,8 +191,11 @@ static page at `web.tileception.space` (`crates/tileception-handoff-web`).
   its QUIC acknowledgements still get through. Chromium has no stream
   statistics to show this, and a write resolves once the browser buffers
   it. Without answers, the machine's pictures stood still until its 20 s
-  silence limit ended the link. With them, a page whose pings go unanswered
-  for 6 s connects again. A page also connects again when a write to its
+  silence limit ended the link. With them, a page whose ping goes unanswered
+  for 6 s after the browser took it connects again. The time counts from
+  then, not from when the ping was written, because pings wait behind a large
+  paste on the same stream; the checks are in `public/liveness.js`, which
+  `tests/liveness.test.mjs` runs against a simulated link. A page also connects again when a write to its
   stream fails or the browser takes nothing it writes for 5 s, and its
   connection report says what waits to be sent and when the machine last
   answered.
