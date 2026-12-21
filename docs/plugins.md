@@ -277,8 +277,8 @@ that pretends to wait for a security key, then asks for a name and a secret
 and marks the copy as sensitive. The [Settings page](#settings-page),
 **Echo example**, includes each field type, a switch
 and buttons. Open it with `tileception msg plugins configure example`.
-If you save without a greeting or use the token `wrong`, an error appears
-below the field.
+Leave the greeting empty or enter `wrong` as the token, then click
+**Apply changes** to see an error below the corresponding field.
 
 Its source,
 [`tileception-launcher-example.rs`](../crates/tileception/src/bin/tileception-launcher-example.rs),
@@ -902,7 +902,7 @@ new card.
    {"type":"group","title":"Account","items":[
      {"type":"field","id":"key","label":"API key","secret":true,"saved":true,"placeholder":"Not set"},
      {"type":"row","id":"sensors","title":"Read sensors","detail":"Every minute","enabled":true,
-      "switch":{"on":true,"action":{"type":"tool","name":"sensors"}}},
+      "switch":{"on":true}},
      {"type":"buttons","buttons":[{"title":"Test","enabled":true,"action":{"type":"tool","name":"test"}}]}]}]}],
  "footer":{"text":"Connected to 12 lamps","good":true,
    "actions":[{"title":"Connect","primary":true,"enabled":true,"action":{"type":"tool","name":"connect"}}]}}
@@ -915,7 +915,7 @@ Settings supports these items and skips unsupported ones.
   Its `value` defaults to the title. The field's `value` sets the initial
   text or selection. `detail` appears below the label.
 - `row`: a `title` and `detail`, with a `switch`, `buttons` or a `value` on
-  the right. Switches and buttons run their actions immediately.
+  the right. Give every row with a switch an `id`.
 - `buttons`: side-by-side buttons sized to their titles.
 - `text`: a note. Set `alert` to draw it in the danger colour.
 - `space`: a gap between items.
@@ -926,36 +926,58 @@ The footer's `text` supplies the status line below the page title. Set
 connecting, for example, send `notifications/resources/updated` for
 `tileception://settings`.
 
-When a button, switch or field's `submit` runs a `tool` action, Tileception
-passes each field's string value under its `id` alongside the tool arguments.
-Press **Enter** in a field or choose an option to run its `submit` action. Press
-**Enter** in a field without `submit` to run the page's `primary` button.
-The plugin handles validation and can return field errors and a status.
+#### Applying changes
+
+When you edit a field, choice or switch, a dot appears next to the page
+in the sidebar. Tileception keeps the draft as you move between pages.
+Use **Apply changes** or **Discard** to apply or discard edits alongside
+built-in settings. Closing Settings clears the draft. Settings pages use
+the shared controls in place of a separate Save button and ignore field
+`submit` and switch `action` properties.
+
+When you click **Apply changes**, Tileception calls the plugin's
+`settings_apply` tool for each changed page. It passes every field's
+string value and every switch's `true` or `false` under its `id`. The plugin
+validates and saves the values, then sends `notifications/resources/updated`
+for `tileception://settings` to refresh the page.
+
+```json
+{"host":"192.168.1.20","room":"kitchen","key":"","sensors":false}
+```
+
+The plugin can return field errors and a status:
 
 ```json
 {"errors":{"key":"This key was refused"},"status":"Not connected","good":false}
 ```
 
-- Tileception shows each message in `errors` below the field with that
-  `id`. The message uses the danger colour and stays until the user edits
-  the field or the next response arrives.
+- If the response has no `errors`, Tileception clears the draft and shows the
+  plugin's values again.
+- If the response contains field `errors`, Tileception keeps the draft
+  so you can correct it. Each error appears in the danger colour below
+  the field with the matching `id` until you edit that field or the next
+  response arrives.
 - `status` replaces the status line until the footer text changes. `good`
   defaults to true.
-- `isError: true` shows the error text as the status line in the danger colour.
+- Tileception treats `isError: true`, a missing `settings_apply` tool or
+  no response within the usual three seconds as a failed submission.
+  It keeps the draft and shows the error in the status line.
 
-A field shows the plugin's `value` until the user edits it. Tileception
-keeps edits until the user leaves the page, even if the plugin updates it.
-Tileception clears a secret after sending it once. If your plugin receives
-an empty secret, keep the saved value. Never send the stored secret back.
-Set `"saved": true` when the plugin has a secret so that the empty field
-shows **Saved** in place of the placeholder. It also shows **Saved** if
-the tool accepts a submitted secret without a field error. That label
-stays until the user leaves the page.
+Buttons such as **Test** and **Connect** run their actions immediately and
+wait for the response. A `tool` action receives the current field and switch
+values, including unapplied edits, alongside its own arguments. It can
+return `errors` and `status` just like `settings_apply`. Start longer work,
+such as connecting, in the background and report progress through the
+status line.
 
-Buttons and switches wait for a tool response, up to the usual three
-seconds. Start longer work, such as connecting, in the background and
-report progress through the status line. The plugin receives changes
-immediately. Apply and Discard affect only Tileception's settings.
+A field shows the plugin's `value` until the user edits it. Secret fields
+start empty. Keep the saved value when you receive an empty secret, and
+never send the stored secret back. Set `"saved": true` to show **Saved** in
+place of the placeholder when the plugin has a saved secret. **Saved**
+also appears if you submit a secret with Apply changes and the plugin
+returns no error for that field. The label stays until Settings closes.
+Tileception wipes typed secrets after the plugin accepts changes, when
+you click Discard or when Settings closes.
 
 The format supports one column and one live status line. The plugin
 supplies field validation.

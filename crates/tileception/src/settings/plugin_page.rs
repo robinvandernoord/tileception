@@ -3,17 +3,19 @@
 //! The page supports text, secret and choice fields, switches, rows, buttons and notes. Fields use
 //! `text_input` and `text::field`. Buttons use `Painter::button`.
 //!
-//! Button and field `submit` actions pass every field value to the tool by `id`. The plugin
-//! validates the values and can return field `errors` and a status line (`status`, `good`). The
-//! footer supplies the initial status. Only the status line updates live. The format has no
-//! validation rules, and field edits last until the user leaves the page.
+//! Field, choice and switch edits enable Apply changes and Discard, just like built-in settings.
+//! Clicking Apply changes sends each changed page's values by `id` to the plugin's `settings_apply`
+//! tool. The plugin validates the values and can return field `errors` and a status line
+//! (`status`, `good`). Field errors preserve the draft. Discarding edits or closing Settings
+//! clears the draft. The footer supplies the initial status. Only the status line updates live.
+//! The format has no validation rules.
 //!
-//! Actions send settings directly to the plugin, outside the `config.toml` draft.
+//! Buttons such as Test and Connect run their actions immediately and receive the current draft
+//! values.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
-use zeroize::Zeroize;
 
 use super::*;
 use crate::{
@@ -37,36 +39,123 @@ const BOX_W: f64 = 520.;
 /// Status text and whether it indicates success.
 type Status = (String, bool);
 
-/// State for the open page, including field edits, selections, focus, the open menu and plugin
-/// responses.
+/// Name of the tool that Apply calls with a page's values.
+const APPLY_TOOL: &str = "settings_apply";
+
+/// Holds the open page's focus and menu, each plugin's draft, and pending tool calls.
 #[derive(Default)]
 pub(super) struct Page {
     /// ID of the plugin for the open page.
     plugin: Option<String>,
-    /// Text typed into fields, by `id`.
-    fields: HashMap<String, FieldState>,
-    /// Selected options by field `id`.
-    chosen: HashMap<String, String>,
     /// Field with keyboard focus.
     typing: Option<String>,
     /// Open choice menu and its highlighted option.
     menu: Option<(String, usize)>,
+    /// Unapplied edits and plugin responses, by plugin ID.
+    drafts: HashMap<String, Draft>,
+    /// Pending tool calls.
+    waiting: Vec<Waiting>,
+    /// Whether to replace the plugin apply error on the next apply request.
+    refused: bool,
+    /// Whether to close Settings after all plugins accept changes applied from the close dialog.
+    pub(super) close_when_applied: bool,
+}
+
+/// One plugin page's unapplied edits and the plugin's latest response.
+#[derive(Default)]
+struct Draft {
+    /// Text typed into fields, by `id`.
+    fields: HashMap<String, FieldState>,
+    /// Selected options by field `id`.
+    chosen: HashMap<String, String>,
+    /// Switch positions by row `id`.
+    switches: HashMap<String, bool>,
+    /// IDs of fields and switches whose draft differs from the plugin's value.
+    changed: HashSet<String>,
     /// Validation errors from the plugin by field `id`.
     errors: HashMap<String, String>,
     /// Latest tool status and the footer status at the time. The tool status overrides the footer
     /// until the footer changes.
     status: Option<(Status, Option<Status>)>,
-    /// Pending tool calls and the IDs of the secret fields they submitted.
-    waiting: Vec<(u64, Vec<String>)>,
-    /// Secret fields with no field error in the tool response. Show them as saved until the user
-    /// leaves the page.
-    saved: std::collections::HashSet<String>,
+    /// Submitted secret fields without validation errors. Show them as saved until Settings closes.
+    saved: HashSet<String>,
+}
+
+/// A tool call from a plugin page.
+struct Waiting {
+    call: u64,
+    plugin: String,
+    /// The IDs of the secret fields sent by Apply, or `None` for a button's action.
+    applied: Option<Vec<String>>,
 }
 
 impl Page {
-    /// Clears page state after wiping secret fields.
+    /// Switches to another plugin's page, keeping every draft.
     fn reset(&mut self, plugin: Option<String>) {
-        *self = Page { plugin, ..Page::default() };
+        self.plugin = plugin;
+        self.typing = None;
+        self.menu = None;
+    }
+
+    /// Counts unapplied plugin field and switch edits.
+    pub(super) fn changes(&self) -> usize {
+        self.drafts.values().map(|draft| draft.changed.len()).sum()
+    }
+
+    /// Checks whether the plugin's page has unapplied edits.
+    fn plugin_changed(&self, plugin: &str) -> bool {
+        self.drafts.get(plugin).is_some_and(|draft| !draft.changed.is_empty())
+    }
+
+    /// Clears unapplied edits and field errors while preserving status lines and Saved labels.
+    pub(super) fn discard(&mut self) {
+        self.typing = None;
+        self.menu = None;
+        self.refused = false;
+        self.close_when_applied = false;
+        for draft in self.drafts.values_mut() {
+            draft.drop_edits();
+            draft.errors.clear();
+        }
+    }
+
+    /// Returns the open page's draft if it exists.
+    fn draft(&self) -> Option<&Draft> {
+        self.drafts.get(self.plugin.as_deref()?)
+    }
+
+    /// Returns the open page's draft, creating it if needed.
+    fn draft_mut(&mut self) -> &mut Draft {
+        self.drafts.entry(self.plugin.clone().unwrap_or_default()).or_default()
+    }
+
+    /// Checks whether this plugin has a pending apply request.
+    fn applying(&self, plugin: &str) -> bool {
+        self.waiting.iter().any(|waiting| waiting.plugin == plugin && waiting.applied.is_some())
+    }
+
+    /// Checks whether any plugin has a pending apply request.
+    pub(super) fn applying_any(&self) -> bool {
+        self.waiting.iter().any(|waiting| waiting.applied.is_some())
+    }
+}
+
+impl Draft {
+    /// Clears edits. Dropping each field state wipes its text.
+    fn drop_edits(&mut self) {
+        self.fields.clear();
+        self.chosen.clear();
+        self.switches.clear();
+        self.changed.clear();
+    }
+
+    /// Records whether the item's draft differs from the plugin's value.
+    fn mark(&mut self, key: &str, differs: bool) {
+        if differs {
+            self.changed.insert(key.to_string());
+        } else {
+            self.changed.remove(key);
+        }
     }
 }
 
@@ -81,8 +170,10 @@ pub(super) enum Control {
     Reveal(String),
     /// Option in the open choice menu.
     Option(String, usize),
-    /// Action for a switch or button and whether it is the primary button.
-    Act(ActionKind, bool),
+    /// A switch, by its row's `id`.
+    Switch(String),
+    /// Action for a button.
+    Act(ActionKind),
 }
 
 /// Item in the page layout.
@@ -201,9 +292,28 @@ fn fields(block: &Block) -> Vec<&Field> {
     found
 }
 
+/// Collects switch rows with an `id` from all cards on the page. The `id` identifies the switch
+/// in the settings submitted to the plugin.
+fn switch_rows(block: &Block) -> Vec<&Row> {
+    fn collect<'a>(items: &'a [Item], found: &mut Vec<&'a Row>) {
+        for item in items {
+            match item {
+                Item::Row(row) if row.switch.is_some() && !row.key.is_empty() => found.push(row),
+                Item::Group(group) => collect(&group.items, found),
+                _ => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    if let Some(view) = block.views.first() {
+        collect(&view.items, &mut found);
+    }
+    found
+}
+
 /// Checks whether to mark an empty secret field as saved because the plugin marked it as saved or
 /// accepted it from this page.
-fn reads_saved(field: &Field, saved: &std::collections::HashSet<String>) -> bool {
+fn reads_saved(field: &Field, saved: &HashSet<String>) -> bool {
     field.secret && (field.saved || saved.contains(&field.key))
 }
 
@@ -228,14 +338,41 @@ fn read_answer(answer: &Value) -> (HashMap<String, String>, Option<Status>) {
     (errors, status)
 }
 
-/// Adds every field value to the tool arguments by `id`. Field values override existing arguments
-/// with the same name.
-fn with_values(arguments: &Value, values: Vec<(String, String)>) -> Value {
+/// Adds every field and switch value to the tool arguments by `id`. These values override existing
+/// arguments with the same name.
+fn with_values(arguments: &Value, values: Vec<(String, Value)>) -> Value {
     let mut map = arguments.as_object().cloned().unwrap_or_else(Map::new);
     for (name, value) in values {
-        map.insert(name, Value::String(value));
+        map.insert(name, value);
     }
     Value::Object(map)
+}
+
+/// Returns the current field and switch values by `id`, whether the page has any secret fields,
+/// and the IDs of nonempty secret fields.
+fn page_values(block: &Block, draft: Option<&Draft>) -> (Vec<(String, Value)>, bool, Vec<String>) {
+    let mut values = Vec::new();
+    let mut secret = false;
+    let mut filled = Vec::new();
+    for field in fields(block).into_iter().filter(|field| !field.key.is_empty()) {
+        secret |= field.secret;
+        let value = if field.options.is_empty() {
+            let typed = draft.and_then(|draft| draft.fields.get(&field.key));
+            if field.secret && typed.is_some_and(|state| !state.input.text.is_empty()) {
+                filled.push(field.key.clone());
+            }
+            typed.map_or(field.initial(), |state| state.input.text.as_str())
+        } else {
+            draft.and_then(|draft| draft.chosen.get(&field.key)).map_or(field.value.as_str(), String::as_str)
+        };
+        values.push((field.key.clone(), Value::from(value)));
+    }
+    for row in switch_rows(block) {
+        let plugin = row.switch.as_ref().is_some_and(|switch| switch.checked);
+        let checked = draft.and_then(|draft| draft.switches.get(&row.key)).copied().unwrap_or(plugin);
+        values.push((row.key.clone(), Value::Bool(checked)));
+    }
+    (values, secret, filled)
 }
 
 impl Tileception {
@@ -307,6 +444,10 @@ impl Tileception {
         if !self.settings.open {
             return;
         }
+        // Forget drafts for plugins that no longer offer a page.
+        let offered: HashSet<String> =
+            self.settings_plugin_pages().iter().map(|(plugin, _)| (*plugin).to_string()).collect();
+        self.settings.plugin_page.drafts.retain(|plugin, _| offered.contains(plugin));
         if let Some(plugin) = self.settings.plugin_page.plugin.clone() {
             let place = self.settings_plugin_pages().iter().position(|(candidate, _)| *candidate == plugin);
             match place {
@@ -332,7 +473,7 @@ impl Tileception {
     pub(super) fn settings_plugin_status(&self) -> Option<Status> {
         let (_, block) = self.settings_plugin_page()?;
         let own = page_status(block);
-        match &self.settings.plugin_page.status {
+        match self.settings.plugin_page.draft().and_then(|draft| draft.status.as_ref()) {
             Some((answer, then)) if *then == own => Some(answer.clone()),
             _ => own,
         }
@@ -340,12 +481,44 @@ impl Tileception {
 
     /// Returns the edited text or the field's initial value.
     fn settings_plugin_text<'a>(&'a self, field: &'a Field) -> &'a str {
-        self.settings.plugin_page.fields.get(&field.key).map_or(field.initial(), |state| state.input.text.as_str())
+        self.settings
+            .plugin_page
+            .draft()
+            .and_then(|draft| draft.fields.get(&field.key))
+            .map_or(field.initial(), |state| state.input.text.as_str())
     }
 
     /// Returns the selected option or the field's initial value.
     fn settings_plugin_choice<'a>(&'a self, field: &'a Field) -> &'a str {
-        self.settings.plugin_page.chosen.get(&field.key).map_or(field.value.as_str(), String::as_str)
+        self.settings
+            .plugin_page
+            .draft()
+            .and_then(|draft| draft.chosen.get(&field.key))
+            .map_or(field.value.as_str(), String::as_str)
+    }
+
+    /// Returns the draft switch state, falling back to the plugin's value.
+    fn settings_plugin_switch(&self, row: &Row) -> bool {
+        let plugin = row.switch.as_ref().is_some_and(|switch| switch.checked);
+        self.settings.plugin_page.draft().and_then(|draft| draft.switches.get(&row.key)).copied().unwrap_or(plugin)
+    }
+
+    /// Checks whether a plugin page in the sidebar has unapplied edits.
+    pub(super) fn settings_plugin_page_changed(&self, page: usize) -> bool {
+        let pages = self.settings_plugin_pages();
+        page.checked_sub(CATEGORIES.len())
+            .and_then(|index| pages.get(index))
+            .is_some_and(|(plugin, _)| self.settings.plugin_page.plugin_changed(plugin))
+    }
+
+    /// Records whether the open page's field differs from the plugin's value after an edit.
+    fn settings_plugin_mark_field(&mut self, field: &Field) {
+        let differs = if field.options.is_empty() {
+            self.settings_plugin_text(field) != field.initial()
+        } else {
+            self.settings_plugin_choice(field) != field.value
+        };
+        self.settings.plugin_page.draft_mut().mark(&field.key, differs);
     }
 
     /// Lays the page out from `top`, before scrolling.
@@ -355,7 +528,9 @@ impl Tileception {
         let mut frame = PluginFrame { cards: Vec::new(), items: Vec::new(), controls: Vec::new(), height: 0. };
         let mut cursor = top;
         let inner = width - 2. * PAD;
-        let busy = !page.waiting.is_empty();
+        let open = page.plugin.as_deref().unwrap_or_default();
+        let busy = page.waiting.iter().any(|waiting| waiting.plugin == open);
+        let draft = page.draft();
         let measure = |text: &str, size: f32, lines: u8, width: f64| {
             self.text
                 .borrow_mut()
@@ -392,7 +567,7 @@ impl Tileception {
                         cursor += 6.;
                         let input = Rect::new(left + PAD, cursor, inner.min(BOX_W), BOX);
                         cursor += BOX;
-                        let error = page.errors.get(&field.key).map(|message| {
+                        let error = draft.and_then(|draft| draft.errors.get(&field.key)).map(|message| {
                             let height = measure(message, 11., 3, inner);
                             let rect = Rect::new(left + PAD, cursor + 6., inner, height);
                             cursor += height + 6.;
@@ -430,14 +605,15 @@ impl Tileception {
                         let usable = row.enabled && !busy;
                         for (button, rect) in row.buttons.iter().zip(&buttons) {
                             if let (true, true, Some(action)) = (usable, button.enabled, &button.action) {
-                                frame.controls.push((*rect, Control::Act(action.clone(), button.primary)));
+                                frame.controls.push((*rect, Control::Act(action.clone())));
                             }
                         }
-                        if let (Some(rect), Some(action)) =
-                            (switch, row.switch.as_ref().and_then(|switch| switch.action.as_ref()))
-                            && usable
+                        // Apply changes submits the draft switch value under the row's `id`.
+                        if let Some(rect) = switch
+                            && row.enabled
+                            && !row.key.is_empty()
                         {
-                            frame.controls.push((rect, Control::Act(action.clone(), false)));
+                            frame.controls.push((rect, Control::Switch(row.key.clone())));
                         }
                         cursor += ROW;
                         frame.items.push(Laid::Row { row: row.clone(), rect, switch, buttons });
@@ -456,7 +632,7 @@ impl Tileception {
                             .collect();
                         for (button, rect) in &placed {
                             if let (true, false, Some(action)) = (button.enabled, busy, &button.action) {
-                                frame.controls.push((*rect, Control::Act(action.clone(), button.primary)));
+                                frame.controls.push((*rect, Control::Act(action.clone())));
                             }
                         }
                         cursor += BUTTON_H + 28.;
@@ -494,7 +670,7 @@ impl Tileception {
             placed.reverse();
             for (button, rect) in &placed {
                 if let (true, false, Some(action)) = (button.enabled, busy, &button.action) {
-                    frame.controls.push((*rect, Control::Act(action.clone(), button.primary)));
+                    frame.controls.push((*rect, Control::Act(action.clone())));
                 }
             }
             frame.items.push(Laid::Buttons { buttons: placed });
@@ -538,7 +714,7 @@ impl Tileception {
         match control {
             Control::Field(key) => page.typing = Some(key),
             Control::Reveal(key) => {
-                let field = page.fields.entry(key).or_default();
+                let field = page.draft_mut().fields.entry(key).or_default();
                 field.reveal = !field.reveal;
             }
             Control::Choice(key) => {
@@ -553,32 +729,43 @@ impl Tileception {
                 }
             }
             Control::Option(key, option) => self.settings_plugin_choose(&key, option),
-            Control::Act(action, _) => self.settings_plugin_act(action),
+            Control::Switch(key) => self.settings_plugin_toggle(&key),
+            Control::Act(action) => self.settings_plugin_act(action),
         }
     }
 
-    /// Selects an option and runs the field's `submit` action.
+    /// Selects an option in the draft.
     fn settings_plugin_choose(&mut self, key: &str, option: usize) {
         let Some((_, block)) = self.settings_plugin_page() else { return };
-        let Some(field) = fields(block).into_iter().find(|field| field.key == key) else { return };
+        let Some(field) = fields(block).into_iter().find(|field| field.key == key).cloned() else { return };
         let Some(value) = field.options.get(option).map(|option| option.value().to_string()) else { return };
-        let submit = field.submit.as_ref().filter(|submit| submit.enabled).and_then(|submit| submit.action.clone());
         let page = &mut self.settings.plugin_page;
         page.menu = None;
-        page.errors.remove(key);
-        page.chosen.insert(key.to_string(), value);
+        let draft = page.draft_mut();
+        draft.errors.remove(key);
+        draft.chosen.insert(key.to_string(), value);
+        self.settings_plugin_mark_field(&field);
         // Keep keyboard focus on the choice field after selection.
         if let Some(index) = self.settings_frame().plugin.as_ref().and_then(|frame| {
             frame.controls.iter().position(|(_, control)| *control == Control::Choice(key.to_string()))
         }) {
             self.settings.focus = Some(Hit::Plugin(index));
         }
-        if let Some(action) = submit {
-            self.settings_plugin_act(action);
-        }
     }
 
-    /// Passes field values to tool actions and delegates other actions to the panel.
+    /// Flips a switch in the draft.
+    fn settings_plugin_toggle(&mut self, key: &str) {
+        let Some((_, block)) = self.settings_plugin_page() else { return };
+        let Some(row) = switch_rows(block).into_iter().find(|row| row.key == key) else { return };
+        let plugin = row.switch.as_ref().is_some_and(|switch| switch.checked);
+        let checked = !self.settings_plugin_switch(row);
+        let draft = self.settings.plugin_page.draft_mut();
+        draft.switches.insert(key.to_string(), checked);
+        draft.mark(key, checked != plugin);
+    }
+
+    /// Runs a button's action. Tool actions receive the current draft values. The panel handles
+    /// other actions.
     fn settings_plugin_act(&mut self, action: ActionKind) {
         let Some((plugin, block)) = self.settings_plugin_page() else { return };
         let plugin = plugin.to_string();
@@ -586,61 +773,99 @@ impl Tileception {
             self.panel_chip_action(&plugin, action);
             return;
         };
-        let mut secret = false;
-        let values: Vec<(String, String)> = fields(block)
-            .into_iter()
-            .filter(|field| !field.key.is_empty())
-            .map(|field| {
-                secret |= field.secret;
-                let value = if field.options.is_empty() {
-                    self.settings_plugin_text(field)
-                } else {
-                    self.settings_plugin_choice(field)
-                };
-                (field.key.clone(), value.to_string())
-            })
-            .collect();
-        let secrets: Vec<String> =
-            fields(block).into_iter().filter(|field| field.secret).map(|field| field.key.clone()).collect();
-        // Track nonempty secret fields until the tool responds.
-        let filled: Vec<String> = secrets
-            .iter()
-            .filter(|key| self.settings.plugin_page.fields.get(*key).is_some_and(|state| !state.input.text.is_empty()))
-            .cloned()
-            .collect();
+        let (values, secret, _) = page_values(block, self.settings.plugin_page.draft());
         let arguments = with_values(&arguments, values);
         let arguments = if secret { crate::plugins::Arguments::secret(arguments) } else { arguments.into() };
         let Some(plugins) = &self.plugins else { return };
-        let call = plugins.settings_tool(plugin, name, arguments);
-        let page = &mut self.settings.plugin_page;
-        page.waiting.push((call, filled));
-        // Clear secrets from the page after sending them once.
-        for key in secrets {
-            if let Some(mut state) = page.fields.remove(&key) {
-                state.input.text.zeroize();
-            }
-        }
+        let call = plugins.settings_tool(plugin.clone(), name, arguments);
+        self.settings.plugin_page.waiting.push(Waiting { call, plugin, applied: None });
         self.settings.message.clear();
     }
 
-    /// Updates field errors and the status line from the plugin's tool response.
+    /// Submits each changed plugin page to its `settings_apply` tool and returns the page count.
+    /// Keeps each draft until the plugin accepts the changes.
+    pub(super) fn settings_plugin_apply(&mut self) -> usize {
+        self.settings.plugin_page.typing = None;
+        self.settings.plugin_page.menu = None;
+        let Some(plugins) = &self.plugins else { return 0 };
+        let page = &self.settings.plugin_page;
+        let mut sent = Vec::new();
+        for (plugin, block) in self.settings_plugin_pages() {
+            if !page.plugin_changed(plugin) || page.applying(plugin) {
+                continue;
+            }
+            let draft = page.drafts.get(plugin);
+            let (values, secret, filled) = page_values(block, draft);
+            let arguments = with_values(&Value::Object(Map::new()), values);
+            let arguments = if secret { crate::plugins::Arguments::secret(arguments) } else { arguments.into() };
+            let call = plugins.settings_tool(plugin.to_string(), APPLY_TOOL.into(), arguments);
+            sent.push(Waiting { call, plugin: plugin.to_string(), applied: Some(filled) });
+        }
+        let count = sent.len();
+        let page = &mut self.settings.plugin_page;
+        page.waiting.extend(sent);
+        if count > 0 && page.refused {
+            page.refused = false;
+            self.settings.message.clear();
+            self.settings.error = false;
+        }
+        count
+    }
+
+    /// Updates field errors and the status line from the tool response. After a successful apply
+    /// request, clears the draft so the page shows the plugin's values again.
     pub(crate) fn settings_plugin_answered(&mut self, call: u64, result: Result<Value, String>) {
         let page = &mut self.settings.plugin_page;
-        let Some(place) = page.waiting.iter().position(|(waiting, _)| *waiting == call) else { return };
-        let (_, filled) = page.waiting.remove(place);
+        let Some(place) = page.waiting.iter().position(|waiting| waiting.call == call) else { return };
+        let Waiting { plugin, applied, .. } = page.waiting.remove(place);
+        let draft = page.drafts.entry(plugin.clone()).or_default();
+        let accepted;
         let answered = match result {
             Ok(answer) => {
                 let (errors, status) = read_answer(&answer);
-                // Mark submitted secrets as saved if they have no field error.
-                page.saved.extend(filled.into_iter().filter(|key| !errors.contains_key(key)));
-                page.errors = errors;
+                accepted = errors.is_empty();
+                if let Some(filled) = &applied {
+                    // Mark sent secrets as saved if they have no field error.
+                    draft.saved.extend(filled.iter().filter(|key| !errors.contains_key(*key)).cloned());
+                    if accepted {
+                        draft.drop_edits();
+                    }
+                }
+                draft.errors = errors;
                 status
             }
-            Err(error) => Some((error, false)),
+            Err(error) => {
+                accepted = false;
+                Some((error, false))
+            }
         };
-        if let Some(answered) = answered {
-            let own = self.settings_plugin_page().and_then(|(_, block)| page_status(block));
-            self.settings.plugin_page.status = Some((answered, own));
+        let pages = self.settings_plugin_pages();
+        let block = pages.iter().find(|(candidate, _)| *candidate == plugin).map(|(_, block)| *block);
+        let own = block.and_then(page_status);
+        let title = block
+            .map_or(plugin.clone(), |block| if block.title.is_empty() { plugin.clone() } else { block.title.clone() });
+        if let Some(answered) = answered
+            && let Some(draft) = self.settings.plugin_page.drafts.get_mut(&plugin)
+        {
+            draft.status = Some((answered, own));
+        }
+        if applied.is_some() {
+            let page = &mut self.settings.plugin_page;
+            if !accepted {
+                self.settings.message = format!("Could not apply changes. Open {title} in Settings for details.");
+                self.settings.error = true;
+                page.refused = true;
+                page.close_when_applied = false;
+            } else if !self.settings.error {
+                self.settings.message = "Settings applied.".into();
+            }
+            // After applying from the close dialog, wait for the last plugin before closing.
+            if page.close_when_applied && !page.applying_any() {
+                page.close_when_applied = false;
+                if !self.settings_unsaved() && self.settings.display_preview.is_none() {
+                    self.close_settings();
+                }
+            }
         }
         self.invalidate_settings_client();
         self.schedule_render();
@@ -690,28 +915,16 @@ impl Tileception {
                 self.settings.plugin_page.typing = None;
                 return false;
             }
-            keysyms::KEY_Return => {
-                // Run the field's submit action or fall back to the primary button.
-                let action =
-                    field.submit.as_ref().filter(|submit| submit.enabled).and_then(|submit| submit.action.clone());
-                let main = self.settings_frame().plugin.and_then(|frame| {
-                    frame.controls.into_iter().find_map(|(_, control)| match control {
-                        Control::Act(action, true) => Some(action),
-                        _ => None,
-                    })
-                });
-                if let Some(action) = action.or(main) {
-                    self.settings.plugin_page.typing = None;
-                    self.settings_plugin_act(action);
-                }
-            }
+            // Enter ends editing, as in built-in fields. The draft already contains the text.
+            keysyms::KEY_Return | keysyms::KEY_KP_Enter => self.settings.plugin_page.typing = None,
             _ => {
-                let page = &mut self.settings.plugin_page;
-                let state = page.fields.entry(key.clone()).or_insert_with(|| FieldState::starting(&field));
+                let draft = self.settings.plugin_page.draft_mut();
+                let state = draft.fields.entry(key.clone()).or_insert_with(|| FieldState::starting(&field));
                 state.input.hidden = field.secret && !state.reveal;
                 let typed = state.input.key(&mut self.settings.compose, sym, mods);
                 if typed.changed {
-                    page.errors.remove(&key);
+                    draft.errors.remove(&key);
+                    self.settings_plugin_mark_field(&field);
                 }
                 self.field_clipboard(typed.clipboard, crate::launcher::Paste::Settings(self.settings.editor_epoch));
             }
@@ -733,11 +946,12 @@ impl Tileception {
         else {
             return false;
         };
-        let page = &mut self.settings.plugin_page;
-        let state = page.fields.entry(key.clone()).or_insert_with(|| FieldState::starting(&field));
+        let draft = self.settings.plugin_page.draft_mut();
+        let state = draft.fields.entry(key.clone()).or_insert_with(|| FieldState::starting(&field));
         state.input.hidden = field.secret && !state.reveal;
         if state.input.paste(text) {
-            page.errors.remove(&key);
+            draft.errors.remove(&key);
+            self.settings_plugin_mark_field(&field);
         }
         true
     }
@@ -764,8 +978,8 @@ impl Tileception {
             return false;
         };
         let text = Self::settings_plugin_text_rect(input, field.secret);
-        let page = &mut self.settings.plugin_page;
-        let state = page.fields.entry(key).or_insert_with(|| FieldState::starting(&field));
+        let draft = self.settings.plugin_page.draft_mut();
+        let state = draft.fields.entry(key).or_insert_with(|| FieldState::starting(&field));
         state.input.hidden = field.secret && !state.reveal;
         state.input.click_masked(
             &mut self.text.borrow_mut(),
@@ -782,7 +996,7 @@ impl Tileception {
     /// Returns the focused field's selection for middle-click paste.
     pub(super) fn settings_plugin_selected_text(&self) -> Option<String> {
         let page = &self.settings.plugin_page;
-        page.fields.get(page.typing.as_ref()?)?.input.selected_text()
+        page.draft()?.fields.get(page.typing.as_ref()?)?.input.selected_text()
     }
 
     /// Clears field focus and closes the choice menu when the user presses elsewhere.
@@ -815,6 +1029,8 @@ impl Tileception {
     pub(super) fn settings_draw_plugin_page(&self, painter: &mut Painter<'_>, frame: &PluginFrame, pointer: Point) {
         let theme = &self.theme;
         let page = &self.settings.plugin_page;
+        let draft = page.draft();
+        let none = HashSet::new();
         let focused = |control: &Control| {
             matches!(self.settings.focus, Some(Hit::Plugin(index))
                 if frame.controls.get(index).is_some_and(|(_, focused)| focused == control))
@@ -844,7 +1060,7 @@ impl Tileception {
                     if let Some(rect) = detail {
                         painter.text(&field.detail, *rect, Style::new(11., theme.muted).lines(3));
                     }
-                    let wrong = page.errors.get(&field.key);
+                    let wrong = draft.and_then(|draft| draft.errors.get(&field.key));
                     if let (Some(rect), Some(message)) = (error, wrong) {
                         painter.text(message, *rect, Style::new(11., theme.danger).lines(3));
                     }
@@ -885,14 +1101,14 @@ impl Tileception {
                         }
                         continue;
                     }
-                    let state = page.fields.get(&field.key);
+                    let state = draft.and_then(|draft| draft.fields.get(&field.key));
                     let reveal = !field.secret || state.is_some_and(|state| state.reveal);
                     let text = Self::settings_plugin_text_rect(*input, field.secret);
                     let starting = crate::text_input::TextInput::new(field.initial());
                     let typed = state.map_or(&starting, |state| &state.input);
                     if typed.text.is_empty() && !typing {
                         // Show Saved in place of the placeholder for a saved secret.
-                        let saved = reads_saved(field, &page.saved);
+                        let saved = reads_saved(field, draft.map_or(&none, |draft| &draft.saved));
                         let placeholder = if saved { "Saved" } else { field.placeholder.as_str() };
                         painter.text(placeholder, text, Style::new(12., theme.muted.alpha(0.7)));
                     }
@@ -952,7 +1168,7 @@ impl Tileception {
                         );
                     }
                     for (button, place) in row.buttons.iter().zip(buttons) {
-                        let control = button.action.clone().map(|action| Control::Act(action, button.primary));
+                        let control = button.action.clone().map(Control::Act);
                         let live = control.as_ref().is_some_and(&usable);
                         let look = if button.primary {
                             Look::Primary
@@ -967,9 +1183,10 @@ impl Tileception {
                         painter.button(*place, drawn, live && place.contains(pointer));
                     }
                     if let (Some(place), Some(switch)) = (switch, &row.switch) {
-                        let control = switch.action.clone().map(|action| Control::Act(action, false));
+                        let control = (!row.key.is_empty()).then(|| Control::Switch(row.key.clone()));
                         let live = control.as_ref().is_some_and(&usable);
-                        crate::panel::draw_switch(painter, *place, switch.checked, switch.pending, live);
+                        let checked = self.settings_plugin_switch(row);
+                        crate::panel::draw_switch(painter, *place, checked, switch.pending, live);
                         if live && control.as_ref().is_some_and(&focused) {
                             painter.shape(
                                 place.inset(-3.),
@@ -980,7 +1197,7 @@ impl Tileception {
                 }
                 Laid::Buttons { buttons } => {
                     for (button, place) in buttons {
-                        let control = button.action.clone().map(|action| Control::Act(action, button.primary));
+                        let control = button.action.clone().map(Control::Act);
                         let live = control.as_ref().is_some_and(&usable);
                         let look = if button.primary {
                             Look::Primary
@@ -1070,11 +1287,11 @@ mod tests {
     fn a_tool_gets_every_field_by_its_id() {
         let arguments = with_values(
             &serde_json::json!({"mode": "test", "host": "old"}),
-            vec![("host".into(), "10.0.0.2".into()), ("key".into(), "s3cret".into())],
+            vec![("host".into(), "10.0.0.2".into()), ("key".into(), "s3cret".into()), ("shout".into(), true.into())],
         );
-        assert_eq!(arguments, serde_json::json!({"mode": "test", "host": "10.0.0.2", "key": "s3cret"}));
+        assert_eq!(arguments, serde_json::json!({"mode": "test", "host": "10.0.0.2", "key": "s3cret", "shout": true}));
         // Replace non-object arguments with an object containing the field values.
-        assert_eq!(with_values(&Value::Null, vec![("a".into(), "b".into())]), serde_json::json!({"a": "b"}));
+        assert_eq!(with_values(&Value::Null, vec![("a".into(), Value::from("b"))]), serde_json::json!({"a": "b"}));
     }
 
     #[test]
@@ -1111,6 +1328,65 @@ mod tests {
         assert!(!reads_saved(found[2], &none));
         // A saved secret still starts empty.
         assert_eq!(found[0].initial(), "");
+    }
+
+    #[test]
+    fn apply_sends_the_draft_and_the_plugin_values() {
+        let block = page(
+            r#"{"views":[{"items":[
+                {"type":"field","id":"host","label":"Host","value":"old"},
+                {"type":"field","id":"room","label":"Room","value":"living",
+                 "options":[{"title":"Living"},{"title":"Kitchen","value":"kitchen"}]},
+                {"type":"field","id":"key","label":"Key","secret":true,"saved":true},
+                {"type":"row","id":"shout","title":"Shout","enabled":true,"switch":{"on":false}},
+                {"type":"row","title":"No id","enabled":true,"switch":{"on":true}}]}]}"#,
+        );
+        // Without a draft, the submission uses the plugin's values and an empty secret.
+        let (values, secret, filled) = page_values(&block, None);
+        assert!(secret);
+        assert!(filled.is_empty());
+        assert_eq!(
+            Value::Object(values.into_iter().collect()),
+            serde_json::json!({
+                "host": "old", "room": "living", "key": "", "shout": false
+            })
+        );
+        let mut draft = Draft::default();
+        draft.fields.insert("host".into(), FieldState::starting(fields(&block)[0]));
+        draft.fields.get_mut("host").unwrap().input = crate::text_input::TextInput::new("new");
+        draft.fields.insert("key".into(), FieldState::default());
+        draft.fields.get_mut("key").unwrap().input = crate::text_input::TextInput::new("s3cret");
+        draft.chosen.insert("room".into(), "kitchen".into());
+        draft.switches.insert("shout".into(), true);
+        let (values, _, filled) = page_values(&block, Some(&draft));
+        assert_eq!(filled, ["key"]);
+        assert_eq!(
+            Value::Object(values.into_iter().collect()),
+            serde_json::json!({
+                "host": "new", "room": "kitchen", "key": "s3cret", "shout": true
+            })
+        );
+    }
+
+    #[test]
+    fn edits_count_as_changes_until_discarded() {
+        let mut page = Page::default();
+        page.reset(Some("lamps".into()));
+        let draft = page.draft_mut();
+        draft.switches.insert("sensors".into(), false);
+        draft.mark("sensors", true);
+        draft.mark("host", true);
+        draft.mark("host", false);
+        draft.errors.insert("host".into(), "Wrong".into());
+        assert_eq!(page.changes(), 1);
+        assert!(page.plugin_changed("lamps"));
+        // Moving to another page keeps the draft.
+        page.reset(Some("other".into()));
+        assert_eq!(page.changes(), 1);
+        page.discard();
+        assert_eq!(page.changes(), 0);
+        let draft = &page.drafts["lamps"];
+        assert!(draft.switches.is_empty() && draft.errors.is_empty());
     }
 
     #[test]

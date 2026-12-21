@@ -1112,7 +1112,8 @@ impl Settings {
     }
     fn changed(&self) -> usize {
         let count = self.draft.iter().zip(&self.before).filter(|(draft, before)| draft != before).count()
-            + self.apps_pending.len();
+            + self.apps_pending.len()
+            + self.plugin_page.changes();
         count.max(usize::from(
             self.document_draft != self.document_before
                 || !self.parked_editors.is_empty()
@@ -2261,6 +2262,7 @@ impl Tileception {
             Hit::Discard => {
                 self.settings.parked_sections.clear();
                 self.settings.parked_editors.clear();
+                self.settings.plugin_page.discard();
                 self.settings_discard_apps();
                 match self.settings_load() {
                     // The file still has mistakes: that stays the message.
@@ -2295,6 +2297,10 @@ impl Tileception {
                     }
                     self.schedule_render();
                     return;
+                }
+                // Submit plugin settings asynchronously.
+                if self.settings_plugin_apply() > 0 && !self.settings.error {
+                    self.settings.message = "Applying plugin settings...".into();
                 }
                 // Default apps go to mimeapps.list, before config.toml.
                 match self.settings_apply_apps() {
@@ -2804,7 +2810,9 @@ impl Tileception {
                             Style::new(12., colour),
                         );
                     }
-                    if page.is_some_and(|index| state.category_changed(index)) {
+                    if page
+                        .is_some_and(|index| state.category_changed(index) || self.settings_plugin_page_changed(index))
+                    {
                         painter.fill(
                             Rect::new(rect.right() - 10., rect.y + rect.h / 2. - 3., 6., 6.),
                             theme.accent,

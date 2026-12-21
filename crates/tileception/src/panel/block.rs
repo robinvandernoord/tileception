@@ -157,8 +157,8 @@ pub struct Field {
     pub saved: bool,
     /// Options for a Settings choice field. Its `value` matches one of these options.
     pub options: Vec<FieldOption>,
-    /// Submit action for the adjacent button or Enter, such as Join. In Settings, choosing an
-    /// option also submits.
+    /// Submit action for the adjacent button or Enter, such as Join. Settings pages ignore this
+    /// action and submit field values through Apply changes.
     pub submit: Option<FooterAction>,
     /// The button before the submit button and Escape, such as Cancel.
     pub cancel: Option<FooterAction>,
