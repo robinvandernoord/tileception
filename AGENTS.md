@@ -123,6 +123,8 @@ from each crate's directory, as Make does. Their tests run on the builder;
 Make uses `cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test` to
 clear the builder's session bus variable for tests that start a private bus.
 The plain Cargo invocation inside `exec` runs on the selected builder.
+`make test` also runs the browser client's tests in
+`crates/tileception-handoff-web/tests` locally with Node.js (`node --test`).
 
 `cargo plane build` copies binaries back to `target/`; `cargo plane run` builds
 on the builder and runs locally. For locally runnable artifacts, match the
