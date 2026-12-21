@@ -705,7 +705,7 @@ export class Client extends EventTarget {
       if (chunk.done || this.#link !== link) {
         break;
       }
-      link.live.hear(performance.now());
+      link.live.hear(performance.now(), chunk.value.length);
       link.bytes += chunk.value.length;
       link.chunks++;
       let events;

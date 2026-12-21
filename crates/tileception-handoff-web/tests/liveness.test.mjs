@@ -1,7 +1,9 @@
 // The page's watchdog (public/liveness.js) against a simulated link: the
 // page writes pieces into the browser's send buffer, the network takes them
 // from there to the machine in order, and the machine answers each ping once
-// it arrives, while its pictures may keep coming the other way. Run with
+// it arrives, while its pictures may keep coming the other way. The answer
+// goes out after what the machine already sent and the page has not had
+// yet, as on a real stream. Run with
 // `node --test crates/tileception-handoff-web/tests/*.test.mjs`.
 
 import assert from "node:assert/strict";
@@ -14,6 +16,9 @@ const WATCH_MS = 1000;
 const STEP_MS = 10;
 const PIECE = 64 * 1024;
 const PING_BYTES = 40;
+// What the machine has on its way at most, as the bridge's QUIC send window
+// and the socket buffers before it.
+const DOWN_WINDOW = 768 * 1024;
 
 class Link {
   live = new Liveness();
@@ -27,6 +32,10 @@ class Link {
   now = 0;
   reason = null;
   answered = 0;
+  // What the machine sent and the page has not had yet, in order:
+  // [bytes left, whether it ends in a ping's answer].
+  #down = [];
+  #downed = 0;
 
   constructor({
     answers = true,
@@ -38,11 +47,26 @@ class Link {
     stuck = false,
     // The machine sends nothing.
     silent = false,
-    // The machine sends a picture every step; without, its screen stands
-    // still and it sends only answers to pings.
+    // The machine sends a picture of this many bytes every step; without,
+    // its screen stands still and it sends only answers to pings.
     pictures = true,
+    picture = 4096,
+    // Bytes per second from the machine to the browser.
+    downlink = 10e6,
+    // The machine sends a large item, as fast as its window lets it.
+    download = false,
   } = {}) {
-    Object.assign(this, { answers, uplink, room, stuck, silent, pictures });
+    Object.assign(this, {
+      answers,
+      uplink,
+      room,
+      stuck,
+      silent,
+      pictures,
+      picture,
+      downlink,
+      download,
+    });
     this.live.linked(0, answers);
   }
 
@@ -86,11 +110,41 @@ class Link {
       if (front[0] <= 0) {
         this.#buffer.shift();
         if (front[1] && this.answers && !this.silent) {
-          this.live.hear(this.now);
+          this.#send(PING_BYTES, true);
+        }
+      }
+    }
+  }
+
+  // The machine sends `bytes`, ending in a ping's answer if `answer`.
+  #send(bytes, answer = false) {
+    this.#down.push([bytes, answer]);
+    this.#downed += bytes;
+  }
+
+  // What the machine sent comes to the page, in order.
+  #receive(ms) {
+    let budget = (this.downlink * ms) / 1000;
+    let came = 0;
+    while (budget > 0 && this.#down.length) {
+      const front = this.#down[0];
+      const part = Math.min(budget, front[0]);
+      front[0] -= part;
+      this.#downed -= part;
+      budget -= part;
+      came += part;
+      if (front[0] <= 0) {
+        this.#down.shift();
+        if (front[1]) {
+          this.live.hear(this.now, came);
+          came = 0;
           this.live.answer(this.now);
           this.answered++;
         }
       }
+    }
+    if (came) {
+      this.live.hear(this.now, came);
     }
   }
 
@@ -107,9 +161,14 @@ class Link {
       this.#take();
       this.#deliver(STEP_MS);
       this.#take();
-      if (this.pictures && !this.silent) {
-        this.live.hear(this.now);
+      if (!this.silent) {
+        if (this.download) {
+          this.#send(Math.max(0, DOWN_WINDOW - this.#downed));
+        } else if (this.pictures && this.#downed < DOWN_WINDOW) {
+          this.#send(this.picture);
+        }
       }
+      this.#receive(STEP_MS);
       if (this.now % WATCH_MS === 0) {
         this.reason = this.live.check(this.now);
       }
@@ -150,6 +209,31 @@ for (const pictures of [true, false]) {
     assert.ok(link.answered >= 12);
   });
 }
+
+// The machine sends a copied item at 64 KiB/s, so what it already has on
+// its way takes seconds to come: a ping's answer waits behind it.
+test("a slow download that holds up the answers to pings stays connected", () => {
+  const link = new Link({ downlink: 64 * 1024 }).run(3000);
+  link.download = true;
+  link.run(30_000);
+  assert.equal(link.reason, null);
+  link.download = false;
+  link.run(20_000);
+  assert.equal(link.reason, null);
+  assert.ok(link.answered >= 20);
+});
+
+test("a page whose messages stop reaching the machine during a download connects again", () => {
+  const link = new Link({ downlink: 256 * 1024 }).run(3000);
+  link.download = true;
+  link.run(10_000);
+  assert.equal(link.reason, null);
+  link.uplink = 0;
+  const stalled = link.now;
+  link.run(30_000);
+  assert.match(link.reason, /answered no ping/);
+  assert.ok(link.now - stalled <= 9000, `took ${link.now - stalled} ms`);
+});
 
 test("a paste that stops going out connects again", () => {
   const link = new Link({ uplink: 1024 * 1024 }).run(3000);

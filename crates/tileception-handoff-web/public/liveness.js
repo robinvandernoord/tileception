@@ -20,10 +20,20 @@ export const STUCK_MS = 5000;
 // way. A new connection gets them going again, where waiting showed the
 // machine's pictures standing still until it gave up after 20 s (ms).
 export const UNANSWERED_MS = 6000;
+// The machine answers a ping before what it has yet to send, but after what
+// is already on its way: the bridge's QUIC send window (512 KiB,
+// tileception_handoff::bridge) and the socket buffers between the machine
+// and the bridge. While what comes still moves, a ping's answer may wait
+// behind up to this many bytes that the machine sent before the ping
+// reached it, as in a slow download of a copied item (bytes).
+export const QUEUED_BYTES = 1024 * 1024;
+// What comes still moves while something came this recently (ms).
+export const MOVING_MS = 1500;
 
 export class Liveness {
-  // When something last came from the machine.
+  // When something last came from the machine, and how many bytes came.
   heard = 0;
+  received = 0;
   // The machine answers pings, and when it last did.
   answers = false;
   answered = 0;
@@ -34,7 +44,8 @@ export class Liveness {
   sent = 0;
   wrote = 0;
   // The pings not answered yet, oldest first: when the browser took each,
-  // or null while it waits behind what was written before it.
+  // or null while it waits behind what was written before it, and how many
+  // bytes had come by then.
   #pings = [];
 
   // The connection is up: `answers` when the machine answers pings.
@@ -44,9 +55,10 @@ export class Liveness {
     this.#pings = [];
   }
 
-  // Something came from the machine.
-  hear(now) {
+  // `bytes` came from the machine.
+  hear(now, bytes = 0) {
     this.heard = now;
+    this.received += bytes;
   }
 
   // The machine answered the oldest ping.
@@ -60,10 +72,11 @@ export class Liveness {
   // behind a large paste reaches the machine only after the paste, however
   // well the connection works.
   ping() {
-    const ping = { taken: null };
+    const ping = { taken: null, received: 0 };
     this.#pings.push(ping);
     return (now) => {
       ping.taken = now;
+      ping.received = this.received;
     };
   }
 
@@ -103,7 +116,8 @@ export class Liveness {
   // Why to connect again at `now`, or null while the connection works.
   check(now) {
     // The oldest ping not answered yet, if the browser took it.
-    const waited = this.#pings[0]?.taken ?? null;
+    const oldest = this.#pings[0];
+    const waited = oldest?.taken ?? null;
     let silent = now - this.heard;
     if (this.answers) {
       // Pings that wait behind a large paste ask nothing yet, and the
@@ -113,7 +127,19 @@ export class Liveness {
     if (silent > SILENT_MS) {
       return `nothing came from the machine for ${seconds(now - this.heard)}${this.answers ? ", not even answers to pings" : ""}`;
     }
-    if (this.answers && waited !== null && now - waited > UNANSWERED_MS) {
+    // Its answer may still wait behind what the machine sent before the
+    // ping reached it, while that keeps coming: all of it comes after the
+    // browser took the ping.
+    const queued =
+      waited !== null &&
+      now - this.heard < MOVING_MS &&
+      this.received - oldest.received < QUEUED_BYTES;
+    if (
+      this.answers &&
+      waited !== null &&
+      now - waited > UNANSWERED_MS &&
+      !queued
+    ) {
       return `the machine answered no ping for ${seconds(now - waited)} after the browser took it, so it does not hear this page`;
     }
     const stuck = this.writing ? now - this.wrote : 0;
