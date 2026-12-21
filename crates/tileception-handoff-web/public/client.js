@@ -10,6 +10,8 @@ import init, {
   cleanCode,
   protocolVersion,
 } from "./pkg/tileception_handoff_web.js";
+// What only newer builds have, looked up so an older build still loads.
+import * as wasm from "./pkg/tileception_handoff_web.js";
 import { codeOf, typable, typed } from "./keys.js";
 import { Liveness } from "./liveness.js";
 import { ago, journal } from "./report.js";
@@ -197,6 +199,18 @@ export function browserName() {
   }
 
   return platform ? `${brand} on ${platform}` : brand;
+}
+
+// Whether the wasm reports the machine's answers to pings. The service
+// worker fetches it apart from this file, so after a failed fetch an older
+// build may run with this page: it takes the answers without a word, and
+// waiting for them would connect again and again on a working link.
+function hearsAnswers() {
+  try {
+    return wasm.hearsAnswers?.() === true;
+  } catch {
+    return false;
+  }
 }
 
 function toBase64(bytes) {
@@ -798,7 +812,10 @@ export class Client extends EventTarget {
           return;
         }
         link.since = performance.now();
-        link.live.linked(link.since, (event.features & ANSWERS) !== 0);
+        link.live.linked(
+          link.since,
+          (event.features & ANSWERS) !== 0 && hearsAnswers(),
+        );
         journal.note(`connected, features ${event.features}`);
         this.stopped = this.locked = this.extra = false;
         this.#makesScreens = (event.features & EXTRA) !== 0;

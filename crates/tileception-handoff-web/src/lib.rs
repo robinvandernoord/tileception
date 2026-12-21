@@ -38,6 +38,15 @@ pub fn protocol_version() -> u32 {
     PROTOCOL
 }
 
+/// Whether this build reports a machine's answers to pings as `ping` events.
+/// The page and this wasm are fetched separately and may come from different
+/// releases: an older build takes the answers without a word, so a page that
+/// waited for them would connect again and again.
+#[wasm_bindgen(js_name = hearsAnswers)]
+pub fn hears_answers() -> bool {
+    true
+}
+
 /// Pairing codes are typed with spaces or dashes at times.
 #[wasm_bindgen(js_name = cleanCode)]
 pub fn clean_code(code: &str) -> String {
