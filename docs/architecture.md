@@ -194,8 +194,16 @@ static page at `web.tileception.space` (`crates/tileception-handoff-web`).
   silence limit ended the link. With them, a page whose ping goes unanswered
   for 6 s after the browser took it connects again. The time counts from
   then, not from when the ping was written, because pings wait behind a large
-  paste on the same stream; the checks are in `public/liveness.js`, which
-  `tests/liveness.test.mjs` runs against a simulated link. A page also connects again when a write to its
+  paste on the same stream. The answer, in turn, follows what the machine
+  already sent: while that keeps coming, the page waits until 1 MiB came
+  after the ping (the bridge's 512 KiB QUIC send window and the socket
+  buffers before it) before it calls the ping unanswered, so a slow
+  download from the machine does not end the link. The checks are in
+  `public/liveness.js`, which `tests/liveness.test.mjs` runs against a
+  simulated link. The page waits for answers only when its wasm says it
+  reports them (`hearsAnswers`): the service worker fetches the page's files
+  one by one, so an older wasm may run with a newer page, and it takes the
+  answers without a word. A page also connects again when a write to its
   stream fails or the browser takes nothing it writes for 5 s, and its
   connection report says what waits to be sent and when the machine last
   answered.
