@@ -334,10 +334,6 @@ fn count(log: &[String], line: &str) -> usize {
     log.iter().filter(|candidate| *candidate == line).count()
 }
 
-fn position(log: &[String], line: &str) -> usize {
-    log.iter().position(|candidate| candidate == line).unwrap_or_else(|| panic!("no {line:?} in {log:?}"))
-}
-
 /// The vertical scrolling the program got, apart from stops.
 fn scrolled(log: &[String]) -> f64 {
     log.iter()
@@ -368,14 +364,9 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
     desktop.frame();
     let lift = desktop.take();
 
-    // Both fingers reach the program as touch first.
-    assert_eq!(count(&before_lift, "touch down 0"), 1, "{before_lift:?}");
-    assert_eq!(count(&before_lift, "touch down 1"), 1, "{before_lift:?}");
-    // Then the first finger is lifted, the other cancelled, and the rest scrolls.
-    let lifted = position(&before_lift, "touch up 0");
-    let cancel = position(&before_lift, "touch cancel");
-    let finger = position(&before_lift, "axis source Finger");
-    assert!(position(&before_lift, "touch down 1") < lifted && lifted < cancel && cancel < finger, "{before_lift:?}");
+    // EXPERIMENT C: both fingers are held back, so the program gets no
+    // touch at all, only the scrolling.
+    assert!(!before_lift.iter().any(|line| line.starts_with("touch")), "{before_lift:?}");
     assert!(!before_lift.iter().any(|line| line.starts_with("pointer button")), "{before_lift:?}");
     // The content follows the fingers: down on the screen scrolls up.
     assert!(scrolled(&before_lift) < -10.0, "{before_lift:?}");
@@ -403,7 +394,11 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
     desktop.lift(1);
     desktop.frame();
     let alternating = desktop.take();
-    assert_eq!(count(&alternating, "touch cancel"), 1, "{alternating:?}");
+    assert!(
+        alternating.iter().any(|line| line == "axis source Finger")
+            && !alternating.iter().any(|line| line.starts_with("touch")),
+        "{alternating:?}"
+    );
     assert!(alternating.iter().any(|line| line == "axis stop HorizontalScroll"), "{alternating:?}");
 
     // On such a screen one finger may send two frames before the other
@@ -424,7 +419,10 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
     desktop.lift(1);
     desktop.frame();
     let uneven = desktop.take();
-    assert_eq!(count(&uneven, "touch cancel"), 1, "{uneven:?}");
+    assert!(
+        uneven.iter().any(|line| line == "axis source Finger") && !uneven.iter().any(|line| line.starts_with("touch")),
+        "{uneven:?}"
+    );
 
     // A pan recognised in one frame and lifted right away still scrolls as
     // far as the fingers went.
@@ -439,7 +437,10 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
     desktop.lift(1);
     desktop.frame();
     let quick = desktop.take();
-    assert_eq!(count(&quick, "touch cancel"), 1, "{quick:?}");
+    assert!(
+        quick.iter().any(|line| line == "axis source Finger") && !quick.iter().any(|line| line.starts_with("touch")),
+        "{quick:?}"
+    );
     assert!((scrolled(&quick) + 24.0).abs() < 0.01, "{quick:?}");
     assert!(quick.iter().any(|line| line == "axis stop VerticalScroll"), "{quick:?}");
 
@@ -514,7 +515,11 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
     desktop.lift(1);
     desktop.frame();
     let from_edge = desktop.take();
-    assert_eq!(count(&from_edge, "touch cancel"), 1, "{from_edge:?}");
+    assert!(
+        from_edge.iter().any(|line| line == "axis source Finger")
+            && !from_edge.iter().any(|line| line.starts_with("touch")),
+        "{from_edge:?}"
+    );
     assert!(scrolled(&from_edge) < -10.0, "{from_edge:?}");
 }
 

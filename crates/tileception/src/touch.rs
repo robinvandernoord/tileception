@@ -93,6 +93,21 @@ pub struct Touch {
     time: u32,
     /// Two fingers on a program, watched for a pan.
     watch: Option<Watch>,
+    /// Fingers on a program that it has not been sent yet (experiment C).
+    held: Vec<TouchSlot>,
+    /// Counts holds, so a timer for an earlier one does nothing.
+    hold_count: u32,
+}
+
+/// EXPERIMENT C: how long the first finger on a program is held back from it,
+/// in milliseconds, so that a second finger landing meanwhile can be watched
+/// for a pan before the program sees any touch. `TILECEPTION_TOUCH_HOLD_MS`
+/// sets it; 0 turns it off.
+fn hold_ms() -> u32 {
+    static HOLD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *HOLD.get_or_init(|| {
+        std::env::var("TILECEPTION_TOUCH_HOLD_MS").ok().and_then(|value| value.parse().ok()).unwrap_or(60)
+    })
 }
 
 /// Two fingers watched for a pan.
@@ -277,13 +292,31 @@ impl Tileception {
         let count = self.touch.fingers.len();
         match mode {
             Mode::Client if together && count >= 3 && !self.is_locked() => {
+                self.touch.held.clear();
                 let touch = self.seat.get_touch().expect("seat has touch");
                 touch.cancel(self);
                 self.touch_take(count);
             }
+            Mode::Client if together && count == 2 && !self.is_locked() && !self.touch.held.is_empty() => {
+                // Both are held while they are watched.
+                tracing::info!(
+                    "touch hold: second finger {} ms after the first",
+                    time.wrapping_sub(self.touch.first_down)
+                );
+                self.touch.held.push(slot);
+                self.touch.hold_count += 1;
+                self.touch_watch_start(slot, pos);
+                if self.touch.watch.is_none() {
+                    self.touch_release_held();
+                }
+            }
             Mode::Client if together && count == 2 && !self.is_locked() => {
                 self.touch_down_more(slot, pos, time);
                 self.touch_watch_start(slot, pos);
+            }
+            Mode::Client if !self.touch.held.is_empty() => {
+                self.touch_release_held();
+                self.touch_down_more(slot, pos, time);
             }
             Mode::Scroll { .. } if together && count >= 3 && !self.is_locked() => {
                 self.touch_scroll_stop(time);
@@ -343,12 +376,53 @@ impl Tileception {
         if self.touch_target(pos).is_some() {
             self.touch.mode = Some(Mode::Client);
             self.touch_focus(pos);
-            self.touch_down_more(slot, pos, time);
+            if hold_ms() > 0 && !self.is_locked() {
+                self.touch_hold(slot);
+            } else {
+                self.touch_down_more(slot, pos, time);
+            }
         } else {
             self.touch.mode = Some(Mode::Pointer(slot));
             self.on_motion(pos, time);
             self.on_button(BTN_LEFT, ButtonState::Pressed, time);
         }
+    }
+
+    /// Holds a first finger back from the program for a moment.
+    fn touch_hold(&mut self, slot: TouchSlot) {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        self.touch.held.push(slot);
+        self.touch.hold_count += 1;
+        let count = self.touch.hold_count;
+        let timer = Timer::from_duration(std::time::Duration::from_millis(u64::from(hold_ms())));
+        let _ = self.loop_handle.insert_source(timer, move |_, _, state| {
+            if state.touch.hold_count == count && state.touch.mode == Some(Mode::Client) {
+                state.touch_release_held();
+            }
+            TimeoutAction::Drop
+        });
+    }
+
+    /// Sends the program the fingers held back from it, from where they went
+    /// down to where they are now.
+    fn touch_release_held(&mut self) {
+        let held = std::mem::take(&mut self.touch.held);
+        self.touch.hold_count += 1;
+        if held.is_empty() {
+            return;
+        }
+        let time = self.touch.time;
+        let touch = self.seat.get_touch().expect("seat has touch");
+        for slot in held {
+            let Some(finger) = self.touch.fingers.get(&slot).copied() else { continue };
+            let focus = self.touch_target(finger.start);
+            let event = DownEvent { slot, location: finger.start, serial: SERIAL_COUNTER.next_serial(), time };
+            touch.down(self, focus, &event);
+            if finger.now != finger.start {
+                touch.motion(self, None, &MotionEvent { slot, location: finger.now, time });
+            }
+        }
+        touch.frame(self);
     }
 
     /// Another finger joining a touch that is not a gesture.
@@ -477,6 +551,16 @@ impl Tileception {
 
     fn touch_motion_to(&mut self, slot: TouchSlot, pos: Point<f64, Logical>, time: u32) {
         match self.touch.mode {
+            // A held finger waits, unless it is alone and starts a drag.
+            Some(Mode::Client) if self.touch.held.contains(&slot) => {
+                let finger = self.touch.fingers.get(&slot).copied();
+                let moved = finger.is_some_and(|finger| {
+                    (finger.now - finger.start).x.hypot((finger.now - finger.start).y) >= PAN_STILL
+                });
+                if self.touch.watch.is_none() && moved {
+                    self.touch_release_held();
+                }
+            }
             Some(Mode::Client) => {
                 let touch = self.seat.get_touch().expect("seat has touch");
                 // The grab keeps each finger on the surface it went down on.
@@ -534,6 +618,9 @@ impl Tileception {
     fn touch_lift(&mut self, slot: TouchSlot, time: u32) {
         match self.touch.mode {
             Some(Mode::Client) => {
+                if self.touch.held.contains(&slot) {
+                    self.touch_release_held();
+                }
                 let touch = self.seat.get_touch().expect("seat has touch");
                 touch.up(self, &UpEvent { slot, serial: SERIAL_COUNTER.next_serial(), time });
             }
@@ -548,7 +635,12 @@ impl Tileception {
                 // Decided before the frame: smithay cancels only fingers
                 // with events not yet framed.
                 self.touch_watch();
-                if self.touch.mode == Some(Mode::Client) {
+                if self.touch.mode == Some(Mode::Client) && self.touch.watch.is_none() && self.touch.held.len() > 1 {
+                    // Not a pan after all: the program gets both fingers.
+                    self.touch_release_held();
+                }
+                // Nothing went out while every finger is held.
+                if self.touch.mode == Some(Mode::Client) && self.touch.held.is_empty() {
                     let touch = self.seat.get_touch().expect("seat has touch");
                     touch.frame(self);
                 }
@@ -604,6 +696,13 @@ impl Tileception {
                 // The mouse button lets go, as the first finger's touch is
                 // lifted below.
                 self.on_button(BTN_LEFT, ButtonState::Released, time);
+                self.touch_scroll_start(watch);
+            }
+            // Held back: the program never saw them.
+            TwoFingers::Pan if !self.touch.held.is_empty() => {
+                self.touch.watch = None;
+                self.touch.held.clear();
+                self.touch.hold_count += 1;
                 self.touch_scroll_start(watch);
             }
             TwoFingers::Pan => {
@@ -683,6 +782,8 @@ impl Tileception {
             _ => {}
         }
         self.touch.watch = None;
+        self.touch.held.clear();
+        self.touch.hold_count += 1;
         self.touch.fingers.clear();
     }
 
