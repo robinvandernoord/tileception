@@ -200,12 +200,12 @@ impl Tileception {
                 state.send_layer_frames(elapsed);
             });
         }
-        self.check_redraw(&mut headless);
+        let started = self.check_redraw(&mut headless);
         self.headless = Some(headless);
         self.release_all_fifo();
         self.after_frame();
-        let checking = self.headless.as_ref().is_some_and(|headless| headless.check.is_some());
-        let next = checking.then(|| self.next_due(Instant::now()));
+        // From when the scenes were built, as on DRM.
+        let next = started.map(|started| self.next_due(started));
         if let Some(check) = self.headless.as_mut().and_then(|headless| headless.check.as_mut()) {
             check.next = match (next, check.carried.take()) {
                 (Some(next), Some(carried)) => Some(next.min(carried)),
@@ -216,8 +216,9 @@ impl Tileception {
 
     /// With the redraw check on: whether this tick changed a screen, and a
     /// warning when DRM would not have drawn that change.
-    fn check_redraw(&mut self, headless: &mut Headless) {
-        let Some(check) = headless.check.as_mut() else { return };
+    /// Returns when it started building the scenes.
+    fn check_redraw(&mut self, headless: &mut Headless) -> Option<Instant> {
+        let check = headless.check.as_mut()?;
         // On DRM a frame for something due is drawn once it is due, so it
         // shows the change.
         let started = Instant::now();
@@ -257,5 +258,6 @@ impl Tileception {
             );
         }
         check.pacing.passed(!changed.is_empty(), asked, due);
+        Some(started)
     }
 }

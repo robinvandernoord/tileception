@@ -61,7 +61,8 @@ use smithay::{
 };
 use smithay::{
     desktop::utils::OutputPresentationFeedback,
-    reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback, utils::Monotonic,
+    reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
+    utils::{Clock, Monotonic},
 };
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 
@@ -82,16 +83,15 @@ const COLOR_FORMATS: &[Fourcc] = &[Fourcc::Argb8888, Fourcc::Abgr8888];
 /// How long before the next refresh a frame is drawn: time enough to build
 /// it and for the GPU to finish it.
 const RENDER_BUDGET: Duration = Duration::from_millis(6);
-/// How often a still screen is looked at for changes nothing asked to draw.
-const STILL_POLL: Duration = Duration::from_millis(100);
 
 pub struct Udev {
     pub session: LibSeatSession,
     pub renderer: GlesRenderer,
     gpus: Vec<Gpu>,
     render_pending: bool,
-    /// The timer that looks again for changes nothing asked to draw: a
-    /// grace frame after a change, or something due.
+    /// The timer that draws again without being asked: a grace frame after
+    /// a change, or something due ([`Tileception::next_due`]). A still
+    /// screen with nothing due has none: it is drawn when something asks.
     poll: Option<RegistrationToken>,
     /// Whether the screen has been still, for the grace frames.
     pacing: crate::redraw::Pacing,
@@ -148,6 +148,9 @@ struct Lit {
     /// each was made at, waiting for the queued frame's flip: what was
     /// committed for them showed if a refresh came before it.
     flipping: Vec<(OutputPresentationFeedback, u32)>,
+    /// The timer that sends frame callbacks at the next refresh, after a
+    /// frame that changed nothing.
+    callbacks: Option<RegistrationToken>,
 }
 
 /// A frame that changed nothing on screen: its feedback and fifo batch
@@ -189,6 +192,18 @@ fn unchanged_wait(output: &Output) -> Duration {
         _ => Duration::from_millis(16),
     };
     period + Duration::from_millis(1)
+}
+
+/// How long until the screen's next refresh, given its `latest` vblank (its
+/// time on the monotonic clock), the time `now` on that clock and the
+/// screen's refresh `period`; a whole period when the kernel cannot say.
+fn until_refresh(latest: Option<(u32, Duration)>, now: Duration, period: Duration) -> Duration {
+    let period_ns = period.as_nanos().max(1);
+    let left = match latest {
+        Some((_, vblank)) => period_ns - now.saturating_sub(vblank).as_nanos() % period_ns,
+        None => period_ns,
+    };
+    Duration::from_nanos(u64::try_from(left).unwrap_or(u64::MAX)).max(Duration::from_millis(1))
 }
 
 /// Reports what was committed for a frame that changed nothing as shown at
@@ -835,6 +850,7 @@ impl Tileception {
             mirror: None,
             unchanged: Vec::new(),
             flipping: Vec::new(),
+            callbacks: None,
         });
     }
 
@@ -1108,6 +1124,9 @@ impl Tileception {
             return;
         }
         let now = self.now();
+        // What comes due from here on is drawn next: also a change that
+        // comes while this frame is being made.
+        let drawn_at = Instant::now();
         // The duck moves on before drawing, so a frame drawn for its next
         // step shows that step.
         self.update_duck();
@@ -1165,6 +1184,7 @@ impl Tileception {
                             Ok(elements)
                         };
                         let renderer = gpu.renderer.as_mut().unwrap_or(&mut udev.renderer);
+                        let mut unchanged = false;
                         let rendered = match &elements {
                             Ok(elements) => lit
                                 .drm_output
@@ -1223,6 +1243,7 @@ impl Tileception {
                                 }
                             }
                             Ok(result) => {
+                                unchanged = true;
                                 // Nothing changed on screen: what was committed is
                                 // already shown.
                                 let locked = state.is_locked();
@@ -1270,16 +1291,36 @@ impl Tileception {
                                 release_now.extend(state.fifo_in_flight(batch));
                             }
                         }
-                        let elapsed = state.start.elapsed();
-                        // Minimized windows are hidden: no frames, so they need not draw.
-                        // Windows in every area of a split screen draw.
-                        for (_, window) in state.windows.iter().filter(|(window_id, _)| state.screen_shows(**window_id))
-                        {
-                            window.send_frame(&lit.output, elapsed, Some(Duration::ZERO), |_, _| {
-                                Some(lit.output.clone())
-                            });
+                        if unchanged {
+                            // Programs that committed without changing
+                            // anything draw again at the screen's pace
+                            // rather than at once, over and over.
+                            if lit.callbacks.is_none() {
+                                let now = Duration::from(Clock::<Monotonic>::new().now());
+                                let period = match crate::frame_timing::refresh_of(&lit.output) {
+                                    smithay::wayland::presentation::Refresh::Fixed(period) => period,
+                                    _ => Duration::from_millis(16),
+                                };
+                                let wait = until_refresh(latest_vblank(&gpu.manager, lit.crtc), now, period);
+                                let crtc = lit.crtc;
+                                lit.callbacks = state
+                                    .loop_handle
+                                    .insert_source(Timer::from_duration(wait), move |_, _, state| {
+                                        state.send_paced_callbacks(node, crtc);
+                                        TimeoutAction::Drop
+                                    })
+                                    .inspect_err(|error| tracing::warn!("frame callback timer: {error}"))
+                                    .ok();
+                                if lit.callbacks.is_none() {
+                                    state.send_frame_callbacks(&lit.output);
+                                }
+                            }
+                        } else {
+                            if let Some(token) = lit.callbacks.take() {
+                                state.loop_handle.remove(token);
+                            }
+                            state.send_frame_callbacks(&lit.output);
                         }
-                        state.send_layer_frames(elapsed);
                     });
                 }
             }
@@ -1308,15 +1349,31 @@ impl Tileception {
         self.sleep_frame_queued(queued || !all_locked_shown);
         self.after_frame();
         // After the housekeeping, which may have started something.
-        self.arm_poll();
+        self.arm_poll(drawn_at);
+    }
+
+    /// Sends a screen's frame callbacks at its refresh, after a frame that
+    /// changed nothing.
+    fn send_paced_callbacks(&mut self, node: DrmNode, crtc: crtc::Handle) {
+        let Some(udev) = self.udev.as_mut() else { return };
+        let showing = udev.session.is_active() && !self.idle.off;
+        let Some(lit) = udev.lit_mut(node, crtc) else { return };
+        lit.callbacks = None;
+        if !lit.enabled || !showing {
+            return;
+        }
+        let output = lit.output.clone();
+        self.with_output(&output, |state| state.send_frame_callbacks(&output));
+        let _ = self.display_handle.flush_clients();
     }
 
     /// Looks at the screens again without being asked: for a grace frame
-    /// after a change, and when something drawn is due to change. Screens
-    /// waiting for a flip draw after it anyway.
-    fn arm_poll(&mut self) {
+    /// after a change, and when something drawn is due to change after the
+    /// frame drawn at `drawn_at`. Screens waiting for a flip draw after it
+    /// anyway.
+    fn arm_poll(&mut self, drawn_at: Instant) {
+        let due = self.next_due(drawn_at);
         let now = Instant::now();
-        let due = self.next_due(now);
         let Some(udev) = self.udev.as_mut() else { return };
         udev.next = due;
         let waiting = udev
@@ -1327,12 +1384,7 @@ impl Tileception {
         if udev.poll.is_some() || !waiting {
             return;
         }
-        let next = match udev.pacing.next(due, now) {
-            Some((wait, true)) if wait <= STILL_POLL => Some((wait, true)),
-            _ if udev.pacing.still() => Some((STILL_POLL, false)),
-            next => next,
-        };
-        let Some((wait, due)) = next else { return };
+        let Some((wait, due)) = udev.pacing.next(due, now) else { return };
         udev.poll = self
             .loop_handle
             .insert_source(Timer::from_duration(wait), move |_, _, state| {
@@ -1414,5 +1466,24 @@ impl Tileception {
         {
             tracing::warn!("could not switch to VT {vt_number}: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_callbacks_wait_for_the_next_refresh() {
+        let millis = Duration::from_millis;
+        let period = millis(16);
+        // 5 ms after a vblank, the next comes 11 ms later.
+        assert_eq!(until_refresh(Some((7, millis(100))), millis(105), period), millis(11));
+        // Several refreshes later, still on the same beat.
+        assert_eq!(until_refresh(Some((7, millis(100))), millis(140), period), millis(8));
+        // Right on a vblank: the next one.
+        assert_eq!(until_refresh(Some((7, millis(100))), millis(100), period), period);
+        // The kernel could not say: a whole refresh.
+        assert_eq!(until_refresh(None, millis(100), period), period);
     }
 }

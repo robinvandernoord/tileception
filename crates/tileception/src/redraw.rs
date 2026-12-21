@@ -115,12 +115,19 @@ pub fn step(since: Instant, now: Instant, every: Duration) -> Due {
 /// The wall clock's next whole minute, as an instant, so a clock showing
 /// minutes changes then.
 pub fn next_minute(now: Instant) -> Due {
-    next_wall(now, SystemTime::now(), 60_000)
+    next_wall(now, wall_at(now), 60_000)
 }
 
 /// The wall clock's next whole second, for a clock showing seconds.
 pub fn next_second(now: Instant) -> Due {
-    next_wall(now, SystemTime::now(), 1000)
+    next_wall(now, wall_at(now), 1000)
+}
+
+/// The wall clock as it was at `now`, which may have passed: a change
+/// after it is still to be drawn.
+pub fn wall_at(now: Instant) -> SystemTime {
+    let since = Instant::now().saturating_duration_since(now);
+    SystemTime::now().checked_sub(since).unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
 /// When the wall clock at `wall` (read at `now`) next passes a whole

@@ -1817,7 +1817,8 @@ fn boot_time() -> Option<std::time::Duration> {
 
 /// When the uptime shown next changes: at its next whole minute.
 fn uptime_due(now: std::time::Instant) -> Due {
-    boot_time().map_or(Due::Never, |since_boot| {
+    let since = std::time::Instant::now().saturating_duration_since(now);
+    boot_time().map(|booted| booted.saturating_sub(since)).map_or(Due::Never, |since_boot| {
         let into = since_boot.as_nanos() % 60_000_000_000;
         let left = u64::try_from(60_000_000_000 - into).unwrap_or(0);
         Due::Then(now + std::time::Duration::from_nanos(left) + std::time::Duration::from_millis(2))
