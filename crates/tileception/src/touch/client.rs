@@ -6,7 +6,7 @@ use std::{
     os::{fd::AsFd, unix::net::UnixStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -35,11 +35,16 @@ type Log = Arc<Mutex<Vec<String>>>;
 
 struct Program {
     log: Log,
-    mapped: Arc<AtomicBool>,
+    /// How many windows have been drawn.
+    mapped: Arc<AtomicUsize>,
     shm: wl_shm::WlShm,
+    windows: Vec<Window>,
+    devices: Option<(wl_touch::WlTouch, wl_pointer::WlPointer)>,
+}
+
+struct Window {
     surface: wl_surface::WlSurface,
     size: (i32, i32),
-    devices: Option<(wl_touch::WlTouch, wl_pointer::WlPointer)>,
     buffer: Option<wl_buffer::WlBuffer>,
 }
 
@@ -76,12 +81,12 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Program {
     }
 }
 
-impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Program {
+impl Dispatch<xdg_toplevel::XdgToplevel, usize> for Program {
     fn event(
         program: &mut Self,
         _: &xdg_toplevel::XdgToplevel,
         event: xdg_toplevel::Event,
-        _: &(),
+        index: &usize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -89,36 +94,41 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Program {
             && width > 0
             && height > 0
         {
-            program.size = (width, height);
+            program.windows[*index].size = (width, height);
         }
     }
 }
 
-impl Dispatch<xdg_surface::XdgSurface, ()> for Program {
+impl Dispatch<xdg_surface::XdgSurface, usize> for Program {
     fn event(
         program: &mut Self,
         xdg: &xdg_surface::XdgSurface,
         event: xdg_surface::Event,
-        _: &(),
+        index: &usize,
         _: &Connection,
         queue: &QueueHandle<Self>,
     ) {
         let xdg_surface::Event::Configure { serial } = event else { return };
         xdg.ack_configure(serial);
-        let (width, height) = program.size;
+        let shm = program.shm.clone();
+        let window = &mut program.windows[*index];
+        let (width, height) = window.size;
         let length = width * height * 4;
         let file = File::from(memfd_create(c"tileception-touch-test", MemfdFlags::CLOEXEC).expect("memfd"));
         file.set_len(length as u64).expect("buffer size");
-        let pool = program.shm.create_pool(file.as_fd(), length, queue, ());
+        let pool = shm.create_pool(file.as_fd(), length, queue, ());
         let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, queue, ());
         pool.destroy();
-        program.surface.attach(Some(&buffer), 0, 0);
-        program.surface.damage_buffer(0, 0, width, height);
-        program.surface.commit();
-        if let Some(old) = program.buffer.replace(buffer) {
+        window.surface.attach(Some(&buffer), 0, 0);
+        window.surface.damage_buffer(0, 0, width, height);
+        window.surface.commit();
+        let first = window.buffer.is_none();
+        if let Some(old) = window.buffer.replace(buffer) {
             old.destroy();
         }
-        program.mapped.store(true, Ordering::SeqCst);
+        if first {
+            program.mapped.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -190,8 +200,8 @@ delegate_noop!(Program: ignore wl_shm::WlShm);
 delegate_noop!(Program: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Program: ignore wl_buffer::WlBuffer);
 
-/// Runs a program with one window until the compositor goes away.
-fn run_program(stream: UnixStream, log: Log, mapped: Arc<AtomicBool>) {
+/// Runs a program with `count` windows until the compositor goes away.
+fn run_program(stream: UnixStream, count: usize, log: Log, mapped: Arc<AtomicUsize>) {
     let connection = Connection::from_socket(stream).expect("connection");
     let (globals, mut queue) = registry_queue_init::<Program>(&connection).expect("registry");
     let handle = queue.handle();
@@ -199,16 +209,22 @@ fn run_program(stream: UnixStream, log: Log, mapped: Arc<AtomicBool>) {
     let shm: wl_shm::WlShm = globals.bind(&handle, 1..=1, ()).expect("wl_shm");
     let base: xdg_wm_base::XdgWmBase = globals.bind(&handle, 1..=1, ()).expect("xdg_wm_base");
     let _seat: wl_seat::WlSeat = globals.bind(&handle, 5..=7, ()).expect("wl_seat");
-    let surface = compositor.create_surface(&handle, ());
-    let xdg = base.get_xdg_surface(&surface, &handle, ());
-    let toplevel = xdg.get_toplevel(&handle, ());
-    toplevel.set_app_id("touch-test".into());
-    surface.commit();
-    let mut program = Program { log, mapped, shm, surface, size: (640, 480), devices: None, buffer: None };
+    let mut windows = Vec::new();
+    let mut roles = Vec::new();
+    for index in 0..count {
+        let surface = compositor.create_surface(&handle, ());
+        let xdg = base.get_xdg_surface(&surface, &handle, index);
+        let toplevel = xdg.get_toplevel(&handle, index);
+        toplevel.set_app_id("touch-test".into());
+        surface.commit();
+        windows.push(Window { surface, size: (640, 480), buffer: None });
+        roles.push((xdg, toplevel));
+    }
+    let mut program = Program { log, mapped, shm, windows, devices: None };
     while queue.blocking_dispatch(&mut program).is_ok() {}
 }
 
-/// A compositor with one screen and the program's window on it.
+/// A compositor with one screen and the program's windows on it.
 struct Desktop {
     event_loop: EventLoop<'static, Tileception>,
     state: Tileception,
@@ -217,8 +233,10 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new() -> Option<Self> {
+    fn new(windows: usize) -> Option<Self> {
         if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+            // CI provides one, so a pass there means the test ran.
+            assert!(std::env::var_os("CI").is_none(), "the compositor needs XDG_RUNTIME_DIR for its socket");
             eprintln!("skipped: the compositor needs XDG_RUNTIME_DIR for its socket");
             return None;
         }
@@ -242,14 +260,18 @@ impl Desktop {
         let (ours, theirs) = UnixStream::pair().expect("socket pair");
         state.display_handle.insert_client(ours, Arc::new(crate::state::ClientState::default())).expect("client");
         let log = Log::default();
-        let mapped = Arc::new(AtomicBool::new(false));
+        let mapped = Arc::new(AtomicUsize::new(0));
         {
             let (log, mapped) = (log.clone(), mapped.clone());
-            std::thread::spawn(move || run_program(theirs, log, mapped));
+            std::thread::spawn(move || run_program(theirs, windows, log, mapped));
         }
         let mut desktop = Self { event_loop, state, log, time: 1000 };
         let centre = desktop.centre();
-        desktop.until(|desktop| mapped.load(Ordering::SeqCst) && desktop.state.surface_under(centre).is_some());
+        desktop.until(|desktop| {
+            mapped.load(Ordering::SeqCst) == windows
+                && desktop.state.windows.len() == windows
+                && (windows > 1 || desktop.state.surface_under(centre).is_some())
+        });
         Some(desktop)
     }
 
@@ -332,7 +354,7 @@ fn scrolled(log: &[String]) -> f64 {
 
 #[test]
 fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
-    let Some(mut desktop) = Desktop::new() else { return };
+    let Some(mut desktop) = Desktop::new(1) else { return };
     desktop.take();
 
     // Two fingers pan down, in frames of both fingers, as a touchscreen sends.
@@ -389,6 +411,43 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
     let alternating = desktop.take();
     assert_eq!(count(&alternating, "touch cancel"), 1, "{alternating:?}");
     assert!(alternating.iter().any(|line| line == "axis stop HorizontalScroll"), "{alternating:?}");
+
+    // On such a screen one finger may send two frames before the other
+    // catches up; that is still a pan.
+    desktop.pause();
+    desktop.down(0, (-50.0, 0.0));
+    desktop.frame();
+    desktop.down(1, (50.0, 0.0));
+    desktop.frame();
+    desktop.motion(0, (-34.0, 0.0));
+    desktop.frame();
+    desktop.motion(0, (-30.0, 0.0));
+    desktop.frame();
+    desktop.motion(1, (70.0, 0.0));
+    desktop.frame();
+    desktop.lift(0);
+    desktop.frame();
+    desktop.lift(1);
+    desktop.frame();
+    let uneven = desktop.take();
+    assert_eq!(count(&uneven, "touch cancel"), 1, "{uneven:?}");
+
+    // A pan recognised in one frame and lifted right away still scrolls as
+    // far as the fingers went.
+    desktop.pause();
+    desktop.down(0, (-50.0, 0.0));
+    desktop.down(1, (50.0, 0.0));
+    desktop.frame();
+    desktop.motion(0, (-50.0, 24.0));
+    desktop.motion(1, (50.0, 24.0));
+    desktop.frame();
+    desktop.lift(0);
+    desktop.lift(1);
+    desktop.frame();
+    let quick = desktop.take();
+    assert_eq!(count(&quick, "touch cancel"), 1, "{quick:?}");
+    assert!((scrolled(&quick) + 24.0).abs() < 0.01, "{quick:?}");
+    assert!(quick.iter().any(|line| line == "axis stop VerticalScroll"), "{quick:?}");
 
     // A finger that joins late plays no part: it moves nothing, and lifting
     // it does not stop the scroll.
@@ -463,4 +522,37 @@ fn a_program_sees_a_two_finger_pan_as_touch_then_scrolling() {
     let from_edge = desktop.take();
     assert_eq!(count(&from_edge, "touch cancel"), 1, "{from_edge:?}");
     assert!(scrolled(&from_edge) < -10.0, "{from_edge:?}");
+}
+
+#[test]
+fn two_fingers_on_different_windows_stay_touch() {
+    let Some(mut desktop) = Desktop::new(2) else { return };
+    let (left, right) = ((-200.0, 0.0), (200.0, 0.0));
+    let window = |desktop: &Desktop, offset| {
+        let (surface, _) = desktop.state.surface_under(desktop.point_at(offset))?;
+        desktop.state.window_of_surface(&surface)
+    };
+    desktop.until(|desktop| {
+        let (first, second) = (window(desktop, left), window(desktop, right));
+        first.is_some() && second.is_some() && first != second
+    });
+    desktop.take();
+    desktop.pause();
+    desktop.down(0, left);
+    desktop.down(1, right);
+    desktop.frame();
+    for step in 1..=6 {
+        let travel = f64::from(step) * 8.0;
+        desktop.motion(0, (left.0, travel));
+        desktop.motion(1, (right.0, travel));
+        desktop.frame();
+    }
+    desktop.lift(0);
+    desktop.lift(1);
+    desktop.frame();
+    let apart = desktop.take();
+    assert_eq!(count(&apart, "touch cancel"), 0, "{apart:?}");
+    assert_eq!(count(&apart, "touch up 0"), 1, "{apart:?}");
+    assert_eq!(count(&apart, "touch up 1"), 1, "{apart:?}");
+    assert!(!apart.iter().any(|line| line.starts_with("axis")), "{apart:?}");
 }

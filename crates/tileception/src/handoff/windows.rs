@@ -1354,7 +1354,7 @@ impl Tileception {
 
     /// The other machine's window under a point, if it is on top there: its
     /// popups first, as they are drawn above every window.
-    fn remote_under(&self, pos: Point<f64, Logical>) -> Option<WindowId> {
+    pub(crate) fn remote_under(&self, pos: Point<f64, Logical>) -> Option<WindowId> {
         use smithay::wayland::shell::wlr_layer::Layer;
         if self.handoff.windows.remote.is_empty()
             || self.layer_surface_under(pos, &[Layer::Overlay, Layer::Top]).is_some()

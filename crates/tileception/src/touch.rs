@@ -33,6 +33,7 @@ use smithay::{
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Point, SERIAL_COUNTER, Size, Transform},
 };
+use tileception_core::WindowId;
 
 use crate::{
     Tileception,
@@ -60,6 +61,9 @@ const PAN_SPREAD: f64 = 0.15;
 /// How alike their directions must be in a pan: the cosine of the angle
 /// between them.
 const PAN_ALIGN: f64 = 0.7;
+/// How long two fingers may look like something other than a pan, in
+/// milliseconds, before it is settled when one of them has not moved since.
+const DOUBT_MS: u32 = 100;
 
 /// Explicit device-name to connector mapping; no display matching heuristics.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -97,11 +101,30 @@ struct Watch {
     slots: [TouchSlot; 2],
     /// Where each was when the second one landed.
     start: [Point<f64, Logical>; 2],
-    /// The last frame looked like something else. Some screens, such as a
+    /// Their middle at the last frame, from where a scroll they turn out to
+    /// be starts.
+    centre: Point<f64, Logical>,
+    /// The fingers last looked like something else. Some screens, such as a
     /// handoff browser screen, send each finger in a frame of its own, so a
-    /// pan may look like a pinch until the other finger catches up; only a
-    /// second such frame in a row settles it.
-    doubt: bool,
+    /// pan may look like a pinch until the other finger catches up.
+    doubt: Option<Doubt>,
+}
+
+/// Since when two watched fingers look like something other than a pan, and
+/// which of them moved since.
+#[derive(Debug, Clone, Copy)]
+struct Doubt {
+    since: u32,
+    moved: [bool; 2],
+}
+
+/// What a finger landing somewhere touches, so two fingers on different
+/// windows are not taken for one pan.
+#[derive(Debug, Clone, PartialEq)]
+enum Touched {
+    Window(WindowId),
+    /// A surface of no window, such as a panel.
+    Surface(WlSurface),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -281,14 +304,38 @@ impl Tileception {
     }
 
     /// Watches a second finger and the first for a pan, if the first was
-    /// still waiting.
+    /// still waiting and both are on the same window.
     fn touch_watch_start(&mut self, slot: TouchSlot, pos: Point<f64, Logical>) {
-        let first = self.touch.fingers.iter().find(|(other, _)| **other != slot);
-        if let Some((first_slot, first)) = first
-            && (first.now - first.start).x.hypot((first.now - first.start).y) < PAN_STILL
-        {
-            self.touch.watch = Some(Watch { slots: [*first_slot, slot], start: [first.now, pos], doubt: false });
+        let first = self.touch.fingers.iter().find(|(other, _)| **other != slot).map(|(slot, first)| (*slot, *first));
+        let Some((first_slot, first)) = first else { return };
+        if (first.now - first.start).x.hypot((first.now - first.start).y) >= PAN_STILL {
+            return;
         }
+        let touched = self.touched(first.start);
+        if touched.is_none() || touched != self.touched(pos) {
+            return;
+        }
+        let (centre, _) = shape([first.now, pos].iter());
+        self.touch.watch = Some(Watch { slots: [first_slot, slot], start: [first.now, pos], centre, doubt: None });
+    }
+
+    /// The window a finger here touches: a program's, or another machine's
+    /// when the finger is the mouse for it.
+    fn touched(&self, pos: Point<f64, Logical>) -> Option<Touched> {
+        if matches!(self.touch.mode, Some(Mode::Pointer(_))) {
+            return self.remote_under(pos).map(Touched::Window);
+        }
+        let (surface, _) = self.touch_target(pos)?;
+        Some(match self.window_of_surface(&surface) {
+            Some(window) => Touched::Window(window),
+            None => {
+                let mut root = surface;
+                while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+                    root = parent;
+                }
+                Touched::Surface(root)
+            }
+        })
     }
 
     /// The first finger, as a program's touch or as the mouse.
@@ -379,6 +426,11 @@ impl Tileception {
         self.touch.time = time;
         finger.now = pos;
         let finger = *finger;
+        if let Some(Watch { slots, doubt: Some(doubt), .. }) = self.touch.watch.as_mut()
+            && let Some(index) = slots.iter().position(|watched| *watched == slot)
+        {
+            doubt.moved[index] = true;
+        }
         match self.touch.mode {
             Some(Mode::Edge(first, edge)) if first == slot => {
                 let delta = finger.now - finger.start;
@@ -504,19 +556,19 @@ impl Tileception {
             // A finger that is the mouse for another machine's window.
             Some(Mode::Pointer(_)) => self.touch_watch(),
             Some(Mode::Scroll { slots, centre, anchor }) => {
-                let (now, _) =
-                    shape(slots.iter().filter_map(|slot| self.touch.fingers.get(slot)).map(|finger| &finger.now));
+                let now = self.touch_centre(slots);
                 if now != centre {
                     self.touch.mode = Some(Mode::Scroll { slots, centre: now, anchor });
-                    // The content follows the fingers.
-                    let delta = now - centre;
-                    // An axis without movement would read as a stop.
-                    let moved = |amount: f64| Some(-amount).filter(|amount| *amount != 0.0);
-                    self.touch_scroll(moved(delta.x), moved(delta.y));
+                    self.touch_scroll_by(now - centre);
                 }
             }
             _ => {}
         }
+    }
+
+    /// The middle of two fingers.
+    fn touch_centre(&self, slots: [TouchSlot; 2]) -> Point<f64, Logical> {
+        shape(slots.iter().filter_map(|slot| self.touch.fingers.get(slot)).map(|finger| &finger.now)).0
     }
 
     /// Takes two fingers that pan over a program for scrolling, once a frame
@@ -530,22 +582,33 @@ impl Tileception {
             self.touch.watch = None;
             return;
         };
+        let time = self.touch.time;
+        let centre = self.touch_centre(watch.slots);
         match pan(watch.start, [first_now.now, second_now.now]) {
-            TwoFingers::Unsure => self.touch.watch = Some(Watch { doubt: false, ..watch }),
-            TwoFingers::Other if watch.doubt => self.touch.watch = None,
-            TwoFingers::Other => self.touch.watch = Some(Watch { doubt: true, ..watch }),
+            TwoFingers::Unsure => self.touch.watch = Some(Watch { centre, doubt: None, ..watch }),
+            // Settled once both fingers moved since it began to look so, or
+            // after a while if one of them stays.
+            TwoFingers::Other
+                if watch
+                    .doubt
+                    .is_some_and(|doubt| doubt.moved == [true, true] || time.wrapping_sub(doubt.since) >= DOUBT_MS) =>
+            {
+                self.touch.watch = None;
+            }
+            TwoFingers::Other => {
+                let doubt = watch.doubt.unwrap_or(Doubt { since: time, moved: [false, false] });
+                self.touch.watch = Some(Watch { centre, doubt: Some(doubt), ..watch });
+            }
             TwoFingers::Pan if matches!(self.touch.mode, Some(Mode::Pointer(_))) => {
                 self.touch.watch = None;
                 // The mouse button lets go, as the first finger's touch is
                 // lifted below.
-                let time = self.touch.time;
                 self.on_button(BTN_LEFT, ButtonState::Released, time);
-                self.touch_scroll_start(watch.slots);
+                self.touch_scroll_start(watch);
             }
             TwoFingers::Pan => {
                 self.touch.watch = None;
                 let touch = self.seat.get_touch().expect("seat has touch");
-                let time = self.touch.time;
                 // GTK makes the first finger a mouse button, and GTK3 and GTK4
                 // VTE keep it pressed through a cancel and go on selecting
                 // with the pointer, so that finger is lifted instead.
@@ -556,17 +619,28 @@ impl Tileception {
                 // frame, so the other gets one where it is.
                 touch.motion(self, None, &MotionEvent { slot: second, location: second_now.now, time });
                 touch.cancel(self);
-                self.touch_scroll_start(watch.slots);
+                self.touch_scroll_start(watch);
             }
         }
     }
 
-    /// Scrolls with two fingers from here on, under their middle.
-    fn touch_scroll_start(&mut self, slots: [TouchSlot; 2]) {
-        let (centre, _) = shape(slots.iter().filter_map(|slot| self.touch.fingers.get(slot)).map(|finger| &finger.now));
-        self.touch.mode = Some(Mode::Scroll { slots, centre, anchor: centre });
+    /// Scrolls with two watched fingers from here on, under their middle,
+    /// starting with how far they moved in this frame.
+    fn touch_scroll_start(&mut self, watch: Watch) {
+        let centre = self.touch_centre(watch.slots);
+        self.touch.mode = Some(Mode::Scroll { slots: watch.slots, centre, anchor: centre });
         // The scrolling goes to what is under the fingers.
         self.on_motion(centre, self.touch.time);
+        if centre != watch.centre {
+            self.touch_scroll_by(centre - watch.centre);
+        }
+    }
+
+    /// Scrolls as far as the fingers moved, so the content follows them.
+    fn touch_scroll_by(&mut self, delta: Point<f64, Logical>) {
+        // An axis without movement would read as a stop.
+        let moved = |amount: f64| Some(-amount).filter(|amount| *amount != 0.0);
+        self.touch_scroll(moved(delta.x), moved(delta.y));
     }
 
     /// Scrolls what is under the fingers, as a touchpad would.
