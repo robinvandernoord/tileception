@@ -67,6 +67,14 @@ pub enum CaptureTarget {
     Computer(crate::computer::Capture),
 }
 
+/// Completion sent back from the background PNG writer thread.
+pub(crate) struct ScreenshotDone {
+    request: u64,
+    label: Option<String>,
+    path: PathBuf,
+    result: Result<(), String>,
+}
+
 /// How long `tileception msg screenshot` waits for the frame it is taken from.
 pub(crate) const SCREENSHOT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -526,16 +534,14 @@ impl Tileception {
             }
             match capture.target {
                 CaptureTarget::File { path, request } => {
-                    let written = pixels(renderer, &mut texture, &scene, region).and_then(|rgba| {
-                        let (width, height) = (region.size.w as u32, region.size.h as u32);
-                        write_png(&path, width, height, &rgba)
-                            .map_err(|err| format!("could not write {}: {err}", path.display()))
-                    });
-                    match &written {
-                        Ok(()) => tracing::info!("screenshot saved to {}", path.display()),
-                        Err(err) => tracing::warn!("screenshot failed: {err}"),
+                    let (width, height) = (region.size.w as u32, region.size.h as u32);
+                    match pixels(renderer, &mut texture, &scene, region) {
+                        Ok(rgba) => self.write_screenshot_async(None, path, request, width, height, rgba),
+                        Err(err) => {
+                            tracing::warn!("screenshot failed: {err}");
+                            self.reply_later(request, Err(err));
+                        }
                     }
-                    self.reply_later(request, written.map(|()| "ok\n".to_string()));
                 }
                 CaptureTarget::Copy(mut copy) => {
                     let copied = if let Some(shown) = pointer_scene.as_ref().filter(|_| copy.cursor) {
@@ -805,7 +811,61 @@ fn copy_into_shm(buffer: &WlBuffer, width: i32, height: i32, rgba: &[u8]) -> Res
     .map_err(|err| format!("{err:?}"))?
 }
 
-pub(crate) fn write_png(path: &PathBuf, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+impl Tileception {
+    /// Encodes and writes a screenshot on a background thread, then answers
+    /// its deferred IPC request on the event loop.
+    pub(crate) fn write_screenshot_async(
+        &mut self,
+        label: Option<String>,
+        path: PathBuf,
+        request: u64,
+        width: u32,
+        height: u32,
+        mut rgba: Vec<u8>,
+    ) {
+        let sender = match &self.ipc.screenshot_done {
+            Some(sender) => sender.clone(),
+            None => {
+                let (send, receive) = smithay::reexports::calloop::channel::channel::<ScreenshotDone>();
+                match self.loop_handle.insert_source(receive, |event, _, state| {
+                    let smithay::reexports::calloop::channel::Event::Msg(done) = event else { return };
+                    let subject = done
+                        .label
+                        .as_deref()
+                        .map_or_else(|| "screenshot".to_string(), |name| format!("screenshot of {name}"));
+                    match &done.result {
+                        Ok(()) => tracing::info!("{subject} saved to {}", done.path.display()),
+                        Err(err) => tracing::warn!("{subject} failed: {err}"),
+                    }
+                    state.reply_later(done.request, done.result.map(|()| "ok\n".to_string()));
+                }) {
+                    Ok(_) => {
+                        self.ipc.screenshot_done = Some(send.clone());
+                        send
+                    }
+                    Err(err) => {
+                        tracing::warn!("could not watch screenshot writer: {err}");
+                        let result = write_png(&path, width, height, &mut rgba)
+                            .map_err(|write_err| format!("could not write {}: {write_err}", path.display()));
+                        self.reply_later(request, result.map(|()| "ok\n".to_string()));
+                        return;
+                    }
+                }
+            }
+        };
+        let spawned = std::thread::Builder::new().name("tileception-screenshot".into()).spawn(move || {
+            let result = write_png(&path, width, height, &mut rgba)
+                .map_err(|err| format!("could not write {}: {err}", path.display()));
+            let _ = sender.send(ScreenshotDone { request, label, path, result });
+        });
+        if let Err(err) = spawned {
+            tracing::warn!("could not spawn screenshot writer: {err}");
+            self.reply_later(request, Err(format!("could not start screenshot writer: {err}")));
+        }
+    }
+}
+
+pub(crate) fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: &mut [u8]) -> Result<(), String> {
     use std::io::Write as _;
     let file = std::fs::File::create(path).map_err(|err| err.to_string())?;
     let mut out = std::io::BufWriter::new(file);
@@ -814,9 +874,10 @@ pub(crate) fn write_png(path: &PathBuf, width: u32, height: u32, rgba: &[u8]) ->
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header().map_err(|err| err.to_string())?;
     // Opaque: the scene has no meaningful alpha.
-    let opaque: Vec<u8> =
-        rgba.as_chunks::<4>().0.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255]).collect();
-    writer.write_image_data(&opaque).map_err(|err| err.to_string())?;
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+    writer.write_image_data(rgba).map_err(|err| err.to_string())?;
     // The end of the file and what is still buffered: dropping them would
     // hide a full disk.
     writer.finish().map_err(|err| err.to_string())?;

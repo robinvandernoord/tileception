@@ -698,6 +698,11 @@ impl Tileception {
         self.notifications.while_locked.clear();
     }
 
+    /// The session unlocked: drop notifications retained for the lock screen.
+    pub fn notifications_unlocked(&mut self) {
+        self.notifications.while_locked.clear();
+    }
+
     /// Keeps what comes in while Tileception's own lock screen shows, as the
     /// history would (not transient ones), a replacement in its place.
     fn came_in_while_locked(&mut self, notification: &Arc<Notification>) {
@@ -1584,7 +1589,7 @@ fn is_file(name: &str) -> bool {
 /// Pixel data or an image file, scaled to fit a card and premultiplied.
 fn load_preview(notification: &Notification) -> Option<Preview> {
     let image = match &notification.image {
-        Some(Image::Rgba { width, height, data }) => image::RgbaImage::from_raw(*width, *height, data.clone())?,
+        Some(Image::Rgba { width, height, data }) => image::RgbaImage::from_raw(*width, *height, data.to_vec())?,
         Some(Image::Path(path)) if is_file(path) => read_picture(path)?,
         Some(_) => return None,
         None => {

@@ -1717,6 +1717,7 @@ impl Tileception {
             self.schedule_render();
         }
         if !changed.resources.is_empty() && self.settings.open {
+            self.invalidate_settings_client();
             self.schedule_render();
         }
     }

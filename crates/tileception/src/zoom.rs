@@ -13,7 +13,8 @@ use smithay::{
             Bind, Offscreen,
             damage::OutputDamageTracker,
             element::{
-                Kind, RenderElement,
+                Id, Kind, RenderElement,
+                solid::SolidColorRenderElement,
                 texture::{TextureRenderBuffer, TextureRenderElement},
             },
             gles::{GlesRenderer, GlesTexture},
@@ -34,6 +35,8 @@ pub struct Zoom {
     /// The presented area, in the screen's logical points.
     area: Rect,
     frame: Option<Frame>,
+    /// Persistent element id for the letterbox background.
+    backdrop: Id,
 }
 
 /// The screen at full size, drawn again only where it changed. Mirrored
@@ -113,7 +116,7 @@ impl Tileception {
             return;
         }
         let area = Rect::new(left, top, right - left, bottom - top);
-        self.zoom = Some(Zoom { output, area, frame: None });
+        self.zoom = Some(Zoom { output, area, frame: None, backdrop: Id::new() });
         // The pointer starts inside, so the first motion does not jump.
         let pointer = inside(area, self.pointer);
         if pointer != self.pointer {
@@ -189,6 +192,7 @@ impl Tileception {
         let size = Size::from((width, height));
         let clear = self.clear_colour();
         let scale = self.scale;
+        let output_rect = self.output_rect();
         let Some(zoom) = self.zoom.as_mut() else { return elements };
         if zoom.frame.as_ref().is_none_or(|frame| frame.size != size) {
             zoom.frame = match Frame::new(renderer, size) {
@@ -200,6 +204,7 @@ impl Tileception {
                 }
             };
         }
+        let backdrop_id = zoom.backdrop.clone();
         let Some(frame) = zoom.frame.as_mut() else { return elements };
         if let Err(error) = frame.draw(renderer, &elements, clear) {
             tracing::warn!("cannot present the area: {error}");
@@ -219,7 +224,14 @@ impl Tileception {
             Some(Size::from(((shown.w).round() as i32, (shown.h).round() as i32))),
             Kind::Unspecified,
         );
-        vec![OutputElement::Texture(enlarged), crate::render::solid(&self.output_rect(), [0.0, 0.0, 0.0, 1.0], scale)]
+        let backdrop = SolidColorRenderElement::new(
+            backdrop_id,
+            crate::render::physical(&output_rect, scale),
+            0usize,
+            [0.0, 0.0, 0.0, 1.0],
+            Kind::Unspecified,
+        );
+        vec![OutputElement::Texture(enlarged), OutputElement::Solid(backdrop)]
     }
 }
 

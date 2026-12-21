@@ -51,6 +51,8 @@ pub struct Waiting {
     streams: HashMap<u64, UnixStream>,
     /// The last number given by [`Waiting::next_request`].
     requests: u64,
+    /// Receives completion messages from background screenshot writers.
+    pub(crate) screenshot_done: Option<smithay::reexports::calloop::channel::Sender<crate::capture::ScreenshotDone>>,
 }
 
 impl Waiting {

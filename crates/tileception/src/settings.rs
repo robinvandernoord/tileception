@@ -1566,7 +1566,7 @@ impl Tileception {
         self.schedule_render();
     }
 
-    fn invalidate_settings_client(&self) {
+    pub(crate) fn invalidate_settings_client(&self) {
         if let Some(client) = &self.settings.client {
             client.invalidate();
         }
