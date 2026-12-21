@@ -184,6 +184,18 @@ static page at `web.tileception.space` (`crates/tileception-handoff-web`).
   read nothing new and the protocol number stays). A browser that reconnects
   in the same session, as it does whenever its tab was asleep, goes back to
   its edge without asking.
+- The page pings every two seconds and the machine answers each ping at once
+  (`Features::ANSWERS`), instead of pinging on its own as it does for
+  machines. What the page sends can stop arriving while what the machine
+  sends still does, as when the browser's packets with data are lost while
+  its QUIC acknowledgements still get through. Chromium has no stream
+  statistics to show this, and a write resolves once the browser buffers
+  it. Without answers, the machine's pictures stood still until its 20 s
+  silence limit ended the link. With them, a page whose pings go unanswered
+  for 6 s connects again. A page also connects again when a write to its
+  stream fails or the browser takes nothing it writes for 5 s, and its
+  connection report says what waits to be sent and when the machine last
+  answered.
 
 ### A browser as a screen
 

@@ -34,6 +34,20 @@ const HELD_MS = 10000;
 // nothing for this long is gone, whatever the browser still thinks of the
 // connection: it can take half a minute to notice (ms).
 const SILENT_MS = 6000;
+// Writes to the stream that the browser took none of for this long, while
+// the page runs, are stuck: the machine hears nothing more on this stream,
+// not even pings, while what it sends still arrives here. A new connection
+// gets them going again (ms).
+const STUCK_MS = 5000;
+// A machine that answers pings and answered none for this long does not hear
+// this page, though what it sends still comes: the page's pings, input and
+// answers to pictures are lost on the way. A new connection gets them going
+// again, where waiting showed the machine's pictures standing still until it
+// gave up after 20 s (ms).
+const UNANSWERED_MS = 6000;
+// Writes go to the stream in pieces of at most this many bytes, so a large
+// paste shows its progress and does not look stuck on a slow link.
+const WRITE_PIECE = 64 * 1024;
 const WATCH_MS = 1000;
 // A page that did not run for this long was asleep, and heard nothing
 // because of that (ms).
@@ -51,6 +65,8 @@ const BUTTONS = [0x110, 0x112, 0x111, 0x113, 0x114];
 const VIDEO = 1;
 const MIRROR = 2;
 const EXTRA = 4;
+// The machine answers each ping at once (tileception_handoff::Features).
+const ANSWERS = 8;
 // The window that is the machine's whole screen (tileception_handoff::MIRROR).
 export const SCREEN = Number.MAX_SAFE_INTEGER;
 // How far a mirrored screen zooms in.
@@ -293,9 +309,14 @@ export class Client extends EventTarget {
     const link = this.#link;
     if (slept > ASLEEP_MS) {
       journal.note(`the page did not run for ${(slept / 1000).toFixed(1)} s`);
-      // What came meanwhile is still to be read.
+      // What came meanwhile is still to be read, and what waits to be
+      // sent had no chance to go.
       if (link) {
         link.heard = now;
+        link.answered = now;
+        if (link.writing) {
+          link.wrote = now;
+        }
       }
       return;
     }
@@ -306,9 +327,35 @@ export class Client extends EventTarget {
     if (now - link.heard > SILENT_MS) {
       this.#ended(
         link,
-        `nothing came from the machine for ${((now - link.heard) / 1000).toFixed(1)} s`,
+        `nothing came from the machine for ${((now - link.heard) / 1000).toFixed(1)} s${link.answers ? ", not even answers to pings" : ""}`,
+      );
+      return;
+    }
+    if (link.answers && now - link.answered > UNANSWERED_MS) {
+      this.#ended(
+        link,
+        `the machine answered no ping for ${((now - link.answered) / 1000).toFixed(1)} s, so it does not hear this page`,
+      );
+      return;
+    }
+    const stuck = link.writing ? now - link.wrote : 0;
+    if (stuck > STUCK_MS) {
+      this.#ended(
+        link,
+        `sending is stuck: the browser took nothing for ${(stuck / 1000).toFixed(1)} s`,
       );
     }
+  }
+
+  // What waits to be sent, in words.
+  #sending(link) {
+    if (!link?.writer) {
+      return "no stream";
+    }
+    if (!link.writing) {
+      return `${link.sent} bytes sent, nothing waits, last taken ${ago(link.wrote)}`;
+    }
+    return `${link.sent} bytes sent, ${link.writing} writes of ${link.waiting} bytes wait, last taken ${ago(link.wrote)}`;
   }
 
   // How the connection does and what happened to it, as text to copy.
@@ -326,6 +373,13 @@ export class Client extends EventTarget {
       [
         "Received",
         link ? `${link.bytes} bytes in ${link.chunks} pieces` : "nothing",
+      ],
+      ["Sending", link ? this.#sending(link) : "nothing"],
+      [
+        "Answered",
+        link?.answers
+          ? ago(link.answered)
+          : "the machine does not answer pings",
       ],
       [
         "Network",
@@ -636,6 +690,15 @@ export class Client extends EventTarget {
       bytes: 0,
       chunks: 0,
       stats: null,
+      // Writes the browser has not taken yet, their bytes, the bytes it
+      // took, and when it last took one (or when one started waiting).
+      writing: 0,
+      waiting: 0,
+      sent: 0,
+      wrote: 0,
+      // The machine answers pings, and when it last did.
+      answers: false,
+      answered: 0,
     };
     journal.note(
       `connecting${this.#resuming ? ` again, try ${this.#reconnects}` : ""}`,
@@ -716,13 +779,31 @@ export class Client extends EventTarget {
       return;
     }
     const bytes = link.connection.output();
-    if (bytes.length) {
-      link.writer.write(bytes).catch((error) => {
-        if (!link.unwritable) {
-          journal.note(`sending failed: ${error?.message ?? error}`);
-        }
-        link.unwritable = true;
-      });
+    for (let at = 0; at < bytes.length; at += WRITE_PIECE) {
+      const piece = bytes.subarray(at, at + WRITE_PIECE);
+      if (!link.writing) {
+        link.wrote = performance.now();
+      }
+      link.writing++;
+      link.waiting += piece.length;
+      link.writer.write(piece).then(
+        () => {
+          link.writing--;
+          link.waiting -= piece.length;
+          link.sent += piece.length;
+          link.wrote = performance.now();
+        },
+        (error) => {
+          link.writing--;
+          link.waiting -= piece.length;
+          // What follows a lost write would not make sense to the machine:
+          // connect again instead of sending into nothing.
+          if (!link.unwritable) {
+            link.unwritable = true;
+            this.#ended(link, `sending failed: ${error?.message ?? error}`);
+          }
+        },
+      );
     }
   }
 
@@ -767,7 +848,8 @@ export class Client extends EventTarget {
           );
           return;
         }
-        link.since = link.heard = performance.now();
+        link.since = link.heard = link.answered = performance.now();
+        link.answers = (event.features & ANSWERS) !== 0;
         journal.note(`connected, features ${event.features}`);
         this.stopped = this.locked = this.extra = false;
         this.#makesScreens = (event.features & EXTRA) !== 0;
@@ -802,6 +884,9 @@ export class Client extends EventTarget {
         break;
       case "message":
         this.#message(event.message);
+        break;
+      case "ping":
+        link.answered = performance.now();
         break;
       default:
         this.#desk?.event(event);
@@ -948,7 +1033,7 @@ export class Client extends EventTarget {
       return;
     }
     journal.note(
-      `connection lost: ${reason}; heard ${ago(link.heard)}, held ${link.since ? ((performance.now() - link.since) / 1000).toFixed(0) : 0} s, ${this.#desk?.summary() ?? ""}`,
+      `connection lost: ${reason}; heard ${ago(link.heard)}, ${link.answers ? `answered ${ago(link.answered)}, ` : ""}${this.#sending(link)}, held ${link.since ? ((performance.now() - link.since) / 1000).toFixed(0) : 0} s, ${this.#desk?.summary() ?? ""}`,
     );
     const was = this.state;
     // One that lets go of every try may have forgotten this browser.
