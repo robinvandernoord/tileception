@@ -1178,7 +1178,7 @@ themselves, such as GNOME Terminal, Ptyxis and other VTE terminals, where one
 finger selects text. Pinches and rotations still go to the app, so pinch-zoom
 in a browser or a map works as before. One finger always goes to the app.
 The same applies to a phone or tablet extending the desktop through the web
-page in Direct touch mode.
+page in Direct touch mode, and to windows shown here from another computer.
 
 The [default configuration](../crates/tileception/src/default-config.toml) lists
 all gesture bindings and touchpad options.

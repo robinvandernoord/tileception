@@ -1497,6 +1497,11 @@ impl Tileception {
         true
     }
 
+    /// Whether the pointer is over another machine's window.
+    pub(crate) fn pointer_on_remote(&self) -> bool {
+        self.handoff.windows.hovered.is_some()
+    }
+
     /// Scrolling over another machine's window goes to its owner.
     pub(crate) fn scroll_to_owner(&mut self, event: &AxisInput) -> bool {
         let Some(window) = self.handoff.windows.hovered else { return false };
