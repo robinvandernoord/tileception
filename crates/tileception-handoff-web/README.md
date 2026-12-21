@@ -80,6 +80,59 @@ TILECEPTION_SOCKET=/path/to/test.sock ./target/debug/tileception msg handoff bro
 TILECEPTION_SOCKET=/path/to/test.sock ./target/debug/tileception msg handoff edge BROWSER_ID headless right
 ```
 
+### Headless Chromium
+
+If you don't have a screen or touchscreen, run the page in headless Chromium.
+Use `scripts/drive.mjs` to pair, simulate touch and take screenshots from
+the command line. The script uses the DevTools Protocol with touch emulation.
+It requires Node 22 or newer and no packages.
+
+Follow the [Build](#build) instructions to build and serve the page, then
+start the headless Tileception instance as shown above. Start Chromium with
+`--no-sandbox` if you're running it in a container. You can ignore D-Bus
+errors in Chromium's output.
+
+```sh
+chromium --headless=new --disable-gpu --window-size=800,1000 \
+  --remote-debugging-port=9222 --user-data-dir="$test_dir/chromium" about:blank &
+```
+
+Open the page and connect to the instance:
+
+```sh
+drive="node crates/tileception-handoff-web/scripts/drive.mjs"
+$drive '[["nav", "http://localhost:8771"],
+  ["eval", "document.getElementById(\"address\").value = \"127.0.0.1:24870\"; document.getElementById(\"add\").requestSubmit(); 1"],
+  ["sleep", 4000]]'
+```
+
+Use the screenshot command above to read the instance's pairing code.
+Replace `123456` with that code.
+
+```sh
+$drive '[["eval", "const code = document.getElementById(\"code\"); code.value = \"123456\"; code.dispatchEvent(new Event(\"input\", {bubbles: true})); document.getElementById(\"pair\").requestSubmit(); 1"],
+  ["sleep", 4000], ["shot", "/tmp/page.png"]]'
+```
+
+Use the edge command above to place the browser at an edge. Tileception names
+the browser's output `browser-` followed by the first 8 characters of
+`BROWSER_ID`. A new instance opens the launcher. Close the launcher with
+`tileception msg key Escape`. Start or focus a window in the instance and
+move it to the browser's output with
+`tileception msg move-output browser-XXXXXXXX`.
+
+Drag two fingers down the page by 200 pixels in 12 steps, 16 ms apart, then
+save a screenshot of the page.
+
+```sh
+$drive '[["touch", [[300, 300], [500, 300]], [[300, 500], [500, 500]], 12, 16],
+  ["sleep", 1200], ["shot", "/tmp/pan.png"]]'
+```
+
+Use CSS pixels for page coordinates. Pass `[[x, y]]` for one finger. To pinch,
+move two fingers apart or together. Start the app in the window with
+`WAYLAND_DEBUG=1` to see which events it receives.
+
 ## Deploy
 
 The root `docker-compose.yml` builds the page from the checkout and serves
