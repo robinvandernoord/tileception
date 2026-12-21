@@ -106,6 +106,8 @@ test: tools
 	cargo plane exec scripts/deps.sh check build $(if $(filter 1,$(REQUIRE_OPENH264)),recommended)
 	cargo plane exec env TILECEPTION_REQUIRE_OPENH264=$(REQUIRE_OPENH264) cargo test --workspace
 	@for c in $(CRATES); do echo "== $$c"; (cd $$c && cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test) || exit 1; done
+	@command -v node >/dev/null || { echo "Node.js is needed for the browser client's tests in $(WEB)/tests." >&2; exit 1; }
+	node --test $(WEB)/tests/*.test.mjs
 
 fmt: tools
 	cargo plane fmt --all
