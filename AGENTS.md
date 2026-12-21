@@ -39,8 +39,10 @@ taking the version from the crates.io index. Source compilation is disabled to
 keep installation usable on small machines. If no binary is available, report
 the failure and wait for the release to become available.
 `make deps` also runs this tool installation before checking system packages.
-It installs rustfmt and Clippy through rustup too; for a Rust installation
-without rustup, both tools must already be available.
+`make deps` uses rustup to install rustfmt and Clippy. If you have Rust without
+rustup, install both tools beforehand. `make deps` prompts before installing
+system packages. Run `make deps YES=1` to skip the prompt, for example in CI or
+a container without a terminal.
 
 On a machine with more than 4 GB of RAM, the simplest setup is local execution:
 
@@ -152,12 +154,24 @@ what was tried.
 
 ## Roadmap
 
-Track future work in [GitHub Issues](https://github.com/robinvandernoord/tileception/issues?q=is%3Aissue+is%3Aopen+label%3Aroadmap).
-Use the `roadmap` label with a `horizon:`, `area:` and `status:` label.
-When you start working on a GitHub issue, add the `claimed` label and link
-your work in the issue. If it is already claimed, check who is working on
-it and coordinate before starting. Remove the label when you finish or
-release the issue for someone else to pick up.
+Track work in [GitHub Issues](https://github.com/robinvandernoord/tileception/issues?q=is%3Aissue+is%3Aopen+label%3Ahorizon%3Anext%2Chorizon%3Alater%2Chorizon%3Asomeday)
+and the [work queue board](https://github.com/users/robinvandernoord/projects/2).
+Use these labels to track issues and PRs.
+
+- `type:` marks an issue as a `bug` or `feature`. `area:` identifies the affected
+  part of the project.
+- `horizon:` (`next`, `later` or `someday`) puts the issue on the roadmap.
+- Every open issue has one `stage:` label. Robin handles `new`, `decide` and
+  `test`. Agents handle `triage`, `build`, `review`, `fix` and `copy`. Issues
+  labeled `idea`, `investigate` or `planned` are in the backlog. A `blocked`
+  issue needs someone else to act.
+- `from:user` marks a user report. `requires:hardware` means testing requires
+  specific hardware.
+- Split the commits again before merging a PR labeled `merge:split`.
+
+Keep the stage label on the issue, including while its PR is open. When you
+start work, set the stage and link your work in the issue. If the issue already
+has an agent stage, check who is working on it and coordinate before starting.
 Keep lasting design decisions in [Architecture and design decisions](docs/architecture.md).
 
 ## Buttons

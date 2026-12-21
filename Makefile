@@ -81,7 +81,7 @@ deps: tools
 		echo "rustfmt and Clippy are required; install them with your Rust distribution or use rustup." >&2; \
 		exit 1; \
 	fi
-	@scripts/deps.sh install
+	@YES="$(YES)" scripts/deps.sh install
 
 check-deps:
 	@scripts/deps.sh check

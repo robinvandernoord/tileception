@@ -24,7 +24,8 @@ Machine settings live in the ignored `.cargo/plane.toml`.
 Formatting runs locally, including when the build uses a remote machine.
 `make deps` installs rustfmt and Clippy through rustup, along with the local
 system dependencies. For a Rust installation without rustup, it checks that
-both tools are already available.
+both tools are already available. `make deps` prompts before installing
+system packages. Run `make deps YES=1` to skip the prompt.
 
 For a focused layout-engine test run:
 

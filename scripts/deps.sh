@@ -3,6 +3,7 @@
 #
 #   scripts/deps.sh check [group...]     report what is missing (exit 1 if any)
 #   scripts/deps.sh install [group...]   install what is missing, after asking
+#                                        (set YES=1 in CI or containers to skip the prompt)
 #   scripts/deps.sh list [group...]      print the package names (for CI)
 #
 # Groups are build, runtime, recommended and optional; without any, all four.
@@ -93,8 +94,14 @@ case "$mode" in
         ;;
     install)
         echo "Missing packages ($groups):$missing"
-        printf "Install them with sudo apt install? [Y/n] "
-        read -r answer
+        if [ "${YES:-}" = 1 ]; then
+            answer=y
+            yes_flag=-y
+        else
+            printf "Install them with sudo apt install? [Y/n] "
+            read -r answer
+            yes_flag=
+        fi
         case "$answer" in
             ""|y|Y|yes)
                 sudo apt update
@@ -106,7 +113,7 @@ case "$mode" in
                 for entry in $missing_entries; do
                     names="$names $(pick "$entry")"
                 done
-                sudo apt install$names
+                sudo apt install $yes_flag$names
                 ;;
             *) echo "Nothing installed."; exit 1 ;;
         esac
