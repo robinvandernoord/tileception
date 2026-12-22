@@ -4,7 +4,7 @@
 
 use std::{
     collections::HashSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -65,6 +65,13 @@ impl Paths {
     /// Forgets the listing, so the next search reads the folder afresh.
     pub(super) fn clear(&mut self) {
         self.select(None);
+    }
+
+    /// Forgets a folder no thread could be started for, so the next key
+    /// typed tries again.
+    fn not_started(&mut self, dir: &Path) {
+        self.reading.remove(dir);
+        self.clear();
     }
 
     /// Keeps a reply for the current folder, even one asked for before the
@@ -141,10 +148,17 @@ impl Tileception {
         let (Some(dir), Some(sender)) = (dir, paths.sender.clone()) else { return };
         let generation = paths.generation;
         if paths.reading.insert(dir.clone()) {
-            std::thread::spawn(move || {
+            let folder = dir.clone();
+            let thread = std::thread::Builder::new().spawn(move || {
                 let listing = answers::scan_dir(&dir);
                 let _ = sender.send((generation, dir, listing));
             });
+            // Threads stuck on hung mounts can use up what the system allows.
+            if let Err(error) = thread {
+                tracing::warn!("could not start reading {}: {error}", folder.display());
+                paths.not_started(&folder);
+                return;
+            }
         }
         let timer = self.loop_handle.insert_source(Timer::from_duration(READING_AFTER), move |_, _, state| {
             if state.launcher.paths.generation == generation && state.launcher.paths.pending() {
@@ -165,8 +179,6 @@ impl Tileception {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     fn query(text: &str) -> DirQuery {
@@ -217,6 +229,18 @@ mod tests {
         paths.clear();
         assert!(!paths.arrived((old, "/a/".into(), listing("late"))));
         assert_eq!(titles(&paths, "/a/"), ["/a/"]);
+    }
+
+    #[test]
+    fn a_folder_no_thread_could_read_is_tried_again() {
+        let mut paths = Paths::default();
+        paths.select(Some("/a/".into()));
+        paths.reading.insert("/a/".into());
+        paths.not_started(Path::new("/a/"));
+        assert!(!paths.pending());
+        assert_eq!(titles(&paths, "/a/"), ["/a/"]);
+        assert!(paths.select(Some("/a/".into())), "the next key selects it afresh");
+        assert!(paths.reading.insert("/a/".into()), "and starts a thread again");
     }
 
     #[test]
