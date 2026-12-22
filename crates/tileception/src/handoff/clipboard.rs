@@ -238,7 +238,7 @@ impl Tileception {
     }
 
     pub(crate) fn remote_selection(&mut self, peer: PeerId, target: Target, version: u64, mime_types: Vec<String>) {
-        if !self.handoff.shares_clipboard(peer) {
+        if !self.handoff.takes_clipboard(peer) {
             return;
         }
         let selection = selection_target(target);
@@ -246,6 +246,13 @@ impl Tileception {
             if matches!(self.handoff.clipboard.owners.get(&target), Some(Owner::Remote(owner)) if *owner == peer) {
                 self.clear_remote_selection(target);
             }
+            return;
+        }
+        // A page that only shows a window offers what it is about to paste
+        // there, which a locked session refuses: what was copied here stays.
+        // Linked machines offer a copy once, maybe on the way to unlock this
+        // one, so theirs is kept for after that.
+        if self.is_locked() && !self.handoff.shares_clipboard(peer) {
             return;
         }
         let mime_types = offered_types(mime_types);
@@ -304,7 +311,7 @@ impl Tileception {
 
     /// A program here pastes what another machine offered.
     pub fn handoff_fetch(&mut self, clip: &RemoteClip, mime_type: String, pipe: OwnedFd) {
-        if !self.handoff.shares_clipboard(clip.peer) || self.is_locked() {
+        if !self.handoff.takes_clipboard(clip.peer) || self.is_locked() {
             return;
         }
         let (target, version) = (clip.target, clip.version);

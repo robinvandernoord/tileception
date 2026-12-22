@@ -778,6 +778,36 @@ Another machine stopped this way can show your screen again. Nothing is sent
 and no input is taken while the screen is locked. The screen mirrored is the
 one in use when the mirror started.
 
+### Showing one window in a browser
+
+A paired browser can show one of your windows while you keep using it on your
+machine, for example to follow a video call or a long build on a tablet. The
+window keeps its place and size, and nothing else on your screen is shown.
+
+Connect the browser, focus the window and run
+`tileception msg handoff show-window`, or type `show` and the window's name in
+the launcher and choose the entry with the browser's name. This works with or
+without an extended or mirrored screen. If the page has one of those too, switch
+between **Screen** and the window with the tabs at the top.
+
+You can click, scroll, touch and type in the window from the page, also in its
+menus and dialogs. Your machine has one pointer and one keyboard, so the page
+and you take turns: whoever used them last has them. The window keeps
+working on the page when you minimize it or it is out of view, and using it
+there doesn't bring it back on your screen. You can paste text from the
+browser's device into the window. What you copy on your machine isn't sent to
+the page, unless you also extend or mirror your screen to it. If the program stops drawing while
+its window is hidden, the page keeps the last picture with the note
+**Hidden on** and your machine's name.
+
+While a browser shows a window, the window has a red outline and a red
+indicator in the bar names the browser and the window. To stop, choose **Stop**
+on the page, run `tileception msg handoff hide-window`, or click the red
+indicator and choose **Stop** in the notification. That notification stops
+everyone who is watching your screen or a window. Nothing is sent and no input is
+taken while your machine is locked. After the browser reconnects, show the
+window again.
+
 ### Handoff commands
 
 Run these commands on your Tileception computer. Get browser names and IDs
@@ -793,9 +823,11 @@ spaces.
 | `tileception msg handoff mode <browser> mirror\|extend`                      | Switch a paired browser between mirroring and extending.                                                                |
 | `tileception msg handoff pairing mirror\|extend`                             | Set the mode for the browser waiting for a pairing code.                                                                |
 | `tileception msg handoff forget <browser>`                                   | Unpair a browser.                                                                                                       |
+| `tileception msg handoff show-window [browser]`                              | Show the focused window in a paired browser too. Omit the name if only one browser is connected.                        |
+| `tileception msg handoff hide-window [browser]`                              | Stop showing windows in all browsers or a named one.                                                                    |
 | `tileception msg handoff mirror [machine]`                                   | Show another Tileception computer's screen in a window. Omit the name if exactly one Tileception computer is connected. |
 | `tileception msg handoff unmirror [machine]`                                 | Close a mirror window. Give the computer's name to choose which one.                                                    |
-| `tileception msg handoff unwatch [name]`                                     | Stop all mirror viewers or a named computer or browser. Name an extending browser to stop it too.                       |
+| `tileception msg handoff unwatch [name]`                                     | Stop all viewers of your screen or its windows, or a named one. Name an extending browser to stop it too.               |
 | `tileception msg handoff retry [name]`                                       | Let previously stopped or declined browsers and computers share again. Give a name to allow just one.                   |
 
 ### Password manager auto-type

@@ -10,7 +10,7 @@
 //! changed. H.264 frames are put together here and decoded by the page
 //! (WebCodecs).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use js_sys::{Array, Object, Reflect, Uint8Array, Uint8ClampedArray};
 use serde::Serialize;
@@ -81,6 +81,9 @@ pub struct Connection {
     /// Ours, sent once the handshake is done.
     hello: Hello,
     windows: HashMap<u64, Window>,
+    /// The machine's windows that stay in use there too: the page answers
+    /// their pictures itself, as those of the machine's screen.
+    mirrored: HashSet<u64>,
 }
 
 /// Everything goes wrong the same way for the page: the connection ends,
@@ -145,6 +148,7 @@ impl Connection {
             state: State::Closed,
             hello: Hello { protocol: PROTOCOL, machine: 0, name: name.into(), features: Features(features) },
             windows: HashMap::new(),
+            mirrored: HashSet::new(),
         }
     }
 
@@ -293,6 +297,7 @@ impl Connection {
             }
             Message::WindowGone { window } => {
                 self.windows.remove(&window);
+                self.mirrored.remove(&window);
                 let gone = event("message");
                 set(&gone, "message", to_js(&Message::WindowGone { window }));
                 events.push(&gone);
@@ -304,6 +309,9 @@ impl Connection {
                 events.push(&data);
             }
             message => {
+                if let Message::WindowMirrored { window, .. } = &message {
+                    self.mirrored.insert(*window);
+                }
                 let other = event("message");
                 set(&other, "message", to_js(&message));
                 events.push(&other);
@@ -344,9 +352,10 @@ impl Connection {
         set(&shown, "serial", picture.serial as f64);
         set(&shown, "dirty", to_js(&std::mem::take(&mut window.dirty)));
         events.push(&shown);
-        // The page says itself when it has drawn the machine's screen, so
-        // that the machine knows of a page that shows nothing.
-        if picture.window == MIRROR {
+        // The page says itself when it has drawn the machine's screen or a
+        // mirrored window, so that the machine knows of a page that shows
+        // nothing, or something else.
+        if picture.window == MIRROR || self.mirrored.contains(&picture.window) {
             return;
         }
         let ack = Message::WindowAck { window: picture.window, serial: picture.serial };

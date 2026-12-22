@@ -77,7 +77,7 @@ pub(crate) struct Windows {
     /// This machine's window that another machine typed into while this
     /// machine's own input stayed here. It keeps the keyboard until this
     /// machine's own keyboard or pointer is used.
-    typing: Option<WindowId>,
+    pub(crate) typing: Option<WindowId>,
     /// This machine's window the pointer is over where it is shown.
     pub(crate) pointed: Option<WindowId>,
     /// What that machine was last told the pointer looks like over it.
@@ -259,7 +259,7 @@ struct Claimed {
 
 /// One of a program's X11 windows shown on another machine.
 #[derive(Debug, Clone, Copy)]
-struct Shown {
+pub(super) struct Shown {
     window: WindowId,
     /// Its X window, which a menu names as its parent.
     client: u32,
@@ -274,7 +274,11 @@ struct Shown {
 /// program's highest window, which is where menus open. One that names a
 /// parent not found is drawn with that window too, and left where it is when
 /// the window moves: it may belong to another.
-fn overlay_owner(named: Option<u32>, shown: &[Shown], claimed: &[(u32, WindowId, bool)]) -> Option<(WindowId, bool)> {
+pub(super) fn overlay_owner(
+    named: Option<u32>,
+    shown: &[Shown],
+    claimed: &[(u32, WindowId, bool)],
+) -> Option<(WindowId, bool)> {
     let highest = shown.iter().max_by_key(|shown| (shown.height, shown.window.0)).map(|shown| shown.window)?;
     let Some(parent) = named else { return Some((highest, true)) };
     if let Some(shown) = shown.iter().find(|shown| shown.client == parent) {
@@ -284,6 +288,21 @@ fn overlay_owner(named: Option<u32>, shown: &[Shown], claimed: &[(u32, WindowId,
         return Some((*owner, *follows));
     }
     Some((highest, false))
+}
+
+/// The window a menu or tooltip surely belongs to, for a picture that must
+/// hold nothing of other windows: as `overlay_owner`, but None when it names
+/// a parent not found, or names none and the program has several windows.
+/// `shown` is then all of them, wherever they show.
+pub(super) fn certain_overlay_owner(
+    named: Option<u32>,
+    shown: &[Shown],
+    claimed: &[(u32, WindowId, bool)],
+) -> Option<WindowId> {
+    if named.is_none() && shown.len() > 1 {
+        return None;
+    }
+    overlay_owner(named, shown, claimed).filter(|(_, follows)| *follows).map(|(owner, _)| owner)
 }
 
 /// Where a menu at `overlay` on the X screen goes when its window moves by
@@ -497,7 +516,10 @@ impl Tileception {
                 let Some(local) = self.away_input(peer, &message) else { return };
                 match message {
                     Message::WindowSize { width, height, room, .. } => self.resize_away(local, width, height, room),
-                    Message::WindowPointer { across, down, .. } => self.away_pointer(local, across, down),
+                    Message::WindowPointer { across, down, .. } => {
+                        self.mirror_lets_go();
+                        self.away_pointer(local, across, down);
+                    }
                     Message::WindowButton { button, pressed, .. } => self.away_button(button, pressed),
                     Message::WindowScroll { scroll, .. } => self.away_scroll(scroll),
                     Message::WindowLeave { .. } => {
@@ -646,6 +668,8 @@ impl Tileception {
         }
         let Some(placed) = self.windows.get(&window).cloned() else { return false };
         let Some(messenger) = self.handoff.messenger() else { return false };
+        // It is that machine's to show from now on.
+        self.unmirror_window(window);
         let geometry = placed.geometry();
         let (title, app) = (window_title(&placed), app_id(&placed));
         let message = Message::WindowShown {
@@ -919,6 +943,7 @@ impl Tileception {
 
     /// One of this machine's windows closed.
     pub(crate) fn window_forgotten(&mut self, window: WindowId) {
+        self.unmirror_window(window);
         self.handoff.windows.unsent_children.remove(&window);
         self.handoff.windows.overlays.retain(|claimed| claimed.owner != window);
         if let Some(away) = self.handoff.windows.away.remove(&window) {
@@ -1564,9 +1589,21 @@ impl Tileception {
     /// This machine's own keyboard or pointer was used here: a window typed
     /// into from elsewhere lets go of the keyboard.
     pub(crate) fn used_here(&mut self) {
+        // First, while the mirrored window can still hear of it. Also when it
+        // has the keyboard here itself: a page's Shift is not for what is
+        // typed here.
+        self.release_mirror_keys();
         self.handoff.windows.pointed = None;
-        if self.handoff.windows.typing.take().is_some() {
+        if let Some(window) = self.handoff.windows.typing.take() {
+            // A mirrored window is among those here: it looks unused again.
+            let mirrored = self.in_mirrored_window(window);
+            if mirrored {
+                self.close_menus(window);
+            }
             self.force_keyboard_focus_sync();
+            if mirrored {
+                self.lay_out_with(window);
+            }
         }
     }
 
@@ -1646,28 +1683,10 @@ impl Tileception {
         let menu = self.overlay_geometry(overlay);
         let Some(peer) = self.peer_screen_at(menu.loc) else { return };
         let stacking = self.x11_stacking();
-        // Menus seldom say which process they are from; their X client says
-        // which program.
-        let same_program = |x11: &X11Surface| {
-            self.same_x11_client(x11.window_id(), overlay.window_id())
-                .unwrap_or_else(|| x11.pid().is_some() && x11.pid() == overlay.pid())
-        };
-        let shown: Vec<Shown> = self
-            .handoff
-            .windows
-            .away
-            .iter()
-            .filter(|(_, away)| away.peer == peer && away.stream.is_some())
-            .filter_map(|(window, _)| {
-                let x11 = self.windows.get(window)?.x11_surface()?;
-                let frame = x11.mapped_window_id().unwrap_or_else(|| x11.window_id());
-                same_program(x11).then(|| Shown {
-                    window: *window,
-                    client: x11.window_id(),
-                    height: stacking.iter().position(|stacked| *stacked == frame),
-                })
-            })
-            .collect();
+        let away = self.handoff.windows.away.iter();
+        let there: Vec<WindowId> =
+            away.filter(|(_, away)| away.peer == peer && away.stream.is_some()).map(|(window, _)| *window).collect();
+        let shown = self.programs_windows(overlay, &there, &stacking);
         let claimed: Vec<(u32, WindowId, bool)> = self
             .handoff
             .windows
@@ -1680,7 +1699,30 @@ impl Tileception {
         }
     }
 
-    fn away_pointer(&mut self, window: WindowId, across: f64, down: f64) {
+    /// Which of `windows` are X11 windows of the program behind an X11 menu
+    /// or tooltip.
+    pub(super) fn programs_windows(&self, overlay: &X11Surface, windows: &[WindowId], stacking: &[u32]) -> Vec<Shown> {
+        // Menus seldom say which process they are from; their X client says
+        // which program.
+        let same_program = |x11: &X11Surface| {
+            self.same_x11_client(x11.window_id(), overlay.window_id())
+                .unwrap_or_else(|| x11.pid().is_some() && x11.pid() == overlay.pid())
+        };
+        windows
+            .iter()
+            .filter_map(|window| {
+                let x11 = self.windows.get(window)?.x11_surface()?;
+                let frame = x11.mapped_window_id().unwrap_or_else(|| x11.window_id());
+                same_program(x11).then(|| Shown {
+                    window: *window,
+                    client: x11.window_id(),
+                    height: stacking.iter().position(|stacked| *stacked == frame),
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn away_pointer(&mut self, window: WindowId, across: f64, down: f64) {
         let Some(placed) = self.windows.get(&window).cloned() else { return };
         self.handoff.windows.pointed = Some(window);
         let geometry = placed.geometry();
@@ -1725,16 +1767,19 @@ impl Tileception {
     /// device's own finger, mouse or keys: it gets the keyboard here before
     /// the first key comes, so its caret shows. This machine's own input
     /// takes the keyboard back (`used_here`).
-    fn type_into(&mut self, window: WindowId) {
+    pub(super) fn type_into(&mut self, window: WindowId) {
         let target = self.windows.get(&window).and_then(crate::state::focus_target);
         let keyboard = self.seat.get_keyboard().expect("seat has a keyboard");
         if target.is_some() && keyboard.current_focus() != target {
             self.handoff.windows.typing = Some(window);
             self.force_keyboard_focus_sync();
+            if self.in_mirrored_window(window) {
+                self.lay_out_with(window);
+            }
         }
     }
 
-    fn away_button(&mut self, button: u32, pressed: bool) {
+    pub(super) fn away_button(&mut self, button: u32, pressed: bool) {
         if pressed {
             if let Some(window) = self.handoff.windows.pointed {
                 self.type_into(window);
@@ -1747,12 +1792,15 @@ impl Tileception {
         // through the window manager's connection, and either can arrive
         // first: the press waits for the raise.
         if pressed && let Some(x11) = self.raise_pointed() {
+            // Those it may overlap on the X screen: the others shown
+            // elsewhere, or for one mirrored from here, the others here.
+            let away = |window: &WindowId| self.handoff.windows.away.contains_key(window);
+            let pointed_away = self.handoff.windows.pointed.as_ref().is_some_and(away);
             let others: Vec<u32> = self
-                .handoff
                 .windows
-                .away
-                .keys()
-                .filter_map(|window| self.windows.get(window)?.x11_surface())
+                .iter()
+                .filter(|(window, _)| away(window) == pointed_away)
+                .filter_map(|(_, window)| window.x11_surface())
                 .filter(|other| *other != &x11)
                 .map(|other| other.mapped_window_id().unwrap_or_else(|| other.window_id()))
                 .collect();
@@ -1765,7 +1813,7 @@ impl Tileception {
         pointer.frame(self);
     }
 
-    fn away_scroll(&mut self, scroll: Scroll) {
+    pub(super) fn away_scroll(&mut self, scroll: Scroll) {
         let input = AxisInput {
             source: if scroll.finger { AxisSource::Finger } else { AxisSource::Wheel },
             time: self.input_time(),
@@ -1801,20 +1849,12 @@ impl Tileception {
         } else if windows.away_keyboard == Some(window) {
             windows.away_keyboard = None;
         }
-        if let Some(placed) = self.windows.get(&window) {
+        if let Some(placed) = self.windows.get(&window).cloned() {
             placed.set_activated(focused);
             // Clicking anything else there closes the window's menus, as
             // clicking outside them here would.
-            if !focused && let Some(toplevel) = placed.toplevel() {
-                let surface = toplevel.wl_surface();
-                let popups: Vec<_> =
-                    smithay::desktop::PopupManager::popups_for_surface(surface).map(|(popup, _)| popup).collect();
-                if !popups.is_empty() {
-                    tracing::info!("handoff: closing the menus of window {}: it lost the keyboard there", window.0);
-                }
-                for popup in popups.iter().rev() {
-                    let _ = smithay::desktop::PopupManager::dismiss_popup(surface, popup);
-                }
+            if !focused {
+                self.close_menus(window);
             }
             if let Some(toplevel) = placed.toplevel()
                 && toplevel.is_initial_configure_sent()
@@ -1831,10 +1871,43 @@ impl Tileception {
         }
     }
 
+    /// Closes the menus of a window whose keyboard goes elsewhere. They hold
+    /// the keyboard, and it would go back to the window once they closed.
+    pub(super) fn close_menus(&mut self, window: WindowId) {
+        use smithay::{utils::IsAlive, wayland::seat::WaylandFocus};
+        let Some(toplevel) = self.windows.get(&window).and_then(|placed| placed.toplevel()) else { return };
+        let surface = &toplevel.wl_surface().clone();
+        let popups: Vec<_> =
+            smithay::desktop::PopupManager::popups_for_surface(surface).map(|(popup, _)| popup).collect();
+        if !popups.is_empty() {
+            tracing::info!("handoff: closing the menus of window {}: it lost the keyboard", window.0);
+        }
+        for popup in popups.iter().rev() {
+            let _ = smithay::desktop::PopupManager::dismiss_popup(surface, popup);
+        }
+        // Only menus grab the keyboard, and they hold the pointer with it. The
+        // grab refuses every other focus, gives the keyboard back to this
+        // window and takes the next click, also for a moment after the program
+        // closed the menu itself.
+        let keyboard = self.seat.get_keyboard().expect("seat has a keyboard");
+        let holder = keyboard.current_focus().and_then(|focus| focus.wl_surface().map(|held| held.into_owned()));
+        let theirs = holder.is_none_or(|held| {
+            held == *surface || !held.alive() || popups.iter().any(|popup| *popup.wl_surface() == held)
+        });
+        if theirs && keyboard.is_grabbed() {
+            keyboard.unset_grab(self);
+            let pointer = self.seat.get_pointer().expect("seat has a pointer");
+            if pointer.is_grabbed() {
+                let time = self.input_time();
+                pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+            }
+        }
+    }
+
     /// A key for one of this machine's windows from where it is shown. The
     /// machine showing it already matched its shortcuts, so none here run;
     /// the key goes to that window alone (see `away_key_route`).
-    fn away_key(&mut self, peer: PeerId, window: WindowId, key: u32, pressed: bool) {
+    pub(super) fn away_key(&mut self, peer: PeerId, window: WindowId, key: u32, pressed: bool) {
         self.type_into(window);
         let target = self.windows.get(&window).and_then(crate::state::focus_target);
         let keyboard = self.seat.get_keyboard().expect("seat has a keyboard");
@@ -1869,21 +1942,27 @@ impl Tileception {
     pub(crate) fn release_away_keys(&mut self, peer: PeerId) {
         let keys: Vec<u32> =
             self.handoff.windows.away_keys.iter().filter(|(_, from)| **from == peer).map(|(key, _)| *key).collect();
-        if keys.is_empty() {
+        for key in keys {
+            self.release_away_key(peer, key);
+        }
+    }
+
+    /// Lets go of one such key, wherever the keyboard is now. Nothing when
+    /// `peer` does not hold it, or no longer.
+    pub(super) fn release_away_key(&mut self, peer: PeerId, key: u32) {
+        if self.handoff.windows.away_keys.get(&key) != Some(&peer) {
             return;
         }
+        self.handoff.windows.away_keys.remove(&key);
         let keyboard = self.seat.get_keyboard().expect("seat has a keyboard");
         let time = self.input_time();
-        for key in keys {
-            self.handoff.windows.away_keys.remove(&key);
-            let code = Keycode::new(key + XKB_OFFSET);
-            // Not when this machine's own keyboard holds it too.
-            if self.handoff.held.holds_key(Source::Local, key) || !keyboard.pressed_keys().contains(&code) {
-                continue;
-            }
-            let serial = SERIAL_COUNTER.next_serial();
-            keyboard.input::<(), _>(self, code, KeyState::Released, serial, time, |_, _, _| FilterResult::Forward);
+        let code = Keycode::new(key + XKB_OFFSET);
+        // Not when this machine's own keyboard holds it too.
+        if self.handoff.held.holds_key(Source::Local, key) || !keyboard.pressed_keys().contains(&code) {
+            return;
         }
+        let serial = SERIAL_COUNTER.next_serial();
+        keyboard.input::<(), _>(self, code, KeyState::Released, serial, time, |_, _, _| FilterResult::Forward);
     }
 
     /// Keeps titles and apps of windows shown elsewhere up to date there.
@@ -2036,6 +2115,16 @@ mod tests {
         assert_eq!(overlay_owner(Some(0x40_0999), &shown, &claimed), Some((WindowId(5), false)));
         let claimed = [(0x40_0200, WindowId(5), false)];
         assert_eq!(overlay_owner(Some(0x40_0200), &shown, &claimed), Some((WindowId(5), false)));
+        // A picture of one window alone leaves both out.
+        assert_eq!(certain_overlay_owner(Some(0x40_0999), &shown, &[]), None);
+        assert_eq!(certain_overlay_owner(Some(0x40_0200), &shown, &claimed), None);
+        assert_eq!(certain_overlay_owner(Some(0x40_0010), &shown, &claimed), Some(WindowId(3)));
+        // It also leaves out one that names nothing when either window could
+        // own it, whichever is on top, and takes it when only one could.
+        assert_eq!(certain_overlay_owner(None, &shown, &claimed), None);
+        let raised = [Shown { height: Some(12), ..lower }, upper];
+        assert_eq!(certain_overlay_owner(None, &raised, &claimed), None);
+        assert_eq!(certain_overlay_owner(None, &[lower], &claimed), Some(WindowId(3)));
         // None of the program's windows is there: not that machine's to show.
         assert_eq!(overlay_owner(Some(0x40_0010), &[], &[]), None);
     }

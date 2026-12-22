@@ -91,6 +91,10 @@ impl Features {
     /// it as the `MIRROR` window. A machine that says this makes one, and
     /// takes `WindowTouch`.
     pub const SCREEN: Features = Features(4);
+    /// Shows one window of another machine that stays in use there: takes
+    /// `WindowMirrored`. A machine that says this shares one that way, and
+    /// takes `Unmirror`.
+    pub const WINDOW_MIRROR: Features = Features(8);
 
     pub fn has(self, feature: Features) -> bool {
         self.0 & feature.0 == feature.0
@@ -400,6 +404,29 @@ pub enum Message {
         across: f64,
         down: f64,
     },
+    /// Only to browsers with `Features::WINDOW_MIRROR`: one of the sender's
+    /// windows is shown there while it stays where it is here. Sent again
+    /// when any of this changes; `WindowGone` ends it. Unlike a window from
+    /// `WindowShown`, its picture holds its menus and dialogs too, and
+    /// `WindowSize`, `WindowPointer` and `WindowTouch` measure in the
+    /// picture's pixels, as with `MIRROR`: a `WindowSize` sizes the
+    /// picture, never the window.
+    WindowMirrored {
+        window: u64,
+        title: String,
+        app_id: String,
+        /// The window's own size, in logical pixels.
+        width: u32,
+        height: u32,
+        /// It shows on no screen of the sender now, so its program may have
+        /// stopped drawing.
+        hidden: bool,
+    },
+    /// Only to machines with `Features::WINDOW_MIRROR`: the viewer no longer
+    /// wants to see this mirrored window.
+    Unmirror {
+        window: u64,
+    },
 }
 
 /// What a finger on a touchscreen did.
@@ -581,6 +608,15 @@ mod tests {
                 options: Some("grp:alt_shift_toggle".into()),
                 active: 1,
             })),
+            Frame::App(Message::WindowMirrored {
+                window: 7,
+                title: "notes".into(),
+                app_id: "org.example.Notes".into(),
+                width: 640,
+                height: 480,
+                hidden: true,
+            }),
+            Frame::App(Message::Unmirror { window: 7 }),
         ];
         for frame in frames {
             let bytes = encode(&frame).expect("encodes");
@@ -660,6 +696,8 @@ mod tests {
         let gesture =
             encode(&Frame::App(Message::ScreenGesture { fingers: 3, gesture: Gesture::PinchIn })).expect("encodes");
         assert_eq!(gesture, [2, 49, 3, 4]);
+        let unmirror = encode(&Frame::App(Message::Unmirror { window: 7 })).expect("encodes");
+        assert_eq!(unmirror, [2, 52, 7]);
     }
 
     #[test]

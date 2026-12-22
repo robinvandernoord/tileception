@@ -245,3 +245,117 @@
 .is-screen .handoff-desk {
   padding-top: 0;
 }
+
+/* A window that stays in use on the machine: a view of its own, over the
+   other one. */
+.handoff-viewing .handoff-window:not(.shown),
+.handoff-viewing .handoff-divider,
+.handoff-mirrored:not(.shown) {
+  visibility: hidden;
+}
+
+/* The views, and the button that stops the window shown. The settings
+   button stands at the right end, or on a touch screen below the picture. */
+.handoff-views {
+  position: absolute;
+  z-index: 15;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: calc(var(--pill-top, 8px) + var(--pill-h, 36px) + 4px);
+  padding: 4px calc(var(--pill-right, 8px) + var(--pill-w, 36px) + 8px) 4px 8px;
+  box-sizing: border-box;
+  background: var(--surface, #24272e);
+  border-bottom: 1px solid var(--border, #343842);
+}
+
+:root[data-posture="touch"] .is-screen .handoff-views {
+  height: 48px;
+  padding-right: 8px;
+}
+
+.handoff-view-tabs {
+  display: flex;
+  flex: 1;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  touch-action: pan-x;
+}
+
+.handoff-view-tab,
+.handoff-view-stop {
+  flex: 0 1 auto;
+  min-width: 64px;
+  max-width: 22em;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius, 6px);
+  background: transparent;
+  color: var(--muted, #9aa0ab);
+  font: inherit;
+  font-size: var(--fs-small, 12.5px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+:root[data-posture="touch"] .handoff-view-tab,
+:root[data-posture="touch"] .handoff-view-stop {
+  height: 40px;
+}
+
+.handoff-view-tab:hover,
+.handoff-view-stop:hover {
+  background: var(--hover, rgba(232, 234, 238, 0.06));
+  color: var(--text, #e8eaee);
+}
+
+.handoff-view-tab[aria-pressed="true"] {
+  background: var(--surface-raised, #2e323a);
+  border-color: var(--guest, #a78bfa);
+  color: var(--text, #e8eaee);
+}
+
+.handoff-view-stop {
+  flex: none;
+  border-color: var(--border, #343842);
+  color: var(--danger, #f0646a);
+}
+
+.handoff-view-tab:focus-visible,
+.handoff-view-stop:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring, 0 0 0 1px #2bd4a7);
+}
+
+/* The window shows on no screen there and has stopped drawing. */
+.handoff-hidden-note {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
+  margin: 0;
+  padding: 4px 12px;
+  border: 1px solid var(--border, #343842);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface, #24272e) 88%, transparent);
+  color: var(--muted, #9aa0ab);
+  font-size: var(--fs-small, 12.5px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.handoff-dark .handoff-hidden-note {
+  display: none;
+}

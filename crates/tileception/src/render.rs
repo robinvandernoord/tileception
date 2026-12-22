@@ -543,7 +543,8 @@ impl Tileception {
             };
             if floating {
                 // Not cut to the area: it may reach over the next one.
-                push_shape(&mut floats, shapes.as_ref(), &frame_rect, self.frame(focused, false));
+                let frame = self.watched_frame(drawn.window_id, self.frame(focused, false));
+                push_shape(&mut floats, shapes.as_ref(), &frame_rect, frame);
                 self.blur_window(window, drawn, None, &surfaces);
                 floats.extend(surfaces);
                 // Floating windows cast a soft shadow onto the layout.
@@ -558,7 +559,8 @@ impl Tileception {
             }
             let mask_corners =
                 round.is_none() || plain_touches_corners(&surfaces, &frame_rect, area, theme.radius, self.scale);
-            push_shape(&mut elements, shapes.as_ref(), &frame_rect, self.frame(focused, mask_corners));
+            let frame = self.watched_frame(drawn.window_id, self.frame(focused, mask_corners));
+            push_shape(&mut elements, shapes.as_ref(), &frame_rect, frame);
             let surfaces = match &tile_clip {
                 Some(clip) => clip_elements(surfaces, clip, self.scale),
                 None => surfaces,
@@ -677,6 +679,16 @@ impl Tileception {
             glow: guest.alpha(0.27),
             ..self.frame(focused, mask_corners)
         }
+    }
+
+    /// The frame of a window, in the colour of a watched screen's edge while
+    /// a browser shows the window too.
+    fn watched_frame(&self, window: WindowId, frame: Shape) -> Shape {
+        if !self.handoff.window_watches.mirrored(window) {
+            return frame;
+        }
+        let danger = self.theme.danger;
+        Shape { border_width: 2.0, border: danger.alpha(0.85), border_end: None, glow: danger.alpha(0.27), ..frame }
     }
 
     fn tab_strip_elements(

@@ -1051,9 +1051,12 @@ impl Tileception {
             }
             // The window the agent's keyboard is in counts as active too.
             let agent = self.computer_focus() == Some(*window_id);
-            window.set_activated((self.is_active_output() && Some(*window_id) == focus) || agent);
-            // Minimized windows are told they are hidden, so they can stop drawing.
-            let hidden = self.world.is_minimized(*window_id);
+            // So does a mirrored window that is typed into from its page.
+            let page = self.handoff.windows.typing == Some(*window_id);
+            window.set_activated((self.is_active_output() && Some(*window_id) == focus) || agent || page);
+            // Minimized windows are told they are hidden, so they can stop
+            // drawing, unless a browser still shows them.
+            let hidden = self.world.is_minimized(*window_id) && !self.in_mirrored_window(*window_id);
             if let Some(x11) = window.x11_surface().filter(|x11| x11.is_minimized() != hidden) {
                 let _ = x11.set_suspended(hidden);
             }
@@ -1256,7 +1259,7 @@ impl Tileception {
 /// The dialog that takes the focus of `window`, given every modal dialog
 /// with its parent: the newest of the window's own, and that dialog's own
 /// modal dialog when it has one too.
-fn blocking_dialog(window: WindowId, modals: &[(WindowId, WindowId)]) -> Option<WindowId> {
+pub(crate) fn blocking_dialog(window: WindowId, modals: &[(WindowId, WindowId)]) -> Option<WindowId> {
     let mut blocked = window;
     let mut found = None;
     // No longer than the dialogs there are, whatever the programs claim.
@@ -1275,7 +1278,7 @@ fn blocking_dialog(window: WindowId, modals: &[(WindowId, WindowId)]) -> Option<
 }
 
 /// Whether a window said through `xdg_dialog_v1` that it is a modal dialog.
-fn is_modal(toplevel: &ToplevelSurface) -> bool {
+pub(crate) fn is_modal(toplevel: &ToplevelSurface) -> bool {
     with_states(toplevel.wl_surface(), |states| {
         states
             .data_map
