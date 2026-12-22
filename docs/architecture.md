@@ -57,6 +57,37 @@ a configure policy that resizes windows to where the camera is heading; and an
 IPC socket per session (`tileception msg <command>`) using the same command
 language as the bindings.
 
+### Why the compositor stays one crate
+
+Splitting `tileception` to make rebuilds faster was tried and measured in
+December 2026
+([#211](https://github.com/robinvandernoord/tileception/issues/211)). The plugin
+host, the panel block format, plugin confinement and the plugins' dashboard
+items, about 4,800 lines, moved into a crate without Smithay. The compositor
+kept only the code that connects them to it.
+
+Each time is the median wall time of three incremental
+`cargo plane build -p tileception --timings` runs after changing one string
+inside a function, on a local builder with 32 threads and Rust 1.100. Builds
+with and without the extra crate took turns.
+
+| Profile       | Edited file   | One crate | Plugins split off | Change |
+| ------------- | ------------- | --------- | ----------------- | ------ |
+| `dev-install` | plugin host   | 7.4 s     | 7.4 s             | 0%     |
+| `dev`         | plugin host   | 6.2 s     | 7.3 s             | +18%   |
+| `dev-install` | `settings.rs` | 24.7 s    | 25.1 s            | +2%    |
+| `dev`         | `settings.rs` | 23.7 s    | 23.4 s            | -1%    |
+
+A split had to make plugin edits at least 20% faster to be worth its extra
+public interface, so it was not merged and no further crates were split off.
+Cargo builds the compositor again whenever a crate it uses changes. After a
+plugin edit that still took 5 to 7 seconds, about as long as the whole rebuild
+took without the split, and compiling the plugin crate came on top.
+
+The documentation that `doctor.rs` embeds counts as source too: editing
+`docs/usage.md` rebuilds the compositor in about 6 seconds with `dev-install`,
+much like a small code edit.
+
 ## Handoff
 
 A window shown on another machine keeps running on its owner, which sends
