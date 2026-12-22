@@ -9,11 +9,9 @@ description = "Workstation sync for Tileception: the store, declared software, r
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tileception-updates = { path = "../tileception-updates" }
+tempfile = "3"
 toml = "0.9"
 toml_edit = "0.25"
-
-[dev-dependencies]
-tempfile = "3"
 
 [lints]
 workspace = true

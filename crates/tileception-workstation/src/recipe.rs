@@ -4,7 +4,7 @@
 //!
 //! ```toml
 //! description = "T3 Code"
-//! # Installed when these exist. Without it, when every step is done.
+//! # Must exist too, besides every step being done.
 //! check = ["/opt/t3/t3", "/usr/local/bin/t3"]
 //! # Folders that hold the app's state: kept, and captured by the file layer.
 //! state_dirs = ["~/.t3/userdata"]
@@ -22,6 +22,11 @@
 //!
 //! Files a recipe copies (`copy = "wrapper.sh"`) are in
 //! `software/recipes/<name>/`.
+//!
+//! A recipe is installed when every step is done and every `check` path
+//! exists, so one that stopped halfway is reported missing and tried again.
+//! Each step therefore has to show that it is done; a `run` step does with
+//! `creates`, which is required.
 
 use std::path::PathBuf;
 
@@ -72,8 +77,8 @@ pub enum Step {
     },
     /// A symbolic link. Done when `link` exists.
     Link { link: String, target: String },
-    /// Any command. Done when `creates` exists; without it, it runs
-    /// whenever the recipe is installed.
+    /// Any command. Done when `creates` exists. A recipe without it is
+    /// refused ([`Recipe::check_steps`]).
     Run {
         run: Vec<String>,
         creates: Option<String>,
@@ -129,10 +134,14 @@ impl Step {
             Step::Copy { copy, into, executable } => {
                 let mode = if *executable { "0755" } else { "0644" };
                 let from = recipe.dir.join(copy).to_string_lossy().into_owned();
-                vec![Command {
-                    root: needs_root(context, into),
-                    ..Command::user("install", &["-D", "-m", mode, &from, &real(into)])
-                }]
+                // Moved into place, so that a copy that broke off does not
+                // pass for a finished one.
+                let (root, into) = (needs_root(context, into), real(into));
+                let new = format!("{into}.new");
+                vec![
+                    Command { root, ..Command::user("install", &["-D", "-m", mode, &from, &new]) },
+                    Command { root, ..Command::user("mv", &["-T", &new, &into]) },
+                ]
             }
             Step::Link { link, target } => {
                 let link = real(link);
@@ -156,22 +165,35 @@ impl Step {
 }
 
 impl Recipe {
-    /// Installed: every `check` path exists, or without `check`, every
-    /// step that can tell is done.
-    pub fn installed(&self, context: &Context) -> bool {
-        if self.check.is_empty() {
-            self.steps.iter().all(|step| matches!(step, Step::Run { creates: None, .. }) || step.done(context))
-        } else {
-            self.check.iter().all(|path| context.exists(path))
+    /// Refuses a step that cannot show it is done: it would either never be
+    /// tried again after a failure, or run every time.
+    pub fn check_steps(&self) -> Result<(), String> {
+        for step in &self.steps {
+            if let Step::Run { run, creates: None, .. } = step {
+                return Err(format!(
+                    "the step that runs `{}` needs `creates`, a path that exists once it has succeeded",
+                    run.join(" ")
+                ));
+            }
         }
+        Ok(())
     }
 
-    /// The steps that are not done yet, as one action. Commands without
-    /// `creates` always run with it.
+    /// Installed: every step is done and every `check` path exists.
+    pub fn installed(&self, context: &Context) -> bool {
+        self.steps.iter().all(|step| step.done(context)) && self.check.iter().all(|path| context.exists(path))
+    }
+
+    /// The steps that are not done yet, as one action. When all of them are
+    /// but a `check` path is missing, something they made is gone: every
+    /// step runs again.
     pub fn plan(&self, context: &Context) -> Action {
-        let commands =
-            self.steps.iter().filter(|step| !step.done(context)).flat_map(|step| step.commands(self, context));
-        Action { item: Item::new(Kind::Recipe, &self.name), commands: commands.collect() }
+        let mut steps: Vec<&Step> = self.steps.iter().filter(|step| !step.done(context)).collect();
+        if steps.is_empty() && !self.installed(context) {
+            steps = self.steps.iter().collect();
+        }
+        let commands = steps.into_iter().flat_map(|step| step.commands(self, context)).collect();
+        Action { item: Item::new(Kind::Recipe, &self.name), commands }
     }
 
     /// The leftover folders that are there, as commands see them.
@@ -218,24 +240,96 @@ mod tests {
         assert!(lines[0].ends_with("/opt/t3 1"), "{lines:?}");
         assert_eq!(lines[1], "sudo mkdir -p /usr/local/bin");
         assert_eq!(lines[2], "sudo ln -sfn /opt/t3/t3 /usr/local/bin/t3");
-        assert_eq!(lines[3], "install -D -m 0755 /store/software/recipes/t3/t3-here /home/robin/.local/bin/t3-here");
+        assert_eq!(
+            lines[3],
+            "install -D -m 0755 /store/software/recipes/t3/t3-here /home/robin/.local/bin/t3-here.new"
+        );
+        assert_eq!(lines[4], "mv -T /home/robin/.local/bin/t3-here.new /home/robin/.local/bin/t3-here");
     }
 
     #[test]
-    fn done_steps_are_skipped_and_check_decides() {
+    fn done_steps_are_skipped_until_all_are_done() {
         let root = tempfile::tempdir().expect("temp");
         std::fs::create_dir_all(root.path().join("opt/t3")).expect("folder");
         std::fs::write(root.path().join("opt/t3/t3"), "").expect("file");
         let runner = Captured::default();
         let context = context(&runner, root.path());
         let recipe = t3_recipe();
-        // `check` names the link too, which is missing.
         assert!(!recipe.installed(&context));
         let plan = recipe.plan(&context);
         assert!(plan.commands.iter().all(|command| command.program != "sh"), "{plan:?}");
         std::fs::create_dir_all(root.path().join("usr/local/bin")).expect("folder");
         std::os::unix::fs::symlink("/opt/t3/t3", root.path().join("usr/local/bin/t3")).expect("link");
+        // Every `check` path is there, but the wrapper was never copied.
+        assert!(!recipe.installed(&context));
+        let programs = |plan: Action| plan.commands.into_iter().map(|command| command.program).collect::<Vec<_>>();
+        assert_eq!(programs(recipe.plan(&context)), ["install", "mv"]);
+        std::fs::create_dir_all(root.path().join("home/robin/.local/bin")).expect("folder");
+        std::fs::write(root.path().join("home/robin/.local/bin/t3-here"), "").expect("file");
         assert!(recipe.installed(&context));
+        // The program went missing from the folder that is still there.
+        std::fs::remove_file(root.path().join("opt/t3/t3")).expect("removed");
+        assert!(!recipe.installed(&context));
+        assert_eq!(programs(recipe.plan(&context)), ["sh", "mkdir", "ln", "install", "mv"]);
+    }
+
+    /// Runs commands for real.
+    struct Real;
+
+    impl crate::Runner for Real {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+            let output = std::process::Command::new(program).args(args).output().map_err(|error| error.to_string())?;
+            if output.status.success() { Ok(String::new()) } else { Err(format!("{program}: {}", output.status)) }
+        }
+    }
+
+    #[test]
+    fn a_recipe_that_failed_halfway_is_tried_again() {
+        let dir = tempfile::tempdir().expect("temp");
+        let files = dir.path().join("files");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&files).expect("folder");
+        let context = Context { runner: &Real, root: "/".into(), home: home.clone(), suite: "noble".into() };
+        let mut recipe: Recipe = toml::from_str(
+            r#"check = ["~/app"]
+[[steps]]
+run = ["mkdir", "-p", "HOME/app"]
+creates = "~/app"
+[[steps]]
+copy = "wrapper"
+into = "~/bin/wrapper"
+"#
+            .replace("HOME", &home.to_string_lossy())
+            .as_str(),
+        )
+        .expect("parses");
+        recipe.name = "app".into();
+        recipe.dir = files.clone();
+        let software = crate::Software { recipes: vec![recipe], ..Default::default() };
+        let item = Item::new(Kind::Recipe, "app");
+        let round = || {
+            let missing = crate::drift(&software, &context).missing;
+            let report = crate::apply(&Real, &crate::plan(&software, &missing, &context), true);
+            (missing, report.succeeded())
+        };
+        // The file to copy is not there yet: it fails after `check` exists.
+        assert_eq!(round(), (vec![item.clone()], false));
+        assert!(home.join("app").exists());
+        std::fs::write(files.join("wrapper"), "x").expect("written");
+        assert_eq!(round(), (vec![item], true));
+        assert_eq!(round(), (Vec::new(), true));
+        assert_eq!(std::fs::read_to_string(home.join("bin/wrapper")).expect("copied"), "x");
+    }
+
+    #[test]
+    fn run_steps_must_show_they_are_done() {
+        let mut recipe: Recipe = toml::from_str("[[steps]]\nrun = [\"make\", \"install\"]").expect("parses");
+        assert!(recipe.check_steps().expect_err("no creates").contains("make install"));
+        let root = tempfile::tempdir().expect("temp");
+        let runner = Captured::default();
+        assert!(!recipe.installed(&context(&runner, root.path())));
+        recipe.steps[0] = Step::Run { run: vec!["make".into()], creates: Some("/usr/local/bin/x".into()), root: false };
+        assert!(recipe.check_steps().is_ok());
     }
 
     #[test]

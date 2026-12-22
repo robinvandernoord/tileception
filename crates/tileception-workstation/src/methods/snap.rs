@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+use toml_edit::{InlineTable, Value};
+
 use super::Method;
 use crate::action::Command;
 use crate::store::SnapEntry;
@@ -29,6 +31,44 @@ pub fn parse_list(text: &str) -> BTreeSet<String> {
             (!brought_along(name, notes)).then(|| name.to_string())
         })
         .collect()
+}
+
+/// How an installed snap is declared: by name, or with the confinement and
+/// channel another machine needs to install the same one.
+pub fn entry(name: &str, context: &Context) -> Result<Value, String> {
+    let list = context.runner.run("snap", &["list"])?;
+    let words: Vec<&str> = list
+        .lines()
+        .skip(1)
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|words| words.first() == Some(&name))
+        .ok_or_else(|| format!("snap:{name}: not installed"))?;
+    let [_, _, _, tracking, _, notes] = words[..] else {
+        return Err(format!("snap:{name}: could not tell how it is installed; declare it by hand"));
+    };
+    let has = |wanted: &str| notes.split(',').any(|note| note == wanted);
+    // Sideloaded, or in a mode the store cannot declare.
+    if tracking == "-" || ["devmode", "jailmode", "try"].into_iter().any(has) {
+        return Err(format!(
+            "snap:{name}: not installed from a channel in the usual way; install it by hand or ignore it"
+        ));
+    }
+    // The list shortens a branch, such as Ubuntu's own, to an ellipsis: the
+    // channel it branches from is what other machines can follow.
+    let channel = tracking.trim_end_matches("/…").trim_end_matches("/...");
+    let default = ["latest/stable", "stable"].contains(&channel);
+    if default && !has("classic") {
+        return Ok(name.into());
+    }
+    let mut table = InlineTable::new();
+    table.insert("name", name.into());
+    if has("classic") {
+        table.insert("classic", true.into());
+    }
+    if !default {
+        table.insert("channel", channel.into());
+    }
+    Ok(table.into())
 }
 
 impl Method for Snap {
@@ -75,6 +115,22 @@ snapd              2.61.2           21184  latest/stable    canonical✓  snapd
     #[test]
     fn the_list_leaves_out_what_snaps_bring_along() {
         assert_eq!(parse_list(LIST), ["code", "firefox"].map(String::from).into());
+    }
+
+    #[test]
+    fn entries_keep_what_installing_again_needs() {
+        let list =
+            format!("{LIST}node 22 9 22/stable openjs classic\nmine 1 x1 - - -\nraw 1 2 latest/edge someone devmode\n");
+        let runner = Captured::default().with("snap list", &list);
+        let root = tempfile::tempdir().expect("temp");
+        let context = context(&runner, root.path());
+        let written = |name: &str| entry(name, &context).map(|value| value.to_string());
+        assert_eq!(written("firefox").expect("an entry"), "\"firefox\"");
+        assert_eq!(written("code").expect("an entry"), r#"{ name = "code", classic = true }"#);
+        assert_eq!(written("node").expect("an entry"), r#"{ name = "node", classic = true, channel = "22/stable" }"#);
+        for name in ["mine", "raw", "absent"] {
+            assert!(written(name).is_err(), "{name}");
+        }
     }
 
     #[test]

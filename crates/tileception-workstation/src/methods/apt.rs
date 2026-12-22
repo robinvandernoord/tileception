@@ -12,15 +12,24 @@ const SOURCES: &str = "/etc/apt/sources.list.d";
 
 /// Downloads the key, saves it as `.asc` when armoured and `.gpg`
 /// otherwise, and writes a deb822 sources file that is signed by it alone.
+///
+/// The file is only put in place once apt has fetched the repository's
+/// index through it, so that its presence proves both: after a failed
+/// refresh the repository is still missing and the whole step runs again.
+/// Only this repository is refreshed, with any failure an error (apt
+/// otherwise only warns about downloads), so others cannot fail it.
 const ADD_REPOSITORY: &str = r#"set -e
-tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
-curl -fsSL -o "$tmp" "$2"
-if grep -q 'BEGIN PGP' "$tmp"; then key=/etc/apt/keyrings/$1.asc; else key=/etc/apt/keyrings/$1.gpg; fi
-install -D -m 0644 "$tmp" "$key"
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+curl -fsSL -o "$tmp/key" "$2"
+if grep -q 'BEGIN PGP' "$tmp/key"; then key=/etc/apt/keyrings/$1.asc; else key=/etc/apt/keyrings/$1.gpg; fi
+install -D -m 0644 "$tmp/key" "$key"
 {
   printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: %s\nSigned-By: %s\n' "$3" "$4" "$5" "$key"
   if [ -n "$6" ]; then printf 'Architectures: %s\n' "$6"; fi
-} > "/etc/apt/sources.list.d/$1.sources.new"
+} > "$tmp/$1.sources"
+apt-get update -o Dir::Etc::sourcelist="$tmp/$1.sources" -o Dir::Etc::sourceparts=- \
+  -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any
+install -D -m 0644 "$tmp/$1.sources" "/etc/apt/sources.list.d/$1.sources.new"
 mv "/etc/apt/sources.list.d/$1.sources.new" "/etc/apt/sources.list.d/$1.sources""#;
 
 impl Method for Apt {
@@ -55,21 +64,11 @@ impl Method for Apt {
                         let suite = repository.suite.clone().unwrap_or_else(|| context.suite.clone());
                         let components = repository.components.join(" ");
                         let architectures = repository.architectures.join(" ");
-                        vec![
-                            Command::shell(
-                                ADD_REPOSITORY,
-                                &[
-                                    &repository.name,
-                                    &repository.key,
-                                    &repository.url,
-                                    &suite,
-                                    &components,
-                                    &architectures,
-                                ],
-                                true,
-                            ),
-                            Command::root("apt-get", &["update"]),
-                        ]
+                        vec![Command::shell(
+                            ADD_REPOSITORY,
+                            &[&repository.name, &repository.key, &repository.url, &suite, &components, &architectures],
+                            true,
+                        )]
                     }
                     None => Vec::new(),
                 }
@@ -110,7 +109,7 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_gets_its_key_sources_file_and_an_update() {
+    fn a_repository_gets_its_key_and_sources_file() {
         let mut software = Software::default();
         software.apt.repositories.push(AptRepository {
             name: "docker".into(),
@@ -136,33 +135,73 @@ mod tests {
                 "amd64"
             ]
         );
-        assert_eq!(action.commands[1].line(), "sudo apt-get update");
     }
 
-    /// The script writes what apt expects, run in a folder that stands in
-    /// for `/etc/apt`.
+    /// Runs commands for real, with `/etc/apt` below `root` and stand-ins
+    /// for curl and apt-get from its `bin`.
+    struct Sandbox {
+        root: std::path::PathBuf,
+    }
+
+    impl crate::Runner for Sandbox {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+            let etc = self.root.join("etc/apt").to_string_lossy().into_owned();
+            let path = std::env::var("PATH").unwrap_or_default();
+            let output = std::process::Command::new(program)
+                .args(args.iter().map(|arg| arg.replace("/etc/apt", &etc)))
+                .env("PATH", format!("{}:{path}", self.root.join("bin").display()))
+                .env("SANDBOX", &self.root)
+                .output()
+                .map_err(|error| error.to_string())?;
+            if output.status.success() { Ok(String::new()) } else { Err(format!("{program}: {}", output.status)) }
+        }
+    }
+
     #[test]
-    fn the_repository_script_writes_a_deb822_file() {
+    fn a_failed_refresh_is_tried_again() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("temp");
-        let key = dir.path().join("key");
-        std::fs::write(&key, "-----BEGIN PGP PUBLIC KEY BLOCK-----\n").expect("key");
-        let script = ADD_REPOSITORY.replace("/etc/apt", &dir.path().to_string_lossy()).replace("curl -fsSL -o", "cp");
-        let script = script.replace("cp \"$tmp\" \"$2\"", "cp \"$2\" \"$tmp\"");
-        std::fs::create_dir_all(dir.path().join("sources.list.d")).expect("folder");
-        let status = std::process::Command::new("sh")
-            .args(["-c", &script, "sh", "docker", &key.to_string_lossy(), "https://x", "noble", "stable", ""])
-            .status()
-            .expect("sh runs");
-        assert!(status.success());
-        let written = std::fs::read_to_string(dir.path().join("sources.list.d/docker.sources")).expect("written");
-        let keyring = dir.path().join("keyrings/docker.asc");
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("bin")).expect("folder");
+        for (name, script) in [
+            ("curl", "#!/bin/sh\necho '-----BEGIN PGP PUBLIC KEY BLOCK-----' > \"$3\"\n"),
+            ("apt-get", "#!/bin/sh\necho \"$1\" >> \"$SANDBOX/ran\"\n[ -e \"$SANDBOX/online\" ]\n"),
+        ] {
+            let path = root.join("bin").join(name);
+            std::fs::write(&path, script).expect("written");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
+        }
+        let mut software = Software::default();
+        software.apt.repositories.push(AptRepository {
+            name: "docker".into(),
+            url: "https://x".into(),
+            suite: None,
+            components: vec!["stable".into()],
+            key: "https://x/gpg".into(),
+            architectures: Vec::new(),
+        });
+        let runner = Sandbox { root: root.clone() };
+        let context = context(&runner, &root);
+        let docker = Item::new(Kind::AptRepository, "docker");
+        let round = || {
+            let missing = crate::drift(&software, &context).missing;
+            let report = crate::apply(&runner, &crate::plan(&software, &missing, &context), true);
+            (missing, report.succeeded())
+        };
+        assert_eq!(round(), (vec![docker.clone()], false));
+        // The refresh failed: still missing, so it runs again.
+        std::fs::write(root.join("online"), "").expect("written");
+        assert_eq!(round(), (vec![docker], true));
+        assert_eq!(round(), (Vec::new(), true));
+        assert_eq!(std::fs::read_to_string(root.join("ran")).expect("read"), "update\nupdate\n");
+        let keyring = root.join("etc/apt/keyrings/docker.asc");
+        assert!(keyring.exists());
         assert_eq!(
-            written,
+            std::fs::read_to_string(root.join("etc/apt/sources.list.d/docker.sources")).expect("written"),
             format!(
                 "Types: deb\nURIs: https://x\nSuites: noble\nComponents: stable\nSigned-By: {}\n",
                 keyring.display()
             )
         );
-        assert!(keyring.exists());
     }
 }

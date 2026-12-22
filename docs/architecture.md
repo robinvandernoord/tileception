@@ -207,29 +207,35 @@ each method has its own way of asking what is installed and of installing:
 
 | File                  | Declares                                                    | Installed means                                   |
 | --------------------- | ----------------------------------------------------------- | ------------------------------------------------- |
-| `apt.toml`            | `packages`, and `[[repositories]]` with URL, suite and key  | `apt-mark showmanual`; a `sources.list.d` file    |
+| `apt.toml`            | `packages`, and `[[repositories]]` with URL, suite and key  | `apt-mark showmanual`; a `sources.list.d` file, written after its index was fetched |
 | `snap.toml`           | `packages`, by name or `{ name, classic, channel }`         | `snap list`, without bases and content snaps      |
-| `flatpak.toml`        | `apps`, `remotes` (Flathub is added when needed), `user`    | `flatpak list --app`, `flatpak remotes`           |
-| `appimage.toml`       | `[[apps]]` with URL, SHA-256 and path                       | the file exists                                   |
+| `flatpak.toml`        | `apps`, `remotes` (Flathub is added when needed), `user`    | `flatpak list --app`, `flatpak remotes`, both only for the installation `user` picks |
+| `appimage.toml`       | `[[apps]]` with URL, SHA-256 and path                       | the file exists at that path                      |
 | `tools.toml`          | `uv`, `cargo` (binstall), `npm`, `bun`, `go`                | each tool's own list; `go`'s bin folder           |
-| `recipes/<name>.toml` | ordered steps: deb, archive, copy, link, run                | its `check` paths exist, or every step is done    |
+| `recipes/<name>.toml` | ordered steps: deb, archive, copy, link, run                | every step is done and its `check` paths exist    |
 | `hosts/<host>.toml`   | `[ignore]` lists per kind, for this host only               |                                                   |
 
 Items are named `<kind>:<name>` (`apt:git`, `flatpak:org.gimp.GIMP`,
 `recipe:t3`). Drift compares the wanted items with the installed ones per
 kind: *missing* items are installed by the plan, in the store's order, so a
 repository comes before its packages; *extra* items, installed but not
-declared, are answered with **adopt**, which adds the name to the store
-file so every machine gets it, or **ignore**, which adds it to this host's
-ignore list. Both edit the files with `toml_edit` and keep their comments.
-Items that need more than a name (an AppImage's URL, a recipe) are adopted
+declared, are answered with **adopt**, which adds the item to the store
+file so every machine gets it, with what installing it again needs (a snap's
+confinement and channel, a Flatpak app's remote), or **ignore**, which adds it to this host's
+ignore list. Both edit the files with `toml_edit`, keep their comments, and
+lock the folder from reading to replacing, so edits at once on one machine
+all survive. Items that need more than can be asked (an AppImage's URL, a
+recipe, an app from a Flatpak remote the store does not declare) are adopted
 by hand. Extras are not reported for apt repositories and Flatpak remotes,
 which every machine has plenty of, nor for recipes.
 
 A method that cannot be asked (its program is missing) has nothing
 installed: its wanted items stay missing and drift names the error, so a
 fresh machine tries to install them and reports what failed. Applying runs
-every action and does not stop at the first failure. Root commands run
+every action and does not stop at the first failure. What failed is still
+missing in the next drift: something only counts as installed once its last
+step succeeded, which is why a recipe's `run` step must name what it
+`creates`. Root commands run
 through `sudo -n` unless the caller is root.
 
 Recipes cover software that spans methods. T3 is the first, kept as a test

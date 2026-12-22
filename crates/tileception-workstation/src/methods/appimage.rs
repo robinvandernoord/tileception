@@ -25,7 +25,8 @@ impl Method for AppImages {
     }
 
     /// Declared AppImages whose file is there, and any other AppImage in
-    /// `~/Applications`, by its file name without `.AppImage`.
+    /// `~/Applications`, by its file name without `.AppImage`. One named
+    /// like a declared app that belongs elsewhere is not that app.
     fn installed(&self, _kind: Kind, software: &Software, context: &Context) -> Result<BTreeSet<String>, String> {
         let apps = &software.appimage.apps;
         let mut installed: BTreeSet<String> =
@@ -37,7 +38,7 @@ impl Method for AppImages {
                 continue;
             };
             let real = context.real(&format!("{APPIMAGE_DIR}/{file}")).to_string_lossy().into_owned();
-            if !declared.contains(&real) {
+            if !declared.contains(&real) && !apps.iter().any(|app| app.name == name) {
                 installed.insert(name.to_string());
             }
         }
@@ -89,13 +90,18 @@ path = "/opt/tool/Tool.AppImage"
         let root = tempfile::tempdir().expect("temp");
         let apps = root.path().join("home/robin/Applications");
         std::fs::create_dir_all(&apps).expect("folder");
-        for file in ["Obsidian.AppImage", "Krita.AppImage", "notes.txt"] {
+        for file in ["Obsidian.AppImage", "Krita.AppImage", "Tool.AppImage", "notes.txt"] {
             std::fs::write(apps.join(file), "").expect("file");
         }
         let runner = Captured::default();
-        let installed =
-            AppImages.installed(Kind::AppImage, &software(), &context(&runner, root.path())).expect("listed");
+        let context = context(&runner, root.path());
+        // Tool is declared in /opt, so the one in ~/Applications is not it.
+        let installed = AppImages.installed(Kind::AppImage, &software(), &context).expect("listed");
         assert_eq!(installed, ["Krita", "Obsidian"].map(String::from).into());
+        assert_eq!(crate::drift(&software(), &context).missing, [Item::new(Kind::AppImage, "Tool")]);
+        std::fs::create_dir_all(root.path().join("opt/tool")).expect("folder");
+        std::fs::write(root.path().join("opt/tool/Tool.AppImage"), "").expect("file");
+        assert!(crate::drift(&software(), &context).missing.is_empty());
     }
 
     #[test]

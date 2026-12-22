@@ -281,6 +281,7 @@ impl Store {
         let mut recipes = Vec::new();
         for path in toml_files(&recipes_dir)? {
             let mut recipe: Recipe = read(&path)?.unwrap_or_default();
+            recipe.check_steps().map_err(|error| format!("{}: {error}", path.display()))?;
             let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
             if recipe.name.is_empty() {
                 recipe.name = stem;
@@ -317,7 +318,7 @@ pub fn host_stem(host: &str) -> String {
     if stem.is_empty() { "localhost".into() } else { stem.to_string() }
 }
 
-fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+pub(crate) fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => toml::from_str(&text).map(Some).map_err(|error| format!("{}: {error}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -439,6 +440,10 @@ remotes = [{ name = "other", url = "https://example.org/other.flatpakrepo" }]"#,
         write(dir.path(), "software/appimage.toml", "[[apps]]\nname = \"../x\"\nurl = \"https://x\"");
         let error = Store::open(dir.path()).load("laptop").expect_err("a path");
         assert!(error.starts_with("appimage:../x:"), "{error}");
+        write(dir.path(), "software/appimage.toml", "");
+        write(dir.path(), "software/recipes/x.toml", "[[steps]]\nrun = [\"true\"]");
+        let error = Store::open(dir.path()).load("laptop").expect_err("no creates");
+        assert!(error.contains("recipes/x.toml") && error.contains("creates"), "{error}");
     }
 
     #[test]
