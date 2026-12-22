@@ -381,6 +381,9 @@ Simulated input (headless or nested only):
   type <text>               type text
   gesture <name>            such as Swipe3Left, Super+Pinch2In or TouchEdgeTop
   touch <x> <y> [x2 y2]     tap, or drag to the second point
+  touch down|move <finger> <x> <y>
+                            put down or move one of several fingers, by number
+  touch up <finger>         lift it
 
 While the screen is locked only tree, screenshot, reload, unlock, vt,
 battery and the sound, light and media commands work.

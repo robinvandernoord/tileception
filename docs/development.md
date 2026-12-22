@@ -207,6 +207,11 @@ written, so it shows the effect of the commands before it and none after. A
 program that reacts to input still needs time to draw its answer before the
 screenshot.
 
+`gesture` and `touch` stand in for a touchscreen. `gesture TouchSwipe2Up` swipes
+with two fingers at once around the pointer. To move fingers one at a time and
+at your own pace, as handoff pages send them, number them: `touch down 0 300 400`,
+`touch down 1 380 400`, `touch move 0 300 380` and `touch up 0`.
+
 ### Computer use
 
 `tileception computer-mcp` gives any agent computer use over MCP on stdio:

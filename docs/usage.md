@@ -1172,6 +1172,13 @@ their touchpad equivalents.
 In the overview, a two-finger pinch out zooms into a tile; pinching in leaves
 the overview. Ordinary touches on application windows are passed to the app.
 
+Some terminals can't be scrolled with two fingers themselves. In GNOME Terminal,
+Ptyxis, GNOME Console, Tilix, Xfce Terminal, Terminator and LXTerminal,
+Tileception scrolls the text when you drag with two fingers. One finger still
+goes to the terminal, which usually selects text. This also works on a phone or
+tablet in **Direct touch** mode. To turn it on or off for an application, set
+`touch_scroll` in a [window rule](configuration.md#window-rules).
+
 The [default configuration](../crates/tileception/src/default-config.toml) lists
 all gesture bindings and touchpad options.
 

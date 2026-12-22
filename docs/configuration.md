@@ -614,16 +614,39 @@ title = "Horizon"
 game = true
 ```
 
+`touch_scroll` decides what a two-finger drag on a touchscreen, or on a phone or
+tablet in **Direct touch** mode, does in a window. With `true`, it
+[scrolls the window](usage.md#touchscreen). With `false`, both fingers go to the
+application as touch. When no rule sets it, Tileception scrolls these terminals,
+which can't be scrolled with two fingers themselves: GNOME Terminal, Ptyxis,
+GNOME Console, Tilix, Xfce Terminal, Terminator and LXTerminal. All other
+windows get touch unchanged.
+
+```toml
+[[rules]]
+app_id = "mate-terminal"
+touch_scroll = true
+
+[[rules]]
+app_id = "org.gnome.Console"
+touch_scroll = false
+```
+
+In the terminals listed above, the text follows your fingers. Applications you
+add yourself may scroll faster or slower than your fingers move. Leave
+`touch_scroll` unset for browsers, maps and other applications that handle touch
+themselves: with `true` they no longer get two-finger gestures such as pinching.
+
 Every rule field is unset by default. A rule must specify `app_id` or `title`;
-leaving both unset is rejected. Unset `float`, `size` and `game` leave the
-application's request (or Tileception's own guess) unchanged unless an earlier
-matching rule sets them. Unset `fullscreen` and `minimized` keep earlier
+leaving both unset is rejected. Unset `float`, `size`, `game` and
+`touch_scroll` leave the application's request (or Tileception's own guess)
+unchanged unless an earlier matching rule sets them. Unset `fullscreen` and `minimized` keep earlier
 matching rules' values; otherwise both are false. Set either explicitly to
 `false` to override an earlier matching rule.
 
 All matching rules apply in file order, with later values overriding earlier
-ones. Editing a rule affects newly opened windows; `game` also applies to
-windows that are already open.
+ones. Editing a rule affects newly opened windows; `game` and `touch_scroll` also
+apply to windows that are already open.
 
 ## Clipboard
 
