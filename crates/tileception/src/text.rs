@@ -18,6 +18,8 @@ use crate::{generations::TwoGen, markdown::Span, theme::Colour};
 const CACHE_LIMIT: usize = 512;
 /// Maximum cached text measurements per generation (lightweight, so much larger than `CACHE_LIMIT`).
 const SIZES_LIMIT: usize = 8192;
+/// Maximum shaped lines kept for [`Text::field_hit`] per generation: the pointer is in one field at a time.
+const HITS_LIMIT: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Field {
@@ -268,6 +270,65 @@ impl PartialEq<RowsKey<String>> for RowsKey<&str> {
     }
 }
 
+/// What [`Text::field_hit`] shapes: stored owned, looked up borrowed, as
+/// [`Key`]. The field's width and caret only scroll the line, so they are
+/// not part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct HitKey<Str> {
+    text: Str,
+    font: Str,
+    size_tenths: u32,
+    /// The bits of [`Text::scale`].
+    scale: u32,
+}
+
+impl HitKey<&str> {
+    fn owned(&self) -> HitKey<String> {
+        let HitKey { text, font, size_tenths, scale } = *self;
+        HitKey { text: text.to_owned(), font: font.to_owned(), size_tenths, scale }
+    }
+}
+
+impl PartialEq<HitKey<String>> for HitKey<&str> {
+    fn eq(&self, other: &HitKey<String>) -> bool {
+        let HitKey { ref text, ref font, size_tenths, scale } = *other;
+        *self == HitKey { text: text.as_str(), font: font.as_str(), size_tenths, scale }
+    }
+}
+
+/// A field's line as [`Text::field`] lays it out, for finding the character
+/// under the pointer.
+struct HitLine {
+    buffer: Buffer,
+    /// In physical pixels.
+    size: f32,
+    scale: f32,
+}
+
+impl HitLine {
+    fn shape(fonts: &mut FontSystem, key: &HitKey<&str>) -> HitLine {
+        let scale = f32::from_bits(key.scale);
+        // In physical pixels, as the field was drawn.
+        let size = key.size_tenths as f32 / 10.0 * scale;
+        let mut buffer = Buffer::new(fonts, Metrics::new(size, (size * 1.3).ceil()));
+        buffer.set_wrap(Wrap::None);
+        let family = if key.font == "monospace" { Family::Monospace } else { Family::Name(key.font) };
+        buffer.set_text(key.text, &Attrs::new().family(family), Shaping::Advanced, None);
+        buffer.shape_until_scroll(fonts, false);
+        HitLine { buffer, size, scale }
+    }
+
+    /// The byte offset at `x_pos` in a field `width` wide, scrolled to show
+    /// the caret at `cursor`; `None` where there is no text.
+    fn hit(&self, width: f32, cursor: usize, x_pos: f32) -> Option<usize> {
+        let (width, x_pos) = (width * self.scale, x_pos * self.scale);
+        let cursor_x =
+            self.buffer.cursor_position(&cosmic_text::Cursor::new(0, cursor)).map(|position| position.0).unwrap_or(0.0);
+        let scroll = (cursor_x - width + 8.0 * self.scale).max(0.0).ceil();
+        self.buffer.hit(x_pos + scroll, self.size * 0.6).map(|hit| hit.index)
+    }
+}
+
 pub struct Text {
     fonts: Option<FontSystem>,
     swash: SwashCache,
@@ -275,6 +336,8 @@ pub struct Text {
     rich: TwoGen<OwnedRichKey, RichImage>,
     /// Wrapped rows of multi-line fields, see [`Text::rows`].
     rows: TwoGen<RowsKey<String>, Vec<Range<usize>>>,
+    /// Shaped lines of single-line fields, see [`Text::field_hit`].
+    hits: TwoGen<HitKey<String>, Arc<HitLine>>,
     /// Sizes measured without drawing, see [`Text::styled_size`].
     sizes: TwoGen<Key<String>, (f64, f64)>,
     rich_sizes: TwoGen<OwnedRichKey, (f64, f64)>,
@@ -291,6 +354,7 @@ impl Default for Text {
             cache: TwoGen::new(CACHE_LIMIT),
             rich: TwoGen::new(CACHE_LIMIT),
             rows: TwoGen::new(CACHE_LIMIT),
+            hits: TwoGen::new(HITS_LIMIT),
             sizes: TwoGen::new(SIZES_LIMIT),
             rich_sizes: TwoGen::new(SIZES_LIMIT),
             scale: 1.0,
@@ -526,6 +590,7 @@ impl Text {
         self.cache.clear();
         self.rich.clear();
         self.rows.clear();
+        self.hits.clear();
         self.sizes.clear();
         self.rich_sizes.clear();
     }
@@ -849,23 +914,20 @@ impl Text {
         rows
     }
 
+    /// The byte offset in `text` at `x_pos` from the left of a field drawn
+    /// by [`Text::field`]. The shaped line is kept, as a drag asks for every
+    /// motion of the pointer.
     pub fn field_hit(&mut self, text: &str, font: &str, size: f32, width: f32, cursor: usize, x_pos: f32) -> usize {
-        let fonts = self.fonts.get_or_insert_with(FontSystem::new);
-        // In physical pixels, as the field was drawn.
-        let (size, width, x_pos) = (size * self.scale, width * self.scale, x_pos * self.scale);
-        let mut buffer = Buffer::new(fonts, Metrics::new(size, (size * 1.3).ceil()));
-        buffer.set_wrap(Wrap::None);
-        buffer.set_text(
-            text,
-            &Attrs::new().family(if font == "monospace" { Family::Monospace } else { Family::Name(font) }),
-            Shaping::Advanced,
-            None,
-        );
-        buffer.shape_until_scroll(fonts, false);
-        let cursor_x =
-            buffer.cursor_position(&cosmic_text::Cursor::new(0, cursor)).map(|position| position.0).unwrap_or(0.0);
-        let scroll = (cursor_x - width + 8.0 * self.scale).max(0.0).ceil();
-        buffer.hit(x_pos + scroll, size * 0.6).map(|hit| hit.index).unwrap_or(text.len())
+        let key = HitKey { text, font, size_tenths: (size * 10.0).round() as u32, scale: self.scale.to_bits() };
+        let line = match self.hits.get(&key) {
+            Some(line) => Arc::clone(line),
+            None => {
+                let line = Arc::new(HitLine::shape(self.fonts.get_or_insert_with(FontSystem::new), &key));
+                self.hits.insert(key.owned(), Arc::clone(&line));
+                line
+            }
+        };
+        line.hit(width, cursor, x_pos).unwrap_or(text.len())
     }
 
     fn render(&mut self, key: &Key<&str>, detail: Detail) -> Option<TextImage> {
@@ -1081,6 +1143,66 @@ mod tests {
             .insert(RowsKey { text: rows.text.to_owned(), font: rows.font.to_owned(), size_tenths: 110, width: 80 }, 3);
         assert_eq!(rows_cache.get(&rows), Some(&3));
         assert_eq!(rows_cache.get(&RowsKey { width: 81, ..rows }), None);
+
+        let hit = HitKey { text: "Files", font: "monospace", size_tenths: 110, scale: 1.0f32.to_bits() };
+        let mut hits_cache = TwoGen::new(4);
+        hits_cache.insert(hit.owned(), 4);
+        assert_eq!(hits_cache.get(&hit), Some(&4));
+        assert_eq!(hits_cache.get(&HitKey { text: "File", ..hit }), None);
+        assert_eq!(hits_cache.get(&HitKey { size_tenths: 120, ..hit }), None);
+        assert_eq!(hits_cache.get(&HitKey { scale: 2.0f32.to_bits(), ..hit }), None);
+    }
+
+    /// [`Text::field_hit`] without its cache: shapes the line for one lookup.
+    fn uncached_hit(
+        fonts: &mut FontSystem,
+        scale: f32,
+        text: &str,
+        size: f32,
+        width: f32,
+        cursor: usize,
+        x_pos: f32,
+    ) -> usize {
+        let (size, width, x_pos) = (size * scale, width * scale, x_pos * scale);
+        let mut buffer = Buffer::new(fonts, Metrics::new(size, (size * 1.3).ceil()));
+        buffer.set_wrap(Wrap::None);
+        buffer.set_text(text, &Attrs::new().family(Family::Name("sans-serif")), Shaping::Advanced, None);
+        buffer.shape_until_scroll(fonts, false);
+        let cursor_x = buffer.cursor_position(&cosmic_text::Cursor::new(0, cursor)).map_or(0.0, |position| position.0);
+        let scroll = (cursor_x - width + 8.0 * scale).max(0.0).ceil();
+        buffer.hit(x_pos + scroll, size * 0.6).map_or(text.len(), |hit| hit.index)
+    }
+
+    #[test]
+    fn cached_field_hits_equal_uncached_ones() {
+        const WIDTH: f32 = 120.0;
+        let long = "A line much longer than its field, with accents: één café, and then some more";
+        let mut fonts = FontSystem::new();
+        let mut text = Text::default();
+        for scale in [1.0, 1.5, 2.0] {
+            text.set_scale(scale);
+            assert_eq!(text.hits.iter().count(), 0, "a new scale drops the shaped lines");
+            for sample in ["", "Files", long] {
+                // The caret at the start, and at the end, where a long line is scrolled.
+                for cursor in [0, sample.len()] {
+                    for x_pos in [-10.0, 0.0, 3.0, 17.5, 60.0, 119.0, 120.0, 5000.0] {
+                        let expected = uncached_hit(&mut fonts, scale, sample, 12.5, WIDTH, cursor, x_pos);
+                        // The first shapes the line, the second finds it.
+                        for _ in 0..2 {
+                            let found = text.field_hit(sample, "sans-serif", 12.5, WIDTH, cursor, x_pos);
+                            assert_eq!(found, expected, "{sample:?} at {x_pos}, caret {cursor}, scale {scale}");
+                        }
+                    }
+                }
+            }
+            assert_eq!(text.hits.iter().count(), 3, "one shaped line for each text");
+        }
+        // Scrolled to its end, the same place is further into the text.
+        let start = text.field_hit(long, "sans-serif", 12.5, WIDTH, 0, 60.0);
+        assert!(text.field_hit(long, "sans-serif", 12.5, WIDTH, long.len(), 60.0) > start);
+        assert_eq!(text.field_hit(long, "sans-serif", 12.5, WIDTH, long.len(), 5000.0), long.len());
+        text.clear();
+        assert_eq!(text.hits.iter().count(), 0);
     }
 
     #[test]
