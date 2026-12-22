@@ -1,25 +1,60 @@
 //! Cover art that players serve over http(s), fetched in the background with
 //! curl into a small cache, so the compositor needs no HTTP stack of its own.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 
 /// Files kept in the cache; older ones go first.
 const KEEP: usize = 64;
-/// URLs remembered as asked for, before starting over.
+/// URLs remembered as asked for, before those the worker is done with are
+/// forgotten.
 const ASKED: usize = 256;
 const MAX_BYTES: &str = "8000000";
 const MAX_SECONDS: &str = "8";
 
+/// The URLs asked for already, fetched or not, so none is queued twice.
+/// Failures are not retried until `ASKED` others made room for them.
+#[derive(Clone, Default)]
+struct Asked(Arc<Mutex<HashMap<String, Progress>>>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    /// Queued or being fetched.
+    Waiting,
+    Done,
+}
+
+impl Asked {
+    /// Remembers `url` and queues it with `queue`, unless it was asked for
+    /// already. `queue` says whether the worker will get to it.
+    fn ask(&self, url: &str, queue: impl FnOnce() -> bool) {
+        // Held while queueing, so the worker cannot be done with it first.
+        let mut asked = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if asked.contains_key(url) {
+            return;
+        }
+        if asked.len() >= ASKED {
+            asked.retain(|_, progress| *progress == Progress::Waiting);
+        }
+        let progress = if queue() { Progress::Waiting } else { Progress::Done };
+        asked.insert(url.to_string(), progress);
+    }
+
+    /// The worker is done with `url`, fetched or not.
+    fn done(&self, url: &str) {
+        if let Some(progress) = self.0.lock().unwrap_or_else(PoisonError::into_inner).get_mut(url) {
+            *progress = Progress::Done;
+        }
+    }
+}
+
 pub struct Fetcher {
     requests: Option<mpsc::Sender<String>>,
-    /// Asked for already, fetched or not: failures are not retried until
-    /// `ASKED` others made this start over.
-    asked: HashSet<String>,
+    asked: Asked,
     dir: PathBuf,
 }
 
@@ -28,9 +63,13 @@ impl Fetcher {
     pub fn start(dir: PathBuf, done: impl Fn(String) + Send + 'static) -> Self {
         let (requests, incoming) = mpsc::channel::<String>();
         let worker_dir = dir.clone();
+        let asked = Asked::default();
+        let worker_asked = asked.clone();
         let started = thread::Builder::new().name("tileception-art".into()).spawn(move || {
             for url in incoming {
-                match fetch(&worker_dir, &url) {
+                let fetched = fetch(&worker_dir, &url);
+                worker_asked.done(&url);
+                match fetched {
                     Ok(()) => done(url),
                     Err(error) => tracing::debug!("no cover art from {url}: {error}"),
                 }
@@ -43,7 +82,7 @@ impl Fetcher {
                 None
             }
         };
-        Self { requests, asked: HashSet::new(), dir }
+        Self { requests, asked, dir }
     }
 
     /// The local file for a cover art URL: `file://` as it is, http(s) from
@@ -59,16 +98,7 @@ impl Fetcher {
         if path.exists() {
             return Some(path);
         }
-        if self.asked.contains(url) {
-            return None;
-        }
-        if self.asked.len() >= ASKED {
-            self.asked.clear();
-        }
-        self.asked.insert(url.to_string());
-        if let Some(requests) = &self.requests {
-            let _ = requests.send(url.to_string());
-        }
+        self.asked.ask(url, || self.requests.as_ref().is_some_and(|requests| requests.send(url.to_string()).is_ok()));
         None
     }
 }
@@ -142,30 +172,46 @@ mod tests {
         let dir = Path::new("/cache");
         assert_eq!(file_for(dir, "https://a/1.jpg"), file_for(dir, "https://a/1.jpg"));
         assert_ne!(file_for(dir, "https://a/1.jpg"), file_for(dir, "https://a/2.jpg"));
-        let mut fetcher = Fetcher { requests: None, asked: HashSet::new(), dir: dir.into() };
+        let mut fetcher = Fetcher { requests: None, asked: Asked::default(), dir: dir.into() };
         assert_eq!(fetcher.get("file:///tmp/a.png"), Some(PathBuf::from("/tmp/a.png")));
         assert_eq!(fetcher.get("ftp://host/a.png"), None);
         assert_eq!(fetcher.get("https://example.invalid/a.png"), None);
-        assert!(fetcher.asked.contains("https://example.invalid/a.png"));
+        assert!(fetcher.asked.0.lock().expect("lock").contains_key("https://example.invalid/a.png"));
     }
 
     #[test]
     fn remembers_a_bounded_number_of_urls() {
         let (requests, incoming) = mpsc::channel();
-        let mut fetcher = Fetcher { requests: Some(requests), asked: HashSet::new(), dir: "/nonexistent".into() };
+        let mut fetcher = Fetcher { requests: Some(requests), asked: Asked::default(), dir: "/nonexistent".into() };
         let url = |index: usize| format!("https://example.invalid/{index}.png");
         for index in 0..ASKED {
             fetcher.get(&url(index));
         }
         // Full, but one asked for already is not asked for again.
         fetcher.get(&url(0));
-        assert_eq!(incoming.try_iter().count(), ASKED);
+        // The worker gets to all but the first two.
+        let queued: Vec<_> = incoming.try_iter().collect();
+        assert_eq!(queued.len(), ASKED);
+        for url in &queued[2..] {
+            fetcher.asked.done(url);
+        }
         fetcher.get(&url(ASKED));
-        assert_eq!(fetcher.asked.len(), 1);
-        // Forgotten, so tried once more.
-        fetcher.get(&url(0));
-        fetcher.get(&url(0));
-        assert_eq!(incoming.try_iter().collect::<Vec<_>>(), [url(ASKED), url(0)]);
+        assert_eq!(fetcher.asked.0.lock().expect("lock").len(), 3);
+        // Those still waiting are not queued again. One it was done with is
+        // forgotten, so tried once more.
+        for index in [0, 1, 2, 2] {
+            fetcher.get(&url(index));
+        }
+        assert_eq!(incoming.try_iter().collect::<Vec<_>>(), [url(ASKED), url(2)]);
+    }
+
+    #[test]
+    fn stays_bounded_without_a_worker() {
+        let mut fetcher = Fetcher { requests: None, asked: Asked::default(), dir: "/nonexistent".into() };
+        for index in 0..ASKED * 3 {
+            fetcher.get(&format!("https://example.invalid/{index}.png"));
+            assert!(fetcher.asked.0.lock().expect("lock").len() <= ASKED);
+        }
     }
 
     #[test]
