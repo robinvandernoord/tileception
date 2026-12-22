@@ -1320,7 +1320,8 @@ mod tests {
     #[test]
     fn a_browser_pairs_with_the_code_and_connects_with_its_key() {
         let (service, events, clients) = start_web();
-        assert!(service.web_port().is_some_and(|port| port != 0));
+        // Only the bridge listens; the rest goes through an in-process stream.
+        assert_eq!(service.web_port().is_some_and(|port| port != 0), cfg!(feature = "web"));
         let paired = pair(&service, &events, str::to_string).expect("pairs");
         assert_eq!(paired.name, "desk");
         let (mut stream, mut channel, hello) = connect_browser(&service, &paired).expect("connects");
