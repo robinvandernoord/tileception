@@ -492,10 +492,30 @@ if [ -n "$config" ] && [ -e "$config" ]; then
     has_config=1
 fi
 
+# `tileception config <args>` as the user whose config this is, with their
+# home and without this shell's XDG folders, so that it reads and writes all
+# three of their files: config.toml, the host file beside it and the secrets
+# file in their private data folder. The handoff passphrase then goes to
+# that secrets file with the user's ownership, never to config.toml. When
+# neither root nor that user, reading falls back to config.toml alone.
+user_config() {
+    if [ "$(id -un)" = "$user" ]; then
+        "$tileception_bin" config "$@"
+    elif [ "$(id -u)" -eq 0 ]; then
+        runuser -u "$user" -- env -u XDG_CONFIG_HOME -u XDG_DATA_HOME HOME="$home" \
+            "$tileception_bin" config "$@"
+    elif [ "$1" = get ]; then
+        "$tileception_bin" config --file "$config" "$@"
+    else
+        sudo runuser -u "$user" -- env -u XDG_CONFIG_HOME -u XDG_DATA_HOME HOME="$home" \
+            "$tileception_bin" config "$@"
+    fi
+}
+
 # What the config says now, or the default.
 current_of() {
     if [ "$has_config" = 1 ] && [ -n "$tileception_bin" ]; then
-        if value=$("$tileception_bin" config --file "$config" get "shell.$1" 2>/dev/null); then
+        if value=$(user_config get "shell.$1" 2>/dev/null); then
             normal "$value"
             return
         fi
@@ -509,7 +529,7 @@ done
 # A setting as the config has it, or empty.
 config_value() {
     if [ "$has_config" = 1 ] && [ -n "$tileception_bin" ]; then
-        "$tileception_bin" config --file "$config" get "$1" 2>/dev/null || true
+        user_config get "$1" 2>/dev/null || true
     fi
 }
 case $(config_value handoff.enabled) in true) now_handoff=on ;; *) now_handoff=off ;; esac
@@ -928,12 +948,12 @@ if [ -n "$config" ]; then
     for part in $parts bar_position; do
         eval "want=\$want_$part; now=\$now_$part"
         if [ "$want" != "$now" ]; then
-            as_user "$tileception_bin" config --file "$config" set "shell.$part" "$want"
+            user_config set "shell.$part" "$want"
             say "Set shell.$part to $(describe "$want")"
         fi
     done
     if [ -n "$notification_daemon" ]; then
-        as_user "$tileception_bin" config --file "$config" add general.autostart "$notification_daemon"
+        user_config add general.autostart "$notification_daemon"
         say "$notification_daemon starts with the session"
     fi
     if [ "$want_handoff" = on ]; then
@@ -942,15 +962,15 @@ if [ -n "$config" ]; then
             handoff_passphrase=$("$tileception_bin" config passphrase) || fail "could not choose a passphrase"
         fi
         if [ "$handoff_passphrase" != "$now_passphrase" ]; then
-            as_user "$tileception_bin" config --file "$config" set handoff.passphrase "$handoff_passphrase"
+            user_config set handoff.passphrase "$handoff_passphrase"
             say "Set the handoff passphrase"
         fi
         if [ "$now_handoff" != on ]; then
-            as_user "$tileception_bin" config --file "$config" set handoff.enabled true
+            user_config set handoff.enabled true
             say "Turned handoff on"
         fi
     elif [ "$now_handoff" = on ]; then
-        as_user "$tileception_bin" config --file "$config" set handoff.enabled false
+        user_config set handoff.enabled false
         say "Turned handoff off"
     fi
 fi
