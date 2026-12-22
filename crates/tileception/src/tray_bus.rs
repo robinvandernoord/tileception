@@ -2,6 +2,7 @@
 //! KDE's interface names are the ones used by Qt and AppIndicator in practice.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -151,7 +152,32 @@ fn pixmaps(properties: &Properties, name: &str) -> Pixmaps {
         .unwrap_or_default()
 }
 
-fn read_item(connection: &Connection, key: &str, bus: &str, path: &str) -> zbus::Result<Item> {
+/// Icon files found in items' own theme folders, so that a poll does not
+/// search them again. Only what the last poll used is kept, and an icon that
+/// was not found is searched again: apps add files while they run.
+#[derive(Default)]
+struct ThemeIcons {
+    known: HashMap<(String, String), PathBuf>,
+    used: HashMap<(String, String), PathBuf>,
+}
+
+impl ThemeIcons {
+    fn find(&mut self, theme_path: &str, icon: &str) -> Option<PathBuf> {
+        let key = (theme_path.to_string(), icon.to_string());
+        let known = self.used.get(&key).or_else(|| self.known.get(&key)).filter(|path| path.is_file()).cloned();
+        let path =
+            known.or_else(|| tileception_apps::IconLookup::new("hicolor", &[theme_path.into()]).find(icon, 16, 1))?;
+        self.used.insert(key, path.clone());
+        Some(path)
+    }
+
+    /// Forgets what was not used since the last call.
+    fn end_poll(&mut self) {
+        self.known = std::mem::take(&mut self.used);
+    }
+}
+
+fn read_item(connection: &Connection, key: &str, bus: &str, path: &str, icons: &mut ThemeIcons) -> zbus::Result<Item> {
     let proxy = Proxy::new(connection, bus, path, "org.freedesktop.DBus.Properties")?;
     let properties: Properties = proxy.call("GetAll", &(ITEM,))?;
     let status = string(&properties, "Status");
@@ -161,11 +187,11 @@ fn read_item(connection: &Connection, key: &str, bus: &str, path: &str) -> zbus:
         icon = string(&properties, "IconName");
     }
     let theme_path = string(&properties, "IconThemePath");
-    if !theme_path.is_empty() {
-        let lookup = tileception_apps::IconLookup::new("hicolor", &[theme_path.clone().into()]);
-        if let Some(path) = lookup.find(&icon, 16, 1) {
-            icon = path.to_string_lossy().into_owned();
-        }
+    if !theme_path.is_empty()
+        && !icon.is_empty()
+        && let Some(path) = icons.find(&theme_path, &icon)
+    {
+        icon = path.to_string_lossy().into_owned();
     }
     let mut images = if attention { pixmaps(&properties, "AttentionIconPixmap") } else { Vec::new() };
     if images.is_empty() {
@@ -301,6 +327,7 @@ fn serve(
     }
     let dbus = Proxy::new(&connection, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")?;
     let mut previous = Vec::new();
+    let mut icons = ThemeIcons::default();
     loop {
         let entries: Vec<(String, String, String)> = if owned {
             let snapshot = registry.lock().expect("tray registry mutex is not poisoned").items.clone();
@@ -325,8 +352,11 @@ fn serve(
                 })
                 .collect()
         };
-        let items: Vec<Item> =
-            entries.iter().filter_map(|(key, bus, path)| read_item(&connection, key, bus, path).ok()).collect();
+        let items: Vec<Item> = entries
+            .iter()
+            .filter_map(|(key, bus, path)| read_item(&connection, key, bus, path, &mut icons).ok())
+            .collect();
+        icons.end_poll();
         if items != previous {
             previous = items.clone();
             if events.send(Event::Items(items)).is_err() {
@@ -351,4 +381,43 @@ fn serve(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_icons_follow_files_that_come_and_go() {
+        let dir = std::env::temp_dir().join(format!("tileception-tray-icons-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temporary folder");
+        let theme = dir.to_str().expect("UTF-8 path");
+        let name = "tileception-tray-test";
+        let (png, svg) = (dir.join(format!("{name}.png")), dir.join(format!("{name}.svg")));
+        let mut icons = ThemeIcons::default();
+
+        // Not found is not remembered: the app may still write the file.
+        assert_eq!(icons.find(theme, name), None);
+        std::fs::write(&svg, "").expect("write icon");
+        assert_eq!(icons.find(theme, name), Some(svg.clone()));
+
+        // Known in later polls: a new search would find the PNG first.
+        std::fs::write(&png, "").expect("write icon");
+        for _ in 0..2 {
+            icons.end_poll();
+            assert_eq!(icons.find(theme, name), Some(svg.clone()));
+        }
+
+        // Searched again once its file is gone.
+        icons.end_poll();
+        std::fs::remove_file(&svg).expect("remove icon");
+        assert_eq!(icons.find(theme, name), Some(png));
+
+        // An icon no item uses any more is forgotten.
+        icons.end_poll();
+        icons.end_poll();
+        assert!(icons.known.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
