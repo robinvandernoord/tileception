@@ -237,7 +237,10 @@ missing in the next drift: something only counts as installed once its last
 step succeeded, which is why a recipe's `run` step must name what it
 `creates`. A recipe runs the steps that are not done, or all of them when a
 `check` path is missing that none of those makes; a deb is then reinstalled,
-because apt does not unpack a version it already has. A Flatpak app that came
+because apt does not unpack a version it already has. That also brings back
+the package's configuration files that were deleted, which dpkg otherwise
+leaves out, and keeps the edited ones. If a `check` path is still missing after
+the steps, the recipe is reported as failed. A Flatpak app that came
 from another remote than the declared one is reinstalled from that one, and
 keeps its data. The first package in a plan
 refreshes every apt index before it installs, since a fresh image has none;

@@ -87,6 +87,13 @@ pub enum Step {
     },
 }
 
+/// Fails when one of its arguments, the `check` paths, is not there: the steps
+/// succeeded, but drift would still report the recipe missing. A link counts
+/// wherever it points, as in [`Context::exists`].
+const VERIFY: &str = r#"for path; do
+  if ! [ -e "$path" ] && ! [ -L "$path" ]; then echo "$path is still missing after every step" >&2; exit 1; fi
+done"#;
+
 /// Whether a path needs root to write: anywhere outside the home folder.
 fn needs_root(context: &Context, path: &str) -> bool {
     !context.real(path).starts_with(&context.home)
@@ -128,8 +135,12 @@ impl Step {
                     "apt-get update || true; ",
                     // Without `--reinstall` apt leaves a package it already has
                     // alone, also when its files are gone. It is for a step that
-                    // runs again; a new package installs as usual.
-                    "apt-get install -y --reinstall \"$file\""
+                    // runs again; a new package installs as usual. dpkg takes a
+                    // deleted configuration file for the user's choice and leaves
+                    // it out, unless `confmiss` asks for it back. `confold` keeps
+                    // the edited ones, where dpkg would otherwise stop to ask.
+                    "apt-get install -y --reinstall -o Dpkg::Options::=--force-confmiss ",
+                    "-o Dpkg::Options::=--force-confold \"$file\""
                 ),
                 &[deb, &sha(sha256)],
                 true,
@@ -201,7 +212,8 @@ impl Recipe {
 
     /// The steps that are not done yet, as one action. When a `check` path is
     /// missing that none of those makes, something a done step made is gone:
-    /// every step runs again.
+    /// every step runs again. It ends by looking for the `check` paths, so
+    /// that a recipe that is still missing one is reported as failed.
     pub fn plan(&self, context: &Context) -> Action {
         let mut steps: Vec<&Step> = self.steps.iter().filter(|step| !step.done(context)).collect();
         let made = |path: &str| {
@@ -212,7 +224,13 @@ impl Recipe {
         if self.check.iter().any(|path| !context.exists(path) && !made(path)) {
             steps = self.steps.iter().collect();
         }
-        let commands = steps.into_iter().flat_map(|step| step.commands(self, context)).collect();
+        let mut commands: Vec<Command> = steps.into_iter().flat_map(|step| step.commands(self, context)).collect();
+        if !self.check.is_empty() {
+            let paths: Vec<String> =
+                self.check.iter().map(|path| context.real(path).to_string_lossy().into_owned()).collect();
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            commands.push(Command::shell(VERIFY, &paths, false));
+        }
         Action { item: Item::new(Kind::Recipe, &self.name), commands }
     }
 
@@ -277,20 +295,20 @@ mod tests {
         let recipe = t3_recipe();
         assert!(!recipe.installed(&context));
         let plan = recipe.plan(&context);
-        assert!(plan.commands.iter().all(|command| command.program != "sh"), "{plan:?}");
+        assert!(plan.commands.iter().all(|command| !command.line().contains("curl")), "{plan:?}");
         std::fs::create_dir_all(root.path().join("usr/local/bin")).expect("folder");
         std::os::unix::fs::symlink("/opt/t3/t3", root.path().join("usr/local/bin/t3")).expect("link");
         // Every `check` path is there, but the wrapper was never copied.
         assert!(!recipe.installed(&context));
         let programs = |plan: Action| plan.commands.into_iter().map(|command| command.program).collect::<Vec<_>>();
-        assert_eq!(programs(recipe.plan(&context)), ["install", "mv"]);
+        assert_eq!(programs(recipe.plan(&context)), ["install", "mv", "sh"]);
         std::fs::create_dir_all(root.path().join("home/robin/.local/bin")).expect("folder");
         std::fs::write(root.path().join("home/robin/.local/bin/t3-here"), "").expect("file");
         assert!(recipe.installed(&context));
         // The program went missing from the folder that is still there.
         std::fs::remove_file(root.path().join("opt/t3/t3")).expect("removed");
         assert!(!recipe.installed(&context));
-        assert_eq!(programs(recipe.plan(&context)), ["sh", "mkdir", "ln", "install", "mv"]);
+        assert_eq!(programs(recipe.plan(&context)), ["sh", "mkdir", "ln", "install", "mv", "sh"]);
     }
 
     /// Runs commands for real.
@@ -395,31 +413,43 @@ into = "~/bin/wrapper"
             if output.status.success() {
                 Ok(String::from_utf8_lossy(&output.stdout).into_owned())
             } else {
-                Err(format!("{program}: {}", output.status))
+                Err(format!("{program}: {}", String::from_utf8_lossy(&output.stderr)))
             }
         }
     }
 
-    #[test]
-    fn a_file_missing_from_a_deb_is_repaired_along_with_a_missing_copy() {
+    /// A folder with a deb recipe whose package has a program, `~/opt/app`, and
+    /// two configuration files, `~/etc/app.conf` and `~/etc/edited.conf`.
+    /// Returns the software declaring it with this `check`.
+    fn deb_sandbox(root: &std::path::Path, check: &str) -> crate::Software {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().expect("temp");
-        let root = dir.path().to_path_buf();
-        let home = root.join("home");
         std::fs::create_dir_all(root.join("bin")).expect("folder");
         for (name, script) in [
             ("dpkg-query", "#!/bin/sh\n[ -e \"$SANDBOX/registered\" ] && echo 'install ok installed'\n"),
-            // As apt does: a version it already has is not unpacked again
-            // unless it is told to reinstall.
+            // As apt and dpkg do: a version it already has is not unpacked
+            // again unless it is told to reinstall, a configuration file that
+            // was deleted stays away without `confmiss`, and an edited one
+            // stops an unattended run without `confold`.
             (
                 "apt-get",
                 r#"#!/bin/sh
 [ "$1" = install ] || exit 0
+home=$SANDBOX/home
 case " $* " in
   *" --reinstall "*) ;;
   *) [ -e "$SANDBOX/registered" ] && exit 0 ;;
 esac
-mkdir -p "$SANDBOX/home/opt" && touch "$SANDBOX/home/opt/app" "$SANDBOX/registered"
+mkdir -p "$home/opt" "$home/etc" && touch "$home/opt/app"
+for conf in app edited; do
+  file=$home/etc/$conf.conf
+  if [ ! -e "$SANDBOX/registered" ]; then echo packaged > "$file"
+  elif [ ! -e "$file" ]; then
+    case "$*" in *Dpkg::Options::=--force-confmiss*) echo packaged > "$file" ;; esac
+  elif [ "$(cat "$file")" != packaged ]; then
+    case "$*" in *Dpkg::Options::=--force-confold*) ;; *) exit 1 ;; esac
+  fi
+done
+touch "$SANDBOX/registered"
 "#,
             ),
         ] {
@@ -430,7 +460,7 @@ mkdir -p "$SANDBOX/home/opt" && touch "$SANDBOX/home/opt/app" "$SANDBOX/register
         std::fs::write(root.join("app.deb"), "x").expect("written");
         std::fs::write(root.join("wrapper"), "x").expect("written");
         let mut recipe: Recipe = toml::from_str(
-            &r#"check = ["~/opt/app"]
+            &r#"check = CHECK
 [[steps]]
 deb = "file://ROOT/app.deb"
 package = "app"
@@ -438,18 +468,32 @@ package = "app"
 copy = "wrapper"
 into = "~/bin/wrapper"
 "#
+            .replace("CHECK", check)
             .replace("ROOT", &root.to_string_lossy()),
         )
         .expect("parses");
         recipe.name = "app".into();
-        recipe.dir = root.clone();
-        let runner = Sandbox { root: root.clone() };
-        let context = Context { runner: &runner, root: "/".into(), home: home.clone(), suite: "noble".into() };
-        let software = crate::Software { recipes: vec![recipe], ..Default::default() };
+        recipe.dir = root.to_path_buf();
+        crate::Software { recipes: vec![recipe], ..Default::default() }
+    }
+
+    /// Applies what is missing: how many items were, and the report.
+    fn sandbox_round(root: &std::path::Path, software: &crate::Software) -> (usize, crate::action::Report) {
+        let runner = Sandbox { root: root.to_path_buf() };
+        let context = Context { runner: &runner, root: "/".into(), home: root.join("home"), suite: "noble".into() };
+        let missing = crate::drift(software, &context).missing;
+        let report = crate::apply(&runner, &crate::plan(software, &missing, &context), true);
+        (missing.len(), report)
+    }
+
+    #[test]
+    fn a_file_missing_from_a_deb_is_repaired_along_with_a_missing_copy() {
+        let dir = tempfile::tempdir().expect("temp");
+        let home = dir.path().join("home");
+        let software = deb_sandbox(dir.path(), r#"["~/opt/app"]"#);
         let round = || {
-            let missing = crate::drift(&software, &context).missing;
-            let report = crate::apply(&runner, &crate::plan(&software, &missing, &context), true);
-            (missing.len(), report.succeeded())
+            let (missing, report) = sandbox_round(dir.path(), &software);
+            (missing, report.succeeded())
         };
         assert_eq!(round(), (1, true));
         assert_eq!(round(), (0, true));
@@ -458,6 +502,38 @@ into = "~/bin/wrapper"
         assert_eq!(round(), (1, true));
         assert!(home.join("opt/app").exists() && home.join("bin/wrapper").exists());
         assert_eq!(round(), (0, true));
+    }
+
+    #[test]
+    fn a_deleted_configuration_file_of_a_deb_comes_back_and_an_edited_one_stays() {
+        let dir = tempfile::tempdir().expect("temp");
+        let etc = dir.path().join("home/etc");
+        let software = deb_sandbox(dir.path(), r#"["~/opt/app", "~/etc/app.conf"]"#);
+        let round = || {
+            let (missing, report) = sandbox_round(dir.path(), &software);
+            (missing, report.succeeded())
+        };
+        assert_eq!(round(), (1, true));
+        assert_eq!(round(), (0, true));
+        std::fs::write(etc.join("edited.conf"), "mine").expect("written");
+        std::fs::remove_file(etc.join("app.conf")).expect("removed");
+        assert_eq!(round(), (1, true));
+        assert_eq!(std::fs::read_to_string(etc.join("app.conf")).expect("restored"), "packaged\n");
+        assert_eq!(std::fs::read_to_string(etc.join("edited.conf")).expect("kept"), "mine");
+        assert_eq!(round(), (0, true));
+    }
+
+    #[test]
+    fn a_check_that_no_step_brings_back_is_a_failure() {
+        let dir = tempfile::tempdir().expect("temp");
+        let software = deb_sandbox(dir.path(), r#"["~/opt/app", "~/opt/gone"]"#);
+        for _ in 0..2 {
+            let (missing, report) = sandbox_round(dir.path(), &software);
+            assert_eq!(missing, 1);
+            assert_eq!(report.failed.len(), 1);
+            assert_eq!(report.failed[0].0, Item::new(Kind::Recipe, "app"));
+            assert!(report.failed[0].1.contains("opt/gone is still missing"), "{report:?}");
+        }
     }
 
     #[test]
