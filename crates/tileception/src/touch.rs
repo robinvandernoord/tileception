@@ -150,6 +150,9 @@ struct Scroll {
     second: TouchSlot,
     /// The middle of the two when it was last looked at.
     centre: Point<f64, Logical>,
+    /// Where the program last saw the first finger: it hears nothing of the
+    /// movement while the two may still scroll.
+    seen: Point<f64, Logical>,
     /// Where the pointer is while they scroll; `None` before they do.
     aim: Option<Point<f64, Logical>>,
 }
@@ -252,7 +255,7 @@ impl Tileception {
             }
             Mode::Scroll(scroll) => {
                 if together && count >= 3 && !self.is_locked() {
-                    self.touch_scroll_end(scroll, time);
+                    self.touch_scroll_cancel(scroll, time);
                     self.touch_take(count);
                 }
             }
@@ -318,13 +321,16 @@ impl Tileception {
     fn touch_scroll_joined(&self, second: TouchSlot, pos: Point<f64, Logical>) -> Option<Scroll> {
         let mut others = self.touch.fingers.iter().filter(|(slot, _)| **slot != second);
         let (Some((first, finger)), None) = (others.next(), others.next()) else { return None };
-        let window = self.touch_window(finger.start)?;
+        // The window that has the first finger, which may no longer be what
+        // lies under it.
+        let start = self.seat.get_touch()?.grab_start_data()?;
+        let window = self.window_of_surface(&start.focus?.0)?;
         if self.touch_window(pos) != Some(window) {
             return None;
         }
         let speed = self.touch_scroll_speed(window)?;
         let (centre, _) = shape([finger.now, pos].iter());
-        Some(Scroll { window, speed, first: *first, second, centre, aim: None })
+        Some(Scroll { window, speed, first: *first, second, centre, seen: finger.now, aim: None })
     }
 
     /// Scrolls the window by how far the middle of the two fingers moved.
@@ -362,9 +368,12 @@ impl Tileception {
         self.touch_scroll_send(amount(delta.x), amount(delta.y), time);
     }
 
-    /// Points at what the fingers scroll, unless a program has a mouse button
-    /// held.
+    /// Points at what the fingers scroll, unless a mouse button is held: the
+    /// drag, a program's or Tileception's own, would follow.
     fn touch_scroll_aim(&mut self, aim: Point<f64, Logical>, time: u32) {
+        if !self.buttons_held.is_empty() {
+            return;
+        }
         let pointer = self.seat.get_pointer().expect("seat has a pointer");
         if let Some(start) = pointer.grab_start_data() {
             if start.focus.is_some() {
@@ -387,15 +396,43 @@ impl Tileception {
             || self.feedback.is_some();
         let pointer = self.seat.get_pointer().expect("seat has a pointer");
         !covered
+            && self.buttons_held.is_empty()
             && !pointer.is_grabbed()
             && scroll.aim.is_some_and(|aim| self.touch_window(aim) == Some(scroll.window))
             && pointer.current_focus().and_then(|focus| self.window_of_surface(&focus)) == Some(scroll.window)
     }
 
-    /// The two fingers are no longer scrolling: one lifted, or a third made it
-    /// a gesture. The program goes on by itself if it scrolls kinetically.
+    /// The fingers are not the program's after all, such as when a third makes
+    /// it a gesture. A finger it still has is taken back, as lifting it could
+    /// click what is under it.
+    fn touch_scroll_cancel(&mut self, scroll: Scroll, time: u32) {
+        if scroll.aim.is_none() {
+            let touch = self.seat.get_touch().expect("seat has touch");
+            // Smithay only cancels a finger with something new since the last
+            // frame, so it goes once more to where it already is.
+            touch.motion(self, None, &MotionEvent { slot: scroll.first, location: scroll.seen, time });
+            touch.cancel(self);
+        } else {
+            self.touch_scroll_end(scroll, time);
+        }
+    }
+
+    /// Tells the program where the first finger went while the two could still
+    /// have scrolled.
+    fn touch_scroll_catch_up(&mut self, scroll: &Scroll, time: u32) {
+        let Some(finger) = self.touch.fingers.get(&scroll.first).copied() else { return };
+        if finger.now != scroll.seen {
+            let touch = self.seat.get_touch().expect("seat has touch");
+            touch.motion(self, None, &MotionEvent { slot: scroll.first, location: finger.now, time });
+            touch.frame(self);
+        }
+    }
+
+    /// One of the two fingers lifted. The program goes on by itself if it
+    /// scrolls kinetically.
     fn touch_scroll_end(&mut self, scroll: Scroll, time: u32) {
         if scroll.aim.is_none() {
+            self.touch_scroll_catch_up(&scroll, time);
             self.touch_send_up(scroll.first, time);
         } else if self.touch_scroll_reaches(&scroll) {
             self.touch_scroll_send(Some(0.0), Some(0.0), time);
@@ -439,6 +476,7 @@ impl Tileception {
     /// Undoes what a pressed mouse button started, without the click.
     fn cancel_touch_press(&mut self, time: u32) {
         self.pending_press = None;
+        self.buttons_held.remove(&BTN_LEFT);
         if self.selection.anchor.take().is_some() {
             self.selection.windows = std::mem::take(&mut self.selection.additive);
         }
@@ -574,7 +612,8 @@ impl Tileception {
             // move its middle, so it ends here.
             Some(Mode::Gesture { .. }) => self.touch.mode = Some(Mode::Done),
             // It left before the two scrolled: the first goes on by itself.
-            Some(Mode::Scroll(Scroll { second, aim: None, .. })) if second == slot => {
+            Some(Mode::Scroll(scroll)) if scroll.aim.is_none() && scroll.second == slot => {
+                self.touch_scroll_catch_up(&scroll, time);
                 self.touch.mode = Some(Mode::Client);
             }
             Some(Mode::Scroll(scroll)) if [scroll.first, scroll.second].contains(&slot) => {
@@ -614,7 +653,7 @@ impl Tileception {
                 touch.cancel(self);
             }
             Some(Mode::Pointer(_)) => self.cancel_touch_press(time),
-            Some(Mode::Scroll(scroll)) => self.touch_scroll_end(scroll, time),
+            Some(Mode::Scroll(scroll)) => self.touch_scroll_cancel(scroll, time),
             _ => {}
         }
         self.touch.fingers.clear();

@@ -216,6 +216,8 @@ is the compositor's own, and the page only shows a picture and passes input on.
     window's height. GTK 4's scrolled window multiplies it by 2.5.
   - The first finger is lifted, not cancelled, when scrolling starts. After
     `wl_touch.cancel`, VTE keeps the button pressed and goes on selecting.
+    When a third finger makes it a gesture first, it is cancelled: lifting it
+    would click a button under it, such as the one that closes the window.
 - **The pointer must never be lost.** It may be on a browser's output only while
   the page shows that output. The page answers a picture after it has drawn it,
   not when it arrives, so a page that is frozen or hidden, or a link that is down,

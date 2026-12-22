@@ -13,7 +13,7 @@ use smithay::{
 };
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle, WEnum,
-    globals::{GlobalListContents, registry_queue_init},
+    globals::{GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
         wl_touch,
@@ -27,9 +27,8 @@ use crate::{Tileception, config::Config, input::BTN_LEFT, rules::WindowRule};
 /// its own for the compositor's socket.
 const INSIDE: &str = "TILECEPTION_TOUCH_TEST";
 
-/// How far scrolling may be off: the window is drawn slightly smaller than it
-/// is, and scrolls by its own points.
-const SCALED: f64 = 1.5;
+/// How far scrolling may be off, as each event is sent in 256ths.
+const ROUNDING: f64 = 0.1;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Got {
@@ -47,6 +46,7 @@ enum Got {
 struct Client {
     got: Vec<Got>,
     configured: Option<(xdg_surface::XdgSurface, u32)>,
+    size: (i32, i32),
     answered: bool,
 }
 
@@ -54,6 +54,7 @@ struct Desk {
     event_loop: EventLoop<'static, Tileception>,
     state: Tileception,
     connection: Connection,
+    globals: GlobalList,
     queue: EventQueue<Client>,
     client: Client,
     time: u32,
@@ -64,6 +65,10 @@ impl Desk {
     fn new(app_id: &str, rules: Vec<WindowRule>) -> Self {
         let mut config = Config::default_config();
         config.file.rules = rules;
+        Self::with_config(app_id, config)
+    }
+
+    fn with_config(app_id: &str, config: Config) -> Self {
         let mut event_loop: EventLoop<Tileception> = EventLoop::try_new().unwrap();
         let mut state = Tileception::new(&mut event_loop, Display::new().unwrap(), config, false);
         let output = Output::new(
@@ -93,36 +98,49 @@ impl Desk {
             state.display_handle.flush_clients().unwrap();
         }
         let (connection, globals, queue) = connecting.join().unwrap();
-        let handle = queue.handle();
-        let mut desk = Desk { event_loop, state, connection, queue, client: Client::default(), time: 1000 };
+        let mut desk = Desk { event_loop, state, connection, globals, queue, client: Client::default(), time: 1000 };
+        let seat: wl_seat::WlSeat = desk.globals.bind(&desk.queue.handle(), 5..=8, ()).unwrap();
+        seat.get_pointer(&desk.queue.handle(), ());
+        seat.get_touch(&desk.queue.handle(), ());
+        desk.open(app_id);
+        desk.client.got.clear();
+        desk
+    }
 
-        let compositor: wl_compositor::WlCompositor = globals.bind(&handle, 4..=6, ()).unwrap();
-        let shell: xdg_wm_base::XdgWmBase = globals.bind(&handle, 1..=1, ()).unwrap();
-        let shm: wl_shm::WlShm = globals.bind(&handle, 1..=1, ()).unwrap();
-        let seat: wl_seat::WlSeat = globals.bind(&handle, 5..=8, ()).unwrap();
-        seat.get_pointer(&handle, ());
-        seat.get_touch(&handle, ());
+    /// Opens a window, beside those already there.
+    fn open(&mut self, app_id: &str) {
+        let handle = self.queue.handle();
+        let compositor: wl_compositor::WlCompositor = self.globals.bind(&handle, 4..=6, ()).unwrap();
+        let shell: xdg_wm_base::XdgWmBase = self.globals.bind(&handle, 1..=1, ()).unwrap();
+        let shm: wl_shm::WlShm = self.globals.bind(&handle, 1..=1, ()).unwrap();
         let surface = compositor.create_surface(&handle, ());
         let toplevel = shell.get_xdg_surface(&surface, &handle, ()).get_toplevel(&handle, ());
         toplevel.set_app_id(app_id.into());
         surface.commit();
-        desk.settle();
-        let (shell_surface, serial) = desk.client.configured.take().expect("a configure");
-        shell_surface.ack_configure(serial);
-        let (width, height) = (1268, 760);
-        let mut file = File::from(memfd_create(c"tileception-touch-test", MemfdFlags::CLOEXEC).unwrap());
-        file.write_all(&vec![0; (width * height * 4) as usize]).unwrap();
-        let pool = shm.create_pool(file.as_fd(), width * height * 4, &handle, ());
-        let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Xrgb8888, &handle, ());
-        surface.attach(Some(&buffer), 0, 0);
-        surface.commit();
-        desk.settle();
+        self.settle();
+        self.paint(&shm, &surface);
         // The window opens with an animation.
-        desk.state.world.finish_animation();
-        desk.state.apply_layout();
-        desk.settle();
-        desk.client.got.clear();
-        desk
+        self.state.world.finish_animation();
+        self.state.apply_layout();
+        self.settle();
+        self.paint(&shm, &surface);
+    }
+
+    /// Draws the window at the size it is asked for, until it is asked for no
+    /// other.
+    fn paint(&mut self, shm: &wl_shm::WlShm, surface: &wl_surface::WlSurface) {
+        let handle = self.queue.handle();
+        while let Some((shell_surface, serial)) = self.client.configured.take() {
+            shell_surface.ack_configure(serial);
+            let (width, height) = self.client.size;
+            let mut file = File::from(memfd_create(c"tileception-touch-test", MemfdFlags::CLOEXEC).unwrap());
+            file.write_all(&vec![0; (width * height * 4) as usize]).unwrap();
+            let pool = shm.create_pool(file.as_fd(), width * height * 4, &handle, ());
+            let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Xrgb8888, &handle, ());
+            surface.attach(Some(&buffer), 0, 0);
+            surface.commit();
+            self.settle();
+        }
     }
 
     /// Runs both sides until the client has everything sent to it so far.
@@ -148,6 +166,13 @@ impl Desk {
     fn got(&mut self) -> Vec<Got> {
         self.settle();
         std::mem::take(&mut self.client.got)
+    }
+
+    /// How far `got` scrolled on the screen: the window is drawn slightly
+    /// smaller than it is, and scrolls by its own points.
+    fn scrolled(&self, got: &[Got]) -> f64 {
+        let drawn = self.state.drawn_windows(self.state.now());
+        scrolled(got) * drawn[0].scale.1
     }
 
     /// One finger, in a frame of its own.
@@ -206,7 +231,7 @@ fn two_fingers_scroll_a_listed_window() {
         assert!(matches!(got[0], Got::Up(0)), "the press ends before the scrolling: {got:?}");
         assert!(got[1..].iter().all(|event| matches!(event, Got::Scroll(_))), "{got:?}");
         // All of the way the fingers went, with nothing lost to the threshold.
-        assert!((scrolled(&got) + 100.0 * 0.4).abs() < SCALED, "{got:?}");
+        assert!((desk.scrolled(&got) + 100.0 * 0.4).abs() < ROUNDING, "{got:?}");
         desk.finger(0, false, None);
         assert_eq!(desk.got(), [Got::Stop], "so the program can go on by itself");
         desk.finger(1, false, Some((680.0, 300.0)));
@@ -225,7 +250,7 @@ fn a_swipe_in_one_frame_scrolls_too() {
         let gesture = crate::gestures::GestureKey::Touch(2, crate::gestures::Motion::Up);
         desk.state.inject_touch_gesture(gesture, 2000);
         let got = desk.got();
-        assert!((scrolled(&got) - 160.0 * 0.4).abs() < SCALED, "{got:?}");
+        assert!((desk.scrolled(&got) - 160.0 * 0.4).abs() < ROUNDING, "{got:?}");
         assert_eq!(got.last(), Some(&Got::Stop), "{got:?}");
         assert!(!got.contains(&Got::Press), "{got:?}");
     });
@@ -275,9 +300,70 @@ fn a_third_finger_makes_it_a_gesture() {
         let mut desk = Desk::new("org.gnome.Console", Vec::new());
         desk.two_down();
         desk.finger(2, true, Some((760.0, 400.0)));
-        assert_eq!(desk.got(), [Got::Down(0), Got::Up(0)]);
+        assert_eq!(desk.got(), [Got::Down(0), Got::Move(0), Got::Cancel], "lifting it would click what is under it");
         desk.two_move(30.0);
         assert_eq!(desk.got(), []);
+    });
+}
+
+#[test]
+fn movement_too_short_to_scroll_reaches_the_program() {
+    with_runtime_dir("movement_too_short_to_scroll_reaches_the_program", || {
+        let mut desk = Desk::new("org.gnome.Console", Vec::new());
+        // The middle of the two moves half as far as the first finger.
+        for (lifted, left) in [(1, 0), (0, 1)] {
+            desk.two_down();
+            desk.finger(0, false, Some((600.0, 412.0)));
+            assert_eq!(desk.got(), [Got::Down(0)]);
+            desk.finger(lifted, false, None);
+            desk.finger(left, false, None);
+            assert_eq!(desk.got(), [Got::Move(0), Got::Up(0)], "finger {lifted} lifted first");
+        }
+    });
+}
+
+#[test]
+fn the_window_that_has_the_first_finger_decides() {
+    with_runtime_dir("the_window_that_has_the_first_finger_decides", || {
+        let mut desk = Desk::new("firefox", Vec::new());
+        desk.finger(0, true, Some((900.0, 400.0)));
+        // It takes the place under the finger, which stays with the browser.
+        desk.open("org.gnome.Console");
+        let under = desk.state.touch_window((900.0, 400.0).into()).unwrap();
+        assert!(desk.state.touch_scroll_speed(under).is_some(), "the terminal is under the finger");
+        desk.finger(1, true, Some((980.0, 400.0)));
+        desk.finger(0, false, Some((900.0, 500.0)));
+        desk.finger(1, false, Some((980.0, 500.0)));
+        assert_eq!(desk.got(), [Got::Down(0), Got::Down(1), Got::Move(0), Got::Move(1)]);
+    });
+}
+
+#[test]
+fn a_held_divider_stays_where_it_is() {
+    with_runtime_dir("a_held_divider_stays_where_it_is", || {
+        let mut config = Config::default_config();
+        config.file.outputs.insert("test".into(), toml::from_str("split = 2").unwrap());
+        let mut desk = Desk::with_config("org.gnome.Console", config);
+        let widths = |desk: &Desk| desk.state.area_clip().unwrap();
+        let before = widths(&desk);
+        desk.state.on_motion((640.0, 400.0).into(), 1);
+        desk.state.on_button(BTN_LEFT, ButtonState::Pressed, 1);
+        assert!(desk.state.outputs.boundary_drag.is_some());
+        desk.client.got.clear();
+        let two_fingers = |desk: &mut Desk| {
+            desk.finger(0, true, Some((300.0, 400.0)));
+            desk.finger(1, true, Some((380.0, 400.0)));
+            desk.finger(0, false, Some((300.0, 500.0)));
+            desk.finger(1, false, Some((380.0, 500.0)));
+            desk.finger(0, false, None);
+            desk.finger(1, false, None);
+            scrolled(&desk.got())
+        };
+        assert_eq!(two_fingers(&mut desk), 0.0);
+        assert_eq!(widths(&desk), before);
+        desk.state.on_button(BTN_LEFT, ButtonState::Released, 2);
+        assert!(two_fingers(&mut desk) < 0.0, "they scroll again once it is let go");
+        assert_eq!(widths(&desk), before);
     });
 }
 
@@ -363,6 +449,21 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Client {
     }
 }
 
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
+    fn event(
+        client: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure { width, height, .. } = event {
+            client.size = (width, height);
+        }
+    }
+}
+
 impl Dispatch<wl_callback::WlCallback, ()> for Client {
     fn event(
         client: &mut Self,
@@ -395,4 +496,3 @@ wayland_client::delegate_noop!(Client: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(Client: ignore wl_buffer::WlBuffer);
 wayland_client::delegate_noop!(Client: ignore xdg_wm_base::XdgWmBase);
-wayland_client::delegate_noop!(Client: ignore xdg_toplevel::XdgToplevel);

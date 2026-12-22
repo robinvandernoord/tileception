@@ -1106,6 +1106,10 @@ impl Tileception {
 
     pub(crate) fn on_button(&mut self, button: u32, state: ButtonState, time: u32) {
         self.tap_armed = None;
+        match state {
+            ButtonState::Pressed => self.buttons_held.insert(button),
+            ButtonState::Released => self.buttons_held.remove(&button),
+        };
         // A program that saw the press sees the release, even when something
         // of ours opened over it in between. The screen share picker opens
         // while a browser's "Entire Screen" tab is still held down; without
