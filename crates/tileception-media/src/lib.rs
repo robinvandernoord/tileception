@@ -10,6 +10,7 @@
 mod art;
 mod audio;
 mod backlight;
+mod bus;
 mod mpris;
 
 use std::path::PathBuf;

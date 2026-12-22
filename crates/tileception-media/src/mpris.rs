@@ -6,12 +6,13 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use futures_lite::StreamExt;
 use zbus::MatchRule;
 use zbus::blocking::Connection;
 use zbus::message::Type;
 use zbus::zvariant::{OwnedValue, Value};
 
-use crate::{Event, Media, Player, PlayerCommand, Reporter, Status};
+use crate::{Event, Media, Player, PlayerCommand, Reporter, Status, bus};
 
 const PREFIX: &str = "org.mpris.MediaPlayer2.";
 const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -46,11 +47,11 @@ impl Worker {
         let sender = messages.clone();
         let worker = reporter.clone();
         let started = thread::Builder::new().name("tileception-mpris".into()).spawn(move || {
-            let connect = || match bus_address.as_deref() {
-                Some(address) => zbus::blocking::connection::Builder::address(address)?
-                    .method_timeout(Duration::from_secs(2))
-                    .build(),
-                None => zbus::blocking::connection::Builder::session()?.method_timeout(Duration::from_secs(2)).build(),
+            let connect = || {
+                bus::connect(match bus_address.as_deref() {
+                    Some(address) => zbus::connection::Builder::address(address)?,
+                    None => zbus::connection::Builder::session()?,
+                })
             };
             let art = {
                 let sender = sender.clone();
@@ -58,7 +59,13 @@ impl Worker {
                     let _ = sender.send(Msg::ArtReady);
                 })
             };
-            match connect() {
+            let mut connection = connect();
+            // A bus that is only slow, as while logging in, gets another chance.
+            while !worker.stopped() && connection.as_ref().is_err_and(bus::timed_out) {
+                connection = connect();
+            }
+            match connection {
+                _ if worker.stopped() => {}
                 Ok(connection) => Players::new(connection, worker, art).run(&sender, &incoming),
                 Err(error) => tracing::warn!("media players unavailable, no session bus: {error}"),
             }
@@ -197,16 +204,17 @@ impl Players {
                 .build(),
             MatchRule::builder().msg_type(Type::Signal).path(PATH)?.interface(PLAYER)?.member("Seeked")?.build(),
         ];
-        let iterators = rules
-            .into_iter()
-            .map(|rule| zbus::blocking::MessageIterator::for_match_rule(rule, &self.connection, Some(64)));
-        for iterator in iterators {
-            let iterator = iterator?;
+        for rule in rules {
+            if self.reporter.stopped() {
+                return Ok(());
+            }
+            let mut signals = bus::signals(&self.connection, rule)?;
             let sender = sender.clone();
             thread::Builder::new()
                 .name("tileception-mpris-signals".into())
                 .spawn(move || {
-                    for message in iterator.flatten() {
+                    while let Some(message) = zbus::block_on(signals.next()) {
+                        let Ok(message) = message else { continue };
                         let header = message.header();
                         let msg = if header.member().is_some_and(|member| member.as_str() == "NameOwnerChanged") {
                             let Ok((name, _, owner)) = message.body().deserialize::<(String, String, String)>() else {
@@ -236,7 +244,7 @@ impl Players {
         B: serde::Serialize + zbus::zvariant::DynamicType,
         R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
     {
-        let reply = self.connection.call_method(Some(destination), path, Some(interface), method, body)?;
+        let reply = bus::call(&self.connection, destination, path, interface, method, body)?;
         reply.body().deserialize::<R>()
     }
 
@@ -299,7 +307,7 @@ impl Players {
             PlayerCommand::Previous => "Previous",
             PlayerCommand::Stop => "Stop",
         };
-        if let Err(error) = self.connection.call_method(Some(name.as_str()), PATH, Some(PLAYER), method, &()) {
+        if let Err(error) = bus::call(&self.connection, &name, PATH, PLAYER, method, &()) {
             tracing::warn!("{name} refused {method}: {error}");
         }
         self.used = Some(name);

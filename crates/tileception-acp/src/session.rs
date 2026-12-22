@@ -1,7 +1,7 @@
 //! One running agent: newline-delimited JSON-RPC over the child's stdio.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Action, Agent, AgentCommand, Choice, Emit, Env, EnvVar, Event, FieldKind, FileOp, FormChoice, FormField, Image,
-    Login, LoginHow, McpServer, OptionValue, Request, SessionOption, Status, install,
+    Login, LoginHow, McpServer, OptionValue, Request, SessionOption, Status, install, pipe::Pipe,
 };
 
 /// The protocol version spoken here.
@@ -49,6 +49,8 @@ pub struct Session {
     child: Running,
     /// Cleared on drop, so a stopping worker reports nothing more.
     alive: Arc<AtomicBool>,
+    /// Closes with the session, which ends what its threads wait for.
+    _open: Option<PipeWriter>,
 }
 
 impl Session {
@@ -103,9 +105,12 @@ impl Session {
             })
         };
         let (running, working) = (child.clone(), alive.clone());
+        // Without it the worker reports that the agent cannot start.
+        let (session, open) = std::io::pipe().ok().unzip();
         let started = thread::Builder::new().name("tileception-acp".into()).spawn(move || {
             let mut worker = Worker::new(name, source, cwd, context, env, emit.clone(), working);
             worker.child = running;
+            worker.session_open = session.map(Arc::new);
             worker.servers = servers;
             if let Err(error) = worker.run(&sender, &incoming) {
                 emit(Event::Status(Status::Failed(error)));
@@ -115,7 +120,7 @@ impl Session {
         if let Err(error) = started {
             tracing::error!("could not start the agent thread: {error}");
         }
-        Session { messages, child, alive }
+        Session { messages, child, alive, _open: open }
     }
 
     pub fn send(&self, request: Request) {
@@ -126,8 +131,9 @@ impl Session {
 impl Drop for Session {
     /// Kills the agent without waiting for the worker: it may be downloading
     /// for minutes or writing to an agent that no longer reads, and the
-    /// compositor must not stall meanwhile. The kill also ends such a write;
-    /// the worker then reaps the agent.
+    /// compositor must not stall meanwhile. Such a write ends as `_open` closes,
+    /// even if a program behind the agent still holds the pipe; the worker
+    /// then reaps the agent.
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
         let _ = self.messages.send(Msg::Stop);
@@ -166,7 +172,9 @@ struct Worker {
     child: Running,
     /// Cleared once the session is dropped.
     alive: Arc<AtomicBool>,
-    stdin: Option<ChildStdin>,
+    /// Hangs up once the session is dropped.
+    session_open: Option<Arc<PipeReader>>,
+    stdin: Option<Pipe<ChildStdin>>,
     program: Option<install::Program>,
     /// Counts restarts, so a stopped program's last words are not mistaken
     /// for the new one's.
@@ -224,6 +232,7 @@ impl Worker {
             emit,
             child: Running::default(),
             alive,
+            session_open: None,
             stdin: None,
             program: None,
             generation: 0,
@@ -336,6 +345,7 @@ impl Worker {
         crate::with_env(&mut command, &program.env);
         crate::with_env(&mut command, &self.session_env);
         crate::with_env(&mut command, &self.login_env);
+        let session = self.session_open.clone().ok_or("could not open a pipe for the agent")?;
         // Finding the PATH may have taken a while.
         if self.dropped() {
             return Err("the session ended".into());
@@ -348,13 +358,16 @@ impl Worker {
             .map_err(|error| format!("{} could not start: {error}", self.name))?;
         let stdout = child.stdout.take().ok_or("no agent output")?;
         let stderr = child.stderr.take().ok_or("no agent errors")?;
-        self.stdin = child.stdin.take();
+        let stdin = child.stdin.take().ok_or("no agent input")?;
         *lock(&self.child) = Some(child);
         // Dropped while the agent started: there was nothing to kill yet.
         if self.dropped() {
             self.stop();
             return Err("the session ended".into());
         }
+        self.stdin = Some(Pipe::to_agent(stdin, session.clone()).map_err(|error| error.to_string())?);
+        let stdout = Pipe::from_agent(stdout, session.clone());
+        let stderr = Pipe::from_agent(stderr, session);
 
         let lines = self.sender.clone().ok_or("the agent has no way to answer")?;
         let generation = self.generation;

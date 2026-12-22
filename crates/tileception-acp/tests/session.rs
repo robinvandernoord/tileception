@@ -254,7 +254,9 @@ fn restarting_ends_a_turn_the_agent_does_not_stop() {
 
 /// Drops a session whose agent answered `prompt` and then hangs. The drop may
 /// not wait, and the agent is killed and reaped soon after.
-fn drop_while_hanging(prompt: &str, then: Option<Request>) {
+/// With `wrapped`, a shell stands between them, as `npx` does: only the shell
+/// is killed, but the worker ends all the same.
+fn drop_while_hanging(prompt: &str, then: Option<Request>, wrapped: bool) {
     let (sender, events) = mpsc::channel();
     let sender = Arc::new(Mutex::new(sender));
     let emit = Arc::new(move |event: Event| {
@@ -262,7 +264,13 @@ fn drop_while_hanging(prompt: &str, then: Option<Request>) {
     });
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.py");
     let env = [("FAKE_AGENT_NO_LOGIN".to_string(), "1".to_string())].into();
-    let program = Program { command: "python3".into(), args: vec![script.into()], env };
+    let (command, args) = if wrapped {
+        // More than one command, so the shell does not become the agent.
+        ("sh", vec!["-c".into(), r#"python3 "$0"; true"#.into(), script.into()])
+    } else {
+        ("python3", vec![script.into()])
+    };
+    let program = Program { command: command.into(), args, env };
     let session = Session::start_program(
         "Fake".into(),
         program,
@@ -275,7 +283,7 @@ fn drop_while_hanging(prompt: &str, then: Option<Request>) {
     next(&events, |event| *event == Event::Status(Status::Ready));
     session.send(Request::Prompt { text: prompt.into(), images: Vec::new() });
     let Event::Text(pid) = next(&events, |event| matches!(event, Event::Text(_))) else { unreachable!() };
-    let process = std::path::Path::new("/proc").join(pid);
+    let process = std::path::Path::new("/proc").join(&pid);
     if let Some(request) = then {
         session.send(request);
     }
@@ -288,27 +296,38 @@ fn drop_while_hanging(prompt: &str, then: Option<Request>) {
     let took = start.elapsed();
     assert!(took < Duration::from_millis(200), "dropping the session took {took:?}");
     // Gone from /proc: killed, and reaped by the worker, which goes on.
-    while process.exists() {
+    while !wrapped && process.exists() {
         assert!(start.elapsed() < Duration::from_secs(5), "the agent outlives its session");
         std::thread::sleep(Duration::from_millis(10));
     }
     // The worker ends, and says nothing more once the session is gone.
-    loop {
+    let ended = loop {
         match events.recv_timeout(Duration::from_secs(5)) {
             Ok(event) => assert!(!matches!(event, Event::Status(Status::Failed(_))), "reported {event:?}"),
-            Err(error) => break assert_eq!(error, mpsc::RecvTimeoutError::Disconnected),
+            Err(error) => break error,
         }
+    };
+    if wrapped {
+        assert!(process.exists(), "the agent still held the pipe");
+        let _ = std::process::Command::new("kill").args(["-9", &pid]).status();
     }
+    assert_eq!(ended, mpsc::RecvTimeoutError::Disconnected);
 }
 
 #[test]
 fn dropping_does_not_wait_for_an_agent_that_stopped_reading() {
     // More than a pipe holds, so the worker blocks writing it.
     let long = Request::Prompt { text: "x".repeat(1 << 20), images: Vec::new() };
-    drop_while_hanging("deaf", Some(long));
+    drop_while_hanging("deaf", Some(long), false);
 }
 
 #[test]
 fn dropping_does_not_wait_for_an_agent_that_closed_its_output() {
-    drop_while_hanging("mute", None);
+    drop_while_hanging("mute", None, false);
+}
+
+#[test]
+fn dropping_ends_a_write_to_a_wrapped_agent_that_stopped_reading() {
+    let long = Request::Prompt { text: "x".repeat(1 << 20), images: Vec::new() };
+    drop_while_hanging("deaf", Some(long), true);
 }
