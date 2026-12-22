@@ -695,7 +695,7 @@ fn thumbnail(rgba: &[u8], width: u32, height: u32) -> Option<Image> {
     let (small_w, small_h) =
         (((f64::from(width) * ratio).round() as u32).max(1), ((f64::from(height) * ratio).round() as u32).max(1));
     let small = image::imageops::thumbnail(&picture, small_w, small_h);
-    Some(Image::Rgba { width: small_w, height: small_h, data: small.into_raw() })
+    Some(Image::Rgba { width: small_w, height: small_h, data: small.into_raw().into() })
 }
 
 impl Tileception {

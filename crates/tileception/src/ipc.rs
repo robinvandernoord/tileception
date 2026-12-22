@@ -131,6 +131,8 @@ pub struct Waiting {
     accepted: u64,
     /// The last number given by [`Waiting::next_request`].
     requests: u64,
+    /// Receives completion messages from background screenshot writers.
+    pub(crate) screenshot_done: Option<smithay::reexports::calloop::channel::Sender<crate::capture::ScreenshotDone>>,
     /// [`CONNECT_WAIT`], or less in tests.
     connect_wait: Duration,
 }
@@ -143,6 +145,7 @@ impl Default for Waiting {
             by_request: HashMap::new(),
             accepted: 0,
             requests: 0,
+            screenshot_done: None,
             connect_wait: CONNECT_WAIT,
         }
     }

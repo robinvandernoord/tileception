@@ -164,6 +164,7 @@ impl Tileception {
                 self.end_greeter_keymap();
                 self.greeter = None;
                 self.lock = LockState::Unlocked;
+                self.notifications_unlocked();
                 self.force_keyboard_focus_sync();
                 self.handoff_lock_changed();
             }

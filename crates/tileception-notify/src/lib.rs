@@ -38,7 +38,7 @@ pub enum Urgency {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Image {
-    Rgba { width: u32, height: u32, data: Vec<u8> },
+    Rgba { width: u32, height: u32, data: Arc<[u8]> },
     Path(String),
 }
 
@@ -141,9 +141,15 @@ impl State {
 
 type Shared = Arc<Mutex<State>>;
 
+enum Command {
+    Request(Request),
+    Refresh,
+    Stop,
+}
+
 /// Owns a dedicated service thread. Dropping it joins the thread and releases the bus name.
 pub struct NotifyService {
-    requests: mpsc::Sender<Option<Request>>,
+    requests: mpsc::Sender<Command>,
     state: Shared,
     thread: Option<JoinHandle<()>>,
 }
@@ -166,6 +172,7 @@ impl NotifyService {
         }));
         let worker_state = state.clone();
         let (requests, incoming) = mpsc::channel();
+        let interface_requests = requests.clone();
         let (ready, started) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("tileception-notify".into())
@@ -176,7 +183,7 @@ impl NotifyService {
                         None => zbus::blocking::connection::Builder::session()?,
                     };
                     builder
-                        .serve_at(PATH, Interface(worker_state.clone()))?
+                        .serve_at(PATH, Interface(worker_state.clone(), interface_requests))?
                         .name(NAME)?
                         .replace_existing_names(config.replace)
                         .allow_name_replacements(true)
@@ -209,7 +216,7 @@ impl NotifyService {
     }
 
     pub fn send(&self, request: Request) {
-        let _ = self.requests.send(Some(request));
+        let _ = self.requests.send(Command::Request(request));
     }
 
     /// Returns history in oldest-to-newest order, including active notifications.
@@ -229,7 +236,7 @@ impl NotifyService {
 
 impl Drop for NotifyService {
     fn drop(&mut self) {
-        let _ = self.requests.send(None);
+        let _ = self.requests.send(Command::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -250,31 +257,37 @@ fn close(connection: &zbus::blocking::Connection, state: &Shared, id: u32, reaso
     }
 }
 
-fn run(connection: zbus::blocking::Connection, state: Shared, incoming: mpsc::Receiver<Option<Request>>) {
+fn run(connection: zbus::blocking::Connection, state: Shared, incoming: mpsc::Receiver<Command>) {
     loop {
         let now = Instant::now();
         let (expired, wait) = {
             let mut state = state.lock().expect("notification state mutex must not be poisoned");
-            let deadlines: Vec<_> =
-                state.active.values().filter_map(|item| item.expires.map(|time| (item.id, time))).collect();
-            let expired = deadlines.iter().filter(|(_, time)| *time <= now).map(|(id, _)| *id).collect::<Vec<_>>();
-            let wait = deadlines
-                .iter()
-                .map(|(_, time)| time.saturating_duration_since(now))
-                .min()
-                .unwrap_or(Duration::from_millis(50))
-                .min(Duration::from_millis(50));
+            let mut expired = Vec::new();
+            let mut earliest: Option<Instant> = None;
+            for item in state.active.values() {
+                if let Some(time) = item.expires {
+                    if time <= now {
+                        expired.push(item.id);
+                    } else {
+                        earliest = Some(earliest.map_or(time, |current| current.min(time)));
+                    }
+                }
+            }
             for id in &expired {
                 state.close(*id, CloseReason::Expired);
             }
-            (expired, wait)
+            (expired, earliest.map(|time| time.saturating_duration_since(now)))
         };
         for id in expired {
             emit(&connection, "NotificationClosed", &(id, CloseReason::Expired as u32));
         }
-        match incoming.recv_timeout(wait) {
-            Ok(Some(Request::Dismiss(id))) => close(&connection, &state, id, CloseReason::Dismissed),
-            Ok(Some(Request::DismissAll)) => {
+        let next = match wait {
+            Some(duration) => incoming.recv_timeout(duration),
+            None => incoming.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        match next {
+            Ok(Command::Request(Request::Dismiss(id))) => close(&connection, &state, id, CloseReason::Dismissed),
+            Ok(Command::Request(Request::DismissAll)) => {
                 let ids: Vec<_> = state
                     .lock()
                     .expect("notification state mutex must not be poisoned")
@@ -286,7 +299,7 @@ fn run(connection: zbus::blocking::Connection, state: Shared, incoming: mpsc::Re
                     close(&connection, &state, id, CloseReason::Dismissed);
                 }
             }
-            Ok(Some(Request::Invoke { id, action, token })) => {
+            Ok(Command::Request(Request::Invoke { id, action, token })) => {
                 let resident =
                     state.lock().expect("notification state mutex must not be poisoned").active.get(&id).and_then(
                         |item| {
@@ -305,24 +318,24 @@ fn run(connection: zbus::blocking::Connection, state: Shared, incoming: mpsc::Re
                     }
                 }
             }
-            Ok(Some(Request::SetDoNotDisturb(value))) => {
+            Ok(Command::Request(Request::SetDoNotDisturb(value))) => {
                 state.lock().expect("notification state mutex must not be poisoned").dnd = value
             }
-            Ok(Some(Request::ClearHistory)) => {
+            Ok(Command::Request(Request::ClearHistory)) => {
                 state.lock().expect("notification state mutex must not be poisoned").history.clear()
             }
-            Ok(Some(Request::RemoveFromHistory(id))) => state
+            Ok(Command::Request(Request::RemoveFromHistory(id))) => state
                 .lock()
                 .expect("notification state mutex must not be poisoned")
                 .history
                 .retain(|item| item.id != id),
-            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Command::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }
 
-struct Interface(Shared);
+struct Interface(Shared, mpsc::Sender<Command>);
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl Interface {
@@ -388,9 +401,14 @@ impl Interface {
             expires: timeout.and_then(|timeout| Instant::now().checked_add(timeout)),
             show_popup: !state.dnd || (urgency == Urgency::Critical && state.config.critical_popups_in_dnd),
         };
+        let has_expiry = notification.expires.is_some();
         state.record(&notification);
         state.active.insert(id, notification.clone());
         state.publish(if replaced { Event::Replaced(notification) } else { Event::Shown(notification) });
+        drop(state);
+        if has_expiry {
+            let _ = self.1.send(Command::Refresh);
+        }
         id
     }
 
@@ -510,5 +528,5 @@ fn decode_image(value: &OwnedValue) -> Option<Image> {
             data.push(if alpha { pixel[3] } else { 255 });
         }
     }
-    Some(Image::Rgba { width: width as u32, height: height as u32, data })
+    Some(Image::Rgba { width: width as u32, height: height as u32, data: Arc::from(data) })
 }

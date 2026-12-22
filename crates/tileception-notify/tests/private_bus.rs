@@ -325,7 +325,10 @@ fn image_data_aliases_stride_validation_and_hints() {
         ]);
         notify(&proxy, 0, "image", &[], hints, 0);
         let item = shown(&events);
-        assert_eq!(item.image, Some(Image::Rgba { width: 1, height: 2, data: vec![1, 2, 3, 255, 4, 5, 6, 255] }));
+        assert_eq!(
+            item.image,
+            Some(Image::Rgba { width: 1, height: 2, data: vec![1, 2, 3, 255, 4, 5, 6, 255].into() })
+        );
         assert_eq!(item.urgency, Urgency::Low);
         assert_eq!(item.desktop_entry.as_deref(), Some("org.test.App"));
         assert_eq!(item.category.as_deref(), Some("email.arrived"));
@@ -341,7 +344,7 @@ fn image_data_aliases_stride_validation_and_hints() {
         HashMap::from([("image-data", image_value((1, 1, 4, true, 8, 4, vec![1, 2, 3, 4])))]),
         0,
     );
-    assert_eq!(shown(&events).image, Some(Image::Rgba { width: 1, height: 1, data: vec![1, 2, 3, 4] }));
+    assert_eq!(shown(&events).image, Some(Image::Rgba { width: 1, height: 1, data: vec![1, 2, 3, 4].into() }));
     for invalid in [
         (1, 1, 2, false, 8, 3, vec![0; 3]),
         (-1, 1, 4, true, 8, 4, vec![0; 4]),

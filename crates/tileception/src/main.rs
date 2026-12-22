@@ -469,6 +469,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.clipboard.stop();
     // Logging out, quitting and restarting close no windows.
     state.remember_doctor_window();
+    state.flush_layout();
     state.stop_plugins();
     if state.restart {
         return Err(restart_in_place().into());
