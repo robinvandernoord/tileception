@@ -7,6 +7,14 @@ use zbus::zvariant::OwnedValue;
 const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 
+/// The largest pixel data a notification keeps; bigger pictures are scaled
+/// down to fit. Twice the compositor's 348x190 card preview, which leaves room
+/// for sharp previews on HiDPI outputs. This crate has a workspace of its own
+/// and cannot use the compositor's `PREVIEW_W` and `PREVIEW_H`, so keep the two
+/// in step by hand.
+pub const IMAGE_MAX_WIDTH: u32 = 696;
+pub const IMAGE_MAX_HEIGHT: u32 = 380;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub default_timeout: Option<Duration>,
@@ -510,5 +518,19 @@ fn decode_image(value: &OwnedValue) -> Option<Image> {
             data.push(if alpha { pixel[3] } else { 255 });
         }
     }
-    Some(Image::Rgba { width: width as u32, height: height as u32, data })
+    let (width, height, data) = fit_preview(width.try_into().ok()?, height.try_into().ok()?, data)?;
+    Some(Image::Rgba { width, height, data })
+}
+
+/// Scales RGBA pixels down to `IMAGE_MAX_WIDTH` by `IMAGE_MAX_HEIGHT`, keeping
+/// the aspect ratio. Pictures that already fit are returned unchanged.
+fn fit_preview(width: u32, height: u32, data: Vec<u8>) -> Option<(u32, u32, Vec<u8>)> {
+    if width <= IMAGE_MAX_WIDTH && height <= IMAGE_MAX_HEIGHT {
+        return Some((width, height, data));
+    }
+    let scale = (IMAGE_MAX_WIDTH as f64 / width as f64).min(IMAGE_MAX_HEIGHT as f64 / height as f64);
+    let fit = |side: u32| ((side as f64 * scale).round() as u32).max(1);
+    let image = image::RgbaImage::from_raw(width, height, data)?;
+    let scaled = image::imageops::thumbnail(&image, fit(width), fit(height));
+    Some((scaled.width(), scaled.height(), scaled.into_raw()))
 }
