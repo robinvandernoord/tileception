@@ -372,76 +372,113 @@ pub fn characters(query: &str, limit: usize) -> Vec<Answer> {
         .collect()
 }
 
-/// Paths under `~/` or `/` that start with what was typed, folders first,
-/// or a web address to open.
-pub fn places(text: &str, home: &Path) -> Vec<Place> {
-    // A bare "~" is the home folder: list it, as "~/" does, and let Tab
-    // write the slash.
+/// What a typed path or web address asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PathQuery {
+    /// A web address to open.
+    Link(Place),
+    /// Names in a folder.
+    Dir(DirQuery),
+}
+
+/// A path under `~/` or `/`, split into its folder and the start of a name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirQuery {
+    pub dir: PathBuf,
+    /// What names in it have to start with.
+    pub prefix: String,
+    /// The folder as it was typed, with `~`.
+    pub shown_dir: String,
+    /// Only "~" was typed: Tab writes the slash.
+    pub bare_home: bool,
+}
+
+impl DirQuery {
+    /// The row that opens the folder typed so far, when no name was started.
+    pub fn open_folder(&self) -> Option<Place> {
+        self.prefix.is_empty().then(|| Place {
+            title: self.shown_dir.clone(),
+            detail: "Open folder".into(),
+            target: self.dir.to_string_lossy().into_owned(),
+            completion: self.bare_home.then(|| self.shown_dir.clone()),
+            folder: true,
+            link: false,
+        })
+    }
+}
+
+/// The names in a folder, each with whether it is a folder too.
+pub type Listing = Vec<(bool, String)>;
+
+/// Reads what was typed as a path or web address, without touching the disk.
+pub fn path_query(text: &str, home: &Path) -> Option<PathQuery> {
+    // A bare "~" is the home folder: list it, as "~/" does.
     let bare_home = text.trim() == "~";
     let text = if bare_home { "~/" } else { text.trim() };
     if text.contains(char::is_whitespace) && !text.starts_with(['/', '~']) {
-        return Vec::new();
+        return None;
     }
     if let Some(link) = link(text) {
-        return vec![Place {
+        return Some(PathQuery::Link(Place {
             title: text.to_string(),
             detail: "Open in the browser".into(),
             target: link,
             completion: None,
             folder: false,
             link: true,
-        }];
+        }));
     }
     let expanded = match text.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => PathBuf::from(format!("{}{rest}", home.display())),
-        _ if text.starts_with('/') => PathBuf::from(text),
-        _ => return Vec::new(),
+        Some(rest) if rest.starts_with('/') => format!("{}{rest}", home.display()),
+        _ if text.starts_with('/') => text.to_string(),
+        _ => return None,
     };
     // "~/Doc" lists ~/ for names starting with "Doc"; "~/Documents/" lists that folder.
-    let typed = expanded.to_string_lossy();
-    let (dir, prefix) = match typed.rfind('/') {
-        Some(slash) => (PathBuf::from(&typed[..=slash]), typed[slash + 1..].to_string()),
-        None => return Vec::new(),
+    let (dir, prefix) = expanded.split_at(expanded.rfind('/')? + 1);
+    Some(PathQuery::Dir(DirQuery {
+        dir: PathBuf::from(dir),
+        prefix: prefix.to_string(),
+        shown_dir: text[..=text.rfind('/')?].to_string(),
+        bare_home,
+    }))
+}
+
+/// Reads a folder, or `None` if that fails. This can take forever on a
+/// network mount: never call it on the main thread.
+pub fn scan_dir(dir: &Path) -> Option<Listing> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let entry = |entry: std::fs::DirEntry| {
+        let folder = entry.file_type().is_ok_and(|kind| kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()));
+        (folder, entry.file_name().to_string_lossy().into_owned())
     };
-    let shown_dir = &text[..text.rfind('/').map_or(text.len(), |slash| slash + 1)];
-    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    Some(entries.flatten().take(4096).map(entry).collect())
+}
+
+/// The names in a folder that start with what was typed, folders first, after
+/// the folder itself when no name was started.
+pub fn places_from(query: &DirQuery, listing: &Listing) -> Vec<Place> {
+    let DirQuery { dir, prefix, shown_dir, .. } = query;
     let lower = prefix.to_lowercase();
-    let mut found: Vec<(bool, String)> = entries
-        .flatten()
-        .take(4096)
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
+    let mut found: Vec<&(bool, String)> = listing
+        .iter()
+        .filter(|(_, name)| {
             let hidden = name.starts_with('.') && !prefix.starts_with('.');
-            let folder = entry.file_type().is_ok_and(|kind| kind.is_dir())
-                || (entry.file_type().is_ok_and(|kind| kind.is_symlink()) && entry.path().is_dir());
-            (!hidden && name.to_lowercase().starts_with(&lower)).then_some((folder, name))
+            !hidden && name.to_lowercase().starts_with(&lower)
         })
         .collect();
-    found.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.to_lowercase().cmp(&right.1.to_lowercase())));
-    let mut places = Vec::new();
-    // The folder typed so far, to open it as it is.
-    if prefix.is_empty() && dir.is_dir() {
-        places.push(Place {
-            title: shown_dir.to_string(),
-            detail: "Open folder".into(),
-            target: dir.to_string_lossy().into_owned(),
-            completion: bare_home.then(|| text.to_string()),
-            folder: true,
-            link: false,
-        });
-    }
-    places.extend(found.into_iter().take(8).map(|(folder, name)| {
-        let completion = format!("{shown_dir}{name}{}", if folder { "/" } else { "" });
+    found.sort_by_cached_key(|(folder, name)| (!folder, name.to_lowercase()));
+    let names = found.into_iter().take(8).map(|(folder, name)| {
+        let title = format!("{name}{}", if *folder { "/" } else { "" });
         Place {
-            title: format!("{name}{}", if folder { "/" } else { "" }),
-            detail: shown_dir.to_string(),
-            target: dir.join(&name).to_string_lossy().into_owned(),
-            completion: Some(completion),
-            folder,
+            detail: shown_dir.clone(),
+            target: dir.join(name).to_string_lossy().into_owned(),
+            completion: Some(format!("{shown_dir}{title}")),
+            title,
+            folder: *folder,
             link: false,
         }
-    }));
-    places
+    });
+    query.open_folder().into_iter().chain(names).collect()
 }
 
 /// A web address: with http(s), or starting with "www.".
@@ -554,6 +591,46 @@ mod tests {
         assert_eq!(command("uname"), None);
     }
 
+    /// What the launcher shows once the folder is read.
+    fn places(text: &str, home: &Path) -> Vec<Place> {
+        match path_query(text, home) {
+            Some(PathQuery::Link(place)) => vec![place],
+            Some(PathQuery::Dir(query)) => {
+                scan_dir(&query.dir).map(|listing| places_from(&query, &listing)).unwrap_or_default()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn names_from_a_listing() {
+        let entry = |folder: bool, name: &str| (folder, name.to_string());
+        let mut listing = vec![
+            entry(false, "alpha.txt"),
+            entry(true, "Zoo"),
+            entry(false, ".profile"),
+            entry(true, "apps"),
+            entry(false, "Beta"),
+            entry(true, ".config"),
+        ];
+        let rows = |text: &str, listing: &Listing| match path_query(text, Path::new("/home/me")) {
+            Some(PathQuery::Dir(query)) => places_from(&query, listing),
+            other => panic!("{text}: {other:?}"),
+        };
+        let titles = |text: &str| rows(text, &listing).into_iter().map(|place| place.title).collect::<Vec<_>>();
+        assert_eq!(titles("~/"), ["~/", "apps/", "Zoo/", "alpha.txt", "Beta"], "folders first, hidden left out");
+        assert_eq!(titles("~/A"), ["apps/", "alpha.txt"], "case does not matter");
+        assert_eq!(titles("~/."), [".config/", ".profile"]);
+        assert!(titles("~/nothing").is_empty());
+        let home = &rows("~", &listing)[0];
+        assert_eq!((home.target.as_str(), home.completion.as_deref()), ("/home/me/", Some("~/")));
+        assert_eq!(rows("~/", &listing)[0].completion, None);
+        let apps = &rows("~/ap", &listing)[0];
+        assert_eq!((apps.target.as_str(), apps.completion.as_deref()), ("/home/me/apps", Some("~/apps/")));
+        listing.extend((0..20).map(|number| entry(false, &format!("n{number}"))));
+        assert_eq!(rows("~/n", &listing).len(), 8);
+    }
+
     #[test]
     fn paths_and_links() {
         let root = std::env::temp_dir().join(format!("tileception-places-{}", std::process::id()));
@@ -576,6 +653,9 @@ mod tests {
         let absolute = format!("{}/Down", root.display());
         assert_eq!(places(&absolute, &root)[0].title, "Downloads/");
         assert!(places("~nobody", &root).is_empty());
+        assert!(places("~/missing/", &root).is_empty());
+        std::os::unix::fs::symlink(root.join("Documents"), root.join("linked")).unwrap();
+        assert_eq!(titles("~/li"), ["linked/"], "a link to a folder is one");
         assert!(places("firefox", &root).is_empty());
         let link = &places("https://example.org/a?b", &root)[0];
         assert!(link.link && link.target == "https://example.org/a?b");
