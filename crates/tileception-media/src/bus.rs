@@ -46,9 +46,24 @@ fn connect_within(limit: Duration, address: Address) -> zbus::Result<Connection>
     let start = Instant::now();
     let builder = match unix_stream(limit, &address)? {
         Some(stream) => Builder::async_io_unix_stream(stream),
-        None => Builder::address(address)?,
+        None => Builder::address(address.clone())?,
     };
-    authenticate(limit.saturating_sub(start.elapsed()), builder)
+    let connection = authenticate(limit.saturating_sub(start.elapsed()), builder)?;
+    check_guid(&address, &connection)?;
+    Ok(connection)
+}
+
+/// Refuses a bus other than the one `address` names, such as one that took
+/// over the socket of a bus that is gone. zbus checks this only for sockets
+/// it connects itself.
+fn check_guid(address: &Address, connection: &Connection) -> zbus::Result<()> {
+    let found = connection.inner().server_guid();
+    match address.guid() {
+        Some(expected) if found != expected => {
+            Err(zbus::Error::Handshake(format!("Server GUID mismatch: expected {expected}, got {found}")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Connects to a bus on a Unix socket. zbus would do so on a thread that
@@ -94,6 +109,8 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
 
+    use futures_lite::StreamExt;
+
     use super::*;
 
     fn socket_path(name: &str) -> PathBuf {
@@ -108,6 +125,42 @@ mod tests {
         let error = connect_within(Duration::from_millis(200), address).expect_err("nothing answers");
         assert!(timed_out(&error), "{error}");
         assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
+    }
+
+    /// Connects to a pretend bus with the GUID `server`, through an address
+    /// that names `expected`.
+    fn connect_to(server: &zbus::Guid<'static>, expected: Option<&zbus::Guid<'static>>) -> zbus::Result<()> {
+        let path = socket_path("guid");
+        let listener = UnixListener::bind(&path).expect("listen");
+        let guid = server.clone();
+        let serving = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("a connection");
+            let builder = Builder::async_io_unix_stream(stream).server(guid).expect("a server").p2p();
+            let mut calls = zbus::block_on(builder.build_message_stream()).expect("authenticate");
+            let hello = zbus::block_on(calls.next()).expect("a call").expect("a message");
+            let connection = zbus::Connection::from(&calls);
+            zbus::block_on(connection.reply(&hello.header(), &":1.1")).expect("reply");
+            // Stays until the other side leaves.
+            while let Some(Ok(_)) = zbus::block_on(calls.next()) {}
+        });
+        let mut address = format!("unix:path={}", path.display());
+        if let Some(guid) = expected {
+            address.push_str(&format!(",guid={guid}"));
+        }
+        let result =
+            connect_within(Duration::from_secs(5), address.parse().expect("a bus address")).and_then(Connection::close);
+        serving.join().expect("the bus ends");
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    #[test]
+    fn connecting_refuses_a_bus_other_than_the_address_names() {
+        let (bus, other) = (zbus::Guid::generate(), zbus::Guid::generate());
+        let error = connect_to(&bus, Some(&other)).expect_err("another bus answers");
+        assert!(matches!(error, zbus::Error::Handshake(_)), "{error}");
+        connect_to(&bus, Some(&bus)).expect("the bus that the address names");
+        connect_to(&bus, None).expect("any bus");
     }
 
     #[test]
