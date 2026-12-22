@@ -1612,6 +1612,15 @@ impl Tileception {
         true
     }
 
+    /// Ends the strip peeks that ran out on the screens not in use, which
+    /// would otherwise stay due.
+    pub(crate) fn retire_parked_peeks(&mut self) {
+        let now = std::time::Instant::now();
+        for desktop in self.outputs.parked.values_mut() {
+            desktop.strip.retire_peek(now);
+        }
+    }
+
     pub fn with_output<T>(&mut self, output: &Output, operation: impl FnOnce(&mut Self) -> T) -> Option<T> {
         let previous = self.output.clone()?;
         if !self.exchange_output(output) {

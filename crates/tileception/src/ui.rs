@@ -730,6 +730,19 @@ pub fn ago(when: std::time::SystemTime) -> String {
     }
 }
 
+/// When what [`ago`] says about `when` next changes, read at `now`.
+pub fn ago_due(when: std::time::SystemTime, now: std::time::Instant) -> crate::redraw::Due {
+    let elapsed = crate::redraw::wall_at(now).duration_since(when).unwrap_or_default();
+    let unit = match elapsed.as_secs() {
+        0..=3599 => 60,
+        3600..=86_399 => 3600,
+        _ => 86_400,
+    };
+    let unit = std::time::Duration::from_secs(unit);
+    let into = std::time::Duration::from_nanos((elapsed.as_nanos() % unit.as_nanos()) as u64);
+    crate::redraw::Due::Then(now + (unit - into))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
     Left,

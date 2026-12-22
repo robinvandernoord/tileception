@@ -165,6 +165,14 @@ cargo plane run -p tileception -- --headless
 The command interface supports screenshots and input injection in headless and
 nested instances. `tileception msg --help` lists the commands.
 
+A screen on DRM is drawn only when something asks for a frame or something
+drawn is due to change ([Architecture](architecture.md), Redrawing). Set
+`TILECEPTION_REDRAW_CHECK=1` on a headless instance to find drawing that
+changes without either: it builds every screen's scene at each tick and logs a
+warning, with the screen and the changed area, for a change on a still screen
+that nothing asked for and that `next_due` did not expect. Try new animations,
+timeouts and clocks with it.
+
 A nested or headless instance leaves updates to the desktop it runs in. Set
 `TILECEPTION_UPDATES=1` to start the update manager there too. It runs
 `apt-get`, `dpkg`, `dpkg-query`, `apt-cache`, `apt-mark`, `apt-config`,

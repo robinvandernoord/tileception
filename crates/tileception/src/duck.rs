@@ -31,6 +31,7 @@ use crate::{
     Tileception,
     config::Mods,
     doctor::Message,
+    redraw::Due,
     render::OutputElement,
     shapes::Shape,
     text_input::TextInput,
@@ -268,17 +269,6 @@ pub struct Duck {
 /// facing, and the step of its sleeping Zs.
 type Look = (Pose, bool, i64, i64, bool, u64);
 
-/// When the duck next changes on screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DuckDue {
-    /// Not out: it needs no frames.
-    Never,
-    /// Falling, held or talking: every frame.
-    Every,
-    /// Its next step, blink or change of mind.
-    Due(Instant),
-}
-
 impl Default for Duck {
     fn default() -> Self {
         let now = Instant::now();
@@ -503,13 +493,13 @@ impl Tileception {
 
     /// When the duck next looks different, so the screen is drawn then
     /// rather than looked at every frame in between.
-    pub fn duck_due(&self, now: Instant) -> DuckDue {
+    pub fn duck_due(&self, now: Instant) -> Due {
         let duck = &self.duck;
         if !duck.out || self.is_locked() || duck.hidden {
-            return DuckDue::Never;
+            return Due::Never;
         }
         if !duck.placed || duck.motion != Motion::Ground || duck.chat != Chat::Closed {
-            return DuckDue::Every;
+            return Due::Every;
         }
         let mut due = match duck.activity {
             Activity::Walk { .. } => next_step(duck.since, now),
@@ -524,7 +514,7 @@ impl Tileception {
                 due = due.min(squashed);
             }
         }
-        DuckDue::Due(due)
+        Due::Then(due)
     }
 
     fn duck_tick(&mut self, delta: f64, now: Instant) {

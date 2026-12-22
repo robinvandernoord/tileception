@@ -35,6 +35,8 @@ pub fn listen(event_loop: &mut EventLoop<'static, Tileception>, path: &PathBuf) 
                     tracing::warn!("ipc: {err}");
                 }
             }
+            // A command may change anything on screen.
+            state.schedule_render();
             Ok(PostAction::Continue)
         })
         .map_err(|err| std::io::Error::other(err.to_string()))?;

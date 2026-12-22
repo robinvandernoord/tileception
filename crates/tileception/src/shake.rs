@@ -146,6 +146,11 @@ impl Shake {
 }
 
 impl crate::state::Tileception {
+    /// Every frame while the pointer is enlarged or bursting.
+    pub(crate) fn shake_due(&self, now: Instant) -> crate::redraw::Due {
+        crate::redraw::Due::every(self.config.file.pointer.shake_to_find && self.shake.active(now))
+    }
+
     /// Takes the mouse moving the pointer to `pos`, before it gets there.
     pub(crate) fn shake_motion(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>) {
         if !self.config.file.pointer.shake_to_find {

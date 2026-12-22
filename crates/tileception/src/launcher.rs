@@ -588,6 +588,38 @@ impl Launcher {
 }
 
 impl Tileception {
+    /// When the launcher next changes by itself: opening, its caret, a
+    /// Copied mark going, a command's Running dots, the welcome screen's
+    /// clock, and the welcome screen coming back after a quiet spell.
+    pub(crate) fn launcher_due(&self, now: Instant) -> crate::redraw::Due {
+        use crate::redraw::Due;
+        let launcher = &self.launcher;
+        let quiet = launcher.quiet_until.map_or(Due::Never, |until| Due::ahead(until, now));
+        if !launcher.open {
+            return quiet;
+        }
+        let clock = if launcher.home { crate::redraw::next_minute(now) } else { Due::Never };
+        // A prompt hides the search field's caret, and draws one only in a
+        // focused field of its own.
+        let caret = match &launcher.prompt {
+            Some(view) if !view.draws_caret() => Due::Never,
+            _ => crate::redraw::caret(launcher.edited, now),
+        };
+        let mut due = quiet.min(clock).min(Due::until(launcher.opened + Duration::from_millis(160), now)).min(caret);
+        for copied_at in
+            launcher.copied.iter().map(|(_, when)| *when).chain(launcher.copied_row.iter().map(|(_, when)| *when))
+        {
+            due = due.min(Due::ahead(copied_at + COPIED_FOR, now));
+        }
+        if let Some(run) = launcher.run.as_ref().filter(|run| run.output.is_none()) {
+            due = due.min(crate::redraw::step(run.started, now, Duration::from_millis(400)));
+        }
+        if let Some(view) = &launcher.prompt {
+            due = due.min(view.due(now));
+        }
+        due
+    }
+
     pub(crate) fn settings_applications(&self) -> Vec<tileception_apps::App> {
         self.launcher.index.search("", &self.launcher.usage, usize::MAX).into_iter().cloned().collect()
     }

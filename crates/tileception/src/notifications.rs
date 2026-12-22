@@ -162,6 +162,26 @@ impl crate::ui::PointerAction for PointerAction {
 }
 
 impl Tileception {
+    /// When the cards on this screen next change by themselves: a popup
+    /// slides in and shows how long it has left, and each card says how long
+    /// ago it came. Only the cards drawn count, as [`Self::notification_cards`]
+    /// lays them out: a panel can hold more than a fixed number of cards,
+    /// and a popup that does not fit is not drawn. Call in the output's
+    /// context.
+    pub fn notifications_due(&self, now: Instant) -> crate::redraw::Due {
+        use crate::redraw::Due;
+        if !self.notifications_here() {
+            return Due::Never;
+        }
+        self.notification_cards().iter().fold(Due::Never, |due, card| {
+            let notification = &card.notification;
+            let moving = card.popup
+                && (notification.expires.is_some()
+                    || notification.created.elapsed().is_ok_and(|age| age.as_secs_f64() < 0.24));
+            due.min(Due::every(moving)).min(crate::ui::ago_due(notification.created, now))
+        })
+    }
+
     pub fn start_notifications(&mut self, address: Option<String>) {
         let result = (|| {
             let (ping, source) = make_ping().map_err(|err| err.to_string())?;

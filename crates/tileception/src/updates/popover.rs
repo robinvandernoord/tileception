@@ -70,6 +70,14 @@ impl Tileception {
         self.popover_shows(&Self::updates_key())
     }
 
+    /// When the open popover's "checked … ago" next changes.
+    pub(crate) fn updates_popover_due(&self, now: std::time::Instant) -> crate::redraw::Due {
+        match self.updates.snapshot.checked {
+            Some(checked) if self.updates_popover_open() => crate::ui::ago_due(checked, now),
+            _ => crate::redraw::Due::Never,
+        }
+    }
+
     pub(crate) fn toggle_updates_popover(&mut self) {
         self.toggle_popover(Self::updates_key());
     }

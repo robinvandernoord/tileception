@@ -34,7 +34,7 @@ pub struct Minimap {
     /// Prevents immediate hover reopen after closing until the pointer leaves the chip.
     rearm: bool,
     /// Duration (in seconds) of the active zoom animation.
-    speed: f64,
+    pub(crate) speed: f64,
 }
 
 /// Active pointer interaction on the open card, paired with the target area index.
