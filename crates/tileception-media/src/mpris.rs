@@ -49,8 +49,8 @@ impl Worker {
         let started = thread::Builder::new().name("tileception-mpris".into()).spawn(move || {
             let connect = || {
                 bus::connect(match bus_address.as_deref() {
-                    Some(address) => zbus::connection::Builder::address(address)?,
-                    None => zbus::connection::Builder::session()?,
+                    Some(address) => address.parse()?,
+                    None => zbus::Address::session()?,
                 })
             };
             let art = {

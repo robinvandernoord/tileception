@@ -2,13 +2,19 @@
 
 use std::future::Future;
 use std::io;
-use std::time::Duration;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures_lite::FutureExt;
-use zbus::Message;
+use rustix::net::SocketAddrUnix;
+use zbus::address::transport::{Transport, UnixSocket};
 use zbus::blocking::Connection;
 use zbus::connection::Builder;
 use zbus::zvariant::DynamicType;
+use zbus::{Address, Message};
+
+use crate::socket;
 
 /// How long connecting may take, including authentication.
 const CONNECT: Duration = Duration::from_secs(5);
@@ -28,14 +34,42 @@ pub fn within<T>(limit: Duration, work: impl Future<Output = zbus::Result<T>>) -
 }
 
 pub fn timed_out(error: &zbus::Error) -> bool {
-    matches!(error, zbus::Error::InputOutput(error) if error.kind() == io::ErrorKind::TimedOut)
+    use zbus::Error::{Connection, InputOutput};
+    matches!(error, InputOutput(error) | Connection(error, _) if error.kind() == io::ErrorKind::TimedOut)
 }
 
-pub fn connect(builder: Builder<'_>) -> zbus::Result<Connection> {
-    connect_within(CONNECT, builder)
+pub fn connect(address: Address) -> zbus::Result<Connection> {
+    connect_within(CONNECT, address)
 }
 
-fn connect_within(limit: Duration, builder: Builder<'_>) -> zbus::Result<Connection> {
+fn connect_within(limit: Duration, address: Address) -> zbus::Result<Connection> {
+    let start = Instant::now();
+    let builder = match unix_stream(limit, &address)? {
+        Some(stream) => Builder::async_io_unix_stream(stream),
+        None => Builder::address(address)?,
+    };
+    authenticate(limit.saturating_sub(start.elapsed()), builder)
+}
+
+/// Connects to a bus on a Unix socket. zbus would do so on a thread that
+/// stays behind, however long the bus takes to accept, once we give up.
+fn unix_stream(limit: Duration, address: &Address) -> zbus::Result<Option<UnixStream>> {
+    let Transport::Unix(unix) = address.transport() else { return Ok(None) };
+    let socket = match unix.path() {
+        UnixSocket::File(path) => SocketAddrUnix::new(path),
+        UnixSocket::Abstract(name) => SocketAddrUnix::new_abstract_name(name.as_encoded_bytes()),
+        // Only servers use the other kinds; zbus reports the error.
+        _ => return Ok(None),
+    };
+    socket
+        .map_err(io::Error::from)
+        .and_then(|socket| socket::connect(&socket, limit))
+        .map(Some)
+        .map_err(|error| zbus::Error::Connection(Arc::new(error), address.clone()))
+}
+
+/// Finishes connecting over the socket that `builder` has.
+pub fn authenticate(limit: Duration, builder: Builder<'_>) -> zbus::Result<Connection> {
     within(limit, builder.method_timeout(REPLY).build()).map(Connection::from)
 }
 
@@ -58,20 +92,44 @@ pub fn signals(connection: &Connection, rule: zbus::MatchRule<'_>) -> zbus::Resu
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixListener;
-    use std::time::Instant;
+    use std::path::{Path, PathBuf};
 
     use super::*;
 
-    #[test]
-    fn connecting_gives_up_on_a_bus_that_never_authenticates() {
-        let path = std::env::temp_dir().join(format!("tileception-bus-{}", std::process::id()));
+    fn socket_path(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("tileception-bus-{name}-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let _server = UnixListener::bind(&path).expect("listen");
+        path
+    }
+
+    fn assert_gives_up(path: &Path) {
         let start = Instant::now();
-        let builder = Builder::address(format!("unix:path={}", path.display()).as_str()).expect("a bus address");
-        let error = connect_within(Duration::from_millis(200), builder).expect_err("nothing answers");
+        let address = format!("unix:path={}", path.display()).parse().expect("a bus address");
+        let error = connect_within(Duration::from_millis(200), address).expect_err("nothing answers");
         assert!(timed_out(&error), "{error}");
         assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn connecting_gives_up_on_a_bus_that_never_authenticates() {
+        let path = socket_path("silent");
+        let _server = UnixListener::bind(&path).expect("listen");
+        assert_gives_up(&path);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn connecting_to_a_bus_that_accepts_nothing_leaves_no_attempt_behind() {
+        let path = socket_path("full");
+        let (server, _waiting) = socket::full_listener(&path);
+        assert_gives_up(&path);
+        // An attempt left behind would get in once there is room. It looks
+        // the path up again, so the socket must still be there.
+        server.accept().expect("the connection that filled the queue");
+        std::thread::sleep(Duration::from_millis(200));
+        server.set_nonblocking(true).expect("stop waiting for connections");
+        let error = server.accept().expect_err("nothing else is connecting");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -12,6 +12,7 @@ mod audio;
 mod backlight;
 mod bus;
 mod mpris;
+mod socket;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

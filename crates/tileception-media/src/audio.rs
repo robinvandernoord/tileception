@@ -8,14 +8,15 @@ use std::ffi::{CStr, CString};
 use std::io::BufReader;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use pulseaudio::protocol::{self, ChannelVolume, Command, CommandReply, Prop, Props, Volume};
+use rustix::net::SocketAddrUnix;
 
-use crate::{Audio, Change, Choice, Device, Event, Percent, Reporter, Stream, Target, changed};
+use crate::{Audio, Change, Choice, Device, Event, Percent, Reporter, Stream, Target, changed, socket};
 
 /// 100%, `PA_VOLUME_NORM`.
 const NORM: u64 = 0x10000;
@@ -126,21 +127,6 @@ fn cookie(file: Option<Vec<u8>>) -> Vec<u8> {
     file.filter(|cookie| cookie.len() == COOKIE_LENGTH).unwrap_or_else(|| vec![0; COOKIE_LENGTH])
 }
 
-/// Connects, giving up when the server does not accept in time. Reads and
-/// writes on the socket get the same timeout.
-fn connect(path: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
-    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
-    let socket = rustix::net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None)?;
-    let stream = UnixStream::from(socket);
-    stream.set_read_timeout(Some(timeout))?;
-    // Set before connecting: it also limits the wait for a place in the
-    // server's queue, which `UnixStream::connect` does without end.
-    stream.set_write_timeout(Some(timeout))?;
-    let address = SocketAddrUnix::new(path)?;
-    rustix::io::retry_on_intr(|| rustix::net::connect(&stream, &address))?;
-    Ok(stream)
-}
-
 /// One authenticated connection.
 struct Connection {
     socket: BufReader<UnixStream>,
@@ -151,7 +137,10 @@ struct Connection {
 impl Connection {
     fn open(path: Option<PathBuf>, name: &CStr, timeout: Duration) -> Result<Self, String> {
         let path = path.ok_or("no PulseAudio socket")?;
-        let stream = connect(&path, timeout).map_err(|error| format!("{}: {error}", path.display()))?;
+        let stream = SocketAddrUnix::new(&path)
+            .map_err(std::io::Error::from)
+            .and_then(|address| socket::connect(&address, timeout))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         let cookie = cookie(pulseaudio::cookie_path_from_env().and_then(|path| std::fs::read(path).ok()));
         let mut connection = Self { socket: BufReader::new(stream), version: protocol::MAX_VERSION, seq: 0 };
         let auth =
@@ -513,14 +502,11 @@ mod tests {
     #[test]
     fn connecting_gives_up_when_the_server_accepts_nothing() {
         let path = std::env::temp_dir().join(format!("tileception-pulse-full-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let server = UnixListener::bind(&path).expect("listen");
-        // Room for a single connection, which is then taken.
-        rustix::net::listen(&server, 0).expect("shorten the queue");
-        let _waiting = connect(&path, Duration::from_millis(200)).expect("the first connection is queued");
+        let _full = socket::full_listener(&path);
         let start = Instant::now();
-        let error = connect(&path, Duration::from_millis(200)).expect_err("the queue is full");
-        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        let opened = Connection::open(Some(path.clone()), c"Tileception", Duration::from_millis(200));
+        let error = opened.err().expect("the queue is full");
+        assert!(error.contains("timed out"), "{error}");
         assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
         let _ = std::fs::remove_file(&path);
     }

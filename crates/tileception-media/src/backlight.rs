@@ -125,7 +125,7 @@ fn next_level(current: Percent, raw: u32, max: u32, change: Change) -> u32 {
 }
 
 fn system_bus() -> zbus::Result<Connection> {
-    bus::connect(zbus::connection::Builder::system()?)
+    bus::connect(zbus::Address::system()?)
 }
 
 fn set(
@@ -219,7 +219,8 @@ mod tests {
         let (events, _receiver) = mpsc::channel();
         let reporter = Reporter::new(Shared::default(), Notifier { events, wake: Arc::new(|| {}) });
         let connect = || {
-            let connection = bus::connect(Builder::async_io_unix_stream(client.try_clone()?).p2p());
+            let connection =
+                bus::authenticate(Duration::from_secs(5), Builder::async_io_unix_stream(client.try_clone()?).p2p());
             if stop {
                 reporter.stop();
             }
