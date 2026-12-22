@@ -147,8 +147,6 @@ fn next_wall(now: Instant, wall: SystemTime, every_ms: u128) -> Due {
 pub struct Pacing {
     /// Frames in a row that changed nothing.
     quiet: u32,
-    /// Passes in a row in which a screen could not draw or queue its frame.
-    failures: u32,
 }
 
 impl Pacing {
@@ -169,35 +167,57 @@ impl Pacing {
         };
     }
 
-    /// Counts whether a screen `failed` to draw or queue its frame in a
-    /// pass. A failed frame is tried again ([`Self::next`]) however still
-    /// the screen is, sooner after the first failure and later after more.
-    pub fn tried(&mut self, failed: bool) {
-        self.failures = if failed { self.failures.saturating_add(1) } else { 0 };
-    }
-
-    /// How long until a failed frame is tried again, if one failed.
-    fn retry(&self) -> Option<Duration> {
-        let doublings = self.failures.checked_sub(1)?.min(8);
-        Some((FRAME * 2u32.pow(doublings)).min(RETRY_MAX))
-    }
-
     /// How long until the screen is looked at again without being asked,
     /// and whether that is for something due rather than a grace frame
-    /// (a retry counts as due: it starts no grace frames); `None` when
-    /// nothing is to come.
+    /// (a screen's [`Retry`] counts as due: it starts no grace frames);
+    /// `None` when nothing is to come.
     pub fn next(&self, due: Due, now: Instant) -> Option<(Duration, bool)> {
         let grace = (!self.still()).then_some(FRAME);
-        let due = match (due.wait(now), self.retry()) {
-            (Some(due), Some(retry)) => Some(due.min(retry)),
-            (due, retry) => due.or(retry),
-        };
-        match (grace, due) {
+        match (grace, due.wait(now)) {
             (Some(grace), Some(due)) if due < grace => Some((due, true)),
             (Some(grace), _) => Some((grace, false)),
             (None, Some(due)) => Some((due, true)),
             (None, None) => None,
         }
+    }
+}
+
+/// One screen whose frames could not be drawn or queued: it is tried again
+/// however still the screen is, sooner after the first failure and later
+/// after more, and not before then, whatever other screens draw.
+#[derive(Debug, Default)]
+pub struct Retry {
+    /// Failures in a row.
+    failures: u32,
+    /// When it may be tried again.
+    due_at: Option<Instant>,
+}
+
+impl Retry {
+    /// Counts a failure at `now`. Returns whether it is the first in a
+    /// row, which is worth a warning: the ones after it are not.
+    pub fn failed(&mut self, now: Instant) -> bool {
+        self.failures = self.failures.saturating_add(1);
+        let doublings = (self.failures - 1).min(8);
+        self.due_at = Some(now + (FRAME * 2u32.pow(doublings)).min(RETRY_MAX));
+        self.failures == 1
+    }
+
+    /// Counts a pass that went through. Returns whether it failed before.
+    pub fn succeeded(&mut self) -> bool {
+        let failed = self.failures > 0;
+        *self = Retry::default();
+        failed
+    }
+
+    /// Whether it still waits to be tried again at `now`.
+    pub fn waiting(&self, now: Instant) -> bool {
+        self.due_at.is_some_and(|due_at| due_at > now)
+    }
+
+    /// When it is tried again, if it failed.
+    pub fn due(&self) -> Due {
+        Due::when(self.due_at)
     }
 }
 
@@ -262,7 +282,10 @@ impl Tileception {
     fn screen_due(&mut self, now: Instant) -> Due {
         // A gesture holding the view partway asks for a frame as the fingers
         // move; while they rest nothing changes.
-        let moving = self.world.moves_by_itself(self.now());
+        // A split screen draws its other areas too: a camera still moving
+        // there counts, whichever area has focus.
+        let world_now = self.now();
+        let moving = self.area_worlds().iter().any(|(_, world)| world.moves_by_itself(world_now));
         Due::every(moving)
             .min(self.bar_due(now))
             .min(self.strip_due(now))
@@ -368,31 +391,34 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_frame_is_tried_again_ever_later() {
+    fn a_failed_screen_is_tried_again_ever_later() {
         let now = Instant::now();
+        let mut retry = Retry::default();
+        assert_eq!(retry.due(), Due::Never);
+        assert!(!retry.waiting(now));
+        // Only the first failure in a row is worth a warning.
+        assert!(retry.failed(now));
+        assert_eq!(retry.due(), Due::Then(now + FRAME));
+        assert!(retry.waiting(now));
+        assert!(!retry.waiting(now + FRAME));
+        assert!(!retry.failed(now));
+        assert_eq!(retry.due(), Due::Then(now + FRAME * 2));
+        for _ in 0..8 {
+            retry.failed(now);
+        }
+        // However long it keeps failing, it is tried again within a
+        // second, and not sooner, whatever else draws.
+        assert_eq!(retry.due(), Due::Then(now + RETRY_MAX));
+        assert!(retry.waiting(now + RETRY_MAX / 2));
+        // A retry counts as due: it starts no grace frames.
         let mut pacing = Pacing::default();
         for _ in 0..=QUIET_FRAMES {
             pacing.passed(false, false, false);
         }
-        assert_eq!(pacing.next(Due::Never, now), None);
-        // A still screen that failed to show its frame tries again, also
-        // with nothing due, waiting longer after each failure in a row.
-        let mut waits = Vec::new();
-        for _ in 0..10 {
-            pacing.passed(false, false, false);
-            pacing.tried(true);
-            waits.push(pacing.next(Due::Never, now).map(|(wait, _)| wait));
-        }
-        assert_eq!(waits[0], Some(FRAME));
-        assert_eq!(waits[1], Some(FRAME * 2));
-        assert_eq!(waits[9], Some(RETRY_MAX));
-        // Retrying counts as due: it starts no grace frames.
-        assert_eq!(pacing.next(Due::Never, now), Some((RETRY_MAX, true)));
-        // Something due sooner still comes first.
-        let soon = now + Duration::from_millis(100);
-        assert_eq!(pacing.next(Due::Then(soon), now), Some((Duration::from_millis(100), true)));
+        assert_eq!(pacing.next(Due::Never.min(retry.due()), now), Some((RETRY_MAX, true)));
         // Once a pass goes through, nothing more.
-        pacing.tried(false);
-        assert_eq!(pacing.next(Due::Never, now), None);
+        assert!(retry.succeeded());
+        assert_eq!(retry.due(), Due::Never);
+        assert!(!retry.succeeded());
     }
 }

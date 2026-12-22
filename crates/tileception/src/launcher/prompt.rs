@@ -50,6 +50,14 @@ impl PromptView {
         }
     }
 
+    /// Whether a field of the step draws a blinking caret: a focused field
+    /// while nothing is in flight. A step that only waits has none.
+    pub(super) fn draws_caret(&self) -> bool {
+        self.pending.is_none()
+            && matches!(self.current().kind, StepKind::Fields { .. })
+            && self.focus < self.inputs.len()
+    }
+
     fn current(&self) -> &Step {
         &self.prompt.steps[self.step]
     }

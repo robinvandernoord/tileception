@@ -599,10 +599,13 @@ impl Tileception {
             return quiet;
         }
         let clock = if launcher.home { crate::redraw::next_minute(now) } else { Due::Never };
-        let mut due = quiet
-            .min(clock)
-            .min(Due::until(launcher.opened + Duration::from_millis(160), now))
-            .min(crate::redraw::caret(launcher.edited, now));
+        // A prompt hides the search field's caret, and draws one only in a
+        // focused field of its own.
+        let caret = match &launcher.prompt {
+            Some(view) if !view.draws_caret() => Due::Never,
+            _ => crate::redraw::caret(launcher.edited, now),
+        };
+        let mut due = quiet.min(clock).min(Due::until(launcher.opened + Duration::from_millis(160), now)).min(caret);
         for copied_at in
             launcher.copied.iter().map(|(_, when)| *when).chain(launcher.copied_row.iter().map(|(_, when)| *when))
         {

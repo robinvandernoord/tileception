@@ -166,7 +166,8 @@ impl Tileception {
         };
         let caret = if greeter.palette.is_some() {
             crate::redraw::caret(self.start, now)
-        } else if greeter.focus == Panel::Login {
+        } else if greeter.focus == Panel::Login && !greeter.busy() {
+            // The login field hides its caret while a password is checked.
             crate::redraw::caret(greeter.typed_at, now)
         } else {
             Due::Never

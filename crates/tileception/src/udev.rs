@@ -151,6 +151,8 @@ struct Lit {
     /// The timer that sends frame callbacks at the next refresh, after a
     /// frame that changed nothing.
     callbacks: Option<RegistrationToken>,
+    /// When a frame that could not be drawn or queued is tried again.
+    retry: crate::redraw::Retry,
 }
 
 /// A frame that changed nothing on screen: its feedback and fifo batch
@@ -232,6 +234,25 @@ fn refreshed_since(latest: Option<(u32, Duration)>, after: u32) -> Option<(u32, 
 }
 
 impl Lit {
+    /// Counts a frame that could not be drawn or queued, for a retry. Only
+    /// the first failure in a row is a warning, so a screen that keeps
+    /// failing does not fill the log.
+    fn failed(&mut self, now: Instant, error: &str) {
+        let name = self.output.name();
+        if self.retry.failed(now) {
+            tracing::warn!("{name}: {error}; trying again");
+        } else {
+            tracing::debug!("{name}: {error}; trying again");
+        }
+    }
+
+    /// Counts a pass that went through, empty or not.
+    fn drew(&mut self) {
+        if self.retry.succeeded() {
+            tracing::info!("{}: drawing again", self.output.name());
+        }
+    }
+
     /// A frame is being queued: frames that changed nothing stop waiting
     /// for a refresh of their own. One whose refresh already came by
     /// `latest` (the screen's vblank now) is reported shown; the others
@@ -851,6 +872,7 @@ impl Tileception {
             unchanged: Vec::new(),
             flipping: Vec::new(),
             callbacks: None,
+            retry: Default::default(),
         });
     }
 
@@ -919,6 +941,8 @@ impl Tileception {
                     lit.drop_unchanged();
                 }
                 lit.mirror = None;
+                // A new mode may draw where the old one failed.
+                lit.retry = Default::default();
             }
             lit.enabled = true;
             return Ok(());
@@ -1131,9 +1155,6 @@ impl Tileception {
         // step shows that step.
         self.update_duck();
         let mut queued = false;
-        // Whether a screen could not draw or queue its frame, which is
-        // tried again: nothing else may come to show what changed.
-        let mut failed = false;
         // The screens that queued a frame, for the log.
         let mut changed: Vec<String> = Vec::new();
         // Fifo barriers of frames that will not flip, let go at the end.
@@ -1153,12 +1174,15 @@ impl Tileception {
                     if !lit.enabled
                         || lit.frame_pending
                         || lit.render_timer.is_some()
+                        // A screen that failed is tried again when its
+                        // retry is due, not whenever another screen draws.
+                        || lit.retry.waiting(drawn_at)
                         || self.mirror_source(&lit.output).is_some() != mirrors
                     {
                         continue;
                     }
                     if mirrors {
-                        queued |= self.render_mirror(lit, &gbm, &mut udev.renderer, gpu.renderer.as_mut());
+                        queued |= self.render_mirror(lit, &gbm, &mut udev.renderer, gpu.renderer.as_mut(), drawn_at);
                         continue;
                     }
                     let output = lit.output.clone();
@@ -1210,12 +1234,10 @@ impl Tileception {
                                 // If KMS cannot wait on the render fence, finish GPU work
                                 // before scanout rather than displaying an unfinished frame.
                                 let unfinished = match &result.primary_element {
-                                    PrimaryPlaneElement::Swapchain(element) if result.needs_sync() => element
-                                        .sync
-                                        .wait()
-                                        .inspect_err(|err| tracing::warn!("render sync: {err:?}"))
-                                        .is_err(),
-                                    _ => false,
+                                    PrimaryPlaneElement::Swapchain(element) if result.needs_sync() => {
+                                        element.sync.wait().err().map(|err| format!("render sync: {err:?}"))
+                                    }
+                                    _ => None,
                                 };
                                 // Looked at once that wait is over, as the
                                 // screen may have refreshed during it.
@@ -1225,22 +1247,22 @@ impl Tileception {
                                 fifo.extend(unchanged_fifo);
                                 lit.flipping.extend(waiting);
                                 let done = FrameDone { feedback, fifo: fifo.clone() };
-                                if unfinished {
-                                    failed = true;
+                                if let Some(error) = unfinished {
+                                    lit.failed(drawn_at, &error);
                                     lit.flipped(None);
                                     release_now.extend(fifo);
                                 } else {
                                     match lit.drm_output.queue_frame(done) {
                                         Ok(()) => {
                                             queued = true;
+                                            lit.drew();
                                             changed.push(lit.output.name());
                                             lit.frame_pending = true;
                                             lit.lock_queued = state.is_locked();
                                             lit.in_flight = state.frame_buffers(&lit.output);
                                         }
                                         Err(err) => {
-                                            failed = true;
-                                            tracing::warn!("queue frame: {err}");
+                                            lit.failed(drawn_at, &format!("queue frame: {err}"));
                                             lit.flipped(None);
                                             release_now.extend(fifo);
                                         }
@@ -1249,6 +1271,7 @@ impl Tileception {
                             }
                             Ok(result) => {
                                 unchanged = true;
+                                lit.drew();
                                 // Nothing changed on screen: what was committed is
                                 // already shown.
                                 let locked = state.is_locked();
@@ -1291,8 +1314,7 @@ impl Tileception {
                                 }
                             }
                             Err(error) => {
-                                failed = true;
-                                tracing::warn!("{}: {error}", lit.output.name());
+                                lit.failed(drawn_at, &error);
                                 let batch = state.take_fifo_barriers();
                                 release_now.extend(state.fifo_in_flight(batch));
                             }
@@ -1344,7 +1366,6 @@ impl Tileception {
             );
         }
         udev.pacing.passed(queued, asked, due);
-        udev.pacing.tried(failed);
         let all_locked_shown = self.is_locked()
             && udev.gpus.iter().flat_map(|gpu| &gpu.surfaces).filter(|lit| lit.enabled).all(|lit| lit.lock_shown);
         self.udev = Some(udev);
@@ -1382,6 +1403,13 @@ impl Tileception {
         let due = self.next_due(drawn_at);
         let now = Instant::now();
         let Some(udev) = self.udev.as_mut() else { return };
+        // A screen that failed is tried again however still it is.
+        let due = udev
+            .gpus
+            .iter()
+            .flat_map(|gpu| &gpu.surfaces)
+            .filter(|lit| lit.enabled)
+            .fold(due, |due, lit| due.min(lit.retry.due()));
         udev.next = due;
         let waiting = udev
             .gpus
@@ -1408,13 +1436,15 @@ impl Tileception {
     /// Draws a mirroring screen: its source's last frame, scaled to fit.
     /// Nothing waits on it: programs are paced by the source's frames, so
     /// it reports no presentation and sends no frame callbacks. Returns
-    /// whether a frame was queued.
+    /// whether a frame was queued; one that could not be drawn or queued
+    /// is counted for a retry, as `now`.
     fn render_mirror(
         &mut self,
         lit: &mut Lit,
         gbm: &GbmDevice<DrmDeviceFd>,
         primary: &mut GlesRenderer,
         secondary: Option<&mut GlesRenderer>,
+        now: Instant,
     ) -> bool {
         let black = [0.0, 0.0, 0.0, 1.0];
         let scene = self.mirror_elements(&lit.output);
@@ -1425,7 +1455,7 @@ impl Tileception {
                 match lit.mirrored(gbm, primary, secondary, &scene, (size.w, size.h), black) {
                     Ok(frame) => (vec![frame], secondary),
                     Err(error) => {
-                        tracing::warn!("{}: secondary GPU frame: {error}", lit.output.name());
+                        lit.failed(now, &format!("secondary GPU frame: {error}"));
                         return false;
                     }
                 }
@@ -1439,10 +1469,11 @@ impl Tileception {
                 let locked = self.is_locked();
                 lit.lock_queued = locked;
                 lit.lock_shown = locked;
+                lit.drew();
                 return false;
             }
             Err(error) => {
-                tracing::warn!("{}: render: {error:?}", lit.output.name());
+                lit.failed(now, &format!("render: {error:?}"));
                 return false;
             }
         };
@@ -1450,17 +1481,18 @@ impl Tileception {
             && result.needs_sync()
             && let Err(error) = element.sync.wait()
         {
-            tracing::warn!("render sync: {error:?}");
+            lit.failed(now, &format!("render sync: {error:?}"));
             return false;
         }
         match lit.drm_output.queue_frame(FrameDone { feedback: None, fifo: Vec::new() }) {
             Ok(()) => {
                 lit.frame_pending = true;
                 lit.lock_queued = self.is_locked();
+                lit.drew();
                 true
             }
             Err(error) => {
-                tracing::warn!("queue frame: {error}");
+                lit.failed(now, &format!("queue frame: {error}"));
                 false
             }
         }
