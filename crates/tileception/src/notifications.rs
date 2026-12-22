@@ -867,10 +867,16 @@ impl Tileception {
     /// The cards on screen: popups in the bottom right corner, newest
     /// lowest, or the history in the panel, newest first.
     fn notification_cards(&self) -> Vec<Card> {
+        let cards_top = self.notifications.open.then(|| self.panel_controls().cards_top);
+        self.notification_cards_from(cards_top)
+    }
+
+    /// [`Self::notification_cards`] with the open panel's
+    /// [`PanelControls::cards_top`], for callers that laid the panel out.
+    fn notification_cards_from(&self, cards_top: Option<f64>) -> Vec<Card> {
         let screen = self.usable_rect();
-        if self.notifications.open {
+        if let Some(mut next_top) = cards_top {
             let panel = self.notification_panel();
-            let mut next_top = self.panel_controls().cards_top;
             let width = panel.w - 24.0;
             let mut cards = Vec::new();
             for notification in self.notifications.history.iter().rev().skip(self.notifications.offset) {
@@ -1019,10 +1025,14 @@ impl Tileception {
         self.notification_cards().into_iter().find(|card| card.notification.id == notification_id)?.bell
     }
 
+    /// Whether the panel is open and has the mode switch.
+    fn shows_mode_switch(&self) -> bool {
+        self.notifications.open && self.builtin_notifications() && self.notifications.service.is_some()
+    }
+
     /// Where the mode switch is, while the panel shows it.
     pub(crate) fn mode_switch_area(&self) -> Option<Rect> {
-        (self.notifications.open && self.builtin_notifications() && self.notifications.service.is_some())
-            .then(|| self.panel_controls().dnd)
+        self.shows_mode_switch().then(|| self.panel_controls().dnd)
     }
 
     pub fn notifications_contain(&self, point: Point) -> bool {
@@ -1043,14 +1053,16 @@ impl Tileception {
 
     pub(crate) fn notification_pointer_target(&self, point: Point) -> Option<crate::ui::PointerTarget> {
         use crate::ui::PointerTarget;
+        let mut cards_top = None;
         if self.notifications.open {
             // The menus go over everything else in the panel.
             if let Some(target) = self.sound_menu_pointer_target(point) {
                 return target;
             }
             let controls = self.panel_controls();
-            if let Some(area) = self.mode_switch_area()
-                && let Some(target) = self.switch_pointer_target(area, point)
+            cards_top = Some(controls.cards_top);
+            if self.shows_mode_switch()
+                && let Some(target) = self.switch_pointer_target(controls.dnd, point)
             {
                 return target;
             }
@@ -1064,7 +1076,7 @@ impl Tileception {
                 return Some(target);
             }
         }
-        for card in self.notification_cards() {
+        for card in self.notification_cards_from(cards_top) {
             let notification = &card.notification;
             let kind = self.notification_kind(notification);
             if let Some(close) = card.close.filter(|close| close.contains(point)) {
@@ -1225,9 +1237,10 @@ impl Tileception {
         let theme = &self.theme;
         let pointer = Point::new(self.pointer.x, self.pointer.y);
         let mut painter = Painter::new(self, renderer);
-        if self.notifications.open {
+        let laid_out = self.notifications.open.then(|| self.panel_controls());
+        let mode_switch = laid_out.as_ref().filter(|_| self.shows_mode_switch()).map(|controls| controls.dnd);
+        if let Some(controls) = &laid_out {
             let panel = self.notification_panel();
-            let controls = self.panel_controls();
             painter.edge_panel(panel, false);
             let title = Style::new(theme.font_size * 1.3, theme.text).bold();
             let (title_w, _) = painter.text(
@@ -1266,7 +1279,7 @@ impl Tileception {
             self.draw_controls(&mut painter, &controls.controls, pointer);
             self.draw_panel_blocks(&mut painter, &controls.plugins, pointer);
 
-            if let Some(area) = self.mode_switch_area() {
+            if let Some(area) = mode_switch {
                 self.draw_mode_switch(&mut painter, area, pointer);
             }
             painter.fill(Rect::new(panel.x + 12.0, controls.cards_top - 10.0, panel.w - 24.0, 1.0), theme.border, 0.0);
@@ -1331,7 +1344,7 @@ impl Tileception {
             painter.key_hints(&hints, panel.x + 18.0, panel.bottom() - 26.0, false);
         }
 
-        for card in self.notification_cards() {
+        for card in self.notification_cards_from(laid_out.as_ref().map(|controls| controls.cards_top)) {
             if card.popup {
                 // Slides in from the right edge.
                 let age = card.notification.created.elapsed().map(|elapsed| elapsed.as_secs_f64()).unwrap_or(1.0);
@@ -1343,7 +1356,7 @@ impl Tileception {
             painter.offset = (0.0, 0.0);
             painter.alpha = 1.0;
         }
-        if let Some(area) = self.mode_switch_area() {
+        if let Some(area) = mode_switch {
             self.draw_mode_menu(&mut painter, area, pointer);
             self.draw_sound_menu(&mut painter, pointer);
         }
