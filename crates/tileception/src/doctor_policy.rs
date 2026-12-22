@@ -1,6 +1,7 @@
 //! What the doctor's agent may do without asking, in each permission mode,
 //! and the diffs and backups that go with its changes.
 
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -326,21 +327,79 @@ pub fn backup(path: &Path, backups: &Path) -> Result<Option<PathBuf>, String> {
     Ok(Some(copy))
 }
 
-/// A text file's lines from `line` (1-based), at most `limit` of them.
-pub fn read_lines(text: &str, line: Option<u64>, limit: Option<u64>) -> String {
-    if line.is_none() && limit.is_none() {
-        return text.to_string();
+/// The most bytes of a file an agent gets in one answer, before the note that
+/// there is more.
+pub const MAX_AGENT_READ: usize = 1024 * 1024;
+
+/// A text file's lines from `line` (1-based), at most `limit` of them and at
+/// most `cap` bytes, with a note at the end when `cap` cut it short. Lines
+/// before `line` are skipped without keeping them, so any part of a large
+/// file can be reached.
+pub fn read_lines_from(
+    mut reader: impl BufRead,
+    line: Option<u64>,
+    limit: Option<u64>,
+    cap: usize,
+) -> std::io::Result<String> {
+    let whole = line.is_none() && limit.is_none();
+    let first = line.unwrap_or(1).max(1);
+    for _ in 1..first {
+        if reader.skip_until(b'\n')? == 0 {
+            return Ok(String::new());
+        }
     }
-    let skip = line.unwrap_or(1).saturating_sub(1) as usize;
-    let take = limit.map_or(usize::MAX, |count| count as usize);
-    let mut out: String = text.lines().skip(skip).take(take).collect::<Vec<_>>().join("\n");
-    if !out.is_empty() {
-        out.push('\n');
+    let end = limit.map_or(u64::MAX, |count| first.saturating_add(count));
+    let mut out = Vec::new();
+    let mut note = None;
+    let mut next = first;
+    while next < end {
+        let start = out.len();
+        let room = cap.saturating_sub(start);
+        // One byte more than fits tells a line that ends at the cap from one
+        // that goes on past it.
+        let count = reader.by_ref().take(room as u64 + 1).read_until(b'\n', &mut out)?;
+        if count == 0 {
+            break;
+        }
+        if count > room {
+            let size = if cap == MAX_AGENT_READ { "1 MiB".to_string() } else { format!("{cap} bytes") };
+            if start > 0 {
+                out.truncate(start);
+                note = Some(format!("[truncated at {size}; use line/limit to read further, from line {next}]\n"));
+            } else {
+                // A single line larger than the cap has no boundary to cut at.
+                out.truncate(cap);
+                if let Err(error) = std::str::from_utf8(&out)
+                    && error.error_len().is_none()
+                {
+                    out.truncate(error.valid_up_to());
+                }
+                note = Some(format!(
+                    "\n[line {next} truncated at {size}; use line/limit to read further, from line {}]\n",
+                    next.saturating_add(1)
+                ));
+            }
+            break;
+        }
+        // A part of a file ends its lines like `str::lines` joined by \n.
+        if !whole {
+            if out.ends_with(b"\r\n") {
+                out.truncate(out.len() - 2);
+            } else if out.ends_with(b"\n") {
+                out.pop();
+            }
+            out.push(b'\n');
+        }
+        next += 1;
     }
-    out
+    let mut text = String::from_utf8(out)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))?;
+    text.extend(note);
+    Ok(text)
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
     use super::*;
 
@@ -487,8 +546,46 @@ mod tests {
 
     #[test]
     fn reads_parts_of_files() {
-        assert_eq!(read_lines("1\n2\n3\n4\n", Some(2), Some(2)), "2\n3\n");
-        assert_eq!(read_lines("1\n2\n", None, None), "1\n2\n");
-        assert_eq!(read_lines("1\n2\n", Some(9), None), "");
+        assert_eq!(part("1\n2\n3\n4\n", Some(2), Some(2), 100), "2\n3\n");
+        assert_eq!(part("1\n2\n", None, None, 100), "1\n2\n");
+        assert_eq!(part("1\n2\n", Some(9), None, 100), "");
+        assert_eq!(part("1\n2\n", None, Some(0), 100), "");
+        assert_eq!(part("", None, None, 100), "");
+        assert_eq!(part("", Some(1), Some(5), 100), "");
+        // The whole file comes as it is; a part of it with plain line ends.
+        assert_eq!(part("1\r\n2", None, None, 100), "1\r\n2");
+        assert_eq!(part("1\r\n2", Some(1), None, 100), "1\n2\n");
+    }
+
+    #[test]
+    fn cuts_large_reads_at_a_line() {
+        // Exactly the cap is not cut.
+        assert_eq!(part("aaa\nbbb\n", None, None, 8), "aaa\nbbb\n");
+        let cut = "[truncated at 8 bytes; use line/limit to read further, from line 3]\n";
+        assert_eq!(part("aaa\nbbb\nccc\n", None, None, 8), format!("aaa\nbbb\n{cut}"));
+        assert_eq!(part("aaa\nbbb\nccc\n", None, None, 11), format!("aaa\nbbb\n{}", cut.replace("8 b", "11 b")));
+        // A limit reached before the cap is no truncation, one past it is.
+        assert_eq!(part("aaa\nbbb\nccc\n", None, Some(2), 8), "aaa\nbbb\n");
+        assert_eq!(part("aaa\nbbb\nccc\n", None, Some(3), 8), format!("aaa\nbbb\n{cut}"));
+        // The noted line reads on, however far past the cap it is.
+        assert_eq!(part("aaa\nbbb\nccc\n", Some(3), None, 8), "ccc\n");
+    }
+
+    #[test]
+    fn cuts_a_line_larger_than_the_cap() {
+        let note = "\n[line 1 truncated at 4 bytes; use line/limit to read further, from line 2]\n";
+        assert_eq!(part("abcdefgh\nnext\n", None, None, 4), format!("abcd{note}"));
+        // Not in the middle of a character.
+        assert_eq!(part("abc\u{e9}fgh\n", None, None, 4), format!("abc{note}"));
+    }
+
+    #[test]
+    fn refuses_text_that_is_not_utf8() {
+        let error = read_lines_from(&b"ok\n\xff\xfe\n"[..], None, None, 100).unwrap_err();
+        assert_eq!(error.to_string(), "stream did not contain valid UTF-8");
+    }
+
+    fn part(text: &str, line: Option<u64>, limit: Option<u64>, cap: usize) -> String {
+        read_lines_from(text.as_bytes(), line, limit, cap).unwrap()
     }
 }

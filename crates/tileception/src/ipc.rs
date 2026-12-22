@@ -129,6 +129,9 @@ pub struct Waiting {
     by_request: HashMap<u64, u64>,
     /// The number of the last connection.
     accepted: u64,
+    /// Set while handling a command from the socket, which can be answered
+    /// later, rather than one from a key binding.
+    serving: bool,
     /// The last number given by [`Waiting::next_request`].
     requests: u64,
     /// Receives completion messages from background screenshot writers.
@@ -144,6 +147,7 @@ impl Default for Waiting {
             connections: HashMap::new(),
             by_request: HashMap::new(),
             accepted: 0,
+            serving: false,
             requests: 0,
             screenshot_done: None,
             connect_wait: CONNECT_WAIT,
@@ -157,6 +161,12 @@ impl Waiting {
     pub(crate) fn next_request(&mut self) -> u64 {
         self.requests += 1;
         (1 << 62) | self.requests
+    }
+
+    /// Whether the command being handled came from the socket, so that
+    /// somebody waits for its answer.
+    pub(crate) fn is_serving(&self) -> bool {
+        self.serving
     }
 
     /// Whether the sender of a deferred command is still there for its answer.
@@ -397,7 +407,9 @@ fn serve<State: Host>(state: &mut State, number: u64, line: &str) -> std::io::Re
     if let Some(connection) = ipc.connections.get_mut(&number) {
         connection.counted = line.ends_with(COUNTED);
     }
+    state.ipc().serving = true;
     let reply = state.run(line.trim());
+    state.ipc().serving = false;
     let Some((request, wait, late)) = state.ipc().deferred.take() else {
         return send(state, number, reply_text(reply));
     };

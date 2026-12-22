@@ -24,9 +24,12 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use smithay::{
-    reexports::calloop::{
-        channel,
-        timer::{TimeoutAction, Timer},
+    reexports::{
+        calloop::{
+            channel,
+            timer::{TimeoutAction, Timer},
+        },
+        wayland_server::Client,
     },
     wayland::selection::{
         SelectionTarget,
@@ -68,13 +71,53 @@ pub struct ClipboardConfig {
 #[derive(Default)]
 pub struct Clipboard {
     child: Option<Child>,
+    /// Set while handling a request from persistence's helper.
+    helper_asks: bool,
     lent: Option<Loan>,
     loans: u64,
     /// Told the loan whose picture was pasted in full.
     pasted: Option<channel::Sender<u64>>,
+    /// Which copy is on the clipboard, for those that take time to get there.
+    pub(crate) copies: Copies,
     /// Every type Tileception's own clipboard contents are offered as; what
     /// handoff records leaves a sensitive copy's types out.
     offered: Vec<String>,
+}
+
+/// The order copies were asked for in, so one that takes time, such as a
+/// picture read from a file, does not replace a newer one.
+#[derive(Default)]
+pub(crate) struct Copies {
+    asked: u64,
+    /// The copy on the clipboard now, or last on it when it was cleared.
+    shown: u64,
+}
+
+impl Copies {
+    /// A copy that reaches the clipboard later begins: its number.
+    pub(crate) fn begin(&mut self) -> u64 {
+        self.asked += 1;
+        self.asked
+    }
+
+    /// Something was copied at once.
+    fn copied(&mut self) {
+        self.shown = self.begin();
+    }
+
+    /// The clipboard changed: `cleared`, or offered anew by persistence's
+    /// `helper`, neither of which is a newer copy. A program that quits takes
+    /// its copy along, and the helper offers again what was copied before.
+    fn changed(&mut self, cleared: bool, helper: bool) {
+        if !cleared && !helper {
+            self.copied();
+        }
+    }
+
+    /// Whether something asked for after `copy` is on the clipboard already.
+    pub(crate) fn superseded(&self, copy: u64) -> bool {
+        self.shown > copy
+    }
 }
 
 enum Loan {
@@ -176,6 +219,19 @@ impl Drop for Clipboard {
 }
 
 impl Tileception {
+    /// Handles what `client` asks of the clipboard, noting whether it is
+    /// persistence's helper.
+    pub(crate) fn clipboard_requested(&mut self, client: &Client, handle: impl FnOnce(&mut Self)) {
+        let helper = self.clipboard.child.as_ref().map(Child::id);
+        self.clipboard.helper_asks = helper.is_some_and(|helper| {
+            client
+                .get_credentials(&self.display_handle)
+                .is_ok_and(|credentials| u32::try_from(credentials.pid) == Ok(helper))
+        });
+        handle(self);
+        self.clipboard.helper_asks = false;
+    }
+
     pub fn init_clipboard(&mut self) {
         self.apply_clipboard();
         let (sender, receiver) = channel::channel::<u64>();
@@ -329,7 +385,8 @@ impl Tileception {
         else {
             return;
         };
-        self.offer_clipboard(mime_types, clip);
+        // An older copy again, not a new one.
+        self.offer_clipboard_as(self.clipboard.copies.shown, mime_types, clip);
         tracing::info!("clipboard: gave back what was copied before the picture");
     }
 
@@ -349,6 +406,13 @@ impl Tileception {
         {
             tracing::warn!("could not offer the clipboard to X11: {error:?}");
         }
+    }
+
+    /// Like [`Tileception::offer_clipboard`], for the copy that began as
+    /// `copy`: one that began later may still replace it.
+    pub(crate) fn offer_clipboard_as(&mut self, copy: u64, mime_types: Vec<String>, clip: Clip) {
+        self.offer_clipboard(mime_types, clip);
+        self.clipboard.copies.shown = copy;
     }
 
     /// Serves `clip`, which Tileception owns, to a program pasting it as
@@ -380,10 +444,10 @@ impl Tileception {
         self.give_clipboard_back_after(loan, AFTER_PASTE);
     }
 
-    /// Something was copied, here or on another machine: the newer copy
-    /// wins over a lent clipboard. Persistence's helper leaves a lent
-    /// picture alone, so it is never what copied.
-    pub(crate) fn clipboard_replaced(&mut self) {
+    /// Something was copied, here or on another machine, or the clipboard
+    /// was `cleared`: the newer copy wins over a lent clipboard.
+    pub(crate) fn clipboard_replaced(&mut self, cleared: bool) {
+        self.clipboard.copies.changed(cleared, self.clipboard.helper_asks);
         if self.clipboard.lent.take().is_some() {
             tracing::info!("clipboard: copied again, so the earlier contents stay replaced");
         }
@@ -395,6 +459,36 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn a_slow_copy_gives_way_only_to_a_newer_one() {
+        let mut copies = Copies::default();
+        copies.copied();
+        let first = copies.begin();
+        let second = copies.begin();
+        assert!(!copies.superseded(first));
+        // The first arrives in time, which leaves the second its turn.
+        copies.shown = first;
+        assert!(!copies.superseded(second));
+        // Were the second there already, the first would be too late.
+        copies.shown = second;
+        assert!(copies.superseded(first));
+        let third = copies.begin();
+        copies.copied();
+        assert!(copies.superseded(third));
+    }
+
+    #[test]
+    fn keeping_or_clearing_a_copy_makes_no_newer_one() {
+        let mut copies = Copies::default();
+        copies.changed(false, false);
+        let picture = copies.begin();
+        copies.changed(true, false);
+        copies.changed(false, true);
+        assert!(!copies.superseded(picture));
+        copies.changed(false, false);
+        assert!(copies.superseded(picture));
+    }
 
     #[test]
     fn a_sensitive_copy_is_given_back_as_one() {
