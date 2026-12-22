@@ -494,6 +494,11 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "unlock" => return Ok(Command::Unlock),
         "battery" => return Ok(Command::Battery),
         "updates" => return crate::updates::parse(&args).map(Command::Updates),
+        "bluetooth" => {
+            return Err("`bluetooth` has moved. Use `tileception msg plugin bluetooth status` or \
+                        `tileception msg plugin bluetooth command '{\"text\": \"on\"}'`."
+                .into());
+        }
         "network" => {
             return match args.as_slice() {
                 [] => Ok(Command::Network(NetworkCommand::Card)),
@@ -1062,6 +1067,8 @@ mod tests {
         // Only the exact name panel is reserved for panel commands.
         assert!(matches!(parse("plugin home panels"), Ok(Command::Plugin { .. })));
         // Bluetooth now uses the standard plugin tool commands.
-        assert!(parse("bluetooth status").is_err());
+        for moved in ["bluetooth", "bluetooth on", "bluetooth connect Headphones"] {
+            assert!(parse(moved).is_err_and(|error| error.contains("plugin bluetooth")), "{moved}");
+        }
     }
 }
