@@ -492,6 +492,16 @@ than the host's are cross-compiled. For a direct cross-build, `make deb
 DEB_ARCH=arm64` also works, provided you have the cross compiler and arm64 build
 dependencies installed; the container workflow sets those up for you.
 
+Each container starts without any crates. To download them only once, name a
+directory to keep them in between builds:
+
+```sh
+DEB_CARGO_CACHE=~/.cache/tileception-deb-cargo make deb-docker
+```
+
+Run one build at a time with the same directory: containers do not see each
+other's Cargo locks.
+
 Packaging deliberately uses plain Cargo inside its build environment, so linked
 libraries and detected package dependencies match the target distribution.
 Use packages built for your distribution. Remove a source installation before
@@ -505,6 +515,11 @@ installing a package, since both use the same session files.
 - [Release](../.github/workflows/release.yml) runs when a `v*` tag is pushed.
   It validates the version, builds packages and publishes them as described
   [below](#releases).
+- [Deb Cargo cache](../.github/workflows/deb-cache.yml) downloads the crates for
+  the release's package builds and caches them. It runs on pushes to `master`
+  that change `Cargo.lock` or the clipboard helper's build script, and manually.
+  Releases only restore this cache, since one saved under a tag is not visible
+  to later tags.
 - [Website](../.github/workflows/website.yml) checks the site and builds its
   Docker image. Changes to website files, deployment files or the workflow
   trigger it on pull requests and pushes to `master`. It can also run manually.

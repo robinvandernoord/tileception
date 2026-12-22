@@ -7,7 +7,8 @@
 #
 # Expects the source at /src and DEB_ARCH, DEB_VERSION_BASE, HOST_UID,
 # HOST_GID and RUST_TOOLCHAIN in the environment. DEB_SUITE overrides the
-# image's VERSION_CODENAME (needed for sid).
+# image's VERSION_CODENAME (needed for sid). DEB_CARGO_CACHE_MOUNTED=1 says
+# that /root/.cargo/registry and /root/.cargo/git are the host's.
 set -eu
 cd /src
 export DEBIAN_FRONTEND=noninteractive
@@ -93,3 +94,6 @@ rm -rf "$DEB_OUT/staging-$arch"
 
 chown "$HOST_UID:$HOST_GID" /src/target/deb
 chown -R "$HOST_UID:$HOST_GID" "$CARGO_TARGET_DIR" "$DEB_OUT"
+if [ "${DEB_CARGO_CACHE_MOUNTED:-}" = 1 ]; then
+    chown -R "$HOST_UID:$HOST_GID" /root/.cargo/registry /root/.cargo/git
+fi

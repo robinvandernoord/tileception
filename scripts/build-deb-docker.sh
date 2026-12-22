@@ -12,8 +12,10 @@
 #
 # Environment: DEB_VERSION and DEB_MAINTAINER as for build-deb.sh, DEB_ARCHS,
 # DEB_SUITE (override the image's codename; debian:sid defaults to sid),
-# RUST_TOOLCHAIN (default: stable), and DOCKER_ARGS for extra `docker run`
-# options (a proxy, a CA certificate, a cargo registry cache).
+# RUST_TOOLCHAIN (default: stable), DOCKER_ARGS for extra `docker run`
+# options (a proxy, a CA certificate), and DEB_CARGO_CACHE, a directory that
+# keeps Cargo's registry/ and git/ between builds, so crates are downloaded
+# once. Its files are handed to the calling user after each successful build.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -25,6 +27,13 @@ fi
 version=$(scripts/deb-version.sh)
 maintainer="${DEB_MAINTAINER:-$(git log -1 --format='%an <%ae>')}"
 epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
+
+cargo_cache=""
+if [ -n "${DEB_CARGO_CACHE:-}" ]; then
+    mkdir -p "$DEB_CARGO_CACHE/registry" "$DEB_CARGO_CACHE/git"
+    # docker takes a relative path for a volume name.
+    cargo_cache=$(realpath "$DEB_CARGO_CACHE")
+fi
 
 for image in "$@"; do
     suite="${DEB_SUITE:-}"
@@ -38,6 +47,9 @@ for image in "$@"; do
         # shellcheck disable=SC2086 # DOCKER_ARGS is a list of options
         docker run --rm ${DOCKER_ARGS:-} \
             -v "$(pwd):/src" \
+            ${cargo_cache:+-v "$cargo_cache/registry:/root/.cargo/registry"} \
+            ${cargo_cache:+-v "$cargo_cache/git:/root/.cargo/git"} \
+            ${cargo_cache:+-e DEB_CARGO_CACHE_MOUNTED=1} \
             -e DEB_MAINTAINER="$maintainer" -e SOURCE_DATE_EPOCH="$epoch" \
             -e DEB_VERSION_BASE="$version" -e DEB_ARCH="$arch" \
             -e DEB_SUITE="$suite" \
