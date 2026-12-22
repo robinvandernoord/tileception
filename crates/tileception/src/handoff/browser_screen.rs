@@ -95,7 +95,8 @@ struct BrowserScreen {
 #[derive(Default)]
 pub(crate) struct BrowserScreens {
     by_peer: BTreeMap<PeerId, BrowserScreen>,
-    /// What each page last said its size is.
+    /// What each page last said its size is, until its browser is gone. A
+    /// connected page says it only when it changes, so it outlives its screen.
     sizes: BTreeMap<PeerId, PageSize>,
     /// Where the mouse was when a page was touched: it goes on there.
     mouse: Option<(Output, Point<f64, Logical>)>,
@@ -113,6 +114,31 @@ impl BrowserScreens {
 
     pub(crate) fn peers(&self) -> Vec<PeerId> {
         self.by_peer.keys().copied().collect()
+    }
+
+    /// The size for `peer`'s screen: what its page said, also ahead of
+    /// being placed.
+    fn size_for(&self, peer: PeerId) -> PageSize {
+        self.sizes.get(&peer).copied().unwrap_or(DEFAULT)
+    }
+
+    /// Forgets the size of a page whose browser is gone.
+    pub(super) fn forget_size(&mut self, peer: PeerId) {
+        self.sizes.remove(&peer);
+    }
+
+    /// Forgets every page's size, once handoff stops.
+    pub(super) fn forget_sizes(&mut self) {
+        self.sizes.clear();
+    }
+
+    /// Takes a screen out. Its page's size stays while the browser is
+    /// `connected`, as it may be placed again without saying it anew.
+    fn remove(&mut self, peer: PeerId, connected: bool) -> Option<BrowserScreen> {
+        if !connected {
+            self.forget_size(peer);
+        }
+        self.by_peer.remove(&peer)
     }
 
     /// Whether `output` is the page of `peer` itself.
@@ -175,7 +201,7 @@ impl Tileception {
             Side::Bottom => tileception_handoff::Side::Bottom,
         };
         self.handoff.send(peer, Message::Placed { side });
-        let size = self.handoff.screens.sizes.get(&peer).copied().unwrap_or(DEFAULT);
+        let size = self.handoff.screens.size_for(peer);
         let output = match self.handoff.screens.by_peer.get_mut(&peer) {
             Some(screen) => {
                 // Back in time: its screen never went.
@@ -295,7 +321,8 @@ impl Tileception {
         }
         self.stop_watch(peer, true);
         self.mouse_comes_home();
-        let Some(screen) = self.handoff.screens.by_peer.remove(&peer) else { return };
+        let connected = self.handoff.connected(peer);
+        let Some(screen) = self.handoff.screens.remove(peer, connected) else { return };
         if let Some(timer) = screen.lost {
             self.loop_handle.remove(timer);
         }
@@ -506,6 +533,44 @@ mod tests {
         let size = PageSize::new(0, u32::MAX, Room::default());
         assert_eq!(size.pixels, (64, 8192));
         assert!(size.scale > 0.0);
+    }
+
+    fn screen(size: PageSize) -> BrowserScreen {
+        let physical = PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: String::new(),
+            model: String::new(),
+        };
+        let edge = Edge { output: "headless".into(), side: Side::Right };
+        let output = Output::new(format!("{PREFIX}test"), physical);
+        BrowserScreen { output, edge, size, lost: None, ticked: None, due: false }
+    }
+
+    #[test]
+    fn a_page_s_size_is_kept_until_its_browser_is_gone() {
+        let said = PageSize { pixels: (1280, 720), scale: 1.0 };
+        let mut screens = BrowserScreens::default();
+        assert_eq!(screens.size_for(1), DEFAULT);
+        // Said before it is placed.
+        screens.sizes.insert(1, said);
+        assert_eq!(screens.size_for(1), said);
+        // Its screen goes, but the page stays connected and says no size again.
+        screens.by_peer.insert(1, screen(said));
+        assert!(screens.remove(1, true).is_some());
+        assert_eq!(screens.size_for(1), said);
+        // Its screen goes after the browser did. Others keep theirs.
+        screens.sizes.insert(2, said);
+        screens.by_peer.insert(1, screen(said));
+        assert!(screens.remove(1, false).is_some());
+        assert_eq!(screens.size_for(1), DEFAULT);
+        assert_eq!(screens.sizes.keys().copied().collect::<Vec<_>>(), [2]);
+        // Never placed, or handoff stopped.
+        screens.forget_size(2);
+        assert!(screens.sizes.is_empty());
+        screens.sizes.insert(3, said);
+        screens.forget_sizes();
+        assert!(screens.sizes.is_empty());
     }
 
     #[test]
