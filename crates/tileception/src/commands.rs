@@ -770,7 +770,7 @@ impl Tileception {
             Command::SendScroll(notches) => self.send_scroll(notches),
             Command::Screenshot(path) => self.screenshot(path),
             Command::ScreenshotOutput(name, path) => self.screenshot_output(&name, path)?,
-            Command::CopyImage(path) => self.copy_image(&path)?,
+            Command::CopyImage(path) => self.copy_image(path)?,
             Command::CopyText(text) => self.copy_text(text),
             Command::PickSource(choices) => return self.pick_source(&choices),
             Command::PickColour => self.pick_colour(),

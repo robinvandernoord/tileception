@@ -128,6 +128,13 @@ enum Loaded {
     Picture(String, Option<Pixels>),
     /// A pasted picture: as PNG to send, and its thumbnail.
     Attachment(Result<(Vec<u8>, Pixels), String>),
+    /// A file the agent asked for, to answer its request in the session
+    /// with this generation.
+    Read {
+        generation: u64,
+        request_id: serde_json::Value,
+        result: Result<serde_json::Value, String>,
+    },
 }
 
 /// One entry in the conversation.
@@ -2060,7 +2067,7 @@ impl Tileception {
         session.send(Request::Prompt { text, images });
     }
 
-    /// Where pictures loaded on other threads come in.
+    /// Where work done on other threads comes in.
     fn doctor_loads(&mut self) -> Option<channel::Sender<Loaded>> {
         if self.doctor.loads.is_none() {
             let (sender, receiver) = channel::channel::<Loaded>();
@@ -2071,7 +2078,7 @@ impl Tileception {
                         state.doctor_loaded(loaded);
                     }
                 })
-                .map_err(|err| tracing::warn!("doctor pictures: {err}"))
+                .map_err(|err| tracing::warn!("doctor loads: {err}"))
                 .ok()?;
             self.doctor.loads = Some((sender, token));
         }
@@ -2095,8 +2102,32 @@ impl Tileception {
                 }
             }
             Loaded::Attachment(Err(error)) => self.doctor.messages.push(Message::Note(error)),
+            Loaded::Read { generation, request_id, result } => {
+                // Another session would take it for the answer to its own request.
+                if generation == self.doctor.session_generation {
+                    self.doctor_reply(request_id, result);
+                }
+                return;
+            }
         }
         self.doctor_changed();
+    }
+
+    /// Reads a file for the agent on another thread, which answers `request_id`.
+    fn doctor_read(&mut self, request_id: serde_json::Value, path: PathBuf, line: Option<u64>, limit: Option<u64>) {
+        let Some(sender) = self.doctor_loads() else {
+            self.doctor_reply(request_id, Err(format!("{}: could not start reading", path.display())));
+            return;
+        };
+        let generation = self.doctor.session_generation;
+        let answered = request_id.clone();
+        let started = std::thread::Builder::new().name("doctor read".into()).spawn(move || {
+            let result = read_for_agent(&path, line, limit);
+            let _ = sender.send(Loaded::Read { generation, request_id: answered, result });
+        });
+        if let Err(error) = started {
+            self.doctor_reply(request_id, Err(format!("could not start reading: {error}")));
+        }
     }
 
     /// Starts loading the pictures in the newest answer that are not loaded yet.
@@ -2537,7 +2568,7 @@ impl Tileception {
         match file_op {
             tileception_acp::FileOp::Read { path, line, limit } => {
                 if doctor_policy::may_read(mode, &path, &scope) {
-                    self.doctor_reply(request_id, read_for_agent(&path, line, limit));
+                    self.doctor_read(request_id, path, line, limit);
                 } else {
                     let title = format!("Read {}", path.display());
                     let reply = AskReply::Read { request_id, path, line, limit };
@@ -3721,9 +3752,11 @@ impl Tileception {
                         }
                     }
                     AskReply::Read { request_id, path, line, limit } => {
-                        let result =
-                            if allowed { read_for_agent(&path, line, limit) } else { Err("The user declined.".into()) };
-                        self.doctor_reply(request_id, result);
+                        if allowed {
+                            self.doctor_read(request_id, path, line, limit);
+                        } else {
+                            self.doctor_reply(request_id, Err("The user declined.".into()));
+                        }
                     }
                     AskReply::Write { request_id, path, content } => {
                         if allowed {
@@ -5605,8 +5638,13 @@ fn backups_dir() -> PathBuf {
 }
 
 fn read_for_agent(path: &std::path::Path, line: Option<u64>, limit: Option<u64>) -> Result<serde_json::Value, String> {
-    let text = std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
-    Ok(serde_json::json!({ "content": doctor_policy::read_lines(&text, line, limit) }))
+    let text = std::fs::File::open(path)
+        .and_then(|file| {
+            let reader = std::io::BufReader::new(file);
+            doctor_policy::read_lines_from(reader, line, limit, doctor_policy::MAX_AGENT_READ)
+        })
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(serde_json::json!({ "content": text }))
 }
 
 /// OpenCode, under any of its registry ids (`opencode`, `opencode-v2`): the
@@ -5903,6 +5941,13 @@ mod tests {
     const PLAIN: Mods = Mods { logo: false, alt: false, ctrl: false, shift: false };
     const SHIFT: Mods = Mods { logo: false, alt: false, ctrl: false, shift: true };
     const CTRL: Mods = Mods { logo: false, alt: false, ctrl: true, shift: false };
+
+    #[test]
+    fn a_file_that_cannot_be_read_names_its_path() {
+        let path = std::env::temp_dir().join(format!("tileception-no-such-file-{}", std::process::id()));
+        let error = read_for_agent(&path, None, None).unwrap_err();
+        assert!(error.starts_with(&format!("{}: No such file", path.display())), "{error}");
+    }
 
     #[test]
     fn keys_move_between_and_press_a_questions_answers() {

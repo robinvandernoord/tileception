@@ -463,6 +463,7 @@ pub struct Launcher {
     selecting: bool,
     clipboard: Option<smithay::reexports::calloop::channel::Sender<(Paste, Clip)>>,
     finished: Option<smithay::reexports::calloop::channel::Sender<(u64, String, RunOutput)>>,
+    images: Option<smithay::reexports::calloop::channel::Sender<ImageRead>>,
     epoch: u64,
     selected: usize,
     first: usize,
@@ -513,6 +514,7 @@ impl Default for Launcher {
             selecting: false,
             clipboard: None,
             finished: None,
+            images: None,
             epoch: 0,
             selected: 0,
             first: 0,
@@ -593,18 +595,39 @@ impl Tileception {
     }
 
     /// Puts a PNG file on the clipboard, owned by the compositor, so copying a
-    /// screenshot needs no helper window.
-    pub fn copy_image(&mut self, path: &std::path::Path) -> Result<(), String> {
-        use std::io::Read;
-        let mut png = Vec::new();
-        std::fs::File::open(path)
-            .and_then(|file| file.take(MAX_IMAGE + 1).read_to_end(&mut png))
-            .map_err(|err| format!("{}: {err}", path.display()))?;
-        if png.len() as u64 > MAX_IMAGE || !png.starts_with(b"\x89PNG") {
-            return Err(format!("{} is not a PNG of at most 64 MB", path.display()));
+    /// screenshot needs no helper window. Another thread reads the file, and
+    /// `tileception msg` is answered once it is on the clipboard.
+    pub fn copy_image(&mut self, path: std::path::PathBuf) -> Result<(), String> {
+        let sender = self.launcher.images.clone().ok_or("the clipboard is not ready")?;
+        // A key binding or a launcher row has nobody waiting for an answer.
+        let request = self.ipc.is_serving().then(|| self.ipc.next_request());
+        std::thread::Builder::new()
+            .name("copy image".into())
+            .spawn(move || {
+                let _ = sender.send((request, read_png(&path)));
+            })
+            .map_err(|error| format!("could not start reading: {error}"))?;
+        if let Some(request) = request {
+            self.defer_reply_for(request, IMAGE_WAIT, "reading the image took too long");
         }
-        self.copy_png(png.into());
         Ok(())
+    }
+
+    /// The file [`Tileception::copy_image`] asked for has been read.
+    fn image_read(&mut self, request: Option<u64>, png: Result<std::sync::Arc<[u8]>, String>) {
+        // A command that gave up was told the image is not on the clipboard.
+        if request.is_some_and(|request| !self.reply_awaited(request)) {
+            return;
+        }
+        let reply = png.map(|png| {
+            self.copy_png(png);
+            String::new()
+        });
+        match (request, reply) {
+            (Some(request), reply) => self.reply_later(request, reply),
+            (None, Err(error)) => tracing::warn!("{error}"),
+            (None, Ok(_)) => {}
+        }
     }
 
     /// Puts PNG data on the clipboard, owned by the compositor, for Wayland and X11.
@@ -684,6 +707,15 @@ impl Tileception {
                 }
             })
             .expect("command output event source");
+        let (sender, receiver) = channel::channel::<ImageRead>();
+        self.launcher.images = Some(sender);
+        self.loop_handle
+            .insert_source(receiver, |event, _, state| {
+                if let channel::Event::Msg((request, png)) = event {
+                    state.image_read(request, png);
+                }
+            })
+            .expect("copied image event source");
     }
 
     /// Plugins came, went or changed their prefixes.
@@ -3311,6 +3343,25 @@ fn subtitle(app: &tileception_apps::App) -> Option<&str> {
 
 /// The largest image `copy-image` takes.
 const MAX_IMAGE: u64 = 64 * 1024 * 1024;
+/// How long `copy-image` waits for the file to be read.
+const IMAGE_WAIT: Duration = Duration::from_secs(30);
+
+/// An image read for `copy-image`, and the number of the command to answer.
+type ImageRead = (Option<u64>, Result<std::sync::Arc<[u8]>, String>);
+
+/// A PNG file of at most [`MAX_IMAGE`], as it is.
+fn read_png(path: &std::path::Path) -> Result<std::sync::Arc<[u8]>, String> {
+    use std::io::Read;
+    let mut png = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_IMAGE + 1).read_to_end(&mut png))
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    if png.len() as u64 > MAX_IMAGE || !png.starts_with(b"\x89PNG") {
+        return Err(format!("{} is not a PNG of at most 64 MB", path.display()));
+    }
+    Ok(png.into())
+}
+
 /// Fifteen cells of the dashboard's grid, so the items around the welcome
 /// screen's panel line up with its sides.
 pub(crate) const PANEL_W: f64 = 648.0;
@@ -3435,7 +3486,7 @@ fn plugin_action_glyph(kind: &crate::plugins::ActionKind) -> &'static str {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
-    use super::{Clip, RunStatus, capture, clean_output, combo_label, completion, quality, question_in};
+    use super::{Clip, RunStatus, capture, clean_output, combo_label, completion, quality, question_in, read_png};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -3513,5 +3564,19 @@ mod tests {
     #[test]
     fn output_is_plain_text() {
         assert_eq!(clean_output("\u{1b}[1;31mred\u{1b}[0m\r\n\tx"), "red\n    x");
+    }
+
+    #[test]
+    fn reads_only_png_files() {
+        let path = std::env::temp_dir().join(format!("tileception-read-png-{}", std::process::id()));
+        assert!(read_png(&path).unwrap_err().contains("No such file"));
+        std::fs::write(&path, b"GIF89a").unwrap();
+        assert!(read_png(&path).unwrap_err().ends_with("is not a PNG of at most 64 MB"));
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        assert_eq!(&read_png(&path).unwrap()[..], b"\x89PNG\r\n\x1a\nrest");
+        // One byte too many, without writing them.
+        std::fs::File::options().write(true).open(&path).unwrap().set_len(super::MAX_IMAGE + 1).unwrap();
+        assert!(read_png(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 }

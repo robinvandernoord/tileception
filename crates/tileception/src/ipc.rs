@@ -49,6 +49,9 @@ pub struct Waiting {
     deferred: Option<(u64, Duration, &'static str)>,
     /// Connections waiting, by request number.
     streams: HashMap<u64, UnixStream>,
+    /// Set while handling a command from the socket, which can be answered
+    /// later, rather than one from a key binding.
+    serving: bool,
     /// The last number given by [`Waiting::next_request`].
     requests: u64,
 }
@@ -59,6 +62,12 @@ impl Waiting {
     pub(crate) fn next_request(&mut self) -> u64 {
         self.requests += 1;
         (1 << 62) | self.requests
+    }
+
+    /// Whether the command being handled came from the socket, so that
+    /// somebody waits for its answer.
+    pub(crate) fn is_serving(&self) -> bool {
+        self.serving
     }
 }
 
@@ -112,7 +121,10 @@ fn serve(state: &mut Tileception, stream: UnixStream) -> std::io::Result<()> {
     // Long enough for the screens and windows `pick-source` lists.
     BufReader::new(&stream).take(64 * 1024).read_line(&mut line)?;
     state.ipc.deferred = None;
-    let reply = match handle(state, line.trim()) {
+    state.ipc.serving = true;
+    let handled = handle(state, line.trim());
+    state.ipc.serving = false;
+    let reply = match handled {
         Ok(text) => text,
         Err(err) => format!("error: {err}\n"),
     };
