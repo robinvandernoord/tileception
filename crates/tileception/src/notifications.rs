@@ -1595,7 +1595,8 @@ fn is_file(name: &str) -> bool {
     name.starts_with('/') || name.starts_with("file://")
 }
 
-/// Pixel data or an image file, scaled to fit a card and premultiplied.
+/// Pixel data or an image file, scaled to fit a card and premultiplied. Pixel
+/// data from D-Bus arrives at most twice the card's size; files can be any size.
 fn load_preview(notification: &Notification) -> Option<Preview> {
     let image = match &notification.image {
         Some(Image::Rgba { width, height, data }) => image::RgbaImage::from_raw(*width, *height, data.to_vec())?,

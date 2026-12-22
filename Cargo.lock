@@ -4360,6 +4360,7 @@ name = "tileception-notify"
 version = "0.1.0"
 dependencies = [
  "ammonia",
+ "image",
  "serde",
  "zbus",
 ]
