@@ -346,6 +346,9 @@ impl Interface {
         hints: HashMap<String, OwnedValue>,
         expire_timeout: i32,
     ) -> u32 {
+        // Scaling a large picture takes milliseconds, and the compositor waits
+        // for this lock while it draws the bar.
+        let image = parse_image(&hints);
         let mut state = self.0.lock().expect("notification state mutex must not be poisoned");
         let replaced = replaces_id != 0 && state.active.contains_key(&replaces_id);
         // The id asked for is kept, also when nothing with it is shown now,
@@ -383,7 +386,7 @@ impl Interface {
             default_action: action_pairs.iter().any(|(key, _)| key == "default"),
             actions: action_pairs.into_iter().filter(|(key, _)| key != "default").collect(),
             urgency,
-            image: parse_image(&hints),
+            image,
             desktop_entry: string_hint(&hints, "desktop-entry"),
             category: string_hint(&hints, "category"),
             resident: bool_hint(&hints, "resident"),
