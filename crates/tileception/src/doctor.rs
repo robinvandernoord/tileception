@@ -32,6 +32,7 @@ use crate::{
     doctor_policy::{self, DiffLine, Mode, Scope, Sign},
     launcher::Paste,
     markdown::{self, Kind, Piece, Span},
+    read_slots::ReadSlots,
     render::OutputElement,
     settings::client::{self, Client},
     shapes::Shape,
@@ -69,6 +70,8 @@ const DIFF_LINES: usize = 24;
 const DIFF_LINE_H: f64 = 17.0;
 /// Pictures waiting to go with the next message, at most.
 const MAX_ATTACHMENTS: usize = 6;
+/// Files read for the agent at a time, at most, stalled ones included.
+const MAX_AGENT_READS: usize = 16;
 /// A waiting or sent picture's square thumbnail.
 const THUMB: i32 = 56;
 /// Pictures in answers are scaled to fit this high.
@@ -542,6 +545,8 @@ pub struct Doctor {
     /// Pictures in answers, by address.
     pictures: std::collections::HashMap<String, Picture>,
     loads: Option<(channel::Sender<Loaded>, RegistrationToken)>,
+    /// Kept over sessions, as a stalled read outlives its own.
+    read_slots: ReadSlots,
     /// The code last copied from an answer, and when.
     copied: Option<(String, Instant)>,
     /// Text selected in the conversation with the pointer.
@@ -650,6 +655,7 @@ impl Default for Doctor {
             stopping: None,
             pictures: Default::default(),
             loads: None,
+            read_slots: ReadSlots::new(MAX_AGENT_READS),
             copied: None,
             selected: None,
             focus: None,
@@ -2119,10 +2125,19 @@ impl Tileception {
             self.doctor_reply(request_id, Err(format!("{}: could not start reading", path.display())));
             return;
         };
+        let slot = match self.doctor.read_slots.take() {
+            Ok(slot) => slot,
+            Err(error) => {
+                self.doctor_reply(request_id, Err(format!("{}: {error}", path.display())));
+                return;
+            }
+        };
         let generation = self.doctor.session_generation;
         let answered = request_id.clone();
         let started = std::thread::Builder::new().name("doctor read".into()).spawn(move || {
             let result = read_for_agent(&path, line, limit);
+            // Free before the answer, so the agent can go on at once.
+            drop(slot);
             let _ = sender.send(Loaded::Read { generation, request_id: answered, result });
         });
         if let Err(error) = started {

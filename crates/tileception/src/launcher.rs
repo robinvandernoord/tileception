@@ -36,6 +36,7 @@ use crate::{
     Tileception,
     answers::{self, Answer, Look, Place},
     power::PowerAction,
+    read_slots::ReadSlots,
     render::OutputElement,
     shapes::Shape,
     theme::Colour,
@@ -464,6 +465,7 @@ pub struct Launcher {
     clipboard: Option<smithay::reexports::calloop::channel::Sender<(Paste, Clip)>>,
     finished: Option<smithay::reexports::calloop::channel::Sender<(u64, String, RunOutput)>>,
     images: Option<smithay::reexports::calloop::channel::Sender<ImageRead>>,
+    image_slots: ReadSlots,
     epoch: u64,
     selected: usize,
     first: usize,
@@ -515,6 +517,7 @@ impl Default for Launcher {
             clipboard: None,
             finished: None,
             images: None,
+            image_slots: ReadSlots::new(MAX_IMAGE_READS),
             epoch: 0,
             selected: 0,
             first: 0,
@@ -596,15 +599,21 @@ impl Tileception {
 
     /// Puts a PNG file on the clipboard, owned by the compositor, so copying a
     /// screenshot needs no helper window. Another thread reads the file, and
-    /// `tileception msg` is answered once it is on the clipboard.
+    /// `tileception msg` is answered once it is on the clipboard. Something
+    /// copied after this but there before it stays.
     pub fn copy_image(&mut self, path: std::path::PathBuf) -> Result<(), String> {
         let sender = self.launcher.images.clone().ok_or("the clipboard is not ready")?;
+        let slot = self.launcher.image_slots.take()?;
+        let copy = self.clipboard.copies.begin();
         // A key binding or a launcher row has nobody waiting for an answer.
         let request = self.ipc.is_serving().then(|| self.ipc.next_request());
         std::thread::Builder::new()
             .name("copy image".into())
             .spawn(move || {
-                let _ = sender.send((request, read_png(&path)));
+                let png = read_png(&path);
+                // Free before the answer, so whoever waited for it can go on.
+                drop(slot);
+                let _ = sender.send(ImageRead { request, copy, png });
             })
             .map_err(|error| format!("could not start reading: {error}"))?;
         if let Some(request) = request {
@@ -614,14 +623,17 @@ impl Tileception {
     }
 
     /// The file [`Tileception::copy_image`] asked for has been read.
-    fn image_read(&mut self, request: Option<u64>, png: Result<std::sync::Arc<[u8]>, String>) {
+    fn image_read(&mut self, ImageRead { request, copy, png }: ImageRead) {
         // A command that gave up was told the image is not on the clipboard.
         if request.is_some_and(|request| !self.reply_awaited(request)) {
             return;
         }
-        let reply = png.map(|png| {
-            self.copy_png(png);
-            String::new()
+        let reply = png.and_then(|png| {
+            if self.clipboard.copies.superseded(copy) {
+                return Err("the image was not copied: something else was copied while it was read".into());
+            }
+            self.offer_clipboard_as(copy, vec!["image/png".to_string()], Clip::Png(png));
+            Ok(String::new())
         });
         match (request, reply) {
             (Some(request), reply) => self.reply_later(request, reply),
@@ -711,8 +723,8 @@ impl Tileception {
         self.launcher.images = Some(sender);
         self.loop_handle
             .insert_source(receiver, |event, _, state| {
-                if let channel::Event::Msg((request, png)) = event {
-                    state.image_read(request, png);
+                if let channel::Event::Msg(read) = event {
+                    state.image_read(read);
                 }
             })
             .expect("copied image event source");
@@ -3346,8 +3358,17 @@ const MAX_IMAGE: u64 = 64 * 1024 * 1024;
 /// How long `copy-image` waits for the file to be read.
 const IMAGE_WAIT: Duration = Duration::from_secs(30);
 
-/// An image read for `copy-image`, and the number of the command to answer.
-type ImageRead = (Option<u64>, Result<std::sync::Arc<[u8]>, String>);
+/// The most images `copy-image` reads at a time, stalled ones included.
+const MAX_IMAGE_READS: usize = 4;
+
+/// An image read for `copy-image`.
+struct ImageRead {
+    /// The command to answer, if one waits.
+    request: Option<u64>,
+    /// Its place among the copies.
+    copy: u64,
+    png: Result<std::sync::Arc<[u8]>, String>,
+}
 
 /// A PNG file of at most [`MAX_IMAGE`], as it is.
 fn read_png(path: &std::path::Path) -> Result<std::sync::Arc<[u8]>, String> {

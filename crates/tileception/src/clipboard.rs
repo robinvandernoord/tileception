@@ -72,9 +72,38 @@ pub struct Clipboard {
     loans: u64,
     /// Told the loan whose picture was pasted in full.
     pasted: Option<channel::Sender<u64>>,
+    /// Which copy is on the clipboard, for those that take time to get there.
+    pub(crate) copies: Copies,
     /// Every type Tileception's own clipboard contents are offered as; what
     /// handoff records leaves a sensitive copy's types out.
     offered: Vec<String>,
+}
+
+/// The order copies were asked for in, so one that takes time, such as a
+/// picture read from a file, does not replace a newer one.
+#[derive(Default)]
+pub(crate) struct Copies {
+    asked: u64,
+    /// The copy on the clipboard now, or last on it when it was cleared.
+    shown: u64,
+}
+
+impl Copies {
+    /// A copy that reaches the clipboard later begins: its number.
+    pub(crate) fn begin(&mut self) -> u64 {
+        self.asked += 1;
+        self.asked
+    }
+
+    /// Something was copied at once.
+    fn copied(&mut self) {
+        self.shown = self.begin();
+    }
+
+    /// Whether something asked for after `copy` is on the clipboard already.
+    pub(crate) fn superseded(&self, copy: u64) -> bool {
+        self.shown > copy
+    }
 }
 
 enum Loan {
@@ -329,7 +358,8 @@ impl Tileception {
         else {
             return;
         };
-        self.offer_clipboard(mime_types, clip);
+        // An older copy again, not a new one.
+        self.offer_clipboard_as(self.clipboard.copies.shown, mime_types, clip);
         tracing::info!("clipboard: gave back what was copied before the picture");
     }
 
@@ -349,6 +379,13 @@ impl Tileception {
         {
             tracing::warn!("could not offer the clipboard to X11: {error:?}");
         }
+    }
+
+    /// Like [`Tileception::offer_clipboard`], for the copy that began as
+    /// `copy`: one that began later may still replace it.
+    pub(crate) fn offer_clipboard_as(&mut self, copy: u64, mime_types: Vec<String>, clip: Clip) {
+        self.offer_clipboard(mime_types, clip);
+        self.clipboard.copies.shown = copy;
     }
 
     /// Serves `clip`, which Tileception owns, to a program pasting it as
@@ -380,10 +417,14 @@ impl Tileception {
         self.give_clipboard_back_after(loan, AFTER_PASTE);
     }
 
-    /// Something was copied, here or on another machine: the newer copy
-    /// wins over a lent clipboard. Persistence's helper leaves a lent
-    /// picture alone, so it is never what copied.
-    pub(crate) fn clipboard_replaced(&mut self) {
+    /// Something was copied, here or on another machine, or the clipboard
+    /// was `cleared`: the newer copy wins over a lent clipboard. Persistence's
+    /// helper leaves a lent picture alone, so it is never what copied.
+    pub(crate) fn clipboard_replaced(&mut self, cleared: bool) {
+        // A program that quits takes its copy along, which is no newer copy.
+        if !cleared {
+            self.clipboard.copies.copied();
+        }
         if self.clipboard.lent.take().is_some() {
             tracing::info!("clipboard: copied again, so the earlier contents stay replaced");
         }
@@ -395,6 +436,24 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn a_slow_copy_gives_way_only_to_a_newer_one() {
+        let mut copies = Copies::default();
+        copies.copied();
+        let first = copies.begin();
+        let second = copies.begin();
+        assert!(!copies.superseded(first));
+        // The first arrives in time, which leaves the second its turn.
+        copies.shown = first;
+        assert!(!copies.superseded(second));
+        // Were the second there already, the first would be too late.
+        copies.shown = second;
+        assert!(copies.superseded(first));
+        let third = copies.begin();
+        copies.copied();
+        assert!(copies.superseded(third));
+    }
 
     #[test]
     fn a_sensitive_copy_is_given_back_as_one() {

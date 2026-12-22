@@ -202,7 +202,7 @@ impl Tileception {
     /// Something here copied or cleared a selection.
     pub fn selection_offered(&mut self, selection: SelectionTarget, mime_types: Option<Vec<String>>) {
         if selection == SelectionTarget::Clipboard {
-            self.clipboard_replaced();
+            self.clipboard_replaced(mime_types.is_none());
         }
         let clipboard = &mut self.handoff.clipboard;
         clipboard.version += 1;
@@ -254,7 +254,7 @@ impl Tileception {
             SelectionTarget::Clipboard => {
                 set_data_device_selection(&self.display_handle, &self.seat, mime_types.clone(), clip);
                 // Copied there: the clipboard is no longer lent.
-                self.clipboard_replaced();
+                self.clipboard_replaced(false);
             }
             SelectionTarget::Primary => {
                 set_primary_selection(&self.display_handle, &self.seat, mime_types.clone(), clip)
