@@ -475,9 +475,10 @@ field and writing your own. Only install plugins you trust, as with autostart
 commands.
 
 Plugin pages appear after Tileception's pages in the Settings sidebar.
-Use the buttons on the plugin's page to send changes to the plugin.
-The plugin stores them outside `config.toml`. Apply and Discard affect
-only Tileception's settings.
+Click **Apply changes** to send your edits to the plugin. The plugin stores
+them outside `config.toml`. Click **Discard** to drop unapplied edits to
+plugin pages and Tileception's settings. Other buttons on a plugin's page,
+such as Test, run their actions immediately.
 
 ### System tray
 
