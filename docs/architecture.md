@@ -209,7 +209,7 @@ each method has its own way of asking what is installed and of installing:
 | --------------------- | ----------------------------------------------------------- | ------------------------------------------------- |
 | `apt.toml`            | `packages`, and `[[repositories]]` with URL, suite and key  | `apt-mark showmanual`; a `sources.list.d` file, written after its index was fetched |
 | `snap.toml`           | `packages`, by name or `{ name, classic, channel }`         | `snap list`, without bases and content snaps      |
-| `flatpak.toml`        | `apps`, by ID or `{ app, remote, branch }`, `remotes` (Flathub is added when needed), `user` | `flatpak list --app` in the declared branch, `flatpak remotes`, both only for the installation `user` picks |
+| `flatpak.toml`        | `apps`, by ID or `{ app, remote, branch }`, `remotes` (Flathub is added when needed), `user` | `flatpak list --app` from the declared remote and in the declared branch, `flatpak remotes`, both only for the installation `user` picks |
 | `appimage.toml`       | `[[apps]]` with URL, SHA-256 and path                       | the file exists at that path                      |
 | `tools.toml`          | `uv`, `cargo` (binstall), `npm`, `bun`, `go`                | each tool's own list; `go`'s bin folder           |
 | `recipes/<name>.toml` | ordered steps: deb, archive, copy, link, run                | every step is done and its `check` paths exist    |
@@ -236,7 +236,10 @@ every action and does not stop at the first failure. What failed is still
 missing in the next drift: something only counts as installed once its last
 step succeeded, which is why a recipe's `run` step must name what it
 `creates`. A recipe runs the steps that are not done, or all of them when a
-`check` path is missing that none of those makes. The first package in a plan
+`check` path is missing that none of those makes; a deb is then reinstalled,
+because apt does not unpack a version it already has. A Flatpak app that came
+from another remote than the declared one is reinstalled from that one, and
+keeps its data. The first package in a plan
 refreshes every apt index before it installs, since a fresh image has none;
 a refresh that fails does not stop the install. Root commands run
 through `sudo -n` unless the caller is root.

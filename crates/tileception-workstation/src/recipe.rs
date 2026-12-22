@@ -126,7 +126,10 @@ impl Step {
                     // Its dependencies come from the indexes, which a fresh image
                     // does not have.
                     "apt-get update || true; ",
-                    "apt-get install -y \"$file\""
+                    // Without `--reinstall` apt leaves a package it already has
+                    // alone, also when its files are gone. It is for a step that
+                    // runs again; a new package installs as usual.
+                    "apt-get install -y --reinstall \"$file\""
                 ),
                 &[deb, &sha(sha256)],
                 true,
@@ -373,6 +376,88 @@ into = "~/bin/wrapper"
         assert_eq!(round(), (1, true));
         assert_eq!(round(), (0, true));
         assert!(home.join("opt/t3/t3").exists() && home.join(".local/bin/t3-here").exists());
+    }
+
+    /// Runs commands for real, with stand-ins for dpkg and apt from `bin`.
+    struct Sandbox {
+        root: PathBuf,
+    }
+
+    impl crate::Runner for Sandbox {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+            let path = std::env::var("PATH").unwrap_or_default();
+            let output = std::process::Command::new(program)
+                .args(args)
+                .env("PATH", format!("{}:{path}", self.root.join("bin").display()))
+                .env("SANDBOX", &self.root)
+                .output()
+                .map_err(|error| error.to_string())?;
+            if output.status.success() {
+                Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+            } else {
+                Err(format!("{program}: {}", output.status))
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_missing_from_a_deb_is_repaired_along_with_a_missing_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp");
+        let root = dir.path().to_path_buf();
+        let home = root.join("home");
+        std::fs::create_dir_all(root.join("bin")).expect("folder");
+        for (name, script) in [
+            ("dpkg-query", "#!/bin/sh\n[ -e \"$SANDBOX/registered\" ] && echo 'install ok installed'\n"),
+            // As apt does: a version it already has is not unpacked again
+            // unless it is told to reinstall.
+            (
+                "apt-get",
+                r#"#!/bin/sh
+[ "$1" = install ] || exit 0
+case " $* " in
+  *" --reinstall "*) ;;
+  *) [ -e "$SANDBOX/registered" ] && exit 0 ;;
+esac
+mkdir -p "$SANDBOX/home/opt" && touch "$SANDBOX/home/opt/app" "$SANDBOX/registered"
+"#,
+            ),
+        ] {
+            let path = root.join("bin").join(name);
+            std::fs::write(&path, script).expect("written");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
+        }
+        std::fs::write(root.join("app.deb"), "x").expect("written");
+        std::fs::write(root.join("wrapper"), "x").expect("written");
+        let mut recipe: Recipe = toml::from_str(
+            &r#"check = ["~/opt/app"]
+[[steps]]
+deb = "file://ROOT/app.deb"
+package = "app"
+[[steps]]
+copy = "wrapper"
+into = "~/bin/wrapper"
+"#
+            .replace("ROOT", &root.to_string_lossy()),
+        )
+        .expect("parses");
+        recipe.name = "app".into();
+        recipe.dir = root.clone();
+        let runner = Sandbox { root: root.clone() };
+        let context = Context { runner: &runner, root: "/".into(), home: home.clone(), suite: "noble".into() };
+        let software = crate::Software { recipes: vec![recipe], ..Default::default() };
+        let round = || {
+            let missing = crate::drift(&software, &context).missing;
+            let report = crate::apply(&runner, &crate::plan(&software, &missing, &context), true);
+            (missing.len(), report.succeeded())
+        };
+        assert_eq!(round(), (1, true));
+        assert_eq!(round(), (0, true));
+        std::fs::remove_file(home.join("opt/app")).expect("removed");
+        std::fs::remove_file(home.join("bin/wrapper")).expect("removed");
+        assert_eq!(round(), (1, true));
+        assert!(home.join("opt/app").exists() && home.join("bin/wrapper").exists());
+        assert_eq!(round(), (0, true));
     }
 
     #[test]

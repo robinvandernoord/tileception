@@ -59,16 +59,18 @@ pub fn entry(app: &str, declared: &store::Flatpak, context: &Context) -> Result<
     Ok(table.into())
 }
 
-/// The installed apps in `flatpak list`'s application and branch columns.
-/// One that is there only in another branch than the store declares does not
-/// count.
+/// The installed apps in `flatpak list`'s application, origin and branch
+/// columns. One that is there only from another remote or in another branch
+/// than the store declares does not count.
 fn installed_apps(list: &str, declared: &store::Flatpak) -> BTreeSet<String> {
     list.lines()
         .filter_map(|line| {
             let mut words = line.split_whitespace();
-            let (app, branch) = (words.next()?, words.next());
-            let wanted = declared.apps.iter().find(|entry| entry.app_id() == app).and_then(|entry| entry.branch());
-            (wanted.is_none() || wanted == branch).then(|| app.to_string())
+            let (app, origin, branch) = (words.next()?, words.next(), words.next());
+            let matches = declared.apps.iter().find(|entry| entry.app_id() == app).is_none_or(|entry| {
+                origin == Some(entry.remote()) && entry.branch().is_none_or(|wanted| branch == Some(wanted))
+            });
+            matches.then(|| app.to_string())
         })
         .collect()
 }
@@ -83,7 +85,10 @@ impl Method for Flatpak {
         let run = |args: &[&str]| context.runner.run("flatpak", args);
         Ok(match kind {
             Kind::FlatpakRemote => super::first_words(&run(&["remotes", scope, "--columns=name"])?, 0),
-            _ => installed_apps(&run(&["list", "--app", scope, "--columns=application,branch"])?, &software.flatpak),
+            _ => installed_apps(
+                &run(&["list", "--app", scope, "--columns=application,origin,branch"])?,
+                &software.flatpak,
+            ),
         })
     }
 
@@ -113,7 +118,12 @@ impl Method for Flatpak {
                 };
                 vec![Command {
                     root: !user,
-                    ..Command::user("flatpak", &["install", "-y", "--noninteractive", scope, remote, &app])
+                    // Without `--reinstall` Flatpak refuses an app that is
+                    // there from another remote. The app's data stays.
+                    ..Command::user(
+                        "flatpak",
+                        &["install", "-y", "--noninteractive", "--reinstall", scope, remote, &app],
+                    )
                 }]
             }
         };
@@ -129,7 +139,10 @@ mod tests {
     #[test]
     fn apps_and_remotes_are_listed_by_their_columns() {
         let runner = Captured::default()
-            .with("flatpak list --app --system --columns=application,branch", "org.gimp.GIMP\tstable\norg.x.Y\tbeta\n")
+            .with(
+                "flatpak list --app --system --columns=application,origin,branch",
+                "org.gimp.GIMP\tflathub\tstable\norg.x.Y\tother\tbeta\n",
+            )
             .with("flatpak remotes --system --columns=name", "flathub\n");
         let root = tempfile::tempdir().expect("temp");
         let context = context(&runner, root.path());
@@ -144,8 +157,11 @@ mod tests {
         // Flathub and GIMP are there for the user only, KeePassXC only
         // system-wide.
         let runner = Captured::default()
-            .with("flatpak list --app --user --columns=application,branch", "org.gimp.GIMP\tstable\n")
-            .with("flatpak list --app --system --columns=application,branch", "org.keepassxc.KeePassXC\tstable\n")
+            .with("flatpak list --app --user --columns=application,origin,branch", "org.gimp.GIMP\tflathub\tstable\n")
+            .with(
+                "flatpak list --app --system --columns=application,origin,branch",
+                "org.keepassxc.KeePassXC\tflathub\tstable\n",
+            )
             .with("flatpak remotes --user --columns=name", "flathub\n")
             .with("flatpak remotes --system --columns=name", "");
         let root = tempfile::tempdir().expect("temp");
@@ -180,18 +196,21 @@ apps = ["org.gimp.GIMP"]"#,
             "flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo"
         );
         let app = Flatpak.install(&Item::new(Kind::Flatpak, "org.gimp.GIMP"), &software, &context);
-        assert_eq!(app.commands[0].line(), "flatpak install -y --noninteractive --user flathub org.gimp.GIMP//stable");
+        assert_eq!(
+            app.commands[0].line(),
+            "flatpak install -y --noninteractive --reinstall --user flathub org.gimp.GIMP//stable"
+        );
     }
 
     #[test]
-    fn another_branch_does_not_count() {
+    fn another_branch_or_remote_does_not_count() {
         let missing = |entry: &str, installed: &str| {
             let software = Software {
                 flatpak: toml::from_str(&format!("apps = [{entry}]")).expect("parses"),
                 ..Software::default()
             };
             let runner = Captured::default()
-                .with("flatpak list --app --system --columns=application,branch", installed)
+                .with("flatpak list --app --system --columns=application,origin,branch", installed)
                 .with("flatpak remotes --system --columns=name", "flathub\nother\n");
             let root = tempfile::tempdir().expect("temp");
             let drift = crate::drift(&software, &context(&runner, root.path()));
@@ -199,11 +218,18 @@ apps = ["org.gimp.GIMP"]"#,
             !drift.missing.is_empty()
         };
         let beta = r#"{ app = "org.x.Y", remote = "other", branch = "beta" }"#;
-        assert!(missing(beta, "org.x.Y\tstable\n"));
-        assert!(!missing(beta, "org.x.Y\tstable\norg.x.Y\tbeta\n"));
+        assert!(missing(beta, "org.x.Y\tother\tstable\n"));
+        assert!(!missing(beta, "org.x.Y\tother\tstable\norg.x.Y\tother\tbeta\n"));
+        // Both remotes offer the app in the same branch.
+        assert!(missing(beta, "org.x.Y\tflathub\tbeta\n"));
+        assert!(missing(r#""org.x.Y""#, "org.x.Y\tother\tstable\n"));
+        assert!(!missing(r#""org.x.Y""#, "org.x.Y\tflathub\tstable\n"));
+        // The declared remote and branch, but not of one installed app.
+        assert!(missing(beta, "org.x.Y\tother\tstable\norg.x.Y\tflathub\tbeta\n"));
         // From Flathub it is the stable branch, from elsewhere any.
-        assert!(missing(r#""org.x.Y""#, "org.x.Y\tbeta\n"));
-        assert!(!missing(r#"{ app = "org.x.Y", remote = "other" }"#, "org.x.Y\tbeta\n"));
+        assert!(missing(r#""org.x.Y""#, "org.x.Y\tflathub\tbeta\n"));
+        assert!(!missing(r#"{ app = "org.x.Y", remote = "other" }"#, "org.x.Y\tother\tbeta\n"));
+        assert!(missing(r#"{ app = "org.x.Y", remote = "other" }"#, "org.x.Y\tflathub\tbeta\n"));
     }
 
     #[test]

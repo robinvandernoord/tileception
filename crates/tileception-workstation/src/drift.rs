@@ -194,7 +194,7 @@ mod tests {
         Captured::default()
             .with("apt-mark showmanual", "git\nripgrep\nhtop\n")
             .with("snap list", "Name Version Rev Tracking Publisher Notes\nfirefox 1 1 latest/stable mozilla -\nspotify 1 1 latest/stable spotify -\n")
-            .with("flatpak list --app --system --columns=application,branch", "org.gimp.GIMP\tstable\n")
+            .with("flatpak list --app --system --columns=application,origin,branch", "org.gimp.GIMP\tflathub\tstable\n")
             .with("flatpak remotes --system --columns=name", "flathub\n")
             .with("uv tool list", "ruff v0.4.1\n- ruff\n")
             .failing("cargo install --list", "cargo: not found")
@@ -302,7 +302,7 @@ mod tests {
             lines,
             [
                 "sudo snap install code --classic",
-                "sudo flatpak install -y --noninteractive --system other org.x.Y//beta",
+                "sudo flatpak install -y --noninteractive --reinstall --system other org.x.Y//beta",
             ]
         );
     }
@@ -381,7 +381,7 @@ mod tests {
         let docker = lines.iter().position(|line| line.ends_with("sh docker-ce")).expect("docker");
         assert!(update < docker, "{lines:#?}");
         assert!(lines.contains(
-            &"sudo flatpak install -y --noninteractive --system flathub org.keepassxc.KeePassXC//stable".to_string()
+            &"sudo flatpak install -y --noninteractive --reinstall --system flathub org.keepassxc.KeePassXC//stable".to_string()
         ));
         assert!(lines.contains(&"cargo binstall --no-confirm cargo-plane".to_string()));
         assert!(lines.contains(&"go install golang.org/x/tools/gopls@latest".to_string()));
