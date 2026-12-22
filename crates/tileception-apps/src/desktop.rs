@@ -228,11 +228,11 @@ pub(crate) fn exec_line_with_context(
     // command (`sh -c '%U'`, `bash -c -- 'app %U'`).
     let mut at_end = false;
     for arg in args {
-        if arg == "%i" {
-            if let Some((_, _, Some(icon))) = context {
-                cleaned.extend(["--icon".to_owned(), icon.to_owned()]);
-                continue;
-            }
+        if arg == "%i"
+            && let Some((_, _, Some(icon))) = context
+        {
+            cleaned.extend(["--icon".to_owned(), icon.to_owned()]);
+            continue;
         }
         let mut output = String::new();
         let mut chars = arg.chars();

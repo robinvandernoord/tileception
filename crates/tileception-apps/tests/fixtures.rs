@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
-use tileception_apps::{action_command_line, command_line, command_line_with, AppIndex, IconLookup, Usage};
+use tileception_apps::{AppIndex, IconLookup, Usage, action_command_line, command_line, command_line_with};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -197,8 +197,14 @@ fn extra_arguments_go_where_files_would() {
     let fixture = Fixture::new();
     let entries = [
         ("native", "spotify %U"),
-        ("snap", "env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/spotify_spotify.desktop /snap/bin/spotify %U"),
-        ("flatpak", "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=spotify --file-forwarding com.spotify.Client @@u %U @@"),
+        (
+            "snap",
+            "env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/spotify_spotify.desktop /snap/bin/spotify %U",
+        ),
+        (
+            "flatpak",
+            "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=spotify --file-forwarding com.spotify.Client @@u %U @@",
+        ),
         ("plain", "spotify --minimized"),
         ("chosen", "spotify --ozone-platform=x11 %U"),
         ("bare", "spotify --ozone-platform x11"),

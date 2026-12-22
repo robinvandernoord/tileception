@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use tileception_notify::{CloseReason, Config, Event, Image, Notification, NotifyService, Request, Urgency};
-use zbus::blocking::{connection::Builder, Connection, Proxy};
+use zbus::blocking::{Connection, Proxy, connection::Builder};
 use zbus::zvariant::{OwnedValue, Value};
 
 const NAME: &str = "org.freedesktop.Notifications";
@@ -404,7 +404,14 @@ fn markup_is_restricted_and_safe() {
     let (_service, events) = bus.start(persistent());
     let connection = bus.connect();
     let proxy = proxy(&connection);
-    notify(&proxy, 0, "<b class='bad'>bold</b><i>italic</i><u>underline</u><a href='https://example.org' onclick='bad()'>link</a><img src='file:///tmp/icon.png' alt='icon' onerror='bad()'><script>alert(1)</script><span>plain</span><a href='javascript:bad()'>unsafe</a>", &[], HashMap::new(), 0);
+    notify(
+        &proxy,
+        0,
+        "<b class='bad'>bold</b><i>italic</i><u>underline</u><a href='https://example.org' onclick='bad()'>link</a><img src='file:///tmp/icon.png' alt='icon' onerror='bad()'><script>alert(1)</script><span>plain</span><a href='javascript:bad()'>unsafe</a>",
+        &[],
+        HashMap::new(),
+        0,
+    );
     let body = shown(&events).body;
     assert!(body.contains("<b>bold</b><i>italic</i><u>underline</u>"));
     assert!(body.contains("href=\"https://example.org\""));

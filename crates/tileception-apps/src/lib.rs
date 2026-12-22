@@ -5,8 +5,8 @@ mod defaults;
 mod desktop;
 mod icons;
 
-pub use autostart::{autostart_entries, scan_autostart, AutostartEntry};
-pub use defaults::{set_default, Associations};
+pub use autostart::{AutostartEntry, autostart_entries, scan_autostart};
+pub use defaults::{Associations, set_default};
 pub use icons::IconLookup;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -14,7 +14,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 #[derive(Clone, Debug)]
 pub struct App {
@@ -350,11 +350,7 @@ pub fn command_line_with(app: &App, terminal: &str, extra: &[String]) -> String 
         let quoted = app.args.iter().map(|arg| desktop::shell_quote(arg)).collect::<Vec<_>>();
         quoted[..position].iter().chain(&extra).chain(&quoted[position..]).cloned().collect::<Vec<_>>().join(" ")
     };
-    if app.terminal && !terminal.trim().is_empty() {
-        format!("{} {}", terminal.trim(), exec)
-    } else {
-        exec
-    }
+    if app.terminal && !terminal.trim().is_empty() { format!("{} {}", terminal.trim(), exec) } else { exec }
 }
 
 fn normalize(text: &str) -> String {

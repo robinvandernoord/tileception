@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeSet, env, fs, path::PathBuf};
 
-use crate::{data_dirs, App, AppIndex};
+use crate::{App, AppIndex, data_dirs};
 
 /// The association files, read once for looking up many types.
 pub struct Associations {
@@ -75,11 +75,7 @@ impl AppIndex {
                 |app: &&App| app.mime_types.iter().any(|opened| opened == mime) && !removed.contains(&app.desktop_id);
             let mut found = self.apps.values().filter(opens);
             let first = found.next()?;
-            if first.hidden {
-                found.find(|app| !app.hidden).or(Some(first))
-            } else {
-                Some(first)
-            }
+            if first.hidden { found.find(|app| !app.hidden).or(Some(first)) } else { Some(first) }
         })
     }
 
@@ -134,16 +130,12 @@ fn associations(text: &str, mime: &str) -> Vec<(String, Vec<String>)> {
     for line in text.lines().map(str::trim) {
         if let Some(name) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
             group = name.to_owned();
-        } else if let Some((key, value)) = line.split_once('=') {
-            if key.trim() == mime {
-                let ids = value
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|desktop_id| !desktop_id.is_empty())
-                    .map(String::from)
-                    .collect();
-                found.push((group.clone(), ids));
-            }
+        } else if let Some((key, value)) = line.split_once('=')
+            && key.trim() == mime
+        {
+            let ids =
+                value.split(';').map(str::trim).filter(|desktop_id| !desktop_id.is_empty()).map(String::from).collect();
+            found.push((group.clone(), ids));
         }
     }
     found

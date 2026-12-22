@@ -2,7 +2,7 @@
 
 use std::{collections::HashSet, env, fs, path::PathBuf};
 
-use crate::{command_line, desktop, App};
+use crate::{App, command_line, desktop};
 
 /// An enabled entry, including its working directory and optional startup delay.
 #[derive(Clone, Debug)]

@@ -1,7 +1,7 @@
 [package]
 name = "tileception-apps"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
 license.workspace = true
 description = "Desktop application discovery, launcher search, and icon lookup"
 
