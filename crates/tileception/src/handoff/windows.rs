@@ -32,7 +32,7 @@ use smithay::{
         keyboard::{FilterResult, Keycode},
         pointer::{ButtonEvent, CursorImageStatus, MotionEvent},
     },
-    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Size, Transform},
+    utils::{Buffer, Logical, Point, Rectangle, SERIAL_COUNTER, Size, Transform},
     xwayland::X11Surface,
 };
 use tileception_core::{Placement, Rect, WindowId};
@@ -133,6 +133,8 @@ pub(crate) struct Remote {
     /// What its owner is called, for when it cannot be reached.
     owner: String,
     canvas: Canvas,
+    /// What was painted into `canvas` and is not in `buffer` yet.
+    unshown: Unshown,
     /// Pixels per logical pixel on the owner.
     scale: f64,
     /// Where the window itself and its popups are in the picture.
@@ -172,6 +174,7 @@ impl Remote {
     fn clear(&mut self) {
         self.size_now();
         self.canvas = Canvas::default();
+        self.unshown = Unshown::default();
         self.buffer = None;
         self.popups.clear();
         self.grab = false;
@@ -215,6 +218,90 @@ impl Remote {
                 (rect, *popup)
             })
             .collect()
+    }
+}
+
+/// The parts of a remote window's canvas its render buffer does not have yet,
+/// so that a small change copies and uploads only itself.
+#[derive(Debug, Default)]
+struct Unshown {
+    /// The canvas's size when they were painted.
+    size: (u32, u32),
+    /// The size of the buffer last filled.
+    buffered: (u32, u32),
+    areas: Vec<Area>,
+}
+
+impl Unshown {
+    /// Past this many areas, the whole picture is copied instead: a peer
+    /// could otherwise make the list grow for as long as it likes.
+    const MOST: usize = 1024;
+    /// Past this many, the renderer is told of one box around them all.
+    const MOST_DAMAGE: usize = 16;
+
+    /// Notes what was just painted into `canvas`. To be called even when
+    /// nothing was: a message that is refused may still have resized it.
+    fn add(&mut self, canvas: &Canvas, painted: impl IntoIterator<Item = Area>) {
+        let size = (canvas.width, canvas.height);
+        if size != self.size {
+            // A resized canvas starts empty.
+            self.size = size;
+            self.areas = vec![whole(canvas)];
+        } else if self.areas.first() != Some(&whole(canvas)) {
+            self.areas.extend(painted);
+            if self.areas.len() > Self::MOST {
+                self.areas = vec![whole(canvas)];
+            }
+        }
+    }
+
+    /// Brings `buffer` up to date with `canvas`, in place unless it is new or
+    /// the size changed.
+    fn show(&mut self, canvas: &Canvas, buffer: &mut Option<MemoryRenderBuffer>) {
+        let areas = std::mem::take(&mut self.areas);
+        let Some(buffer) = buffer.as_mut().filter(|_| self.buffered == self.size) else {
+            let size = (canvas.width as i32, canvas.height as i32);
+            *buffer = Some(MemoryRenderBuffer::from_slice(
+                &canvas.pixels,
+                Fourcc::Abgr8888,
+                size,
+                1,
+                Transform::Normal,
+                None,
+            ));
+            self.buffered = self.size;
+            return;
+        };
+        if areas.is_empty() {
+            return;
+        }
+        let Ok(()) = buffer.render().draw(|pixels| {
+            let stride = canvas.width as usize * 4;
+            for area in &areas {
+                let row = area.width as usize * 4;
+                for line in area.top as usize..(area.top + area.height) as usize {
+                    let start = line * stride + area.left as usize * 4;
+                    pixels[start..start + row].copy_from_slice(&canvas.pixels[start..start + row]);
+                }
+            }
+            Ok::<_, std::convert::Infallible>(damage(&areas, canvas))
+        });
+    }
+}
+
+/// `areas` as damage of a picture. Each is a pixel wider on every side: drawn
+/// at another scale, a pixel is blended into the ones beside it.
+fn damage(areas: &[Area], canvas: &Canvas) -> Vec<Rectangle<i32, Buffer>> {
+    let full = Rectangle::from_size((canvas.width as i32, canvas.height as i32).into());
+    let grown = areas.iter().filter_map(|area| {
+        let corner = (area.left as i32 - 1, area.top as i32 - 1);
+        let size = (area.width as i32 + 2, area.height as i32 + 2);
+        Rectangle::new(corner.into(), size.into()).intersection(full)
+    });
+    if areas.len() > Unshown::MOST_DAMAGE {
+        grown.reduce(|one, other| one.merge(other)).into_iter().collect()
+    } else {
+        grown.collect()
     }
 }
 
@@ -291,6 +378,11 @@ fn overlay_owner(named: Option<u32>, shown: &[Shown], claimed: &[(u32, WindowId,
 /// window stayed.
 fn moved_along(overlay: Rectangle<i32, Logical>, delta: Point<i32, Logical>) -> Option<Rectangle<i32, Logical>> {
     (delta != Point::default()).then(|| Rectangle::new(overlay.loc + delta, overlay.size))
+}
+
+/// All of a canvas.
+fn whole(canvas: &Canvas) -> Area {
+    Area { left: 0, top: 0, width: canvas.width, height: canvas.height }
 }
 
 /// An area of a canvas, when it lies within it.
@@ -974,6 +1066,7 @@ impl Tileception {
             app_id,
             owner,
             canvas: Canvas::default(),
+            unshown: Unshown::default(),
             scale: 1.0,
             body: Area::default(),
             popups: Vec::new(),
@@ -1055,7 +1148,10 @@ impl Tileception {
         // Only a machine told that this one has the codec sends video.
         let Some(codec) = codec else { return };
         let receiver = remote.video.get_or_insert_with(|| video::Receiver::new(codec));
-        match receiver.part(part, &mut remote.canvas) {
+        let received = receiver.part(part, &mut remote.canvas);
+        let painted = (received == video::Received::Painted).then_some(part.area);
+        remote.unshown.add(&remote.canvas, painted);
+        match received {
             video::Received::Painted => remote.video_frames += 1,
             video::Received::Lost => {
                 tracing::debug!("handoff: a video frame of window {local:?} was lost; asking for a key frame");
@@ -1076,7 +1172,13 @@ impl Tileception {
         if remote.lost {
             return;
         }
-        if !remote.canvas.paint(picture) {
+        let painted = remote.canvas.paint(picture);
+        let tiles = picture.tiles.iter().filter(|_| painted);
+        remote.unshown.add(
+            &remote.canvas,
+            tiles.map(|tile| Area { left: tile.left, top: tile.top, width: tile.width, height: tile.height }),
+        );
+        if !painted {
             tracing::warn!("handoff: a picture of window {local:?} does not fit; dropped");
             return;
         }
@@ -1084,17 +1186,14 @@ impl Tileception {
             return;
         }
         let canvas = &remote.canvas;
-        let whole = Area { left: 0, top: 0, width: canvas.width, height: canvas.height };
-        remote.body = if within(picture.body, canvas) { picture.body } else { whole };
+        remote.body = if within(picture.body, canvas) { picture.body } else { whole(canvas) };
         let popups: Vec<Area> = picture.popups.iter().copied().filter(|popup| within(*popup, canvas)).collect();
         if popups.len() != remote.popups.len() {
             tracing::info!("handoff: window {} from {peer:016x} shows {} menus", local.0, popups.len());
         }
         remote.popups = popups;
         remote.grab = picture.grab;
-        let size = (canvas.width as i32, canvas.height as i32);
-        remote.buffer =
-            Some(MemoryRenderBuffer::from_slice(&canvas.pixels, Fourcc::Abgr8888, size, 1, Transform::Normal, None));
+        remote.unshown.show(canvas, &mut remote.buffer);
         if picture.window == MIRROR {
             // A screen is sent at the size asked for, in this screen's pixels.
             remote.scale = own_scale;
@@ -1973,6 +2072,7 @@ mod tests {
             app_id: String::new(),
             owner: "laptop".into(),
             canvas: Canvas::default(),
+            unshown: Unshown::default(),
             scale,
             body,
             popups,
@@ -2050,6 +2150,88 @@ mod tests {
         let content = Rect::new(1000.0, 200.0, 200.0, 150.0);
         let rects = remote.popup_rects(&content, (0.5, 0.5));
         assert_eq!(rects, vec![(Rect::new(975.0, 340.0, 100.0, 50.0), menu)]);
+    }
+
+    /// A canvas filled with one value, and a remote buffer's pixels.
+    fn canvas(width: u32, height: u32, value: u8) -> Canvas {
+        Canvas { width, height, pixels: vec![value; width as usize * height as usize * 4] }
+    }
+
+    fn buffered(buffer: &mut Option<MemoryRenderBuffer>) -> Vec<u8> {
+        let mut copy = Vec::new();
+        let drawn = buffer.as_mut().expect("a buffer").render().draw(|pixels| {
+            copy = pixels.to_vec();
+            Ok::<_, String>(Vec::new())
+        });
+        assert_eq!(drawn, Ok(()));
+        copy
+    }
+
+    #[test]
+    fn a_change_is_copied_into_the_buffer_in_place() {
+        let mut canvas = canvas(20, 10, 1);
+        let (mut unshown, mut buffer) = (Unshown::default(), None);
+        unshown.add(&canvas, []);
+        unshown.show(&canvas, &mut buffer);
+        assert_eq!(buffered(&mut buffer), canvas.pixels);
+        // Everything in the canvas changes, but only one area is said to: a
+        // buffer made anew would have it all.
+        canvas.pixels.fill(2);
+        unshown.add(&canvas, [Area { left: 3, top: 4, width: 5, height: 2 }]);
+        unshown.show(&canvas, &mut buffer);
+        let pixels = buffered(&mut buffer);
+        for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let inside = (3..8).contains(&(index % 20)) && (4..6).contains(&(index / 20));
+            assert_eq!(*pixel, [if inside { 2 } else { 1 }; 4], "pixel {index}");
+        }
+        assert!(unshown.areas.is_empty());
+    }
+
+    #[test]
+    fn a_resized_canvas_is_copied_whole() {
+        let first = canvas(20, 10, 1);
+        let (mut unshown, mut buffer) = (Unshown::default(), None);
+        unshown.add(&first, []);
+        unshown.show(&first, &mut buffer);
+        // To another size and back before the picture is complete: the
+        // buffer fits, but nothing in it is right any more.
+        unshown.add(&canvas(10, 20, 0), []);
+        let back = canvas(20, 10, 3);
+        unshown.add(&back, [Area { left: 0, top: 0, width: 1, height: 1 }]);
+        unshown.show(&back, &mut buffer);
+        assert_eq!(buffered(&mut buffer), back.pixels);
+        // And to another size for good.
+        let other = canvas(10, 20, 4);
+        unshown.add(&other, []);
+        unshown.show(&other, &mut buffer);
+        assert_eq!(buffered(&mut buffer), other.pixels);
+    }
+
+    #[test]
+    fn unshown_areas_stay_bounded() {
+        let canvas = canvas(20, 10, 1);
+        let mut unshown = Unshown::default();
+        unshown.add(&canvas, []);
+        unshown.areas.clear();
+        let pixel = Area { left: 1, top: 1, width: 1, height: 1 };
+        for _ in 0..=Unshown::MOST {
+            unshown.add(&canvas, [pixel]);
+        }
+        assert_eq!(unshown.areas, [whole(&canvas)]);
+        unshown.add(&canvas, [pixel]);
+        assert_eq!(unshown.areas, [whole(&canvas)]);
+    }
+
+    #[test]
+    fn damage_reaches_a_pixel_further_and_is_merged_when_there_is_much() {
+        let canvas = canvas(200, 100, 0);
+        let square = |left, top| Area { left, top, width: 10, height: 10 };
+        let rect = |left: i32, top: i32, width: i32, height: i32| {
+            Rectangle::<i32, Buffer>::new((left, top).into(), (width, height).into())
+        };
+        assert_eq!(damage(&[square(0, 0), square(190, 50)], &canvas), [rect(0, 0, 11, 11), rect(189, 49, 11, 12)]);
+        let many: Vec<Area> = (0..20).map(|index| square(index * 5, 20)).collect();
+        assert_eq!(damage(&many, &canvas), [rect(0, 19, 106, 12)]);
     }
 
     #[test]

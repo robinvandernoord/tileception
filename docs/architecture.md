@@ -69,6 +69,9 @@ with the wire format in `tileception-handoff`).
   pixels that differ. Damage alone is not enough: programs redraw a whole window
   without changing it, for example when the pointer enters a part of it, and on
   Wi-Fi each resend made the pointer stutter.
+- The receiver copies only the tiles and video areas a picture painted into its
+  render buffer, and only those are uploaded and drawn again (`Unshown` in
+  `windows.rs`). The buffer is made anew only when the picture changes size.
 - Up to six pictures, or about 64 KiB, may wait for an answer at once
   (`InFlight` in `stream.rs`). With one at a time, nothing follows a lost packet
   to reveal it, so the picture stands still until a timeout.
