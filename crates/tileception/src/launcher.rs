@@ -5,6 +5,7 @@
 //! visited folders, from the bundled folders plugin), and `>` to run a
 //! command and see its output.
 
+mod paths;
 mod prompt;
 
 use std::{
@@ -34,7 +35,7 @@ use smithay::wayland::selection::{
 
 use crate::{
     Tileception,
-    answers::{self, Answer, Look, Place},
+    answers::{self, Answer, Look, PathQuery, Place},
     power::PowerAction,
     render::OutputElement,
     shapes::Shape,
@@ -207,6 +208,8 @@ enum Entry {
     Answer(Answer),
     /// A file, folder or link Enter opens.
     Place(Place),
+    /// The folder of a typed path, as typed, is slow to read.
+    ReadingFolder(String),
     /// `>`: the command line to run.
     Run(String),
     /// "Ask the Wizard", with the question.
@@ -487,6 +490,8 @@ pub struct Launcher {
     plugin_pending: bool,
     plugin_rows: Vec<Entry>,
     plugin_actions: Option<(String, crate::plugins::Row)>,
+    /// The folder of a typed path and what is in it.
+    paths: paths::Paths,
     /// A plugin's prompt, shown instead of the results.
     prompt: Option<prompt::PromptView>,
     /// Counts prompt steps entered, to tell pastes for them apart.
@@ -530,6 +535,7 @@ impl Default for Launcher {
             plugin_pending: false,
             plugin_rows: Vec::new(),
             plugin_actions: None,
+            paths: Default::default(),
             prompt: None,
             prompt_serial: 0,
             routes_changed: false,
@@ -684,6 +690,7 @@ impl Tileception {
                 }
             })
             .expect("command output event source");
+        self.init_launcher_paths();
     }
 
     /// Plugins came, went or changed their prefixes.
@@ -958,6 +965,7 @@ impl Tileception {
         self.launcher.prompt = None;
         self.launcher.plugin_query = None;
         self.launcher.plugin_pending = false;
+        self.launcher.paths.clear();
         self.launcher.open = false;
         self.launcher.home = false;
         self.launcher.selecting = false;
@@ -992,6 +1000,7 @@ impl Tileception {
                 self.launcher.plugin_rows.push(Entry::PluginStatus("Searching plugin".into()));
             }
         }
+        self.request_paths();
         self.launcher.entries = self.launcher_entries();
         self.launcher.selected = 0;
         self.launcher.first = 0;
@@ -1011,6 +1020,8 @@ impl Tileception {
         (!route.info.name.is_empty()).then(|| route.info.name.to_uppercase())
     }
 
+    /// The rows for what is typed, from what is known already: this runs on
+    /// the main thread, so it never reads folders.
     fn launcher_entries(&self) -> Vec<Entry> {
         let text = self.launcher.input.text.trim();
         let launcher = &self.launcher;
@@ -1101,14 +1112,15 @@ impl Tileception {
         if let Some(line) = answers::command(text) {
             return if line.is_empty() { Vec::new() } else { vec![Entry::Run(line.to_string())] };
         }
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let found = answers::answers(text, unix_now());
         if text.starts_with(':') {
             return found.into_iter().map(Entry::Answer).collect();
         }
-        let places = answers::places(text, &home);
-        if !places.is_empty() || text.starts_with(['/', '~']) {
-            return places.into_iter().map(Entry::Place).collect();
+        match answers::path_query(text, &paths::home()) {
+            Some(PathQuery::Link(place)) => return vec![Entry::Place(place)],
+            Some(PathQuery::Dir(query)) => return launcher.paths.rows(&query),
+            None if text.starts_with('~') => return Vec::new(),
+            None => {}
         }
 
         // Apps, windows, actions and commands, best matches first, with apps
@@ -1548,7 +1560,7 @@ impl Tileception {
                     self.launcher_action(Some(plugin), kind);
                 }
             }
-            Entry::PluginStatus(_) => {}
+            Entry::PluginStatus(_) | Entry::ReadingFolder(_) => {}
             Entry::Manage(manage) => self.run_manage(manage),
             Entry::Update(row) => {
                 self.close_launcher();
@@ -2585,7 +2597,7 @@ impl Tileception {
 
         if let Some(area) = layout.prompt {
             painter.clipped(area, |painter| self.draw_prompt(painter, area));
-        } else if entries.is_empty() {
+        } else if entries.is_empty() && !self.launcher.paths.pending() {
             let area = Rect::new(
                 layout.panel.x,
                 layout.caption.bottom(),
@@ -2847,6 +2859,10 @@ impl Tileception {
                 };
                 glyph_box(painter, glyph, theme.accent);
                 (place.title.clone(), Some(place.detail.clone()))
+            }
+            Entry::ReadingFolder(dir) => {
+                glyph_box(painter, glyph::FOLDER, theme.muted);
+                ("Reading folder\u{2026}".into(), Some(dir.clone()))
             }
             Entry::Run(line) => {
                 glyph_box(painter, glyph::TERMINAL, theme.accent);
