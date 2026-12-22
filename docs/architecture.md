@@ -61,7 +61,14 @@ IPC connections run on the main loop as non-blocking event sources, without a
 thread of their own, because commands need the compositor's state. A slow
 client therefore must never be waited for: replies are buffered, a connection
 gets 5 seconds to send its command and 5 to read the reply, and at most 64 are
-open at once.
+open at once. New connections are accepted a few at a time, so a flood of them
+does not hold up the loop either.
+
+A reply ends when the connection closes, which also happens when the client
+took too long to read it. `tileception msg` therefore ends its command with a
+form feed, which asks for a line with the length before the reply, and reports
+an error when the reply is shorter. Commands without the form feed get the
+reply alone.
 
 ## Handoff
 

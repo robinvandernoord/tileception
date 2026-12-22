@@ -47,6 +47,17 @@ const COMMAND_MAX: usize = 64 * 1024;
 /// included.
 const CONNECTIONS_MAX: usize = 64;
 
+/// The most connections accepted before the rest of the loop gets its turn.
+const ACCEPTS_MAX: usize = 16;
+
+/// Ends a command whose sender wants to know the length of the reply, and
+/// starts the line with that length before the reply. Without it a reply that
+/// was cut off looks complete, because both end with the connection closing.
+///
+/// It counts as whitespace, so a compositor that does not know it, still
+/// running after an update, ignores it and sends the reply alone.
+const COUNTED: char = '\u{c}';
+
 /// How long a command waits for a plugin, beyond the plugin's own deadline.
 const PLUGIN_WAIT: Duration = Duration::from_secs(5);
 
@@ -98,6 +109,8 @@ enum Phase {
 struct Connection {
     stream: UnixStream,
     phase: Phase,
+    /// Whether the command asked for the length of its reply: see [`COUNTED`].
+    counted: bool,
     /// The event source that watches the stream for the current phase.
     source: Option<RegistrationToken>,
     /// Closes the connection when the phase takes too long.
@@ -197,7 +210,9 @@ fn accept_from<State: Host>(handle: &LoopHandle<'static, State>, listener: UnixL
     listener.set_nonblocking(true)?;
     handle
         .insert_source(Generic::new(listener, Interest::READ, Mode::Level), |_, listener, state: &mut State| {
-            while let Ok((stream, _)) = listener.accept() {
+            // The listener stays ready while more connections are queued.
+            for _ in 0..ACCEPTS_MAX {
+                let Ok((stream, _)) = listener.accept() else { break };
                 if state.ipc().connections.len() >= CONNECTIONS_MAX {
                     tracing::debug!("ipc: refused a connection: {CONNECTIONS_MAX} are open");
                 } else if let Err(err) = open(state, stream) {
@@ -216,7 +231,7 @@ fn open<State: Host>(state: &mut State, stream: UnixStream) -> std::io::Result<(
     ipc.accepted += 1;
     let number = ipc.accepted;
     let phase = Phase::Reading(Vec::new());
-    ipc.connections.insert(number, Connection { stream, phase, source: None, deadline: None });
+    ipc.connections.insert(number, Connection { stream, phase, counted: false, source: None, deadline: None });
     let entered = watch(state, number, Interest::READ).and_then(|()| set_deadline(state, number));
     if entered.is_err() {
         close(state, number);
@@ -370,7 +385,11 @@ fn read_command(stream: &UnixStream, input: &mut Vec<u8>) -> std::io::Result<Inp
 
 /// Runs a command and sends its reply, now or once there is one.
 fn serve<State: Host>(state: &mut State, number: u64, line: &str) -> std::io::Result<()> {
-    state.ipc().deferred = None;
+    let ipc = state.ipc();
+    ipc.deferred = None;
+    if let Some(connection) = ipc.connections.get_mut(&number) {
+        connection.counted = line.ends_with(COUNTED);
+    }
     let reply = state.run(line.trim());
     let Some((request, wait, late)) = state.ipc().deferred.take() else {
         return send(state, number, reply_text(reply));
@@ -404,7 +423,8 @@ fn answer_later<State: Host>(state: &mut State, request: u64, reply: Result<Stri
 /// all of it, else as the client reads.
 fn send<State: Host>(state: &mut State, number: u64, reply: String) -> std::io::Result<()> {
     let Some(connection) = state.ipc().connections.get_mut(&number) else { return Ok(()) };
-    connection.phase = Phase::Writing { output: reply.into_bytes(), written: 0 };
+    let output = if connection.counted { format!("{COUNTED}{}\n{reply}", reply.len()) } else { reply };
+    connection.phase = Phase::Writing { output: output.into_bytes(), written: 0 };
     if flush(connection)? {
         close(state, number);
         return Ok(());
@@ -593,11 +613,32 @@ pub fn request(args: &[String]) -> std::io::Result<String> {
             Err(_) => only_socket()?,
         },
     };
-    let mut stream = UnixStream::connect(&path)?;
-    stream.write_all(format!("{}\n", args.join(" ")).as_bytes())?;
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply)?;
-    Ok(reply)
+    exchange(UnixStream::connect(&path)?, &args.join(" "))
+}
+
+/// Sends `command` and reads the whole reply; an error when the connection
+/// closed before the end of it.
+fn exchange(mut stream: UnixStream, command: &str) -> std::io::Result<String> {
+    stream.write_all(format!("{command}{COUNTED}\n").as_bytes())?;
+    let mut received = Vec::new();
+    stream.read_to_end(&mut received)?;
+    whole_reply(received)
+}
+
+/// The reply in what was `received`, without the line with its length.
+fn whole_reply(mut received: Vec<u8>) -> std::io::Result<String> {
+    // Sent without a length by an older compositor, or to refuse a command
+    // before its end was read.
+    if received.first() == Some(&(COUNTED as u8)) {
+        let cut_off = || std::io::Error::new(ErrorKind::UnexpectedEof, "the reply was cut off");
+        let end = received.iter().position(|byte| *byte == b'\n').ok_or_else(cut_off)?;
+        let length = std::str::from_utf8(&received[1..end]).ok().and_then(|length| length.parse::<usize>().ok());
+        received.drain(..=end);
+        if length != Some(received.len()) {
+            return Err(cut_off());
+        }
+    }
+    String::from_utf8(received).map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))
 }
 
 #[cfg(test)]
@@ -666,6 +707,7 @@ mod tests {
                 "later" => self.ipc.deferred = Some((LATER, Duration::from_secs(60), "too late")),
                 "soon" => self.ipc.deferred = Some((LATER, Duration::from_millis(50), "too late")),
                 "big" => return Ok("x".repeat(BIG)),
+                "nothing" => return Ok(String::new()),
                 "bad" => return Err("no such command".into()),
                 _ => {}
             }
@@ -792,6 +834,69 @@ mod tests {
         assert_eq!(server.ask("echo other"), "ran echo other\n");
         server.run_until(|fake| fake.ipc.connections.is_empty());
         assert!(read_all(&mut client).len() < BIG);
+    }
+
+    /// The client's side in a thread, for the test to run the loop meanwhile.
+    fn exchange_in_thread(server: &Server, command: &'static str) -> std::thread::JoinHandle<std::io::Result<String>> {
+        let stream = server.connect();
+        std::thread::spawn(move || exchange(stream, command))
+    }
+
+    #[test]
+    fn the_client_gets_the_reply_without_its_length() {
+        let mut server = Server::start("counted");
+        for (command, reply) in [("echo one", "ran echo one\n"), ("bad", "error: no such command\n"), ("nothing", "")] {
+            let client = exchange_in_thread(&server, command);
+            server.run_until(|_| client.is_finished());
+            assert_eq!(client.join().unwrap().unwrap(), reply);
+        }
+        let client = exchange_in_thread(&server, "big");
+        server.run_until(|_| client.is_finished());
+        assert_eq!(client.join().unwrap().unwrap().len(), BIG);
+        let client = exchange_in_thread(&server, "later");
+        server.run_until(|fake| fake.ipc.awaited(LATER));
+        answer_later(&mut server.fake, LATER, Ok("done\n".into()));
+        assert_eq!(client.join().unwrap().unwrap(), "done\n");
+        assert_eq!(server.fake.ran, ["echo one", "bad", "nothing", "big", "later"]);
+    }
+
+    #[test]
+    fn the_client_reports_a_reply_that_was_cut_off() {
+        let mut server = Server::start("cut");
+        server.fake.ipc.connect_wait = Duration::from_millis(300);
+        let mut stream = server.connect();
+        stream.write_all(format!("big{COUNTED}\n").as_bytes()).unwrap();
+        // Reads nothing until the deadline closed the connection mid-reply.
+        server.run_until(|fake| !fake.ran.is_empty() && fake.ipc.connections.is_empty());
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).unwrap();
+        assert!(received.len() > 1000 && received.len() < BIG);
+        assert_eq!(whole_reply(received).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        // Even within the length.
+        assert_eq!(whole_reply(b"\x0c12".to_vec()).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_reply_without_a_length_is_taken_as_it_is() {
+        // What a compositor from before COUNTED makes of the command.
+        assert_eq!(format!("tree{COUNTED}\n").trim(), "tree");
+        for reply in ["framed 0\n", "error: command too long\n", ""] {
+            assert_eq!(whole_reply(reply.into()).unwrap(), reply);
+        }
+    }
+
+    #[test]
+    fn many_connections_at_once_take_turns_with_the_loop() {
+        let mut server = Server::start("turns");
+        let clients: Vec<UnixStream> = (0..CONNECTIONS_MAX + 2 * ACCEPTS_MAX).map(|_| server.connect()).collect();
+        server.event_loop.dispatch(Duration::ZERO, &mut server.fake).unwrap();
+        assert_eq!(server.fake.ipc.accepted as usize, ACCEPTS_MAX);
+        // The listener wakes the loop again for the rest.
+        server.run_until(|fake| fake.ipc.connections.len() == CONNECTIONS_MAX);
+        server.settle();
+        for mut refused in clients.into_iter().skip(CONNECTIONS_MAX) {
+            assert_eq!(read_all(&mut refused), "");
+        }
     }
 
     #[test]
