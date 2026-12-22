@@ -159,19 +159,35 @@ async fn session(incoming: IncomingSession, accept: Accept) -> io::Result<()> {
     std::thread::Builder::new().name("tileception-handoff-accept".into()).spawn(move || accept(theirs, address))?;
     let (mut from_service, mut to_service) = ours.into_split();
     let upward = async {
-        let _ = tokio::io::copy(&mut receive, &mut to_service).await;
+        let copied = tokio::io::copy(&mut receive, &mut to_service).await;
         let _ = to_service.shutdown().await;
+        copied
     };
     let downward = async {
-        let _ = tokio::io::copy(&mut from_service, &mut send).await;
+        let copied = tokio::io::copy(&mut from_service, &mut send).await;
         let _ = send.finish().await;
+        copied
     };
     // Either side ending ends the session; dropping the socket's halves
-    // tells the service.
-    tokio::select! {
-        () = upward => {}
-        () = downward => {}
-    }
+    // tells the service. Which side ended, and how, shows whether the
+    // browser or this machine stopped.
+    let ended = tokio::select! {
+        copied = upward => match copied {
+            Ok(bytes) => format!("the browser finished its stream after {bytes} bytes"),
+            Err(error) => format!("reading from the browser failed: {error}"),
+        },
+        copied = downward => match copied {
+            Ok(bytes) => format!("this machine finished after sending {bytes} bytes"),
+            Err(error) => format!("sending to the browser failed: {error}"),
+        },
+    };
+    let path = connection.quic_connection().stats().path;
+    tracing::info!(
+        "handoff: browser session from {address} ended: {ended}; round trip {} ms, {} of {} packets lost",
+        path.rtt.as_millis(),
+        path.lost_packets,
+        path.sent_packets
+    );
     connection.close(0u32.into(), b"");
     Ok(())
 }

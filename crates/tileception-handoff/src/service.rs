@@ -44,6 +44,9 @@ const SILENCE: Duration = Duration::from_secs(7);
 /// for a while when another app is in front or the page is busy, and its
 /// Wi-Fi sleeps and roams: shorter gaps must not end the connection.
 const BROWSER_SILENCE: Duration = Duration::from_secs(20);
+/// Silence this long, though shorter than the limit, is worth a line in the
+/// log when the other side is heard again.
+const GAP_NOTED: Duration = Duration::from_secs(4);
 const DIAL_EVERY: Duration = Duration::from_secs(3);
 const FIRST_BACKOFF: Duration = Duration::from_secs(5);
 const LONGEST_BACKOFF: Duration = Duration::from_secs(300);
@@ -206,15 +209,17 @@ impl Socket {
         };
     }
 
+    /// How long a read and a write may wait; a write without a limit waits
+    /// as long as it takes.
     fn set_timeouts(&self, read: Duration, write: Option<Duration>) -> io::Result<()> {
         match self {
             Socket::Tcp(stream) => {
                 stream.set_read_timeout(Some(read))?;
-                write.map_or(Ok(()), |write| stream.set_write_timeout(Some(write)))
+                stream.set_write_timeout(write)
             }
             Socket::Bridged(stream) => {
                 stream.set_read_timeout(Some(read))?;
-                write.map_or(Ok(()), |write| stream.set_write_timeout(Some(write)))
+                stream.set_write_timeout(write)
             }
         }
     }
@@ -369,9 +374,10 @@ impl Outbox {
         self.space.notify_all();
     }
 
-    /// The next frame to write, a ping after `quiet` without one, or nothing
-    /// once the connection is done.
-    fn next(&self, quiet: Duration) -> Option<Box<[u8]>> {
+    /// The next frame to write, a ping after `quiet` without one (if given),
+    /// or nothing once the connection is done.
+    fn next(&self, quiet: impl Into<Option<Duration>>) -> Option<Box<[u8]>> {
+        let quiet = quiet.into();
         let mut queues = lock(&self.queues);
         let since = Instant::now();
         loop {
@@ -391,6 +397,10 @@ impl Outbox {
                 self.space.notify_all();
                 return Some(frame);
             }
+            let Some(quiet) = quiet else {
+                queues = self.ready.wait(queues).unwrap_or_else(std::sync::PoisonError::into_inner);
+                continue;
+            };
             let left = quiet.saturating_sub(since.elapsed());
             if left.is_zero() {
                 return crate::wire::encode(&Frame::Ping).ok().map(Vec::into_boxed_slice);
@@ -863,8 +873,9 @@ impl Shared {
         (self.notify)(Event::PairCode { name: name.clone(), code: code.clone() });
         let result = (|| {
             secure::write_frame(stream, web::PAIR_READY)?;
-            // The user reads the code here and types it there.
-            stream.set_timeouts(PAIRING, None)?;
+            // The user reads the code here and types it there. Writes keep
+            // the handshake's limit.
+            stream.set_timeouts(PAIRING, Some(HANDSHAKE_TIMEOUT))?;
             secure::handshake(stream, code.as_bytes(), web::PAIR, false)
         })();
         // Before another pairing may start, which has a mode and a code of
@@ -902,8 +913,10 @@ impl Shared {
         initiator: bool,
         browser: Option<WebClient>,
     ) -> Result<PeerId, secure::Error> {
-        let hello =
-            Hello { protocol: PROTOCOL, machine: self.machine, name: self.name.clone(), features: self.features };
+        // Machines ping each other on their own; only a browser's pings are
+        // answered, so two answering sides cannot ping each other forever.
+        let ours = if browser.is_some() { self.features.with(Features::ANSWERS) } else { self.features };
+        let hello = Hello { protocol: PROTOCOL, machine: self.machine, name: self.name.clone(), features: ours };
         secure::write_frame(&mut stream, &channel.seal_hello(&hello)?)?;
         let Hello { protocol, machine: peer, name, features } =
             channel.open_hello(&secure::read_frame(&mut stream)?)?;
@@ -919,7 +932,11 @@ impl Shared {
         if peer == self.machine {
             return Ok(peer);
         }
-        stream.set_timeouts(if browser.is_some() { BROWSER_SILENCE } else { SILENCE }, None)?;
+        // The handshake's limits were for the handshake. A write may wait as
+        // long as the other side may be silent: shorter stalls must not end
+        // the connection, as reads already allow.
+        let silence = if browser.is_some() { BROWSER_SILENCE } else { SILENCE };
+        stream.set_timeouts(silence, Some(silence))?;
         let dialler = if initiator { self.machine } else { peer };
         let serial = self.serials.fetch_add(1, Ordering::SeqCst);
         let outbox = Arc::new(Outbox::default());
@@ -963,7 +980,12 @@ impl Shared {
         let writer_stream = stream.try_clone()?;
         spawn("tileception-handoff-write", {
             let channel = channel.clone();
-            move || write_loop(writer_stream, &channel, &outbox)
+            let outbox = outbox.clone();
+            // A browser hears from this machine through the answers to its
+            // pings: pings of this machine's own would look like answers
+            // while the browser's pings are lost.
+            let quiet = browser.is_none().then_some(PING_EVERY);
+            move || write_loop(writer_stream, &channel, &outbox, peer, quiet)
         })?;
         if died {
             tracing::info!("handoff: {name} reconnected");
@@ -974,16 +996,37 @@ impl Shared {
             (self.notify)(Event::Connected { peer, name, address, features, browser: browser.is_some() });
         }
         let shared = self.clone();
-        spawn("tileception-handoff-read", move || shared.read_loop(stream, &channel, peer, serial))?;
+        let answer = browser.is_some().then_some(outbox);
+        spawn("tileception-handoff-read", move || shared.read_loop(stream, &channel, peer, serial, answer.as_deref()))?;
         Ok(peer)
     }
 
-    fn read_loop(&self, mut stream: Socket, channel: &Mutex<Channel>, peer: PeerId, serial: u64) {
+    /// Reads until the connection ends. A browser's pings are answered
+    /// through `answer`, its outbox.
+    fn read_loop(
+        &self,
+        mut stream: Socket,
+        channel: &Mutex<Channel>,
+        peer: PeerId,
+        serial: u64,
+        answer: Option<&Outbox>,
+    ) {
+        let mut heard = Instant::now();
         let reason = loop {
             let frame = secure::read_frame(&mut stream).and_then(|sealed| lock(channel).open_frame(&sealed));
+            // It pings every two seconds: a longer gap shows its sending
+            // stalled, or its page did not run, even when it comes back.
+            if frame.is_ok() && heard.elapsed() >= GAP_NOTED {
+                tracing::info!("handoff: heard from {peer:016x} again, after {:.1} s", heard.elapsed().as_secs_f64());
+            }
+            heard = Instant::now();
             match frame {
                 Ok(Frame::App(message)) => (self.notify)(Event::Received { peer, message }),
-                Ok(Frame::Ping) => {}
+                Ok(Frame::Ping) => {
+                    if let Some(outbox) = answer {
+                        outbox.push(Frame::Ping, false);
+                    }
+                }
                 Ok(Frame::Hello { .. }) => break "it sent a second hello".to_owned(),
                 Err(error) => {
                     break match error.kind() {
@@ -1062,13 +1105,20 @@ impl Shared {
     }
 }
 
-fn write_loop(mut stream: Socket, channel: &Mutex<Channel>, outbox: &Outbox) {
-    while let Some(frame) = outbox.next(PING_EVERY) {
+/// Writes what the outbox gives until the connection ends, with a ping after
+/// `quiet` without anything else.
+fn write_loop(mut stream: Socket, channel: &Mutex<Channel>, outbox: &Outbox, peer: PeerId, quiet: Option<Duration>) {
+    while let Some(frame) = outbox.next(quiet) {
         // Socket writes can block. Release the cipher lock first so the
         // reader can keep receiving input and acknowledgements meanwhile.
         let sealed = lock(channel).seal_bytes(&frame);
         let written = sealed.and_then(|sealed| secure::write_frame(&mut stream, &sealed));
-        if written.is_err() {
+        if let Err(error) = written {
+            // Once the reader ended the connection, its reason is the one
+            // that counts.
+            if !lock(&outbox.queues).closed {
+                tracing::info!("handoff: cannot send to {peer:016x}: {error}");
+            }
             break;
         }
     }
@@ -1349,6 +1399,64 @@ mod tests {
         assert!(matches!(next(&events), Event::Disconnected { peer: gone } if gone == peer));
         assert!(load_clients(&clients).is_empty());
         assert!(connect_browser(&service, &paired).is_err());
+        let _ = std::fs::remove_file(clients);
+    }
+
+    #[test]
+    fn a_browser_hears_from_the_machine_through_answers_to_its_pings() {
+        let (service, events, clients) = start_web();
+        let paired = pair(&service, &events, str::to_string).expect("pairs");
+        let (mut stream, mut channel, hello) = connect_browser(&service, &paired).expect("connects");
+        assert!(hello.features.has(Features::ANSWERS));
+        assert!(matches!(next(&events), Event::Connected { .. }));
+        // No pings of its own, which would look like answers.
+        stream.set_read_timeout(Some(PING_EVERY + Duration::from_secs(1))).expect("sets a timeout");
+        let quiet = secure::read_frame(&mut stream).expect_err("nothing comes unasked");
+        assert!(matches!(quiet.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut));
+        for _ in 0..3 {
+            secure::write_frame(&mut stream, &channel.seal_ping().expect("seals")).expect("pings");
+            let answer = channel.open(&secure::read_frame(&mut stream).expect("an answer")).expect("opens");
+            assert!(matches!(answer, Incoming::Ping));
+        }
+        let _ = std::fs::remove_file(clients);
+    }
+
+    #[test]
+    fn a_browser_that_stops_reading_for_a_while_stays_connected() {
+        let (service, events, clients) = start_web();
+        let paired = pair(&service, &events, str::to_string).expect("pairs");
+        let (mut stream, mut channel, _) = connect_browser(&service, &paired).expect("connects");
+        let peer = web::peer_of(&paired.client);
+        assert!(matches!(next(&events), Event::Connected { .. }));
+        // Far more than the socket holds, so the machine's writes wait.
+        let pieces = 40;
+        let messenger = service.messenger();
+        let sending = std::thread::spawn(move || {
+            (0..pieces)
+                .all(|request| messenger.send_bulk(peer, Message::Data { request, bytes: vec![7; crate::CHUNK] }))
+        });
+        // The browser still pings, as a page does, but reads nothing for
+        // longer than a handshake may take.
+        let stalled = Instant::now();
+        while stalled.elapsed() < HANDSHAKE_TIMEOUT + Duration::from_secs(2) {
+            secure::write_frame(&mut stream, &channel.seal_ping().expect("seals")).expect("pings");
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        assert!(service.connected(peer), "the machine gave up on a browser that only paused");
+        // Everything it sent still arrives, in order.
+        let mut next_request = 0;
+        while next_request < pieces {
+            match channel.open(&secure::read_frame(&mut stream).expect("a message")).expect("opens") {
+                Incoming::Ping => {}
+                Incoming::Message(Message::Data { request, .. }) => {
+                    assert_eq!(request, next_request);
+                    next_request += 1;
+                }
+                Incoming::Message(other) => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(sending.join().expect("sends"));
+        assert!(events.try_recv().is_err(), "nothing else happened");
         let _ = std::fs::remove_file(clients);
     }
 

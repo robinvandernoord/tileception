@@ -91,6 +91,11 @@ impl Features {
     /// it as the `MIRROR` window. A machine that says this makes one, and
     /// takes `WindowTouch`.
     pub const SCREEN: Features = Features(4);
+    /// A machine that says this to a browser answers each of its pings at
+    /// once with one of its own, so the page knows the machine still hears
+    /// it: what the page sends can stop arriving while what the machine
+    /// sends still does.
+    pub const ANSWERS: Features = Features(8);
 
     pub fn has(self, feature: Features) -> bool {
         self.0 & feature.0 == feature.0

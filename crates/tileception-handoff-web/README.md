@@ -13,6 +13,10 @@ how browser handoff works.
   windows on the desk, H.264 through WebCodecs, pointer, touch, keys and the
   clipboard. `keys.js` maps keys to the machine's key codes. `report.js` keeps
   the journal of the connection for the report in the page's settings.
+  `liveness.js` decides when the connection no longer works both ways and
+  the page connects again; `tests/liveness.test.mjs` runs it with Node
+  (`node --test crates/tileception-handoff-web/tests/*.test.mjs`, part of
+  `make test`).
 - `public/index.html`, `style.css`, `ui.js`: the page itself (home screen,
   pairing, settings panel). `desk.css` styles the shared windows.
 - `public/manifest.webmanifest`, `sw.js`, `icons/`: the page as an
