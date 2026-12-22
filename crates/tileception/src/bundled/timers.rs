@@ -411,17 +411,23 @@ fn time_of_day(words: &[&str]) -> Option<(Clock, usize, bool)> {
         "midnight" | "middernacht" => return exact(0),
         _ => {}
     }
-    if let Some(found) = past_or_to(words) {
-        return Some(found);
+    let half = |word: &str| match word {
+        "am" | "a.m." | "a.m" => Some(false),
+        "pm" | "p.m." | "p.m" => Some(true),
+        _ => None,
+    };
+    if let Some((mut clock, mut used, certain)) = past_or_to(words) {
+        // "half past 7 am": past_or_to gives an hour before noon.
+        if let Some(afternoon) = words.get(used).and_then(|next| half(&next.to_lowercase())) {
+            clock.hour += if afternoon { 12 } else { 0 };
+            clock.either = false;
+            used += 1;
+        }
+        return Some((clock, used, certain));
     }
     // "seven" or "zeven uur": the digits it stands for.
     let spelled = hour_word(&first).map(|(hour, _)| hour.to_string());
     let first = spelled.unwrap_or(first);
-    let half = |word: &str| match word {
-        "am" | "a.m." => Some(false),
-        "pm" | "p.m." => Some(true),
-        _ => None,
-    };
     let (digits, mut afternoon) = match first.strip_suffix("am").or_else(|| first.strip_suffix("pm")) {
         Some(digits) => (digits.to_string(), Some(first.ends_with("pm"))),
         None => (first.clone(), None),
@@ -549,7 +555,10 @@ fn lowered(text: &str) -> String {
 /// minuten", "wekker om half acht" or "herinner me over een kwartier aan de
 /// was". None for anything else, so searching apps is never in the way.
 pub(crate) fn understood(text: &str, now: i64) -> Option<crate::plugins::Row> {
-    let text = text.trim().trim_end_matches(['?', '!', '.']);
+    let text = text.trim().trim_end_matches(['?', '!']);
+    // A full stop ends the sentence, except the one that belongs to "p.m.".
+    let lower = text.to_lowercase();
+    let text = if lower.ends_with("a.m.") || lower.ends_with("p.m.") { text } else { text.trim_end_matches('.') };
     let mut words: Vec<&str> = text.split_whitespace().collect();
     let mut lower: Vec<String> = words.iter().map(|word| word.to_lowercase()).collect();
     // A request asked politely says it wants something, as a verb does.
@@ -671,7 +680,15 @@ fn politely(words: &mut Vec<&str>, lower: &mut Vec<String>) -> bool {
         &["starten"],
         &["aanzetten"],
     ];
+    // A reminder's own words end it, and "om de oven aan te zetten" ends
+    // with a verb that belongs to what is asked for, not to the request.
+    let reminder = starts(lower, &["herinner"]) || starts(lower, &["remind"]);
     while let Some(phrase) = trailing.iter().find(|phrase| ends(lower, phrase)) {
+        let verb = !matches!(phrase[0], "please" | "for" | "alsjeblieft" | "voor");
+        let before = lower.len().checked_sub(phrase.len() + 1).map(|index| lower[index].as_str());
+        if verb && (reminder || before == Some("te")) {
+            break;
+        }
         words.truncate(words.len() - phrase.len());
         lower.truncate(lower.len() - phrase.len());
     }
@@ -694,8 +711,19 @@ fn duration(words: &[&str]) -> Option<(u64, usize)> {
     }
     let mut total = 0.0;
     let mut used = 0;
+    // The unit of the last number, for "1 hour and a half".
+    let mut last_unit = None;
     while let Some(word) = words.get(used) {
         let word = word.to_lowercase().replace(',', ".");
+        if used > 0
+            && word == "and"
+            && let Some(unit) = last_unit
+        {
+            let rest: Vec<String> = words[used + 1..].iter().take(2).map(|word| word.to_lowercase()).collect();
+            if rest == ["a", "half"] {
+                return finished(total + unit / 2.0, used + 3);
+            }
+        }
         if used > 0 && (word == "and" || word == "en") {
             // "1 hour and 30 minutes", with a unit after "and".
             match duration(&words[used + 1..]) {
@@ -708,6 +736,7 @@ fn duration(words: &[&str]) -> Option<(u64, usize)> {
         if let Some((seconds, also)) = spelled(&words[used..]) {
             total += seconds;
             used += also;
+            last_unit = None;
             continue;
         }
         let Some(pieces) = pieces(&word) else { break };
@@ -731,6 +760,7 @@ fn duration(words: &[&str]) -> Option<(u64, usize)> {
                 }
             };
             sum += number * scale;
+            last_unit = Some(scale);
         }
         total += sum;
         used += 1 + also;
@@ -761,7 +791,11 @@ fn spelled(words: &[&str]) -> Option<(f64, usize)> {
         ["een", "half", ..] => (unit(2)? / 2.0, 3),
         ["half", ..] => (unit(1)? / 2.0, 2),
         ["anderhalf" | "anderhalve", ..] => (unit(1)? * 1.5, 2),
-        [number, "and", "a", "half", ..] => (count_word(number)? * unit(4)? + unit(4)? / 2.0, 5),
+        // "two and a half hours" or "2 and a half hours".
+        [number, "and", "a", "half", ..] => {
+            let count = count_word(number).or_else(|| number.parse::<f64>().ok().filter(|count| *count > 0.0))?;
+            (count * unit(4)? + unit(4)? / 2.0, 5)
+        }
         [number, ..] => (count_word(number)? * unit(1)?, 2),
         [] => return None,
     };
@@ -1179,6 +1213,9 @@ mod tests {
         assert_eq!(length("half an hour"), Some((1800, String::new())));
         assert_eq!(length("an hour and a half"), Some((5400, String::new())));
         assert_eq!(length("two and a half hours"), Some((9000, String::new())));
+        assert_eq!(length("2 and a half hours"), Some((9000, String::new())));
+        assert_eq!(length("1 hour and a half bread"), Some((5400, "bread".into())));
+        assert_eq!(length("for 2 hours and a half"), Some((9000, String::new())));
         assert_eq!(length("a quarter of an hour"), Some((900, String::new())));
         assert_eq!(length("1 hour and 30 minutes bread"), Some((5400, "bread".into())));
         assert_eq!(length("10 minuten thee"), Some((600, "thee".into())));
@@ -1208,6 +1245,9 @@ mod tests {
         assert_eq!(time("at seven"), Some((7, 0, true, String::new())));
         assert_eq!(time("at half past 7 standup"), Some((7, 30, true, "standup".into())));
         assert_eq!(time("at quarter to eight"), Some((7, 45, true, String::new())));
+        assert_eq!(time("at half past 7 am"), Some((7, 30, false, String::new())));
+        assert_eq!(time("at half past 7 pm call"), Some((19, 30, false, "call".into())));
+        assert_eq!(time("at quarter past 12 p.m."), Some((12, 15, false, String::new())));
         assert_eq!(time("at quarter past 12"), Some((0, 15, true, String::new())));
         assert_eq!(time("half eight"), Some((8, 30, true, String::new())), "British English");
         assert_eq!(time("om 7 uur"), Some((7, 0, true, String::new())));
@@ -1260,6 +1300,18 @@ mod tests {
         assert_eq!(said("herinner me om 15:30 aan de tandarts"), Some(alarm("15:30", "De tandarts")));
         assert_eq!(said("maak me wakker om 06:30"), Some(alarm("06:30", "Wake up")));
         assert_eq!(said("wek me om 06:00"), Some(alarm("06:00", "Wake up")));
+        assert_eq!(said("set an alarm at 11 p.m."), Some(alarm("23:00", "")));
+        assert_eq!(said("set an alarm at 11 P.M."), Some(alarm("23:00", "")));
+        assert_eq!(said("set an alarm at half past 7 am"), Some(alarm("07:30", "")));
+        assert_eq!(said("set a timer for 2 and a half hours"), Some(timer(9000, "")));
+        assert_eq!(said("set a timer for 1 hour and a half"), Some(timer(5400, "")));
+        // A verb that ends what the reminder is for stays in its label.
+        assert_eq!(
+            said("herinner me over 10 minuten om de oven aan te zetten"),
+            Some(reminder(600, "Om de oven aan te zetten"))
+        );
+        assert_eq!(said("kun je een herinnering over 5 minuten zetten"), Some(reminder(300, "")));
+        assert_eq!(said("ik wil een timer van 10 minuten instellen alsjeblieft"), Some(timer(600, "")));
         let (title, arguments) = start("stel de wekker in om half acht").unwrap();
         assert!(title.starts_with("Set an alarm for "), "{title}");
         assert!(["07:30", "19:30"].contains(&arguments["at"].as_str().unwrap()), "{arguments}");
