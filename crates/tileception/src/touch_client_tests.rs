@@ -368,6 +368,46 @@ fn a_held_divider_stays_where_it_is() {
 }
 
 #[test]
+fn a_gesture_from_a_held_divider_lets_go_of_it() {
+    with_runtime_dir("a_gesture_from_a_held_divider_lets_go_of_it", || {
+        let mut config = Config::default_config();
+        config.file.outputs.insert("test".into(), toml::from_str("split = 2").unwrap());
+        let mut desk = Desk::with_config("org.gnome.Console", config);
+        let before = desk.state.area_clip().unwrap();
+        desk.finger(0, true, Some((640.0, 400.0)));
+        assert!(desk.state.outputs.boundary_drag.is_some());
+        desk.finger(1, true, Some((300.0, 400.0)));
+        desk.finger(2, true, Some((380.0, 400.0)));
+        assert!(desk.state.outputs.boundary_drag.is_none());
+        for finger in 0..3 {
+            desk.finger(finger, false, None);
+        }
+        desk.client.got.clear();
+        desk.finger(0, true, Some((300.0, 400.0)));
+        desk.finger(1, true, Some((380.0, 400.0)));
+        desk.finger(0, false, Some((300.0, 500.0)));
+        desk.finger(1, false, Some((380.0, 500.0)));
+        assert!(scrolled(&desk.got()) < 0.0, "the next two fingers scroll");
+        assert_eq!(desk.state.area_clip().unwrap(), before, "and the divider stays where it was");
+    });
+}
+
+#[test]
+fn a_gesture_from_a_held_slider_lets_go_of_it() {
+    with_runtime_dir("a_gesture_from_a_held_slider_lets_go_of_it", || {
+        let mut desk = Desk::new("org.gnome.Console", Vec::new());
+        // As a finger on a slider leaves it, without a panel to press.
+        desk.state.media.drag = Some((crate::media::SliderId::Mic, std::time::Instant::now(), 40));
+        desk.state.touch.mode = Some(super::Mode::Pointer(Some(0).into()));
+        desk.state.touch_cancel(1);
+        assert!(desk.state.media.drag.is_none());
+        desk.two_down();
+        desk.two_move(100.0);
+        assert!(scrolled(&desk.got()) < 0.0, "the next two fingers scroll");
+    });
+}
+
+#[test]
 fn unlisted_windows_get_every_finger() {
     with_runtime_dir("unlisted_windows_get_every_finger", || {
         let mut desk = Desk::new("firefox", Vec::new());

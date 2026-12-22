@@ -480,9 +480,14 @@ impl Tileception {
         if self.selection.anchor.take().is_some() {
             self.selection.windows = std::mem::take(&mut self.selection.additive);
         }
+        self.outputs.boundary_drag = None;
         self.gap_drag = None;
         self.resize_drag = None;
         self.move_drag = None;
+        // A slider stays where it was dragged to; a held block goes back.
+        self.panel.reorder = None;
+        self.controls_release();
+        self.panel_release();
         let pointer = self.seat.get_pointer().expect("seat has a pointer");
         if pointer.is_grabbed() {
             let event = ButtonEvent {
