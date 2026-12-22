@@ -49,7 +49,7 @@ use crate::Tileception;
 /// flips (a screen turned off, unplugged or switched away), before it is
 /// let go anyway.
 const FIFO_STALL: Duration = Duration::from_millis(250);
-/// How often the watchdog looks for such barriers.
+/// How often the watchdog looks for such barriers, while there are any.
 const FIFO_WATCH: Duration = Duration::from_millis(100);
 
 /// A fifo barrier of content already shown by its surface, not yet taken by
@@ -68,6 +68,15 @@ pub struct Fifo {
     waiting: Vec<Waiting>,
     in_flight: Vec<(u64, FifoBatch, Instant)>,
     next_frame: u64,
+    /// Whether the watchdog's timer runs: only while a barrier is held, so
+    /// that a still desktop does not wake for it.
+    watched: bool,
+}
+
+impl Fifo {
+    fn is_empty(&self) -> bool {
+        self.waiting.is_empty() && self.in_flight.is_empty()
+    }
 }
 
 /// The fifo barriers a frame lets go once it reaches the screen.
@@ -81,20 +90,12 @@ pub struct FrameDone {
     pub fifo: Vec<u64>,
 }
 
-/// Registers the three globals (feedback times use the monotonic clock),
-/// and the watchdog that lets go of fifo barriers no frame will.
+/// Registers the three globals (feedback times use the monotonic clock).
 pub fn init(state: &mut Tileception) {
     let display = &state.display_handle;
     PresentationState::new::<Tileception>(display, libc::CLOCK_MONOTONIC as u32);
     FifoManagerState::new::<Tileception>(display);
     ContentTypeState::new::<Tileception>(display);
-    let watchdog = state.loop_handle.insert_source(Timer::from_duration(FIFO_WATCH), |_, _, state| {
-        state.release_stalled_fifo();
-        TimeoutAction::ToDuration(FIFO_WATCH)
-    });
-    if let Err(error) = watchdog {
-        tracing::warn!("fifo watchdog: {error}");
-    }
 }
 
 delegate_presentation!(Tileception);
@@ -270,6 +271,7 @@ impl Tileception {
         }
         let client = surface.client();
         self.fifo.waiting.push(Waiting { surface: surface.clone(), barrier, client, since: Instant::now() });
+        self.watch_fifo();
     }
 
     /// Takes the fifo barriers of the content the frame being made for the
@@ -295,6 +297,7 @@ impl Tileception {
         self.fifo.next_frame += 1;
         let frame = self.fifo.next_frame;
         self.fifo.in_flight.push((frame, batch, Instant::now()));
+        self.watch_fifo();
         Some(frame)
     }
 
@@ -350,6 +353,23 @@ impl Tileception {
             batch.0.extend(frame.0);
         }
         self.release_fifo(batch);
+    }
+
+    /// Runs the watchdog until no barrier is held any more.
+    fn watch_fifo(&mut self) {
+        if self.fifo.watched {
+            return;
+        }
+        let watchdog = self.loop_handle.insert_source(Timer::from_duration(FIFO_WATCH), |_, _, state| {
+            state.release_stalled_fifo();
+            // Letting programs go may have brought new barriers.
+            state.fifo.watched = !state.fifo.is_empty();
+            if state.fifo.watched { TimeoutAction::ToDuration(FIFO_WATCH) } else { TimeoutAction::Drop }
+        });
+        match watchdog {
+            Ok(_) => self.fifo.watched = true,
+            Err(error) => tracing::warn!("fifo watchdog: {error}"),
+        }
     }
 
     /// The watchdog: barriers no frame took, and frames that never flipped,
