@@ -1,6 +1,8 @@
 //! A bound on file reads running on threads of their own. A read of a file
 //! on a stalled filesystem cannot be stopped, so its thread stays for as long
 //! as the filesystem does; without a bound every retry would add another.
+//! What was read waits in memory for the event loop, so a read keeps its place
+//! until the event loop takes the result.
 
 use std::sync::Arc;
 
@@ -11,7 +13,7 @@ pub(crate) struct ReadSlots {
     most: usize,
 }
 
-/// One read's place, free again when dropped.
+/// One read's place, free again when dropped. It goes along with the result.
 pub(crate) struct ReadSlot {
     _used: Arc<()>,
 }

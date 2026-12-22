@@ -32,7 +32,7 @@ use crate::{
     doctor_policy::{self, DiffLine, Mode, Scope, Sign},
     launcher::Paste,
     markdown::{self, Kind, Piece, Span},
-    read_slots::ReadSlots,
+    read_slots::{ReadSlot, ReadSlots},
     render::OutputElement,
     settings::client::{self, Client},
     shapes::Shape,
@@ -70,7 +70,8 @@ const DIFF_LINES: usize = 24;
 const DIFF_LINE_H: f64 = 17.0;
 /// Pictures waiting to go with the next message, at most.
 const MAX_ATTACHMENTS: usize = 6;
-/// Files read for the agent at a time, at most, stalled ones included.
+/// Files read for the agent at a time, at most: stalled ones included, and
+/// those read but not answered yet.
 const MAX_AGENT_READS: usize = 16;
 /// A waiting or sent picture's square thumbnail.
 const THUMB: i32 = 56;
@@ -137,6 +138,9 @@ enum Loaded {
         generation: u64,
         request_id: serde_json::Value,
         result: Result<serde_json::Value, String>,
+        /// Kept until the answer is taken off the queue, which holds it in
+        /// memory.
+        slot: ReadSlot,
     },
 }
 
@@ -2108,7 +2112,9 @@ impl Tileception {
                 }
             }
             Loaded::Attachment(Err(error)) => self.doctor.messages.push(Message::Note(error)),
-            Loaded::Read { generation, request_id, result } => {
+            Loaded::Read { generation, request_id, result, slot } => {
+                // Free before the answer, so the agent can go on at once.
+                drop(slot);
                 // Another session would take it for the answer to its own request.
                 if generation == self.doctor.session_generation {
                     self.doctor_reply(request_id, result);
@@ -2136,9 +2142,7 @@ impl Tileception {
         let answered = request_id.clone();
         let started = std::thread::Builder::new().name("doctor read".into()).spawn(move || {
             let result = read_for_agent(&path, line, limit);
-            // Free before the answer, so the agent can go on at once.
-            drop(slot);
-            let _ = sender.send(Loaded::Read { generation, request_id: answered, result });
+            let _ = sender.send(Loaded::Read { generation, request_id: answered, result, slot });
         });
         if let Err(error) = started {
             self.doctor_reply(request_id, Err(format!("could not start reading: {error}")));

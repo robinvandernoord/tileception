@@ -36,7 +36,7 @@ use crate::{
     Tileception,
     answers::{self, Answer, Look, Place},
     power::PowerAction,
-    read_slots::ReadSlots,
+    read_slots::{ReadSlot, ReadSlots},
     render::OutputElement,
     shapes::Shape,
     theme::Colour,
@@ -611,9 +611,7 @@ impl Tileception {
             .name("copy image".into())
             .spawn(move || {
                 let png = read_png(&path);
-                // Free before the answer, so whoever waited for it can go on.
-                drop(slot);
-                let _ = sender.send(ImageRead { request, copy, png });
+                let _ = sender.send(ImageRead { request, copy, png, slot });
             })
             .map_err(|error| format!("could not start reading: {error}"))?;
         if let Some(request) = request {
@@ -623,7 +621,7 @@ impl Tileception {
     }
 
     /// The file [`Tileception::copy_image`] asked for has been read.
-    fn image_read(&mut self, ImageRead { request, copy, png }: ImageRead) {
+    fn image_read(&mut self, ImageRead { request, copy, png, slot }: ImageRead) {
         // A command that gave up was told the image is not on the clipboard.
         if request.is_some_and(|request| !self.reply_awaited(request)) {
             return;
@@ -635,6 +633,8 @@ impl Tileception {
             self.offer_clipboard_as(copy, vec!["image/png".to_string()], Clip::Png(png));
             Ok(String::new())
         });
+        // Free before the answer, so whoever waited for it can go on.
+        drop(slot);
         match (request, reply) {
             (Some(request), reply) => self.reply_later(request, reply),
             (None, Err(error)) => tracing::warn!("{error}"),
@@ -3358,7 +3358,8 @@ const MAX_IMAGE: u64 = 64 * 1024 * 1024;
 /// How long `copy-image` waits for the file to be read.
 const IMAGE_WAIT: Duration = Duration::from_secs(30);
 
-/// The most images `copy-image` reads at a time, stalled ones included.
+/// The most images `copy-image` has under way at a time: being read, stalled
+/// ones included, or read and waiting for the event loop.
 const MAX_IMAGE_READS: usize = 4;
 
 /// An image read for `copy-image`.
@@ -3368,6 +3369,8 @@ struct ImageRead {
     /// Its place among the copies.
     copy: u64,
     png: Result<std::sync::Arc<[u8]>, String>,
+    /// Kept until the image is taken off the queue, which holds it in memory.
+    slot: ReadSlot,
 }
 
 /// A PNG file of at most [`MAX_IMAGE`], as it is.
