@@ -138,8 +138,7 @@ pub(crate) struct Remote {
     /// What its owner is called, for when it cannot be reached.
     owner: String,
     canvas: Canvas,
-    /// What was painted into `canvas` and is not in `buffer`, or not on the
-    /// GPU, yet.
+    /// Tracks changes to `canvas` pending a copy to `buffer` or an upload to the GPU.
     unshown: Unshown,
     /// Pixels per logical pixel on the owner.
     scale: f64,
@@ -176,7 +175,7 @@ impl Remote {
             .into()
     }
 
-    /// Its picture, with what changed of it uploaded for drawing.
+    /// Uploads pending changes and returns the render buffer.
     fn uploaded(&self, renderer: &mut GlesRenderer) -> Option<&MemoryRenderBuffer> {
         let buffer = self.buffer.as_ref()?;
         self.unshown.upload(renderer, buffer);
@@ -234,15 +233,13 @@ impl Remote {
     }
 }
 
-/// A few boxes that together cover everything added to them. What lies far
-/// apart stays apart, so that it is not copied with all that is between.
+/// Groups damage into a few rectangles to limit how many unchanged pixels are copied.
 #[derive(Debug, Default)]
 struct Boxes(Vec<Rectangle<i32, Buffer>>);
 
 impl Boxes {
-    /// Each box is uploaded as a commit of its own, and Smithay keeps the
-    /// damage of a buffer's last four commits. With more, the whole window
-    /// would be drawn again.
+    /// Each rectangle counts as one commit. Smithay tracks four commits of damage and
+    /// redraws the whole window if it falls further behind.
     const MOST: usize = 4;
 
     fn add(&mut self, added: Rectangle<i32, Buffer>) {
@@ -258,7 +255,7 @@ impl Boxes {
                 .min();
             match closest {
                 Some((extra, one, other)) if extra <= 0 || self.0.len() > Self::MOST => {
-                    // `one` comes after `other`, which keeps its place.
+                    // `swap_remove(one)` leaves the earlier index `other` valid.
                     let removed = self.0.swap_remove(one);
                     self.0[other] = self.0[other].merge(removed);
                 }
@@ -268,35 +265,34 @@ impl Boxes {
     }
 }
 
-/// The parts of a remote window's canvas its render buffer does not have yet,
-/// and those of the buffer that are not on the GPU yet, so that a small
-/// change copies and uploads little more than itself.
+/// Tracks which parts of a remote window need copying from the canvas or uploading from
+/// the render buffer.
 #[derive(Debug, Default)]
 struct Unshown {
-    /// The canvas's size when they were painted.
+    /// Canvas dimensions at the last damage update.
     size: (u32, u32),
-    /// The size of the buffer last filled.
+    /// Dimensions of the current render buffer.
     buffered: (u32, u32),
     areas: Boxes,
-    /// What is in the buffer, but not said to be damaged yet: see `upload`.
+    /// Buffer regions awaiting damage commits in `upload`.
     uploads: RefCell<Boxes>,
 }
 
 impl Unshown {
-    /// Notes what was just painted into `canvas`. To be called even when
-    /// nothing was: a message that is refused may still have resized it.
+    /// Records damage to `canvas`. Call this even after rejecting an update because the
+    /// canvas may have resized.
     fn add(&mut self, canvas: &Canvas, painted: impl IntoIterator<Item = Area>) {
         let full = Rectangle::from_size((canvas.width as i32, canvas.height as i32).into());
         let size = (canvas.width, canvas.height);
         if size != self.size {
-            // A resized canvas starts empty.
+            // Mark the whole canvas as damaged after a resize.
             self.size = size;
             self.areas = Boxes(vec![full]);
             return;
         }
         for area in painted {
-            // A pixel wider on every side: drawn at another scale, a pixel is
-            // blended into the ones beside it.
+            // Pad damage by one pixel on each side because scaling can blend adjacent
+            // pixels.
             let corner = (area.left as i32 - 1, area.top as i32 - 1);
             let size = (area.width as i32 + 2, area.height as i32 + 2);
             if let Some(grown) = Rectangle::new(corner.into(), size.into()).intersection(full) {
@@ -305,8 +301,8 @@ impl Unshown {
         }
     }
 
-    /// Brings `buffer` up to date with `canvas`, in place unless it is new or
-    /// the size changed.
+    /// Copies changes from `canvas` into `buffer`. Allocates a buffer on first use or
+    /// when the dimensions differ.
     fn show(&mut self, canvas: &Canvas, buffer: &mut Option<MemoryRenderBuffer>) {
         let areas = std::mem::take(&mut self.areas).0;
         let uploads = self.uploads.get_mut();
@@ -336,7 +332,7 @@ impl Unshown {
                     pixels[start..start + row].copy_from_slice(&canvas.pixels[start..start + row]);
                 }
             }
-            // `upload` tells of the damage.
+            // Commit damage separately in `upload`.
             Ok::<_, Infallible>(Vec::new())
         });
         for area in areas {
@@ -344,10 +340,9 @@ impl Unshown {
         }
     }
 
-    /// Uploads what changed in `buffer` since it was last drawn. Smithay
-    /// uploads one box around all damage it has not uploaded yet: for a caret
-    /// and a clock in opposite corners, that is the whole window. So each box
-    /// is made known, and uploaded, before the next.
+    /// Commits and uploads each pending rectangle in `buffer` separately. Smithay wraps
+    /// all pending damage in one upload, so changes in opposite corners would otherwise
+    /// upload the whole window.
     fn upload<R>(&self, renderer: &mut R, buffer: &MemoryRenderBuffer)
     where
         R: Renderer + ImportMem,
@@ -355,9 +350,9 @@ impl Unshown {
     {
         for area in self.uploads.take().0 {
             let Ok(()) = buffer.clone().render().draw(|_| Ok::<_, Infallible>(vec![area]));
-            // Making an element uploads. If that fails, Smithay tries this
-            // box again with the next. The element is let go at once: while
-            // one lives, writing to the buffer would copy all of it.
+            // Creating the element uploads the damage. On failure, Smithay retries on
+            // the next upload. Drop the element before the next buffer write to avoid a
+            // full copy.
             let uploaded = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 (0.0, 0.0),
@@ -368,7 +363,7 @@ impl Unshown {
                 Kind::Unspecified,
             );
             if let Err(error) = uploaded {
-                tracing::debug!("handoff: could not upload part of a picture: {error}");
+                tracing::debug!("handoff: failed to upload a damaged region of the render buffer: {error}");
             }
         }
     }
@@ -449,7 +444,7 @@ fn moved_along(overlay: Rectangle<i32, Logical>, delta: Point<i32, Logical>) -> 
     (delta != Point::default()).then(|| Rectangle::new(overlay.loc + delta, overlay.size))
 }
 
-/// All of a canvas.
+/// Returns the full canvas bounds.
 fn whole(canvas: &Canvas) -> Area {
     Area { left: 0, top: 0, width: canvas.width, height: canvas.height }
 }
@@ -2232,7 +2227,7 @@ mod tests {
         assert_eq!(rects, vec![(Rect::new(975.0, 340.0, 100.0, 50.0), menu)]);
     }
 
-    /// A canvas filled with one value, and a remote buffer's pixels.
+    /// Creates a canvas filled with the given byte.
     fn canvas(width: u32, height: u32, value: u8) -> Canvas {
         Canvas { width, height, pixels: vec![value; width as usize * height as usize * 4] }
     }
@@ -2258,8 +2253,8 @@ mod tests {
         unshown.add(&canvas, []);
         unshown.show(&canvas, &mut buffer);
         assert_eq!(buffered(&mut buffer), canvas.pixels);
-        // Everything in the canvas changes, but only one area is said to: a
-        // buffer made anew would have it all. A pixel around it comes along.
+        // Change every pixel and mark one area as damaged. The copy should cover that
+        // area plus one pixel of padding.
         canvas.pixels.fill(2);
         unshown.add(&canvas, [Area { left: 3, top: 4, width: 5, height: 2 }]);
         unshown.show(&canvas, &mut buffer);
@@ -2277,14 +2272,14 @@ mod tests {
         let (mut unshown, mut buffer) = (Unshown::default(), None);
         unshown.add(&first, []);
         unshown.show(&first, &mut buffer);
-        // To another size and back before the picture is complete: the
-        // buffer fits, but nothing in it is right any more.
+        // Resize back before copying. The existing buffer fits again and all its pixels
+        // need replacing.
         unshown.add(&canvas(10, 20, 0), []);
         let back = canvas(20, 10, 3);
         unshown.add(&back, [Area { left: 0, top: 0, width: 1, height: 1 }]);
         unshown.show(&back, &mut buffer);
         assert_eq!(buffered(&mut buffer), back.pixels);
-        // And to another size for good.
+        // Copy at a different size to exercise buffer allocation.
         let other = canvas(10, 20, 4);
         unshown.add(&other, []);
         unshown.show(&other, &mut buffer);
@@ -2317,8 +2312,7 @@ mod tests {
         assert_eq!(uploads, [rect(0, 0, 3840, 2160)]);
         let seen = element.current_commit();
         drop(element);
-        // Two pictures come before the next frame, each with changes in
-        // opposite corners.
+        // Queue two updates before drawing, each with damage in opposite corners.
         let square = |left, top| Area { left, top, width: 10, height: 10 };
         for corners in [[square(0, 0), square(3830, 2150)], [square(3830, 0), square(0, 2150)]] {
             unshown.add(&canvas, corners);
@@ -2327,7 +2321,7 @@ mod tests {
         let (uploads, element) = draw(&unshown, &buffer);
         let corners = [rect(0, 0, 11, 11), rect(3829, 2149, 11, 11), rect(3829, 0, 11, 11), rect(0, 2149, 11, 11)];
         assert_eq!(uploads, corners);
-        // And no more than those is drawn again.
+        // Check that redraw damage covers just the four uploaded corners.
         let damage = element.damage_since(1.0.into(), Some(seen));
         assert_eq!(damage.len(), 4);
         assert_eq!(damage.iter().map(|rect| rect.size.w * rect.size.h).sum::<i32>(), 4 * 11 * 11);
@@ -2346,7 +2340,7 @@ mod tests {
         for added in &scattered {
             assert!(boxes.0.iter().any(|one| one.contains_rect(*added)), "{added:?}");
         }
-        // Tiles side by side become one box, and what is far away another.
+        // Check that adjacent tiles merge and the distant rectangle stays separate.
         let mut boxes = Boxes::default();
         boxes.add(rect(3000, 2000, 10, 10));
         for index in 0..100 {
@@ -2355,7 +2349,7 @@ mod tests {
         assert_eq!(boxes.0, [rect(3000, 2000, 10, 10), rect(0, 0, 640, 640)]);
     }
 
-    /// A renderer that only notes which parts of a texture are uploaded.
+    /// Test renderer that records texture upload regions.
     #[derive(Debug)]
     struct Recorder {
         context: ContextId<Blank>,
@@ -2368,7 +2362,7 @@ mod tests {
         }
     }
 
-    /// The size of a texture, which has nothing else.
+    /// Test texture that stores only its dimensions.
     #[derive(Debug, Clone)]
     struct Blank(Size<i32, Buffer>);
 
