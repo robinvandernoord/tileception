@@ -78,8 +78,16 @@ with and without the extra crate took turns.
 | `dev-install` | `settings.rs` | 24.7 s    | 25.1 s            | +2%    |
 | `dev`         | `settings.rs` | 23.7 s    | 23.4 s            | -1%    |
 
-A split had to make plugin edits at least 20% faster to be worth its extra
-public interface, so it was not merged and no further crates were split off.
+To be worth its extra public interface, a split has to meet two conditions:
+
+- edits inside the extracted code rebuild at least 20% faster;
+- edits elsewhere in the compositor, such as in `settings.rs`, rebuild no
+  slower.
+
+This split failed the first, so it was not merged and no further crates were
+split off. The `settings.rs` differences are smaller than the variation between
+runs, so they show neither a gain nor a loss.
+
 Cargo builds the compositor again whenever a crate it uses changes. After a
 plugin edit that still took 5 to 7 seconds, about as long as the whole rebuild
 took without the split, and compiling the plugin crate came on top.
