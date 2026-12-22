@@ -26,7 +26,8 @@ reimplementation: it copies behaviour, not code or assets (icons, copy text).
 
 ## Workspace
 
-The repository includes the root Cargo workspace and independent crates.
+All crates belong to the root Cargo workspace, except `tileception-handoff-web`,
+which targets WebAssembly and has a workspace of its own.
 
 ```
 crates/

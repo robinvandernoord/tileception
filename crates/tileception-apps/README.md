@@ -1,7 +1,7 @@
 # tileception-apps
 
-Standalone launcher support. This crate has its own empty workspace and does not
-depend on Smithay or connect to the desktop session.
+Launcher support for the compositor. This crate does not depend on Smithay or
+connect to the desktop session.
 
 ```rust
 use std::collections::HashMap;
