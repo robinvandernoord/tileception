@@ -35,7 +35,7 @@ hashbrown = { version = "0.17", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xcursor = "0.3"
 serde = { version = "1", features = ["derive"] }
-toml = "0.9"
+toml = "1"
 toml_edit = "0.25"
 zbus = "5"
 async-channel = "2"
