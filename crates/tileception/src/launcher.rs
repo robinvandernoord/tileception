@@ -511,8 +511,9 @@ pub struct Launcher {
     row_usage: HashMap<String, Usage>,
 }
 
-impl Default for Launcher {
-    fn default() -> Self {
+impl Launcher {
+    /// A closed launcher that offers the applications in `index`.
+    pub(crate) fn new(index: AppIndex) -> Self {
         Self {
             open: false,
             home: false,
@@ -534,7 +535,7 @@ impl Default for Launcher {
             copied_row: None,
             run: None,
             output_scroll: 0,
-            index: AppIndex::scan_default(),
+            index,
             lookup: IconLookup::new("hicolor", &IconLookup::default_dirs()),
             icons: Icons::default(),
             compose: crate::ui::compose_state(),
