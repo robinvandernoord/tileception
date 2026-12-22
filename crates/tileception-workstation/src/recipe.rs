@@ -94,6 +94,32 @@ const VERIFY: &str = r#"for path; do
   if ! [ -e "$path" ] && ! [ -L "$path" ]; then echo "$path is still missing after every step" >&2; exit 1; fi
 done"#;
 
+/// Installs a deb: its URL, its checksum or nothing, and the `check` paths.
+const INSTALL_DEB: &str = r#"set -e
+file=$(mktemp --suffix=.deb); trap 'rm -f "$file"' EXIT
+curl -fsSL -o "$file" "$1"
+if [ -n "$2" ]; then echo "$2  $file" | sha256sum -c --quiet; fi
+shift 2
+chmod 644 "$file"
+# Its dependencies come from the indexes, which a fresh image does not have.
+apt-get update || true
+# Without --reinstall apt leaves a package it already has alone, also when its
+# files are gone. It is for a step that runs again; a new package installs as
+# usual. confold keeps edited configuration files, where dpkg would otherwise
+# stop to ask.
+apt-get install -y --reinstall -o Dpkg::Options::=--force-confold "$file"
+# dpkg takes a deleted configuration file for the administrator's choice and
+# leaves it out. Its confmiss option would bring back all of them, so only the
+# ones the recipe requires are taken from the deb. A path that is not in it is
+# left to the later steps and the check after them. A deb names its files with
+# or without a leading dot.
+for path; do
+  for member in ".$path" "${path#/}"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then break; fi
+    dpkg-deb --fsys-tarfile "$file" | tar -xp -C / --no-recursion -f - "$member" 2>/dev/null || rm -f "$path"
+  done
+done"#;
+
 /// Whether a path needs root to write: anywhere outside the home folder.
 fn needs_root(context: &Context, path: &str) -> bool {
     !context.real(path).starts_with(&context.home)
@@ -124,27 +150,12 @@ impl Step {
         let real = |path: &str| context.real(path).to_string_lossy().into_owned();
         let sha = |sha256: &Option<String>| sha256.clone().unwrap_or_default();
         match self {
-            Step::Deb { deb, sha256, .. } => vec![Command::shell(
-                concat!(
-                    "set -e; file=$(mktemp --suffix=.deb); trap 'rm -f \"$file\"' EXIT; ",
-                    "curl -fsSL -o \"$file\" \"$1\"; ",
-                    "if [ -n \"$2\" ]; then echo \"$2  $file\" | sha256sum -c --quiet; fi; ",
-                    "chmod 644 \"$file\"; ",
-                    // Its dependencies come from the indexes, which a fresh image
-                    // does not have.
-                    "apt-get update || true; ",
-                    // Without `--reinstall` apt leaves a package it already has
-                    // alone, also when its files are gone. It is for a step that
-                    // runs again; a new package installs as usual. dpkg takes a
-                    // deleted configuration file for the user's choice and leaves
-                    // it out, unless `confmiss` asks for it back. `confold` keeps
-                    // the edited ones, where dpkg would otherwise stop to ask.
-                    "apt-get install -y --reinstall -o Dpkg::Options::=--force-confmiss ",
-                    "-o Dpkg::Options::=--force-confold \"$file\""
-                ),
-                &[deb, &sha(sha256)],
-                true,
-            )],
+            Step::Deb { deb, sha256, .. } => {
+                let mut args = vec![deb.clone(), sha(sha256)];
+                args.extend(recipe.check.iter().map(|path| real(path)));
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                vec![Command::shell(INSTALL_DEB, &args, true)]
+            }
             Step::Archive { archive, into, sha256, strip } => vec![Command::shell(
                 concat!(
                     "set -e; file=$(mktemp); trap 'rm -f \"$file\"' EXIT; ",
@@ -419,7 +430,8 @@ into = "~/bin/wrapper"
     }
 
     /// A folder with a deb recipe whose package has a program, `~/opt/app`, and
-    /// two configuration files, `~/etc/app.conf` and `~/etc/edited.conf`.
+    /// three configuration files in `~/etc`: `app.conf`, `edited.conf` and
+    /// `unwanted.conf`.
     /// Returns the software declaring it with this `check`.
     fn deb_sandbox(root: &std::path::Path, check: &str) -> crate::Software {
         use std::os::unix::fs::PermissionsExt;
@@ -428,8 +440,9 @@ into = "~/bin/wrapper"
             ("dpkg-query", "#!/bin/sh\n[ -e \"$SANDBOX/registered\" ] && echo 'install ok installed'\n"),
             // As apt and dpkg do: a version it already has is not unpacked
             // again unless it is told to reinstall, a configuration file that
-            // was deleted stays away without `confmiss`, and an edited one
-            // stops an unattended run without `confold`.
+            // was deleted stays away without `confmiss`, which brings back all
+            // of them, and an edited one stops an unattended run without
+            // `confold`.
             (
                 "apt-get",
                 r#"#!/bin/sh
@@ -440,7 +453,7 @@ case " $* " in
   *) [ -e "$SANDBOX/registered" ] && exit 0 ;;
 esac
 mkdir -p "$home/opt" "$home/etc" && touch "$home/opt/app"
-for conf in app edited; do
+for conf in app edited unwanted; do
   file=$home/etc/$conf.conf
   if [ ! -e "$SANDBOX/registered" ]; then echo packaged > "$file"
   elif [ ! -e "$file" ]; then
@@ -450,6 +463,17 @@ for conf in app edited; do
   fi
 done
 touch "$SANDBOX/registered"
+"#,
+            ),
+            // The deb's files, at the paths they are installed at.
+            (
+                "dpkg-deb",
+                r#"#!/bin/sh
+[ "$1" = --fsys-tarfile ] && [ -e "$2" ] || exit 1
+files=$SANDBOX/files$SANDBOX/home/etc
+mkdir -p "$files"
+for conf in app edited unwanted; do echo packaged > "$files/$conf.conf"; done
+tar -cf - -C "$SANDBOX/files" .
 "#,
             ),
         ] {
@@ -505,7 +529,7 @@ into = "~/bin/wrapper"
     }
 
     #[test]
-    fn a_deleted_configuration_file_of_a_deb_comes_back_and_an_edited_one_stays() {
+    fn only_a_required_configuration_file_of_a_deb_comes_back() {
         let dir = tempfile::tempdir().expect("temp");
         let etc = dir.path().join("home/etc");
         let software = deb_sandbox(dir.path(), r#"["~/opt/app", "~/etc/app.conf"]"#);
@@ -517,9 +541,11 @@ into = "~/bin/wrapper"
         assert_eq!(round(), (0, true));
         std::fs::write(etc.join("edited.conf"), "mine").expect("written");
         std::fs::remove_file(etc.join("app.conf")).expect("removed");
+        std::fs::remove_file(etc.join("unwanted.conf")).expect("removed");
         assert_eq!(round(), (1, true));
         assert_eq!(std::fs::read_to_string(etc.join("app.conf")).expect("restored"), "packaged\n");
         assert_eq!(std::fs::read_to_string(etc.join("edited.conf")).expect("kept"), "mine");
+        assert!(!etc.join("unwanted.conf").exists());
         assert_eq!(round(), (0, true));
     }
 
