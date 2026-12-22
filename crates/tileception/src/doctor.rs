@@ -659,6 +659,31 @@ impl Default for Doctor {
     }
 }
 
+impl Doctor {
+    /// Drops the messages, the pictures in their answers and what was approved
+    /// in them. Pictures pasted for the next message are a draft and stay.
+    fn forget_conversation(&mut self) {
+        self.messages.clear();
+        self.pictures.clear();
+        self.approved.clear();
+    }
+}
+
+/// Puts a loaded picture in its place in `pictures`. Returns `false`, keeping
+/// nothing, when it is no longer waited for: `/clear` dropped its answer.
+fn finish_picture(
+    pictures: &mut std::collections::HashMap<String, Picture>,
+    url: String,
+    pixels: Option<Pixels>,
+) -> bool {
+    let Some(place) = pictures.get_mut(&url) else { return false };
+    *place = match pixels {
+        Some((rgba, width, height)) => Picture::Ready(Thumb::new(&rgba, (width, height))),
+        None => Picture::Failed,
+    };
+    true
+}
+
 /// The registry's arguments for an agent, which every copy is started with.
 fn launch_args(agent: &Agent) -> Vec<String> {
     match &agent.launch {
@@ -2081,11 +2106,9 @@ impl Tileception {
     fn doctor_loaded(&mut self, loaded: Loaded) {
         match loaded {
             Loaded::Picture(url, pixels) => {
-                let picture = match pixels {
-                    Some((rgba, width, height)) => Picture::Ready(Thumb::new(&rgba, (width, height))),
-                    None => Picture::Failed,
-                };
-                self.doctor.pictures.insert(url, picture);
+                if !finish_picture(&mut self.doctor.pictures, url, pixels) {
+                    return;
+                }
             }
             Loaded::Attachment(Ok((png, (rgba, width, height)))) => {
                 if self.doctor.attachments.len() < MAX_ATTACHMENTS {
@@ -3953,8 +3976,7 @@ impl Tileception {
         if self.doctor.busy {
             self.doctor_hit(Hit::Stop);
         }
-        self.doctor.messages.clear();
-        self.doctor.approved.clear();
+        self.doctor.forget_conversation();
         self.doctor.waiting = None;
         self.doctor.follow_up = None;
         self.doctor.form = None;
@@ -6154,6 +6176,26 @@ mod tests {
         assert_eq!(uninstall_offer(&on_path, false, false), None);
         // Run with npx or uvx: nothing of Wizard's to remove.
         assert_eq!(uninstall_offer(&packaged, true, false), None);
+    }
+
+    #[test]
+    fn clearing_drops_pictures_even_those_still_loading() {
+        let pixels = || Some((vec![0; 4], 1, 1));
+        let mut doctor = Doctor::default();
+        doctor.messages.push(Message::Agent("![a](a.png) ![b](b.png)".into()));
+        doctor.attachments.push(Attachment { png: Arc::from([0u8]), thumb: Thumb::new(&[0; 4], (1, 1)) });
+        for url in ["a.png", "b.png"] {
+            doctor.pictures.insert(url.into(), Picture::Loading);
+        }
+        assert!(finish_picture(&mut doctor.pictures, "a.png".into(), pixels()));
+        assert!(matches!(doctor.pictures["a.png"], Picture::Ready(_)));
+
+        doctor.forget_conversation();
+        assert!(doctor.messages.is_empty() && doctor.pictures.is_empty());
+        assert_eq!(doctor.attachments.len(), 1, "a pasted picture is a draft and stays");
+        // One that was still loading arrives after all.
+        assert!(!finish_picture(&mut doctor.pictures, "b.png".into(), pixels()));
+        assert!(doctor.pictures.is_empty());
     }
 
     #[test]
