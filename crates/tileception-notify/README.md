@@ -72,12 +72,14 @@ link activation and file/image loading. No sounds or UI are produced here.
 
 ## Validation
 
-Install Rust and `dbus-daemon`, then run from this directory:
+The tests need `dbus-daemon` on the builder; `make codespace` installs it on a
+Codespace. `make test` and `make lint` cover this crate. To check it alone, run
+from the repository root:
 
 ```sh
-env -u DBUS_SESSION_BUS_ADDRESS cargo test
-cargo clippy -- -D warnings
-cargo fmt --check
+cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test -p tileception-notify
+cargo plane clippy -p tileception-notify --all-targets -- -D warnings
+cargo plane fmt -p tileception-notify --check
 ```
 
 Every integration test launches its own
