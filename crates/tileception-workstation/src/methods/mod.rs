@@ -71,7 +71,10 @@ pub fn method(kind: Kind) -> &'static dyn Method {
 /// The actions that install `missing`, in the order given, which should be
 /// the store's install order (sources before what comes from them).
 pub fn plan(software: &Software, missing: &[Item], context: &Context) -> Vec<Action> {
-    missing.iter().map(|item| method(item.kind).install(item, software, context)).collect()
+    let mut actions: Vec<Action> =
+        missing.iter().map(|item| method(item.kind).install(item, software, context)).collect();
+    apt::refresh_first(&mut actions);
+    actions
 }
 
 /// The non-empty lines' first words, after `skip` header lines.

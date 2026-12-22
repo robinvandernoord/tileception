@@ -99,12 +99,12 @@ pub struct FlatpakRemote {
     pub url: String,
 }
 
-/// A Flatpak app: its ID, or a table naming the remote.
+/// A Flatpak app: its ID, or a table naming the remote and the branch.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum FlatpakEntry {
     App(String),
-    Full { app: String, remote: Option<String> },
+    Full { app: String, remote: Option<String>, branch: Option<String> },
 }
 
 impl FlatpakEntry {
@@ -119,6 +119,15 @@ impl FlatpakEntry {
         match self {
             FlatpakEntry::Full { remote: Some(remote), .. } => remote,
             _ => "flathub",
+        }
+    }
+
+    /// The branch: `stable` on Flathub unless it says otherwise. `None`, any
+    /// branch, for another remote, whose default is not known.
+    pub fn branch(&self) -> Option<&str> {
+        match self {
+            FlatpakEntry::Full { branch: Some(branch), .. } => Some(branch),
+            _ => (self.remote() == "flathub").then_some("stable"),
         }
     }
 }

@@ -93,15 +93,23 @@ fn needs_root(context: &Context, path: &str) -> bool {
 }
 
 impl Step {
+    /// The path it makes. Not known for a deb.
+    fn makes(&self) -> Option<&str> {
+        match self {
+            Step::Deb { .. } => None,
+            Step::Archive { into, .. } | Step::Copy { into, .. } => Some(into),
+            Step::Link { link, .. } => Some(link),
+            Step::Run { creates, .. } => creates.as_deref(),
+        }
+    }
+
     fn done(&self, context: &Context) -> bool {
         match self {
             Step::Deb { package, .. } => context
                 .runner
                 .run("dpkg-query", &["-W", "-f=${Status}", package])
                 .is_ok_and(|status| status.contains("install ok installed")),
-            Step::Archive { into, .. } | Step::Copy { into, .. } => context.exists(into),
-            Step::Link { link, .. } => context.exists(link),
-            Step::Run { creates, .. } => creates.as_deref().is_some_and(|path| context.exists(path)),
+            _ => self.makes().is_some_and(|path| context.exists(path)),
         }
     }
 
@@ -114,7 +122,11 @@ impl Step {
                     "set -e; file=$(mktemp --suffix=.deb); trap 'rm -f \"$file\"' EXIT; ",
                     "curl -fsSL -o \"$file\" \"$1\"; ",
                     "if [ -n \"$2\" ]; then echo \"$2  $file\" | sha256sum -c --quiet; fi; ",
-                    "chmod 644 \"$file\"; apt-get install -y \"$file\""
+                    "chmod 644 \"$file\"; ",
+                    // Its dependencies come from the indexes, which a fresh image
+                    // does not have.
+                    "apt-get update || true; ",
+                    "apt-get install -y \"$file\""
                 ),
                 &[deb, &sha(sha256)],
                 true,
@@ -184,12 +196,17 @@ impl Recipe {
         self.steps.iter().all(|step| step.done(context)) && self.check.iter().all(|path| context.exists(path))
     }
 
-    /// The steps that are not done yet, as one action. When all of them are
-    /// but a `check` path is missing, something they made is gone: every
-    /// step runs again.
+    /// The steps that are not done yet, as one action. When a `check` path is
+    /// missing that none of those makes, something a done step made is gone:
+    /// every step runs again.
     pub fn plan(&self, context: &Context) -> Action {
         let mut steps: Vec<&Step> = self.steps.iter().filter(|step| !step.done(context)).collect();
-        if steps.is_empty() && !self.installed(context) {
+        let made = |path: &str| {
+            let makes =
+                |step: &&Step| step.makes().is_some_and(|made| context.real(path).starts_with(context.real(made)));
+            steps.iter().any(makes)
+        };
+        if self.check.iter().any(|path| !context.exists(path) && !made(path)) {
             steps = self.steps.iter().collect();
         }
         let commands = steps.into_iter().flat_map(|step| step.commands(self, context)).collect();
@@ -319,6 +336,43 @@ into = "~/bin/wrapper"
         assert_eq!(round(), (vec![item], true));
         assert_eq!(round(), (Vec::new(), true));
         assert_eq!(std::fs::read_to_string(home.join("bin/wrapper")).expect("copied"), "x");
+    }
+
+    #[test]
+    fn a_missing_check_is_repaired_along_with_a_missing_step() {
+        let dir = tempfile::tempdir().expect("temp");
+        let home = dir.path().join("home");
+        let files = dir.path().join("files");
+        std::fs::create_dir_all(files.join("t3-1.0")).expect("folder");
+        std::fs::write(files.join("t3-1.0/t3"), "x").expect("written");
+        std::fs::write(files.join("t3-here"), "x").expect("written");
+        let archive = files.join("t3.tar");
+        let tar = ["-cf", &archive.to_string_lossy(), "-C", &files.to_string_lossy(), "t3-1.0"];
+        crate::Runner::run(&Real, "tar", &tar).expect("packed");
+        // The T3 recipe, in the home folder.
+        let recipe = T3_RECIPE
+            .replace("https://example.org/t3/t3-linux-x64.tar.gz", &format!("file://{}", archive.display()))
+            .replace("/opt/t3", "~/opt/t3")
+            .replace("/usr/local/bin", "~/bin");
+        let mut recipe: Recipe = toml::from_str(&recipe).expect("parses");
+        recipe.name = "t3".into();
+        recipe.dir = files;
+        let context = Context { runner: &Real, root: "/".into(), home: home.clone(), suite: "noble".into() };
+        let software = crate::Software { recipes: vec![recipe], ..Default::default() };
+        let round = || {
+            let missing = crate::drift(&software, &context).missing;
+            let report = crate::apply(&Real, &crate::plan(&software, &missing, &context), true);
+            (missing.len(), report.succeeded())
+        };
+        assert_eq!(round(), (1, true));
+        assert_eq!(round(), (0, true));
+        // The folder and the link are still there, the program and the
+        // wrapper are not.
+        std::fs::remove_file(home.join("opt/t3/t3")).expect("removed");
+        std::fs::remove_file(home.join(".local/bin/t3-here")).expect("removed");
+        assert_eq!(round(), (1, true));
+        assert_eq!(round(), (0, true));
+        assert!(home.join("opt/t3/t3").exists() && home.join(".local/bin/t3-here").exists());
     }
 
     #[test]

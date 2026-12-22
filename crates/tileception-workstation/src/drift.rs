@@ -81,7 +81,7 @@ pub fn drift(software: &Software, context: &Context) -> Drift {
 
 /// Adds an extra item to the store file of its kind, so that every machine
 /// installs it, with what installing it again needs: a snap's confinement
-/// and channel, a Flatpak app's remote. Items for which that cannot be found
+/// and channel, a Flatpak app's remote and branch. Items for which that cannot be found
 /// out (an AppImage's URL, a repository's key, a recipe's steps, an app from
 /// a remote the store does not declare) are described in the store by hand.
 pub fn adopt(store: &Store, item: &Item, context: &Context) -> Result<(), String> {
@@ -194,7 +194,7 @@ mod tests {
         Captured::default()
             .with("apt-mark showmanual", "git\nripgrep\nhtop\n")
             .with("snap list", "Name Version Rev Tracking Publisher Notes\nfirefox 1 1 latest/stable mozilla -\nspotify 1 1 latest/stable spotify -\n")
-            .with("flatpak list --app --system --columns=application", "org.gimp.GIMP\n")
+            .with("flatpak list --app --system --columns=application,branch", "org.gimp.GIMP\tstable\n")
             .with("flatpak remotes --system --columns=name", "flathub\n")
             .with("uv tool list", "ruff v0.4.1\n- ruff\n")
             .failing("cargo install --list", "cargo: not found")
@@ -274,8 +274,8 @@ mod tests {
         let runner = Captured::default()
             .with("snap list", "Name Version Rev Tracking Publisher Notes\ncode 1 1 latest/stable vscode classic\n")
             .with(
-                "flatpak list --app --system --columns=application,origin",
-                "org.gimp.GIMP\tflathub\norg.x.Y\tother\n",
+                "flatpak list --app --system --columns=application,origin,branch",
+                "org.gimp.GIMP\tflathub\tstable\norg.x.Y\tother\tbeta\n",
             );
         let context = context(&runner, dir.path());
         let code = Item::new(Kind::Snap, "code");
@@ -300,7 +300,10 @@ mod tests {
             .collect();
         assert_eq!(
             lines,
-            ["sudo snap install code --classic", "sudo flatpak install -y --noninteractive --system other org.x.Y",]
+            [
+                "sudo snap install code --classic",
+                "sudo flatpak install -y --noninteractive --system other org.x.Y//beta",
+            ]
         );
     }
 
@@ -375,10 +378,10 @@ mod tests {
         let lines: Vec<String> =
             plan.iter().flat_map(|action| action.commands.iter().map(|command| command.line())).collect();
         let update = lines.iter().position(|line| line.contains("apt-get update")).expect("an update");
-        let docker = lines.iter().position(|line| line == "sudo apt-get install -y docker-ce").expect("docker");
+        let docker = lines.iter().position(|line| line.ends_with("sh docker-ce")).expect("docker");
         assert!(update < docker, "{lines:#?}");
         assert!(lines.contains(
-            &"sudo flatpak install -y --noninteractive --system flathub org.keepassxc.KeePassXC".to_string()
+            &"sudo flatpak install -y --noninteractive --system flathub org.keepassxc.KeePassXC//stable".to_string()
         ));
         assert!(lines.contains(&"cargo binstall --no-confirm cargo-plane".to_string()));
         assert!(lines.contains(&"go install golang.org/x/tools/gopls@latest".to_string()));

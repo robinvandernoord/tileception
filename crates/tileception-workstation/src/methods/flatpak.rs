@@ -16,34 +16,61 @@ fn scope(user: bool) -> &'static str {
     if user { "--user" } else { "--system" }
 }
 
-/// How an installed app is declared: by its ID when it comes from Flathub,
-/// else with its remote. That remote must be declared already, because
-/// Flatpak does not tell the `.flatpakrepo` URL (with the signing key)
-/// another machine needs to add it.
+/// How an installed app is declared: by its ID when it is the stable branch
+/// from Flathub, else with its remote and branch. That remote must be
+/// declared already, because Flatpak does not tell the `.flatpakrepo` URL
+/// (with the signing key) another machine needs to add it.
 pub fn entry(app: &str, declared: &store::Flatpak, context: &Context) -> Result<Value, String> {
-    let list =
-        context.runner.run("flatpak", &["list", "--app", scope(declared.user), "--columns=application,origin"])?;
-    let origin = list
+    let scope = scope(declared.user);
+    let list = context.runner.run("flatpak", &["list", "--app", scope, "--columns=application,origin,branch"])?;
+    let rows: Vec<Vec<&str>> = list
         .lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>())
-        .find(|words| words.first() == Some(&app))
-        .ok_or_else(|| format!("flatpak:{app}: not installed ({})", scope(declared.user)))?
-        .get(1)
-        .map(|origin| origin.to_string())
-        .ok_or_else(|| format!("flatpak:{app}: flatpak does not say which remote it is from; declare it by hand"))?;
-    if origin == "flathub" {
+        .filter(|words| words.first() == Some(&app))
+        .collect();
+    let (origin, branch) = match rows.as_slice() {
+        [] => return Err(format!("flatpak:{app}: not installed ({scope})")),
+        [row] => match row[..] {
+            [_, origin, branch] => (origin, branch),
+            _ => {
+                return Err(format!(
+                    "flatpak:{app}: flatpak does not say which remote and branch it is from; declare it by hand"
+                ));
+            }
+        },
+        // The store declares an app once.
+        _ => return Err(format!("flatpak:{app}: several branches are installed; declare the one to keep by hand")),
+    };
+    if origin == "flathub" && branch == "stable" {
         return Ok(app.into());
-    }
-    if !declared.remotes.iter().any(|remote| remote.name == origin) {
-        return Err(format!(
-            "flatpak:{app}: comes from the remote {origin}, which the store does not declare; \
-             add it to `remotes` with its .flatpakrepo URL first"
-        ));
     }
     let mut table = InlineTable::new();
     table.insert("app", app.into());
-    table.insert("remote", origin.into());
+    if origin != "flathub" {
+        if !declared.remotes.iter().any(|remote| remote.name == origin) {
+            return Err(format!(
+                "flatpak:{app}: comes from the remote {origin}, which the store does not declare; \
+                 add it to `remotes` with its .flatpakrepo URL first"
+            ));
+        }
+        table.insert("remote", origin.into());
+    }
+    table.insert("branch", branch.into());
     Ok(table.into())
+}
+
+/// The installed apps in `flatpak list`'s application and branch columns.
+/// One that is there only in another branch than the store declares does not
+/// count.
+fn installed_apps(list: &str, declared: &store::Flatpak) -> BTreeSet<String> {
+    list.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let (app, branch) = (words.next()?, words.next());
+            let wanted = declared.apps.iter().find(|entry| entry.app_id() == app).and_then(|entry| entry.branch());
+            (wanted.is_none() || wanted == branch).then(|| app.to_string())
+        })
+        .collect()
 }
 
 impl Method for Flatpak {
@@ -53,11 +80,11 @@ impl Method for Flatpak {
 
     fn installed(&self, kind: Kind, software: &Software, context: &Context) -> Result<BTreeSet<String>, String> {
         let scope = scope(software.flatpak.user);
-        let args: &[&str] = match kind {
-            Kind::FlatpakRemote => &["remotes", scope, "--columns=name"],
-            _ => &["list", "--app", scope, "--columns=application"],
-        };
-        Ok(super::first_words(&context.runner.run("flatpak", args)?, 0))
+        let run = |args: &[&str]| context.runner.run("flatpak", args);
+        Ok(match kind {
+            Kind::FlatpakRemote => super::first_words(&run(&["remotes", scope, "--columns=name"])?, 0),
+            _ => installed_apps(&run(&["list", "--app", scope, "--columns=application,branch"])?, &software.flatpak),
+        })
     }
 
     fn reports_extra(&self, kind: Kind) -> bool {
@@ -78,15 +105,15 @@ impl Method for Flatpak {
                 })
                 .collect(),
             _ => {
-                let remote = software
-                    .flatpak
-                    .apps
-                    .iter()
-                    .find(|app| app.app_id() == item.name)
-                    .map_or("flathub", |app| app.remote());
+                let entry = software.flatpak.apps.iter().find(|app| app.app_id() == item.name);
+                let remote = entry.map_or("flathub", |app| app.remote());
+                let app = match entry.and_then(|app| app.branch()) {
+                    Some(branch) => format!("{}//{branch}", item.name),
+                    None => item.name.clone(),
+                };
                 vec![Command {
                     root: !user,
-                    ..Command::user("flatpak", &["install", "-y", "--noninteractive", scope, remote, &item.name])
+                    ..Command::user("flatpak", &["install", "-y", "--noninteractive", scope, remote, &app])
                 }]
             }
         };
@@ -102,7 +129,7 @@ mod tests {
     #[test]
     fn apps_and_remotes_are_listed_by_their_columns() {
         let runner = Captured::default()
-            .with("flatpak list --app --system --columns=application", "org.gimp.GIMP\norg.keepassxc.KeePassXC\n")
+            .with("flatpak list --app --system --columns=application,branch", "org.gimp.GIMP\tstable\norg.x.Y\tbeta\n")
             .with("flatpak remotes --system --columns=name", "flathub\n");
         let root = tempfile::tempdir().expect("temp");
         let context = context(&runner, root.path());
@@ -117,8 +144,8 @@ mod tests {
         // Flathub and GIMP are there for the user only, KeePassXC only
         // system-wide.
         let runner = Captured::default()
-            .with("flatpak list --app --user --columns=application", "org.gimp.GIMP\n")
-            .with("flatpak list --app --system --columns=application", "org.keepassxc.KeePassXC\n")
+            .with("flatpak list --app --user --columns=application,branch", "org.gimp.GIMP\tstable\n")
+            .with("flatpak list --app --system --columns=application,branch", "org.keepassxc.KeePassXC\tstable\n")
             .with("flatpak remotes --user --columns=name", "flathub\n")
             .with("flatpak remotes --system --columns=name", "");
         let root = tempfile::tempdir().expect("temp");
@@ -153,6 +180,53 @@ apps = ["org.gimp.GIMP"]"#,
             "flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo"
         );
         let app = Flatpak.install(&Item::new(Kind::Flatpak, "org.gimp.GIMP"), &software, &context);
-        assert_eq!(app.commands[0].line(), "flatpak install -y --noninteractive --user flathub org.gimp.GIMP");
+        assert_eq!(app.commands[0].line(), "flatpak install -y --noninteractive --user flathub org.gimp.GIMP//stable");
+    }
+
+    #[test]
+    fn another_branch_does_not_count() {
+        let missing = |entry: &str, installed: &str| {
+            let software = Software {
+                flatpak: toml::from_str(&format!("apps = [{entry}]")).expect("parses"),
+                ..Software::default()
+            };
+            let runner = Captured::default()
+                .with("flatpak list --app --system --columns=application,branch", installed)
+                .with("flatpak remotes --system --columns=name", "flathub\nother\n");
+            let root = tempfile::tempdir().expect("temp");
+            let drift = crate::drift(&software, &context(&runner, root.path()));
+            assert!(drift.extra.is_empty(), "{drift:?}");
+            !drift.missing.is_empty()
+        };
+        let beta = r#"{ app = "org.x.Y", remote = "other", branch = "beta" }"#;
+        assert!(missing(beta, "org.x.Y\tstable\n"));
+        assert!(!missing(beta, "org.x.Y\tstable\norg.x.Y\tbeta\n"));
+        // From Flathub it is the stable branch, from elsewhere any.
+        assert!(missing(r#""org.x.Y""#, "org.x.Y\tbeta\n"));
+        assert!(!missing(r#"{ app = "org.x.Y", remote = "other" }"#, "org.x.Y\tbeta\n"));
+    }
+
+    #[test]
+    fn entries_keep_the_remote_and_branch() {
+        let declared: store::Flatpak =
+            toml::from_str(r#"remotes = [{ name = "other", url = "https://x" }]"#).expect("parses");
+        let runner = Captured::default().with(
+            "flatpak list --app --system --columns=application,origin,branch",
+            "a.Stable\tflathub\tstable\na.Old\tflathub\t23.08\na.Beta\tother\tbeta\na.Other\tother\tstable\n\
+             a.Both\tother\tbeta\na.Both\tother\tstable\na.Bare\tother\n",
+        );
+        let root = tempfile::tempdir().expect("temp");
+        let context = context(&runner, root.path());
+        let written = |app: &str| entry(app, &declared, &context).map(|value| value.to_string());
+        assert_eq!(written("a.Stable").expect("an entry"), r#""a.Stable""#);
+        assert_eq!(written("a.Old").expect("an entry"), r#"{ app = "a.Old", branch = "23.08" }"#);
+        assert_eq!(written("a.Beta").expect("an entry"), r#"{ app = "a.Beta", remote = "other", branch = "beta" }"#);
+        assert_eq!(
+            written("a.Other").expect("an entry"),
+            r#"{ app = "a.Other", remote = "other", branch = "stable" }"#
+        );
+        assert!(written("a.Both").expect_err("two").contains("several branches"));
+        assert!(written("a.Bare").is_err());
+        assert!(written("a.Absent").expect_err("absent").contains("not installed"));
     }
 }

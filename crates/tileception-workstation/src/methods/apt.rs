@@ -17,7 +17,9 @@ const SOURCES: &str = "/etc/apt/sources.list.d";
 /// index through it, so that its presence proves both: after a failed
 /// refresh the repository is still missing and the whole step runs again.
 /// Only this repository is refreshed, with any failure an error (apt
-/// otherwise only warns about downloads), so others cannot fail it.
+/// otherwise only warns about downloads), so others cannot fail it. The
+/// distribution's own index is refreshed before installing packages
+/// ([`refresh_first`]).
 const ADD_REPOSITORY: &str = r#"set -e
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 curl -fsSL -o "$tmp/key" "$2"
@@ -31,6 +33,21 @@ apt-get update -o Dir::Etc::sourcelist="$tmp/$1.sources" -o Dir::Etc::sourcepart
   -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any
 install -D -m 0644 "$tmp/$1.sources" "/etc/apt/sources.list.d/$1.sources.new"
 mv "/etc/apt/sources.list.d/$1.sources.new" "/etc/apt/sources.list.d/$1.sources""#;
+
+/// Refreshes every configured index, then installs the package. A failed
+/// refresh does not stop the install: one broken source should not block
+/// packages from the others, and a package that needed it fails by itself
+/// and is tried again with another refresh.
+const REFRESH_AND_INSTALL: &str = r#"apt-get update || true
+exec apt-get install -y "$1""#;
+
+/// Makes the first package in a plan refresh the indexes for all of them. A
+/// fresh image has none, and adding a repository fetches only its own.
+pub(super) fn refresh_first(actions: &mut [Action]) {
+    if let Some(action) = actions.iter_mut().find(|action| action.item.kind == Kind::Apt) {
+        action.commands = vec![Command::shell(REFRESH_AND_INSTALL, &[&action.item.name], true)];
+    }
+}
 
 impl Method for Apt {
     fn kinds(&self) -> &'static [Kind] {
@@ -157,9 +174,51 @@ mod tests {
         }
     }
 
+    /// A script in the sandbox's `bin`.
+    fn stand_in(root: &std::path::Path, name: &str, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("bin").join(name);
+        std::fs::write(&path, script).expect("written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    }
+
+    #[test]
+    fn packages_are_installed_from_fresh_indexes() {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("bin")).expect("folder");
+        // A fresh image: installing works only once `update` has succeeded.
+        stand_in(
+            &root,
+            "apt-get",
+            r#"#!/bin/sh
+echo "$*" >> "$SANDBOX/ran"
+case $1 in
+  update) [ -e "$SANDBOX/online" ] && touch "$SANDBOX/lists" ;;
+  *) [ -e "$SANDBOX/lists" ] ;;
+esac
+"#,
+        );
+        let runner = Sandbox { root: root.clone() };
+        let context = context(&runner, &root);
+        let missing = ["git", "ripgrep"].map(|name| Item::new(Kind::Apt, name));
+        let round = || {
+            let report = crate::apply(&runner, &crate::plan(&Software::default(), &missing, &context), true);
+            let ran = std::fs::read_to_string(root.join("ran")).expect("read");
+            std::fs::remove_file(root.join("ran")).expect("removed");
+            (report.done.len(), ran)
+        };
+        let ran = "update\ninstall -y git\ninstall -y ripgrep\n".to_string();
+        assert_eq!(round(), (0, ran.clone()));
+        std::fs::write(root.join("online"), "").expect("written");
+        assert_eq!(round(), (2, ran.clone()));
+        // A source that fails does not block packages apt already knows.
+        std::fs::remove_file(root.join("online")).expect("removed");
+        assert_eq!(round(), (2, ran));
+    }
+
     #[test]
     fn a_failed_refresh_is_tried_again() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("temp");
         let root = dir.path().to_path_buf();
         std::fs::create_dir_all(root.join("bin")).expect("folder");
@@ -167,9 +226,7 @@ mod tests {
             ("curl", "#!/bin/sh\necho '-----BEGIN PGP PUBLIC KEY BLOCK-----' > \"$3\"\n"),
             ("apt-get", "#!/bin/sh\necho \"$1\" >> \"$SANDBOX/ran\"\n[ -e \"$SANDBOX/online\" ]\n"),
         ] {
-            let path = root.join("bin").join(name);
-            std::fs::write(&path, script).expect("written");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
+            stand_in(&root, name, script);
         }
         let mut software = Software::default();
         software.apt.repositories.push(AptRepository {
