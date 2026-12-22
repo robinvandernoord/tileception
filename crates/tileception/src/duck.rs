@@ -31,6 +31,7 @@ use crate::{
     Tileception,
     config::Mods,
     doctor::Message,
+    generations::TwoGen,
     render::OutputElement,
     shapes::Shape,
     text_input::TextInput,
@@ -257,7 +258,7 @@ pub struct Duck {
     grew: (usize, Instant),
     seed: u64,
     sprites: RefCell<HashMap<SpriteKey, Option<MemoryRenderBuffer>>>,
-    tails: RefCell<HashMap<TailKey, Option<MemoryRenderBuffer>>>,
+    tails: RefCell<TwoGen<TailKey, Option<MemoryRenderBuffer>>>,
     /// How the duck was last drawn, to tell its own steps from other changes.
     drawn: Cell<Option<Look>>,
     /// The duck looked different in the frame just drawn.
@@ -314,7 +315,7 @@ impl Default for Duck {
             grew: (0, now),
             seed,
             sprites: Default::default(),
-            tails: Default::default(),
+            tails: RefCell::new(TwoGen::new(16)),
             drawn: Cell::new(None),
             changed: Cell::new(false),
         }
@@ -1380,8 +1381,8 @@ impl Tileception {
         let border = theme.border.straight_rgba8();
         let (width, height) = ((20.0 * self.scale).round() as u32, (12.0 * self.scale).round() as u32);
         let key = (below, fill, border, width);
-        if let Some(tail) = self.duck.tails.borrow().get(&key) {
-            return tail.clone();
+        if let Some(tail) = self.duck.tails.borrow_mut().get(&key).cloned() {
+            return tail;
         }
         let flip = if below { r#" transform="translate(0 12) scale(1 -1)""# } else { "" };
         let svg = format!(
