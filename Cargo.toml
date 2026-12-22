@@ -7,12 +7,12 @@ members = [
   "crates/tileception-media",
   "crates/tileception-acp",
   "crates/tileception-home",
-  "crates/tileception",
-]
-exclude = [
   "crates/tileception-apps",
   "crates/tileception-auth",
   "crates/tileception-notify",
+  "crates/tileception",
+]
+exclude = [
   "crates/tileception-handoff-web",
 ]
 

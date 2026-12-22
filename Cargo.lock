@@ -3454,6 +3454,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
+name = "rpassword"
+version = "7.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rtoolbox"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4283,17 +4304,19 @@ dependencies = [
 
 [[package]]
 name = "tileception-apps"
-version = "0.1.0"
+version = "0.32.0"
 dependencies = [
  "unicode-normalization",
 ]
 
 [[package]]
 name = "tileception-auth"
-version = "0.1.0"
+version = "0.32.0"
 dependencies = [
  "libc",
+ "rpassword",
  "secrecy",
+ "tempfile",
  "zeroize",
 ]
 
@@ -4353,7 +4376,7 @@ dependencies = [
 
 [[package]]
 name = "tileception-notify"
-version = "0.1.0"
+version = "0.32.0"
 dependencies = [
  "ammonia",
  "serde",

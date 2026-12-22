@@ -1,11 +1,9 @@
 [package]
 name = "tileception-auth"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
-license = "MIT"
+license.workspace = true
 description = "Single-flight Linux-PAM password authentication for Tileception"
-
-[workspace]
 
 [lints.rust]
 unsafe_code = "deny"

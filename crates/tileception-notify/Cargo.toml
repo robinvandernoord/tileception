@@ -1,11 +1,9 @@
 [package]
 name = "tileception-notify"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
-license = "MIT"
+license.workspace = true
 description = "Threaded desktop notification service for Tileception"
-
-[workspace]
 
 [lints.rust]
 unsafe_code = "deny"

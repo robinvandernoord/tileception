@@ -1,11 +1,9 @@
 [package]
 name = "tileception-apps"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
-license = "MIT"
+license.workspace = true
 description = "Desktop application discovery, launcher search, and icon lookup"
-
-[workspace]
 
 [lints.rust]
 unsafe_code = "deny"
