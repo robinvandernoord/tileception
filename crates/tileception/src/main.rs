@@ -467,6 +467,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     // Restart replaces this process without running its destructors.
     drop(state.recording.take());
+    drop(state.display_export.take());
     let _ = std::fs::remove_file(&socket);
     state.clipboard.stop();
     // Logging out, quitting and restarting close no windows.

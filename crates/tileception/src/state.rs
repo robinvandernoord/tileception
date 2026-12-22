@@ -171,6 +171,8 @@ pub struct Tileception {
     pub fade_in: crate::render::FadeIn,
     /// XDG entries waiting for Xwayland startup to finish.
     pub pending_autostart: Vec<tileception_apps::AutostartEntry>,
+    /// The export of DISPLAY to D-Bus, stopped before a restart.
+    pub display_export: Option<crate::xwayland::DisplayExport>,
     /// Private buses for the notification service and media players (tests),
     /// which also allow starting them nested or headless.
     pub notification_bus: Option<String>,
@@ -502,6 +504,7 @@ impl Tileception {
             app_launcher: None,
             fade_in: Default::default(),
             pending_autostart: Vec::new(),
+            display_export: None,
             notification_bus: None,
             media_bus: None,
             appearance: None,
