@@ -27,12 +27,6 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            .
-            crates/tileception-apps
-            crates/tileception-auth
-            crates/tileception-notify
       - name: Configure cargo-plane for local builds
         run: |
           make tools
@@ -52,12 +46,6 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends $(scripts/deps.sh list build recommended) dbus-daemon fonts-dejavu-core
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            .
-            crates/tileception-apps
-            crates/tileception-auth
-            crates/tileception-notify
       - name: Configure cargo-plane for local builds
         run: |
           make tools
