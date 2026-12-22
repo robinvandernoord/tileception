@@ -15,7 +15,8 @@
 # RUST_TOOLCHAIN (default: stable), DOCKER_ARGS for extra `docker run`
 # options (a proxy, a CA certificate), and DEB_CARGO_CACHE, a directory that
 # keeps Cargo's registry/ and git/ between builds, so crates are downloaded
-# once. Its files are handed to the calling user after each successful build.
+# once. Its files are handed to the calling user after each build, even a
+# failed one.
 set -eu
 cd "$(dirname "$0")/.."
 
