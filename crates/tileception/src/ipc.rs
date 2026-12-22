@@ -39,8 +39,8 @@ pub fn listen(event_loop: &mut EventLoop<'static, Tileception>, path: &Path) -> 
 /// reply.
 const CONNECT_WAIT: Duration = Duration::from_secs(5);
 
-/// The most a command may take, its newline included. Long enough for the
-/// screens and windows `pick-source` lists.
+/// The most a command may take, its newline included but not [`COUNTED`]. Long
+/// enough for the screens and windows `pick-source` lists.
 const COMMAND_MAX: usize = 64 * 1024;
 
 /// The most connections open at once, those waiting for a deferred reply
@@ -365,7 +365,14 @@ enum Input {
 fn read_command(stream: &UnixStream, input: &mut Vec<u8>) -> std::io::Result<Input> {
     let mut buffer = [0; 4096];
     loop {
-        let room = (COMMAND_MAX - input.len()).min(buffer.len());
+        // A command that asks for the length of its reply may be as long as
+        // one that does not, so its marker does not take the newline's place.
+        let marked = input.get(COMMAND_MAX - 1) == Some(&(COUNTED as u8));
+        let max = COMMAND_MAX + usize::from(marked);
+        if input.len() >= max {
+            return Ok(Input::TooLong);
+        }
+        let room = (max - input.len()).min(buffer.len());
         let Some(count) = receive(stream, &mut buffer[..room])? else { return Ok(Input::Partial) };
         let newline = buffer[..count].iter().position(|byte| *byte == b'\n');
         input.extend_from_slice(&buffer[..newline.unwrap_or(count)]);
@@ -376,9 +383,6 @@ fn read_command(stream: &UnixStream, input: &mut Vec<u8>) -> std::io::Result<Inp
         }
         if count == 0 {
             return Ok(Input::Nothing);
-        }
-        if input.len() >= COMMAND_MAX {
-            return Ok(Input::TooLong);
         }
     }
 }
@@ -618,8 +622,12 @@ pub fn request(args: &[String]) -> std::io::Result<String> {
 
 /// Sends `command` and reads the whole reply; an error when the connection
 /// closed before the end of it.
+///
+/// Only the first line is a command: the compositor ignores what follows, so
+/// that is not sent, and the marker goes where the compositor looks for it.
 fn exchange(mut stream: UnixStream, command: &str) -> std::io::Result<String> {
-    stream.write_all(format!("{command}{COUNTED}\n").as_bytes())?;
+    let line = command.split('\n').next().unwrap_or_default();
+    stream.write_all(format!("{line}{COUNTED}\n").as_bytes())?;
     let mut received = Vec::new();
     stream.read_to_end(&mut received)?;
     whole_reply(received)
@@ -837,9 +845,12 @@ mod tests {
     }
 
     /// The client's side in a thread, for the test to run the loop meanwhile.
-    fn exchange_in_thread(server: &Server, command: &'static str) -> std::thread::JoinHandle<std::io::Result<String>> {
-        let stream = server.connect();
-        std::thread::spawn(move || exchange(stream, command))
+    fn exchange_in_thread(
+        server: &Server,
+        command: impl Into<String>,
+    ) -> std::thread::JoinHandle<std::io::Result<String>> {
+        let (stream, command) = (server.connect(), command.into());
+        std::thread::spawn(move || exchange(stream, &command))
     }
 
     #[test]
@@ -858,6 +869,43 @@ mod tests {
         answer_later(&mut server.fake, LATER, Ok("done\n".into()));
         assert_eq!(client.join().unwrap().unwrap(), "done\n");
         assert_eq!(server.fake.ran, ["echo one", "bad", "nothing", "big", "later"]);
+    }
+
+    #[test]
+    fn the_client_asks_for_the_length_on_the_first_line() {
+        for command in ["echo one", "echo one\n", "echo one\necho two", "echo one\n\n"] {
+            let (client, mut compositor) = UnixStream::pair().unwrap();
+            compositor.write_all(format!("{COUNTED}9\ncut").as_bytes()).unwrap();
+            compositor.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(exchange(client, command).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+            assert_eq!(read_all(&mut compositor), format!("echo one{COUNTED}\n"));
+        }
+        // The compositor counts the reply to such a command.
+        let mut server = Server::start("lines");
+        let client = exchange_in_thread(&server, "echo one\necho two\n");
+        server.run_until(|_| client.is_finished());
+        assert_eq!(client.join().unwrap().unwrap(), "ran echo one\n");
+        assert_eq!(server.fake.ran, ["echo one"]);
+    }
+
+    #[test]
+    fn the_client_may_send_the_longest_command() {
+        let mut server = Server::start("longest");
+        let longest = "a".repeat(COMMAND_MAX - 1);
+        let client = exchange_in_thread(&server, longest.clone());
+        server.run_until(|_| client.is_finished());
+        assert_eq!(client.join().unwrap().unwrap(), format!("ran {longest}\n"));
+        assert_eq!(server.fake.ran.len(), 1);
+        // One more is as much too long as without the marker.
+        let client = exchange_in_thread(&server, format!("{longest}a"));
+        server.run_until(|_| client.is_finished());
+        assert_eq!(client.join().unwrap().unwrap(), "error: command too long\n");
+        // The marker makes room for the newline only.
+        let mut client = server.connect();
+        client.write_all(format!("{longest}{COUNTED}a\n").as_bytes()).unwrap();
+        server.settle();
+        assert_eq!(read_all(&mut client), "error: command too long\n");
+        assert_eq!(server.fake.ran.len(), 1);
     }
 
     #[test]
