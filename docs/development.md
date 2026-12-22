@@ -438,6 +438,13 @@ is unavailable. `tileception msg handoff` shows whether
 video is on and, per window shown elsewhere, how many bytes went as tiles and
 as video.
 
+To compare the speed of the picture and video code before and after a change,
+run its timing test on both. It prints times and checks nothing:
+
+```sh
+cargo plane test --release -p tileception-handoff --lib -- --ignored --nocapture timing
+```
+
 For browser handoff, see the [browser client's headless test setup](../crates/tileception-handoff-web/README.md#try-it-headless).
 
 See [Troubleshooting](troubleshooting.md) for logs and runtime diagnostics.

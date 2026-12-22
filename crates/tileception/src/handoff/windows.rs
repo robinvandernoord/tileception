@@ -2054,7 +2054,8 @@ mod tests {
 
     #[test]
     fn areas_must_lie_within_the_canvas() {
-        let canvas = Canvas { width: 100, height: 50, pixels: Vec::new() };
+        let mut canvas = Canvas::default();
+        assert!(canvas.fit(100, 50));
         assert!(within(Area { left: 0, top: 0, width: 100, height: 50 }, &canvas));
         assert!(!within(Area { left: 1, top: 0, width: 100, height: 50 }, &canvas));
         assert!(!within(Area { left: 0, top: 0, width: 0, height: 50 }, &canvas));

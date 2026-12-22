@@ -19,6 +19,8 @@ mod picture;
 mod secure;
 #[cfg(feature = "service")]
 mod service;
+#[cfg(all(test, feature = "service"))]
+mod timing;
 #[cfg(feature = "service")]
 pub mod video;
 pub mod web;
