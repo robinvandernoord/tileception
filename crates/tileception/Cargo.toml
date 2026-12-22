@@ -13,6 +13,15 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+# Both are on by default, and packaged builds keep them. Building without them
+# leaves out about 75 crates (see docs/development.md, "Cargo features").
+[features]
+default = ["nested", "handoff-web"]
+# `--nested`: running in a window inside another desktop.
+nested = ["smithay/backend_winit"]
+# Browsers connecting to handoff over WebTransport.
+handoff-web = ["tileception-handoff/web"]
+
 [dependencies]
 tileception-core = { path = "../tileception-core" }
 tileception-auth = { path = "../tileception-auth" }
@@ -20,7 +29,7 @@ tileception-apps = { path = "../tileception-apps" }
 tileception-notify = { path = "../tileception-notify" }
 tileception-media = { path = "../tileception-media" }
 tileception-acp = { path = "../tileception-acp" }
-tileception-handoff = { path = "../tileception-handoff" }
+tileception-handoff = { path = "../tileception-handoff", default-features = false, features = ["service"] }
 tileception-home = { path = "../tileception-home" }
 tileception-updates = { path = "../tileception-updates" }
 getrandom = "0.3"
@@ -76,7 +85,6 @@ rodio = { version = "0.23", default-features = false, features = [
 version = "0.7"
 default-features = false
 features = [
-  "backend_winit",
   "backend_drm",
   "backend_gbm",
   "backend_egl",

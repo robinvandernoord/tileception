@@ -114,6 +114,8 @@ fmt: tools
 lint: tools
 	cargo plane fmt --all --check
 	cargo plane clippy --workspace --all-targets -- -D warnings
+	@# With -p: --workspace would turn tileception-handoff's web feature back on.
+	cargo plane clippy -p tileception --no-default-features --all-targets -- -D warnings
 	@for c in $(CRATES); do echo "== $$c"; (cd $$c && cargo plane fmt --check && cargo plane clippy --all-targets -- -D warnings) || exit 1; done
 
 install: tools
