@@ -485,6 +485,9 @@ pub struct TextInput {
     /// The text is drawn masked, as a password is until it is revealed:
     /// copying and cutting are off meanwhile.
     pub hidden: bool,
+    /// The text is a secret, also while it is revealed: `click` then leaves
+    /// no copy of it in the text renderer.
+    pub secret: bool,
     multiline: bool,
     code: bool,
     read_only: bool,
@@ -500,6 +503,7 @@ impl Default for TextInput {
             cursor: 0,
             anchor: None,
             hidden: false,
+            secret: false,
             multiline: false,
             code: false,
             read_only: false,
@@ -704,7 +708,11 @@ impl TextInput {
         x_pos: f32,
         extend: bool,
     ) {
-        let position = renderer.field_hit(&self.text, font, size, width, self.cursor, x_pos);
+        let position = if self.secret {
+            renderer.field_hit_once(&self.text, font, size, width, self.cursor, x_pos)
+        } else {
+            renderer.field_hit(&self.text, font, size, width, self.cursor, x_pos)
+        };
         self.press(position, extend);
     }
 

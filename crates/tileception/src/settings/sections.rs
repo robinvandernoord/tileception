@@ -148,7 +148,8 @@ impl Tileception {
             };
             let width = rect.w - draw::field_extra(field, screen.kind) - 24.;
             // A secret stays masked until it is revealed.
-            input.hidden = matches!(field.form, Form::Secret) && !screen.reveal;
+            input.secret = matches!(field.form, Form::Secret);
+            input.hidden = input.secret && !screen.reveal;
             input.click_masked(
                 &mut text,
                 "*",
