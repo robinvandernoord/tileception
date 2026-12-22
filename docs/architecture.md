@@ -72,6 +72,10 @@ with the wire format in `tileception-handoff`).
 - The receiver copies only the tiles and video areas a picture painted into its
   render buffer, and only those are uploaded and drawn again (`Unshown` in
   `windows.rs`). The buffer is made anew only when the picture changes size.
+  Areas are gathered into at most four boxes, each uploaded on its own just
+  before drawing: Smithay uploads one box around all new damage, which for
+  changes in opposite corners is the whole window, and draws a whole buffer
+  again when it is more than four commits behind.
 - Up to six pictures, or about 64 KiB, may wait for an answer at once
   (`InFlight` in `stream.rs`). With one at a time, nothing follows a lost packet
   to reveal it, so the picture stands still until a timeout.
