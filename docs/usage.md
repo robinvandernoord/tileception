@@ -406,7 +406,14 @@ or pm, is the next three o'clock, morning or afternoon; write `03:00` or
 Plain sentences work too, without `timer` in front: "set a timer for 10
 minutes", "10 minute timer for tea", "set an alarm at 7", "remind me at 3 to
 call the dentist", "remind me to stretch in 20 minutes" or "wake me up at
-6:30". The first row previews the timer or alarm and when it will go off.
+6:30". Rephrasings such as "can you time 45 seconds for me", "set a 5 minute
+timer", "count down from 90 seconds" or "remind me in an hour and a half"
+work as well, and so do lengths and times in words: "half an hour", "a
+quarter of an hour", "at seven", "at half past 6" or "at quarter to 8". Dutch
+works the same way: "zet een timer van 10 minuten", "kun je een timer van een
+kwartier zetten", "herinner me over 20 minuten om te rekken" or "wekker om
+half acht", which is 7:30. "half 8" with digits is read as Dutch too. The
+first row previews the timer or alarm and when it will go off.
 
 Each timer shows as a card under the launcher whenever it is open, with the
 time left, a bar for how far it is, and buttons to add a minute, pause or

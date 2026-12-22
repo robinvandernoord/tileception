@@ -64,14 +64,31 @@ pub fn command(text: &str) -> Option<&str> {
     text.trim_start().strip_prefix('>').map(str::trim)
 }
 
-/// "time in tokyo", "tokyo time", "what time is it in new york".
+/// "time in tokyo", "tokyo time", "what time is it in new york", "what's the
+/// time in sydney", and in Dutch "hoe laat is het in tokyo" or "tijd in
+/// london". Place names stay as the zone database spells them.
 fn time_in(text: &str, now: i64) -> Option<Answer> {
+    const ASKING: [&str; 12] = [
+        "what time is it now in ",
+        "what time is it in ",
+        "what's the time in ",
+        "whats the time in ",
+        "what is the time in ",
+        "current time in ",
+        "time now in ",
+        "time in ",
+        "time at ",
+        "hoe laat is het nu in ",
+        "hoe laat is het in ",
+        "tijd in ",
+    ];
     let lower = text.to_lowercase();
     let lower = lower.trim_end_matches('?').trim();
-    let place = ["what time is it in ", "current time in ", "time in ", "time at "]
+    let place = ASKING
         .iter()
         .find_map(|prefix| lower.strip_prefix(prefix))
-        .or_else(|| lower.strip_suffix(" time"))?;
+        .or_else(|| lower.strip_suffix(" time"))
+        .or_else(|| lower.strip_suffix(" tijd"))?;
     let (name, zone) = zones::find(place)?;
     let local = zone.local(now);
     let there = Civil::from_seconds(now + local.offset);
@@ -480,7 +497,19 @@ mod tests {
         if !Path::new("/usr/share/zoneinfo/Asia/Tokyo").exists() {
             return;
         }
-        for text in ["time in tokyo", "Tokyo time", "what time is it in Tokyo?", "time in japan"] {
+        for text in [
+            "time in tokyo",
+            "Tokyo time",
+            "what time is it in Tokyo?",
+            "time in japan",
+            "what's the time in Tokyo",
+            "what is the time in tokyo?",
+            "time now in tokyo",
+            "hoe laat is het in Tokyo?",
+            "hoe laat is het nu in tokyo",
+            "tijd in tokyo",
+            "tokyo tijd",
+        ] {
             let answer = first(text).unwrap_or_else(|| panic!("{text}"));
             assert_eq!(answer.title, "21:00", "{text}");
             assert!(answer.detail.contains("JST (UTC+9)"), "{}", answer.detail);

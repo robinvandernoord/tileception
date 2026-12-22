@@ -344,21 +344,29 @@ impl Ask {
 /// comes first or last: "10m tea", "tea 10m", "for 1 hour 30 minutes", "at
 /// 15:30 call the dentist", "call the dentist at 3", "stretch in 20 min".
 /// A bare number is minutes, and "2:30" without "at" is minutes and seconds.
+/// Dutch reads the same way: "over 10 minuten thee", "om half acht".
 fn parse(query: &str) -> Option<(Ask, String)> {
     let words: Vec<&str> = query.split_whitespace().collect();
     let word = |index: usize| words.get(index).map(|word| word.to_lowercase()).unwrap_or_default();
     let label = |words: &[&str]| {
-        let filler =
-            |first: &&str| ["to", "for", "about", "that"].iter().any(|filler| first.eq_ignore_ascii_case(filler));
-        words[usize::from(words.first().is_some_and(filler))..].join(" ")
+        let word_is = |index: usize, among: &[&str]| {
+            words.get(index).is_some_and(|word| among.iter().any(|filler| word.eq_ignore_ascii_case(filler)))
+        };
+        // "om te rekken" is Dutch for "to stretch".
+        let skip = if word_is(0, &["om"]) && word_is(1, &["te"]) {
+            2
+        } else {
+            usize::from(word_is(0, &["to", "for", "about", "that", "voor", "aan", "dat"]))
+        };
+        words[skip..].join(" ")
     };
     // The time first.
     match word(0).as_str() {
-        "for" | "in" => {
+        "for" | "in" | "voor" | "over" => {
             let (seconds, used) = duration(&words[1..])?;
             return Some((Ask::Length(seconds), label(&words[1 + used..])));
         }
-        "at" => {
+        "at" | "om" | "op" => {
             let (clock, used, _) = time_of_day(&words[1..])?;
             return Some((Ask::Time(clock), label(&words[1 + used..])));
         }
@@ -375,11 +383,11 @@ fn parse(query: &str) -> Option<(Ask, String)> {
         let rest = &words[from..];
         let ends = |used: usize| from + used == words.len();
         match word(from).as_str() {
-            "for" | "in" => {
+            "for" | "in" | "voor" | "over" => {
                 let (seconds, used) = duration(&rest[1..])?;
                 ends(1 + used).then(|| (Ask::Length(seconds), label(&words[..from])))
             }
-            "at" => {
+            "at" | "om" | "op" => {
                 let (clock, used, _) = time_of_day(&rest[1..])?;
                 ends(1 + used).then(|| (Ask::Time(clock), label(&words[..from])))
             }
@@ -392,15 +400,23 @@ fn parse(query: &str) -> Option<(Ask, String)> {
 }
 
 /// The time of day at the start of the words, how many words it takes and
-/// whether it says am or pm: "15:30", "3", "3pm", "3:30 pm", "noon".
+/// whether it says which time for certain: "15:30", "3", "3pm", "3:30 pm",
+/// "noon", "seven", "half past 7", "quarter to 8", and in Dutch "7 uur",
+/// "half acht" (7:30) or "kwart over 3".
 fn time_of_day(words: &[&str]) -> Option<(Clock, usize, bool)> {
     let first = words.first()?.to_lowercase();
     let exact = |hour: u32| Some((Clock { hour, minute: 0, either: false }, 1, true));
     match first.as_str() {
         "noon" | "midday" => return exact(12),
-        "midnight" => return exact(0),
+        "midnight" | "middernacht" => return exact(0),
         _ => {}
     }
+    if let Some(found) = past_or_to(words) {
+        return Some(found);
+    }
+    // "seven" or "zeven uur": the digits it stands for.
+    let spelled = hour_word(&first).map(|(hour, _)| hour.to_string());
+    let first = spelled.unwrap_or(first);
     let half = |word: &str| match word {
         "am" | "a.m." => Some(false),
         "pm" | "p.m." => Some(true),
@@ -433,10 +449,50 @@ fn time_of_day(words: &[&str]) -> Option<(Clock, usize, bool)> {
         // "03:00" and "15:00" are on the 24-hour clock; "3" may be either half.
         None => Clock { hour, minute, either: (1..=12).contains(&hour) && !digits.starts_with('0') },
     };
-    if words.get(used).is_some_and(|next| next.eq_ignore_ascii_case("o'clock")) {
+    if words.get(used).is_some_and(|next| next.eq_ignore_ascii_case("o'clock") || next.eq_ignore_ascii_case("uur")) {
         used += 1;
     }
     Some((clock, used, afternoon.is_some()))
+}
+
+/// "half past 7", "quarter to eight", "kwart over 3", and "half acht" or
+/// "half 8", which is Dutch for half an hour before eight. "half eight", in
+/// English words, is half past eight as in British English.
+fn past_or_to(words: &[&str]) -> Option<(Clock, usize, bool)> {
+    let lower: Vec<String> = words.iter().take(3).map(|word| word.to_lowercase()).collect();
+    let lower: Vec<&str> = lower.iter().map(String::as_str).collect();
+    let hour = |word: &str| match word.parse::<u32>() {
+        Ok(hour) if (1..=12).contains(&hour) => Some((hour, true)),
+        Ok(_) => None,
+        Err(_) => hour_word(word),
+    };
+    let (minutes, used): (i64, usize) = match lower[..] {
+        ["half" | "quarter" | "kwart", "past" | "over", named, ..] => {
+            let (hour, _) = hour(named)?;
+            (i64::from(hour) * 60 + if lower[0] == "half" { 30 } else { 15 }, 3)
+        }
+        ["quarter" | "kwart", "to" | "voor", named, ..] => (i64::from(hour(named)?.0) * 60 - 15, 3),
+        ["half", named, ..] => {
+            // Digits after "half" are taken as Dutch, as English writes "half past".
+            let (hour, dutch) = hour(named)?;
+            (i64::from(hour) * 60 + if dutch { -30 } else { 30 }, 2)
+        }
+        _ => return None,
+    };
+    let minutes = u32::try_from(minutes.rem_euclid(12 * 60)).ok()?;
+    Some((Clock { hour: minutes / 60, minute: minutes % 60, either: true }, used, true))
+}
+
+/// An hour from one to twelve in words, and whether the word is Dutch.
+fn hour_word(word: &str) -> Option<(u32, bool)> {
+    const ENGLISH: [&str; 12] =
+        ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
+    const DUTCH: [&str; 12] =
+        ["een", "twee", "drie", "vier", "vijf", "zes", "zeven", "acht", "negen", "tien", "elf", "twaalf"];
+    let word = if word == "één" { "een" } else { word };
+    let place =
+        |list: &[&str]| list.iter().position(|name| *name == word).and_then(|index| u32::try_from(index + 1).ok());
+    place(&ENGLISH).map(|hour| (hour, false)).or_else(|| place(&DUTCH).map(|hour| (hour, true)))
 }
 
 /// What the words asked for call it, which the row repeats.
@@ -488,52 +544,138 @@ fn lowered(text: &str) -> String {
 /// The row for a plain sentence typed in the launcher, without this
 /// plugin's prefix: "set a timer for 10 minutes", "timer for 5 min tea",
 /// "10 minute timer", "set an alarm at 7", "remind me at 3 to call the
-/// dentist", "remind me to stretch in 20 minutes", "wake me up at 6:30".
-/// None for anything else, so searching apps is never in the way.
+/// dentist", "remind me to stretch in 20 minutes", "wake me up at 6:30",
+/// "can you time 45 seconds for me", and in Dutch "zet een timer van 10
+/// minuten", "wekker om half acht" or "herinner me over een kwartier aan de
+/// was". None for anything else, so searching apps is never in the way.
 pub(crate) fn understood(text: &str, now: i64) -> Option<crate::plugins::Row> {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let lower: Vec<String> = words.iter().map(|word| word.to_lowercase()).collect();
+    let text = text.trim().trim_end_matches(['?', '!', '.']);
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    let mut lower: Vec<String> = words.iter().map(|word| word.to_lowercase()).collect();
+    // A request asked politely says it wants something, as a verb does.
+    let asked = politely(&mut words, &mut lower);
     let word_is = |index: usize, among: &[&str]| lower.get(index).is_some_and(|word| among.contains(&word.as_str()));
-    let mut next = usize::from(word_is(0, &["please"]));
-    let (rest, said, wake): (&[&str], Said, bool) = if word_is(next, &["remind"]) && word_is(next + 1, &["me"]) {
+    let mut next = 0;
+    let (rest, said, wake): (&[&str], Said, bool) = if word_is(next, &["remind", "herinner"])
+        && word_is(next + 1, &["me", "mij"])
+    {
         (&words[next + 2..], Said::Reminder, false)
-    } else if word_is(next, &["wake"]) && word_is(next + 1, &["me"]) {
+    } else if word_is(next, &["wake", "wek"]) && word_is(next + 1, &["me", "mij"]) {
         (&words[next + 2 + usize::from(word_is(next + 2, &["up"]))..], Said::Alarm, true)
+    } else if word_is(next, &["maak"]) && word_is(next + 1, &["me", "mij"]) && word_is(next + 2, &["wakker"]) {
+        (&words[next + 3..], Said::Alarm, true)
+    } else if word_is(next, &["time"]) || (word_is(next, &["count"]) && word_is(next + 1, &["down"])) {
+        // "time 45 seconds" and "count down from 10 minutes" need a unit, so
+        // that "time 5" stays a search.
+        next += if word_is(next, &["time"]) { 1 } else { 2 + usize::from(word_is(next + 2, &["from"])) };
+        let (_, used) = duration(&words[next..])?;
+        if !said_unit(&words[next..next + used]) {
+            return None;
+        }
+        (&words[next..], Said::Timer, false)
     } else {
-        let verb = word_is(next, &["set", "start", "create", "add", "plan", "make", "new", "schedule"]);
-        next += usize::from(verb);
-        next += usize::from(word_is(next, &["a", "an", "the", "my"]));
-        if word_is(next, &["timer", "alarm", "reminder", "countdown"]) {
+        let named =
+            word_is(next, &["set", "start", "create", "add", "plan", "make", "new", "schedule", "zet", "stel", "maak"]);
+        let verb = asked || named;
+        next += usize::from(named);
+        next += usize::from(word_is(next, &["a", "an", "the", "my", "een", "de", "het", "mijn"]));
+        if word_is(next, &["timer", "alarm", "reminder", "countdown", "wekker", "herinnering"]) {
+            // "stel een wekker in om 7 uur": Dutch puts "in" after the noun.
+            let particle = word_is(next + 1, &["in"]) && word_is(next + 2, &["om", "op", "voor", "van", "over"]);
             // Without a verb it is this plugin's prefix, or a search, unless
             // a word such as "for" follows.
-            if !verb && !word_is(next + 1, &["for", "of", "at", "in"]) {
+            if !verb && !word_is(next + 1, &["for", "of", "at", "in", "voor", "van", "om", "over", "op"]) {
                 return None;
             }
             let said = match lower[next].as_str() {
-                "alarm" => Said::Alarm,
-                "reminder" => Said::Reminder,
+                "alarm" | "wekker" => Said::Alarm,
+                "reminder" | "herinnering" => Said::Reminder,
                 _ => Said::Timer,
             };
-            (&words[next + 1..], said, false)
+            (&words[next + 1 + usize::from(particle)..], said, false)
         } else {
-            // "10 minute timer for tea".
+            // "10 minute timer for tea", "set a 5 minute timer".
             let noun = lower.iter().position(|word| word == "timer")?;
-            let (seconds, used) = duration(&words[..noun])?;
-            if used != noun {
+            let (seconds, used) = duration(words.get(next..noun)?)?;
+            if next + used != noun {
                 return None;
             }
-            let label = words[noun + 1..].join(" ");
-            let label = label.strip_prefix("for ").unwrap_or(&label);
-            return serde_json::from_value(start_row(Ask::Length(seconds), label, Said::Timer, now)).ok();
+            let label = &words[noun + 1..];
+            let label = if word_is(noun + 1, &["for", "voor"]) { &label[1..] } else { label };
+            return serde_json::from_value(start_row(Ask::Length(seconds), &label.join(" "), Said::Timer, now)).ok();
         }
     };
     let mut rest = rest.to_vec();
-    if rest.first().is_some_and(|first| first.eq_ignore_ascii_case("of")) {
-        rest[0] = "for";
+    match rest.first().map(|first| first.to_lowercase()).as_deref() {
+        Some("of") => rest[0] = "for",
+        Some("van") => rest[0] = "voor",
+        // "stel een timer in op 3 minuten" is a length; "op 7 uur" for an
+        // alarm is a time.
+        Some("op") if said == Said::Timer => rest[0] = "voor",
+        _ => {}
     }
     let (ask, label) = parse(&rest.join(" "))?;
     let label = if wake && label.is_empty() { "Wake up".to_string() } else { label };
     serde_json::from_value(start_row(ask, &label, said, now)).ok()
+}
+
+/// Takes the polite words off both ends of a request: "please", "can you",
+/// "I need", "for me", and Dutch "kun je", "alsjeblieft" and the verb that
+/// Dutch puts last ("kun je een timer van 10 minuten zetten"). True when
+/// what is left is asked for, so it needs no verb of its own.
+fn politely(words: &mut Vec<&str>, lower: &mut Vec<String>) -> bool {
+    const ASKING: [&[&str]; 13] = [
+        &["can", "you"],
+        &["could", "you"],
+        &["would", "you"],
+        &["will", "you"],
+        &["i", "need"],
+        &["i", "want"],
+        &["kun", "je"],
+        &["kan", "je"],
+        &["kunt", "u"],
+        &["wil", "je"],
+        &["wilt", "u"],
+        &["ik", "wil"],
+        &["give", "me"],
+    ];
+    let starts = |lower: &[String], phrase: &[&str]| {
+        lower.len() > phrase.len() && lower.iter().zip(phrase).all(|(word, wanted)| word == wanted)
+    };
+    let ends = |lower: &[String], phrase: &[&str]| {
+        lower.len() > phrase.len() && lower.iter().rev().zip(phrase.iter().rev()).all(|(word, wanted)| word == wanted)
+    };
+    let drop_front = |words: &mut Vec<&str>, lower: &mut Vec<String>, count: usize| {
+        words.drain(..count);
+        lower.drain(..count);
+    };
+    if starts(lower, &["please"]) || starts(lower, &["alsjeblieft"]) {
+        drop_front(words, lower, 1);
+    }
+    let mut asked = false;
+    if let Some(phrase) = ASKING.iter().find(|phrase| starts(lower, phrase)) {
+        drop_front(words, lower, phrase.len());
+        asked = true;
+        if starts(lower, &["please"]) {
+            drop_front(words, lower, 1);
+        }
+    }
+    let trailing: [&[&str]; 9] = [
+        &["please"],
+        &["for", "me"],
+        &["alsjeblieft"],
+        &["voor", "mij"],
+        &["voor", "me"],
+        &["zetten"],
+        &["instellen"],
+        &["starten"],
+        &["aanzetten"],
+    ];
+    while let Some(phrase) = trailing.iter().find(|phrase| ends(lower, phrase)) {
+        words.truncate(words.len() - phrase.len());
+        lower.truncate(lower.len() - phrase.len());
+    }
+    asked
 }
 
 /// The duration at the start of the words, and how many words it takes.
@@ -553,7 +695,21 @@ fn duration(words: &[&str]) -> Option<(u64, usize)> {
     let mut total = 0.0;
     let mut used = 0;
     while let Some(word) = words.get(used) {
-        let word = word.to_lowercase();
+        let word = word.to_lowercase().replace(',', ".");
+        if used > 0 && (word == "and" || word == "en") {
+            // "1 hour and 30 minutes", with a unit after "and".
+            match duration(&words[used + 1..]) {
+                Some((more, also)) if said_unit(&words[used + 1..used + 1 + also]) => {
+                    return finished(total + more as f64, used + 1 + also);
+                }
+                _ => break,
+            }
+        }
+        if let Some((seconds, also)) = spelled(&words[used..]) {
+            total += seconds;
+            used += also;
+            continue;
+        }
         let Some(pieces) = pieces(&word) else { break };
         let mut sum = 0.0;
         let mut also = 0;
@@ -585,6 +741,61 @@ fn duration(words: &[&str]) -> Option<(u64, usize)> {
     finished(total, used)
 }
 
+/// Whether the words of a duration name a unit, unlike a bare number.
+fn said_unit(words: &[&str]) -> bool {
+    words.iter().any(|word| word.chars().any(|letter| letter.is_alphabetic() || letter == ':'))
+}
+
+/// A length in words at the start of the words, in seconds, and how many
+/// words it takes: "ten minutes", "an hour and a half", "half an hour",
+/// "a quarter of an hour", "een kwartier", "anderhalf uur", "een half uur".
+/// A number in words always needs its unit.
+fn spelled(words: &[&str]) -> Option<(f64, usize)> {
+    let lower: Vec<String> = words.iter().take(6).map(|word| word.to_lowercase()).collect();
+    let lower: Vec<&str> = lower.iter().map(String::as_str).collect();
+    let unit = |index: usize| lower.get(index).and_then(|word| scale(word));
+    let (seconds, used) = match lower[..] {
+        ["a" | "one", "quarter", "of", "an", "hour", ..] => (900.0, 5),
+        ["quarter", "of", "an", "hour", ..] => (900.0, 4),
+        ["half", "a" | "an", ..] => (unit(2)? / 2.0, 3),
+        ["een", "half", ..] => (unit(2)? / 2.0, 3),
+        ["half", ..] => (unit(1)? / 2.0, 2),
+        ["anderhalf" | "anderhalve", ..] => (unit(1)? * 1.5, 2),
+        [number, "and", "a", "half", ..] => (count_word(number)? * unit(4)? + unit(4)? / 2.0, 5),
+        [number, ..] => (count_word(number)? * unit(1)?, 2),
+        [] => return None,
+    };
+    // "an hour and a half".
+    let half = matches!(lower.get(used..used + 3), Some(["and", "a", "half"]));
+    Some(if half { (seconds + unit(used - 1).unwrap_or(0.0) / 2.0, used + 3) } else { (seconds, used) })
+}
+
+/// A number in words, English or Dutch, as a length of time takes it.
+fn count_word(word: &str) -> Option<f64> {
+    Some(match word {
+        "a" | "an" | "one" | "een" | "één" => 1.0,
+        "two" | "twee" => 2.0,
+        "three" | "drie" => 3.0,
+        "four" | "vier" => 4.0,
+        "five" | "vijf" => 5.0,
+        "six" | "zes" => 6.0,
+        "seven" | "zeven" => 7.0,
+        "eight" | "acht" => 8.0,
+        "nine" | "negen" => 9.0,
+        "ten" | "tien" => 10.0,
+        "eleven" | "elf" => 11.0,
+        "twelve" | "twaalf" => 12.0,
+        "fifteen" | "vijftien" => 15.0,
+        "twenty" | "twintig" => 20.0,
+        "thirty" | "dertig" => 30.0,
+        "forty" | "veertig" => 40.0,
+        "forty-five" | "vijfenveertig" => 45.0,
+        "sixty" | "zestig" => 60.0,
+        "ninety" | "negentig" => 90.0,
+        _ => return None,
+    })
+}
+
 fn finished(total: f64, used: usize) -> Option<(u64, usize)> {
     let seconds = total.round() as u64;
     (used > 0 && (1..=LONGEST).contains(&seconds)).then_some((seconds, used))
@@ -612,9 +823,10 @@ fn pieces(word: &str) -> Option<Vec<(f64, &str)>> {
 /// The seconds in a unit.
 fn scale(unit: &str) -> Option<f64> {
     Some(match unit {
-        "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
-        "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
-        "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+        "s" | "sec" | "secs" | "second" | "seconds" | "seconde" | "seconden" => 1.0,
+        "m" | "min" | "mins" | "minute" | "minutes" | "minuut" | "minuten" => 60.0,
+        "kwartier" => 900.0,
+        "h" | "hr" | "hrs" | "hour" | "hours" | "u" | "uur" | "uren" => 3600.0,
         _ => return None,
     })
 }
@@ -952,6 +1164,124 @@ mod tests {
         // Searches and this plugin's own prefix are left alone.
         for other in ["timer", "timer 10m", "alarm", "set", "set a timer", "remind me", "firefox", "10 minutes", "time"]
         {
+            assert!(understood(other, 1000).is_none(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn reads_lengths_in_words_and_in_dutch() {
+        let length = |query: &str| match parse(query) {
+            Some((Ask::Length(seconds), label)) => Some((seconds, label)),
+            _ => None,
+        };
+        assert_eq!(length("ten minutes tea"), Some((600, "tea".into())));
+        assert_eq!(length("for an hour"), Some((3600, String::new())));
+        assert_eq!(length("half an hour"), Some((1800, String::new())));
+        assert_eq!(length("an hour and a half"), Some((5400, String::new())));
+        assert_eq!(length("two and a half hours"), Some((9000, String::new())));
+        assert_eq!(length("a quarter of an hour"), Some((900, String::new())));
+        assert_eq!(length("1 hour and 30 minutes bread"), Some((5400, "bread".into())));
+        assert_eq!(length("10 minuten thee"), Some((600, "thee".into())));
+        assert_eq!(length("over 2 uur"), Some((7200, String::new())));
+        assert_eq!(length("voor 30 seconden"), Some((30, String::new())));
+        assert_eq!(length("een kwartier"), Some((900, String::new())));
+        assert_eq!(length("3 kwartier"), Some((2700, String::new())));
+        assert_eq!(length("een half uur"), Some((1800, String::new())));
+        assert_eq!(length("anderhalf uur"), Some((5400, String::new())));
+        assert_eq!(length("1,5 uur"), Some((5400, String::new())));
+        assert_eq!(length("1 uur en 20 minuten"), Some((4800, String::new())));
+        assert_eq!(length("vijf minuten eieren"), Some((300, "eieren".into())));
+        assert_eq!(length("1 minuut"), Some((60, String::new())));
+        // A number in words needs its unit, and "and" needs one after it.
+        for nothing in ["ten", "a tea", "een", "half", "anderhalf"] {
+            assert_eq!(parse(nothing), None, "{nothing:?}");
+        }
+        assert_eq!(length("1 hour and 5"), Some((3600, "and 5".into())));
+    }
+
+    #[test]
+    fn reads_times_of_day_in_words_and_in_dutch() {
+        let time = |query: &str| match parse(query) {
+            Some((Ask::Time(clock), label)) => Some((clock.hour, clock.minute, clock.either, label)),
+            _ => None,
+        };
+        assert_eq!(time("at seven"), Some((7, 0, true, String::new())));
+        assert_eq!(time("at half past 7 standup"), Some((7, 30, true, "standup".into())));
+        assert_eq!(time("at quarter to eight"), Some((7, 45, true, String::new())));
+        assert_eq!(time("at quarter past 12"), Some((0, 15, true, String::new())));
+        assert_eq!(time("half eight"), Some((8, 30, true, String::new())), "British English");
+        assert_eq!(time("om 7 uur"), Some((7, 0, true, String::new())));
+        assert_eq!(time("om zeven uur"), Some((7, 0, true, String::new())));
+        assert_eq!(time("om 15:30 tandarts"), Some((15, 30, false, "tandarts".into())));
+        assert_eq!(time("om half acht"), Some((7, 30, true, String::new())));
+        assert_eq!(time("half 8"), Some((7, 30, true, String::new())));
+        assert_eq!(time("half een"), Some((0, 30, true, String::new())));
+        assert_eq!(time("om kwart over 3"), Some((3, 15, true, String::new())));
+        assert_eq!(time("om kwart voor 1"), Some((0, 45, true, String::new())));
+        assert_eq!(time("de tandarts bellen om kwart voor 3"), Some((2, 45, true, "de tandarts bellen".into())));
+        assert_eq!(time("op middernacht"), Some((0, 0, false, String::new())));
+        // Without "at", a bare hour is still a length.
+        assert_eq!(time("7 uur"), None);
+        for nothing in ["at half", "at half 13", "om kwart", "at quarter to"] {
+            assert_eq!(parse(nothing), None, "{nothing:?}");
+        }
+        assert_eq!(time("half 13"), None);
+    }
+
+    #[test]
+    fn understands_rephrasings_and_dutch() {
+        let start = |text: &str| {
+            let row = understood(text, 1000)?;
+            let crate::plugins::ActionKind::Tool { arguments, .. } = row.actions[0].kind.clone() else { return None };
+            Some((row.title, arguments))
+        };
+        let said = |text: &str| start(text).map(|(_, arguments)| arguments);
+        let timer = |seconds: u64, label: &str| json!({ "duration": format!("{seconds}s"), "label": label });
+        let reminder =
+            |seconds: u64, label: &str| json!({ "duration": format!("{seconds}s"), "label": label, "reminder": true });
+        let alarm = |clock: &str, label: &str| json!({ "at": clock, "label": label });
+        assert_eq!(said("can you time 45 seconds for me"), Some(timer(45, "")));
+        assert_eq!(said("Could you please set a timer for ten minutes?"), Some(timer(600, "")));
+        assert_eq!(said("time 3 minutes for the eggs"), Some(timer(180, "The eggs")));
+        assert_eq!(said("count down from 90 seconds"), Some(timer(90, "")));
+        assert_eq!(said("set a 5 minute timer for tea"), Some(timer(300, "Tea")));
+        assert_eq!(said("I need a timer for half an hour"), Some(timer(1800, "")));
+        assert_eq!(said("remind me in an hour and a half to stretch"), Some(reminder(5400, "Stretch")));
+        assert_eq!(said("wake me up at half past six"), Some(alarm("06:30", "Wake up")));
+        assert_eq!(said("zet een timer van 10 minuten"), Some(timer(600, "")));
+        assert_eq!(said("timer voor 5 minuten thee"), Some(timer(300, "Thee")));
+        assert_eq!(said("kun je een timer van een kwartier zetten?"), Some(timer(900, "")));
+        assert_eq!(said("stel een timer in op 3 minuten"), Some(timer(180, "")));
+        assert_eq!(said("10 minuten timer voor de pasta"), Some(timer(600, "De pasta")));
+        assert_eq!(
+            start("herinner me over 20 minuten om te rekken"),
+            Some(("Remind me in 20 minutes".into(), reminder(1200, "Rekken")))
+        );
+        assert_eq!(said("herinner me om 15:30 aan de tandarts"), Some(alarm("15:30", "De tandarts")));
+        assert_eq!(said("maak me wakker om 06:30"), Some(alarm("06:30", "Wake up")));
+        assert_eq!(said("wek me om 06:00"), Some(alarm("06:00", "Wake up")));
+        let (title, arguments) = start("stel de wekker in om half acht").unwrap();
+        assert!(title.starts_with("Set an alarm for "), "{title}");
+        assert!(["07:30", "19:30"].contains(&arguments["at"].as_str().unwrap()), "{arguments}");
+        assert!(start("wekker om 7 uur").unwrap().0.starts_with("Set an alarm for "));
+        // Lookalikes and searches are left alone.
+        for other in [
+            "time 5",
+            "time machine",
+            "time in tokyo",
+            "count down",
+            "can you",
+            "half life 2",
+            "wekker",
+            "timer 10 minuten",
+            "een timer",
+            "zet",
+            "kun je",
+            "please",
+            "for me",
+            "ten minutes",
+            "half acht",
+        ] {
             assert!(understood(other, 1000).is_none(), "{other:?}");
         }
     }
