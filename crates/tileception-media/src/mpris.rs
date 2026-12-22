@@ -30,7 +30,7 @@ enum Msg {
     },
     /// A player, by its unique bus name, reported a change.
     Changed(String),
-    /// Cover art finished downloading.
+    /// A cover art download ended, so there may be a file, or room to queue another.
     ArtReady,
     Stop,
 }
@@ -57,7 +57,7 @@ impl Worker {
                 };
                 let art = {
                     let sender = sender.clone();
-                    crate::art::Fetcher::start(crate::art::cache_dir(), move |_| {
+                    crate::art::Fetcher::start(crate::art::cache_dir(), move || {
                         let _ = sender.send(Msg::ArtReady);
                     })
                 };

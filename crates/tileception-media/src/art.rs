@@ -13,6 +13,9 @@ const KEEP: usize = 64;
 /// URLs remembered as asked for, before those the worker is done with are
 /// forgotten.
 const ASKED: usize = 256;
+/// Downloads that can wait for the worker. Well below `ASKED`, so there is
+/// always something to forget.
+const QUEUED: usize = 16;
 const MAX_BYTES: &str = "8000000";
 const MAX_SECONDS: &str = "8";
 
@@ -29,18 +32,23 @@ enum Progress {
 }
 
 impl Asked {
-    /// Remembers `url` and queues it with `queue`, unless it was asked for
-    /// already. `queue` says whether the worker will get to it.
-    fn ask(&self, url: &str, queue: impl FnOnce() -> bool) {
+    /// Queues `url` on `requests`, unless it was asked for already. When the
+    /// queue is full, `url` is not remembered, so it can be asked for again.
+    fn ask(&self, url: &str, requests: Option<&mpsc::SyncSender<String>>) {
         // Held while queueing, so the worker cannot be done with it first.
         let mut asked = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if asked.contains_key(url) {
             return;
         }
+        let progress = match requests.map(|requests| requests.try_send(url.to_string())) {
+            Some(Ok(())) => Progress::Waiting,
+            Some(Err(mpsc::TrySendError::Full(_))) => return,
+            // No worker will get to it.
+            Some(Err(mpsc::TrySendError::Disconnected(_))) | None => Progress::Done,
+        };
         if asked.len() >= ASKED {
             asked.retain(|_, progress| *progress == Progress::Waiting);
         }
-        let progress = if queue() { Progress::Waiting } else { Progress::Done };
         asked.insert(url.to_string(), progress);
     }
 
@@ -53,15 +61,16 @@ impl Asked {
 }
 
 pub struct Fetcher {
-    requests: Option<mpsc::Sender<String>>,
+    requests: Option<mpsc::SyncSender<String>>,
     asked: Asked,
     dir: PathBuf,
 }
 
 impl Fetcher {
-    /// `done` is called with each URL once its file is in place.
-    pub fn start(dir: PathBuf, done: impl Fn(String) + Send + 'static) -> Self {
-        let (requests, incoming) = mpsc::channel::<String>();
+    /// `done` is called after each download, also a failed one: the queue has
+    /// room again, for a URL that `get` had to skip.
+    pub fn start(dir: PathBuf, done: impl Fn() + Send + 'static) -> Self {
+        let (requests, incoming) = mpsc::sync_channel::<String>(QUEUED);
         let worker_dir = dir.clone();
         let asked = Asked::default();
         let worker_asked = asked.clone();
@@ -69,10 +78,10 @@ impl Fetcher {
             for url in incoming {
                 let fetched = fetch(&worker_dir, &url);
                 worker_asked.done(&url);
-                match fetched {
-                    Ok(()) => done(url),
-                    Err(error) => tracing::debug!("no cover art from {url}: {error}"),
+                if let Err(error) = fetched {
+                    tracing::debug!("no cover art from {url}: {error}");
                 }
+                done();
             }
         });
         let requests = match started {
@@ -86,7 +95,8 @@ impl Fetcher {
     }
 
     /// The local file for a cover art URL: `file://` as it is, http(s) from
-    /// the cache, starting a download when it is not there yet.
+    /// the cache, starting a download when it is not there yet. With too many
+    /// downloads waiting it starts none; ask again after the next `done`.
     pub fn get(&mut self, url: &str) -> Option<PathBuf> {
         if let Some(path) = crate::mpris::local_path(url) {
             return Some(path);
@@ -98,7 +108,7 @@ impl Fetcher {
         if path.exists() {
             return Some(path);
         }
-        self.asked.ask(url, || self.requests.as_ref().is_some_and(|requests| requests.send(url.to_string()).is_ok()));
+        self.asked.ask(url, self.requests.as_ref());
         None
     }
 }
@@ -179,22 +189,25 @@ mod tests {
         assert!(fetcher.asked.0.lock().expect("lock").contains_key("https://example.invalid/a.png"));
     }
 
+    fn url(index: usize) -> String {
+        format!("https://example.invalid/{index}.png")
+    }
+
     #[test]
     fn remembers_a_bounded_number_of_urls() {
-        let (requests, incoming) = mpsc::channel();
+        let (requests, incoming) = mpsc::sync_channel(QUEUED);
         let mut fetcher = Fetcher { requests: Some(requests), asked: Asked::default(), dir: "/nonexistent".into() };
-        let url = |index: usize| format!("https://example.invalid/{index}.png");
+        // The worker does not finish the first two, but all others.
         for index in 0..ASKED {
             fetcher.get(&url(index));
+            assert_eq!(incoming.try_recv(), Ok(url(index)));
+            if index >= 2 {
+                fetcher.asked.done(&url(index));
+            }
         }
         // Full, but one asked for already is not asked for again.
         fetcher.get(&url(0));
-        // The worker gets to all but the first two.
-        let queued: Vec<_> = incoming.try_iter().collect();
-        assert_eq!(queued.len(), ASKED);
-        for url in &queued[2..] {
-            fetcher.asked.done(url);
-        }
+        assert_eq!(fetcher.asked.0.lock().expect("lock").len(), ASKED);
         fetcher.get(&url(ASKED));
         assert_eq!(fetcher.asked.0.lock().expect("lock").len(), 3);
         // Those still waiting are not queued again. One it was done with is
@@ -206,10 +219,40 @@ mod tests {
     }
 
     #[test]
+    fn skips_urls_while_too_many_wait() {
+        let (requests, incoming) = mpsc::sync_channel(QUEUED);
+        let mut fetcher = Fetcher { requests: Some(requests), asked: Asked::default(), dir: "/nonexistent".into() };
+        // The worker takes none of these.
+        for index in 0..ASKED * 3 {
+            fetcher.get(&url(index));
+        }
+        assert_eq!(fetcher.asked.0.lock().expect("lock").len(), QUEUED);
+        // Once it takes one, a skipped URL can be queued.
+        assert_eq!(incoming.try_recv(), Ok(url(0)));
+        fetcher.get(&url(ASKED));
+        let queued: Vec<_> = incoming.try_iter().collect();
+        assert_eq!(queued.len(), QUEUED);
+        assert_eq!(queued.last(), Some(&url(ASKED)));
+    }
+
+    #[test]
+    fn tells_when_a_download_failed() {
+        let dir = std::env::temp_dir().join(format!("tileception-art-failed-{}", std::process::id()));
+        let (sender, done) = mpsc::channel();
+        let mut fetcher = Fetcher::start(dir.clone(), move || {
+            let _ = sender.send(());
+        });
+        // Nothing listens on port 1.
+        fetcher.get("http://127.0.0.1:1/a.png");
+        assert_eq!(done.recv_timeout(std::time::Duration::from_secs(20)), Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn stays_bounded_without_a_worker() {
         let mut fetcher = Fetcher { requests: None, asked: Asked::default(), dir: "/nonexistent".into() };
         for index in 0..ASKED * 3 {
-            fetcher.get(&format!("https://example.invalid/{index}.png"));
+            fetcher.get(&url(index));
             assert!(fetcher.asked.0.lock().expect("lock").len() <= ASKED);
         }
     }
