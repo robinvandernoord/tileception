@@ -1554,6 +1554,8 @@ impl Tileception {
         let inserted = self.loop_handle.insert_source(receiver, |event, _, state| {
             if let channel::Event::Msg(icon) = event {
                 state.launcher.icons.decoded(icon, &state.screen_scales());
+                // Invalidate Settings so it can redraw with the decoded app icon.
+                state.invalidate_settings_client();
                 state.schedule_render();
             }
         });
