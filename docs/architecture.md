@@ -57,6 +57,12 @@ a configure policy that resizes windows to where the camera is heading; and an
 IPC socket per session (`tileception msg <command>`) using the same command
 language as the bindings.
 
+IPC connections run on the main loop as non-blocking event sources, without a
+thread of their own, because commands need the compositor's state. A slow
+client therefore must never be waited for: replies are buffered, a connection
+gets 5 seconds to send its command and 5 to read the reply, and at most 64 are
+open at once.
+
 ## Handoff
 
 A window shown on another machine keeps running on its owner, which sends
