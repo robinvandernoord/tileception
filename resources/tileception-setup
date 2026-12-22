@@ -487,53 +487,79 @@ if [ -n "$user" ]; then
     done
 fi
 
-has_config=0
-if [ -n "$config" ] && [ -e "$config" ]; then
-    has_config=1
-fi
+# Runs a command as the user whose config this is.
+as_user() {
+    if [ "$(id -un)" = "$user" ]; then
+        "$@"
+    else
+        $as_root runuser -u "$user" -- "$@"
+    fi
+}
 
 # `tileception config <args>` as the user whose config this is, with their
 # home and without this shell's XDG folders, so that it reads and writes all
 # three of their files: config.toml, the host file beside it and the secrets
 # file in their private data folder. The handoff passphrase then goes to
-# that secrets file with the user's ownership, never to config.toml. When
-# neither root nor that user, reading falls back to config.toml alone.
+# that secrets file with the user's ownership, never to config.toml. Reads
+# go through the same user as writes (with sudo when needed): the caller may
+# not be able to see that user's files.
 user_config() {
     if [ "$(id -un)" = "$user" ]; then
         "$tileception_bin" config "$@"
-    elif [ "$(id -u)" -eq 0 ]; then
-        runuser -u "$user" -- env -u XDG_CONFIG_HOME -u XDG_DATA_HOME HOME="$home" \
-            "$tileception_bin" config "$@"
-    elif [ "$1" = get ]; then
-        "$tileception_bin" config --file "$config" "$@"
     else
-        sudo runuser -u "$user" -- env -u XDG_CONFIG_HOME -u XDG_DATA_HOME HOME="$home" \
-            "$tileception_bin" config "$@"
+        as_user env -u XDG_CONFIG_HOME -u XDG_DATA_HOME HOME="$home" "$tileception_bin" config "$@"
     fi
 }
 
-# What the config says now, or the default.
-current_of() {
-    if [ "$has_config" = 1 ] && [ -n "$tileception_bin" ]; then
-        if value=$(user_config get "shell.$1" 2>/dev/null); then
-            normal "$value"
-            return
+# Why the settings could not be read; empty when they could.
+config_error=""
+
+# Sets $value to a setting in effect across the three files, any of which
+# may be missing, or to nothing when it is not set. Any other failure is kept
+# in $config_error, so that it is never taken for a setting that is not set.
+read_setting() { # <key>
+    value=""
+    if [ -z "$config" ] || [ -z "$tileception_bin" ] || [ -n "$config_error" ]; then
+        return
+    fi
+    errors=$(mktemp)
+    if ! value=$(user_config get "$1" 2>"$errors"); then
+        value=""
+        if ! grep -q "is not set and has no default" "$errors"; then
+            config_error=$(tail -n 1 "$errors")
+            config_error=${config_error:-tileception config get $1 failed}
         fi
     fi
-    default_of "$1"
+    rm -f "$errors"
 }
-for part in $parts bar_position; do
-    eval "now_$part=\$(current_of $part)"
-done
 
-# A setting as the config has it, or empty.
-config_value() {
-    if [ "$has_config" = 1 ] && [ -n "$tileception_bin" ]; then
-        user_config get "$1" 2>/dev/null || true
+for part in $parts bar_position; do
+    read_setting "shell.$part"
+    if [ -n "$value" ]; then value=$(normal "$value"); else value=$(default_of "$part"); fi
+    eval "now_$part=\$value"
+done
+read_setting handoff.enabled
+case $value in true) now_handoff=on ;; *) now_handoff=off ;; esac
+read_setting handoff.passphrase
+now_passphrase=$value
+
+# Whether there are settings to keep: any of the three files.
+has_config=0
+if [ -n "$config" ] && [ -z "$config_error" ]; then
+    if as_user test -e "$config"; then
+        has_config=1
+    elif [ -n "$tileception_bin" ]; then
+        for layer in --host --secret; do
+            # Builds from before the host and secrets files do not know these.
+            file=$(user_config "$layer" path 2>/dev/null) || continue
+            if as_user test -e "$file"; then has_config=1; fi
+        done
     fi
-}
-case $(config_value handoff.enabled) in true) now_handoff=on ;; *) now_handoff=off ;; esac
-now_passphrase=$(config_value handoff.passphrase)
+fi
+if [ -n "$config_error" ] && [ "$interactive" = 1 ]; then
+    fail "could not read the settings of $user, so nothing was changed: $config_error
+(--non-interactive leaves them alone, for example to change only the login screen)"
+fi
 
 # ------------------------------------------------------------- questions
 
@@ -806,7 +832,8 @@ if [ "$interactive" = 1 ]; then
 fi
 
 if [ -z "$preset" ]; then
-    if [ "$has_config" = 1 ]; then preset=keep; else preset=recommended; fi
+    # Settings that could not be read may well be there: keep them.
+    if [ "$has_config" = 1 ] || [ -n "$config_error" ]; then preset=keep; else preset=recommended; fi
 fi
 greeter=${greeter:-keep}
 
@@ -932,14 +959,19 @@ fi
 
 # ----------------------------------------------------------------- apply
 
-# Runs a command as the user whose config this is.
-as_user() {
-    if [ "$(id -un)" = "$user" ]; then
-        "$@"
-    else
-        $as_root runuser -u "$user" -- "$@"
+# Without knowing what is set, a write could replace it, the handoff
+# passphrase above all: refuse, or leave the settings alone when none were asked.
+if [ -n "$config_error" ]; then
+    asked="$notification_daemon$given_handoff"
+    for part in $parts bar_position; do
+        eval "asked=\$asked\$given_$part"
+    done
+    if [ "$preset" != keep ] || [ -n "$asked" ]; then
+        fail "could not read the settings of $user, so nothing was changed: $config_error"
     fi
-}
+    say "Could not read the settings of $user, so they stay as they are: $config_error"
+    config=""
+fi
 
 if [ -n "$config" ]; then
     if [ -z "$tileception_bin" ]; then
