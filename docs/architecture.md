@@ -193,6 +193,50 @@ linked config directory, is copied and left: its target may be a folder
 other computers still read. The log says what happened, and warns on every
 start while a file with device keys is still in the old place.
 
+## Workstation software
+
+The second step of workstation sync (#147) declares the software a
+workstation should have. It lives in `crates/tileception-workstation`, which
+knows nothing of the compositor: programs run through the `Runner` of
+`tileception-updates` and system files are looked up below a root folder, so
+every parser is tested on captured output. Only the command and the Settings
+page will be in the `tileception` crate.
+
+The store's `software/` folder has one file per install method, because
+each method has its own way of asking what is installed and of installing:
+
+| File                  | Declares                                                    | Installed means                                   |
+| --------------------- | ----------------------------------------------------------- | ------------------------------------------------- |
+| `apt.toml`            | `packages`, and `[[repositories]]` with URL, suite and key  | `apt-mark showmanual`; a `sources.list.d` file    |
+| `snap.toml`           | `packages`, by name or `{ name, classic, channel }`         | `snap list`, without bases and content snaps      |
+| `flatpak.toml`        | `apps`, `remotes` (Flathub is added when needed), `user`    | `flatpak list --app`, `flatpak remotes`           |
+| `appimage.toml`       | `[[apps]]` with URL, SHA-256 and path                       | the file exists                                   |
+| `tools.toml`          | `uv`, `cargo` (binstall), `npm`, `bun`, `go`                | each tool's own list; `go`'s bin folder           |
+| `recipes/<name>.toml` | ordered steps: deb, archive, copy, link, run                | its `check` paths exist, or every step is done    |
+| `hosts/<host>.toml`   | `[ignore]` lists per kind, for this host only               |                                                   |
+
+Items are named `<kind>:<name>` (`apt:git`, `flatpak:org.gimp.GIMP`,
+`recipe:t3`). Drift compares the wanted items with the installed ones per
+kind: *missing* items are installed by the plan, in the store's order, so a
+repository comes before its packages; *extra* items, installed but not
+declared, are answered with **adopt**, which adds the name to the store
+file so every machine gets it, or **ignore**, which adds it to this host's
+ignore list. Both edit the files with `toml_edit` and keep their comments.
+Items that need more than a name (an AppImage's URL, a recipe) are adopted
+by hand. Extras are not reported for apt repositories and Flatpak remotes,
+which every machine has plenty of, nor for recipes.
+
+A method that cannot be asked (its program is missing) has nothing
+installed: its wanted items stay missing and drift names the error, so a
+fresh machine tries to install them and reports what failed. Applying runs
+every action and does not stop at the first failure. Root commands run
+through `sudo -n` unless the caller is root.
+
+Recipes cover software that spans methods. T3 is the first, kept as a test
+fixture in `tests/store/`: an archive unpacked in `/opt`, a command-line link,
+a wrapper script, and its state folders (kept, for the file layer to
+capture) apart from its leftover folders (reported by drift).
+
 ## Workspace
 
 A Cargo workspace:
@@ -208,6 +252,7 @@ crates/
   tileception-acp/     # ACP Registry, agent installs and the ACP client
   tileception-handoff/ # handoff protocol: discovery, handshake, wire format
   tileception-updates/ # pending APT updates, kernels, release checks, apt history
+  tileception-workstation/ # workstation sync: declared software, recipes, drift
 resources/             # session launcher, login screen entry, power menu, portal config
 packaging/             # Debian packaging
 website/               # tileception.space and the /install script

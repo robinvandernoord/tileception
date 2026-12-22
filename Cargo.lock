@@ -3806,6 +3806,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tileception-workstation"
+version = "0.30.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tileception-updates",
+ "toml",
+ "toml_edit",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"

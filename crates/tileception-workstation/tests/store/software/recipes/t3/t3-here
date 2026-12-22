@@ -1,0 +1,3 @@
+#!/bin/sh
+# Opens T3 on the current folder.
+exec t3 "$PWD" "$@"

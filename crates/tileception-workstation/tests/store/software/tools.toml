@@ -1,0 +1,4 @@
+uv = ["ruff"]
+cargo = ["cargo-plane"]
+npm = ["prettier"]
+go = ["golang.org/x/tools/gopls@latest"]

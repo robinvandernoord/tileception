@@ -1,0 +1,21 @@
+# T3, the first custom recipe: an archive unpacked in /opt, a command-line
+# link, a wrapper script, and its state folders apart from its leftovers.
+# The download URL is an example; a real store names the release it uses.
+description = "T3 Code"
+check = ["/opt/t3/t3", "/usr/local/bin/t3"]
+state_dirs = ["~/.t3/userdata", "~/.t3/worktrees"]
+leftover_dirs = ["~/.t3/caches"]
+
+[[steps]]
+archive = "https://example.org/t3/t3-linux-x64.tar.gz"
+into = "/opt/t3"
+strip = 1
+
+[[steps]]
+link = "/usr/local/bin/t3"
+target = "/opt/t3/t3"
+
+[[steps]]
+copy = "t3-here"
+into = "~/.local/bin/t3-here"
+executable = true
