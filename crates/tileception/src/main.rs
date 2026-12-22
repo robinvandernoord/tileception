@@ -448,6 +448,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     state.start_xwayland();
     state.init_launcher();
+    state.init_icons();
     state.init_plugins();
     state.init_installer();
     state.apply_calendar();

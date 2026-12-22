@@ -24,7 +24,7 @@ use crate::{
     lock::{LockState, Shown},
     render::OutputElement,
     shapes::Shape,
-    ui::{Align, Button, Look, Painter, Style, ago, ease_out, glyph},
+    ui::{Align, Button, IconState, Look, Painter, Style, ago, ease_out, glyph},
 };
 
 #[derive(Default)]
@@ -950,7 +950,7 @@ impl Tileception {
             cursor = placed.bottom() + 12.0;
             placed
         });
-        let icon = (preview.is_none() && self.notification_icon(&notification, ICON).is_some())
+        let icon = (preview.is_none() && !self.notification_icon(&notification, ICON).is_missing())
             .then(|| Rect::new(left + 16.0, cursor + 2.0, ICON as f64, ICON as f64));
         let text_x = icon.map_or(left + 16.0, |icon_rect| icon_rect.right() + 12.0);
         let text_w = left + width - 16.0 - text_x;
@@ -1366,8 +1366,11 @@ impl Tileception {
 
         // Header: app icon, app name and how long ago.
         let mut cursor_x = card.header.x;
-        if let Some(icon) = self.notification_icon(notification, 16) {
-            painter.image(&icon, (cursor_x, card.header.y + 2.0));
+        let icon = self.notification_icon(notification, 16);
+        if let IconState::Ready(icon) = &icon {
+            painter.image(icon, (cursor_x, card.header.y + 2.0));
+        }
+        if !icon.is_missing() {
             cursor_x += 22.0;
         }
         // The popup Super+Enter would answer says so; while it has the
@@ -1433,7 +1436,7 @@ impl Tileception {
                 Shape { radius: theme.radius, border_width: 1.0, border: theme.border, ..Default::default() },
             );
         }
-        if let (Some(icon_rect), Some(icon)) = (card.icon, self.notification_icon(notification, ICON)) {
+        if let (Some(icon_rect), IconState::Ready(icon)) = (card.icon, self.notification_icon(notification, ICON)) {
             painter.image(&icon, (icon_rect.x, icon_rect.y));
         }
         painter.text(&card.summary_text, card.summary, Style::new(theme.font_size * 1.02, theme.text).bold());
@@ -1466,7 +1469,7 @@ impl Tileception {
     }
 
     /// An app icon for the notification, from its hints or the sending app.
-    pub(crate) fn notification_icon(&self, notification: &Notification, size: u32) -> Option<MemoryRenderBuffer> {
+    pub(crate) fn notification_icon(&self, notification: &Notification, size: u32) -> IconState {
         let named = |name: &str| {
             let path = name.strip_prefix("file://").unwrap_or(name);
             if path.starts_with('/') {
@@ -1477,17 +1480,22 @@ impl Tileception {
         };
         if let Some(Image::Path(path)) = &notification.image
             && !is_file(path)
-            && let Some(icon) = named(path)
         {
-            return Some(icon);
+            let icon = named(path);
+            if !icon.is_missing() {
+                return icon;
+            }
         }
         // A picture file given as the icon is shown as the preview instead.
         notification
             .app_icon
             .as_deref()
             .filter(|icon| !icon.is_empty() && (!is_file(icon) || icon.ends_with(".svg")))
-            .and_then(named)
-            .or_else(|| notification.desktop_entry.as_deref().and_then(|entry| self.launcher.app_icon(entry, size)))
+            .map_or(IconState::Missing, named)
+            .or_else(|| {
+                let entry = notification.desktop_entry.as_deref();
+                entry.map_or(IconState::Missing, |entry| self.launcher.app_icon(entry, size))
+            })
     }
 
     /// A picture the notification carries (a screenshot, an album cover), scaled to fit a card.

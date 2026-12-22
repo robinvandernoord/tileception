@@ -9,7 +9,7 @@ use smithay::utils::Transform;
 use tileception_core::{Point, Rect};
 
 use crate::tray_bus::{Event, Item, MenuRow, Request};
-use crate::ui::{Align, Painter, Style, glyph};
+use crate::ui::{Align, IconState, Painter, Style, glyph};
 use crate::{Tileception, shell::Part};
 
 const SLOT: f64 = 26.0;
@@ -452,8 +452,11 @@ impl Tileception {
     }
 
     fn draw_tray_item(&self, painter: &mut Painter, item: &Item, rect: Rect) {
-        if let Some(image) = self.launcher.app_icon(&item.icon, 16) {
-            painter.image(&image, (rect.x + (rect.w - 16.0) / 2.0, rect.y + (rect.h - 16.0) / 2.0));
+        let icon = self.launcher.app_icon(&item.icon, 16);
+        if let IconState::Ready(image) = &icon {
+            painter.image(image, (rect.x + (rect.w - 16.0) / 2.0, rect.y + (rect.h - 16.0) / 2.0));
+        } else if !icon.is_missing() {
+            // Its space stays empty while it loads.
         } else if let Some(image) = self.tray.images.get(&item.key) {
             painter.image_sized(
                 image,

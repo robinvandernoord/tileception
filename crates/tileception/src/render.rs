@@ -734,9 +734,9 @@ impl Tileception {
                 .or_else(|| self.handoff.windows.remote_app(*win))
                 .unwrap_or_default();
             let icon = self.launcher.app_icon(&app, 16);
-            if let Some(icon) = icon {
-                push_image(&mut out, renderer, &icon, (mark_rect.x, mark_rect.y), self.scale);
-            } else {
+            if let crate::ui::IconState::Ready(icon) = &icon {
+                push_image(&mut out, renderer, icon, (mark_rect.x, mark_rect.y), self.scale);
+            } else if icon.is_missing() {
                 push_shape(&mut out, shapes, &mark_rect, mark_shape);
             }
             if active {
