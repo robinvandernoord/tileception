@@ -205,7 +205,8 @@ check the result with `screenshot <file.png>`. A screenshot is taken from the
 next frame drawn after the command, and `screenshot` answers once the file is
 written, so it shows the effect of the commands before it and none after. A
 program that reacts to input still needs time to draw its answer before the
-screenshot.
+screenshot. So does an app icon drawn for the first time: another thread
+decodes it, and its space stays empty until then.
 
 ### Computer use
 

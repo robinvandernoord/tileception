@@ -11,7 +11,7 @@ use crate::{
     Tileception,
     media::{Adjust, Level, SliderId},
     shapes::Shape,
-    ui::{Align, Button, Look, Painter, Style, glyph},
+    ui::{Align, Button, IconState, Look, Painter, Style, glyph},
 };
 
 /// Height of one slider row.
@@ -442,11 +442,14 @@ impl Tileception {
                     .apps
                     .iter()
                     .find(|stream| stream.index == index)
-                    .and_then(|stream| self.stream_icon(stream, 20)),
-                _ => None,
+                    .map_or(IconState::Missing, |stream| self.stream_icon(stream, 20)),
+                _ => IconState::Missing,
             };
             match app_icon {
-                Some(image) if !hover => painter.image(&image, (slider.button.x + 6.0, slider.button.y + 6.0)),
+                IconState::Ready(image) if !hover => {
+                    painter.image(&image, (slider.button.x + 6.0, slider.button.y + 6.0));
+                }
+                IconState::Loading if !hover => {}
                 _ => painter.glyph(icon, slider.button, 16, if slider.muted { theme.muted } else { theme.text }),
             }
             if let Some((rect, name)) = label {
@@ -555,14 +558,15 @@ impl Tileception {
         let icon = player
             .desktop_entry
             .as_deref()
-            .and_then(|entry| self.launcher.app_icon(entry, icon_size))
+            .map_or(IconState::Missing, |entry| self.launcher.app_icon(entry, icon_size))
             .or_else(|| self.launcher.app_icon(&player.identity.to_lowercase(), icon_size));
         match icon {
-            Some(icon) => {
+            IconState::Ready(icon) => {
                 let icon_x = rect.x + (rect.w - icon_size as f64) / 2.0;
                 painter.image(&icon, (icon_x, rect.y + (rect.h - icon_size as f64) / 2.0));
             }
-            None => painter.glyph(glyph::MUSIC, rect, icon_size.min(28), theme.muted),
+            IconState::Loading => {}
+            IconState::Missing => painter.glyph(glyph::MUSIC, rect, icon_size.min(28), theme.muted),
         }
     }
 
@@ -583,11 +587,11 @@ impl Tileception {
         art
     }
 
-    fn stream_icon(&self, stream: &tileception_media::Stream, size: u32) -> Option<MemoryRenderBuffer> {
+    fn stream_icon(&self, stream: &tileception_media::Stream, size: u32) -> IconState {
         [stream.icon.as_deref(), stream.binary.as_deref(), Some(stream.app.to_lowercase().as_str())]
             .into_iter()
             .flatten()
-            .find_map(|name| self.launcher.app_icon(name, size))
+            .fold(IconState::Missing, |icon, name| icon.or_else(|| self.launcher.app_icon(name, size)))
     }
 
     /// The controls as laid out in the open panel.

@@ -866,10 +866,14 @@ impl Tileception {
                     painter.fill(row, theme.accent.alpha(0.12), 4.);
                 }
                 let left = if menu.picker {
-                    if let Some(icon) = menu.icons.get(*value).and_then(|app| self.launcher.app_icon(app, 24)) {
-                        painter.image(&icon, (row.x + 8., row.y + 4.));
-                    } else {
-                        painter.glyph(glyph::WINDOW, Rect::new(row.x + 10., row.y + 6., 20., 20.), 18, theme.muted);
+                    let app = menu.icons.get(*value);
+                    match app.map_or(IconState::Missing, |app| self.launcher.app_icon(app, 24)) {
+                        IconState::Ready(icon) => painter.image(&icon, (row.x + 8., row.y + 4.)),
+                        IconState::Loading => {}
+                        IconState::Missing => {
+                            let spot = Rect::new(row.x + 10., row.y + 6., 20., 20.);
+                            painter.glyph(glyph::WINDOW, spot, 18, theme.muted);
+                        }
                     }
                     42.
                 } else {

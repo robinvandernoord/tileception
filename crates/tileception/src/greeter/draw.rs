@@ -10,7 +10,7 @@ use crate::{
     render::OutputElement,
     shapes::Shape,
     theme::Colour,
-    ui::{Align, Button, Look, Painter, Style, ago, ease_out, glyph},
+    ui::{Align, Button, IconState, Look, Painter, Style, ago, ease_out, glyph},
 };
 
 /// The bar along the top.
@@ -1293,8 +1293,9 @@ impl Tileception {
         painter.fill(row, theme.surface_raised.alpha(0.6), theme.radius);
         let icon = Rect::new(row.x + 8.0, row.y + (row.h - 24.0) / 2.0, 24.0, 24.0);
         match self.notification_icon(notification, 24) {
-            Some(image) => painter.image(&image, (icon.x, icon.y)),
-            None => painter.glyph(glyph::BELL, icon, 16, accent.0),
+            IconState::Ready(image) => painter.image(&image, (icon.x, icon.y)),
+            IconState::Loading => {}
+            IconState::Missing => painter.glyph(glyph::BELL, icon, 16, accent.0),
         }
         let app = if notification.app_name.is_empty() { "Notification" } else { &notification.app_name };
         let full = shown >= crate::lock::Shown::Full;
@@ -1369,16 +1370,16 @@ impl Tileception {
             }
             let mark = Rect::new(row.x + 10.0, row.y + (row.h - 20.0) / 2.0, 20.0, 20.0);
             let icons = &self.launcher.icons;
-            let logo = session.logo.as_deref().and_then(|path| icons.image(path, mark.w as u32)).or_else(|| {
-                session
-                    .session_id
-                    .starts_with("tileception")
-                    .then(|| icons.embedded("tileception-badge", TILECEPTION_BADGE, mark.w as u32))
-                    .flatten()
+            let logo = session.logo.as_deref();
+            let logo = logo.map_or(IconState::Missing, |path| icons.image(path, mark.w as u32)).or_else(|| {
+                if !session.session_id.starts_with("tileception") {
+                    return IconState::Missing;
+                }
+                icons.embedded("tileception-badge", TILECEPTION_BADGE, mark.w as u32)
             });
-            if let Some(logo) = logo {
-                painter.image(&logo, (mark.x, mark.y));
-            } else {
+            if let IconState::Ready(logo) = &logo {
+                painter.image(logo, (mark.x, mark.y));
+            } else if logo.is_missing() {
                 // No logo installed: the name's initial.
                 painter.fill(mark, theme.surface_raised, 4.0);
                 let initial = session.name.chars().take(1).collect::<String>().to_uppercase();

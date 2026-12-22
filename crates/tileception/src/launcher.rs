@@ -42,7 +42,7 @@ use crate::{
     render::OutputElement,
     shapes::Shape,
     theme::Colour,
-    ui::{Align, Icons, LocalTime, Painter, Style, ease_out, glyph},
+    ui::{Align, IconState, Icons, LocalTime, Painter, Style, ease_out, glyph},
 };
 
 /// Clipboard contents the compositor owns itself: launcher text, a
@@ -561,11 +561,7 @@ impl Launcher {
         &self.index
     }
 
-    pub fn app_icon(
-        &self,
-        app_id: &str,
-        size: u32,
-    ) -> Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer> {
+    pub fn app_icon(&self, app_id: &str, size: u32) -> IconState {
         let desktop_id = if app_id.ends_with(".desktop") { app_id.to_owned() } else { format!("{app_id}.desktop") };
         let icon = self.index.get(&desktop_id).and_then(|app| app.icon.as_deref()).unwrap_or(app_id);
         self.icon(icon, size)
@@ -581,9 +577,11 @@ impl Launcher {
         self.index.by_program(program).map(|app| (app.name.clone(), app.id.clone()))
     }
 
-    fn icon(&self, name: &str, size: u32) -> Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer> {
-        let path = self.lookup.find(name, self.icons.pixels(size), 1)?;
-        self.icons.image(&path, size)
+    fn icon(&self, name: &str, size: u32) -> IconState {
+        match self.lookup.find(name, self.icons.pixels(size), 1) {
+            Some(path) => self.icons.image(&path, size),
+            None => IconState::Missing,
+        }
     }
 
     /// The command output to show: that of the command typed now.
@@ -2996,10 +2994,12 @@ impl Tileception {
             glyph_box(painter, plugin_action_glyph(&action.kind));
         } else if let Some(glyph) = named.and_then(glyph::named) {
             glyph_box(painter, glyph);
-        } else if let Some(buffer) = named.and_then(|name| self.launcher.icon(name, 32)) {
-            painter.image(&buffer, (icon.x, icon.y));
         } else {
-            glyph_box(painter, glyph::PLUG);
+            match named.map_or(IconState::Missing, |name| self.launcher.icon(name, 32)) {
+                IconState::Ready(buffer) => painter.image(&buffer, (icon.x, icon.y)),
+                IconState::Loading => {}
+                IconState::Missing => glyph_box(painter, glyph::PLUG),
+            }
         }
     }
 
@@ -3038,10 +3038,12 @@ impl Tileception {
     /// An app's icon, or its initial on the accent when it has none.
     fn draw_app_icon(&self, painter: &mut Painter, bounds: Rect, app_id: &str, icon: Option<&str>, name: &str) {
         let theme = &self.theme;
-        let image = icon.and_then(|icon| self.launcher.icon(icon, 32)).or_else(|| self.launcher.app_icon(app_id, 32));
-        if let Some(image) = image {
-            painter.image(&image, (bounds.x, bounds.y));
-        } else {
+        let image = icon
+            .map_or(IconState::Missing, |icon| self.launcher.icon(icon, 32))
+            .or_else(|| self.launcher.app_icon(app_id, 32));
+        if let IconState::Ready(image) = &image {
+            painter.image(image, (bounds.x, bounds.y));
+        } else if image.is_missing() {
             painter.shape(
                 bounds,
                 Shape { radius: theme.radius, fill: (theme.accent, theme.accent_end), ..Default::default() },
@@ -3120,9 +3122,10 @@ impl Tileception {
             painter.fill(tile, theme.surface_raised, theme.radius);
         }
         let icon = Rect::new(tile.x + (tile.w - 48.0) / 2.0, tile.y + 12.0, 48.0, 48.0);
-        if let Some(image) = self.launcher.app_icon(&app.id, 48) {
-            painter.image(&image, (icon.x, icon.y));
-        } else {
+        let image = self.launcher.app_icon(&app.id, 48);
+        if let IconState::Ready(image) = &image {
+            painter.image(image, (icon.x, icon.y));
+        } else if image.is_missing() {
             painter.shape(
                 icon,
                 Shape { radius: theme.radius * 1.5, fill: (theme.accent, theme.accent_end), ..Default::default() },

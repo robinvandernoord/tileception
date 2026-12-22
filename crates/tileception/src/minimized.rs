@@ -17,7 +17,7 @@ use crate::{
     bar::BAR_H,
     render::OutputElement,
     shapes::Shape,
-    ui::{Painter, Style, ease_out, glyph},
+    ui::{IconState, Painter, Style, ease_out, glyph},
 };
 
 /// Seconds the strip takes to slide in or out.
@@ -372,9 +372,12 @@ impl Tileception {
             }
             let window = self.windows.get(&card.window);
             let mut cursor_x = card.label.x;
-            let icon = window.and_then(|toplevel| self.launcher.app_icon(&crate::state::app_id(toplevel), 18));
-            if let Some(icon) = icon {
-                painter.image(&icon, (cursor_x, card.label.y + (card.label.h - 18.0) / 2.0));
+            let icon = window
+                .map_or(IconState::Missing, |toplevel| self.launcher.app_icon(&crate::state::app_id(toplevel), 18));
+            if let IconState::Ready(icon) = &icon {
+                painter.image(icon, (cursor_x, card.label.y + (card.label.h - 18.0) / 2.0));
+            }
+            if !icon.is_missing() {
                 cursor_x += 26.0;
             }
             let title = window.map(crate::state::window_title).unwrap_or_default();

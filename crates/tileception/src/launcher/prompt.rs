@@ -14,7 +14,7 @@ use crate::{
     plugins::{ActionKind, Arguments, Place, Prompt, Row, Step, StepKind},
     shapes::Shape,
     text_input::{SecretField, TextInput},
-    ui::{Button, Look, Painter, Style, glyph},
+    ui::{Button, IconState, Look, Painter, Style, glyph},
 };
 
 pub(super) struct PromptView {
@@ -536,11 +536,12 @@ impl Tileception {
         let step = view.current();
 
         let named = view.prompt.icon.as_deref();
-        if let Some(buffer) =
-            named.filter(|name| !name.starts_with("glyph:")).and_then(|name| self.launcher.icon(name, 32))
-        {
-            painter.image(&buffer, (layout.icon.x, layout.icon.y));
-        } else {
+        let image = named
+            .filter(|name| !name.starts_with("glyph:"))
+            .map_or(IconState::Missing, |name| self.launcher.icon(name, 32));
+        if let IconState::Ready(buffer) = &image {
+            painter.image(buffer, (layout.icon.x, layout.icon.y));
+        } else if image.is_missing() {
             painter.fill(layout.icon, theme.surface_raised, theme.radius);
             let symbol = named.and_then(glyph::named).unwrap_or(glyph::PLUG);
             painter.glyph(symbol, layout.icon, 18, theme.accent);
