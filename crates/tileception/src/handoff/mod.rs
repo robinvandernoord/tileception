@@ -249,12 +249,16 @@ impl Handoff {
     }
 
     /// Whether clipboards go between this machine and `peer` now: linked
-    /// at an edge, or one of them showing the other's screen.
+    /// at an edge, or one of them showing the other's screen. Seeing a single
+    /// window is not enough: what is copied here may be another program's.
     pub(crate) fn shares_clipboard(&self, peer: PeerId) -> bool {
-        self.active_edge(peer).is_some()
-            || self.watches.watching(peer)
-            || self.window_watches.watching(peer)
-            || self.windows.mirror_of(peer).is_some()
+        self.active_edge(peer).is_some() || self.watches.watching(peer) || self.windows.mirror_of(peer).is_some()
+    }
+
+    /// Whether what `peer` copied can be pasted here: also when it sees only
+    /// a window, for pasting into that from its page.
+    pub(crate) fn takes_clipboard(&self, peer: PeerId) -> bool {
+        self.shares_clipboard(peer) || self.window_watches.watching(peer)
     }
 
     /// The machine linked at this edge, when sharing with it is on.

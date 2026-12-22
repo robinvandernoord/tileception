@@ -794,7 +794,9 @@ You can click, scroll, touch and type in the window from the page, also in its
 menus and dialogs. Your machine has one pointer and one keyboard, so the page
 and you take turns: whoever used them last has them. The window keeps
 working on the page when you minimize it or it is out of view, and using it
-there doesn't bring it back on your screen. If the program stops drawing while
+there doesn't bring it back on your screen. You can paste text from the
+browser's device into the window. What you copy on your machine isn't sent to
+the page, unless you also extend or mirror your screen to it. If the program stops drawing while
 its window is hidden, the page keeps the last picture with the note
 **Hidden on** and your machine's name.
 

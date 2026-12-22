@@ -213,7 +213,6 @@ impl Tileception {
         if !self.is_locked() {
             let mut peers = self.handoff.windows.shown_on();
             peers.extend(self.handoff.watches.by_peer.keys().copied());
-            peers.extend(self.handoff.window_watches.peers());
             for peer in peers {
                 if self.handoff.shares_clipboard(peer) {
                     self.share_selections(peer);
@@ -239,7 +238,7 @@ impl Tileception {
     }
 
     pub(crate) fn remote_selection(&mut self, peer: PeerId, target: Target, version: u64, mime_types: Vec<String>) {
-        if !self.handoff.shares_clipboard(peer) {
+        if !self.handoff.takes_clipboard(peer) {
             return;
         }
         let selection = selection_target(target);
@@ -305,7 +304,7 @@ impl Tileception {
 
     /// A program here pastes what another machine offered.
     pub fn handoff_fetch(&mut self, clip: &RemoteClip, mime_type: String, pipe: OwnedFd) {
-        if !self.handoff.shares_clipboard(clip.peer) || self.is_locked() {
+        if !self.handoff.takes_clipboard(clip.peer) || self.is_locked() {
             return;
         }
         let (target, version) = (clip.target, clip.version);

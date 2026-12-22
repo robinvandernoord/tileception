@@ -290,6 +290,17 @@ pub(super) fn overlay_owner(
     Some((highest, false))
 }
 
+/// The window a menu or tooltip surely belongs to, for a picture that must
+/// hold nothing of other windows: as `overlay_owner`, but None when it names
+/// a parent not found.
+pub(super) fn certain_overlay_owner(
+    named: Option<u32>,
+    shown: &[Shown],
+    claimed: &[(u32, WindowId, bool)],
+) -> Option<WindowId> {
+    overlay_owner(named, shown, claimed).filter(|(_, follows)| *follows).map(|(owner, _)| owner)
+}
+
 /// Where a menu at `overlay` on the X screen goes when its window moves by
 /// `delta`: it keeps its place from the window's corner. None when the
 /// window stayed.
@@ -1574,6 +1585,10 @@ impl Tileception {
     /// This machine's own keyboard or pointer was used here: a window typed
     /// into from elsewhere lets go of the keyboard.
     pub(crate) fn used_here(&mut self) {
+        // First, while the mirrored window can still hear of it. Also when it
+        // has the keyboard here itself: a page's Shift is not for what is
+        // typed here.
+        self.release_mirror_keys();
         self.handoff.windows.pointed = None;
         if let Some(window) = self.handoff.windows.typing.take() {
             // A mirrored window is among those here: it looks unused again.
@@ -1923,21 +1938,27 @@ impl Tileception {
     pub(crate) fn release_away_keys(&mut self, peer: PeerId) {
         let keys: Vec<u32> =
             self.handoff.windows.away_keys.iter().filter(|(_, from)| **from == peer).map(|(key, _)| *key).collect();
-        if keys.is_empty() {
+        for key in keys {
+            self.release_away_key(peer, key);
+        }
+    }
+
+    /// Lets go of one such key, wherever the keyboard is now. Nothing when
+    /// `peer` does not hold it, or no longer.
+    pub(super) fn release_away_key(&mut self, peer: PeerId, key: u32) {
+        if self.handoff.windows.away_keys.get(&key) != Some(&peer) {
             return;
         }
+        self.handoff.windows.away_keys.remove(&key);
         let keyboard = self.seat.get_keyboard().expect("seat has a keyboard");
         let time = self.input_time();
-        for key in keys {
-            self.handoff.windows.away_keys.remove(&key);
-            let code = Keycode::new(key + XKB_OFFSET);
-            // Not when this machine's own keyboard holds it too.
-            if self.handoff.held.holds_key(Source::Local, key) || !keyboard.pressed_keys().contains(&code) {
-                continue;
-            }
-            let serial = SERIAL_COUNTER.next_serial();
-            keyboard.input::<(), _>(self, code, KeyState::Released, serial, time, |_, _, _| FilterResult::Forward);
+        let code = Keycode::new(key + XKB_OFFSET);
+        // Not when this machine's own keyboard holds it too.
+        if self.handoff.held.holds_key(Source::Local, key) || !keyboard.pressed_keys().contains(&code) {
+            return;
         }
+        let serial = SERIAL_COUNTER.next_serial();
+        keyboard.input::<(), _>(self, code, KeyState::Released, serial, time, |_, _, _| FilterResult::Forward);
     }
 
     /// Keeps titles and apps of windows shown elsewhere up to date there.
@@ -2090,6 +2111,11 @@ mod tests {
         assert_eq!(overlay_owner(Some(0x40_0999), &shown, &claimed), Some((WindowId(5), false)));
         let claimed = [(0x40_0200, WindowId(5), false)];
         assert_eq!(overlay_owner(Some(0x40_0200), &shown, &claimed), Some((WindowId(5), false)));
+        // A picture of one window alone leaves both out, and no others.
+        assert_eq!(certain_overlay_owner(Some(0x40_0999), &shown, &[]), None);
+        assert_eq!(certain_overlay_owner(Some(0x40_0200), &shown, &claimed), None);
+        assert_eq!(certain_overlay_owner(Some(0x40_0010), &shown, &claimed), Some(WindowId(3)));
+        assert_eq!(certain_overlay_owner(None, &shown, &claimed), Some(WindowId(5)));
         // None of the program's windows is there: not that machine's to show.
         assert_eq!(overlay_owner(Some(0x40_0010), &[], &[]), None);
     }

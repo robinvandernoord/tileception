@@ -284,8 +284,8 @@ another machine, it keeps its tile, size and focus.
   there: the machine does not switch workspace or restore the window, because
   someone else may be using its screen. Keys from the page go to the window alone
   and run none of the machine's shortcuts. When the machine's own pointer or
-  keyboard is used, menus the page left open close and the focus returns to where
-  it was.
+  keyboard is used, keys the page holds are released, menus it left open close
+  and the focus returns to where it was.
 - A hidden window stays live, because it keeps getting frame callbacks. If its
   program stops drawing anyway, the page keeps the last picture and says that the
   window is hidden on the machine.
@@ -293,6 +293,12 @@ another machine, it keeps its tile, size and focus.
   session, and neither replaces the other. A page answers only pictures of the
   view it draws, so the pointer still cannot enter a browser's output that is
   out of sight.
+- The clipboard goes one way. Text pasted on the page reaches the machine's
+  clipboard, so it can be pasted into the window. What is copied on the machine
+  is not offered to the page, because it can come from any program. A session
+  beside the window shares clipboards as it does without one.
+- An X11 menu or tooltip that names a parent Tileception cannot find is left
+  out of the picture, as it may belong to another window.
 - The bar names who sees which window and the window has a red outline. While the
   session is locked nothing is captured and no input is taken, and pictures not
   sent yet are dropped as it locks.

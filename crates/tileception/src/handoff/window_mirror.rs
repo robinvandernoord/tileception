@@ -33,6 +33,7 @@ use super::{
     Handoff,
     mirror::{Health, picture_size},
     stream::{Measured, Piece, Stream, bounds_of, capture},
+    windows::certain_overlay_owner,
 };
 use crate::{
     Tileception,
@@ -341,8 +342,6 @@ impl Tileception {
             health: Health::default(),
         };
         self.handoff.window_watches.watches.insert((peer, window), watch);
-        // What this machine copied can be pasted there.
-        self.share_selections(peer);
         // Minimized, it is told that it shows again.
         self.lay_out_with(window);
         self.watches_changed();
@@ -463,7 +462,8 @@ impl Tileception {
         (windows, pieces)
     }
 
-    /// The X11 menus and tooltips of these windows, lowest first.
+    /// The X11 menus and tooltips of these windows, lowest first. One whose
+    /// parent is not found stays out: it may be another window's.
     fn mirrored_overlays(&mut self, group: &[WindowId]) -> BTreeMap<WindowId, Vec<Overlay>> {
         let mut found: BTreeMap<WindowId, Vec<Overlay>> = BTreeMap::new();
         let x11 = |window: &WindowId| self.windows.get(window).is_some_and(|window| window.x11_surface().is_some());
@@ -482,11 +482,8 @@ impl Tileception {
         let mut claimed = Vec::new();
         for overlay in overlays {
             let shown = self.programs_windows(&overlay, &here, &stacking);
-            let Some((owner, follows)) = super::windows::overlay_owner(overlay.is_transient_for(), &shown, &claimed)
-            else {
-                continue;
-            };
-            claimed.push((overlay.window_id(), owner, follows));
+            let Some(owner) = certain_overlay_owner(overlay.is_transient_for(), &shown, &claimed) else { continue };
+            claimed.push((overlay.window_id(), owner, true));
             if group.contains(&owner) {
                 let rect = self.overlay_geometry(&overlay);
                 found.entry(owner).or_default().push((overlay, rect));
@@ -607,9 +604,12 @@ impl Tileception {
                     self.mirror_touch(peer, window, contact % FINGERS, phase, (across, down));
                 }
             }
-            Message::WindowKey { key, pressed, .. } => {
-                if !pressed || self.window_input_allowed(peer, window) {
-                    self.mirror_key(peer, window, key, pressed);
+            // Only of a key it still holds, and without taking the keyboard
+            // back from whoever uses it now.
+            Message::WindowKey { key, pressed: false, .. } => self.release_away_key(peer, key),
+            Message::WindowKey { key, .. } => {
+                if self.window_input_allowed(peer, window) {
+                    self.mirror_key(peer, window, key);
                 }
             }
             message => {
@@ -675,9 +675,9 @@ impl Tileception {
         self.away_button(button, false);
     }
 
-    /// A key for the window or the dialog in use. As with a window shown
-    /// elsewhere, only that window gets it: no shortcut here runs.
-    fn mirror_key(&mut self, peer: PeerId, window: WindowId, key: u32, pressed: bool) {
+    /// A key pressed for the window or the dialog in use. As with a window
+    /// shown elsewhere, only that window gets it: no shortcut here runs.
+    fn mirror_key(&mut self, peer: PeerId, window: WindowId, key: u32) {
         let group = self.mirrored_group(window);
         let modals: Vec<(WindowId, WindowId)> = group
             .iter()
@@ -689,11 +689,17 @@ impl Tileception {
             watch.typed = window;
         }
         let target = blocking_dialog(watch.typed, &modals).unwrap_or(watch.typed);
-        if pressed {
-            watch.health.used = Some(Instant::now());
-            self.watcher_uses_input();
+        watch.health.used = Some(Instant::now());
+        self.watcher_uses_input();
+        self.away_key(peer, target, key, true);
+    }
+
+    /// Lets go of the keys that pages hold down in mirrored windows, as this
+    /// machine's own input takes over.
+    pub(super) fn release_mirror_keys(&mut self) {
+        for peer in self.handoff.window_watches.peers() {
+            self.release_away_keys(peer);
         }
-        self.away_key(peer, target, key, pressed);
     }
 
     /// The page's pointer left the picture, or its page.

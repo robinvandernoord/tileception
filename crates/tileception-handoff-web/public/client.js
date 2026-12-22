@@ -361,9 +361,19 @@ export class Client extends EventTarget {
   // Linked while anything of the machine shows here or may, and otherwise
   // waiting for its user.
   #settle() {
-    this.#state(
-      this.#session || this.#desk?.mirrors ? "linked" : "connected",
-    );
+    this.#state(this.#session || this.#desk?.mirrors ? "linked" : "connected");
+  }
+
+  // The machine says it unlocked only to pages that show something of it. Once
+  // the last of that went, what it shows next is not locked: it starts no
+  // window while it is.
+  #forgetLock() {
+    if (!this.locked || this.extra || this.mirroring || this.#desk?.mirrors) {
+      return;
+    }
+    this.locked = false;
+    journal.note("nothing of the locked machine shows here any more");
+    this.#desk?.darken(false);
   }
 
   // The key strip: `code` is pressed once, or a modifier is held for what
@@ -896,6 +906,7 @@ export class Client extends EventTarget {
       this.stopped = true;
       this.mirroring = this.extra = this.#session = false;
       this.#desk?.dismissed();
+      this.#forgetLock();
       if (this.#resuming) {
         this.#resumed();
       }
@@ -914,6 +925,7 @@ export class Client extends EventTarget {
     if (name === "WindowGone" && this.#desk?.isMirrored(body.window)) {
       const { title, asked } = this.#desk.unmirrored(body.window);
       journal.note("a mirrored window went");
+      this.#forgetLock();
       if (!asked) {
         this.toast(
           `${this.machine?.name ?? "The machine"} no longer shows ${title} here.`,
@@ -941,6 +953,7 @@ export class Client extends EventTarget {
       journal.note("the machine's screen went");
       this.mirroring = this.extra = this.#session = false;
       this.#desk?.message(name, body);
+      this.#forgetLock();
       if (mirrored && !this.#switching) {
         this.toast(
           `${this.machine?.name ?? "The machine"} stopped showing its screen here.`,
@@ -3059,13 +3072,14 @@ class Desk {
     }
     const top = this.#element.getBoundingClientRect().top;
     // The key strip goes up with the keyboard, and needs its own room.
-    const strip = this.#client.extra || this.#view != null
-      ? parseFloat(
-          getComputedStyle(document.documentElement).getPropertyValue(
-            "--strip-h",
-          ),
-        ) || 0
-      : 0;
+    const strip =
+      this.#client.extra || this.#view != null
+        ? parseFloat(
+            getComputedStyle(document.documentElement).getPropertyValue(
+              "--strip-h",
+            ),
+          ) || 0
+        : 0;
     return Math.max(
       1,
       Math.min(height, Math.round(this.#keyboardTop - strip - top)),
