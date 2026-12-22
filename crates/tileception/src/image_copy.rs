@@ -54,7 +54,7 @@ use tileception_core::WindowId;
 
 use crate::{
     Tileception,
-    capture::{ClientBuffer, ClientCopy, CopyFailure, CopyFrame, ManagerDamage, copy_elements},
+    capture::{ClientBuffer, ClientCopy, CopyFailure, CopyFrame, ManagerDamage, Readback, copy_elements},
     render::{OutputElement, enlarged, physical_point},
 };
 
@@ -133,6 +133,8 @@ struct SessionInner {
     frame: Option<ExtImageCopyCaptureFrameV1>,
     /// What was last sent of a window, at its size then.
     window: Option<((i32, i32), OutputDamageTracker)>,
+    /// What a window's copies to shared memory are read from.
+    kept: Readback,
 }
 
 pub struct FrameData {
@@ -386,9 +388,10 @@ impl Tileception {
             if inner.window.as_ref().is_some_and(|(tracked, _)| *tracked != size) || copy.asked.elapsed() >= REFRESH {
                 inner.window = None;
             }
+            let SessionInner { window, kept, .. } = &mut *inner;
             let (_, tracker) =
-                inner.window.get_or_insert_with(|| (size, OutputDamageTracker::new(size, 1.0, Transform::Normal)));
-            match copy_elements(renderer, &mut copy.buffer, tracker, elements, size) {
+                window.get_or_insert_with(|| (size, OutputDamageTracker::new(size, 1.0, Transform::Normal)));
+            match copy_elements(renderer, &mut copy.buffer, tracker, kept, elements, size) {
                 Ok(Some(changed)) => copy.frame.ready(&changed, size),
                 Ok(None) => {
                     drop(inner);
@@ -396,6 +399,7 @@ impl Tileception {
                 }
                 Err(err) => {
                     inner.window = None;
+                    inner.kept = Readback::default();
                     tracing::warn!("window copy: {err}");
                     copy.frame.fail(CopyFailure::Unknown);
                 }
@@ -538,6 +542,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, SessionData> for Tileception {
         let mut inner = data.inner.lock().expect("capture session");
         inner.frame = None;
         inner.window = None;
+        inner.kept = Readback::default();
     }
 }
 
