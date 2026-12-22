@@ -1410,6 +1410,7 @@ impl Tileception {
         }
         self.popups.cleanup();
         self.update_strip();
+        self.retire_parked_peeks();
         self.update_bar();
         self.update_home();
         self.update_toplevels();

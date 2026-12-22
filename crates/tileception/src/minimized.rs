@@ -74,6 +74,17 @@ impl Strip {
         }
     }
 
+    /// Ends a peek that ran out on a screen the pointer has left, where
+    /// [`Tileception::update_strip`] does not run: the strip slides away
+    /// there too instead of waiting for the pointer to come back.
+    pub(crate) fn retire_peek(&mut self, now: Instant) {
+        if self.peek_until.is_some_and(|until| until <= now) {
+            self.peek_until = None;
+            self.press = None;
+            self.set_open(false);
+        }
+    }
+
     fn set_open(&mut self, open: bool) {
         if open != self.open {
             self.level_then = self.level();
@@ -450,4 +461,24 @@ fn strip_paging_buttons(strip: Rect) -> (Rect, Rect) {
 
 fn expand(rect: Rect, amount: f64) -> Rect {
     Rect::new(rect.x - amount, rect.y - amount, rect.w + 2.0 * amount, rect.h + 2.0 * amount)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_peek_that_ran_out_ends_on_a_screen_not_in_use() {
+        let now = Instant::now();
+        let mut strip = Strip { peek_until: Some(now + PEEK), ..Strip::default() };
+        strip.set_open(true);
+        // Still to come: kept.
+        strip.retire_peek(now);
+        assert_eq!(strip.peek_until, Some(now + PEEK));
+        assert!(strip.open);
+        // Run out: no longer due, and the strip slides away.
+        strip.retire_peek(now + PEEK);
+        assert_eq!(strip.peek_until, None);
+        assert!(!strip.open);
+    }
 }

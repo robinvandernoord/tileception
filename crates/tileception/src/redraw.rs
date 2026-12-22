@@ -184,6 +184,11 @@ impl Tileception {
     /// the wallpaper folder's rotation) are not counted here.
     pub fn next_due(&mut self, now: Instant) -> Due {
         let mut due = self.duck_due(now).min(self.session_due(now));
+        if self.is_locked() {
+            // A locked screen shows only the lock screen: no bar, strip,
+            // wallpaper, view or notification cards.
+            return due;
+        }
         for output in self.all_outputs() {
             if let Some(screen) = self.with_output(&output, |state| state.screen_due(now)) {
                 due = due.min(screen);
@@ -194,11 +199,16 @@ impl Tileception {
 
     /// What changes by itself apart from any one screen.
     fn session_due(&self, now: Instant) -> Due {
-        if let Some(greeter) = self.greeter.as_deref()
-            && self.is_locked()
-        {
-            // The volume and brightness card and shake-to-find show on it too.
-            return self.greeter_due(greeter, now).min(self.osd_due(now)).min(self.shake_due(now));
+        if self.is_locked() {
+            // Only the lock screen shows, with the volume and brightness card
+            // and shake-to-find over it. An external locker draws itself and
+            // asks for frames by committing; what stays open behind any lock
+            // (an overlay's caret, a menu) is not drawn.
+            let locker = match self.greeter.as_deref() {
+                Some(greeter) if self.draws_lock_screen() => self.greeter_due(greeter, now),
+                _ => Due::Never,
+            };
+            return locker.min(self.osd_due(now)).min(self.shake_due(now));
         }
         Due::every(self.fade_in != crate::render::FadeIn::Off)
             .min(self.osd_due(now))

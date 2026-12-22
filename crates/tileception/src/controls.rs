@@ -129,7 +129,14 @@ fn slider_value(track: Rect, max: u32, pointer_x: f64) -> u32 {
 impl Tileception {
     /// A media card that is showing counts the seconds played.
     pub(crate) fn media_due(&self, now: Instant) -> crate::redraw::Due {
-        let playing = self.media.snapshot.media.active().is_some_and(|player| player.status == Status::Playing);
+        // Only a known length shows the time played and a progress bar; a
+        // live stream shows just the player's name, which stays put.
+        let playing = self
+            .media
+            .snapshot
+            .media
+            .active()
+            .is_some_and(|player| player.status == Status::Playing && player.length.is_some());
         let card = self.notifications.open || self.launcher.open || self.dashboard_shown();
         if playing && card { crate::redraw::next_second(now) } else { crate::redraw::Due::Never }
     }
