@@ -416,14 +416,18 @@ fn time_of_day(words: &[&str]) -> Option<(Clock, usize, bool)> {
         "pm" | "p.m." | "p.m" => Some(true),
         _ => None,
     };
-    if let Some((mut clock, mut used, certain)) = past_or_to(words) {
-        // "half past 7 am": past_or_to gives an hour before noon.
-        if let Some(afternoon) = words.get(used).and_then(|next| half(&next.to_lowercase())) {
-            clock.hour += if afternoon { 12 } else { 0 };
-            clock.either = false;
-            used += 1;
-        }
-        return Some((clock, used, certain));
+    if let Some((hour, offset, mut used)) = past_or_to(words) {
+        // "half past 7 am" and "quarter to 12 am" (23:45): am or pm belongs
+        // to the named hour, before the minutes are added or taken off.
+        let (hour, day, either) = match words.get(used).and_then(|next| half(&next.to_lowercase())) {
+            Some(afternoon) => {
+                used += 1;
+                (hour % 12 + if afternoon { 12 } else { 0 }, 24 * 60, false)
+            }
+            None => (hour, 12 * 60, true),
+        };
+        let minutes = u32::try_from((i64::from(hour) * 60 + offset).rem_euclid(day)).ok()?;
+        return Some((Clock { hour: minutes / 60, minute: minutes % 60, either }, used, true));
     }
     // "seven" or "zeven uur": the digits it stands for.
     let spelled = hour_word(&first).map(|(hour, _)| hour.to_string());
@@ -463,8 +467,9 @@ fn time_of_day(words: &[&str]) -> Option<(Clock, usize, bool)> {
 
 /// "half past 7", "quarter to eight", "kwart over 3", and "half acht" or
 /// "half 8", which is Dutch for half an hour before eight. "half eight", in
-/// English words, is half past eight as in British English.
-fn past_or_to(words: &[&str]) -> Option<(Clock, usize, bool)> {
+/// English words, is half past eight as in British English. Gives the named
+/// hour, the minutes to add to it (negative before it) and the words used.
+fn past_or_to(words: &[&str]) -> Option<(u32, i64, usize)> {
     let lower: Vec<String> = words.iter().take(3).map(|word| word.to_lowercase()).collect();
     let lower: Vec<&str> = lower.iter().map(String::as_str).collect();
     let hour = |word: &str| match word.parse::<u32>() {
@@ -472,21 +477,19 @@ fn past_or_to(words: &[&str]) -> Option<(Clock, usize, bool)> {
         Ok(_) => None,
         Err(_) => hour_word(word),
     };
-    let (minutes, used): (i64, usize) = match lower[..] {
+    match lower[..] {
         ["half" | "quarter" | "kwart", "past" | "over", named, ..] => {
             let (hour, _) = hour(named)?;
-            (i64::from(hour) * 60 + if lower[0] == "half" { 30 } else { 15 }, 3)
+            Some((hour, if lower[0] == "half" { 30 } else { 15 }, 3))
         }
-        ["quarter" | "kwart", "to" | "voor", named, ..] => (i64::from(hour(named)?.0) * 60 - 15, 3),
+        ["quarter" | "kwart", "to" | "voor", named, ..] => Some((hour(named)?.0, -15, 3)),
         ["half", named, ..] => {
             // Digits after "half" are taken as Dutch, as English writes "half past".
             let (hour, dutch) = hour(named)?;
-            (i64::from(hour) * 60 + if dutch { -30 } else { 30 }, 2)
+            Some((hour, if dutch { -30 } else { 30 }, 2))
         }
-        _ => return None,
-    };
-    let minutes = u32::try_from(minutes.rem_euclid(12 * 60)).ok()?;
-    Some((Clock { hour: minutes / 60, minute: minutes % 60, either: true }, used, true))
+        _ => None,
+    }
 }
 
 /// An hour from one to twelve in words, and whether the word is Dutch.
@@ -1249,6 +1252,13 @@ mod tests {
         assert_eq!(time("at half past 7 pm call"), Some((19, 30, false, "call".into())));
         assert_eq!(time("at quarter past 12 p.m."), Some((12, 15, false, String::new())));
         assert_eq!(time("at quarter past 12"), Some((0, 15, true, String::new())));
+        // Noon and midnight: am or pm goes with the named hour.
+        assert_eq!(time("at quarter to 12 am"), Some((23, 45, false, String::new())));
+        assert_eq!(time("at quarter to 12 pm"), Some((11, 45, false, String::new())));
+        assert_eq!(time("at quarter past 12 am"), Some((0, 15, false, String::new())));
+        assert_eq!(time("at half past 12 a.m."), Some((0, 30, false, String::new())));
+        assert_eq!(time("at quarter to 1 pm"), Some((12, 45, false, String::new())));
+        assert_eq!(time("at quarter to 1 am"), Some((0, 45, false, String::new())));
         assert_eq!(time("half eight"), Some((8, 30, true, String::new())), "British English");
         assert_eq!(time("om 7 uur"), Some((7, 0, true, String::new())));
         assert_eq!(time("om zeven uur"), Some((7, 0, true, String::new())));
