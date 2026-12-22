@@ -1168,7 +1168,10 @@ impl Tileception {
             return Due::Never;
         }
         let mut due = Due::every(!doctor.windowed && doctor.opened.elapsed().as_secs_f64() < 0.2);
-        if !doctor.windowed {
+        // The caret blinks only while typing goes to the field, as drawn:
+        // not after a click outside gave the keyboard back, nor while the
+        // keyboard is on a button or row.
+        if !doctor.windowed && self.doctor_has_keys() && self.doctor_focus().is_none() {
             due = due.min(crate::redraw::caret(doctor.edited, now));
         }
         if doctor.busy {

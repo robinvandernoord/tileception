@@ -1131,6 +1131,9 @@ impl Tileception {
         // step shows that step.
         self.update_duck();
         let mut queued = false;
+        // Whether a screen could not draw or queue its frame, which is
+        // tried again: nothing else may come to show what changed.
+        let mut failed = false;
         // The screens that queued a frame, for the log.
         let mut changed: Vec<String> = Vec::new();
         // Fifo barriers of frames that will not flip, let go at the end.
@@ -1223,6 +1226,7 @@ impl Tileception {
                                 lit.flipping.extend(waiting);
                                 let done = FrameDone { feedback, fifo: fifo.clone() };
                                 if unfinished {
+                                    failed = true;
                                     lit.flipped(None);
                                     release_now.extend(fifo);
                                 } else {
@@ -1235,6 +1239,7 @@ impl Tileception {
                                             lit.in_flight = state.frame_buffers(&lit.output);
                                         }
                                         Err(err) => {
+                                            failed = true;
                                             tracing::warn!("queue frame: {err}");
                                             lit.flipped(None);
                                             release_now.extend(fifo);
@@ -1286,6 +1291,7 @@ impl Tileception {
                                 }
                             }
                             Err(error) => {
+                                failed = true;
                                 tracing::warn!("{}: {error}", lit.output.name());
                                 let batch = state.take_fifo_barriers();
                                 release_now.extend(state.fifo_in_flight(batch));
@@ -1338,6 +1344,7 @@ impl Tileception {
             );
         }
         udev.pacing.passed(queued, asked, due);
+        udev.pacing.tried(failed);
         let all_locked_shown = self.is_locked()
             && udev.gpus.iter().flat_map(|gpu| &gpu.surfaces).filter(|lit| lit.enabled).all(|lit| lit.lock_shown);
         self.udev = Some(udev);

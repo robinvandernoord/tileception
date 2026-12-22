@@ -26,6 +26,9 @@ pub const QUIET_FRAMES: u32 = 15;
 pub const ASKED_FRAMES: u32 = 3;
 /// The shortest wait for something due, should a due time stay in the past.
 pub const DUE_FLOOR: Duration = Duration::from_millis(4);
+/// The longest wait before drawing again after a frame failed: the wait
+/// doubles from [`FRAME`] with each failure in a row up to this.
+pub const RETRY_MAX: Duration = Duration::from_secs(1);
 /// The caret shows for this long of every [`BLINK`].
 const CARET_ON: Duration = Duration::from_millis(600);
 pub const BLINK: Duration = Duration::from_secs(1);
@@ -144,6 +147,8 @@ fn next_wall(now: Instant, wall: SystemTime, every_ms: u128) -> Due {
 pub struct Pacing {
     /// Frames in a row that changed nothing.
     quiet: u32,
+    /// Passes in a row in which a screen could not draw or queue its frame.
+    failures: u32,
 }
 
 impl Pacing {
@@ -164,12 +169,30 @@ impl Pacing {
         };
     }
 
+    /// Counts whether a screen `failed` to draw or queue its frame in a
+    /// pass. A failed frame is tried again ([`Self::next`]) however still
+    /// the screen is, sooner after the first failure and later after more.
+    pub fn tried(&mut self, failed: bool) {
+        self.failures = if failed { self.failures.saturating_add(1) } else { 0 };
+    }
+
+    /// How long until a failed frame is tried again, if one failed.
+    fn retry(&self) -> Option<Duration> {
+        let doublings = self.failures.checked_sub(1)?.min(8);
+        Some((FRAME * 2u32.pow(doublings)).min(RETRY_MAX))
+    }
+
     /// How long until the screen is looked at again without being asked,
-    /// and whether that is for something due rather than a grace frame;
-    /// `None` when nothing is to come.
+    /// and whether that is for something due rather than a grace frame
+    /// (a retry counts as due: it starts no grace frames); `None` when
+    /// nothing is to come.
     pub fn next(&self, due: Due, now: Instant) -> Option<(Duration, bool)> {
         let grace = (!self.still()).then_some(FRAME);
-        match (grace, due.wait(now)) {
+        let due = match (due.wait(now), self.retry()) {
+            (Some(due), Some(retry)) => Some(due.min(retry)),
+            (due, retry) => due.or(retry),
+        };
+        match (grace, due) {
             (Some(grace), Some(due)) if due < grace => Some((due, true)),
             (Some(grace), _) => Some((grace, false)),
             (None, Some(due)) => Some((due, true)),
@@ -186,7 +209,15 @@ impl Tileception {
         let mut due = self.duck_due(now).min(self.session_due(now));
         if self.is_locked() {
             // A locked screen shows only the lock screen: no bar, strip,
-            // wallpaper, view or notification cards.
+            // wallpaper or view. Tileception's own lock screen draws the
+            // notification popups it allows over it, each screen its own.
+            if self.draws_lock_screen() {
+                for output in self.all_outputs() {
+                    if let Some(cards) = self.with_output(&output, |state| state.notifications_due(now)) {
+                        due = due.min(cards);
+                    }
+                }
+            }
             return due;
         }
         for output in self.all_outputs() {
@@ -334,5 +365,34 @@ mod tests {
         // Something due sooner than a grace frame comes first.
         let soon = now + Duration::from_millis(5);
         assert_eq!(pacing.next(Due::Then(soon), now), Some((Duration::from_millis(5), true)));
+    }
+
+    #[test]
+    fn a_failed_frame_is_tried_again_ever_later() {
+        let now = Instant::now();
+        let mut pacing = Pacing::default();
+        for _ in 0..=QUIET_FRAMES {
+            pacing.passed(false, false, false);
+        }
+        assert_eq!(pacing.next(Due::Never, now), None);
+        // A still screen that failed to show its frame tries again, also
+        // with nothing due, waiting longer after each failure in a row.
+        let mut waits = Vec::new();
+        for _ in 0..10 {
+            pacing.passed(false, false, false);
+            pacing.tried(true);
+            waits.push(pacing.next(Due::Never, now).map(|(wait, _)| wait));
+        }
+        assert_eq!(waits[0], Some(FRAME));
+        assert_eq!(waits[1], Some(FRAME * 2));
+        assert_eq!(waits[9], Some(RETRY_MAX));
+        // Retrying counts as due: it starts no grace frames.
+        assert_eq!(pacing.next(Due::Never, now), Some((RETRY_MAX, true)));
+        // Something due sooner still comes first.
+        let soon = now + Duration::from_millis(100);
+        assert_eq!(pacing.next(Due::Then(soon), now), Some((Duration::from_millis(100), true)));
+        // Once a pass goes through, nothing more.
+        pacing.tried(false);
+        assert_eq!(pacing.next(Due::Never, now), None);
     }
 }

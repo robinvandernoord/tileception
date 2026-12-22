@@ -558,6 +558,11 @@ impl Tileception {
     /// calendar's chip on) and the capture chip going.
     pub(crate) fn bar_due(&self, now: Instant) -> crate::redraw::Due {
         use crate::redraw::Due;
+        // Covered by a fullscreen window or off, the bar and its cards are
+        // not drawn, even with a card left open.
+        if matches!(self.bar_mode(), Mode::Off | Mode::Covered) {
+            return Due::Never;
+        }
         let mut due = Due::every(
             self.bar.sliding()
                 || self.bar.minimap.zoom.moving(self.bar.minimap.speed)
@@ -567,6 +572,8 @@ impl Tileception {
             // Its banner shows the seconds.
             due = due.min(crate::redraw::next_second(now));
         }
+        // The updates card says how long ago it checked.
+        due = due.min(self.updates_popover_due(now));
         if self.bar_rect().is_some() {
             due = due.min(crate::redraw::next_minute(now));
             if let Some((captured, _)) = self.bar.capture {

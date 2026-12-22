@@ -48,6 +48,8 @@ const SHAKE: f64 = 0.45;
 const CROSSFADE: f64 = 0.3;
 /// How long the rain stays the danger colour after a wrong password, in seconds.
 const RAIN_ALARM: f64 = 0.9;
+/// Seconds the field stays marked after a wrong answer.
+const FAILED_FOR: f64 = 3.0;
 /// Tileception's logo, the website's favicon at twice the size with rounded
 /// corners; shown for its sessions when no other login screen's badge is
 /// installed.
@@ -140,14 +142,22 @@ impl Tileception {
     pub(crate) fn greeter_due(&self, greeter: &Greeter, now: std::time::Instant) -> Due {
         let within =
             |since: std::time::Instant, seconds: f64| now.saturating_duration_since(since).as_secs_f64() < seconds;
-        let rain = wallpaper_fallback(greeter) == WallpaperFallback::Rain
-            && !greeter.aid_on(Aid::HighContrast)
-            && !greeter.file.reduce_motion;
-        let moving = rain
+        let still = greeter.file.reduce_motion;
+        let rain_drawn = wallpaper_fallback(greeter) == WallpaperFallback::Rain && !greeter.aid_on(Aid::HighContrast);
+        // After a wrong answer the field shakes (not with reduced motion)
+        // and the rain turns to the danger colour and back; the field's
+        // highlight then stays, still, until it goes.
+        let (failed_moving, failed_ends) = greeter.failed_at.map_or((false, Due::Never), |failed_at| {
+            let moves_for = if still { 0.0 } else { SHAKE }.max(if rain_drawn { RAIN_ALARM } else { 0.0 });
+            let ends = failed_at + std::time::Duration::from_secs_f64(FAILED_FOR);
+            (within(failed_at, moves_for), Due::ahead(ends, now))
+        });
+        let moving = (rain_drawn && !still)
             || greeter.leaving.is_some()
-            || greeter.busy()
+            // The waiting dots pulse, unless motion is reduced.
+            || (greeter.busy() && !still)
             || within(greeter.switched_at, CROSSFADE)
-            || greeter.failed_at.is_some_and(|failed_at| within(failed_at, 3.0))
+            || failed_moving
             || greeter.palette.as_ref().and_then(|palette| palette.opened).is_some_and(|opened| within(opened, 0.16));
         let clock = if shows_seconds(&greeter.file.clock_format) {
             crate::redraw::next_second(now)
@@ -167,7 +177,7 @@ impl Tileception {
             .1
             .iter()
             .fold(Due::Never, |due, (notification, _)| due.min(crate::ui::ago_due(notification.created, now)));
-        Due::every(moving).min(clock).min(caret).min(uptime_due(now)).min(away)
+        Due::every(moving).min(failed_ends).min(clock).min(caret).min(uptime_due(now)).min(away)
     }
 
     fn greeter_scene(&self) -> Scene {
@@ -759,7 +769,7 @@ impl Tileception {
         let failed_for = greeter.failed_at.map(|failed_at| failed_at.elapsed().as_secs_f64());
         let still = greeter.file.reduce_motion;
         let shake = failed_for.map_or(0.0, |elapsed| shake_offset(elapsed, still));
-        let failed = failed_for.is_some_and(|elapsed| elapsed < 3.0);
+        let failed = failed_for.is_some_and(|elapsed| elapsed < FAILED_FOR);
         let field = Rect::new(layout.field.x + shake, layout.field.y, layout.field.w, layout.field.h);
         let focused = greeter.focus == Panel::Login && greeter.palette.is_none();
         let edge = if failed {
