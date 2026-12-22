@@ -293,6 +293,11 @@ pub fn pack_thumbnail(width: u32, height: u32, pixels: &[u8]) -> Option<Thumbnai
     pack_rgba(width, height, pixels).map(|pixels| Thumbnail { width, height, pixels })
 }
 
+/// The most memory a canvas keeps for decompressing, in bytes: room for 32
+/// whole tiles. A message of flat tiles can need many times that, which every
+/// open window would otherwise hold on to.
+const KEPT: usize = 32 * (TILE_WIDTH * TILE_HEIGHT * 4) as usize;
+
 /// A picture put back together from its messages.
 #[derive(Debug, Default)]
 pub struct Canvas {
@@ -300,8 +305,8 @@ pub struct Canvas {
     pub height: u32,
     /// RGBA rows, top to bottom.
     pub pixels: Vec<u8>,
-    /// Where `paint` decompresses a message's tiles, one after another. Kept
-    /// between messages, whose size limits how large it gets.
+    /// Where `paint` decompresses a message's tiles, one after another. At
+    /// most `KEPT` bytes of it stay between messages.
     unpacked: Vec<u8>,
 }
 
@@ -323,6 +328,13 @@ impl Canvas {
     /// Paints one message's tiles, starting afresh when the size changed.
     /// False when the message does not make sense; nothing is painted then.
     pub fn paint(&mut self, picture: &Picture) -> bool {
+        let painted = self.paint_tiles(picture);
+        self.unpacked.truncate(KEPT);
+        self.unpacked.shrink_to(KEPT);
+        painted
+    }
+
+    fn paint_tiles(&mut self, picture: &Picture) -> bool {
         if !self.fit(picture.width, picture.height) {
             return false;
         }
@@ -565,6 +577,28 @@ mod tests {
             };
             assert_eq!(*pixel, [expected; 4], "at {column},{line}");
         }
+    }
+
+    #[test]
+    fn a_large_message_leaves_little_memory_behind() {
+        let (width, height) = (3840, 2160);
+        let pixels = vec![7; width as usize * height as usize * 4];
+        let mut messages = pack(&header(width, height), &pixels, &[Area { left: 0, top: 0, width, height }]);
+        let area: u32 = messages[0].tiles.iter().map(|tile| tile.width * tile.height).sum();
+        assert!(area as usize * 4 > 2 * KEPT, "the message needs more than is kept");
+        let mut canvas = Canvas::default();
+        for message in &messages {
+            assert!(canvas.paint(message));
+            assert!(canvas.unpacked.capacity() <= KEPT);
+        }
+        assert_eq!(canvas.pixels, pixels);
+        // Refused at its last tile, after decompressing the others.
+        messages[0].tiles.last_mut().expect("has tiles").pixels = packed(12);
+        assert!(!canvas.paint(&messages[0]));
+        assert!(canvas.unpacked.capacity() <= KEPT);
+        // A small message keeps its buffer for the next.
+        assert!(canvas.paint(&with_tile(0, 0, 4, 4, packed(64))));
+        assert!(canvas.unpacked.capacity() >= 64);
     }
 
     #[test]
