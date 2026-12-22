@@ -586,7 +586,7 @@ fn is_game_entry(app: &tileception_apps::App) -> bool {
 /// programs started from Tileception's launcher are not all games.
 fn identify(proc: &Path, pid: Option<u32>, own_pid: u32, app_id: &str, apps: &AppIndex) -> Option<String> {
     if let Some(app) = apps.get(&format!("{app_id}.desktop")).filter(|app| is_game_entry(app)) {
-        return Some(format!("{} is a game", app.id));
+        return Some(format!("{} is a game", app.desktop_id));
     }
     let mut pid = pid?;
     let first = read_process(proc, pid)?;
@@ -597,7 +597,7 @@ fn identify(proc: &Path, pid: Option<u32>, own_pid: u32, app_id: &str, apps: &Ap
         .and_then(|app_id| apps.get(&format!("{app_id}.desktop")))
         .filter(|app| is_game_entry(app))
     {
-        return Some(format!("Flatpak {} is a game", app.id));
+        return Some(format!("Flatpak {} is a game", app.desktop_id));
     }
     let mut process = first;
     for depth in 0..MAX_ANCESTORS {
@@ -605,7 +605,7 @@ fn identify(proc: &Path, pid: Option<u32>, own_pid: u32, app_id: &str, apps: &Ap
             // Named by the program, not the entry: a launcher such as Steam
             // is also run by every game shortcut it makes.
             return Some(if depth == 0 {
-                format!("{} is a game", app.id)
+                format!("{} is a game", app.desktop_id)
             } else {
                 format!("started by {} (a game launcher)", program_name(&process))
             });

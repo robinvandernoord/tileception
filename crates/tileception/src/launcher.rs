@@ -562,12 +562,12 @@ impl Launcher {
 
     /// The name and desktop entry of the installed application with this app ID.
     pub fn app_for_id(&self, app_id: &str) -> Option<(String, String)> {
-        self.index.get(&format!("{app_id}.desktop")).map(|app| (app.name.clone(), app.id.clone()))
+        self.index.get(&format!("{app_id}.desktop")).map(|app| (app.name.clone(), app.desktop_id.clone()))
     }
 
     /// The name and desktop entry of the installed application that runs `program`.
     pub fn app_for_program(&self, program: &std::path::Path) -> Option<(String, String)> {
-        self.index.by_program(program).map(|app| (app.name.clone(), app.id.clone()))
+        self.index.by_program(program).map(|app| (app.name.clone(), app.desktop_id.clone()))
     }
 
     fn icon(&self, name: &str, size: u32) -> Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer> {
@@ -1084,7 +1084,7 @@ impl Tileception {
             return rows
                 .into_iter()
                 .filter(|row| *row != Detail::EditCopy || !own)
-                .map(|row| Entry::Detail { app: app.id.clone(), row })
+                .map(|row| Entry::Detail { app: app.desktop_id.clone(), row })
                 .collect();
         }
         if text.is_empty() {
@@ -1092,7 +1092,7 @@ impl Tileception {
                 .index
                 .search("", &launcher.usage, MAX_ROWS)
                 .iter()
-                .map(|app| Entry::App(app.id.clone()))
+                .map(|app| Entry::App(app.desktop_id.clone()))
                 .collect();
         }
         if let Some(rows) = self.update_rows(text) {
@@ -1126,7 +1126,7 @@ impl Tileception {
                 continue;
             }
             let quality = quality(&query, &app.name.to_lowercase()).unwrap_or(4);
-            ranked.push((quality, 0, Entry::App(app.id.clone())));
+            ranked.push((quality, 0, Entry::App(app.desktop_id.clone())));
         }
         let mut windows: Vec<(u8, WindowId)> = self
             .windows
@@ -1161,9 +1161,10 @@ impl Tileception {
                 .take(3);
             ranked.extend(commands);
             for (app, action) in launcher.index.search_actions(text, 3) {
-                let index = app.actions.iter().position(|app_action| app_action.id == action.id).unwrap_or(0);
+                let index =
+                    app.actions.iter().position(|app_action| app_action.action_id == action.action_id).unwrap_or(0);
                 let quality = quality(&query, &action.name.to_lowercase()).unwrap_or(3);
-                ranked.push((quality, 3, Entry::Action { app: app.id.clone(), action: index }));
+                ranked.push((quality, 3, Entry::Action { app: app.desktop_id.clone(), action: index }));
             }
         }
         // A stable sort keeps each kind's own order among equals.
@@ -1985,7 +1986,7 @@ impl Tileception {
 
     /// The command line an app runs from the launcher, with `[launch_args]`.
     fn app_command(&self, app: &tileception_apps::App) -> String {
-        let extra = self.config.launch_args(&app.id);
+        let extra = self.config.launch_args(&app.desktop_id);
         tileception_apps::command_line_with(app, &self.terminal_prefix(), &extra)
     }
 
@@ -2745,14 +2746,14 @@ impl Tileception {
         let (title, detail): (String, Option<String>) = match entry {
             Entry::App(app_id) => {
                 let Some(app) = self.launcher.index.get(app_id) else { return };
-                self.draw_app_icon(painter, icon, &app.id, app.icon.as_deref(), &app.name);
+                self.draw_app_icon(painter, icon, &app.desktop_id, app.icon.as_deref(), &app.name);
                 (app.name.clone(), subtitle(app).map(str::to_string))
             }
             Entry::Action { app, action } => {
                 let Some(entry) = self.launcher.index.get(app) else { return };
                 let Some(action) = entry.actions.get(*action) else { return };
                 let icon_name = action.icon.as_deref().or(entry.icon.as_deref());
-                self.draw_app_icon(painter, icon, &entry.id, icon_name, &entry.name);
+                self.draw_app_icon(painter, icon, &entry.desktop_id, icon_name, &entry.name);
                 (action.name.clone(), Some(entry.name.clone()))
             }
             Entry::Window(window_id) => {
@@ -2904,7 +2905,7 @@ impl Tileception {
                     Detail::Open => (glyph::FILE, "Open the desktop file".into(), "In the text editor".into()),
                     Detail::EditCopy => {
                         let copy = tileception_apps::user_applications_dir()
-                            .map(|dir| tilde(&dir.join(&app.id), &home))
+                            .map(|dir| tilde(&dir.join(&app.desktop_id), &home))
                             .unwrap_or_default();
                         (glyph::COPY, "Edit a copy".into(), format!("Saves to {copy} (overrides the system entry)"))
                     }
@@ -3035,7 +3036,7 @@ impl Tileception {
             painter.fill(tile, theme.surface_raised, theme.radius);
         }
         let icon = Rect::new(tile.x + (tile.w - 48.0) / 2.0, tile.y + 12.0, 48.0, 48.0);
-        if let Some(image) = self.launcher.app_icon(&app.id, 48) {
+        if let Some(image) = self.launcher.app_icon(&app.desktop_id, 48) {
             painter.image(&image, (icon.x, icon.y));
         } else {
             painter.shape(
@@ -3239,7 +3240,7 @@ fn clean_output(text: &str) -> String {
 /// unless it is there already.
 fn own_copy(app: &tileception_apps::App) -> Result<PathBuf, String> {
     let dir = tileception_apps::user_applications_dir().ok_or("no home folder to copy it to")?;
-    let copy = dir.join(&app.id);
+    let copy = dir.join(&app.desktop_id);
     if !copy.exists() {
         std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
         std::fs::copy(&app.source, &copy).map_err(|error| format!("{}: {error}", copy.display()))?;

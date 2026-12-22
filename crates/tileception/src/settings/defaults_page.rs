@@ -129,11 +129,13 @@ impl Tileception {
             let borrowed: Vec<&str> = types.iter().map(String::as_str).collect();
             let defaults: Vec<Option<&tileception_apps::App>> =
                 borrowed.iter().map(|mime| index.default_with(mime, &files)).collect();
-            let current = defaults.iter().flatten().next().map(|app| (app.id.clone(), app.name.clone()));
-            let mixed =
-                defaults.iter().flatten().any(|app| current.as_ref().is_some_and(|(app_id, _)| *app_id != app.id));
+            let current = defaults.iter().flatten().next().map(|app| (app.desktop_id.clone(), app.name.clone()));
+            let mixed = defaults
+                .iter()
+                .flatten()
+                .any(|app| current.as_ref().is_some_and(|(app_id, _)| *app_id != app.desktop_id));
             let mut choices: Vec<(String, String)> =
-                index.opening(&borrowed).into_iter().map(|app| (app.id.clone(), app.name.clone())).collect();
+                index.opening(&borrowed).into_iter().map(|app| (app.desktop_id.clone(), app.name.clone())).collect();
             if let Some(current) = &current
                 && !choices.iter().any(|(app_id, _)| *app_id == current.0)
             {
@@ -278,7 +280,7 @@ impl Tileception {
                 } else {
                     index
                         .default_with(mime, &files)
-                        .map(|app| app.id.clone())
+                        .map(|app| app.desktop_id.clone())
                         .or_else(|| current.and_then(|entry| entry.current.as_ref()).map(|(app_id, _)| app_id.clone()))
                         .unwrap_or_else(|| "(none)".into())
                 };

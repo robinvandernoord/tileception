@@ -26,9 +26,9 @@ pub(crate) fn groups(text: &str) -> HashMap<String, HashMap<String, String>> {
 pub(crate) fn unescape(value: &str) -> String {
     let mut output = String::new();
     let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            output.push(c);
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            output.push(character);
             continue;
         }
         match chars.next() {
@@ -37,9 +37,9 @@ pub(crate) fn unescape(value: &str) -> String {
             Some('t') => output.push('\t'),
             Some('r') => output.push('\r'),
             Some('\\') => output.push('\\'),
-            Some(c) => {
+            Some(character) => {
                 output.push('\\');
-                output.push(c);
+                output.push(character);
             }
             None => output.push('\\'),
         }
@@ -51,8 +51,8 @@ fn list(value: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut current = String::new();
     let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        match c {
+    while let Some(character) = chars.next() {
+        match character {
             ';' => {
                 if !current.is_empty() {
                     values.push(unescape(&current));
@@ -61,13 +61,13 @@ fn list(value: &str) -> Vec<String> {
             }
             '\\' => match chars.next() {
                 Some(';') => current.push(';'),
-                Some(c) => {
+                Some(character) => {
                     current.push('\\');
-                    current.push(c);
+                    current.push(character);
                 }
                 None => current.push('\\'),
             },
-            c => current.push(c),
+            character => current.push(character),
         }
     }
     if !current.is_empty() {
@@ -97,14 +97,14 @@ fn locale_keys(locale: &str) -> Vec<String> {
     keys
 }
 
-pub(crate) fn parse(text: &str, id: &str, desktop: &str, locale: &str, path: &[PathBuf]) -> Option<App> {
+pub(crate) fn parse(text: &str, desktop_id: &str, desktop: &str, locale: &str, path: &[PathBuf]) -> Option<App> {
     let groups = groups(text);
-    parse_groups(&groups, id, desktop, locale, path)
+    parse_groups(&groups, desktop_id, desktop, locale, path)
 }
 
 pub(crate) fn parse_groups(
     groups: &HashMap<String, HashMap<String, String>>,
-    id: &str,
+    desktop_id: &str,
     desktop: &str,
     locale: &str,
     path: &[PathBuf],
@@ -147,8 +147,8 @@ pub(crate) fn parse_groups(
     }
     let (args, extra_args_at) = exec.unwrap_or_default();
     Some(App {
-        id: id.to_owned(),
-        name: name.unwrap_or_else(|| id.to_owned()),
+        desktop_id: desktop_id.to_owned(),
+        name: name.unwrap_or_else(|| desktop_id.to_owned()),
         generic_name: localized("GenericName").map(|value| unescape(&value)),
         comment: localized("Comment").map(|value| unescape(&value)),
         keywords: localized("Keywords").map(|value| list(&value)).unwrap_or_default(),
@@ -175,8 +175,8 @@ pub(crate) fn parse_groups(
 fn actions(groups: &HashMap<String, HashMap<String, String>>, ids: &str, locales: &[String]) -> Vec<AppAction> {
     list(ids)
         .into_iter()
-        .filter_map(|id| {
-            let values = groups.get(&format!("Desktop Action {id}"))?;
+        .filter_map(|action_id| {
+            let values = groups.get(&format!("Desktop Action {action_id}"))?;
             let name = locales
                 .iter()
                 .find_map(|locale| values.get(&format!("Name[{locale}]")))
@@ -185,7 +185,7 @@ fn actions(groups: &HashMap<String, HashMap<String, String>>, ids: &str, locales
                 .filter(|name| !name.is_empty())?;
             let (args, _) = exec_line(&unescape(values.get("Exec")?))?;
             let exec = args.iter().map(|arg| shell_quote(arg)).collect::<Vec<_>>().join(" ");
-            Some(AppAction { id, name, icon: values.get("Icon").map(|value| unescape(value)), exec })
+            Some(AppAction { action_id, name, icon: values.get("Icon").map(|value| unescape(value)), exec })
         })
         .collect()
 }
@@ -238,9 +238,9 @@ pub(crate) fn exec_line_with_context(
         let mut chars = arg.chars();
         let mut removed = false;
         let mut files = false;
-        while let Some(c) = chars.next() {
-            if c != '%' {
-                output.push(c);
+        while let Some(character) = chars.next() {
+            if character != '%' {
+                output.push(character);
                 continue;
             }
             match chars.next()? {
@@ -254,12 +254,12 @@ pub(crate) fn exec_line_with_context(
         }
         let shell = runs_shell(&cleaned);
         if files && extra_at.is_none() && !at_end {
-            let at = cleaned.len();
-            let marker = at > 0 && matches!(cleaned[at - 1].as_str(), "@@" | "@@u");
+            let position = cleaned.len();
+            let marker = position > 0 && matches!(cleaned[position - 1].as_str(), "@@" | "@@u");
             if shell {
                 at_end = true;
             } else {
-                extra_at = Some(if marker { at - 1 } else { at });
+                extra_at = Some(if marker { position - 1 } else { position });
             }
         }
         // After a shell's option, an argument emptied of its codes stays,
@@ -273,8 +273,8 @@ pub(crate) fn exec_line_with_context(
     if cleaned.is_empty() {
         None
     } else {
-        let at = if at_end { cleaned.len() } else { extra_at.unwrap_or(cleaned.len()) };
-        Some((cleaned, at))
+        let position = if at_end { cleaned.len() } else { extra_at.unwrap_or(cleaned.len()) };
+        Some((cleaned, position))
     }
 }
 
@@ -313,15 +313,15 @@ fn arguments(value: &str) -> Option<Vec<String>> {
     let mut quoted = false;
     let mut started = false;
     let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        match c {
+    while let Some(character) = chars.next() {
+        match character {
             // Quoted text starts a word (`sh -c 'steam %U'`) or ends one
             // (`--title='Two Words'`). An apostrophe inside a word, as in
             // `--title=Bob's`, or with no partner, is itself: entries relying
             // on GLib's leniency still start.
             '\'' if !quoted && quotes_from_here(chars.as_str(), started) => {
                 started = true;
-                current.extend(chars.by_ref().take_while(|&c| c != '\''));
+                current.extend(chars.by_ref().take_while(|&character| character != '\''));
             }
             '"' => {
                 quoted = !quoted;
@@ -335,14 +335,14 @@ fn arguments(value: &str) -> Option<Vec<String>> {
                 current.push(next);
                 started = true;
             }
-            c if c.is_whitespace() && !quoted => {
+            character if character.is_whitespace() && !quoted => {
                 if started {
                     result.push(std::mem::take(&mut current));
                     started = false;
                 }
             }
-            c => {
-                current.push(c);
+            character => {
+                current.push(character);
                 started = true;
             }
         }
@@ -357,7 +357,9 @@ fn arguments(value: &str) -> Option<Vec<String>> {
 }
 
 pub(crate) fn shell_quote(value: &str) -> String {
-    if !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c)) {
+    if !value.is_empty()
+        && value.chars().all(|character| character.is_ascii_alphanumeric() || "_@%+=:,./-".contains(character))
+    {
         value.to_owned()
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
@@ -369,16 +371,16 @@ pub(crate) fn program(exec: &str) -> String {
     let mut output = String::new();
     let mut quoted = false;
     let mut chars = exec.chars();
-    while let Some(c) = chars.next() {
-        match c {
+    while let Some(character) = chars.next() {
+        match character {
             '\'' => quoted = !quoted,
             '\\' if !quoted => {
-                if let Some(c) = chars.next() {
-                    output.push(c);
+                if let Some(character) = chars.next() {
+                    output.push(character);
                 }
             }
-            c if c.is_whitespace() && !quoted => break,
-            c => output.push(c),
+            character if character.is_whitespace() && !quoted => break,
+            character => output.push(character),
         }
     }
     Path::new(&output).file_name().map(|value| value.to_string_lossy().into_owned()).unwrap_or(output)
@@ -441,8 +443,8 @@ pub(crate) fn launched_program(args: &[String]) -> Option<String> {
 fn is_assignment(arg: &str) -> bool {
     arg.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty()
-            && !name.starts_with(|c: char| c.is_ascii_digit())
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !name.starts_with(|character: char| character.is_ascii_digit())
+            && name.chars().all(|character| character.is_ascii_alphanumeric() || character == '_')
     })
 }
 
@@ -453,19 +455,19 @@ fn shell_words(line: &str) -> Vec<String> {
     let mut current = String::new();
     let mut started = false;
     let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        match c {
+    while let Some(character) = chars.next() {
+        match character {
             '\'' => {
                 started = true;
-                current.extend(chars.by_ref().take_while(|&c| c != '\''));
+                current.extend(chars.by_ref().take_while(|&character| character != '\''));
             }
             '"' => {
                 started = true;
-                while let Some(c) = chars.next() {
-                    match c {
+                while let Some(character) = chars.next() {
+                    match character {
                         '"' => break,
                         '\\' => current.extend(chars.next()),
-                        c => current.push(c),
+                        character => current.push(character),
                     }
                 }
             }
@@ -475,14 +477,14 @@ fn shell_words(line: &str) -> Vec<String> {
             }
             // A command list: the program is in the first command.
             ';' | '&' | '|' | '\n' => break,
-            c if c.is_whitespace() => {
+            character if character.is_whitespace() => {
                 if std::mem::take(&mut started) {
                     words.push(std::mem::take(&mut current));
                 }
             }
-            c => {
+            character => {
                 started = true;
-                current.push(c);
+                current.push(character);
             }
         }
     }

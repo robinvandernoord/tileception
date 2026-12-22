@@ -59,19 +59,20 @@ impl AppIndex {
                     "Added Associations" => &mut added,
                     _ => continue,
                 };
-                list.extend(ids.into_iter().filter(|id| !removed.contains(id)));
+                list.extend(ids.into_iter().filter(|desktop_id| !removed.contains(desktop_id)));
             }
         }
         candidates.append(&mut added);
         for text in &files.caches {
             for (group, ids) in associations(text, mime) {
                 if group == "MIME Cache" {
-                    candidates.extend(ids.into_iter().filter(|id| !removed.contains(id)));
+                    candidates.extend(ids.into_iter().filter(|desktop_id| !removed.contains(desktop_id)));
                 }
             }
         }
-        candidates.iter().find_map(|id| self.apps.get(id)).or_else(|| {
-            let opens = |app: &&App| app.mime_types.iter().any(|opened| opened == mime) && !removed.contains(&app.id);
+        candidates.iter().find_map(|desktop_id| self.apps.get(desktop_id)).or_else(|| {
+            let opens =
+                |app: &&App| app.mime_types.iter().any(|opened| opened == mime) && !removed.contains(&app.desktop_id);
             let mut found = self.apps.values().filter(opens);
             let first = found.next()?;
             if first.hidden {
@@ -119,8 +120,8 @@ impl AppIndex {
                     return None;
                 }
                 // `+id` asks for it explicitly; `id:action` names an action.
-                let id = line.trim_start_matches('+').split(':').next()?;
-                self.apps.get(id)
+                let desktop_id = line.trim_start_matches('+').split(':').next()?;
+                self.apps.get(desktop_id)
             })
         })
     }
@@ -135,7 +136,12 @@ fn associations(text: &str, mime: &str) -> Vec<(String, Vec<String>)> {
             group = name.to_owned();
         } else if let Some((key, value)) = line.split_once('=') {
             if key.trim() == mime {
-                let ids = value.split(';').map(str::trim).filter(|id| !id.is_empty()).map(String::from).collect();
+                let ids = value
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|desktop_id| !desktop_id.is_empty())
+                    .map(String::from)
+                    .collect();
                 found.push((group.clone(), ids));
             }
         }
@@ -143,11 +149,11 @@ fn associations(text: &str, mime: &str) -> Vec<(String, Vec<String>)> {
     found
 }
 
-/// Makes `id` the default for `types` in the user's `mimeapps.list`, as
+/// Makes `desktop_id` the default for `types` in the user's `mimeapps.list`, as
 /// `xdg-mime default` does. A desktop-specific file of the user's that
 /// already sets one of the types is changed instead, since it comes first.
 /// Returns the file written.
-pub fn set_default(types: &[&str], id: &str) -> Result<PathBuf, String> {
+pub fn set_default(types: &[&str], desktop_id: &str) -> Result<PathBuf, String> {
     let config = config_dirs().into_iter().next().ok_or("no config folder")?;
     let specific = desktops().into_iter().map(|desktop| config.join(format!("{desktop}-mimeapps.list"))).find(|file| {
         fs::read_to_string(file).is_ok_and(|text| {
@@ -158,16 +164,16 @@ pub fn set_default(types: &[&str], id: &str) -> Result<PathBuf, String> {
     let text = fs::read_to_string(&file).unwrap_or_default();
     fs::create_dir_all(&config).map_err(|error| error.to_string())?;
     let temporary = file.with_extension("list.tmp");
-    fs::write(&temporary, with_default(&text, types, id))
+    fs::write(&temporary, with_default(&text, types, desktop_id))
         .and_then(|()| fs::rename(&temporary, &file))
         .map_err(|error| format!("{}: {error}", file.display()))?;
     Ok(file)
 }
 
-/// `text` with `id` as the default for `types`: their lines in
-/// `[Default Applications]` replaced or added, and `id` taken out of their
+/// `text` with `desktop_id` as the default for `types`: their lines in
+/// `[Default Applications]` replaced or added, and `desktop_id` taken out of their
 /// `[Removed Associations]`. Everything else stays as it was.
-fn with_default(text: &str, types: &[&str], id: &str) -> String {
+fn with_default(text: &str, types: &[&str], desktop_id: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut group = String::new();
     let mut written: Vec<&str> = Vec::new();
@@ -186,14 +192,14 @@ fn with_default(text: &str, types: &[&str], id: &str) -> String {
         match (group.as_str(), key) {
             ("Default Applications", Some(key)) if types.contains(&key) => {
                 if !written.contains(&key) {
-                    lines.push(format!("{key}={id};"));
+                    lines.push(format!("{key}={desktop_id};"));
                     written.push(types[types.iter().position(|mime| *mime == key).unwrap_or(0)]);
                 }
             }
             ("Removed Associations", Some(key)) if types.contains(&key) => {
                 let value = trimmed.split_once('=').map_or("", |(_, value)| value);
                 let kept: Vec<&str> =
-                    value.split(';').map(str::trim).filter(|other| !other.is_empty() && *other != id).collect();
+                    value.split(';').map(str::trim).filter(|other| !other.is_empty() && *other != desktop_id).collect();
                 if !kept.is_empty() {
                     lines.push(format!("{key}={};", kept.join(";")));
                 }
@@ -205,15 +211,15 @@ fn with_default(text: &str, types: &[&str], id: &str) -> String {
         defaults_end = Some(lines.len());
     }
     let missing: Vec<String> =
-        types.iter().filter(|mime| !written.contains(mime)).map(|mime| format!("{mime}={id};")).collect();
+        types.iter().filter(|mime| !written.contains(mime)).map(|mime| format!("{mime}={desktop_id};")).collect();
     match defaults_end {
         Some(end) => {
             // After the group's last line that is not blank.
-            let mut at = end;
-            while at > 0 && lines[at - 1].trim().is_empty() {
-                at -= 1;
+            let mut insert_at = end;
+            while insert_at > 0 && lines[insert_at - 1].trim().is_empty() {
+                insert_at -= 1;
             }
-            lines.splice(at..at, missing);
+            lines.splice(insert_at..insert_at, missing);
         }
         None => {
             if lines.last().is_some_and(|line| !line.trim().is_empty()) {
@@ -293,9 +299,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("data/applications")).unwrap();
         fs::create_dir_all(dir.join("config")).unwrap();
-        let entry = |id: &str, extra: &str| {
-            let text = format!("[Desktop Entry]\nType=Application\nName={id}\nExec={id} %F\n{extra}");
-            fs::write(dir.join(format!("data/applications/{id}.desktop")), text).unwrap();
+        let entry = |desktop_id: &str, extra: &str| {
+            let text = format!("[Desktop Entry]\nType=Application\nName={desktop_id}\nExec={desktop_id} %F\n{extra}");
+            fs::write(dir.join(format!("data/applications/{desktop_id}.desktop")), text).unwrap();
         };
         entry("editor", "MimeType=text/plain;\n");
         entry("other", "MimeType=text/plain;text/markdown;\n");
@@ -315,8 +321,9 @@ mod tests {
         let files = mimeapps_files(&["sway".into()], &[dir.join("config")], &[dir.join("data")]);
         assert_eq!(files[0], dir.join("config/sway-mimeapps.list"));
         let cache = [dir.join("data/applications/mimeinfo.cache")];
-        let default =
-            |mime: &str| index.default_with(mime, &Associations::from_files(&files, &cache)).map(|app| app.id.clone());
+        let default = |mime: &str| {
+            index.default_with(mime, &Associations::from_files(&files, &cache)).map(|app| app.desktop_id.clone())
+        };
         // Without a list, an entry that opens the type.
         assert!(default("text/plain").is_some());
         assert!(default("image/png").is_none());
@@ -348,7 +355,7 @@ mod tests {
         let files = [dir.join("config/mimeapps.list")];
         let default = |text: &str| {
             fs::write(&files[0], text).unwrap();
-            index.default_with("text/plain", &Associations::from_files(&files, &[])).map(|app| app.id.clone())
+            index.default_with("text/plain", &Associations::from_files(&files, &[])).map(|app| app.desktop_id.clone())
         };
         // "Open with" wrote an association first; the chosen default still wins.
         let added_first = "[Added Associations]\ntext/plain=other.desktop;\n\n\
@@ -391,7 +398,7 @@ mod tests {
             "# mine\n-foot.desktop\nmissing.desktop\n+kitty.desktop:new-window\n",
         )
         .unwrap();
-        assert_eq!(index.terminal_in(&files).unwrap().id, "kitty.desktop");
+        assert_eq!(index.terminal_in(&files).unwrap().desktop_id, "kitty.desktop");
         fs::remove_dir_all(dir).unwrap();
     }
 }

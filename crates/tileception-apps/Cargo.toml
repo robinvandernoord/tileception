@@ -5,15 +5,8 @@ edition = "2021"
 license.workspace = true
 description = "Desktop application discovery, launcher search, and icon lookup"
 
-[lints.rust]
-unsafe_code = "deny"
-unsafe_op_in_unsafe_fn = "deny"
-unused_unsafe = "deny"
-
-[lints.clippy]
-unwrap_used = "deny"
-undocumented_unsafe_blocks = "deny"
-allow_attributes_without_reason = "deny"
+[lints]
+workspace = true
 
 [dependencies]
 unicode-normalization = "0.1"

@@ -154,9 +154,11 @@ impl crate::ui::PointerAction for PointerAction {
                 }
                 state.notification_request(Request::Dismiss(*identifier));
             }
-            Self::Invoke { identifier, key, .. } => {
-                state.notification_request(Request::Invoke { id: *identifier, action: key.clone(), token: None })
-            }
+            Self::Invoke { identifier, key, .. } => state.notification_request(Request::Invoke {
+                notification_id: *identifier,
+                action: key.clone(),
+                token: None,
+            }),
         }
     }
 }
@@ -212,16 +214,16 @@ impl Tileception {
         for event in events {
             match event {
                 Event::Shown(notification) | Event::Replaced(notification) => {
-                    if !self.notifications.active.contains_key(&notification.id) {
+                    if !self.notifications.active.contains_key(&notification.notification_id) {
                         self.notification_sound(&notification);
                     }
                     self.notifications_appear();
-                    self.notifications.thumbnails.borrow_mut().remove(&notification.id);
+                    self.notifications.thumbnails.borrow_mut().remove(&notification.notification_id);
                     let notification = Arc::new(notification);
                     self.came_in_while_locked(&notification);
-                    self.notifications.active.insert(notification.id, notification);
+                    self.notifications.active.insert(notification.notification_id, notification);
                 }
-                Event::Closed { id: notification_id, .. } => {
+                Event::Closed { notification_id, .. } => {
                     self.notifications.active.remove(&notification_id);
                     self.notifications.sounds.stop(notification_id);
                 }
@@ -381,7 +383,7 @@ impl Tileception {
                         .history_newest_first()
                         .nth(index + 1)
                         .or_else(|| index.checked_sub(1).and_then(|above| self.history_newest_first().nth(above)))
-                        .map(|next| next.id);
+                        .map(|next| next.notification_id);
                     self.dismiss_from_history(notification);
                     self.notifications.selected = next.map(Chosen::Notification);
                     self.reveal_selected();
@@ -402,7 +404,7 @@ impl Tileception {
         let Some(Chosen::Notification(selected)) = self.notifications.selected else { return None };
         self.history_newest_first()
             .enumerate()
-            .find(|(_, notification)| notification.id == selected)
+            .find(|(_, notification)| notification.notification_id == selected)
             .map(|(index, notification)| (index, notification.clone()))
     }
 
@@ -414,7 +416,7 @@ impl Tileception {
             return;
         }
         let index = index.clamp(0, len as isize - 1) as usize;
-        let selected = self.history_newest_first().nth(index).map(|notification| notification.id);
+        let selected = self.history_newest_first().nth(index).map(|notification| notification.notification_id);
         self.notifications.selected = selected.map(Chosen::Notification);
         self.reveal_selected();
     }
@@ -481,7 +483,10 @@ impl Tileception {
             return;
         }
         while self.notifications.offset < index
-            && !self.notification_cards().iter().any(|card| card.notification.id == notification.id)
+            && !self
+                .notification_cards()
+                .iter()
+                .any(|card| card.notification.notification_id == notification.notification_id)
         {
             self.notifications.offset += 1;
         }
@@ -491,7 +496,7 @@ impl Tileception {
     /// notifications, whose apps no longer listen for actions under the
     /// freedesktop notification spec.
     fn notification_live(&self, notification: &Notification) -> bool {
-        self.notifications.active.contains_key(&notification.id)
+        self.notifications.active.contains_key(&notification.notification_id)
     }
 
     /// What a click on the card does: its default action, if it has one.
@@ -509,7 +514,7 @@ impl Tileception {
     /// What the card's close button does in the panel.
     fn dismiss_from_history(&mut self, notification: &Notification) {
         let kind = self.notification_kind(notification);
-        let action = PointerAction::Close { identifier: notification.id, kind, history: true };
+        let action = PointerAction::Close { identifier: notification.notification_id, kind, history: true };
         crate::ui::PointerAction::activate(&action, self, Rect::default(), Point::new(0.0, 0.0));
     }
 
@@ -539,7 +544,7 @@ impl Tileception {
         match &request {
             Request::ClearHistory => self.notifications.history.clear(),
             Request::RemoveFromHistory(notification_id) => {
-                self.notifications.history.retain(|entry| entry.id != *notification_id)
+                self.notifications.history.retain(|entry| entry.notification_id != *notification_id)
             }
             _ => {}
         }
@@ -555,7 +560,7 @@ impl Tileception {
         notification.urgency = urgency;
         notification.category = Some(LOCAL_CATEGORY.into());
         notification.expires = Some(Instant::now() + LOCAL_TIMEOUT);
-        let notification_id = notification.id;
+        let notification_id = notification.notification_id;
         self.notifications_appear();
         self.notifications.active.insert(notification_id, Arc::new(notification));
         let timer = smithay::reexports::calloop::timer::Timer::from_duration(LOCAL_TIMEOUT);
@@ -585,7 +590,7 @@ impl Tileception {
         notification.urgency = urgency;
         notification.category = Some(LOCAL_CATEGORY.into());
         notification.actions = labels.collect();
-        let notification_id = notification.id;
+        let notification_id = notification.notification_id;
         let commands = buttons.into_iter().map(|(_, command)| command).collect();
         self.notifications.local_actions.insert(notification_id, commands);
         self.notifications_appear();
@@ -647,7 +652,7 @@ impl Tileception {
         notification.desktop_entry = desktop_entry;
         notification.actions = actions;
         notification.category = Some(PROMPT_CATEGORY.into());
-        let notification_id = notification.id;
+        let notification_id = notification.notification_id;
         self.notifications_appear();
         self.notifications.active.insert(notification_id, Arc::new(notification));
         self.notifications.questions.insert(notification_id);
@@ -669,7 +674,7 @@ impl Tileception {
         // Counting down from the top keeps clear of the service's ids.
         self.notifications.local = self.notifications.local.wrapping_add(1);
         Notification {
-            id: u32::MAX - self.notifications.local,
+            notification_id: u32::MAX - self.notifications.local,
             app_name: "Tileception".into(),
             app_icon: None,
             summary: summary.into(),
@@ -683,8 +688,8 @@ impl Tileception {
             resident: false,
             transient: true,
             suppress_sound: true,
-            x: None,
-            y: None,
+            x_pos: None,
+            y_pos: None,
             sound_file: None,
             created: std::time::SystemTime::now(),
             expires: None,
@@ -705,7 +710,7 @@ impl Tileception {
             return;
         }
         let kept = &mut self.notifications.while_locked;
-        match kept.iter_mut().find(|entry| entry.id == notification.id) {
+        match kept.iter_mut().find(|entry| entry.notification_id == notification.notification_id) {
             Some(entry) => *entry = notification.clone(),
             None => kept.push(notification.clone()),
         }
@@ -722,7 +727,7 @@ impl Tileception {
         }
         // Questions wait for an answer after unlocking.
         if notification.category.as_deref() == Some(PROMPT_CATEGORY)
-            || self.notifications.questions.contains(&notification.id)
+            || self.notifications.questions.contains(&notification.notification_id)
             || !matches!(self.lock, LockState::BuiltIn)
         {
             return Some(Shown::None);
@@ -805,7 +810,7 @@ impl Tileception {
         let Some(family) = config.app_sound(&lock_apps(notification)).family() else { return };
         let volume = f32::from(config.volume.min(100)) / 100.0;
         if alarm {
-            self.notifications.sounds.ring(notification.id, family, volume);
+            self.notifications.sounds.ring(notification.notification_id, family, volume);
         } else {
             self.notifications.sounds.play(family, crate::sound::Clip::for_urgency(notification.urgency), volume);
         }
@@ -1010,7 +1015,7 @@ impl Tileception {
         if !self.notifications.open {
             return None;
         }
-        self.notification_cards().into_iter().find(|card| card.notification.id == notification_id)?.bell
+        self.notification_cards().into_iter().find(|card| card.notification.notification_id == notification_id)?.bell
     }
 
     /// Where the mode switch is, while the panel shows it.
@@ -1064,12 +1069,16 @@ impl Tileception {
             if let Some(close) = card.close.filter(|close| close.contains(point)) {
                 return Some(PointerTarget::button(
                     close,
-                    PointerAction::Close { identifier: notification.id, kind, history: self.notifications.open },
+                    PointerAction::Close {
+                        identifier: notification.notification_id,
+                        kind,
+                        history: self.notifications.open,
+                    },
                 ));
             }
             if let Some(bell) = card.bell.filter(|bell| bell.contains(point)) {
                 let apps = lock_apps(notification).map(str::to_string);
-                return Some(self.bell_target(bell, notification.id, apps));
+                return Some(self.bell_target(bell, notification.notification_id, apps));
             }
             if let Some(toggle) = card.lock_toggle.filter(|toggle| toggle.contains(point)) {
                 return Some(PointerTarget::button(
@@ -1084,7 +1093,7 @@ impl Tileception {
                 if rect.contains(point) {
                     return Some(PointerTarget::button(
                         *rect,
-                        PointerAction::Invoke { identifier: notification.id, kind, key: key.clone() },
+                        PointerAction::Invoke { identifier: notification.notification_id, kind, key: key.clone() },
                     ));
                 }
             }
@@ -1096,7 +1105,7 @@ impl Tileception {
             {
                 return Some(PointerTarget::button(
                     card.rect,
-                    PointerAction::Invoke { identifier: notification.id, kind, key: "default".into() },
+                    PointerAction::Invoke { identifier: notification.notification_id, kind, key: "default".into() },
                 ));
             }
         }
@@ -1106,7 +1115,7 @@ impl Tileception {
     fn notification_kind(&self, notification: &Notification) -> NotificationKind {
         if notification.category.as_deref() == Some(LOCAL_CATEGORY) {
             NotificationKind::Local
-        } else if self.notifications.questions.contains(&notification.id) {
+        } else if self.notifications.questions.contains(&notification.notification_id) {
             NotificationKind::Question
         } else {
             NotificationKind::Service
@@ -1118,13 +1127,17 @@ impl Tileception {
     pub fn press_notification_button(&mut self, notification: &Notification, key: &str) {
         if notification.category.as_deref() == Some(LOCAL_CATEGORY) {
             // Tileception's own: the service knows nothing of it.
-            self.local_action(notification.id, key);
-        } else if self.notifications.questions.contains(&notification.id) {
-            self.withdraw_question(notification.id);
-            self.answer_typing(notification.id, Some(key));
-            self.answer_shortcut(notification.id);
+            self.local_action(notification.notification_id, key);
+        } else if self.notifications.questions.contains(&notification.notification_id) {
+            self.withdraw_question(notification.notification_id);
+            self.answer_typing(notification.notification_id, Some(key));
+            self.answer_shortcut(notification.notification_id);
         } else {
-            self.notification_request(Request::Invoke { id: notification.id, action: key.to_string(), token: None });
+            self.notification_request(Request::Invoke {
+                notification_id: notification.notification_id,
+                action: key.to_string(),
+                token: None,
+            });
         }
     }
 
@@ -1146,7 +1159,7 @@ impl Tileception {
             && !self.notifications.open
             && let Some(notification) = self.popup_to_answer()
         {
-            self.notifications.answering = Some((notification.id, 0));
+            self.notifications.answering = Some((notification.notification_id, 0));
         }
         self.force_keyboard_focus_sync();
         self.schedule_render();
@@ -1355,7 +1368,7 @@ impl Tileception {
         } else {
             // The card chosen with the keyboard has the focus ring.
             let chosen = self.notifications_keyboard()
-                && self.notifications.selected == Some(Chosen::Notification(notification.id));
+                && self.notifications.selected == Some(Chosen::Notification(notification.notification_id));
             let (border_width, border) = if chosen { (2.0, theme.accent) } else { (1.0, theme.border) };
             painter.shape(rect, Shape { border_width, border, ..Shape::filled(theme.surface, theme.popup_radius) });
         }
@@ -1373,11 +1386,13 @@ impl Tileception {
         // The popup Super+Enter would answer says so; while it has the
         // keyboard, it says how to give it back.
         let mut header_right = card.header.right();
-        let answering =
-            card.popup && self.notifications.answering.is_some_and(|(answered, _)| answered == notification.id);
+        let answering = card.popup
+            && self.notifications.answering.is_some_and(|(answered, _)| answered == notification.notification_id);
         let shortcut = if answering {
             Some("Esc".to_string())
-        } else if card.popup && self.popup_to_answer().is_some_and(|newest| newest.id == notification.id) {
+        } else if card.popup
+            && self.popup_to_answer().is_some_and(|newest| newest.notification_id == notification.notification_id)
+        {
             self.answer_shortcut_label()
         } else {
             None
@@ -1407,7 +1422,11 @@ impl Tileception {
             Style::new(theme.font_size * 0.9, theme.muted).lines(1),
         );
         if let Some(bell) = card.bell {
-            let open = self.notifications.sound_menu.as_ref().is_some_and(|menu| menu.notification == notification.id);
+            let open = self
+                .notifications
+                .sound_menu
+                .as_ref()
+                .is_some_and(|menu| menu.notification == notification.notification_id);
             let sign = if sound.is_some() { glyph::BELL } else { glyph::BELL_OFF };
             painter.button(bell, Button::glyph(sign, Look::Quiet).round(), bell.contains(pointer) || open);
         }
@@ -1492,7 +1511,7 @@ impl Tileception {
 
     /// A picture the notification carries (a screenshot, an album cover), scaled to fit a card.
     fn notification_preview(&self, notification: &Notification) -> Option<Preview> {
-        if let Some(cached) = self.notifications.thumbnails.borrow().get(&notification.id) {
+        if let Some(cached) = self.notifications.thumbnails.borrow().get(&notification.notification_id) {
             return cached.clone();
         }
         let preview = load_preview(notification);
@@ -1500,7 +1519,7 @@ impl Tileception {
         if cache.len() >= 128 {
             cache.clear();
         }
-        cache.insert(notification.id, preview.clone());
+        cache.insert(notification.notification_id, preview.clone());
         preview
     }
 }

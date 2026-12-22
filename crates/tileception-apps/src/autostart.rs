@@ -66,8 +66,8 @@ pub fn scan_autostart(dirs: &[PathBuf], desktop: &str, locale: &str, path: &[Pat
             if file.extension().is_none_or(|ext| ext != "desktop") || !file.is_file() {
                 continue;
             }
-            let Some(id) = file.file_name().and_then(|name| name.to_str()) else { continue };
-            if !seen.insert(id.to_owned()) {
+            let Some(desktop_id) = file.file_name().and_then(|name| name.to_str()) else { continue };
+            if !seen.insert(desktop_id.to_owned()) {
                 continue;
             }
             let Ok(text) = fs::read_to_string(&file) else { continue };
@@ -89,7 +89,8 @@ pub fn scan_autostart(dirs: &[PathBuf], desktop: &str, locale: &str, path: &[Pat
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from);
             let delay_seconds = values.get("X-GNOME-Autostart-Delay").and_then(|value| value.parse().ok()).unwrap_or(0);
-            let Some(mut app) = desktop::parse_groups(&groups, id, desktop, locale, path).filter(|app| !app.hidden)
+            let Some(mut app) =
+                desktop::parse_groups(&groups, desktop_id, desktop, locale, path).filter(|app| !app.hidden)
             else {
                 continue;
             };
