@@ -44,7 +44,7 @@ use smithay::{
     desktop::{PopupManager, Window, utils::bbox_from_surface_tree},
     input::pointer::{CursorIcon, CursorImageAttributes, CursorImageStatus},
     reexports::wayland_server::{Resource, backend::ObjectId, protocol::wl_surface::WlSurface},
-    utils::{Buffer, IsAlive, Logical, Rectangle, Scale, Size, Transform},
+    utils::{Buffer, IsAlive, Logical, Point, Rectangle, Scale, Size, Transform},
     wayland::compositor::with_states,
     xwayland::X11Surface,
 };
@@ -138,6 +138,14 @@ pub(crate) struct Captured {
     changed: Vec<Area>,
     body: Area,
     popups: Vec<Area>,
+}
+
+impl Captured {
+    /// Shown as one whole, menus included, of `size` pixels.
+    pub(super) fn into_one(self, size: (i32, i32)) -> Captured {
+        let body = Area { left: 0, top: 0, width: size.0.max(0) as u32, height: size.1.max(0) as u32 };
+        Captured { body, popups: Vec::new(), ..self }
+    }
 }
 
 /// The largest picture sent, in pixels on a side.
@@ -667,6 +675,11 @@ impl Stream {
         self.size
     }
 
+    /// The number of the last picture captured.
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+
     /// Hands a captured picture of `window` to the thread that sends it.
     pub(crate) fn queue(&mut self, window: u64, scale: f64, grab: bool, captured: Captured) {
         let Captured { pixels, changed, body, popups } = captured;
@@ -719,6 +732,8 @@ impl Tileception {
         self.send_drag_preview();
         self.process_browser_screens(renderer);
         self.process_watches(renderer);
+        self.process_window_watches(renderer);
+        self.send_away_cursor(renderer);
         if self.handoff.windows.away.is_empty() {
             return;
         }
@@ -762,14 +777,15 @@ impl Tileception {
             if stream.waiting() {
                 continue;
             }
-            match capture(renderer, stream, &placed, &overlays, scale) {
+            let piece = Piece { window: placed, corner: (0, 0).into(), overlays };
+            let Some(piece) = piece.measure() else { continue };
+            match capture(renderer, stream, &[piece], scale) {
                 Ok(Some(captured)) => stream.queue(window.0, scale, grab, captured),
                 Ok(None) => {}
                 Err(error) => tracing::warn!("handoff: picture of window {}: {error}", window.0),
             }
             self.update_away_info(window);
         }
-        self.send_away_cursor(renderer);
         // Not on any screen here, so frame callbacks keep them drawing.
         let Some(output) = self.output.clone() else { return };
         let elapsed = self.start.elapsed();
@@ -794,7 +810,10 @@ impl Tileception {
             .and_then(|window| {
                 windows.away.get(&window).filter(|away| away.stream.is_some()).map(|away| (window, away.peer))
             })
-            .filter(|(_, peer)| self.handoff.active_edge(*peer).is_some() && !self.is_locked());
+            .filter(|(_, peer)| self.handoff.active_edge(*peer).is_some())
+            // Or in a window mirrored to a browser, from its page.
+            .or_else(|| self.handoff.mirror_pointed())
+            .filter(|_| !self.is_locked());
         let Some((window, peer)) = target else {
             self.handoff.windows.cursor.forget();
             return;
@@ -941,44 +960,91 @@ fn place(own: Rectangle<i32, Logical>, popups: &[Rectangle<i32, Logical>], scale
     Placed { bounds, size, body: area(&own), popups: popups.iter().map(area).collect() }
 }
 
-/// Draws a window and its popups (or, for an X11 window, its `overlays`:
-/// menus and tooltips) into its stream's texture, returning its pixels and
-/// what changed, or nothing when nothing did.
-fn capture(
+/// One window of a picture: alone, or a mirrored window and its dialogs.
+pub(super) struct Piece {
+    pub(super) window: Window,
+    /// Its top left, in logical pixels from the first window's.
+    pub(super) corner: Point<i32, Logical>,
+    /// An X11 window's menus and tooltips, and where they are on the X screen.
+    pub(super) overlays: Vec<(X11Surface, Rectangle<i32, Logical>)>,
+}
+
+/// A piece and everything of it that is drawn, in logical pixels from the
+/// first window's top left.
+pub(super) struct Measured {
+    window: Window,
+    pub(super) own: Rectangle<i32, Logical>,
+    /// Lowest first, as are the overlays.
+    pub(super) popups: Vec<Rectangle<i32, Logical>>,
+    pub(super) overlays: Vec<(WlSurface, Rectangle<i32, Logical>)>,
+}
+
+impl Piece {
+    /// None for a window that has not drawn.
+    pub(super) fn measure(self) -> Option<Measured> {
+        let geometry: Rectangle<i32, Logical> = self.window.geometry();
+        if geometry.size.w <= 0 || geometry.size.h <= 0 {
+            return None;
+        }
+        // The window and its popups, from the window's own top left (without
+        // shadows): popups may reach past it on any side.
+        let popups = self
+            .window
+            .toplevel()
+            .map(|toplevel| {
+                PopupManager::popups_for_surface(toplevel.wl_surface())
+                    .map(|(popup, offset)| Rectangle::new(offset + self.corner, popup.geometry().size))
+                    .filter(|popup| popup.size.w > 0 && popup.size.h > 0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // X11 menus place themselves on the X screen, from the window's corner
+        // there.
+        let root = self.window.x11_surface().map_or_else(Default::default, |x11| x11.geometry().loc);
+        let overlays = self
+            .overlays
+            .iter()
+            .filter_map(|(overlay, rect)| {
+                let surface = overlay.wl_surface()?;
+                let shown = rect.size.w > 0 && rect.size.h > 0;
+                shown.then(|| (surface, Rectangle::new(rect.loc - root + self.corner, rect.size)))
+            })
+            .collect();
+        let own = Rectangle::new(self.corner, geometry.size);
+        Some(Measured { window: self.window, own, popups, overlays })
+    }
+}
+
+/// All that a picture of these pieces shows, in logical pixels from the
+/// first one's top left.
+pub(super) fn bounds_of(pieces: &[Measured]) -> Rectangle<i32, Logical> {
+    let Some(first) = pieces.first() else { return Rectangle::default() };
+    let others = pieces.iter().flat_map(|piece| {
+        let overlays = piece.overlays.iter().map(|(_, rect)| *rect);
+        std::iter::once(piece.own).chain(piece.popups.iter().copied()).chain(overlays)
+    });
+    others.fold(first.own, |bounds, other| bounds.merge(other))
+}
+
+/// Draws windows (the lowest first) with their popups, or, for X11 windows,
+/// their menus and tooltips, into a stream's texture, returning its pixels
+/// and what changed, or nothing when nothing did.
+pub(super) fn capture(
     renderer: &mut GlesRenderer,
     stream: &mut Stream,
-    window: &Window,
-    overlays: &[(X11Surface, Rectangle<i32, Logical>)],
+    pieces: &[Measured],
     scale: f64,
 ) -> Result<Option<Captured>, String> {
-    let geometry: Rectangle<i32, Logical> = window.geometry();
-    if geometry.size.w <= 0 || geometry.size.h <= 0 {
-        return Ok(None);
-    }
-    // The window and its popups, from the window's own top left (without
-    // shadows): popups may reach past it on any side.
-    let own = Rectangle::<i32, Logical>::from_size(geometry.size);
-    let mut popups: Vec<Rectangle<i32, Logical>> = window
-        .toplevel()
-        .map(|toplevel| {
-            PopupManager::popups_for_surface(toplevel.wl_surface())
-                .map(|(popup, offset)| Rectangle::new(offset, popup.geometry().size))
-                .filter(|popup| popup.size.w > 0 && popup.size.h > 0)
-                .collect()
-        })
-        .unwrap_or_default();
-    // X11 menus place themselves on the X screen, from the window's corner
-    // there.
-    let root = window.x11_surface().map_or_else(Default::default, |x11| x11.geometry().loc);
-    let overlays: Vec<(WlSurface, Rectangle<i32, Logical>)> = overlays
+    let Some(first) = pieces.first() else { return Ok(None) };
+    let popups: Vec<Rectangle<i32, Logical>> = pieces
         .iter()
-        .filter_map(|(overlay, rect)| {
-            let surface = overlay.wl_surface()?;
-            (rect.size.w > 0 && rect.size.h > 0).then(|| (surface, Rectangle::new(rect.loc - root, rect.size)))
+        .enumerate()
+        .flat_map(|(index, piece)| {
+            let overlays = piece.overlays.iter().map(|(_, rect)| *rect);
+            (index > 0).then_some(piece.own).into_iter().chain(piece.popups.iter().copied()).chain(overlays)
         })
         .collect();
-    popups.extend(overlays.iter().map(|(_, rect)| *rect));
-    let Placed { bounds, size, body, popups } = place(own, &popups, scale);
+    let Placed { bounds, size, body, popups } = place(first.own, &popups, scale);
     if stream.size != size || stream.texture.is_none() || stream.damage.is_none() {
         let buffer_size: Size<i32, Buffer> = size.into();
         stream.texture =
@@ -987,21 +1053,23 @@ fn capture(
         stream.size = size;
     }
     let (Some(texture), Some(damage)) = (stream.texture.as_mut(), stream.damage.as_mut()) else { return Ok(None) };
-    // The window's surface origin, placed so that the bounds start at the
-    // texture's top left. Rendering a window includes its popups.
-    let origin =
-        physical_point((-f64::from(geometry.loc.x + bounds.loc.x), -f64::from(geometry.loc.y + bounds.loc.y)), scale);
-    // Topmost first: the last menu opened over the others, over the window.
+    // Topmost first: the last menu opened over the others, over the windows.
     let mut elements: Vec<OutputElement> = Vec::new();
-    for (surface, rect) in overlays.iter().rev() {
+    for (surface, rect) in pieces.iter().rev().flat_map(|piece| piece.overlays.iter().rev()) {
         let corner =
             physical_point((f64::from(rect.loc.x - bounds.loc.x), f64::from(rect.loc.y - bounds.loc.y)), scale);
         let surfaces = render_elements_from_surface_tree(renderer, surface, corner, 1.0, 1.0, Kind::Unspecified);
         elements.extend(enlarged(surfaces, corner, scale));
     }
-    let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-        window.render_elements(renderer, origin, Scale::from(1.0), 1.0);
-    elements.extend(enlarged(surfaces, origin, scale));
+    for piece in pieces.iter().rev() {
+        // The window's surface origin, placed so that the bounds start at the
+        // texture's top left. Rendering a window includes its popups.
+        let corner = piece.own.loc - piece.window.geometry().loc - bounds.loc;
+        let origin = physical_point((f64::from(corner.x), f64::from(corner.y)), scale);
+        let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+            piece.window.render_elements(renderer, origin, Scale::from(1.0), 1.0);
+        elements.extend(enlarged(surfaces, origin, scale));
+    }
     let changed = {
         let mut target = renderer.bind(texture).map_err(|error| error.to_string())?;
         let result = damage
@@ -1155,6 +1223,29 @@ mod tests {
                 Area { left: 860, top: 20, width: 240, height: 120 },
             ]
         );
+    }
+
+    #[test]
+    fn a_dialog_with_its_menu_goes_with_the_window() {
+        // Taller than the window it is centred on, with a menu past its side.
+        let dialog = rect(100, -50, 200, 400);
+        let menu = rect(250, 300, 200, 80);
+        let placed = place(rect(0, 0, 400, 300), &[dialog, menu], 0.5);
+        assert_eq!(placed.bounds, rect(0, -50, 450, 430));
+        assert_eq!(placed.size, (225, 215));
+        assert_eq!(placed.body, Area { left: 0, top: 25, width: 200, height: 150 });
+        assert_eq!(placed.popups[0], Area { left: 50, top: 0, width: 100, height: 200 });
+        assert_eq!(placed.popups[1], Area { left: 125, top: 175, width: 100, height: 40 });
+    }
+
+    #[test]
+    fn a_picture_shown_as_one_has_no_parts() {
+        let body = Area { left: 0, top: 25, width: 200, height: 150 };
+        let captured = Captured { pixels: vec![7; 4], changed: vec![body], body, popups: vec![body] };
+        let whole = captured.into_one((225, 215));
+        assert_eq!(whole.body, Area { left: 0, top: 0, width: 225, height: 215 });
+        assert!(whole.popups.is_empty());
+        assert_eq!((whole.pixels, whole.changed), (vec![7; 4], vec![body]));
     }
 
     #[test]

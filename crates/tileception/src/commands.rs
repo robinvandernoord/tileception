@@ -291,6 +291,11 @@ Shell:
                             close a mirror window, optionally by computer name
   handoff unwatch [name]    stop all mirror viewers or a named computer or browser
                             name an extending browser to stop it too
+  handoff show-window [browser]
+                            show the focused window in a paired browser too
+                            omit the name if only one browser is connected
+  handoff hide-window [browser]
+                            stop showing windows in all browsers or a named one
   handoff browsers          list paired browsers, and which mirror this screen
   handoff mode <browser> mirror|extend
                             mirror this screen in a browser, or extend onto it

@@ -324,6 +324,7 @@ impl Tileception {
     /// This machine's own mouse is used. Where a page was touched since, it
     /// goes on where it was; and it leaves a page that shows nothing.
     pub(crate) fn mouse_used(&mut self) {
+        self.mirror_used_here();
         if self.handoff.screens.by_peer.is_empty() {
             return;
         }

@@ -47,14 +47,22 @@ const HUNG_MS = 1500;
 // Linux input button codes.
 const BUTTONS = [0x110, 0x112, 0x111, 0x113, 0x114];
 // What this browser can do beyond the protocol's basics: H.264, and
-// showing the machine's whole screen, and being one of its screens.
+// showing the machine's whole screen, being one of its screens, and showing
+// one window that stays in use there.
 const VIDEO = 1;
 const MIRROR = 2;
 const EXTRA = 4;
+const WINDOW = 8;
 // The window that is the machine's whole screen (tileception_handoff::MIRROR).
 export const SCREEN = Number.MAX_SAFE_INTEGER;
 // How far a mirrored screen zooms in.
 const MOST_ZOOM = 6;
+// A mirrored window hidden on the machine says so once its last picture is
+// this old (ms).
+const STALE_MS = 2000;
+// Parts of a picture sent later, for sharpness, are numbered from here
+// (FIRST_PIECE in stream.rs), and answered apart from the pictures.
+const PIECES = 2 ** 52;
 const TEXT_TYPES = [
   "text/plain;charset=utf-8",
   "text/plain",
@@ -245,6 +253,9 @@ export class Client extends EventTarget {
   extra = false;
   // The machine is locked, so its screen is dark here too.
   locked = false;
+  // The machine shares its screen or edge with this page, so it is linked
+  // also without a mirrored window.
+  #session = false;
 
   #link = null;
   #desk = null;
@@ -340,6 +351,19 @@ export class Client extends EventTarget {
       ],
       ...(this.#desk?.facts() ?? []),
     ]);
+  }
+
+  // The page shows one window that stays in use on the machine.
+  get viewing() {
+    return this.#desk?.viewing ?? false;
+  }
+
+  // Linked while anything of the machine shows here or may, and otherwise
+  // waiting for its user.
+  #settle() {
+    this.#state(
+      this.#session || this.#desk?.mirrors ? "linked" : "connected",
+    );
   }
 
   // The key strip: `code` is pressed once, or a modifier is held for what
@@ -611,7 +635,7 @@ export class Client extends EventTarget {
     }
     let connection;
     if (record) {
-      let features = MIRROR | EXTRA;
+      let features = MIRROR | EXTRA | WINDOW;
       if (playsVideo()) {
         features |= VIDEO;
       }
@@ -769,7 +793,7 @@ export class Client extends EventTarget {
         }
         link.since = link.heard = performance.now();
         journal.note(`connected, features ${event.features}`);
-        this.stopped = this.locked = this.extra = false;
+        this.stopped = this.locked = this.extra = this.#session = false;
         this.#makesScreens = (event.features & EXTRA) !== 0;
         this.machine = {
           id: event.machine,
@@ -853,11 +877,12 @@ export class Client extends EventTarget {
       if (this.#resuming) {
         return;
       }
-      this.#state("connected");
+      this.#settle();
       return;
     }
     if (name === "Placed") {
       this.stopped = false;
+      this.#session = true;
       this.extra = this.#makesScreens;
       journal.note(
         `placed at the ${body.side} side${this.extra ? ", as a screen" : ""}`,
@@ -869,12 +894,34 @@ export class Client extends EventTarget {
     if (name === "Dismissed") {
       journal.note("the machine stopped sharing");
       this.stopped = true;
-      this.mirroring = this.extra = false;
+      this.mirroring = this.extra = this.#session = false;
       this.#desk?.dismissed();
       if (this.#resuming) {
         this.#resumed();
       }
-      this.#state("connected");
+      this.#settle();
+      return;
+    }
+    // One window, which stays in use there. It needs no session.
+    if (name === "WindowMirrored") {
+      this.#desk?.message(name, body);
+      if (this.state !== "linked") {
+        journal.note("the machine shows a window here");
+        this.#settle();
+      }
+      return;
+    }
+    if (name === "WindowGone" && this.#desk?.isMirrored(body.window)) {
+      const { title, asked } = this.#desk.unmirrored(body.window);
+      journal.note("a mirrored window went");
+      if (!asked) {
+        this.toast(
+          `${this.machine?.name ?? "The machine"} no longer shows ${title} here.`,
+        );
+      }
+      if (this.state === "linked") {
+        this.#settle();
+      }
       return;
     }
     // The whole screen: shown here as long as it comes, used as if placed.
@@ -884,6 +931,7 @@ export class Client extends EventTarget {
       );
       this.mirroring = !this.extra;
       this.stopped = false;
+      this.#session = true;
       this.#desk?.message(name, { ...body, extra: this.extra });
       this.#state("linked");
       return;
@@ -891,7 +939,7 @@ export class Client extends EventTarget {
     if (name === "WindowGone" && body.window === SCREEN) {
       const mirrored = this.mirroring;
       journal.note("the machine's screen went");
-      this.mirroring = this.extra = false;
+      this.mirroring = this.extra = this.#session = false;
       this.#desk?.message(name, body);
       if (mirrored && !this.#switching) {
         this.toast(
@@ -900,14 +948,14 @@ export class Client extends EventTarget {
       }
       this.#switching = false;
       if (this.state === "linked") {
-        this.#state("connected");
+        this.#settle();
       }
       return;
     }
-    // A screen of the machine goes dark with its others.
+    // A screen of the machine goes dark with its others, and its windows too.
     if (
       (name === "Paused" || name === "Resumed") &&
-      (this.extra || this.mirroring)
+      (this.extra || this.mirroring || this.#desk?.mirrors)
     ) {
       this.locked = name === "Paused";
       journal.note(`the machine ${this.locked ? "locked" : "unlocked"}`);
@@ -1051,6 +1099,7 @@ export class Client extends EventTarget {
     } catch {}
     this.latency = null;
     this.mirroring = false;
+    this.#session = false;
     this.locked = false;
     if (!keep) {
       this.extra = false;
@@ -1075,6 +1124,15 @@ class Desk {
   #client;
   #windows = new Map();
   #order = [];
+  // The machine's windows that stay in use there, in #windows too but not in
+  // #order, and which of them the page shows. None: it shows its other
+  // view, the machine's screen or the windows in #order.
+  #mirrored = [];
+  #view = null;
+  // The bar to switch between those, and to stop one.
+  #views;
+  // The last pictures of a view out of sight, answered once it is shown.
+  #unseen = new Map();
   // The edge of this page where the machine is, and the machine's pointer.
   #edge = null;
   #pointer = null;
@@ -1109,6 +1167,11 @@ class Desk {
     this.#pointer.className = "handoff-pointer";
     this.#pointer.hidden = true;
     element.append(this.#pointer);
+    this.#views = document.createElement("nav");
+    this.#views.className = "handoff-views";
+    this.#views.setAttribute("aria-label", "What this page shows");
+    this.#views.hidden = true;
+    element.append(this.#views);
     this.#keyboard = document.createElement("textarea");
     this.#keyboard.className = "handoff-keyboard";
     this.#keyboard.setAttribute("aria-label", "Type into the focused window");
@@ -1188,12 +1251,166 @@ class Desk {
   connected() {
     this.#edge = null;
     this.#screenTold = "";
+    // A new connection shows a window only once the machine's user asks.
+    for (const id of [...this.#mirrored]) {
+      this.#gone(id);
+    }
     this.darken(false);
   }
 
+  // Sharing stopped; a window that is mirrored here goes on.
   dismissed() {
     this.#edge = null;
-    this.#clear();
+    this.#clear(true);
+  }
+
+  // --- Windows that stay in use on the machine ---
+
+  get mirrors() {
+    return this.#mirrored.length > 0;
+  }
+
+  get viewing() {
+    return this.#view != null;
+  }
+
+  isMirrored(id) {
+    return this.#mirrored.includes(id);
+  }
+
+  // Shows one of the machine's windows here, or says what changed about it.
+  #mirror(body) {
+    const known = this.#windows.get(body.window);
+    if (known && this.isMirrored(body.window)) {
+      known.info(body.title, body.app_id);
+      known.hiddenThere = body.hidden;
+      this.#drawViews();
+      return;
+    }
+    if (known) {
+      this.#gone(body.window);
+    }
+    const window = new SharedWindow({ ...body, mirrored: true }, this);
+    window.hiddenThere = body.hidden;
+    window.note(`Hidden on ${this.#client.machine?.name ?? "the machine"}`);
+    this.#windows.set(body.window, window);
+    this.#mirrored.push(body.window);
+    this.#element.append(window.element);
+    this.#show(body.window);
+  }
+
+  // The machine ended one: what it was called, and whether this page asked.
+  unmirrored(id) {
+    const { title, stopping: asked } = this.#windows.get(id);
+    this.#gone(id);
+    return { title, asked };
+  }
+
+  // Switches to a mirrored window, or with null to the page's other view.
+  #show(view) {
+    this.#letGo();
+    this.#view = view;
+    this.#element.classList.toggle("handoff-viewing", view != null);
+    for (const id of this.#mirrored) {
+      this.#windows.get(id).element.classList.toggle("shown", id === view);
+    }
+    let focus = view;
+    if (view == null) {
+      focus = this.#order.at(-1) ?? null;
+    }
+    this.#focus(focus);
+    this.#drawViews();
+    this.#layout();
+    this.#count();
+    for (const [id, serials] of [...this.#unseen]) {
+      if (this.#inSight(id)) {
+        this.#unseen.delete(id);
+        for (const serial of Object.values(serials)) {
+          this.drawn(id, serial);
+        }
+      }
+    }
+  }
+
+  // Whether the view of a window is the one the page shows.
+  #inSight(id) {
+    return this.#view == null ? !this.isMirrored(id) : this.#view === id;
+  }
+
+  // Whatever is held down in the view comes up before another is shown.
+  #letGo() {
+    this.#liftFingers();
+    this.#fingers.clear();
+    if (this.#gesture) {
+      clearTimeout(this.#gesture.hold);
+      this.#gesture = null;
+    }
+    for (const button of [...(this.#pressed?.buttons ?? [])]) {
+      this.#buttonAt(null, button, false);
+    }
+    if (this.#hovered != null) {
+      this.#client.send({ WindowLeave: { window: this.#hovered } });
+      this.#hovered = null;
+    }
+    this.#releaseKeys();
+    for (const code of [...this.#strip.keys()]) {
+      this.#liftStrip(code);
+    }
+    this.#right = false;
+    this.#tellStrip();
+    this.#forgetTyped();
+  }
+
+  // The bar with a tab for each view and a button that stops the one shown.
+  #drawViews() {
+    this.#views.hidden = !this.mirrors;
+    if (!this.mirrors) {
+      this.#views.replaceChildren();
+      return;
+    }
+    const tabs = this.#mirrored.map((id) => [id, this.#windows.get(id).title]);
+    if (this.#order.length || this.#edge) {
+      tabs.unshift([
+        null,
+        this.#windows.has(SCREEN) || !this.#order.length ? "Screen" : "Windows",
+      ]);
+    }
+    const list = document.createElement("div");
+    list.className = "handoff-view-tabs";
+    for (const [id, title] of tabs) {
+      const tab = document.createElement("button");
+      tab.type = "button";
+      tab.className = "handoff-view-tab";
+      tab.textContent = tab.title = title;
+      tab.setAttribute("aria-pressed", String(this.#view === id));
+      tab.addEventListener("click", () => this.#show(id));
+      list.append(tab);
+    }
+    const parts = [list];
+    if (this.#view != null) {
+      const id = this.#view;
+      const stop = document.createElement("button");
+      stop.type = "button";
+      stop.className = "handoff-view-stop";
+      stop.textContent = "Stop";
+      stop.title = "Stop showing this window here";
+      stop.addEventListener("click", () => {
+        this.#windows.get(id).stopping = true;
+        this.#client.send({ Unmirror: { window: id } });
+      });
+      parts.push(stop);
+    }
+    this.#views.replaceChildren(...parts);
+  }
+
+  // The window in sight that is zoomed and moved here: a mirrored one, or
+  // the machine's screen while this page is not one of its screens.
+  get #zoomable() {
+    if (this.#view != null) {
+      return this.#windows.get(this.#view);
+    }
+    const screen = this.#windows.get(SCREEN);
+    return screen && !screen.extra ? screen : null;
   }
 
   // The machine is locked: nothing of its screen stays in sight.
@@ -1209,8 +1426,12 @@ class Desk {
   #unpainted = [];
   #painting = 0;
 
-  // The machine's screen here, when this page is one of its screens.
+  // The machine's screen here, when this page is one of its screens and
+  // shows it.
   get #extra() {
+    if (this.#view != null) {
+      return null;
+    }
     const screen = this.#windows.get(SCREEN);
     return screen?.extra ? screen : null;
   }
@@ -1223,7 +1444,8 @@ class Desk {
     const { width, height } = shown
       ? this.#size()
       : { width: window.innerWidth, height: window.innerHeight };
-    const logical = { left: 0, top: 0, width, height: this.#roomAbove(height) };
+    const room = Math.max(1, this.#roomAbove(height) - this.#viewsHeight());
+    const logical = { left: 0, top: 0, width, height: room };
     const scale = window.devicePixelRatio || 1;
     const size = {
       width: Math.round(width * scale),
@@ -1240,12 +1462,22 @@ class Desk {
     }
   }
 
-  // A picture of the machine's screen is on the canvas. The machine hears so
-  // once the page draws: at once while it does, else at its next draw, which
-  // a page that is out of sight or stuck never gets to.
-  drawn(serial) {
-    const ack = () =>
-      this.#client.send({ WindowAck: { window: SCREEN, serial } });
+  // How much of the page the bar with the views takes.
+  #viewsHeight() {
+    return this.#views.offsetHeight;
+  }
+
+  // A picture of the machine's screen or a mirrored window is on the canvas.
+  // The machine hears so once the page draws: at once while it does, else at
+  // its next draw, which a page that is out of sight or stuck never gets to.
+  // One in a view out of sight waits until that is shown.
+  drawn(id, serial) {
+    if (!this.#inSight(id)) {
+      const kind = serial >= PIECES ? "piece" : "picture";
+      this.#unseen.set(id, { ...this.#unseen.get(id), [kind]: serial });
+      return;
+    }
+    const ack = () => this.#client.send({ WindowAck: { window: id, serial } });
     if (performance.now() - this.#painted < PAINTED_MS) {
       ack();
     } else {
@@ -1264,6 +1496,7 @@ class Desk {
   checkVideo() {
     for (const window of this.#windows.values()) {
       window.checkVideo();
+      window.checkHidden();
     }
   }
 
@@ -1470,6 +1703,7 @@ class Desk {
     this.#contacts.clear();
     this.#mouse = null;
     this.#unpainted = [];
+    this.#unseen.clear();
     this.#strip.clear();
     this.#right = false;
     this.#tellStrip();
@@ -1507,17 +1741,32 @@ class Desk {
         });
       }
     }
-    const focused = this.#focused;
-    this.#focused = null;
-    this.#focus(focused ?? this.#order.at(-1) ?? null);
+    if (this.#view == null) {
+      const focused = this.#focused;
+      this.#focused = null;
+      this.#focus(focused ?? this.#order.at(-1) ?? null);
+    }
     this.#layout();
   }
 
-  #clear() {
+  // Takes every window off the page, or with `keep` all but the mirrored.
+  #clear(keep = false) {
+    if (keep && this.mirrors) {
+      for (const id of [...this.#order]) {
+        this.#gone(id);
+      }
+      this.#drawViews();
+      return;
+    }
     for (const window of this.#windows.values()) {
       window.close();
     }
     this.#windows.clear();
+    this.#mirrored = [];
+    this.#view = null;
+    this.#unseen.clear();
+    this.#element.classList.remove("handoff-viewing");
+    this.#drawViews();
     this.#order = [];
     this.#shares.clear();
     this.#single = false;
@@ -1535,6 +1784,7 @@ class Desk {
       "left";
     this.#told = "";
     this.#tellSize();
+    this.#drawViews();
     this.#count();
   }
 
@@ -1623,6 +1873,9 @@ class Desk {
       case "WindowShown":
         this.#shown(body);
         break;
+      case "WindowMirrored":
+        this.#mirror(body);
+        break;
       case "WindowInfo":
         this.#windows.get(body.window)?.info(body.title, body.app_id);
         break;
@@ -1693,9 +1946,11 @@ class Desk {
       // The same screen after a lost connection: it stays in sight, and
       // its pictures start over.
       known.restart();
-      this.#focused = null;
-      this.#focus(SCREEN);
-      this.tellScreen();
+      if (this.#view == null) {
+        this.#focused = null;
+        this.#focus(SCREEN);
+        this.tellScreen();
+      }
       return;
     }
     // Shown again after a lost connection.
@@ -1708,8 +1963,12 @@ class Desk {
     this.#windows.set(body.window, window);
     this.#order.push(body.window);
     this.#element.append(window.element);
+    this.#drawViews();
     this.#layout();
-    this.#focus(body.window);
+    // It waits behind its tab while the page shows a mirrored window.
+    if (this.#view == null) {
+      this.#focus(body.window);
+    }
     this.#count();
   }
 
@@ -1725,6 +1984,8 @@ class Desk {
       this.#release();
     }
     this.#order = this.#order.filter((other) => other !== id);
+    this.#mirrored = this.#mirrored.filter((other) => other !== id);
+    this.#unseen.delete(id);
     if (this.#order.length < 2) {
       this.#single = false;
     }
@@ -1737,8 +1998,18 @@ class Desk {
     if (this.#focused === id) {
       // Typing goes on in a window that is still here.
       this.#focused = null;
-      this.#focus(this.#order.at(-1) ?? null);
+      if (this.#view == null) {
+        this.#focus(this.#order.at(-1) ?? null);
+      }
     }
+    // Its view went with it: the other one comes, or a mirrored window that
+    // is left when nothing else is.
+    const other = this.#order.length ? null : (this.#mirrored.at(-1) ?? null);
+    if (this.#view === id || (this.#view == null && other != null)) {
+      this.#show(other);
+      return;
+    }
+    this.#drawViews();
     this.#layout();
     this.#count();
   }
@@ -1756,9 +2027,31 @@ class Desk {
     }
     const screen = this.#windows.get(SCREEN);
     const room = this.#roomAbove(height);
+    // Below the bar, when the page has more than one view.
+    const views = this.#viewsHeight();
+    const whole = {
+      left: 0,
+      top: views,
+      width,
+      height: Math.max(1, room - views),
+    };
+    for (const id of this.#mirrored) {
+      this.#windows.get(id).place(whole);
+    }
+    const viewed = this.#windows.get(this.#view);
+    if (viewed) {
+      if (room < height) {
+        viewed.reveal();
+      }
+      this.#askSize(viewed);
+    }
     if (screen) {
       // With an on-screen keyboard up, the screen fits in what it leaves.
-      screen.place({ left: 0, top: 0, width, height: room });
+      screen.place(whole);
+      // Out of sight it keeps the size it had on the machine.
+      if (viewed) {
+        return;
+      }
       // Zoomed in, the place last pointed at stays above the keyboard.
       if (screen.extra) {
         this.tellScreen();
@@ -1767,7 +2060,7 @@ class Desk {
       if (room < height) {
         screen.reveal();
       }
-      this.#askScreenSize(screen);
+      this.#askSize(screen);
       return;
     }
     this.#element.classList.toggle("handoff-many", count > 1);
@@ -1776,11 +2069,12 @@ class Desk {
     }
     // Windows start below the page's settings button (desk.css).
     let top = parseFloat(getComputedStyle(this.#element).paddingTop) || GAP;
+    top = Math.max(top, views ? views + GAP : 0);
     // Hardly any room above the keyboard, as on a phone held sideways: the
     // windows get all of it.
     const tight = room < height && room - top - GAP < LEAST_HEIGHT;
     if (tight) {
-      top = GAP;
+      top = views + GAP;
     }
     this.#element.classList.toggle("handoff-tight", tight);
     const free = room - top - GAP;
@@ -1887,6 +2181,10 @@ class Desk {
 
   #tellSizes() {
     this.#sized = performance.now();
+    // Out of sight they keep the sizes they had.
+    if (this.#view != null) {
+      return;
+    }
     const { width, height } = this.#size();
     const room = this.#roomAbove(height);
     for (const [id, window] of this.#windows) {
@@ -2070,7 +2368,7 @@ class Desk {
       }
       return held != null;
     }
-    if (this.#pressed || this.#windows.has(SCREEN)) {
+    if (this.#pressed || this.#view != null || this.#windows.has(SCREEN)) {
       return false;
     }
     const under = this.#under(at);
@@ -2093,23 +2391,27 @@ class Desk {
     return true;
   }
 
-  // The machine sends its screen at the size it shows here, in this
-  // device's pixels, zoom included.
-  #askScreenSize(screen) {
-    if (screen.extra) {
-      return;
-    }
-    const wanted = screen.wanted();
+  // The machine sends its screen, or a mirrored window, at the size it shows
+  // here, in this device's pixels, zoom included.
+  #askSize(window) {
+    const wanted = window.extra ? null : window.wanted();
     if (!wanted) {
       return;
     }
-    this.#client.send({
+    const told = JSON.stringify(wanted);
+    if (told === window.told) {
+      return;
+    }
+    const sent = this.#client.send({
       WindowSize: {
-        window: SCREEN,
+        window: window.id,
         ...wanted,
         room: { left: 0, top: 0, width: wanted.width, height: wanted.height },
       },
     });
+    if (sent) {
+      window.told = told;
+    }
   }
 
   close(id) {
@@ -2303,7 +2605,8 @@ class Desk {
 
   // Which window is at a point of the page, and where in it.
   #under(at) {
-    for (const id of this.#order) {
+    const shown = this.#view == null ? this.#order : [this.#view];
+    for (const id of shown) {
       const point = this.#windows.get(id).point(at);
       if (point) {
         return { id, ...point };
@@ -2456,7 +2759,11 @@ class Desk {
       } else if (this.#gesture && !this.#gesture.dragging) {
         this.#gesture.two = true;
         clearTimeout(this.#gesture.hold);
-        if (this.#fingers.size >= 3 && this.#windows.has(SCREEN)) {
+        if (
+          this.#fingers.size >= 3 &&
+          this.#view == null &&
+          this.#windows.has(SCREEN)
+        ) {
           this.#startMany(trackpad);
         }
       }
@@ -2482,17 +2789,17 @@ class Desk {
         this.#moveMany(gesture.many);
         return;
       }
-      // Two fingers on the machine's screen zoom and move it, here only.
-      const screen = this.#windows.get(SCREEN);
+      // Two fingers on the machine's screen or a mirrored window zoom and
+      // move it, here only.
+      const zoomed = this.#zoomable;
       if (
-        screen &&
-        !screen.extra &&
+        zoomed &&
         gesture.two &&
         this.#fingers.size > 1 &&
         !gesture.dragging
       ) {
         clearTimeout(gesture.hold);
-        this.#pinch(screen, gesture);
+        this.#pinch(zoomed, gesture);
         return;
       }
       // With two fingers each moves half of the scroll.
@@ -2639,7 +2946,7 @@ class Desk {
     }, HOLD);
   }
 
-  // Zooms the screen by how far the fingers moved apart, about the point
+  // Zooms a picture by how far the fingers moved apart, about the point
   // between them, which also moves it along.
   #pinch(screen, gesture) {
     const [first, second] = [...this.#fingers.values()];
@@ -2665,9 +2972,9 @@ class Desk {
     clearTimeout(gesture.hold);
     if (gesture.pinched) {
       // Sharper now that it is larger, or lighter now that it is smaller.
-      const screen = this.#windows.get(SCREEN);
-      if (screen) {
-        this.#askScreenSize(screen);
+      const zoomed = this.#zoomable;
+      if (zoomed) {
+        this.#askSize(zoomed);
       }
       return;
     }
@@ -2752,7 +3059,7 @@ class Desk {
     }
     const top = this.#element.getBoundingClientRect().top;
     // The key strip goes up with the keyboard, and needs its own room.
-    const strip = this.#client.extra
+    const strip = this.#client.extra || this.#view != null
       ? parseFloat(
           getComputedStyle(document.documentElement).getPropertyValue(
             "--strip-h",
@@ -2771,8 +3078,8 @@ class Desk {
     }
     event.preventDefault();
     // Pinching a touchpad (or Ctrl and the wheel) zooms the screen here.
-    const screen = this.#windows.get(SCREEN);
-    if (screen && !screen.extra && event.ctrlKey) {
+    const screen = this.#zoomable;
+    if (screen && event.ctrlKey) {
       const at = this.#pagePoint(event);
       const box = screen.content();
       screen.zoom(
@@ -2781,7 +3088,7 @@ class Desk {
         { x: 0, y: 0 },
       );
       clearTimeout(this.#zoomed);
-      this.#zoomed = setTimeout(() => this.#askScreenSize(screen), 250);
+      this.#zoomed = setTimeout(() => this.#askSize(screen), 250);
       return;
     }
     // Pixels for a touchpad, lines for a wheel; one notch is 120 in v120.
@@ -3224,9 +3531,15 @@ class SharedWindow {
   // Exact parts painted while older video frames were still being decoded.
   #covers = [];
   #decodeTimes = [];
-  // The machine's whole screen rather than one of its windows: no bar,
-  // its shape kept, zoomed and moved here.
+  // The machine's whole screen, or a window that stays in use there, rather
+  // than one of the windows shown only here: no bar, its shape kept, zoomed
+  // and moved here.
   #screen = false;
+  #mirrored = false;
+  // Such a window shows on no screen there, and this page asked to stop it.
+  hiddenThere = false;
+  stopping = false;
+  #note = null;
   // That screen is this page itself, one of the machine's.
   extra = false;
   #pictures = 0;
@@ -3242,14 +3555,18 @@ class SharedWindow {
   #slide = { x: 0, y: 0 };
   #looked = null;
 
-  constructor({ window, title, app_id: app, extra = false }, desk) {
+  constructor(
+    { window, title, app_id: app, extra = false, mirrored = false },
+    desk,
+  ) {
     this.#desk = desk;
     this.#id = window;
-    this.#screen = window === SCREEN;
-    this.extra = this.#screen && extra;
+    this.#mirrored = mirrored;
+    this.#screen = window === SCREEN || mirrored;
+    this.extra = window === SCREEN && extra;
     this.element = document.createElement("section");
     this.element.className = this.#screen
-      ? "handoff-window handoff-screen"
+      ? `handoff-window handoff-screen${mirrored ? " handoff-mirrored" : ""}`
       : "handoff-window";
     this.element.setAttribute("aria-label", title || app || "Window");
     const bar = document.createElement("header");
@@ -3313,6 +3630,30 @@ class SharedWindow {
     this.#content.addEventListener("contextmenu", (event) =>
       event.preventDefault(),
     );
+  }
+
+  get id() {
+    return this.#id;
+  }
+
+  get title() {
+    return this.#title.textContent;
+  }
+
+  // What to say over the picture once it is old and its window hidden there.
+  note(text) {
+    this.#note = document.createElement("p");
+    this.#note.className = "handoff-hidden-note";
+    this.#note.textContent = text;
+    this.#note.hidden = true;
+    this.element.append(this.#note);
+  }
+
+  checkHidden() {
+    if (this.#note) {
+      this.#note.hidden =
+        !this.hiddenThere || performance.now() - this.#pictured < STALE_MS;
+    }
   }
 
   info(title, app) {
@@ -3507,7 +3848,18 @@ class SharedWindow {
     }
     const view = this.#view;
     if (this.#screen && view) {
-      // The screen's pointer is in its picture's pixels.
+      // Beside a window's picture is nothing of it.
+      if (
+        this.#mirrored &&
+        !anywhere &&
+        (across < view.x ||
+          down < view.y ||
+          across >= view.x + view.width ||
+          down >= view.y + view.height)
+      ) {
+        return null;
+      }
+      // The pointer is in the picture's pixels.
       return {
         across: pixelAt(across, view.x, view.width, this.#canvas.width),
         down: pixelAt(down, view.y, view.height, this.#canvas.height),
@@ -3559,7 +3911,7 @@ class SharedWindow {
     this.#pictured = performance.now();
     if (this.#screen) {
       this.#fit();
-      this.#desk.drawn(event.serial);
+      this.#desk.drawn(this.#id, event.serial);
       return;
     }
     const before = this.#body;

@@ -80,6 +80,14 @@ TILECEPTION_SOCKET=/path/to/test.sock ./target/debug/tileception msg handoff bro
 TILECEPTION_SOCKET=/path/to/test.sock ./target/debug/tileception msg handoff edge BROWSER_ID headless right
 ```
 
+To show one window in the page instead, or as well, start a program in the test
+instance and show its window:
+
+```sh
+TILECEPTION_SOCKET=/path/to/test.sock ./target/debug/tileception msg spawn foot
+TILECEPTION_SOCKET=/path/to/test.sock ./target/debug/tileception msg handoff show-window
+```
+
 ## Deploy
 
 The root `docker-compose.yml` builds the page from the checkout and serves
@@ -127,6 +135,7 @@ client.state;
 client.machine;
 client.latency;
 client.mirroring; // true while the page shows the machine's whole screen
+client.viewing; // true while the page shows one window that stays in use there
 client.canMirror; // the machine can be mirrored
 client.extra; // true while the page is a screen of the machine
 client.locked; // true while the machine is locked
@@ -139,7 +148,8 @@ Events are `CustomEvent`s with their data in `detail`:
 
 - `state`: `{ state, machine, error }`. `state` is `idle`, `connecting`,
   `code` (ask for the machine's code), `pairing`, `connected` (waiting for
-  the machine's user to place this device), `linked` (also while mirroring)
+  the machine's user to place this device), `linked` (also while mirroring the
+  screen or one window)
   or `error` (`error` is a sentence to show).
 - `latency`: `{ ms }` every few seconds while connected.
 - `windows`: `{ count }` when shared windows come or go.

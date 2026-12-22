@@ -198,6 +198,11 @@ enum Entry {
     },
     /// An open or minimized window: Enter flies there.
     Window(WindowId),
+    /// Showing an open window in a connected browser too, or no longer.
+    Mirror {
+        window: WindowId,
+        browser: tileception_handoff::PeerId,
+    },
     /// A screen or window a program asks to share, by its index among the
     /// portal's choices.
     Source(usize),
@@ -1160,6 +1165,7 @@ impl Tileception {
                 })
                 .take(3);
             ranked.extend(commands);
+            ranked.extend(self.mirror_rows(&query));
             for (app, action) in launcher.index.search_actions(text, 3) {
                 let index = app.actions.iter().position(|app_action| app_action.id == action.id).unwrap_or(0);
                 let quality = quality(&query, &action.name.to_lowercase()).unwrap_or(3);
@@ -1486,6 +1492,18 @@ impl Tileception {
             Entry::Window(window_id) => {
                 self.close_launcher();
                 self.fly_to_window(window_id);
+            }
+            Entry::Mirror { window, browser } => {
+                self.close_launcher();
+                if self.handoff.window_watches.shows(browser, window) {
+                    self.stop_window_watch(browser, window, true);
+                } else if let Err(error) = self.start_window_watch(browser, window) {
+                    self.notify_locally(
+                        "The window cannot be shown there",
+                        &format!("{error}."),
+                        tileception_notify::Urgency::Normal,
+                    );
+                }
             }
             Entry::Source(index) => {
                 if let Some(pick) = self.launcher.pick.take() {
@@ -2631,6 +2649,13 @@ impl Tileception {
             Some(Entry::Run(_)) => "Run",
             Some(Entry::Place(_) | Entry::Window(_)) => "Open",
             Some(Entry::Source(_)) => "Share",
+            Some(Entry::Mirror { window, browser }) => {
+                if self.handoff.window_watches.shows(*browser, *window) {
+                    "Stop"
+                } else {
+                    "Show"
+                }
+            }
             Some(Entry::Command(_)) => "Do it",
             Some(Entry::Manage(manage)) => self.manage_enter(manage),
             Some(Entry::Ask(_)) => "Ask",
@@ -2722,6 +2747,39 @@ impl Tileception {
         elements
     }
 
+    /// Rows that show the focused window in each connected browser, or stop
+    /// showing it, as far as they match.
+    fn mirror_rows(&self, query: &str) -> Vec<(u8, u8, Entry)> {
+        /// More words they are found by.
+        const WORDS: &str = "mirror share window browser handoff phone tablet stop";
+        let Some(window) = self.world.focus() else { return Vec::new() };
+        let viewers = self.handoff.window_viewers();
+        viewers
+            .into_iter()
+            .filter_map(|(browser, _)| {
+                let title = self.mirror_row(window, browser)?.to_lowercase();
+                let by_words = query
+                    .split_whitespace()
+                    .all(|word| WORDS.split(' ').any(|known| known.starts_with(word)) || title.contains(word));
+                let quality = quality(query, &title).or(by_words.then_some(3))?;
+                Some((quality, 2, Entry::Mirror { window, browser }))
+            })
+            .take(3)
+            .collect()
+    }
+
+    /// What such a row says; None for another machine's window, or once the
+    /// window or the browser is gone.
+    fn mirror_row(&self, window: WindowId, browser: tileception_handoff::PeerId) -> Option<String> {
+        let title = crate::state::window_title(self.windows.get(&window)?);
+        let name = &self.handoff.peers.get(&browser)?.name;
+        Some(if self.handoff.window_watches.shows(browser, window) {
+            format!("Stop showing {title} on {name}")
+        } else {
+            format!("Show {title} on {name}")
+        })
+    }
+
     /// One row of results: an icon, a title over a detail line, and on the
     /// right the key that acts on it (Enter when chosen, else its shortcut).
     fn draw_entry(&self, painter: &mut Painter, entry: &Entry, row: Rect, selected: bool) {
@@ -2766,6 +2824,11 @@ impl Tileception {
                     .get(&format!("{app}.desktop"))
                     .map_or(app.clone(), |desktop| desktop.name.clone());
                 (crate::state::window_title(window), Some(format!("{name} \u{b7} {state}")))
+            }
+            Entry::Mirror { window, browser } => {
+                let Some(title) = self.mirror_row(*window, *browser) else { return };
+                glyph_box(painter, glyph::WINDOW, theme.accent);
+                (title, Some("Handoff \u{b7} the window stays here too".into()))
             }
             Entry::Source(index) => {
                 let Some(choice) = self.launcher.pick.as_ref().and_then(|pick| pick.choices.get(*index)) else {

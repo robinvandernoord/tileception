@@ -632,6 +632,9 @@ impl Tileception {
             if self.handoff.watches.watching(peer) && entry.link != Link::Mirror && !self.handoff.screens.has(peer) {
                 status.push_str(", watching this screen");
             }
+            if self.handoff.window_watches.watching(peer) {
+                status.push_str(", shows a window");
+            }
             let mut actions = Vec::new();
             if entry.browser {
                 actions.push(match entry.link {

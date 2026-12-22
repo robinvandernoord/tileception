@@ -258,6 +258,45 @@ taking its windows (`crates/tileception/src/handoff/mirror.rs`).
   browser says it is arranged on every connection, so that cannot count as
   asking again, as it does from another machine.
 
+### Mirroring a window
+
+A browser can show one window that stays in use on the machine
+(`crates/tileception/src/handoff/window_mirror.rs`). Unlike a window shared with
+another machine, it keeps its tile, size and focus.
+
+- Only the machine's user starts it, with `handoff show-window` or from the
+  launcher. That is the approval, so there is no notification to allow it, and
+  the page cannot ask for a window. The browser must be paired and connected,
+  but needs no session. A new connection shows no window until the user shows it
+  again.
+- Messages about it carry the window's own id. Two are new, sent only to
+  browsers that said `Features::WINDOW_MIRROR`: `WindowMirrored` starts it and
+  says when its title, size or visibility changes, and `Unmirror` is the page's
+  request to stop. As for a mirrored screen, sizes and pointer positions are in
+  pixels of the picture, and the picture is never larger than the window.
+- The picture holds the window with its menus and dialogs, each dialog centred
+  on its parent, and never what overlaps the window on the machine. Each
+  picture's layout is kept until the page has drawn it, so a click lands on what
+  the page showed when it was made.
+- **Input goes to the window where it is.** The page uses the machine's own
+  pointer and keyboard, which belong to whoever used them last; there is no
+  second seat. A window that is minimized or out of view gets its input
+  there: the machine does not switch workspace or restore the window, because
+  someone else may be using its screen. Keys from the page go to the window alone
+  and run none of the machine's shortcuts. When the machine's own pointer or
+  keyboard is used, menus the page left open close and the focus returns to where
+  it was.
+- A hidden window stays live, because it keeps getting frame callbacks. If its
+  program stops drawing anyway, the page keeps the last picture and says that the
+  window is hidden on the machine.
+- The page shows the window as a second view beside its extend or mirror
+  session, and neither replaces the other. A page answers only pictures of the
+  view it draws, so the pointer still cannot enter a browser's output that is
+  out of sight.
+- The bar names who sees which window and the window has a red outline. While the
+  session is locked nothing is captured and no input is taken, and pictures not
+  sent yet are dropped as it locks.
+
 ## Out of scope
 
 - App-matched layout restoration across logins.

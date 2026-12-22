@@ -21,6 +21,7 @@ pub mod pair;
 mod prompt;
 mod screens;
 mod stream;
+pub(crate) mod window_mirror;
 mod windows;
 
 use std::{collections::BTreeMap, sync::Mutex};
@@ -193,6 +194,8 @@ pub struct Handoff {
     pairing: Option<Pairing>,
     /// Machines and browsers that see this machine's screen.
     pub(crate) watches: mirror::Watches,
+    /// Browsers that see one of this machine's windows.
+    pub(crate) window_watches: window_mirror::WindowWatches,
     /// Where each browser was placed last, until this session ends: a
     /// browser reconnects whenever its tab was asleep, and goes back there
     /// instead of asking again.
@@ -248,7 +251,10 @@ impl Handoff {
     /// Whether clipboards go between this machine and `peer` now: linked
     /// at an edge, or one of them showing the other's screen.
     pub(crate) fn shares_clipboard(&self, peer: PeerId) -> bool {
-        self.active_edge(peer).is_some() || self.watches.watching(peer) || self.windows.mirror_of(peer).is_some()
+        self.active_edge(peer).is_some()
+            || self.watches.watching(peer)
+            || self.window_watches.watching(peer)
+            || self.windows.mirror_of(peer).is_some()
     }
 
     /// The machine linked at this edge, when sharing with it is on.
@@ -329,8 +335,14 @@ pub enum HandoffCommand {
     Mirror(Option<String>),
     /// Stops showing it.
     Unmirror(Option<String>),
-    /// Stops a machine or browser (or all) seeing this machine's screen.
+    /// Stops a machine or browser (or all) seeing this machine's screen or
+    /// windows.
     Unwatch(Option<String>),
+    /// Shows the focused window in a browser too: the one named, or the
+    /// only one connected.
+    ShareWindow(Option<String>),
+    /// Stops showing windows in a browser, or in all.
+    UnshareWindow(Option<String>),
     /// Whether a paired browser mirrors this machine's screen or extends it.
     Mode {
         browser: String,
@@ -378,6 +390,10 @@ pub fn parse(args: &[&str]) -> Result<HandoffCommand, String> {
         ["unmirror", name @ ..] => Ok(HandoffCommand::Unmirror(Some(name.join(" ")))),
         ["unwatch"] => Ok(HandoffCommand::Unwatch(None)),
         ["unwatch", name @ ..] => Ok(HandoffCommand::Unwatch(Some(name.join(" ")))),
+        ["show-window"] => Ok(HandoffCommand::ShareWindow(None)),
+        ["show-window", name @ ..] => Ok(HandoffCommand::ShareWindow(Some(name.join(" ")))),
+        ["hide-window"] => Ok(HandoffCommand::UnshareWindow(None)),
+        ["hide-window", name @ ..] => Ok(HandoffCommand::UnshareWindow(Some(name.join(" ")))),
         ["mode", name @ .., mode] if !name.is_empty() => {
             let mirror = parse_mode(mode).ok_or("handoff mode needs <browser> <mirror|extend>")?;
             Ok(HandoffCommand::Mode { browser: name.join(" "), mirror })
@@ -386,7 +402,7 @@ pub fn parse(args: &[&str]) -> Result<HandoffCommand, String> {
             Ok(HandoffCommand::Pairing(parse_mode(mode).ok_or("handoff pairing needs mirror or extend")?))
         }
         _ => Err("handoff takes status, edge, dismiss, retry, resume, home, reclaim, browsers, forget, mirror, \
-                  unmirror, unwatch, mode or pairing"
+                  unmirror, unwatch, show-window, hide-window, mode or pairing"
             .into()),
     }
 }
@@ -491,7 +507,7 @@ impl Tileception {
                 None
             }
         };
-        let features = Features::MIRROR.with(Features::SCREEN);
+        let features = Features::MIRROR.with(Features::SCREEN).with(Features::WINDOW_MIRROR);
         let features = if self.handoff.codec.is_some() { features.with(Features::VIDEO) } else { features };
         let web = config.web.then(|| WebSettings { port: config.port, clients: state_path(config.port, "browsers") });
         let settings = Settings {
@@ -532,6 +548,7 @@ impl Tileception {
         if self.handoff.forwarding.is_some() {
             self.stop_forwarding(forward::Back::Home);
         }
+        self.stop_window_watches(None, false);
         let peers: Vec<PeerId> = self.handoff.peers.keys().copied().collect();
         for peer in peers {
             self.stop_watch(peer, false);
@@ -592,6 +609,7 @@ impl Tileception {
                 // A new connection is told everything again.
                 self.handoff.edges.forget(peer);
                 self.keymap_peer_gone(peer);
+                self.stop_window_watches(Some(peer), false);
                 // A new connection asks again, unless this user said no.
                 let entry = self.handoff.peers.entry(peer).or_insert(Peer {
                     name: name.clone(),
@@ -633,6 +651,7 @@ impl Tileception {
             Event::Received { peer, message } => self.handoff_message(peer, message),
             Event::Disconnected { peer } => {
                 self.handoff.watches.left(peer);
+                self.stop_window_watches(Some(peer), false);
                 self.stop_watch(peer, false);
                 self.withdraw_retry(peer);
                 if self.handoff.forwarding == Some(peer) {
@@ -820,7 +839,9 @@ impl Tileception {
                 self.peer_screen(peer, room);
             }
             message => {
-                if let Some(message) = self.watch_message(peer, message) {
+                if let Some(message) = self.watch_message(peer, message)
+                    && let Some(message) = self.window_watch_message(peer, message)
+                {
                     self.window_message(peer, message);
                 }
             }
@@ -883,11 +904,12 @@ impl Tileception {
         // A browser that shows a screen of this machine goes dark with the
         // others, and comes back with them.
         let dark = self.is_locked();
-        for peer in self.handoff.watches.by_peer.keys().copied().collect::<Vec<_>>() {
-            if self.handoff.peers.get(&peer).is_some_and(|entry| entry.features.has(Features::SCREEN) && entry.browser)
-            {
-                self.handoff.send(peer, if dark { Message::Paused } else { Message::Resumed });
-            }
+        let mut shown_to = self.handoff.window_watches.peers();
+        shown_to.extend(self.handoff.watches.by_peer.keys().copied().filter(|peer| {
+            self.handoff.peers.get(peer).is_some_and(|entry| entry.features.has(Features::SCREEN) && entry.browser)
+        }));
+        for peer in shown_to {
+            self.handoff.send(peer, if dark { Message::Paused } else { Message::Resumed });
         }
         if !dark {
             // Unlocking leaves sharing paused; the card offers to resume.
@@ -916,6 +938,7 @@ impl Tileception {
         self.handoff.clipboard.fail_all();
         self.pause_streams(None);
         self.pause_watches();
+        self.pause_window_watches();
         self.handoff.hold_pictures(true);
     }
 
@@ -1000,6 +1023,7 @@ impl Tileception {
         // Showing screens is apart from the edges, except for a browser,
         // whose only link is mirroring.
         if self.handoff.peers.get(&peer).is_some_and(|entry| entry.browser) {
+            self.stop_window_watches(Some(peer), true);
             self.stop_watch(peer, true);
             self.drop_browser_screen(peer);
         }
@@ -1052,6 +1076,7 @@ impl Tileception {
         })?;
         self.handoff.prompt.dismissed.remove(&peer);
         self.withdraw_retry(peer);
+        self.stop_window_watches(Some(peer), true);
         self.drop_browser_screen(peer);
         // Connected, it goes once its connection ends.
         if !self.handoff.send(peer, Message::Dismissed) {
@@ -1116,6 +1141,17 @@ impl Tileception {
             HandoffCommand::Unwatch(name) => {
                 let peer = name.map(|name| self.handoff.find(Some(&name))).transpose()?;
                 self.unwatch(peer)?;
+            }
+            HandoffCommand::ShareWindow(name) => {
+                let peer = self.handoff.find_window_viewer(name.as_deref())?;
+                let window = self.world.focus().ok_or("no window is focused")?;
+                self.start_window_watch(peer, window)?;
+            }
+            HandoffCommand::UnshareWindow(name) => {
+                let peer = name.map(|name| self.handoff.find(Some(&name))).transpose()?;
+                if self.stop_window_watches(peer, true) == 0 {
+                    return Err("no window is shown in a browser".into());
+                }
             }
             HandoffCommand::Mode { browser, mirror } => {
                 let service = self.handoff.service.as_ref().ok_or("handoff is off")?;
@@ -1217,7 +1253,7 @@ impl Tileception {
                 tileception_handoff::PROTOCOL
             ));
         }
-        for line in self.windows_status() {
+        for line in self.windows_status().into_iter().chain(self.mirrored_status()) {
             status.push_str(&line);
             status.push('\n');
         }
@@ -1285,6 +1321,12 @@ mod tests {
         );
         assert_eq!(parse(&["mirror", "big", "desk"]), Ok(HandoffCommand::Mirror(Some("big desk".into()))));
         assert_eq!(parse(&["unwatch"]), Ok(HandoffCommand::Unwatch(None)));
+        assert_eq!(parse(&["show-window"]), Ok(HandoffCommand::ShareWindow(None)));
+        assert_eq!(
+            parse(&["show-window", "Chrome", "on", "Android"]),
+            Ok(HandoffCommand::ShareWindow(Some("Chrome on Android".into())))
+        );
+        assert_eq!(parse(&["hide-window", "Phone"]), Ok(HandoffCommand::UnshareWindow(Some("Phone".into()))));
         assert_eq!(
             parse(&["mode", "Chrome", "on", "Android", "mirror"]),
             Ok(HandoffCommand::Mode { browser: "Chrome on Android".into(), mirror: true })

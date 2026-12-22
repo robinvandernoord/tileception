@@ -841,6 +841,8 @@ impl Tileception {
     }
 
     pub(crate) fn on_motion(&mut self, pos: Point<f64, Logical>, time: u32) {
+        // Not in a window mirrored to a browser any more.
+        self.mirror_lets_go();
         self.pointer = pos;
         if self.draws_lock_screen() {
             self.greeter_motion(pos.x, pos.y);
@@ -1054,7 +1056,8 @@ impl Tileception {
 
     /// A client asked to be moved from its own title bar.
     pub fn begin_title_drag(&mut self, window: WindowId) {
-        if self.move_away(window) {
+        // The pointer that holds it in a browser's page is not over it here.
+        if self.move_away(window) || self.handoff.page_points_into(window) {
             return;
         }
         if self.move_drag.is_none() && !self.world.in_overview() {

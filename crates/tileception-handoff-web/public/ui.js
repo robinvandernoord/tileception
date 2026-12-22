@@ -470,10 +470,13 @@ function leaveDesk(announce) {
     toast("Disconnected from " + name);
   }
 }
-/* As a screen of the machine, the page is all picture, with the keys a
-   phone lacks in a row below it. */
+/* As a screen of the machine, or with one of its windows, the page is all
+   picture, with the keys a phone lacks in a row below it. */
 function syncScreen() {
-  body.classList.toggle("is-screen", !!onDesk && !!client && client.extra);
+  body.classList.toggle(
+    "is-screen",
+    !!onDesk && !!client && (client.extra || client.viewing),
+  );
 }
 function syncDeskEmpty() {
   syncScreen();

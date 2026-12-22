@@ -398,6 +398,7 @@ impl Tileception {
         }
         let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
         let time = self.input_time();
+        self.mirror_used_here();
         self.on_button(button, state, time);
         self.schedule_render();
     }
@@ -430,6 +431,7 @@ impl Tileception {
             horizontal_v120: bounded(scroll.horizontal_v120, MAX_SCROLL_V120),
             vertical_v120: bounded(scroll.vertical_v120, MAX_SCROLL_V120),
         };
+        self.mirror_used_here();
         self.on_axis(&input);
         self.schedule_render();
     }

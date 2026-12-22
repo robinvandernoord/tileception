@@ -53,24 +53,47 @@ pub(crate) struct Watch {
     wanted: Option<(u32, u32)>,
     /// The fingers its viewer has down.
     touches: BTreeSet<u32>,
-    /// When it started, and when the viewer last showed a picture and last
-    /// used its input, for `handoff status` and the log.
-    since: Instant,
-    shown: Option<Instant>,
-    used: Option<Instant>,
-    /// Pictures shown so far, and how often the viewer asked for its video
-    /// to start again.
-    pictures: u64,
-    video_lost: u64,
+    health: Health,
 }
 
 impl Watch {
     /// How the viewer keeps up, in words.
     pub(crate) fn health(&self) -> String {
+        self.health.describe(self.stream.as_ref())
+    }
+}
+
+/// How a viewer keeps up with what it is shown, for `handoff status` and the
+/// log.
+pub(super) struct Health {
+    since: Instant,
+    /// When the viewer last showed a picture and last used its input.
+    shown: Option<Instant>,
+    pub(super) used: Option<Instant>,
+    /// Pictures shown so far, and how often the viewer asked for its video
+    /// to start again.
+    pictures: u64,
+    pub(super) video_lost: u64,
+}
+
+impl Default for Health {
+    fn default() -> Self {
+        Health { since: Instant::now(), shown: None, used: None, pictures: 0, video_lost: 0 }
+    }
+}
+
+impl Health {
+    /// The viewer shows another picture.
+    pub(super) fn answered(&mut self) {
+        self.shown = Some(Instant::now());
+        self.pictures += 1;
+    }
+
+    pub(super) fn describe(&self, stream: Option<&Stream>) -> String {
         let ago = |moment: Option<Instant>| {
             moment.map_or("never".into(), |moment| format!("{:.1} s ago", moment.elapsed().as_secs_f64()))
         };
-        let waiting = match self.stream.as_ref().and_then(Stream::unanswered) {
+        let waiting = match stream.and_then(Stream::unanswered) {
             Some(waiting) => format!("a picture is unanswered for {:.1} s", waiting.as_secs_f64()),
             None => "every picture was answered".into(),
         };
@@ -79,7 +102,7 @@ impl Watch {
             self.pictures,
             self.since.elapsed().as_secs_f64(),
             ago(self.shown),
-            self.stream.as_ref().map_or_else(String::new, |stream| stream.totals.link()),
+            stream.map_or_else(String::new, |stream| stream.totals.link()),
             ago(self.used),
             self.video_lost
         )
@@ -176,6 +199,29 @@ pub(crate) fn picture_size(screen: (i32, i32), wanted: Option<(u32, u32)>) -> (i
     (((width * factor).round() as i32).max(1), ((height * factor).round() as i32).max(1))
 }
 
+/// What the bar says about those who see a screen, and those who see a
+/// window (with its title).
+fn watched_label(screens: &[&str], windows: &[(&str, &str)]) -> Option<String> {
+    /// Characters of a title that fit beside a name.
+    const TITLE: usize = 24;
+    match (screens, windows) {
+        ([], []) => None,
+        ([name], []) => Some(format!("{name} is watching")),
+        ([], [(name, title)]) => {
+            let short: String = title.chars().take(TITLE).collect();
+            let more = if short.len() < title.len() { "\u{2026}" } else { "" };
+            Some(format!("{name} sees {}{more}", short.trim_end()))
+        }
+        _ => {
+            let names: BTreeSet<&str> = screens.iter().copied().chain(windows.iter().map(|(name, _)| *name)).collect();
+            match names.len() {
+                1 => names.first().map(|name| format!("{name} is watching")),
+                count => Some(format!("{count} are watching")),
+            }
+        }
+    }
+}
+
 /// Whether a message for the owner of a window is about the screen window.
 fn for_screen(message: &Message) -> bool {
     let window = match message {
@@ -244,11 +290,7 @@ impl Tileception {
             frame: None,
             wanted: None,
             touches: BTreeSet::new(),
-            since: Instant::now(),
-            shown: None,
-            used: None,
-            pictures: 0,
-            video_lost: 0,
+            health: Health::default(),
         };
         self.handoff.watches.by_peer.insert(peer, watch);
         self.watches_changed();
@@ -274,9 +316,10 @@ impl Tileception {
         true
     }
 
-    /// The bar and the line around a watched screen change.
-    fn watches_changed(&mut self) {
+    /// The bar and the line around a watched screen or window change.
+    pub(super) fn watches_changed(&mut self) {
         if self.watchers().next().is_none()
+            && self.handoff.window_watches.is_empty()
             && let Some(notice) = self.handoff.watches.notice.take()
         {
             self.close_local_notification(notice);
@@ -436,7 +479,7 @@ impl Tileception {
         if !matches!(message, Message::WindowAck { .. } | Message::WindowVideoLost { .. } | Message::WindowSize { .. })
             && let Some(watch) = self.handoff.watches.by_peer.get_mut(&peer)
         {
-            watch.used = Some(Instant::now());
+            watch.health.used = Some(Instant::now());
         }
         match message {
             Message::WindowTouch { contact, phase, across, down, .. } => {
@@ -455,8 +498,7 @@ impl Tileception {
             Message::ScreenGesture { fingers, gesture } => self.watch_gesture(peer, fingers, gesture),
             Message::WindowAck { serial, .. } => {
                 if let Some(watch) = self.handoff.watches.by_peer.get_mut(&peer) {
-                    watch.shown = Some(Instant::now());
-                    watch.pictures += 1;
+                    watch.health.answered();
                     let waited = watch.stream.as_ref().and_then(Stream::unanswered).unwrap_or_default();
                     if waited >= NOTED {
                         tracing::info!(
@@ -474,7 +516,7 @@ impl Tileception {
             }
             Message::WindowVideoLost { .. } => {
                 if let Some(watch) = self.handoff.watches.by_peer.get_mut(&peer) {
-                    watch.video_lost += 1;
+                    watch.health.video_lost += 1;
                     if let Some(stream) = watch.stream.as_ref() {
                         stream.video_lost();
                     }
@@ -510,7 +552,7 @@ impl Tileception {
 
     /// The viewer uses this machine's input now: this machine's own comes
     /// back from wherever it went.
-    fn watcher_uses_input(&mut self) {
+    pub(super) fn watcher_uses_input(&mut self) {
         if self.handoff.forwarding.is_some() {
             self.stop_forwarding(super::forward::Back::Home);
         }
@@ -662,17 +704,21 @@ impl Tileception {
         watches.filter(|(peer, watch)| !self.handoff.screens.is_of(*peer, &watch.output))
     }
 
-    /// Bar label for screen watchers: one name, or a count.
+    /// Bar label for those who see a screen or a window: one name (and the
+    /// window's), or a count.
     pub(crate) fn watchers_label(&self) -> Option<String> {
-        let names: Vec<&str> = self
+        let screens: Vec<&str> = self.watchers().filter_map(|(peer, _)| self.watcher_name(peer)).collect();
+        let windows: Vec<(&str, &str)> = self
+            .handoff
+            .window_watches
             .watchers()
-            .filter_map(|(peer, _)| self.handoff.peers.get(&peer).map(|entry| entry.name.as_str()))
+            .filter_map(|(peer, _, title)| Some((self.watcher_name(peer)?, title)))
             .collect();
-        match names.as_slice() {
-            [] => None,
-            [name] => Some(format!("{name} is watching")),
-            _ => Some(format!("{} are watching", names.len())),
-        }
+        watched_label(&screens, &windows)
+    }
+
+    fn watcher_name(&self, peer: PeerId) -> Option<&str> {
+        self.handoff.peers.get(&peer).map(|entry| entry.name.as_str())
     }
 
     /// The bar's mark was clicked: offers to stop each watcher.
@@ -681,27 +727,41 @@ impl Tileception {
             .watchers()
             .filter_map(|(peer, _)| self.handoff.peers.get(&peer).map(|entry| (entry.browser, entry.name.clone())))
             .collect();
-        if watchers.is_empty() {
+        let windows: Vec<String> = self
+            .handoff
+            .window_watches
+            .watchers()
+            .filter_map(|(peer, _, title)| Some(format!("{} sees {title:?}", self.watcher_name(peer)?)))
+            .collect();
+        if watchers.is_empty() && windows.is_empty() {
             return;
         }
         if let Some(old) = self.handoff.watches.notice.take() {
             self.close_local_notification(old);
         }
         let names: Vec<&str> = watchers.iter().map(|(_, name)| name.as_str()).collect();
-        let summary = match names.as_slice() {
-            [name] => format!("{name} sees this screen"),
-            _ => format!("{} see this screen", names.join(", ")),
+        let screen = match names.as_slice() {
+            [] => None,
+            [name] => Some(format!("{name} sees this screen")),
+            _ => Some(format!("{} see this screen", names.join(", "))),
+        };
+        let summary = screen.iter().chain(&windows).cloned().collect::<Vec<_>>().join("; ");
+        let sees = match (watchers.is_empty(), windows.is_empty()) {
+            (false, true) => "They see everything on this screen and can use its pointer and keyboard.",
+            (true, _) => "Only that window shows there, with its menus and dialogs, and it can be used from there.",
+            (false, false) => {
+                "Those who see this screen see everything on it and can use its pointer and keyboard; the others see \
+                 and use one window."
+            }
         };
         let browsers = watchers.iter().filter(|(browser, _)| *browser).count();
         let after = match (browsers, watchers.len() - browsers) {
+            (0, 0) => "You can show the window again at any time.",
             (_, 0) => "A stopped browser sees nothing until you allow it again.",
             (0, _) => "A stopped computer can show this screen again.",
             _ => "A stopped browser sees nothing until you allow it again; a computer can show this screen again.",
         };
-        let body = format!(
-            "They see everything on this screen and can use its pointer and keyboard. Choose Stop to end that now. \
-             {after}"
-        );
+        let body = format!("{sees} Choose Stop to end that now. {after}");
         let stop = crate::commands::Command::Handoff(HandoffCommand::Unwatch(None));
         let buttons = vec![("Stop", Some(stop)), ("Keep", None)];
         let notice = self.notify_locally_with(&summary, &body, Urgency::Normal, buttons);
@@ -732,14 +792,17 @@ impl Tileception {
         self.handoff.watches.retries.insert(peer, notice);
     }
 
-    /// Ends the watching of this machine's screen by one or all.
+    /// Ends the watching of this machine's screen and windows by one or all.
+    /// A browser that only saw a window stays as it is otherwise.
     pub(crate) fn unwatch(&mut self, peer: Option<PeerId>) -> Result<(), String> {
+        let windows = self.stop_window_watches(peer, true);
         let peers: Vec<PeerId> = match peer {
             Some(peer) => vec![peer],
             None => self.watchers().map(|(peer, _)| peer).collect(),
         };
-        if peers.iter().all(|peer| !self.handoff.watches.watching(*peer)) {
-            return Err("nobody watches this screen".into());
+        let peers: Vec<PeerId> = peers.into_iter().filter(|peer| self.handoff.watches.watching(*peer)).collect();
+        if peers.is_empty() && windows == 0 {
+            return Err("nobody watches this screen or a window of it".into());
         }
         for peer in peers {
             let browser = self.handoff.peers.get(&peer).is_some_and(|entry| entry.browser);
@@ -755,7 +818,10 @@ impl Tileception {
     /// The line around a watched screen, so its user sees it is watched.
     pub(crate) fn watched_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
         let Some(output) = self.output.as_ref() else { return Vec::new() };
-        if !self.watchers().any(|(_, watch)| watch.output == output.name()) {
+        // A mirrored window that covers the screen has no frame of its own
+        // to show that it is watched.
+        let covers = self.fullscreen.is_some_and(|window| self.handoff.window_watches.mirrored(window));
+        if !covers && !self.watchers().any(|(_, watch)| watch.output == output.name()) {
             return Vec::new();
         }
         let area = self.output_rect();
@@ -838,6 +904,18 @@ mod tests {
     fn a_picture_is_never_larger_than_the_screen() {
         assert_eq!(picture_size((1280, 800), Some((2560, 1600))), (1280, 800));
         assert_eq!(picture_size((1280, 800), None), (1280, 800));
+    }
+
+    #[test]
+    fn the_bar_names_a_single_watcher_and_its_window() {
+        assert_eq!(watched_label(&[], &[]), None);
+        assert_eq!(watched_label(&["Phone"], &[]).as_deref(), Some("Phone is watching"));
+        assert_eq!(watched_label(&[], &[("Phone", "Notes")]).as_deref(), Some("Phone sees Notes"));
+        let long = watched_label(&[], &[("Phone", "A very long title of a document \u{2014} Editor")]);
+        assert_eq!(long.as_deref(), Some("Phone sees A very long title of a d\u{2026}"));
+        // The same browser twice is still one.
+        assert_eq!(watched_label(&["Phone"], &[("Phone", "Notes")]).as_deref(), Some("Phone is watching"));
+        assert_eq!(watched_label(&["Desk"], &[("Phone", "Notes")]).as_deref(), Some("2 are watching"));
     }
 
     #[test]

@@ -213,6 +213,7 @@ impl Tileception {
         if !self.is_locked() {
             let mut peers = self.handoff.windows.shown_on();
             peers.extend(self.handoff.watches.by_peer.keys().copied());
+            peers.extend(self.handoff.window_watches.peers());
             for peer in peers {
                 if self.handoff.shares_clipboard(peer) {
                     self.share_selections(peer);
