@@ -40,6 +40,7 @@ crates/
   tileception-handoff/ # handoff protocol: discovery, handshake, wire format
   tileception-handoff-web/ # browser handoff client and WebAssembly bindings
   tileception-updates/ # pending APT updates, kernels, release checks, apt history
+  tileception-launcher-example/ # example launcher plugin, an MCP server over stdio
 resources/             # session launcher, login screen entry, power menu, portal config
 packaging/             # Debian packaging
 website/               # tileception.space and the /install script

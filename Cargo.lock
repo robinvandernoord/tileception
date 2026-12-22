@@ -4342,6 +4342,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tileception-launcher-example"
+version = "0.32.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "tileception-media"
 version = "0.32.0"
 dependencies = [

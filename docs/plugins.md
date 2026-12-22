@@ -248,7 +248,7 @@ Wizard can run this command for you once you approve it.
 The Rust example plugin needs no credentials, services or interpreter:
 
 ```sh
-cargo plane build -p tileception --bin tileception-launcher-example
+cargo plane build -p tileception-launcher-example
 mkdir -p ~/.local/bin ~/.local/share/tileception/plugins
 install -m755 target/debug/tileception-launcher-example ~/.local/bin/
 cp resources/plugins/example.toml ~/.local/share/tileception/plugins/
@@ -267,7 +267,7 @@ that pretends to wait for a security key, then asks for a name and a secret
 and copies them as a sensitive copy.
 
 Its source,
-[`tileception-launcher-example.rs`](../crates/tileception/src/bin/tileception-launcher-example.rs),
+[`tileception-launcher-example`](../crates/tileception-launcher-example/src/main.rs),
 is a complete server in one file.
 
 ## Writing a plugin

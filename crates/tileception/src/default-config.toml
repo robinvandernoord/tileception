@@ -486,7 +486,7 @@ tray_max_icons = 3
 # manifest in ~/.local/share/tileception/plugins/ enables its command.
 # Only install plugins you trust, as with autostart commands.
 # Build the opt-in example with:
-# cargo plane build -p tileception --bin tileception-launcher-example
+# cargo plane build -p tileception-launcher-example
 # [plugins.example]
 # command = "/absolute/path/to/tileception-launcher-example"
 # enabled = false

@@ -7,6 +7,7 @@ members = [
   "crates/tileception-media",
   "crates/tileception-acp",
   "crates/tileception-home",
+  "crates/tileception-launcher-example",
   "crates/tileception",
 ]
 exclude = [
