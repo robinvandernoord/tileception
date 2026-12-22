@@ -23,6 +23,12 @@ case "${1:-}" in
         ;;
     *)
         destination="${1:?usage: build-clipboard-helper.sh <binary-directory>}"
+        helper="$destination/tileception-clip-persist"
+        stamp="$helper.revision"
+        if [ -x "$helper" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$revision" ]; then
+            echo "Clipboard helper is up to date ($helper)."
+            exit 0
+        fi
         cargo plane exec scripts/build-clipboard-helper.sh --builder
         # exec rewrites remote paths in stdout. Encode the executable so that
         # this text processing cannot alter binary bytes. Normal build artifact
@@ -31,6 +37,9 @@ case "${1:-}" in
         trap 'rm -rf "$staging"' EXIT
         cargo plane exec base64 target/clipboard-helper/bin/wl-clip-persist \
             | base64 --decode > "$staging/wl-clip-persist"
-        install -D -m 755 "$staging/wl-clip-persist" "$destination/tileception-clip-persist"
+        # Without a stamp, an interrupted copy is built again next time.
+        rm -f "$stamp"
+        install -D -m 755 "$staging/wl-clip-persist" "$helper"
+        printf '%s\n' "$revision" > "$stamp"
         ;;
 esac
