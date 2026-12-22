@@ -292,12 +292,16 @@ pub(super) fn overlay_owner(
 
 /// The window a menu or tooltip surely belongs to, for a picture that must
 /// hold nothing of other windows: as `overlay_owner`, but None when it names
-/// a parent not found.
+/// a parent not found, or names none and the program has several windows.
+/// `shown` is then all of them, wherever they show.
 pub(super) fn certain_overlay_owner(
     named: Option<u32>,
     shown: &[Shown],
     claimed: &[(u32, WindowId, bool)],
 ) -> Option<WindowId> {
+    if named.is_none() && shown.len() > 1 {
+        return None;
+    }
     overlay_owner(named, shown, claimed).filter(|(_, follows)| *follows).map(|(owner, _)| owner)
 }
 
@@ -2111,11 +2115,16 @@ mod tests {
         assert_eq!(overlay_owner(Some(0x40_0999), &shown, &claimed), Some((WindowId(5), false)));
         let claimed = [(0x40_0200, WindowId(5), false)];
         assert_eq!(overlay_owner(Some(0x40_0200), &shown, &claimed), Some((WindowId(5), false)));
-        // A picture of one window alone leaves both out, and no others.
+        // A picture of one window alone leaves both out.
         assert_eq!(certain_overlay_owner(Some(0x40_0999), &shown, &[]), None);
         assert_eq!(certain_overlay_owner(Some(0x40_0200), &shown, &claimed), None);
         assert_eq!(certain_overlay_owner(Some(0x40_0010), &shown, &claimed), Some(WindowId(3)));
-        assert_eq!(certain_overlay_owner(None, &shown, &claimed), Some(WindowId(5)));
+        // It also leaves out one that names nothing when either window could
+        // own it, whichever is on top, and takes it when only one could.
+        assert_eq!(certain_overlay_owner(None, &shown, &claimed), None);
+        let raised = [Shown { height: Some(12), ..lower }, upper];
+        assert_eq!(certain_overlay_owner(None, &raised, &claimed), None);
+        assert_eq!(certain_overlay_owner(None, &[lower], &claimed), Some(WindowId(3)));
         // None of the program's windows is there: not that machine's to show.
         assert_eq!(overlay_owner(Some(0x40_0010), &[], &[]), None);
     }

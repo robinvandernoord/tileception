@@ -462,8 +462,8 @@ impl Tileception {
         (windows, pieces)
     }
 
-    /// The X11 menus and tooltips of these windows, lowest first. One whose
-    /// parent is not found stays out: it may be another window's.
+    /// The X11 menus and tooltips of these windows, lowest first. One that
+    /// may be another window's stays out (`certain_overlay_owner`).
     fn mirrored_overlays(&mut self, group: &[WindowId]) -> BTreeMap<WindowId, Vec<Overlay>> {
         let mut found: BTreeMap<WindowId, Vec<Overlay>> = BTreeMap::new();
         let x11 = |window: &WindowId| self.windows.get(window).is_some_and(|window| window.x11_surface().is_some());
@@ -476,12 +476,12 @@ impl Tileception {
             .filter(|overlay| !self.handoff.windows.overlay_is_away(overlay))
             .cloned()
             .collect();
-        let here: Vec<WindowId> =
-            self.windows.keys().filter(|window| !self.handoff.windows.away.contains_key(window)).copied().collect();
+        // Also those shown elsewhere: a menu may be one of theirs.
+        let all: Vec<WindowId> = self.windows.keys().copied().collect();
         let stacking = self.x11_stacking();
         let mut claimed = Vec::new();
         for overlay in overlays {
-            let shown = self.programs_windows(&overlay, &here, &stacking);
+            let shown = self.programs_windows(&overlay, &all, &stacking);
             let Some(owner) = certain_overlay_owner(overlay.is_transient_for(), &shown, &claimed) else { continue };
             claimed.push((overlay.window_id(), owner, true));
             if group.contains(&owner) {

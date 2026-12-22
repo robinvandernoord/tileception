@@ -248,6 +248,13 @@ impl Tileception {
             }
             return;
         }
+        // A page that only shows a window offers what it is about to paste
+        // there, which a locked session refuses: what was copied here stays.
+        // Linked machines offer a copy once, maybe on the way to unlock this
+        // one, so theirs is kept for after that.
+        if self.is_locked() && !self.handoff.shares_clipboard(peer) {
+            return;
+        }
         let mime_types = offered_types(mime_types);
         let clip = Some(Clip::Remote(RemoteClip { peer, target, version, mime_types: mime_types.clone() }));
         match selection {

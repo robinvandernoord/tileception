@@ -296,9 +296,11 @@ another machine, it keeps its tile, size and focus.
 - The clipboard goes one way. Text pasted on the page reaches the machine's
   clipboard, so it can be pasted into the window. What is copied on the machine
   is not offered to the page, because it can come from any program. A session
-  beside the window shares clipboards as it does without one.
-- An X11 menu or tooltip that names a parent Tileception cannot find is left
-  out of the picture, as it may belong to another window.
+  beside the window shares clipboards as it does without one. While the machine
+  is locked, a page that only shows a window cannot replace the clipboard.
+- An X11 menu or tooltip is left out of the picture when it may belong to another
+  window: when it names a parent Tileception cannot find, or names none and its
+  program has several windows open, dialogs included.
 - The bar names who sees which window and the window has a red outline. While the
   session is locked nothing is captured and no input is taken, and pictures not
   sent yet are dropped as it locks.
