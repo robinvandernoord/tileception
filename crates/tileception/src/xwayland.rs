@@ -5,8 +5,10 @@ use std::{
     cell::Cell,
     collections::{HashMap, VecDeque},
     os::unix::io::OwnedFd,
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     rc::Rc,
+    sync::mpsc,
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -90,15 +92,64 @@ impl OverlayMoves {
 /// How long autostart waits for the export of DISPLAY.
 const EXPORT_WAIT: Duration = Duration::from_secs(5);
 
+/// How often the export's thread checks whether the command has ended.
+const EXPORT_POLL: Duration = Duration::from_millis(20);
+
+/// The export of DISPLAY, which may still be running. Stopping or dropping
+/// it kills and reaps the command. A restart replaces the process without
+/// running destructors, so it has to stop it first: the command would live
+/// on, with nothing to reap it, and could name the old display after the new
+/// compositor named its own.
+pub struct DisplayExport {
+    /// Never sent to: closing it tells the thread to end the command.
+    keep: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DisplayExport {
+    /// Returns once the command is gone.
+    pub fn stop(&mut self) {
+        self.keep.take();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::warn!("the export of DISPLAY panicked");
+        }
+    }
+}
+
+impl Drop for DisplayExport {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Runs `command` until it ends, or kills it once `keep` closes, and reaps
+/// it. `None` when it was killed.
+fn run_while_kept(mut command: Command, keep: &mpsc::Receiver<()>) -> std::io::Result<Option<ExitStatus>> {
+    let mut child = command.spawn()?;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if keep.recv_timeout(EXPORT_POLL) == Err(mpsc::RecvTimeoutError::Disconnected) {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+    }
+}
+
 /// Runs `command`, the export of DISPLAY, on a thread of its own, which also
 /// reaps it. Calls `done` on the event loop once: when the command ends, or
-/// after `limit` if it has not by then. Never calls it when this fails.
+/// after `limit` if it has not by then. Never calls it when this fails. The
+/// command may outlast `limit`, but not the returned `DisplayExport`.
 fn export_off_loop<State: 'static>(
     loop_handle: &LoopHandle<'static, State>,
     mut command: Command,
     limit: Duration,
     done: fn(&mut State),
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<DisplayExport, Box<dyn std::error::Error>> {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let (sender, receiver) = channel::channel::<()>();
     let timer = Rc::new(Cell::new(None::<RegistrationToken>));
@@ -133,20 +184,24 @@ fn export_off_loop<State: 'static>(
         }
     };
     timer.set(Some(limited));
+    let (keep, kept) = mpsc::channel();
     let started = std::thread::Builder::new().name("xwayland-env".into()).spawn(move || {
-        match command.status() {
-            Ok(status) if status.success() => {}
-            Ok(status) => tracing::warn!("could not export DISPLAY to D-Bus ({status})"),
+        match run_while_kept(command, &kept) {
+            Ok(Some(status)) if status.success() => {}
+            Ok(None) => tracing::info!("stopped the export of DISPLAY to D-Bus, which was still running"),
+            Ok(Some(status)) => tracing::warn!("could not export DISPLAY to D-Bus ({status})"),
             Err(err) => tracing::warn!("could not export DISPLAY to D-Bus: {err}"),
         }
         let _ = sender.send(());
     });
-    if let Err(err) = started {
-        loop_handle.remove(ended);
-        loop_handle.remove(limited);
-        return Err(err.into());
+    match started {
+        Ok(thread) => Ok(DisplayExport { keep: Some(keep), thread: Some(thread) }),
+        Err(err) => {
+            loop_handle.remove(ended);
+            loop_handle.remove(limited);
+            Err(err.into())
+        }
     }
-    Ok(())
 }
 
 impl Tileception {
@@ -208,9 +263,12 @@ impl Tileception {
         }
         let mut command = Command::new("dbus-update-activation-environment");
         command.env("DISPLAY", format!(":{display_number}")).args(["--systemd", "DISPLAY"]);
-        if let Err(err) = export_off_loop(&self.loop_handle, command, EXPORT_WAIT, Self::start_pending_autostart) {
-            tracing::warn!("could not export DISPLAY to D-Bus in the background: {err}");
-            self.start_pending_autostart();
+        match export_off_loop(&self.loop_handle, command, EXPORT_WAIT, Self::start_pending_autostart) {
+            Ok(export) => self.display_export = Some(export),
+            Err(err) => {
+                tracing::warn!("could not export DISPLAY to D-Bus in the background: {err}");
+                self.start_pending_autostart();
+            }
         }
     }
 
@@ -660,7 +718,7 @@ mod tests {
         let mut seen = Seen { started: Instant::now(), calls: 0, first: None };
         let mut command = Command::new("sh");
         command.args(["-c", script]);
-        export_off_loop(&event_loop.handle(), command, limit, |seen: &mut Seen| {
+        let _export = export_off_loop(&event_loop.handle(), command, limit, |seen: &mut Seen| {
             seen.calls += 1;
             seen.first.get_or_insert(seen.started.elapsed());
         })
@@ -691,6 +749,30 @@ mod tests {
         assert_eq!(calls, 1);
         let first = first.expect("autostart ran");
         assert!(first >= limit && first < Duration::from_millis(800), "{first:?}");
+    }
+
+    #[test]
+    fn stopping_a_hung_export_kills_and_reaps_it() {
+        let event_loop = EventLoop::<()>::try_new().expect("an event loop");
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let (keep, kept) = mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(keep);
+        });
+        // `None` comes only after the command was killed and waited for.
+        assert_eq!(run_while_kept(command, &kept).expect("run the export"), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let limit = Duration::from_millis(1);
+        let mut export = export_off_loop(&event_loop.handle(), command, limit, |()| {}).expect("start the export");
+        let started = Instant::now();
+        export.stop();
+        assert!(started.elapsed() < Duration::from_secs(5), "stopping waited for the command to end by itself");
     }
 
     #[test]
