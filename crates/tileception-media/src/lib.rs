@@ -13,6 +13,7 @@ mod backlight;
 mod mpris;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
@@ -244,7 +245,51 @@ impl Notifier {
     }
 }
 
-/// Owns the workers. Dropping it stops them.
+/// What one worker reports through. Workers are not waited for when they are
+/// stopped, so nothing gets through once `stop` is set.
+#[derive(Clone)]
+struct Reporter {
+    shared: Shared,
+    notifier: Notifier,
+    stop: Arc<AtomicBool>,
+}
+
+impl Reporter {
+    fn new(shared: Shared, notifier: Notifier) -> Self {
+        Self { shared, notifier, stop: Arc::default() }
+    }
+
+    /// Workers check this after every call that may block.
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    fn notify(&self, event: Event) {
+        if !self.stopped() {
+            self.notifier.send(event);
+        }
+    }
+
+    /// Replaces one part of the snapshot and reports `event` if it changed.
+    fn update<T: PartialEq>(&self, event: Event, value: T, part: impl FnOnce(&mut Snapshot) -> &mut T) {
+        let mut snapshot = lock(&self.shared);
+        let current = part(&mut snapshot);
+        if self.stopped() || *current == value {
+            return;
+        }
+        *current = value;
+        drop(snapshot);
+        self.notify(event);
+    }
+}
+
+/// Owns the workers. Dropping it stops them without waiting: a call to a
+/// stuck sound server or player may take seconds to give up, and the
+/// compositor must not stall meanwhile.
 pub struct MediaService {
     shared: Shared,
     audio: audio::Worker,
@@ -261,9 +306,9 @@ impl MediaService {
         let (events, receiver) = mpsc::channel();
         let notifier = Notifier { events, wake: Arc::new(wake) };
         let shared: Shared = Arc::default();
-        let audio = audio::Worker::start(shared.clone(), notifier.clone());
-        let mpris = mpris::Worker::start(shared.clone(), notifier.clone(), bus_address);
-        let backlight = backlight::Worker::start(shared.clone(), notifier);
+        let audio = audio::Worker::start(Reporter::new(shared.clone(), notifier.clone()));
+        let mpris = mpris::Worker::start(Reporter::new(shared.clone(), notifier.clone()), bus_address);
+        let backlight = backlight::Worker::start(Reporter::new(shared.clone(), notifier));
         (Self { shared, audio, mpris, backlight }, receiver)
     }
 
@@ -304,6 +349,21 @@ mod tests {
         // Set elsewhere above the cap: up stays, down comes back in steps.
         assert_eq!(changed(160, Change::Step(5), 150), 160);
         assert_eq!(changed(160, Change::Step(-5), 150), 150);
+    }
+
+    #[test]
+    fn a_stopped_worker_reports_nothing() {
+        let (events, receiver) = mpsc::channel();
+        let shared = Shared::default();
+        let reporter = Reporter::new(shared.clone(), Notifier { events, wake: Arc::new(|| {}) });
+        let backlight = |percent| Some(Backlight { device: "panel".into(), percent });
+        reporter.update(Event::Backlight, backlight(40), |snapshot| &mut snapshot.backlight);
+        assert_eq!(receiver.try_recv(), Ok(Event::Backlight));
+        reporter.stop();
+        reporter.update(Event::Backlight, backlight(60), |snapshot| &mut snapshot.backlight);
+        reporter.notify(Event::Backlight);
+        assert_eq!(lock(&shared).backlight, backlight(40));
+        assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 
     #[test]

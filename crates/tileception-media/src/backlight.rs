@@ -3,31 +3,35 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
-use crate::{Backlight, Change, Event, Notifier, Percent, Shared, changed, lock};
+use crate::{Backlight, Change, Event, Percent, Reporter, changed};
 
 const ROOT: &str = "/sys/class/backlight";
 /// Changes made elsewhere (a firmware hotkey, `brightnessctl`) show up within this.
 const POLL: Duration = Duration::from_secs(2);
+/// How long logind may take to answer.
+const TIMEOUT: Duration = Duration::from_secs(2);
 /// Never go fully dark: some panels switch off at 0.
 const MIN: Percent = 1;
 
 pub struct Worker {
     requests: mpsc::Sender<Option<Change>>,
-    thread: Option<JoinHandle<()>>,
+    reporter: Reporter,
 }
 
 impl Worker {
-    pub fn start(shared: Shared, notifier: Notifier) -> Self {
+    pub fn start(reporter: Reporter) -> Self {
         let (requests, incoming) = mpsc::channel();
-        let thread = thread::Builder::new()
+        let worker = reporter.clone();
+        let started = thread::Builder::new()
             .name("tileception-backlight".into())
-            .spawn(move || run(Path::new(ROOT), &shared, &notifier, &incoming))
-            .map_err(|error| tracing::error!("could not start the backlight worker: {error}"))
-            .ok();
-        Self { requests, thread }
+            .spawn(move || run(Path::new(ROOT), &worker, &incoming));
+        if let Err(error) = started {
+            tracing::error!("could not start the backlight worker: {error}");
+        }
+        Self { requests, reporter }
     }
 
     pub fn send(&self, change: Change) {
@@ -37,10 +41,8 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.reporter.stop();
         let _ = self.requests.send(None);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
@@ -79,22 +81,17 @@ fn level(device: &Path) -> Option<(Percent, u32, u32)> {
     Some((percent as Percent, max, now))
 }
 
-fn run(root: &Path, shared: &Shared, notifier: &Notifier, incoming: &mpsc::Receiver<Option<Change>>) {
+fn run(root: &Path, reporter: &Reporter, incoming: &mpsc::Receiver<Option<Change>>) {
     let device = pick_device(root);
     match &device {
         Some(device) => tracing::info!("backlight: {}", device.display()),
         None => tracing::info!("no adjustable backlight"),
     }
     let mut logind = None;
-    loop {
+    while !reporter.stopped() {
         if let Some(device) = &device {
             let current = level(device).map(|(percent, ..)| Backlight { device: name(device), percent });
-            let mut snapshot = lock(shared);
-            if snapshot.backlight != current {
-                snapshot.backlight = current;
-                drop(snapshot);
-                notifier.send(Event::Backlight);
-            }
+            reporter.update(Event::Backlight, current, |snapshot| &mut snapshot.backlight);
         }
         let change = match incoming.recv_timeout(POLL) {
             Ok(Some(change)) => change,
@@ -103,12 +100,12 @@ fn run(root: &Path, shared: &Shared, notifier: &Notifier, incoming: &mpsc::Recei
         };
         let Some(device) = &device else {
             // Nothing changes, but the compositor still hears back.
-            notifier.send(Event::Backlight);
+            reporter.notify(Event::Backlight);
             continue;
         };
         let Some((current, max, raw)) = level(device) else { continue };
         let value = next_level(current, raw, max, change);
-        if let Err(error) = set(&mut logind, device, value) {
+        if let Err(error) = set(&mut logind, reporter, device, value) {
             tracing::warn!("could not set the brightness: {error}");
         }
     }
@@ -127,10 +124,15 @@ fn next_level(current: Percent, raw: u32, max: u32, change: Change) -> u32 {
     }
 }
 
-fn set(logind: &mut Option<zbus::blocking::Connection>, device: &Path, value: u32) -> Result<(), String> {
+fn set(
+    logind: &mut Option<zbus::blocking::Connection>,
+    reporter: &Reporter,
+    device: &Path,
+    value: u32,
+) -> Result<(), String> {
     let via_logind = (|| {
         if logind.is_none() {
-            *logind = Some(zbus::blocking::Connection::system()?);
+            *logind = Some(zbus::blocking::connection::Builder::system()?.method_timeout(TIMEOUT).build()?);
         }
         let Some(connection) = logind.as_ref() else { return Ok(()) };
         connection.call_method(
@@ -144,6 +146,8 @@ fn set(logind: &mut Option<zbus::blocking::Connection>, device: &Path, value: u3
     })();
     match via_logind {
         Ok(()) => Ok(()),
+        // A newer worker may have set another level meanwhile.
+        Err(_) if reporter.stopped() => Ok(()),
         Err(error) => {
             *logind = None;
             // Writable directly when a udev rule allows it.

@@ -5,8 +5,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -35,12 +36,17 @@ enum Msg {
     Stop,
 }
 
-/// Owns the agent's worker thread; dropping it stops the agent.
+/// The agent program while it runs, for the session to kill and the worker to
+/// reap. Lock it only briefly: dropping the session takes it on the main thread.
+type Running = Arc<Mutex<Option<Child>>>;
+
+/// How often to look whether an agent that closed its output has exited.
+const EXIT_POLL: Duration = Duration::from_millis(20);
+
+/// Talks to the agent through a worker thread; dropping it stops the agent.
 pub struct Session {
     messages: mpsc::Sender<Msg>,
-    thread: Option<JoinHandle<()>>,
-    /// Still downloading or installing: the worker cannot hear Stop yet.
-    installing: Arc<AtomicBool>,
+    child: Running,
     /// Cleared on drop, so a stopping worker reports nothing more.
     alive: Arc<AtomicBool>,
 }
@@ -86,7 +92,7 @@ impl Session {
     ) -> Session {
         let (messages, incoming) = mpsc::channel();
         let sender = messages.clone();
-        let installing = Arc::new(AtomicBool::new(true));
+        let child = Running::default();
         let alive = Arc::new(AtomicBool::new(true));
         let emit: Emit = {
             let alive = alive.clone();
@@ -96,20 +102,20 @@ impl Session {
                 }
             })
         };
-        let installed = installing.clone();
-        let thread = thread::Builder::new()
-            .name("tileception-acp".into())
-            .spawn(move || {
-                let mut worker = Worker::new(name, source, cwd, context, env, emit.clone(), installed);
-                worker.servers = servers;
-                if let Err(error) = worker.run(&sender, &incoming) {
-                    emit(Event::Status(Status::Failed(error)));
-                }
-                worker.stop();
-            })
-            .map_err(|error| tracing::error!("could not start the agent thread: {error}"))
-            .ok();
-        Session { messages, thread, installing, alive }
+        let (running, working) = (child.clone(), alive.clone());
+        let started = thread::Builder::new().name("tileception-acp".into()).spawn(move || {
+            let mut worker = Worker::new(name, source, cwd, context, env, emit.clone(), working);
+            worker.child = running;
+            worker.servers = servers;
+            if let Err(error) = worker.run(&sender, &incoming) {
+                emit(Event::Status(Status::Failed(error)));
+            }
+            worker.stop();
+        });
+        if let Err(error) = started {
+            tracing::error!("could not start the agent thread: {error}");
+        }
+        Session { messages, child, alive }
     }
 
     pub fn send(&self, request: Request) {
@@ -118,18 +124,21 @@ impl Session {
 }
 
 impl Drop for Session {
+    /// Kills the agent without waiting for the worker: it may be downloading
+    /// for minutes or writing to an agent that no longer reads, and the
+    /// compositor must not stall meanwhile. The kill also ends such a write;
+    /// the worker then reaps the agent.
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
         let _ = self.messages.send(Msg::Stop);
-        // A download can take minutes: rather than wait for it, leave the
-        // worker to see Stop once it is done (it then stops the agent).
-        if self.installing.load(Ordering::Acquire) {
-            return;
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(child) = lock(&self.child).as_mut() {
+            let _ = child.kill();
         }
     }
+}
+
+fn lock(child: &Mutex<Option<Child>>) -> std::sync::MutexGuard<'_, Option<Child>> {
+    child.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What a response we wait for belongs to.
@@ -154,7 +163,9 @@ struct Worker {
     cwd: PathBuf,
     context: Option<String>,
     emit: Emit,
-    child: Option<Child>,
+    child: Running,
+    /// Cleared once the session is dropped.
+    alive: Arc<AtomicBool>,
     stdin: Option<ChildStdin>,
     program: Option<install::Program>,
     /// Counts restarts, so a stopped program's last words are not mistaken
@@ -190,8 +201,6 @@ struct Worker {
     message_id: Option<String>,
     /// The last lines the agent wrote to stderr, for errors.
     stderr: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    /// Set while the program is downloaded or installed.
-    installing: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -202,19 +211,19 @@ impl Worker {
         context: String,
         session_env: Env,
         emit: Emit,
-        installing: Arc<AtomicBool>,
+        alive: Arc<AtomicBool>,
     ) -> Self {
         Self {
             session_env,
             servers: Vec::new(),
-            installing,
             name,
             source: Some(source),
             cwd,
             context: Some(context.clone()).filter(|context| !context.is_empty()),
             context_text: Some(context).filter(|context| !context.is_empty()),
             emit,
-            child: None,
+            child: Running::default(),
+            alive,
             stdin: None,
             program: None,
             generation: 0,
@@ -237,6 +246,11 @@ impl Worker {
         }
     }
 
+    /// The session was dropped: no agent may start or keep running.
+    fn dropped(&self) -> bool {
+        !self.alive.load(Ordering::Acquire)
+    }
+
     fn status(&self, status: Status) {
         (self.emit)(Event::Status(status));
     }
@@ -251,13 +265,20 @@ impl Worker {
             Some(Source::Program(program)) => program,
             None => return Err("the agent was already started".into()),
         };
-        self.installing.store(false, Ordering::Release);
+        if self.dropped() {
+            return Ok(());
+        }
         self.sender = Some(sender.clone());
         self.spawn(&program)?;
         self.program = Some(program);
         self.initialize()?;
         loop {
-            match incoming.recv() {
+            let msg = incoming.recv();
+            // Stop may be queued behind a lot of the agent's output.
+            if self.dropped() {
+                return Ok(());
+            }
+            match msg {
                 Ok(Msg::Stop) | Err(_) => return Ok(()),
                 Ok(Msg::Closed(generation)) if generation == self.generation => return Err(self.exit_reason()),
                 Ok(Msg::Line(generation, message)) if generation == self.generation => self.message(message)?,
@@ -315,6 +336,10 @@ impl Worker {
         crate::with_env(&mut command, &program.env);
         crate::with_env(&mut command, &self.session_env);
         crate::with_env(&mut command, &self.login_env);
+        // Finding the PATH may have taken a while.
+        if self.dropped() {
+            return Err("the session ended".into());
+        }
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -324,7 +349,12 @@ impl Worker {
         let stdout = child.stdout.take().ok_or("no agent output")?;
         let stderr = child.stderr.take().ok_or("no agent errors")?;
         self.stdin = child.stdin.take();
-        self.child = Some(child);
+        *lock(&self.child) = Some(child);
+        // Dropped while the agent started: there was nothing to kill yet.
+        if self.dropped() {
+            self.stop();
+            return Err("the session ended".into());
+        }
 
         let lines = self.sender.clone().ok_or("the agent has no way to answer")?;
         let generation = self.generation;
@@ -366,8 +396,22 @@ impl Worker {
         Ok(())
     }
 
+    /// Waits for the agent to exit. It may have closed its output and still
+    /// run on, so the child stays where a dropped session can kill it.
+    fn exit_code(&self) -> Option<i32> {
+        while !self.dropped() {
+            match lock(&self.child).as_mut()?.try_wait() {
+                Ok(Some(status)) => return status.code(),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            thread::sleep(EXIT_POLL);
+        }
+        None
+    }
+
     fn exit_reason(&mut self) -> String {
-        let code = self.child.as_mut().and_then(|child| child.wait().ok()).and_then(|status| status.code());
+        let code = self.exit_code();
         let log = self.stderr.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let last = log.iter().rev().find(|line| !line.trim().is_empty()).cloned().unwrap_or_default();
         match code {
@@ -379,7 +423,9 @@ impl Worker {
 
     fn stop(&mut self) {
         self.stdin = None;
-        if let Some(mut child) = self.child.take() {
+        // Taken out first, so the lock is not held while waiting.
+        let child = lock(&self.child).take();
+        if let Some(mut child) = child {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -1358,7 +1404,7 @@ mod tests {
             String::new(),
             Env::default(),
             emit,
-            Default::default(),
+            Arc::new(AtomicBool::new(true)),
         );
         worker.queued = Some(("Why is Wi-Fi off?".into(), Vec::new()));
         worker.user(Request::Cancel).expect("cancel without a session");

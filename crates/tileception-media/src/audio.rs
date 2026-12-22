@@ -8,13 +8,14 @@ use std::ffi::{CStr, CString};
 use std::io::BufReader;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use pulseaudio::protocol::{self, ChannelVolume, Command, CommandReply, Prop, Props, Volume};
 
-use crate::{Audio, Change, Choice, Device, Event, Notifier, Percent, Shared, Stream, Target, changed, lock};
+use crate::{Audio, Change, Choice, Device, Event, Percent, Reporter, Stream, Target, changed};
 
 /// 100%, `PA_VOLUME_NORM`.
 const NORM: u64 = 0x10000;
@@ -22,6 +23,9 @@ const NORM: u64 = 0x10000;
 /// `NATIVE_COOKIE_LENGTH`: pipewire-pulse refuses a cookie of any other
 /// length, an empty one included.
 const COOKIE_LENGTH: usize = 256;
+
+/// How long the sound server may take to answer.
+const TIMEOUT: Duration = Duration::from_secs(5);
 
 enum Msg {
     Request(Target, Change, Percent),
@@ -36,19 +40,26 @@ enum Msg {
 
 pub struct Worker {
     messages: mpsc::Sender<Msg>,
-    thread: Option<JoinHandle<()>>,
+    reporter: Reporter,
 }
 
 impl Worker {
-    pub fn start(shared: Shared, notifier: Notifier) -> Self {
+    pub fn start(reporter: Reporter) -> Self {
+        Self::with_socket(reporter, pulseaudio::socket_path_from_env)
+    }
+
+    /// Connects to the socket that `path` finds, asked anew at each attempt.
+    fn with_socket(reporter: Reporter, path: impl Fn() -> Option<PathBuf> + Send + 'static) -> Self {
         let (messages, incoming) = mpsc::channel();
         let sender = messages.clone();
-        let thread = thread::Builder::new()
+        let worker = reporter.clone();
+        let started = thread::Builder::new()
             .name("tileception-audio".into())
-            .spawn(move || run(&shared, &notifier, &sender, &incoming))
-            .map_err(|error| tracing::error!("could not start the audio worker: {error}"))
-            .ok();
-        Self { messages, thread }
+            .spawn(move || run(&worker, &path, &sender, &incoming));
+        if let Err(error) = started {
+            tracing::error!("could not start the audio worker: {error}");
+        }
+        Self { messages, reporter }
     }
 
     pub fn send(&self, target: Target, change: Change, max: Percent) {
@@ -62,42 +73,39 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.reporter.stop();
         let _ = self.messages.send(Msg::Stop);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
-fn run(shared: &Shared, notifier: &Notifier, sender: &mpsc::Sender<Msg>, incoming: &mpsc::Receiver<Msg>) {
+fn run(
+    reporter: &Reporter,
+    path: &dyn Fn() -> Option<PathBuf>,
+    sender: &mpsc::Sender<Msg>,
+    incoming: &mpsc::Receiver<Msg>,
+) {
     let mut backoff = Duration::from_secs(1);
     let mut reported = false;
     loop {
-        match Session::open(sender.clone()) {
+        match Session::open(path, sender.clone()) {
             Ok(mut session) => {
                 backoff = Duration::from_secs(1);
                 reported = false;
-                let stopped = session.serve(shared, notifier, incoming);
+                let stopped = session.serve(reporter, incoming) || reporter.stopped();
                 session.close();
                 if stopped {
                     return;
                 }
                 tracing::info!("lost the sound server; reconnecting");
             }
+            Err(_) if reporter.stopped() => return,
             Err(error) if !reported => {
                 tracing::warn!("no sound server: {error}");
                 reported = true;
             }
             Err(_) => {}
         }
-        {
-            let mut snapshot = lock(shared);
-            if snapshot.audio != Audio::default() {
-                snapshot.audio = Audio::default();
-                drop(snapshot);
-                notifier.send(Event::Audio);
-            }
-        }
+        reporter.update(Event::Audio, Audio::default(), |snapshot| &mut snapshot.audio);
         // Wait before trying again, but stop at once if asked.
         let until = Instant::now() + backoff;
         loop {
@@ -126,12 +134,12 @@ struct Connection {
 }
 
 impl Connection {
-    fn open(name: &CStr, timeout: Option<Duration>) -> Result<Self, String> {
-        let path = pulseaudio::socket_path_from_env().ok_or("no PulseAudio socket")?;
+    fn open(path: Option<PathBuf>, name: &CStr, timeout: Duration) -> Result<Self, String> {
+        let path = path.ok_or("no PulseAudio socket")?;
         let stream = UnixStream::connect(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         stream
-            .set_read_timeout(timeout)
-            .and_then(|_| stream.set_write_timeout(timeout))
+            .set_read_timeout(Some(timeout))
+            .and_then(|_| stream.set_write_timeout(Some(timeout)))
             .map_err(|error| error.to_string())?;
         let cookie = cookie(pulseaudio::cookie_path_from_env().and_then(|path| std::fs::read(path).ok()));
         let mut connection = Self { socket: BufReader::new(stream), version: protocol::MAX_VERSION, seq: 0 };
@@ -168,7 +176,8 @@ impl Connection {
 /// Mutes just the named capture stream at the sound server, before its client
 /// receives audio. The caller supplies a unique name for its own stream.
 pub fn mute_capture_stream(name: &str, muted: bool) -> Result<(), String> {
-    let mut connection = Connection::open(c"Tileception recording", Some(Duration::from_secs(1)))?;
+    let mut connection =
+        Connection::open(pulseaudio::socket_path_from_env(), c"Tileception recording", Duration::from_secs(1))?;
     let streams: protocol::SourceOutputInfoList = connection.request(Command::GetSourceOutputInfoList)?;
     let stream = streams
         .iter()
@@ -199,15 +208,17 @@ struct Session {
 }
 
 impl Session {
-    fn open(sender: mpsc::Sender<Msg>) -> Result<Self, String> {
-        // A stuck sound server must not stall this worker (and whoever stops it).
-        let requests = Connection::open(c"Tileception", Some(Duration::from_secs(5)))?;
-        let mut listener = Connection::open(c"Tileception events", None)?;
+    fn open(path: &dyn Fn() -> Option<PathBuf>, sender: mpsc::Sender<Msg>) -> Result<Self, String> {
+        // A stuck sound server must not keep this worker from hearing Stop.
+        let requests = Connection::open(path(), c"Tileception", TIMEOUT)?;
+        let mut listener = Connection::open(path(), c"Tileception events", TIMEOUT)?;
         let mask = protocol::SubscriptionMask::SINK
             | protocol::SubscriptionMask::SOURCE
             | protocol::SubscriptionMask::SINK_INPUT
             | protocol::SubscriptionMask::SERVER;
         listener.ack(Command::Subscribe(mask))?;
+        // Events come whenever something changes; `close` ends the wait.
+        listener.socket.get_ref().set_read_timeout(None).map_err(|error| error.to_string())?;
         let events = listener.socket.get_ref().try_clone().map_err(|error| error.to_string())?;
         let version = listener.version;
         thread::Builder::new()
@@ -238,8 +249,8 @@ impl Session {
     }
 
     /// Handles messages until the connection fails (false) or a stop (true).
-    fn serve(&mut self, shared: &Shared, notifier: &Notifier, incoming: &mpsc::Receiver<Msg>) -> bool {
-        if self.refresh(shared, notifier).is_err() {
+    fn serve(&mut self, reporter: &Reporter, incoming: &mpsc::Receiver<Msg>) -> bool {
+        if self.refresh(reporter).is_err() {
             return false;
         }
         loop {
@@ -247,6 +258,9 @@ impl Session {
             let mut dirty = false;
             // Take everything queued, so a burst of events reads the state once.
             for msg in std::iter::once(first).chain(std::iter::from_fn(|| incoming.try_recv().ok())) {
+                if reporter.stopped() {
+                    return true;
+                }
                 match msg {
                     Msg::Stop => return true,
                     Msg::Lost => return false,
@@ -257,25 +271,28 @@ impl Session {
                         }
                         // Read the result back before the next one, so steps
                         // and toggles in a burst build on each other.
-                        if self.refresh(shared, notifier).is_err() {
+                        if self.refresh(reporter).is_err() {
                             return false;
                         }
                     }
                     Msg::Choose(output, name) => {
-                        if let Err(error) = self.choose(output, &name) {
+                        if let Err(error) = self.choose(reporter, output, &name) {
                             tracing::warn!("could not switch to {name}: {error}");
                         }
                         dirty = true;
                     }
                 }
             }
-            if dirty && self.refresh(shared, notifier).is_err() {
+            if reporter.stopped() {
+                return true;
+            }
+            if dirty && self.refresh(reporter).is_err() {
                 return false;
             }
         }
     }
 
-    fn refresh(&mut self, shared: &Shared, notifier: &Notifier) -> Result<(), String> {
+    fn refresh(&mut self, reporter: &Reporter) -> Result<(), String> {
         let server: protocol::ServerInfo = self.requests.request(Command::GetServerInfo)?;
         let sinks: protocol::SinkInfoList = self.requests.request(Command::GetSinkInfoList)?;
         let sources: protocol::SourceInfoList = self.requests.request(Command::GetSourceInfoList)?;
@@ -318,12 +335,7 @@ impl Session {
         }
         self.known = known;
 
-        let mut snapshot = lock(shared);
-        if snapshot.audio != audio {
-            snapshot.audio = audio;
-            drop(snapshot);
-            notifier.send(Event::Audio);
-        }
+        reporter.update(Event::Audio, audio, |snapshot| &mut snapshot.audio);
         Ok(())
     }
 
@@ -356,12 +368,15 @@ impl Session {
 
     /// Switches the default device and brings the streams along, as most
     /// desktops do, so the change is heard at once.
-    fn choose(&mut self, output: bool, name: &str) -> Result<(), String> {
+    fn choose(&mut self, reporter: &Reporter, output: bool, name: &str) -> Result<(), String> {
         let name = CString::new(name).map_err(|error| error.to_string())?;
         if output {
             self.requests.ack(Command::SetDefaultSink(name.clone()))?;
             let streams: protocol::SinkInputInfoList = self.requests.request(Command::GetSinkInputInfoList)?;
             for stream in streams {
+                if reporter.stopped() {
+                    break;
+                }
                 if let Err(error) = self.requests.ack(Command::MoveSinkInput(mover(stream.index, &name))) {
                     tracing::debug!("stream {} stays: {error}", stream.index);
                 }
@@ -370,6 +385,9 @@ impl Session {
             self.requests.ack(Command::SetDefaultSource(name.clone()))?;
             let streams: protocol::SourceOutputInfoList = self.requests.request(Command::GetSourceOutputInfoList)?;
             for stream in streams {
+                if reporter.stopped() {
+                    break;
+                }
                 if let Err(error) = self.requests.ack(Command::MoveSourceOutput(mover(stream.index, &name))) {
                     tracing::debug!("recording {} stays: {error}", stream.index);
                 }
@@ -443,7 +461,39 @@ fn scaled(volume: &ChannelVolume, target: Percent) -> ChannelVolume {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+
     use super::*;
+    use crate::{Notifier, Shared, lock};
+
+    #[test]
+    fn dropping_does_not_wait_for_a_stuck_sound_server() {
+        let path = std::env::temp_dir().join(format!("tileception-pulse-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let server = UnixListener::bind(&path).expect("listen");
+        let (events, receiver) = mpsc::channel();
+        let shared = Shared::default();
+        let known = Audio { connected: true, ..Audio::default() };
+        lock(&shared).audio = known.clone();
+        let reporter = Reporter::new(shared.clone(), Notifier { events, wake: Arc::new(|| {}) });
+        let found = path.clone();
+        let worker = Worker::with_socket(reporter, move || Some(found.clone()));
+        // It connects, and waits for an answer that never comes.
+        let (connection, _) = server.accept().expect("the worker connects");
+        std::thread::sleep(Duration::from_millis(100));
+
+        let start = Instant::now();
+        drop(worker);
+        let took = start.elapsed();
+        assert!(took < Duration::from_millis(200), "dropping the worker took {took:?}");
+        // The connection fails: a running worker would report the audio gone
+        // and try again. This one ends, which closes the event channel.
+        drop(connection);
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
+        assert_eq!(lock(&shared).audio, known);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn a_missing_or_malformed_cookie_becomes_zeros_of_the_length_pipewire_accepts() {
