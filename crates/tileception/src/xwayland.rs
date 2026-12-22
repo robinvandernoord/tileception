@@ -2,14 +2,20 @@
 //! Wayland client of Tileception. Their windows are arranged like any other.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
     os::unix::io::OwnedFd,
-    process::Stdio,
+    process::{Command, Stdio},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
 use smithay::{
     delegate_xwayland_shell,
+    reexports::calloop::{
+        LoopHandle, RegistrationToken, channel,
+        timer::{TimeoutAction, Timer},
+    },
     utils::{Logical, Point, Rectangle},
     wayland::{
         selection::{
@@ -81,6 +87,68 @@ impl OverlayMoves {
     }
 }
 
+/// How long autostart waits for the export of DISPLAY.
+const EXPORT_WAIT: Duration = Duration::from_secs(5);
+
+/// Runs `command`, the export of DISPLAY, on a thread of its own, which also
+/// reaps it. Calls `done` on the event loop once: when the command ends, or
+/// after `limit` if it has not by then. Never calls it when this fails.
+fn export_off_loop<State: 'static>(
+    loop_handle: &LoopHandle<'static, State>,
+    mut command: Command,
+    limit: Duration,
+    done: fn(&mut State),
+) -> Result<(), Box<dyn std::error::Error>> {
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let (sender, receiver) = channel::channel::<()>();
+    let timer = Rc::new(Cell::new(None::<RegistrationToken>));
+    let ended = loop_handle
+        .insert_source(receiver, {
+            let (loop_handle, timer) = (loop_handle.clone(), timer.clone());
+            // A message and a closed channel both mean the thread is done;
+            // whichever comes first takes the timer.
+            move |_, (), state| {
+                if let Some(timer) = timer.take() {
+                    loop_handle.remove(timer);
+                    done(state);
+                }
+            }
+        })
+        .map_err(|err| err.error)?;
+    let limited = loop_handle.insert_source(Timer::from_duration(limit), {
+        let (loop_handle, timer) = (loop_handle.clone(), timer.clone());
+        move |_, (), state| {
+            tracing::warn!("exporting DISPLAY to D-Bus takes longer than {limit:?}, starting autostart without it");
+            timer.take();
+            loop_handle.remove(ended);
+            done(state);
+            TimeoutAction::Drop
+        }
+    });
+    let limited = match limited {
+        Ok(limited) => limited,
+        Err(err) => {
+            loop_handle.remove(ended);
+            return Err(err.error.into());
+        }
+    };
+    timer.set(Some(limited));
+    let started = std::thread::Builder::new().name("xwayland-env".into()).spawn(move || {
+        match command.status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => tracing::warn!("could not export DISPLAY to D-Bus ({status})"),
+            Err(err) => tracing::warn!("could not export DISPLAY to D-Bus: {err}"),
+        }
+        let _ = sender.send(());
+    });
+    if let Err(err) = started {
+        loop_handle.remove(ended);
+        loop_handle.remove(limited);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 impl Tileception {
     /// Starts Xwayland; X11 programs can run once it reports ready.
     pub fn start_xwayland(&mut self) {
@@ -109,18 +177,13 @@ impl Tileception {
                         state.xdisplay = Some(display_number);
                         state.plugins_display_ready(display_number);
                         tracing::info!("Xwayland ready on DISPLAY=:{display_number}");
-                        // Only a real session speaks for the user's D-Bus and
-                        // systemd; nested and headless ones would take it over.
-                        if state.session_services {
-                            let _ = std::process::Command::new("dbus-update-activation-environment")
-                                .env("DISPLAY", format!(":{display_number}"))
-                                .args(["--systemd", "DISPLAY"])
-                                .status();
-                        }
+                        state.export_display(display_number);
                     }
-                    Err(err) => tracing::error!("could not start the X11 window manager: {err}"),
+                    Err(err) => {
+                        tracing::error!("could not start the X11 window manager: {err}");
+                        state.start_pending_autostart();
+                    }
                 }
-                state.start_pending_autostart();
             }
             XWaylandEvent::Error => {
                 tracing::warn!("Xwayland failed to start");
@@ -133,8 +196,26 @@ impl Tileception {
         }
     }
 
-    /// Drain once readiness or failure is known, so Wayland apps also start
-    /// when Xwayland is unavailable.
+    /// Tells D-Bus and systemd which X display their programs should use,
+    /// then starts the XDG autostart entries, whose D-Bus services may need
+    /// it. An export that hangs holds them up for `EXPORT_WAIT` at most.
+    fn export_display(&mut self, display_number: u32) {
+        // Only a real session speaks for the user's D-Bus and systemd;
+        // nested and headless ones would take it over.
+        if !self.session_services {
+            self.start_pending_autostart();
+            return;
+        }
+        let mut command = Command::new("dbus-update-activation-environment");
+        command.env("DISPLAY", format!(":{display_number}")).args(["--systemd", "DISPLAY"]);
+        if let Err(err) = export_off_loop(&self.loop_handle, command, EXPORT_WAIT, Self::start_pending_autostart) {
+            tracing::warn!("could not export DISPLAY to D-Bus in the background: {err}");
+            self.start_pending_autostart();
+        }
+    }
+
+    /// Drain once DISPLAY is exported or Xwayland's failure is known, so
+    /// Wayland apps also start when Xwayland is unavailable.
     fn start_pending_autostart(&mut self) {
         for entry in std::mem::take(&mut self.pending_autostart) {
             tracing::info!(file = %entry.file.display(), "starting XDG autostart entry");
@@ -557,12 +638,59 @@ impl XwmHandler for Tileception {
 
 #[cfg(test)]
 mod tests {
+    use smithay::reexports::calloop::EventLoop;
+
     use super::*;
 
     const MENU: u32 = 0x40_0100;
 
     fn place(left: i32, top: i32) -> Point<i32, Logical> {
         (left, top).into()
+    }
+
+    /// How often `done` was called, and when first, for an export that runs
+    /// `script` with `limit`, after watching the loop for `watch`.
+    fn export(script: &str, limit: Duration, watch: Duration) -> (usize, Option<Duration>) {
+        struct Seen {
+            started: Instant,
+            calls: usize,
+            first: Option<Duration>,
+        }
+        let mut event_loop = EventLoop::<Seen>::try_new().expect("an event loop");
+        let mut seen = Seen { started: Instant::now(), calls: 0, first: None };
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        export_off_loop(&event_loop.handle(), command, limit, |seen: &mut Seen| {
+            seen.calls += 1;
+            seen.first.get_or_insert(seen.started.elapsed());
+        })
+        .expect("start the export");
+        assert!(seen.started.elapsed() < Duration::from_millis(500), "starting the export waited for it");
+        while seen.started.elapsed() < watch {
+            event_loop.dispatch(Duration::from_millis(20), &mut seen).expect("dispatch");
+        }
+        (seen.calls, seen.first)
+    }
+
+    #[test]
+    fn autostart_follows_the_export_once() {
+        let limit = Duration::from_millis(1500);
+        for script in ["sleep 0.2", "sleep 0.2; exit 1"] {
+            let (calls, first) = export(script, limit, Duration::from_secs(2));
+            assert_eq!(calls, 1, "{script}");
+            let first = first.expect("autostart ran");
+            assert!(first >= Duration::from_millis(200) && first < limit, "{script}: {first:?}");
+        }
+    }
+
+    #[test]
+    fn a_hung_export_holds_autostart_up_to_the_limit() {
+        let limit = Duration::from_millis(200);
+        // It ends after the limit, which must not start autostart again.
+        let (calls, first) = export("sleep 0.8", limit, Duration::from_millis(1300));
+        assert_eq!(calls, 1);
+        let first = first.expect("autostart ran");
+        assert!(first >= limit && first < Duration::from_millis(800), "{first:?}");
     }
 
     #[test]
