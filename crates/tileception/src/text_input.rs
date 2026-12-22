@@ -485,8 +485,8 @@ pub struct TextInput {
     /// The text is drawn masked, as a password is until it is revealed:
     /// copying and cutting are off meanwhile.
     pub hidden: bool,
-    /// The text is a secret, also while it is revealed: `click` then leaves
-    /// no copy of it in the text renderer.
+    /// Marks the text as secret even while visible. For a secret, `click`
+    /// skips the text renderer's hit-test cache.
     pub secret: bool,
     multiline: bool,
     code: bool,

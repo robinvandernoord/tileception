@@ -737,8 +737,8 @@ impl Doctor {
         }
     }
 
-    /// Leaves the prompt for a login's secret, without a copy of what was
-    /// typed: the field would show it as a message.
+    /// Closes the login prompt and clears the typed secret so it cannot appear
+    /// in the message field.
     fn end_secret(&mut self) {
         if self.secret.take().is_none() {
             return;
@@ -3652,7 +3652,7 @@ impl Tileception {
                     _ => None,
                 };
                 self.doctor.show(View::Conversation);
-                // A key typed for a login is not a draft to come back to.
+                // Clear the login key before saving the message draft.
                 self.doctor.end_secret();
                 if self.doctor.path_entry.is_none() {
                     let draft = std::mem::take(&mut self.doctor.input);
@@ -5954,14 +5954,14 @@ mod tests {
         let mut doctor = prompt();
         doctor.end_secret();
         assert!(doctor.secret.is_none() && doctor.input.text.is_empty());
-        // Behind the picker, the key waits where a message would, and the search stays.
+        // Clear the key from the stashed message draft and keep the picker search.
         let mut doctor = prompt();
         doctor.show(View::Picker);
         doctor.input.insert("claude");
         doctor.discard_session();
         assert!(doctor.secret.is_none() && doctor.stashed.text.is_empty());
         assert_eq!(doctor.input.text, "claude");
-        // Without a prompt, a message stays.
+        // Keep the message draft if no login prompt is active.
         let mut doctor = prompt();
         doctor.secret = None;
         doctor.end_secret();

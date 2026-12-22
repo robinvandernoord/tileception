@@ -18,10 +18,11 @@ use crate::{generations::TwoGen, markdown::Span, theme::Colour};
 const CACHE_LIMIT: usize = 512;
 /// Maximum cached text measurements per generation (lightweight, so much larger than `CACHE_LIMIT`).
 const SIZES_LIMIT: usize = 8192;
-/// Maximum shaped lines kept for [`Text::field_hit`] per generation: the pointer is in one field at a time.
+/// Maximum number of shaped lines [`Text::field_hit`] caches per generation.
+/// The pointer can be over only one field at a time.
 const HITS_LIMIT: usize = 16;
-/// Longest line in bytes that [`Text::field_hit`] keeps: a shaped line takes far more memory than its text,
-/// and a line of a config file can be very long.
+/// Maximum line length in bytes for caching in [`Text::field_hit`].
+/// Shaped lines take much more memory than raw text, and config files can contain very long lines.
 const HIT_TEXT_LIMIT: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -273,15 +274,15 @@ impl PartialEq<RowsKey<String>> for RowsKey<&str> {
     }
 }
 
-/// What [`Text::field_hit`] shapes: stored owned, looked up borrowed, as
-/// [`Key`]. The field's width and caret only scroll the line, so they are
-/// not part of it.
+/// Cache key for [`Text::field_hit`]. Like [`Key`], it owns the strings in
+/// the cache and borrows them for lookups. Field width and caret position
+/// affect only scrolling, so the key omits both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct HitKey<Str> {
     text: Str,
     font: Str,
-    /// The bits of the exact size: rounding it, as [`Key`] does, would move the
-    /// middle of a glyph, and so the caret.
+    /// Bit representation of the exact font size. Rounding as [`Key`] does
+    /// would shift glyph midpoints and change caret placement.
     size: u32,
     /// The bits of [`Text::scale`].
     scale: u32,
@@ -301,11 +302,10 @@ impl PartialEq<HitKey<String>> for HitKey<&str> {
     }
 }
 
-/// A field's line as [`Text::field`] lays it out, for finding the character
-/// under the pointer.
+/// Line shaped to match [`Text::field`] for finding the character under the pointer.
 struct HitLine {
     buffer: Buffer,
-    /// In physical pixels.
+    /// Font size in physical pixels.
     size: f32,
     scale: f32,
 }
@@ -323,8 +323,9 @@ impl HitLine {
         HitLine { buffer, size, scale }
     }
 
-    /// The byte offset at `x_pos` in a field `width` wide, scrolled to show
-    /// the caret at `cursor`; `None` where there is no text.
+    /// Returns the byte offset at `x_pos` within a field of the given `width`.
+    /// Accounts for scrolling to show the caret at `cursor`.
+    /// Returns `None` where there is no text.
     fn hit(&self, width: f32, cursor: usize, x_pos: f32) -> Option<usize> {
         let (width, x_pos) = (width * self.scale, x_pos * self.scale);
         let cursor_x =
@@ -341,7 +342,7 @@ pub struct Text {
     rich: TwoGen<OwnedRichKey, RichImage>,
     /// Wrapped rows of multi-line fields, see [`Text::rows`].
     rows: TwoGen<RowsKey<String>, Vec<Range<usize>>>,
-    /// Shaped lines of single-line fields, see [`Text::field_hit`].
+    /// Cache of shaped lines for single-line fields. See [`Text::field_hit`].
     hits: TwoGen<HitKey<String>, Arc<HitLine>>,
     /// Sizes measured without drawing, see [`Text::styled_size`].
     sizes: TwoGen<Key<String>, (f64, f64)>,
@@ -919,10 +920,10 @@ impl Text {
         rows
     }
 
-    /// The byte offset in `text` at `x_pos` from the left of a field drawn
-    /// by [`Text::field`]. The shaped line is kept, as a drag asks for every
-    /// motion of the pointer, unless it is longer than [`HIT_TEXT_LIMIT`].
-    /// For a secret in plain text, use [`Text::field_hit_once`].
+    /// Returns the byte offset in `text` at `x_pos` from the left edge of a
+    /// field drawn by [`Text::field`]. Caches shaped lines up to [`HIT_TEXT_LIMIT`]
+    /// for reuse on each pointer move during a drag.
+    /// Use [`Text::field_hit_once`] for secrets shown in plain text.
     pub fn field_hit(&mut self, text: &str, font: &str, size: f32, width: f32, cursor: usize, x_pos: f32) -> usize {
         if text.len() > HIT_TEXT_LIMIT {
             return self.field_hit_once(text, font, size, width, cursor, x_pos);
@@ -939,8 +940,8 @@ impl Text {
         line.hit(width, cursor, x_pos).unwrap_or(text.len())
     }
 
-    /// As [`Text::field_hit`], without keeping the text or its shaped line:
-    /// for a secret that is shown, such as a revealed password.
+    /// Returns the same offset as [`Text::field_hit`] without caching the text
+    /// or its shaped line. Use this for visible secrets such as revealed passwords.
     pub fn field_hit_once(
         &mut self,
         text: &str,
@@ -1178,7 +1179,7 @@ mod tests {
         assert_eq!(hits_cache.get(&HitKey { scale: 2.0f32.to_bits(), ..hit }), None);
     }
 
-    /// [`Text::field_hit`] without its cache: shapes the line for one lookup.
+    /// Shapes the line for one lookup and returns the offset as [`Text::field_hit`] would.
     fn uncached_hit(
         fonts: &mut FontSystem,
         scale: f32,
@@ -1207,15 +1208,15 @@ mod tests {
         for scale in [1.0, 1.5, 2.0] {
             text.set_scale(scale);
             assert_eq!(text.hits.iter().count(), 0, "a new scale drops the shaped lines");
-            // The last two are not whole tenths: a theme's own, and the Wizard's multiple of it.
+            // The last two sizes fall between tenths, as in themes and the Wizard's scaling.
             for size in [12.5, 13.04, 13.0 * 1.08] {
                 for sample in ["", "Files", long] {
-                    // The caret at the start, and at the end, where a long line is scrolled.
+                    // Test the caret at both ends. At the end, a long line scrolls.
                     for cursor in [0, sample.len()] {
-                        // Over all of the line, closely enough to notice a small shift, and past both ends.
+                        // Sweep the whole line in small steps to catch slight shifts. Include points past both ends.
                         for x_pos in (-10..700).map(|step| step as f32).chain([17.5, 5000.0]) {
                             let expected = uncached_hit(&mut fonts, scale, sample, size, WIDTH, cursor, x_pos);
-                            // The first shapes the line, the second finds it.
+                            // The first lookup for a line shapes it. Later lookups use the cache.
                             for _ in 0..2 {
                                 let found = text.field_hit(sample, "sans-serif", size, WIDTH, cursor, x_pos);
                                 assert_eq!(
@@ -1229,7 +1230,7 @@ mod tests {
             }
             assert_eq!(text.hits.iter().count(), 9, "one shaped line for each text and size");
         }
-        // Scrolled to its end, the same place is further into the text.
+        // After scrolling to the end, the same pointer position hits a later character.
         let start = text.field_hit(long, "sans-serif", 12.5, WIDTH, 0, 60.0);
         assert!(text.field_hit(long, "sans-serif", 12.5, WIDTH, long.len(), 60.0) > start);
         assert_eq!(text.field_hit(long, "sans-serif", 12.5, WIDTH, long.len(), 5000.0), long.len());
@@ -1258,7 +1259,7 @@ mod tests {
         input.click_masked(&mut text, "*", "monospace", 12.0, 120.0, 100.0, true);
         assert_eq!(input.selection(), 0..7);
         assert_eq!(text.hits.iter().count(), 0);
-        // Masked, only the mask is kept.
+        // With the password hidden, the cache stores only the mask.
         input.hidden = true;
         input.click_masked(&mut text, "*", "monospace", 12.0, 120.0, 100.0, false);
         assert_eq!(input.cursor, 7);
