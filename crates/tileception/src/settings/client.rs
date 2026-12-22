@@ -5,6 +5,7 @@ use std::{
     cell::{Cell, RefCell},
     fs::File,
     io::{Read, Write},
+    ops::Range,
     os::{
         fd::AsFd,
         unix::{fs::FileExt, net::UnixStream},
@@ -404,12 +405,24 @@ struct Slots {
 struct Slot {
     /// Shown, and not released by the compositor yet.
     busy: bool,
-    /// What changed in the picture since this slot was last written.
-    missed: Vec<Rectangle<i32, BufferCoords>>,
+    /// The rows that changed in the picture since this slot was last written,
+    /// as [`add_rows`] keeps them.
+    missed: Vec<Range<usize>>,
 }
 
-/// More missed changes than this are written as one whole picture.
-const MISSED: usize = 32;
+/// Adds `rows` to `ranges`, which stay in order and apart: ranges that overlap
+/// or touch become one, so that every row is written once.
+fn add_rows(ranges: &mut Vec<Range<usize>>, mut rows: Range<usize>) {
+    if rows.is_empty() {
+        return;
+    }
+    let first = ranges.partition_point(|range| range.end < rows.start);
+    let after = ranges.partition_point(|range| range.start <= rows.end);
+    if first < after {
+        rows = rows.start.min(ranges[first].start)..rows.end.max(ranges[after - 1].end);
+    }
+    ranges.splice(first..after, [rows]);
+}
 
 impl Slots {
     fn new((width, height): (i32, i32)) -> std::io::Result<Self> {
@@ -417,8 +430,11 @@ impl Slots {
         let bytes = stride * height as usize;
         let file = File::from(memfd_create(c"tileception-settings", MemfdFlags::CLOEXEC)?);
         file.set_len(bytes as u64 * 2)?;
-        let whole = Rectangle::from_size((width, height).into());
-        let slots = [(); 2].map(|()| Slot { busy: false, missed: vec![whole] });
+        let slots = [(); 2].map(|()| {
+            let mut missed = Vec::new();
+            add_rows(&mut missed, 0..height as usize);
+            Slot { busy: false, missed }
+        });
         Ok(Self { file, stride, bytes, slots })
     }
 
@@ -428,17 +444,15 @@ impl Slots {
     fn write(&mut self, picture: &[u8], changed: &[Rectangle<i32, BufferCoords>]) -> std::io::Result<Option<usize>> {
         let Some(free) = self.slots.iter().position(|slot| !slot.busy) else { return Ok(None) };
         for slot in &mut self.slots {
-            slot.missed.extend_from_slice(changed);
-            if slot.missed.len() > MISSED {
-                let whole = Rectangle::from_size(((self.stride / 4) as i32, (self.bytes / self.stride) as i32).into());
-                slot.missed = vec![whole];
+            for rect in changed {
+                let start = rect.loc.y as usize;
+                add_rows(&mut slot.missed, start..start + rect.size.h as usize);
             }
         }
-        for rect in std::mem::take(&mut self.slots[free].missed) {
+        for rows in std::mem::take(&mut self.slots[free].missed) {
             // Whole rows, in one write: the picture is right beside the
             // changed part too.
-            let start = rect.loc.y as usize * self.stride;
-            let end = start + rect.size.h as usize * self.stride;
+            let (start, end) = (rows.start * self.stride, rows.end * self.stride);
             self.file.write_all_at(&picture[start..end], (free * self.bytes + start) as u64)?;
         }
         self.slots[free].busy = true;
@@ -936,6 +950,26 @@ mod tests {
         assert_eq!(held(&slots, 0), picture);
     }
 
+    fn starts_and_ends(ranges: &[Range<usize>]) -> Vec<(usize, usize)> {
+        ranges.iter().map(|rows| (rows.start, rows.end)).collect()
+    }
+
+    #[test]
+    fn rows_that_overlap_or_touch_are_written_once() {
+        let added = |all: &[(usize, usize)]| {
+            let mut ranges = Vec::new();
+            all.iter().for_each(|&(start, end)| add_rows(&mut ranges, start..end));
+            starts_and_ends(&ranges)
+        };
+        // A resize: the fresh slot, the new picture and its full redraw.
+        assert_eq!(added(&[(0, 8), (0, 8), (0, 8)]), [(0, 8)]);
+        assert_eq!(added(&[(6, 8), (0, 2), (3, 4)]), [(0, 2), (3, 4), (6, 8)], "apart, in order");
+        assert_eq!(added(&[(0, 2), (3, 4), (6, 8), (1, 7)]), [(0, 8)], "one across several");
+        assert_eq!(added(&[(0, 2), (6, 8), (2, 4)]), [(0, 4), (6, 8)], "touching");
+        assert_eq!(added(&[(0, 8), (2, 3)]), [(0, 8)], "inside");
+        assert_eq!(added(&[(4, 6), (5, 5)]), [(4, 6)], "empty");
+    }
+
     #[test]
     fn a_slot_left_behind_keeps_no_endless_list() {
         let mut slots = slots();
@@ -945,7 +979,7 @@ mod tests {
             assert_eq!(write(&mut slots, &picture, &[changed]), Some(0));
             slots.slots[0].busy = false;
         }
-        assert!(slots.slots[1].missed.len() <= MISSED);
+        assert_eq!(starts_and_ends(&slots.slots[1].missed), [(0, 8)]);
         slots.slots[0].busy = true;
         assert_eq!(write(&mut slots, &picture, &[]), Some(1));
         assert_eq!(held(&slots, 1), picture);
