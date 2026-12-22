@@ -737,6 +737,19 @@ impl Doctor {
         }
     }
 
+    /// Leaves the prompt for a login's secret, without a copy of what was
+    /// typed: the field would show it as a message.
+    fn end_secret(&mut self) {
+        if self.secret.take().is_none() {
+            return;
+        }
+        if self.view == View::Conversation {
+            self.input.clear();
+        } else {
+            self.stashed.clear();
+        }
+    }
+
     fn retire_questions(&mut self) {
         if self.form.take().is_some() {
             self.input.clear();
@@ -754,6 +767,7 @@ impl Doctor {
     fn discard_session(&mut self) {
         self.session_generation += 1;
         self.session = None;
+        self.end_secret();
         self.retire_questions();
         self.follow_up = None;
         self.stopping = None;
@@ -2949,10 +2963,7 @@ impl Tileception {
         let searched = picker.then(|| self.doctor.input.text.clone());
         let input = &mut self.doctor.input;
         match sym {
-            keysyms::KEY_Escape if self.doctor.secret.is_some() => {
-                self.doctor.secret = None;
-                input.clear();
-            }
+            keysyms::KEY_Escape if self.doctor.secret.is_some() && !picker => self.doctor.end_secret(),
             keysyms::KEY_Escape if self.doctor.path_entry.is_some() && !picker => self.doctor_hit(Hit::CancelPath),
             keysyms::KEY_Escape if picker && self.doctor.uninstalling.is_some() => self.doctor.uninstalling = None,
             keysyms::KEY_Escape if picker && !input.text.is_empty() => input.clear(),
@@ -3641,6 +3652,8 @@ impl Tileception {
                     _ => None,
                 };
                 self.doctor.show(View::Conversation);
+                // A key typed for a login is not a draft to come back to.
+                self.doctor.end_secret();
                 if self.doctor.path_entry.is_none() {
                     let draft = std::mem::take(&mut self.doctor.input);
                     self.doctor.path_entry = Some(PathEntry { error: None, draft });
@@ -3693,7 +3706,7 @@ impl Tileception {
                 }
             }
             Hit::BackToLogins => {
-                self.doctor.secret = None;
+                self.doctor.end_secret();
                 self.doctor.status = Status::NeedsLogin(self.doctor.logins.clone());
             }
             Hit::Answer(index, choice) => {
@@ -5928,6 +5941,31 @@ mod tests {
         assert_eq!(key(keysyms::KEY_Shift_L, PLAIN, 0), FocusKey::Keep);
         assert_eq!(key(keysyms::KEY_c, CTRL, 0), FocusKey::Pass);
         assert_eq!(key(keysyms::KEY_Page_Up, PLAIN, 0), FocusKey::Scroll(-4.0));
+    }
+
+    #[test]
+    fn leaving_a_login_prompt_forgets_the_typed_key() {
+        let prompt = || {
+            let mut doctor = Doctor { view: View::Conversation, ..Doctor::default() };
+            doctor.secret = Some(SecretEntry { method: "key".into(), labels: vec!["API key".into()], values: vec![] });
+            doctor.input.insert("sk-secret");
+            doctor
+        };
+        let mut doctor = prompt();
+        doctor.end_secret();
+        assert!(doctor.secret.is_none() && doctor.input.text.is_empty());
+        // Behind the picker, the key waits where a message would, and the search stays.
+        let mut doctor = prompt();
+        doctor.show(View::Picker);
+        doctor.input.insert("claude");
+        doctor.discard_session();
+        assert!(doctor.secret.is_none() && doctor.stashed.text.is_empty());
+        assert_eq!(doctor.input.text, "claude");
+        // Without a prompt, a message stays.
+        let mut doctor = prompt();
+        doctor.secret = None;
+        doctor.end_secret();
+        assert_eq!(doctor.input.text, "sk-secret");
     }
 
     #[test]
