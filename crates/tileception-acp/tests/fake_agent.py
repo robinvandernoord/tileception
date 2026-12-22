@@ -1,10 +1,13 @@
 """A pretend ACP agent for tests: it wants a login, then streams an answer,
 reports a tool call and asks permission before finishing. The prompt "hang"
 starts an answer that never ends, not even on session/cancel. The prompt "ask"
-asks two questions in a form, as Codex does, over two messages."""
+asks two questions in a form, as Codex does, over two messages. The prompt
+"deaf" answers with its process ID and then reads nothing more; "mute" also
+closes its output, but runs on."""
 import json
 import os
 import sys
+import time
 
 # FAKE_AGENT_NO_LOGIN=1 skips the login; FAKE_AGENT_FILE is the file "edit" changes.
 logged_in = os.environ.get("FAKE_AGENT_NO_LOGIN") == "1"
@@ -60,6 +63,11 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "session/prompt" and params["prompt"][-1]["text"] == "hang":
         update("s1", {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Working"}})
+    elif method == "session/prompt" and params["prompt"][-1]["text"] in ("deaf", "mute"):
+        update("s1", {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": str(os.getpid())}})
+        if params["prompt"][-1]["text"] == "mute":
+            os.close(1)
+        time.sleep(600)
     elif method == "session/prompt" and params["prompt"][-1]["text"] == "edit":
         assert params.get("sessionId") == "s1"
         asked = (mid, 0)
