@@ -711,6 +711,7 @@ variant = ""
 options = "compose:ralt"
 repeat_delay = 400
 repeat_rate = 30
+num_lock = "remember"
 ```
 
 Use XKB layout, variant and option names. Without an explicit layout, `variant`
@@ -720,7 +721,20 @@ specify a keyboard model; unset or `model = ""` uses XKB's default model.
 The example's repeat settings are the defaults:
 wait 400 milliseconds before repeating, then repeat 30 times per second.
 
-Repeat settings apply when you save. Changes to `layout`, `variant`, `options`
+`num_lock` decides whether Num Lock is on when Tileception starts:
+
+- `"remember"` (the default) starts it the way you left it. It is off until you
+  first switch it on.
+- `"on"` or `"off"` always starts it that way.
+
+Tileception saves the last state in `$XDG_STATE_HOME/tileception/num-lock.toml`
+(`~/.local/state/tileception/num-lock.toml` by default). Only Num Lock presses on
+this computer count, not those from a computer sharing its keyboard with this one.
+Nested instances neither save nor restore it. The login screen has
+[its own setting](greeter.md#settings). Caps Lock and Scroll Lock always start off.
+
+Repeat settings apply when you save. A change to `num_lock` applies the next time
+Tileception starts. Changes to `layout`, `variant`, `options`
 or `model` currently require `tileception msg restart` (which closes open
 windows), logging out and back in, or restarting a nested instance.
 

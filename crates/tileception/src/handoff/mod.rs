@@ -33,6 +33,7 @@ use tileception_handoff::{
 use zeroize::Zeroizing;
 
 pub use clipboard::RemoteClip;
+pub(crate) use keymap::Locks;
 pub(crate) use screens::PEER_SCREEN;
 
 use tileception_notify::Urgency;

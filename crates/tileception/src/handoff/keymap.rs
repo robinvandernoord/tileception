@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use smithay::{
-    input::keyboard::{KeyboardTarget, Layout, XkbConfig},
+    input::keyboard::{KeyboardTarget, Layout, ModifiersState, XkbConfig},
     utils::SERIAL_COUNTER,
 };
 use tileception_handoff::{Keymap, Message, PeerId, Source};
@@ -37,9 +37,15 @@ pub(crate) struct Layouts {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Locks {
+pub(crate) struct Locks {
     caps_lock: bool,
     num_lock: bool,
+}
+
+impl Locks {
+    pub(crate) fn from_state(state: &ModifiersState) -> Locks {
+        Locks { caps_lock: state.caps_lock, num_lock: state.num_lock }
+    }
 }
 
 /// What changes when another keyboard starts typing.
@@ -118,7 +124,7 @@ impl Tileception {
             if !self.load_keymap_for(Some(peer)) {
                 return;
             }
-            self.set_locks(Locks { caps_lock: before.caps_lock, num_lock: before.num_lock });
+            self.set_locks(Locks::from_state(&before));
         }
         self.set_active_layout(keymap.active);
     }
@@ -140,7 +146,7 @@ impl Tileception {
         let from = self.keymap_of(self.handoff.layouts.typing);
         let next = self.keymap_of(typing);
         let layouts = &mut self.handoff.layouts;
-        layouts.locks.insert(layouts.typing, Locks { caps_lock: before.caps_lock, num_lock: before.num_lock });
+        layouts.locks.insert(layouts.typing, Locks::from_state(&before));
         if layouts.typing.is_none() {
             layouts.own_active = before.serialized.layout_effective;
         }
@@ -193,8 +199,8 @@ impl Tileception {
     }
 
     /// Puts back a keyboard's Caps Lock and Num Lock, telling the program
-    /// with the keyboard.
-    fn set_locks(&mut self, locks: Locks) {
+    /// with the keyboard and the keyboards' lights.
+    pub(crate) fn set_locks(&mut self, locks: Locks) {
         let Some(keyboard) = self.seat.get_keyboard() else { return };
         let mut state = keyboard.modifier_state();
         if state.caps_lock == locks.caps_lock && state.num_lock == locks.num_lock {
@@ -205,10 +211,17 @@ impl Tileception {
         if keyboard.set_modifier_state(state) == 0 {
             return;
         }
+        // smithay reports lights only for keys and keymaps.
+        self.update_lock_lights(keyboard.led_state());
         if let Some(focus) = keyboard.current_focus() {
             let seat = self.seat.clone();
             focus.modifiers(&seat, self, keyboard.modifier_state(), SERIAL_COUNTER.next_serial());
         }
+    }
+
+    pub(crate) fn set_num_lock(&mut self, num_lock: bool) {
+        let Some(keyboard) = self.seat.get_keyboard() else { return };
+        self.set_locks(Locks { num_lock, ..Locks::from_state(&keyboard.modifier_state()) });
     }
 
     /// A machine went away or a new connection to it began.
