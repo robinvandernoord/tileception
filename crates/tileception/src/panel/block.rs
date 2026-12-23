@@ -153,8 +153,9 @@ pub struct Field {
     /// Shown as dots, with Show and Hide beside it.
     pub secret: bool,
     /// Whether the plugin has a saved secret. An empty field shows Saved in place of the
-    /// placeholder. Submitting an empty field keeps the saved value.
-    pub saved: bool,
+    /// placeholder. Submitting an empty field keeps the saved value. When missing, a secret the
+    /// plugin accepted from the page counts as saved; `false` says that it was not kept.
+    pub saved: Option<bool>,
     /// Options for a Settings choice field. Its `value` matches one of these options.
     pub options: Vec<FieldOption>,
     /// Submit action for the adjacent button or Enter, such as Join. Settings pages ignore this
@@ -220,17 +221,35 @@ pub struct Month {
     pub day: Option<ActionKind>,
 }
 
-/// A heading over its items, such as a room; clicking it folds them.
+/// A heading over its items, such as a room; clicking it folds them. In
+/// Settings only a group that starts folded can be folded.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Group {
     pub title: String,
     /// At the heading's right, such as the room's temperature.
     pub detail: Option<String>,
+    /// Starts folded, such as help that is seldom needed. Folding by hand
+    /// holds until this changes.
+    pub folded: bool,
     pub items: Vec<Item>,
     /// Show this many rows at a time; the wheel and the keyboard scroll
     /// through the rest, and a thin bar says where they are.
     pub visible: Option<usize>,
+}
+
+/// A group folded or unfolded by hand, and what the plugin said then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fold {
+    pub folded: bool,
+    pub started: bool,
+}
+
+impl Group {
+    /// Whether the group's items are hidden, given what was done by hand.
+    pub fn is_folded(&self, by_hand: Option<Fold>) -> bool {
+        by_hand.filter(|fold| fold.started == self.folded).map_or(self.folded, |fold| fold.folded)
+    }
 }
 
 /// One thing: an icon, a name over a detail line, an optional switch, and
@@ -644,6 +663,22 @@ mod tests {
         let Item::Row(row) = &group.items[0] else { panic!("a row") };
         assert!(row.switch.as_ref().unwrap().checked);
         assert_eq!(block.active, 1);
+    }
+
+    #[test]
+    fn a_hand_fold_holds_until_the_plugin_folds() {
+        let help = |folded| Group { folded, ..Group::default() };
+        assert!(help(true).is_folded(None) && !help(false).is_folded(None));
+        // Unfolded by hand while it started folded.
+        let unfolded = Fold { folded: false, started: true };
+        assert!(!help(true).is_folded(Some(unfolded)));
+        assert!(!help(false).is_folded(Some(unfolded)));
+        // Folded by hand while it started unfolded, then the plugin folds
+        // and unfolds it again.
+        let folded = Fold { folded: true, started: false };
+        assert!(help(false).is_folded(Some(folded)));
+        assert!(help(true).is_folded(Some(folded)));
+        assert!(!help(false).is_folded(Some(unfolded)));
     }
 
     #[test]

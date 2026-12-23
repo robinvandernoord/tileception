@@ -25,6 +25,9 @@ pub enum Task {
     Install(Vec<String>),
     /// Install named updates while keeping skipped packages at exact versions.
     InstallKeeping { names: Vec<String>, keep: Vec<String> },
+    /// Install these packages, which are not installed yet, from freshly
+    /// read package lists.
+    Add(Vec<String>),
     /// The kernel queue: packages to install and to remove in one
     /// transaction, purging the configuration of what goes or keeping it.
     Kernels { install: Vec<String>, remove: Vec<String>, purge: bool },
@@ -61,6 +64,7 @@ impl Task {
         match self {
             Task::Refresh => "Checking for updates",
             Task::Install(_) | Task::InstallKeeping { .. } => "Installing updates",
+            Task::Add(_) => "Installing packages",
             Task::Kernels { .. } => "Changing kernels",
             Task::Remove(_) => "Removing packages",
             Task::Autoremove => "Removing unneeded packages",
@@ -80,9 +84,10 @@ impl Task {
     }
 
     /// Every title a task can have, to read a kept log back.
-    pub const TITLES: [&'static str; 17] = [
+    pub const TITLES: [&'static str; 18] = [
         "Checking for updates",
         "Installing updates",
+        "Installing packages",
         "Changing kernels",
         "Removing packages",
         "Removing unneeded packages",
@@ -110,6 +115,7 @@ impl Task {
     pub fn count(&self) -> usize {
         match self {
             Task::Install(names)
+            | Task::Add(names)
             | Task::Remove(names)
             | Task::Snap(names)
             | Task::Firmware(names)
@@ -148,6 +154,7 @@ impl Task {
                 args.extend(keep.iter().cloned());
                 vec![apt(args)]
             }
+            Task::Add(names) => vec![apt(vec!["update".into()]), apt(apt::install_args(names)?)],
             Task::Kernels { install, remove, purge } => {
                 vec![apt(apt::transaction_args(install, remove, *purge, false)?)]
             }
@@ -254,6 +261,7 @@ impl Task {
                 rest.extend(keep.iter().cloned());
                 change("install-keeping", rest)
             }
+            Task::Add(names) => change("add", names.clone()),
             Task::Kernels { install, remove, purge } => {
                 let mut rest = vec![if *purge { "purge" } else { "keep" }.to_string()];
                 rest.extend(install.iter().map(|name| format!("+{name}")));
@@ -291,6 +299,7 @@ impl Task {
                 let split = rest.iter().position(|word| *word == "--keep").ok_or("missing kept packages")?;
                 Task::InstallKeeping { names: owned(&rest[..split]), keep: owned(&rest[split + 1..]) }
             }
+            ["change", "add", names @ ..] => Task::Add(owned(names)),
             ["change", "remove", names @ ..] => Task::Remove(owned(names)),
             ["change", "autoremove"] => Task::Autoremove,
             ["change", "repair"] => Task::Repair,
@@ -322,7 +331,7 @@ impl Task {
             }
             _ => {
                 return Err(
-                    "usage: refresh | change install|remove|autoremove|repair|kernels|flatpak|snap|firmware|hold|unhold|automatic|mirror|sources|track ..."
+                    "usage: refresh | change install|add|remove|autoremove|repair|kernels|flatpak|snap|firmware|hold|unhold|automatic|mirror|sources|track ..."
                         .into(),
                 );
             }
@@ -648,7 +657,9 @@ pub fn run(task: &Task, line: &mut dyn FnMut(&str)) -> Result<(), String> {
                 _ => {}
             }
             // A repair goes on after dpkg fails: settling dependencies may fix it.
-            if result.is_err() && !matches!(task, Task::Repair) {
+            // Packages may be known already when the lists cannot be read;
+            // what decides is the install, which is last.
+            if result.is_err() && !matches!(task, Task::Repair | Task::Add(_)) {
                 break;
             }
         }
@@ -694,6 +705,7 @@ mod tests {
             Task::Refresh,
             Task::Install(Vec::new()),
             Task::Install(strings(&["curl", "libssl3t64"])),
+            Task::Add(strings(&["tileception-home"])),
             Task::Remove(strings(&["linux-image-6.8.0-85-generic"])),
             Task::Autoremove,
             Task::Repair,
@@ -742,6 +754,9 @@ mod tests {
             &["change"],
             &["change", "install", "--allow-unauthenticated"],
             &["change", "install", "curl; reboot"],
+            &["change", "add"],
+            &["change", "add", "--allow-unauthenticated"],
+            &["change", "add", "./evil.deb"],
             &["change", "remove"],
             &["change", "remove", "-o", "APT::Update::Pre-Invoke::=id"],
             &["change", "autoremove", "curl"],

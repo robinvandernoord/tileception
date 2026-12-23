@@ -1682,9 +1682,7 @@ impl Tileception {
 
     pub fn plugin_settings(&self) -> Settings {
         let mut settings = Settings::new(&self.config.file.plugins, &self.config.file.launcher);
-        let home = &self.config.file.home;
         settings.bundled = crate::bundled::Options {
-            home: home.enabled.then(|| home.devices.clone()),
             bluetooth_no_reconnect: !self.config.file.bluetooth.reconnect,
             timers_unsaved: self.nested || self.headless.is_some(),
         };
@@ -2145,10 +2143,13 @@ fn wait_for_bell_until(wake: &UnixDatagram, limit: Option<Duration>) {
     while wake.recv(&mut buffer).is_ok() {}
 }
 
+/// Where packages put their plugins' manifests.
+pub(crate) const SYSTEM_MANIFESTS: &str = "/usr/share/tileception/plugins";
+
 /// Highest-priority manifests are visited first so prefix collisions have a
 /// deterministic winner: config, then user manifests, then system ones, then
 /// the bundled plugins. Config overrides inherit unspecified manifest fields.
-fn discover(settings: Settings) -> (Vec<(String, PluginConfig)>, Vec<String>) {
+pub(crate) fn discover(settings: Settings) -> (Vec<(String, PluginConfig)>, Vec<String>) {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let user = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
     let mut manifests = BTreeMap::<String, (u8, PluginConfig)>::new();
@@ -2157,9 +2158,7 @@ fn discover(settings: Settings) -> (Vec<(String, PluginConfig)>, Vec<String>) {
         Ok(bundled) => manifests.extend(bundled.into_iter().map(|(plugin_id, config)| (plugin_id, (0, config)))),
         Err(error) => diagnostics.push(error),
     }
-    for (priority, directory) in
-        [(1, PathBuf::from("/usr/share/tileception/plugins")), (2, user.join("tileception/plugins"))]
-    {
+    for (priority, directory) in [(1, PathBuf::from(SYSTEM_MANIFESTS)), (2, user.join("tileception/plugins"))] {
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -3163,20 +3162,14 @@ mod tests {
         // Not with a launcher source or bar chips: only with a [lock] block.
         assert!(!settings.plugins["plain"].on_lock_screen());
         assert!(settings.plugins["shown"].on_lock_screen());
-        // The bundled home manifest has the block; the config switches it off
-        // and keeps the rest of the manifest.
-        let options = crate::bundled::Options { home: Some(None), ..crate::bundled::Options::default() };
-        let mut home = crate::bundled::manifests(&options)
-            .unwrap()
-            .into_iter()
-            .find_map(|(plugin_id, config)| (plugin_id == "home").then_some(config))
-            .unwrap();
+        // The smart home's manifest has the block; the config switches it
+        // off and keeps the rest of the manifest.
+        let mut home: PluginConfig = toml::from_str(include_str!("../../tileception-home/home.toml")).unwrap();
         assert!(home.on_lock_screen() && home.in_bar());
-        let manifests = crate::bundled::manifests(&crate::bundled::Options::default()).unwrap();
-        assert!(manifests.iter().all(|(_, config)| !config.on_lock_screen()), "only home");
         overlay(&mut home, settings.plugins["home"].clone());
         assert!(!home.on_lock_screen() && home.in_bar());
-        assert!(home.command.is_some());
+        assert_eq!(home.command.as_deref(), Some("/usr/bin/tileception-home"));
+        assert_eq!(home.args.as_deref(), Some(&["serve".to_string()][..]));
         // A manifest of its own says the same.
         let manifest: PluginConfig = toml::from_str("command = \"weather\"\n[lock]\n").unwrap();
         assert!(manifest.on_lock_screen());

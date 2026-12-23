@@ -5,7 +5,6 @@
 
 pub(crate) mod bluetooth;
 mod folders;
-pub(crate) mod home;
 pub(crate) mod timers;
 
 use std::{
@@ -20,14 +19,11 @@ use serde_json::{Value, json};
 use crate::plugins::PluginConfig;
 
 /// The bundled plugins' ids.
-pub(crate) const IDS: &[&str] = &["home", "folders", "timers", "bluetooth"];
+pub(crate) const IDS: &[&str] = &["folders", "timers", "bluetooth"];
 
 /// What the bundled manifests depend on in the config.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Options {
-    /// The smart home, when `[home]` is enabled: its device file, when not
-    /// the default one.
-    pub home: Option<Option<String>>,
     /// `[bluetooth] reconnect = false`.
     pub bluetooth_no_reconnect: bool,
     /// Timers are not kept in the state folder: nested and headless
@@ -47,15 +43,7 @@ pub fn manifests(options: &Options) -> Result<Vec<(String, PluginConfig)>, Strin
             PluginConfig { command: Some(exe.clone()), args: Some(args), ..PluginConfig::default() },
         )
     };
-    let mut manifests = Vec::new();
-    if let Some(devices) = &options.home {
-        let extra = devices.iter().flat_map(|path| ["--devices".to_string(), path.clone()]).collect();
-        let (plugin_id, mut config) = manifest("home", extra);
-        config.bar = Some(crate::plugins::BarOptions::default());
-        config.lock = Some(crate::plugins::LockOptions::default());
-        manifests.push((plugin_id, config));
-    }
-    manifests.push(manifest("folders", Vec::new()));
+    let mut manifests = vec![manifest("folders", Vec::new())];
     let unsaved = options.timers_unsaved.then(|| "--no-save".to_string());
     manifests.push(manifest("timers", unsaved.into_iter().collect()));
     let no_reconnect = options.bluetooth_no_reconnect.then(|| "--no-reconnect".to_string());
@@ -85,7 +73,6 @@ pub fn is_bundled(plugin_id: &str, config: &PluginConfig) -> bool {
 pub fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("folders") => serve(&mut folders::Folders::default()),
-        Some("home") => serve(&mut home::HomePlugin::new(&args[1..])?),
         Some("bluetooth") => serve(&mut bluetooth::BluetoothPlugin::new(&args[1..])),
         Some("timers") => serve(&mut timers::TimersPlugin::new(&args[1..])),
         Some("-h" | "--help" | "help") | None => {
@@ -338,31 +325,20 @@ mod tests {
 
     #[test]
     fn manifests_start_this_binary() {
-        let without_home = manifests(&Options::default()).unwrap();
-        let (plugin_id, config) = &without_home[0];
+        let plain = manifests(&Options::default()).unwrap();
+        let (plugin_id, config) = &plain[0];
         assert_eq!(plugin_id, "folders");
         assert_eq!(config.args.as_deref(), Some(&["plugin".to_string(), "folders".to_string()][..]));
         assert!(config.command.as_deref().is_some_and(|command| !command.is_empty()));
+        assert_eq!(plain[1].1.args.as_deref(), Some(&["plugin", "timers"].map(String::from)[..]));
+        assert_eq!(plain.last().unwrap().1.args.as_deref(), Some(&["plugin", "bluetooth"].map(String::from)[..]));
+        // The smart home is a plugin of its own.
+        assert!(plain.iter().all(|(plugin_id, config)| plugin_id != "home" && !config.on_lock_screen()));
+        let changed = manifests(&Options { bluetooth_no_reconnect: true, timers_unsaved: true }).unwrap();
+        assert_eq!(changed[1].1.args.as_deref(), Some(&["plugin", "timers", "--no-save"].map(String::from)[..]));
         assert_eq!(
-            without_home.last().unwrap().1.args.as_deref(),
-            Some(&["plugin", "bluetooth"].map(String::from)[..])
-        );
-        assert_eq!(without_home[1].1.args.as_deref(), Some(&["plugin", "timers"].map(String::from)[..]));
-        let with_home = manifests(&Options {
-            home: Some(Some("/tmp/devices.json".into())),
-            bluetooth_no_reconnect: true,
-            timers_unsaved: true,
-        })
-        .unwrap();
-        assert_eq!(with_home[2].1.args.as_deref(), Some(&["plugin", "timers", "--no-save"].map(String::from)[..]));
-        assert_eq!(
-            with_home.last().unwrap().1.args.as_deref(),
+            changed.last().unwrap().1.args.as_deref(),
             Some(&["plugin", "bluetooth", "--no-reconnect"].map(String::from)[..])
-        );
-        assert_eq!(with_home[0].0, "home");
-        assert_eq!(
-            with_home[0].1.args.as_deref(),
-            Some(&["plugin", "home", "--devices", "/tmp/devices.json"].map(String::from)[..])
         );
     }
 }

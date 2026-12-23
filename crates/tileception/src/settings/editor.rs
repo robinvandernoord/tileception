@@ -479,10 +479,6 @@ impl Tileception {
             self.schedule_render();
             return;
         }
-        if self.settings.connect.is_some() {
-            self.settings_connect_paste(text);
-            return;
-        }
         if let Some(editor) = self.settings.editor.as_mut().filter(|editor| !editor.reference) {
             if editor.input.paste(text) {
                 editor.changed();
