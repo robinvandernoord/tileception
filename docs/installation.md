@@ -180,7 +180,8 @@ make install
 
 Run this as your normal user. It builds the release binary, installs it and its
 helpers in `~/.local/bin`, and requests sudo for system files such as the login
-session entry and PAM policy.
+session entry and PAM policy. `make install SMART_HOME=yes` adds the
+[smart home plugin](configuration.md#smart-home).
 
 Log out, then select **Tileception** on the login screen.
 

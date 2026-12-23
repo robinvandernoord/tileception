@@ -23,10 +23,6 @@ you trust.
 
 These plugins ship inside the `tileception` binary and need no installation:
 
-- `home`: the [smart home](configuration.md#smart-home) block, `home` in the
-  launcher, its bar chip, the indoor temperature on the [lock
-  screen](#lock-screen) and tools for the Wizard's agent. It runs while
-  `[home] enabled = true`.
 - `folders`: `z` in the launcher, for often visited folders.
 - `timers`: `timer` in the launcher, with a card under the launcher for each
   timer. It also [answers](#answers-without-a-prefix) queries such as "set
@@ -40,6 +36,17 @@ They are ordinary plugins: Tileception starts each as `tileception plugin <id>`,
 which speaks MCP over stdio like any other plugin. Configure or disable
 them in `[plugins.<id>]` like any other plugin. A manifest with the same ID
 replaces the bundled plugin.
+
+## The smart home plugin
+
+The [smart home](configuration.md#smart-home) is a package of its own,
+`tileception-home`, in the same apt repository. It adds a panel block, `home`
+in the launcher, a bar chip, the indoor temperature on the [lock
+screen](#lock-screen), a page in Settings and tools for the Wizard's agent, all
+through the protocol described here. It is also an example of a plugin that is
+installed system-wide: the package holds the program and a manifest,
+`/usr/share/tileception/plugins/home.toml`. Its source is in
+[crates/tileception-home](../crates/tileception-home).
 
 ## Installing from GitHub
 
@@ -121,8 +128,10 @@ and cache stay unless its `uninstall` removes them.
 
 Installed plugins are recorded in
 `$XDG_DATA_HOME/tileception/installed-plugins.toml`. Plugins set up by hand
-keep working, but `update`, `remove` and `configure` only know the ones in
-this file.
+keep working, but `update` and `remove` only know the ones in this file.
+`configure` also opens the Settings page of any other plugin that has one. A
+plugin installed as a system package, such as the [smart
+home](#the-smart-home-plugin), is updated and removed with apt.
 
 ## Adding a plugin by hand
 
@@ -920,6 +929,11 @@ Settings supports these items and skips unsupported ones.
 - `text`: a note. Set `alert` to draw it in the danger colour.
 - `space`: a gap between items.
 
+Set `"folded": true` on a group to show only its title until the user clicks
+it, for example for a setup guide. The card stays as the user left it while the
+page is open, and an [error](#applying-changes) on one of its fields unfolds
+it. Panel blocks fold groups the same way.
+
 The footer's `actions` appear as buttons below the cards on the right.
 The footer's `text` supplies the status line below the page title. Set
 `good` to false to use the danger colour. To update the footer while
@@ -966,7 +980,9 @@ The plugin can return field errors and a status:
 Buttons such as **Test** and **Connect** run their actions immediately and
 wait for the response. A `tool` action receives the current field and switch
 values, including unapplied edits, alongside its own arguments. It can
-return `errors` and `status` just like `settings_apply`. Start longer work,
+return `errors` and `status` just like `settings_apply`. If the button saved
+those values, return `"applied": true` to clear the page's draft. Start longer
+work,
 such as connecting, in the background and report progress through the
 status line.
 
@@ -975,7 +991,8 @@ start empty. Keep the saved value when you receive an empty secret, and
 never send the stored secret back. Set `"saved": true` to show **Saved** in
 place of the placeholder when the plugin has a saved secret. **Saved**
 also appears if you submit a secret with Apply changes and the plugin
-returns no error for that field. The label stays until Settings closes.
+returns no error for that field. The label stays until Settings closes, or
+until the plugin says `"saved": false` because it did not keep the secret.
 Tileception wipes typed secrets after the plugin accepts changes, when
 you click Discard or when Settings closes.
 
@@ -1263,8 +1280,8 @@ the JSON. The Wizard's calls have the usual three-second deadline once allowed.
 
 A `tileception://lock` resource holds readings for Tileception's own lock
 screen, for plugins with a `[lock]` block. Without the block, nothing of the
-plugin shows there, whatever it offers. The bundled smart home plugin offers
-the indoor temperature:
+plugin shows there, whatever it offers. The smart home plugin offers the
+indoor temperature:
 
 ```json
 {
