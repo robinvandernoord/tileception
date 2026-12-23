@@ -324,9 +324,25 @@ impl Page {
             .clone()
             .or_else(|| saved.clone())
             .unwrap_or_else(|| Access { region: REGIONS[0].0.into(), ..Access::default() });
-        let wanted = base.sent(arguments);
+        let mut wanted = base.sent(arguments);
+        // Back to the saved account after trying another: its secret too.
+        if let Some(saved) = &saved
+            && wanted.secret == base.secret
+            && (&wanted.client_id, &wanted.region) == (&saved.client_id, &saved.region)
+            && base.client_id != saved.client_id
+        {
+            wanted.secret = saved.secret.clone();
+        }
+        // What is in effect: the account of the running import, else the
+        // saved one. An attempt that failed or was stopped is still to do.
+        let current = match &saved {
+            _ if state.running.is_some() => base,
+            Some(saved) => saved.clone(),
+            None => Access { region: REGIONS[0].0.into(), ..Access::default() },
+        };
+        let new_account = !wanted.same_account(&current);
         // A use of the cloud needs an account, which an import saves.
-        let start = connect || !wanted.same_account(&base) || saved.is_none() && !wanted.same_uses(&base);
+        let start = connect || new_account || saved.is_none() && !wanted.same_uses(&current);
         if start {
             if state.running.is_some() {
                 return refuse(json!({ "client_id": "Stop the import before changing the account" }));
@@ -346,7 +362,9 @@ impl Page {
         if let Some(before) = file {
             let mut file = before.clone();
             choose_readings(&mut file, arguments);
+            // With a new account, its import saves them.
             if state.running.is_none()
+                && !new_account
                 && let Some(cloud) = &mut file.cloud
             {
                 (cloud.poll_sensors, cloud.startup_refresh) = (wanted.sensors, wanted.refresh);
@@ -377,6 +395,9 @@ impl Page {
                 error: String::new(),
                 typed: Some(wanted),
             };
+        } else if state.running.is_none() {
+            // The page is as saved: an earlier attempt is over.
+            *state = State::default();
         }
         Ok((json!({ "applied": true }), start))
     }
@@ -559,6 +580,10 @@ struct Import {
 
 impl Import {
     fn run(self) {
+        // Tests start imports, but never reach the cloud.
+        if cfg!(test) {
+            return;
+        }
         let credentials = Credentials {
             client_id: self.access.client_id.clone(),
             secret: self.access.secret.clone(),
@@ -746,6 +771,64 @@ mod tests {
         expected.cloud.as_mut().unwrap().poll_sensors = false;
         assert_eq!(store::load(&path).unwrap(), expected);
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// Notes an import of `access` that was stopped, as `submit` leaves it.
+    fn stopped(page: &Page, access: Access) {
+        *lock(&page.state) = State { running: Some(Arc::default()), typed: Some(access), ..State::default() };
+        page.stop();
+    }
+
+    /// A proxy that refuses at once, so that no test reaches the cloud.
+    fn running(page: &Page) -> bool {
+        lock(&page.state).running.is_some()
+    }
+
+    #[test]
+    fn a_stopped_account_change_can_be_applied_again() {
+        let dir = folder("again");
+        let path = dir.0.join("devices.json");
+        let mut before = device_file(true);
+        before.cloud.as_mut().unwrap().poll_sensors = false;
+        store::save(&path, &before).unwrap();
+        let page = Page::default();
+        let other = Access {
+            client_id: "other".into(),
+            secret: Zeroizing::new("n3w".into()),
+            region: "eu".into(),
+            sensors: true,
+            refresh: true,
+        };
+        stopped(&page, other.clone());
+        let sent = json!({ "client_id": "other", "secret": "", "region": "eu", "cloud_sensors": true });
+        let (answer, started) = page.submit(Some(&path), &sent, false, None, None).unwrap();
+        assert!(started && answer["applied"] == true && running(&page));
+        // The saved account keeps its switches until the import is done.
+        page.stop();
+        assert_eq!(store::load(&path).unwrap(), before);
+
+        // Back to the saved account: nothing to fetch, and its switches apply.
+        let sent = json!({ "client_id": "id", "secret": "", "region": "eu", "cloud_sensors": true });
+        let (_, started) = page.submit(Some(&path), &sent, false, None, None).unwrap();
+        assert!(!started && lock(&page.state).typed.is_none() && lock(&page.state).error.is_empty());
+        assert_eq!(store::load(&path).unwrap(), device_file(true));
+    }
+
+    #[test]
+    fn applying_during_an_import_does_not_start_another() {
+        let dir = folder("during");
+        let path = dir.0.join("devices.json");
+        store::save(&path, &device_file(true)).unwrap();
+        let page = Page::default();
+        let other = Access { client_id: "other".into(), ..Access::saved(device_file(true).cloud.as_ref().unwrap()) };
+        *lock(&page.state) = State { running: Some(Arc::default()), typed: Some(other), ..State::default() };
+        let sent = json!({ "client_id": "other", "secret": "", "region": "eu", "cloud_sensors": false });
+        let (answer, started) = page.submit(Some(&path), &sent, false, None, None).unwrap();
+        assert!(!started && answer["applied"] == true && running(&page));
+        assert_eq!(store::load(&path).unwrap(), device_file(true));
+        // Another account has to wait for it.
+        let (answer, _) = page.submit(Some(&path), &json!({ "client_id": "third" }), false, None, None).unwrap();
+        assert!(answer["errors"]["client_id"].is_string());
     }
 
     #[test]
