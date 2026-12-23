@@ -392,6 +392,10 @@ h3 {
 .cmd-tabs[hidden] {
   display: none;
 }
+/* The tabs and the link after them share one row. */
+.tabs {
+  display: contents;
+}
 .tab {
   font: 700 1em var(--f-body);
   background: transparent;
