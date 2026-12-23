@@ -70,7 +70,7 @@ const DEMO_PASSWORD: &str = "tide";
 /// read it came from.
 type FoundCard = (usize, card::Card, Option<(Vec<u8>, u32, u32)>, bool, u64);
 
-/// How Num Lock was left on the login screen, if it was ever toggled there.
+/// Returns the last Num Lock state saved by a toggle on the login screen.
 pub fn remembered_num_lock(file: &GreeterFile) -> Option<bool> {
     Memory::load(&file.state_path()).num_lock
 }
@@ -797,8 +797,8 @@ impl Tileception {
         self.apply_greeter_look();
     }
 
-    /// Keeps Num Lock for the login screen's next start. False in a session,
-    /// whose lock screen has no memory of its own.
+    /// Saves Num Lock for the next login screen startup. Returns false during
+    /// a session because the lock screen has no separate saved Num Lock state.
     pub(crate) fn greeter_remembers_num_lock(&mut self, num_lock: bool) -> bool {
         let Some(greeter) = self.greeter.as_deref_mut().filter(|greeter| !greeter.locked()) else { return false };
         greeter.memory.num_lock = Some(num_lock);
@@ -1040,7 +1040,7 @@ impl Tileception {
     }
 
     /// Compiles `picked` (layout, variant), or the configured keymap, with the
-    /// configured model and options. Caps Lock and Num Lock stay as they are.
+    /// configured model and options. Keeps the current Caps Lock and Num Lock states.
     /// Not while the keyboard handles a key.
     fn load_keymap(&mut self, picked: Option<&(String, String)>) -> bool {
         let Some(keyboard) = self.seat.get_keyboard() else { return false };

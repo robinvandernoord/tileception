@@ -1,10 +1,10 @@
-//! Num Lock when Tileception starts: as it was left (the default), on or off
-//! (`[keyboard] num_lock`). The session keeps it in the state folder and the
-//! login screen in its own memory, since they run as different users.
+//! At startup, `[keyboard] num_lock` restores the last state by default or
+//! forces Num Lock on or off. The session saves its state in the state folder.
+//! The login screen runs as a different user and saves its own state.
 //!
-//! Only toggles on this machine's own keyboard are saved, in `handle_key`:
-//! the keymap here also changes for another machine's keyboard and for a
-//! layout picked on the login screen, which are not the user's choice.
+//! `handle_key` saves only toggles from the local keyboard. Switching to a
+//! remote keyboard or choosing a layout on the login screen also changes the
+//! keymap without changing the saved Num Lock state.
 
 use std::path::{Path, PathBuf};
 
@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::Tileception;
 
-/// `[keyboard] num_lock`: Num Lock at startup.
+/// Startup Num Lock policy for `[keyboard] num_lock`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NumLock {
-    /// As it was left; off the first time.
+    /// Restores the saved state or starts off if no state was saved.
     #[default]
     Remember,
     On,
@@ -24,7 +24,7 @@ pub enum NumLock {
 }
 
 impl NumLock {
-    /// Whether Num Lock starts on, given what was saved, if anything.
+    /// Returns true if Num Lock should start on, given the saved state if available.
     pub fn starts_on(self, saved: Option<bool>) -> bool {
         match self {
             NumLock::Remember => saved.unwrap_or(false),
@@ -34,7 +34,7 @@ impl NumLock {
     }
 }
 
-/// The state file as written.
+/// Num Lock state stored on disk.
 #[derive(Debug, Serialize, Deserialize)]
 struct Saved {
     num_lock: bool,
@@ -48,7 +48,7 @@ fn state_file() -> Option<PathBuf> {
     Some(root.join("tileception/num-lock.toml"))
 }
 
-/// How the last session left Num Lock, if it was ever toggled.
+/// Returns the last Num Lock state saved by a toggle in the session.
 pub fn load() -> Option<bool> {
     read(&state_file()?)
 }
@@ -64,7 +64,7 @@ fn read(path: &Path) -> Option<bool> {
     }
 }
 
-/// Written to a temporary file first, so a crash never leaves half of it.
+/// Writes to a temporary file before replacing the state file to avoid partial writes.
 fn write(path: &Path, num_lock: bool) -> Result<(), String> {
     let text = toml::to_string(&Saved { num_lock }).map_err(|error| error.to_string())?;
     if let Some(folder) = path.parent() {
@@ -76,9 +76,9 @@ fn write(path: &Path, num_lock: bool) -> Result<(), String> {
 }
 
 impl Tileception {
-    /// Sets Num Lock as the setting says. `saved` reads how it was left; a
-    /// nested instance does not ask, as that is the real desktop's. Called
-    /// before the input devices are added, whose lights then match.
+    /// Applies the startup Num Lock setting before adding input devices so their
+    /// LEDs match. Nested instances skip `saved` because that state belongs to the
+    /// main desktop.
     pub(crate) fn start_num_lock(&mut self, saved: impl FnOnce() -> Option<bool>) {
         let saved = if self.nested { None } else { saved() };
         if self.config.file.keyboard.num_lock.starts_on(saved) {
@@ -86,9 +86,9 @@ impl Tileception {
         }
     }
 
-    /// Num Lock was toggled on this machine's own keyboard: kept for the next
-    /// start, by the login screen for itself and by a session (its lock
-    /// screen included) for the session.
+    /// Saves a local Num Lock toggle for the next startup in Remember mode. The
+    /// login screen saves its own state. The session and its lock screen share
+    /// the session's state.
     pub(crate) fn num_lock_toggled(&mut self, num_lock: bool) {
         if self.nested || self.config.file.keyboard.num_lock != NumLock::Remember {
             return;

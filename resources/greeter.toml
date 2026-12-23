@@ -85,6 +85,6 @@ show_notification_count = true
 # layout); the greeter remembers it for them once they log in.
 # variant = ""
 # options = "compose:ralt"
-# Num Lock when the login screen starts: remember (as it was left here), on or
-# off. It does not change anyone's session.
+# Set Num Lock at login screen startup to remember, on or off. The remember
+# option restores the login screen's last state. Sessions are unaffected.
 num_lock = "remember"

@@ -96,7 +96,7 @@ impl Features {
     /// it: what the page sends can stop arriving while what the machine
     /// sends still does.
     pub const ANSWERS: Features = Features(8);
-    /// Takes `NumLock`: the sender's keypad types here as it does there.
+    /// Accepts `NumLock` so the receiver uses the sender's Num Lock state for keypad input.
     pub const NUM_LOCK: Features = Features(16);
 
     pub fn has(self, feature: Features) -> bool {
@@ -407,8 +407,8 @@ pub enum Message {
         across: f64,
         down: f64,
     },
-    /// Only to machines with `Features::NUM_LOCK`: whether Num Lock is on for
-    /// the sender's next key (`Key`, `WindowKey`).
+    /// Sets the Num Lock state for the sender's next key (`Key`, `WindowKey`).
+    /// Send only to peers with `Features::NUM_LOCK`.
     NumLock {
         enabled: bool,
     },

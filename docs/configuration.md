@@ -721,16 +721,16 @@ specify a keyboard model; unset or `model = ""` uses XKB's default model.
 The example's repeat settings are the defaults:
 wait 400 milliseconds before repeating, then repeat 30 times per second.
 
-`num_lock` decides whether Num Lock is on when Tileception starts:
+Use `num_lock` to set the Num Lock state when Tileception starts.
 
-- `"remember"` (the default) starts it the way you left it. It is off until you
-  first switch it on.
-- `"on"` or `"off"` always starts it that way.
+- `"remember"` (the default) restores the last state. Num Lock starts off until
+  you first turn it on.
+- `"on"` or `"off"` forces that state at startup.
 
 Tileception saves the last state in `$XDG_STATE_HOME/tileception/num-lock.toml`
-(`~/.local/state/tileception/num-lock.toml` by default). Only Num Lock presses on
-this computer count, not those from a computer sharing its keyboard with this one.
-Nested instances neither save nor restore it. The login screen has
+(`~/.local/state/tileception/num-lock.toml` by default). Only Num Lock
+toggles from your local keyboard update the saved state. Nested instances skip
+saving and restoring it. The login screen has
 [its own setting](greeter.md#settings). Caps Lock and Scroll Lock always start off.
 
 Repeat settings apply when you save. A change to `num_lock` applies the next time

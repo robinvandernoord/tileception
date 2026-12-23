@@ -128,9 +128,9 @@ way. Editing the file with sudo works too.
   `[keyboard]`, **Ctrl+Space** switches between them. Anyone can pick another
   layout from the bar on the login screen; the greeter remembers it for that
   person.
-- **Num Lock:** the login screen starts with Num Lock the way it was last left
-  there. Set `num_lock` in `[keyboard]` to `"on"` or `"off"` to always start it
-  that way. Sessions have [their own setting](configuration.md#keyboard).
+- **Num Lock:** the login screen restores its last Num Lock state at startup.
+  To force a startup state, set `num_lock` in `[keyboard]` to `"on"` or `"off"`.
+  Sessions have [their own setting](configuration.md#keyboard).
 
 By default, Tileception sessions share their accent colour and wallpaper with
 the greeter. To turn sharing off, set `share = false` in the existing `[greeter]`

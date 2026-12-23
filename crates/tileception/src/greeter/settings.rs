@@ -224,7 +224,7 @@ impl GreeterFile {
         self.with_system(system)
     }
 
-    /// The system's keymap with this file's other keyboard settings.
+    /// Combines the system keymap with this file's other keyboard settings.
     fn with_system(&self, system: Keyboard) -> Keyboard {
         Keyboard {
             repeat_delay: self.keyboard.repeat_delay,
@@ -276,7 +276,7 @@ pub struct Memory {
     pub larger_text: bool,
     /// The login screen in high contrast, until switched off again.
     pub high_contrast: bool,
-    /// Num Lock as it was left on the login screen, if it was ever toggled.
+    /// Last Num Lock state saved by a toggle on the login screen.
     pub num_lock: Option<bool>,
 }
 

@@ -304,7 +304,7 @@ impl Tileception {
         }
     }
 
-    /// This machine's key goes to the machine its keyboard is on.
+    /// Routes local key events to the machine currently receiving keyboard input.
     fn route_key(&mut self, code: smithay::input::keyboard::Keycode, key_state: KeyState, time: u32) {
         let visible =
             self.handoff.held.key(Source::Local, code.raw().saturating_sub(8), key_state == KeyState::Pressed);

@@ -913,8 +913,8 @@ impl Tileception {
                 self.handoff.send(peer, Message::Paused);
             }
         }
-        // After the other machines let go of their keys, which were typed with
-        // their own layout and locks.
+        // Restore the local keyboard after releasing remote keys with their own
+        // layout and locks.
         self.lock_screen_types_here();
         self.handoff.clipboard.fail_all();
         self.pause_streams(None);

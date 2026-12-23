@@ -6,9 +6,9 @@
 //! active), and keys from another machine are typed here with that layout,
 //! its shortcuts included. Programs see one keyboard, so its keymap changes
 //! when a key comes from another keyboard than the last; each keyboard's
-//! Caps Lock and Num Lock are kept for when it types again. A machine also
-//! tells the others its Num Lock, which may have been on since it started or
-//! been pressed while its keys went elsewhere.
+//! Caps Lock and Num Lock states are restored when it types again. Peers also
+//! send their Num Lock state, including the state set at startup and changes
+//! made while forwarding keys.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,7 +29,7 @@ pub(crate) struct Layouts {
     theirs: BTreeMap<PeerId, Keymap>,
     /// What each machine was last told this one types with.
     told: BTreeMap<PeerId, Keymap>,
-    /// The Num Lock each machine was last told, until a key changes it here.
+    /// Last Num Lock state sent to each peer. Cleared when a key changes it locally.
     told_num_lock: BTreeMap<PeerId, bool>,
     /// Each keyboard's locks, kept while another types.
     locks: BTreeMap<Option<PeerId>, Locks>,
@@ -121,13 +121,13 @@ impl Tileception {
         }
     }
 
-    /// A key may have switched Num Lock here only, or here and on the machine
-    /// it went to: every machine is told again before its next key.
+    /// Clears the last sent state so each peer gets Num Lock before its next key.
+    /// Forwarding a key can change Num Lock both locally and on the destination.
     pub(crate) fn num_lock_told_again(&mut self) {
         self.handoff.layouts.told_num_lock.clear();
     }
 
-    /// Another machine's keyboard has Num Lock on or off.
+    /// Updates the active keyboard or saves the peer's Num Lock state for later.
     pub(crate) fn peer_num_lock(&mut self, peer: PeerId, enabled: bool) {
         if self.handoff.layouts.typing == Some(peer) {
             self.set_num_lock(enabled);
@@ -180,8 +180,8 @@ impl Tileception {
         }
     }
 
-    /// The session just locked: the lock screen starts with this machine's
-    /// own layout and locks, also when another machine typed last.
+    /// Restores the local layout and locks for the lock screen even if a remote
+    /// keyboard was active when the session locked.
     pub(crate) fn lock_screen_types_here(&mut self) {
         self.switch_keyboard(None);
     }
@@ -247,8 +247,8 @@ impl Tileception {
         }
     }
 
-    /// Puts back a keyboard's Caps Lock and Num Lock, telling the program
-    /// with the keyboard and the keyboards' lights.
+    /// Restores Caps Lock and Num Lock, updates keyboard LEDs and notifies the
+    /// focused client.
     pub(crate) fn set_locks(&mut self, locks: Locks) {
         let Some(keyboard) = self.seat.get_keyboard() else { return };
         let mut state = keyboard.modifier_state();
@@ -261,9 +261,9 @@ impl Tileception {
         if keyboard.set_modifier_state(state) == 0 {
             return;
         }
-        // smithay goes to the first layout here, without noting it.
+        // Smithay switches to the first layout without reporting the change.
         keyboard.with_xkb_state(self, |mut context| context.set_layout(layout));
-        // smithay reports lights only for keys and keymaps.
+        // Smithay reports LED changes only for key events and keymap changes.
         self.update_lock_lights(keyboard.led_state());
         if let Some(focus) = keyboard.current_focus() {
             let seat = self.seat.clone();
