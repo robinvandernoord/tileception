@@ -812,9 +812,11 @@ impl Tileception {
         if self.draws_lock_screen() {
             self.cursor_status = CursorImageStatus::default_named();
         }
+        // Finding it lays out what is under the pointer: once a frame.
+        let shell_cursor = self.shell_pointer_cursor();
         // Over another machine's window: the pointer its program chose.
         if !self.draws_lock_screen()
-            && self.shell_pointer_cursor().is_none()
+            && shell_cursor.is_none()
             && let Some(elements) = self.remote_cursor_elements(renderer)
         {
             return elements;
@@ -833,8 +835,7 @@ impl Tileception {
             return elements;
         }
         let mut next_frame = None;
-        let status =
-            self.shell_pointer_cursor().map(CursorImageStatus::Named).unwrap_or_else(|| self.cursor_status.clone());
+        let status = shell_cursor.map(CursorImageStatus::Named).unwrap_or_else(|| self.cursor_status.clone());
         let elements = match &status {
             CursorImageStatus::Hidden => Vec::new(),
             CursorImageStatus::Surface(surface) => {

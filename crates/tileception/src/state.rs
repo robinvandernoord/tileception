@@ -312,11 +312,13 @@ pub struct Tileception {
 }
 
 impl Tileception {
+    /// A compositor without a backend yet, whose launcher offers `apps`.
     pub fn new(
         event_loop: &mut EventLoop<'static, Tileception>,
         display: Display<Tileception>,
         config: Config,
         nested: bool,
+        apps: tileception_apps::AppIndex,
     ) -> Self {
         let display_handle = display.handle();
 
@@ -359,7 +361,7 @@ impl Tileception {
 
         let socket_name = Self::listen(display, event_loop);
 
-        let launcher = crate::launcher::Launcher::default();
+        let launcher = crate::launcher::Launcher::new(apps);
         let terminal = std::env::var("TILECEPTION_TERMINAL")
             .ok()
             .or_else(|| config.file.general.terminal.clone())

@@ -350,7 +350,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut event_loop: EventLoop<Tileception> = EventLoop::try_new()?;
     let display: Display<Tileception> = Display::new()?;
-    let mut state = Tileception::new(&mut event_loop, display, config, nested);
+    let mut state =
+        Tileception::new(&mut event_loop, display, config, nested, tileception_apps::AppIndex::scan_default());
     state.init_idle();
     state.computer_startup();
     crate::frame_timing::init(&mut state);
@@ -520,7 +521,9 @@ fn run_greeter(nested: bool, headless: bool) -> Result<(), Box<dyn std::error::E
     config.file.keyboard = file.keymap();
     let mut event_loop: EventLoop<Tileception> = EventLoop::try_new()?;
     let display: Display<Tileception> = Display::new()?;
-    let mut state = Tileception::new(&mut event_loop, display, config, nested);
+    // The login screen starts sessions, not applications.
+    let no_apps = tileception_apps::AppIndex::scan(&[], "");
+    let mut state = Tileception::new(&mut event_loop, display, config, nested, no_apps);
     state.init_idle();
     if headless {
         headless::init(&mut event_loop, &mut state)?;
