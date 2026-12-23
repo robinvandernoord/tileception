@@ -1,10 +1,6 @@
 # Tileception: common tasks. `make` on its own lists them.
 
-<<<<<<< HEAD
-.PHONY: help tools codespace container deps check-deps build clean test fmt lint install uninstall setup install-greeter uninstall-greeter try-greeter nested video deb deb-docker release changelog deslop
-=======
-.PHONY: help tools codespace container deps check-deps build clean test fmt lint install uninstall setup install-greeter uninstall-greeter try-greeter nested web video deb deb-docker release changelog lockfiles
->>>>>>> 012cf4f7ebaf191bdc7933aefa1dbc7a12d4216c
+.PHONY: help tools codespace container deps check-deps build clean test fmt lint install uninstall setup install-greeter uninstall-greeter try-greeter nested web video deb deb-docker release changelog lockfiles deslop
 
 # The binary bootstrap installs here, including when CARGO_HOME is customised.
 export PATH := $(if $(CARGO_HOME),$(CARGO_HOME),$(HOME)/.cargo)/bin:$(PATH)
