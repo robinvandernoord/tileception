@@ -19,8 +19,8 @@ pub enum Source {
 pub struct Held {
     keys: BTreeMap<u32, BTreeSet<Source>>,
     buttons: BTreeMap<u32, BTreeSet<Source>>,
-    /// The window each button went down in; none for one that went down
-    /// elsewhere, as on a panel.
+    /// The window where each button was pressed. Presses outside windows,
+    /// such as on a panel, have no entry.
     windows: BTreeMap<u32, u64>,
 }
 
@@ -46,7 +46,7 @@ impl Held {
         visible
     }
 
-    /// A held button went down in `window`, or in none.
+    /// Records `window` for a held button. An absent window clears the entry.
     pub fn went_down_in(&mut self, button: u32, window: Option<u64>) {
         match window.filter(|_| self.buttons.contains_key(&button)) {
             Some(window) => self.windows.insert(button, window),
@@ -54,7 +54,7 @@ impl Held {
         };
     }
 
-    /// The window each held button went down in, if any.
+    /// Returns the window, if any, where each held button was pressed.
     pub fn button_windows(&self) -> impl Iterator<Item = Option<u64>> + '_ {
         self.buttons.keys().map(|button| self.windows.get(button).copied())
     }
@@ -164,7 +164,7 @@ mod tests {
         assert_eq!(windows(&held), vec![Some(7)]);
         held.button(Source::Peer(1), 272, false);
         assert!(windows(&held).is_empty());
-        // The next press starts afresh, also after a source just left.
+        // A new press starts without a window even after the previous source disconnects.
         held.button(Source::Peer(1), 272, true);
         held.went_down_in(272, Some(7));
         held.release(Source::Peer(1));

@@ -81,21 +81,20 @@ enum Mode {
     Edge(TouchSlot, Edge),
     /// Several fingers that Tileception took for a gesture.
     Gesture { count: usize, centre: Point<f64, Logical>, spread: f64 },
-    /// A gesture ran, or the finger that was the mouse was lifted; ignore
-    /// the fingers until all are lifted.
+    /// Ignore touches until all fingers lift after a gesture runs or the
+    /// finger controlling the pointer lifts.
     Done,
 }
 
 impl Touch {
-    /// Whether a finger holds the left mouse button down, on Tileception's
-    /// own interface.
+    /// Returns true while a touch holds the left mouse button on Tileception's interface.
     pub(crate) fn presses(&self) -> bool {
         matches!(self.mode, Some(Mode::Pointer(_)))
     }
 
-    /// Ends the press of the finger that is the mouse, if `slot` is that
-    /// finger. Fingers still down stay ignored, also one that lands later in
-    /// the same slot.
+    /// Ends the pointer press if `slot` matches the finger that started it.
+    /// Ignore the remaining fingers and any new touches until all fingers lift,
+    /// even if a new touch reuses the same slot.
     fn end_press(&mut self, slot: TouchSlot) -> bool {
         let pressed = self.mode == Some(Mode::Pointer(slot));
         if pressed {
@@ -513,7 +512,7 @@ mod tests {
         // The second finger is still down.
         assert!(touch.end_press(first));
         assert!(!touch.presses());
-        // Another finger in the first one's slot is not the mouse.
+        // A new touch in the first slot stays ignored.
         assert!(!touch.end_press(first));
         assert_eq!(touch.mode, Some(Mode::Done));
     }

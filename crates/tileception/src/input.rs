@@ -1446,9 +1446,9 @@ impl Tileception {
         self.program_button(button, state, time);
     }
 
-    /// Gives a button to the program under the pointer. Remembers the window
-    /// a press went to: a button held without one went down on something of
-    /// Tileception's own.
+    /// Sends the button event to the program under the pointer and records
+    /// the window for a press. Presses on Tileception's own interface have
+    /// no window.
     fn program_button(&mut self, button: u32, state: ButtonState, time: u32) {
         let pointer = self.seat.get_pointer().expect("seat has a pointer");
         pointer.button(self, &ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time });

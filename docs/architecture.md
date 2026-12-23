@@ -285,12 +285,12 @@ another machine, it keeps its tile, size and focus.
   someone else may be using its screen. Keys from the page go to the window alone
   and run none of the machine's shortcuts. When the machine's own pointer or
   keyboard is used, keys the page holds are released, menus it left open close
-  and the focus returns to where it was. While a button is held outside the
-  window and its dialogs, the page's pointer input is dropped until it is
-  released, because the app where the button went down would get it. What counts
-  is where the button went down, not whose menu is open, and a finger on
-  Tileception's own interface counts as a button. A menu left open in another app
-  does not block the page.
+  and the focus returns to where it was. If you hold a button outside the mirrored
+  window and its dialogs, Tileception ignores the page's pointer input until you
+  release the button. The app that received the press would get those events.
+  Tileception checks where the press started, even if a menu is open. A touch on
+  Tileception's own interface counts as a button press. A menu left open in
+  another app still allows pointer input from the page.
 - A hidden window stays live, because it keeps getting frame callbacks. If its
   program stops drawing anyway, the page keeps the last picture and says that the
   window is hidden on the machine.
