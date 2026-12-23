@@ -20,6 +20,10 @@ pub struct WindowRule {
     /// Whether the window is a game, for game mode coming on by itself:
     /// true for one Tileception does not recognise, false to keep it off.
     pub game: Option<bool>,
+    /// Whether a two-finger drag on a touchscreen scrolls the window (true)
+    /// or goes to it as touch (false). Unset, Tileception does it for the
+    /// terminals it knows cannot scroll by touch themselves.
+    pub touch_scroll: Option<bool>,
     /// Tell the window it is at least `DESKTOP_WIDTH` wide and draw it
     /// scaled down into a narrower tile, so it keeps its desktop layout.
     pub desktop_size: Option<bool>,
@@ -33,6 +37,7 @@ pub struct Decision {
     pub fullscreen: bool,
     pub minimized: bool,
     pub game: Option<bool>,
+    pub touch_scroll: Option<bool>,
     pub desktop_size: bool,
 }
 
@@ -55,6 +60,7 @@ pub fn decide(rules: &[WindowRule], app_id: &str, title: &str) -> Decision {
         decision.fullscreen = rule.fullscreen.unwrap_or(decision.fullscreen);
         decision.minimized = rule.minimized.unwrap_or(decision.minimized);
         decision.game = rule.game.or(decision.game);
+        decision.touch_scroll = rule.touch_scroll.or(decision.touch_scroll);
         decision.desktop_size = rule.desktop_size.unwrap_or(decision.desktop_size);
     }
     decision
@@ -136,5 +142,17 @@ mod tests {
         assert_eq!(decide(&rules, "kitty", "bash"), Decision::default());
         assert!(validate(&rules).is_ok());
         assert!(validate(&[WindowRule::default()]).is_err());
+    }
+
+    #[test]
+    fn touch_scroll_keeps_the_last_rule_that_sets_it() {
+        let rule =
+            |app_id: &str, touch_scroll| WindowRule { app_id: Some(app_id.into()), touch_scroll, ..Default::default() };
+        let rules = [rule("org.gnome.*", Some(true)), rule("org.gnome.Console", Some(false)), rule("*Console", None)];
+        assert_eq!(decide(&rules, "org.gnome.Ptyxis", "").touch_scroll, Some(true));
+        assert_eq!(decide(&rules, "org.gnome.Console", "").touch_scroll, Some(false));
+        assert_eq!(decide(&rules, "foot", "").touch_scroll, None);
+        let reversed: Vec<_> = rules.into_iter().rev().collect();
+        assert_eq!(decide(&reversed, "org.gnome.Console", "").touch_scroll, Some(true));
     }
 }
