@@ -81,8 +81,27 @@ enum Mode {
     Edge(TouchSlot, Edge),
     /// Several fingers that Tileception took for a gesture.
     Gesture { count: usize, centre: Point<f64, Logical>, spread: f64 },
-    /// A gesture ran; ignore the fingers until all are lifted.
+    /// Ignore touches until all fingers lift after a gesture runs or the
+    /// finger controlling the pointer lifts.
     Done,
+}
+
+impl Touch {
+    /// Returns true while a touch holds the left mouse button on Tileception's interface.
+    pub(crate) fn presses(&self) -> bool {
+        matches!(self.mode, Some(Mode::Pointer(_)))
+    }
+
+    /// Ends the pointer press if `slot` matches the finger that started it.
+    /// Ignore the remaining fingers and any new touches until all fingers lift,
+    /// even if a new touch reuses the same slot.
+    fn end_press(&mut self, slot: TouchSlot) -> bool {
+        let pressed = self.mode == Some(Mode::Pointer(slot));
+        if pressed {
+            self.mode = Some(Mode::Done);
+        }
+        pressed
+    }
 }
 
 /// The middle of the fingers and their mean distance from it.
@@ -372,8 +391,11 @@ impl Tileception {
                 let touch = self.seat.get_touch().expect("seat has touch");
                 touch.up(self, &UpEvent { slot, serial: SERIAL_COUNTER.next_serial(), time });
             }
-            Some(Mode::Pointer(first)) if first == slot => self.on_button(BTN_LEFT, ButtonState::Released, time),
-            _ => {}
+            _ => {
+                if self.touch.end_press(slot) {
+                    self.on_button(BTN_LEFT, ButtonState::Released, time);
+                }
+            }
         }
     }
 
@@ -480,6 +502,20 @@ pub(crate) fn map_absolute_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_ends_with_its_own_finger() {
+        let [first, second] = [0, 1].map(|slot| TouchSlot::from(Some(slot)));
+        let mut touch = Touch { mode: Some(Mode::Pointer(first)), ..Touch::default() };
+        assert!(!touch.end_press(second));
+        assert!(touch.presses());
+        // The second finger is still down.
+        assert!(touch.end_press(first));
+        assert!(!touch.presses());
+        // A new touch in the first slot stays ignored.
+        assert!(!touch.end_press(first));
+        assert_eq!(touch.mode, Some(Mode::Done));
+    }
 
     #[test]
     fn absolute_position_follows_all_output_transforms() {

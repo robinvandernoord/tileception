@@ -19,6 +19,9 @@ pub enum Source {
 pub struct Held {
     keys: BTreeMap<u32, BTreeSet<Source>>,
     buttons: BTreeMap<u32, BTreeSet<Source>>,
+    /// The window where each button was pressed. Presses outside windows,
+    /// such as on a panel, have no entry.
+    windows: BTreeMap<u32, u64>,
 }
 
 /// What to let go of after a source left.
@@ -36,7 +39,24 @@ impl Held {
 
     /// Whether programs should see this button change.
     pub fn button(&mut self, source: Source, button: u32, pressed: bool) -> bool {
-        change(&mut self.buttons, source, button, pressed)
+        let visible = change(&mut self.buttons, source, button, pressed);
+        if visible {
+            self.windows.remove(&button);
+        }
+        visible
+    }
+
+    /// Records `window` for a held button. An absent window clears the entry.
+    pub fn went_down_in(&mut self, button: u32, window: Option<u64>) {
+        match window.filter(|_| self.buttons.contains_key(&button)) {
+            Some(window) => self.windows.insert(button, window),
+            None => self.windows.remove(&button),
+        };
+    }
+
+    /// Returns the window, if any, where each held button was pressed.
+    pub fn button_windows(&self) -> impl Iterator<Item = Option<u64>> + '_ {
+        self.buttons.keys().map(|button| self.windows.get(button).copied())
     }
 
     /// The buttons a source holds.
@@ -127,6 +147,29 @@ mod tests {
         assert!(held.key(Source::Local, KEY_A, true));
         assert!(!held.key(Source::Peer(1), KEY_A, false));
         assert!(held.holds(Source::Local));
+    }
+
+    #[test]
+    fn a_button_keeps_the_window_it_went_down_in_until_its_last_holder_lets_go() {
+        let windows = |held: &Held| held.button_windows().collect::<Vec<_>>();
+        let mut held = Held::default();
+        held.key(Source::Local, KEY_A, true);
+        held.went_down_in(272, Some(7));
+        assert!(windows(&held).is_empty());
+        held.button(Source::Local, 272, true);
+        assert_eq!(windows(&held), vec![None]);
+        held.went_down_in(272, Some(7));
+        held.button(Source::Peer(1), 272, true);
+        held.button(Source::Local, 272, false);
+        assert_eq!(windows(&held), vec![Some(7)]);
+        held.button(Source::Peer(1), 272, false);
+        assert!(windows(&held).is_empty());
+        // A new press starts without a window even after the previous source disconnects.
+        held.button(Source::Peer(1), 272, true);
+        held.went_down_in(272, Some(7));
+        held.release(Source::Peer(1));
+        held.button(Source::Local, 272, true);
+        assert_eq!(windows(&held), vec![None]);
     }
 
     #[test]

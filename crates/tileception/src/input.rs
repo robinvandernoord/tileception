@@ -1123,9 +1123,7 @@ impl Tileception {
         // A game's clicks are its own, with Super or the drag modifier held
         // too: none of Tileception's window gestures.
         if self.game_has_pointer() {
-            let pointer = self.seat.get_pointer().expect("seat has a pointer");
-            pointer.button(self, &ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time });
-            pointer.frame(self);
+            self.program_button(button, state, time);
             return;
         }
         // Before the shell's buttons capture the press, so a click on one in
@@ -1426,8 +1424,7 @@ impl Tileception {
                 return;
             }
             let Some(shown) = under else {
-                pointer.button(self, &ButtonEvent { button, state, serial, time });
-                pointer.frame(self);
+                self.program_button(button, state, time);
                 return;
             };
             if self.world.focus() != Some(shown.window_id) {
@@ -1446,8 +1443,20 @@ impl Tileception {
         if self.button_to_owner(button, state) {
             return;
         }
-        pointer.button(self, &ButtonEvent { button, state, serial, time });
+        self.program_button(button, state, time);
+    }
+
+    /// Sends the button event to the program under the pointer and records
+    /// the window for a press. Presses on Tileception's own interface have
+    /// no window.
+    fn program_button(&mut self, button: u32, state: ButtonState, time: u32) {
+        let pointer = self.seat.get_pointer().expect("seat has a pointer");
+        pointer.button(self, &ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time });
         pointer.frame(self);
+        if state == ButtonState::Pressed {
+            let window = pointer.current_focus().and_then(|surface| self.window_of(&surface));
+            self.handoff.held.went_down_in(button, window.map(|window| window.0));
+        }
     }
 
     /// The window whose tab is under a point.
