@@ -33,6 +33,28 @@ For a focused layout-engine test run:
 cargo plane test -p tileception-core
 ```
 
+### Cargo features
+
+The `tileception` crate has two features, both on by default. The Make targets
+and packages keep them.
+
+| Feature       | Enables                                                |
+| ------------- | ------------------------------------------------------ |
+| `nested`      | `--nested`, running in a window inside another desktop |
+| `handoff-web` | Browsers connecting to handoff over WebTransport       |
+
+Together they pull in about 75 crates that nothing else uses. For
+headless-only work, or a clean build on a small machine, leave them out:
+
+```sh
+cargo plane build -p tileception --no-default-features
+```
+
+Add `--features nested` or `--features handoff-web` to keep one of them. A build
+without `nested` exits with an error for `--nested`, and also when started
+without a mode inside another desktop, so pass `--headless`. `make lint` checks
+the crate without either feature as well.
+
 ### Independent crates
 
 `tileception-apps`, `tileception-auth`, `tileception-notify` and

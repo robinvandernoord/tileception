@@ -123,6 +123,7 @@ mod ui;
 mod updates;
 mod wake;
 mod wallpaper;
+#[cfg(feature = "nested")]
 mod winit;
 mod x11_paste;
 mod xwayland;
@@ -163,7 +164,8 @@ A command after `--` is started once the compositor is up.
 
 Modes:
   (none)        nested when WAYLAND_DISPLAY or DISPLAY is set, else the session
-  --nested      run in a window inside another desktop
+  --nested      run in a window inside another desktop (needs a build with
+                the `nested` feature, on by default)
   --session     run on the hardware (from a TTY or login manager)
   --headless    no screen, for scripted tests; screenshots still work
   --greeter     the login screen, for greetd: on the hardware unless
@@ -342,6 +344,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             || std::env::var_os("WAYLAND_DISPLAY").is_some()
             || std::env::var_os("DISPLAY").is_some()
     };
+    if nested && !cfg!(feature = "nested") {
+        eprintln!(
+            "tileception: this build has no nested mode (built without the `nested` feature); \
+             run with --headless or rebuild with default features"
+        );
+        std::process::exit(1);
+    }
     if greeter {
         return run_greeter(nested, headless);
     }
@@ -359,6 +368,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if headless {
         headless::init(&mut event_loop, &mut state)?;
     } else if nested {
+        // Without the feature, main has already refused to nest.
+        #[cfg(feature = "nested")]
         winit::init(&mut event_loop, &mut state)?;
     } else {
         udev::init(&mut event_loop, &mut state)?;
@@ -528,6 +539,8 @@ fn run_greeter(nested: bool, headless: bool) -> Result<(), Box<dyn std::error::E
     if headless {
         headless::init(&mut event_loop, &mut state)?;
     } else if nested {
+        // Without the feature, main has already refused to nest.
+        #[cfg(feature = "nested")]
         winit::init(&mut event_loop, &mut state)?;
     } else {
         udev::init(&mut event_loop, &mut state)?;
