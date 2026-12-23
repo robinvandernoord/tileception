@@ -1027,7 +1027,8 @@ keys to `~/.config/tileception/home-devices.json`, readable by you only. After
 that the page lists the devices and whether they answer. **Refresh devices**
 fetches the list again, for example after adding a light in the app; with a
 saved Access Secret it needs no typing. An import runs in the background, and
-**Stop** cancels it.
+**Stop** cancels it. If it stops or fails, your saved devices and account stay as
+they were, and **Try again** repeats it.
 
 Two uses of the cloud keep the Access Secret in the device file. Each has a
 switch on the page:

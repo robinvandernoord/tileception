@@ -207,6 +207,7 @@ impl Page {
         let state = lock(&self.state);
         let file = shown.path.and_then(|path| store::load(path).ok());
         let importing = state.running.is_some();
+        let failed = !importing && !state.error.is_empty();
         let access = state
             .typed
             .clone()
@@ -255,7 +256,25 @@ impl Page {
                 items.push(group("2. Connect your Tuya account", false, account));
             }
             Some(file) => {
-                items.push(group("Devices", false, device_items(shown, file, importing)));
+                // Apply took the page's edits when the import started, so
+                // another try needs a button. It goes first, under the
+                // status line that says what went wrong.
+                if failed {
+                    items.push(text(
+                        "Your saved devices and account were not changed. Try again with the account below, or change \
+                         it first.",
+                    ));
+                    items.push(Item::Buttons(Buttons {
+                        buttons: vec![FooterAction { primary: true, ..button("Try again", "connect") }],
+                    }));
+                }
+                let fetch = if importing {
+                    Some(button("Stop", "stop_import"))
+                } else {
+                    // Try again does the same.
+                    (!failed).then(|| button("Refresh devices", "connect"))
+                };
+                items.push(group("Devices", false, device_items(shown, file, fetch)));
                 let choices = readings_fields(file);
                 if !choices.is_empty() {
                     let mut history = vec![text(
@@ -268,7 +287,7 @@ impl Page {
                 items.push(group("Cloud", false, cloud_rows(&access, !importing)));
                 account.push(text("Applying a change here fetches the devices again."));
                 account.extend(account_fields(&access));
-                items.push(group("Tuya account", !importing && state.error.is_empty(), account));
+                items.push(group("Tuya account", !importing && !failed, account));
                 items.push(trouble);
             }
         }
@@ -471,7 +490,7 @@ fn cloud_rows(access: &Access, enabled: bool) -> Vec<Item> {
     ]
 }
 
-fn device_items(shown: &Shown<'_>, file: &DeviceFile, importing: bool) -> Vec<Item> {
+fn device_items(shown: &Shown<'_>, file: &DeviceFile, fetch: Option<FooterAction>) -> Vec<Item> {
     let saved;
     let listed = match &shown.live {
         Some(live) => live,
@@ -505,10 +524,8 @@ fn device_items(shown: &Shown<'_>, file: &DeviceFile, importing: bool) -> Vec<It
             ..Row::default()
         })
     }));
-    let fetch = if importing { button("Stop", "stop_import") } else { button("Refresh devices", "connect") };
-    items.push(Item::Buttons(Buttons {
-        buttons: vec![fetch, link("Cloud projects", "https://platform.tuya.com/cloud")],
-    }));
+    let projects = link("Cloud projects", "https://platform.tuya.com/cloud");
+    items.push(Item::Buttons(Buttons { buttons: fetch.into_iter().chain([projects]).collect() }));
     items
 }
 
@@ -779,7 +796,7 @@ mod tests {
         page.stop();
     }
 
-    /// A proxy that refuses at once, so that no test reaches the cloud.
+    /// Whether the page has an import going.
     fn running(page: &Page) -> bool {
         lock(&page.state).running.is_some()
     }
@@ -811,6 +828,30 @@ mod tests {
         let sent = json!({ "client_id": "id", "secret": "", "region": "eu", "cloud_sensors": true });
         let (_, started) = page.submit(Some(&path), &sent, false, None, None).unwrap();
         assert!(!started && lock(&page.state).typed.is_none() && lock(&page.state).error.is_empty());
+        assert_eq!(store::load(&path).unwrap(), device_file(true));
+    }
+
+    #[test]
+    fn a_stopped_account_change_offers_another_try() {
+        let dir = folder("retry");
+        let path = dir.0.join("devices.json");
+        store::save(&path, &device_file(true)).unwrap();
+        let page = Page::default();
+        let offered = |page: &Page| {
+            let block = page.block(&Shown { path: Some(&path), ..Shown::default() });
+            block.views[0].items.iter().any(|item| {
+                matches!(item, Item::Buttons(Buttons { buttons }) if buttons.iter().any(|button| button.title == "Try again"))
+            })
+        };
+        assert!(!offered(&page));
+        let other = Access { client_id: "other".into(), ..Access::saved(device_file(true).cloud.as_ref().unwrap()) };
+        stopped(&page, other);
+        assert!(offered(&page));
+        // The button sends the page as it is shown, without edits.
+        let sent = json!({ "client_id": "other", "secret": "", "region": "eu" });
+        let (_, started) = page.submit(Some(&path), &sent, true, None, None).unwrap();
+        assert!(started && running(&page) && !offered(&page));
+        assert_eq!(lock(&page.state).typed.as_ref().unwrap().client_id, "other");
         assert_eq!(store::load(&path).unwrap(), device_file(true));
     }
 
