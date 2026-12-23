@@ -203,15 +203,14 @@ impl Retry {
         self.failures == 1
     }
 
-    /// Counts a frame that was queued. Returns whether it failed before.
+    /// Records a successful queue and returns whether earlier attempts failed.
     pub fn succeeded(&mut self) -> bool {
         let failed = self.failures > 0;
         self.clear();
         failed
     }
 
-    /// Nothing is left to try again, without a frame that says it recovered:
-    /// a pass came out empty.
+    /// Clears the retry state after an empty render pass.
     pub fn clear(&mut self) {
         *self = Retry::default();
     }
@@ -422,12 +421,12 @@ mod tests {
             pacing.passed(false, false, false);
         }
         assert_eq!(pacing.next(Due::Never.min(retry.due()), now), Some((RETRY_MAX, true)));
-        // Once a frame is queued, nothing more: it recovered, once.
+        // Queueing a frame clears the retry and reports recovery once.
         assert!(retry.succeeded());
         assert_eq!(retry.due(), Due::Never);
         assert!(!retry.succeeded());
-        // An empty pass ends the retries too, but is no recovery, and the
-        // next failure is the first in a row again.
+        // An empty pass clears the retry and failure count without reporting
+        // recovery. The next failure starts a new streak.
         retry.failed(now);
         retry.clear();
         assert_eq!(retry.due(), Due::Never);

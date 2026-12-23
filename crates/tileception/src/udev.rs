@@ -124,12 +124,12 @@ struct Gpu {
     renderer: Option<GlesRenderer>,
 }
 
-/// What queueing a frame needs of a screen's DRM output. Tests stand in for
-/// it, as only a real one can have its page flip rejected.
+/// DRM output operations for queueing frames and handling failures.
+/// Tests use this trait to simulate a driver rejecting a page flip.
 trait Scanout {
-    /// Queues the frame drawn last.
+    /// Queues the most recently rendered frame.
     fn queue(&mut self, done: FrameDone) -> Result<(), String>;
-    /// Forgets what the buffers hold, so the next frame draws all of it.
+    /// Resets buffer ages so the next frame redraws the entire output.
     fn reset_buffer_ages(&mut self);
 }
 
@@ -257,10 +257,10 @@ impl<S: Scanout> Lit<S> {
     /// the first failure in a row is a warning, so a screen that keeps
     /// failing does not fill the log.
     ///
-    /// Smithay counts the frame's scene and buffer as drawn even when the
-    /// screen never shows them, so an unchanged scene would then come out
-    /// empty and the old picture stay. Without the buffers' ages the next
-    /// pass draws the whole screen; unlike a scanout reset, nothing blanks.
+    /// Smithay updates its scene and buffer state even if the frame never
+    /// reaches the display. Without a buffer age reset, an unchanged scene
+    /// can produce no damage and leave the old frame on screen. Resetting
+    /// buffer ages forces a full redraw without blanking the display.
     fn failed(&mut self, now: Instant, error: &str) {
         self.drm_output.reset_buffer_ages();
         let name = self.output.name();
@@ -271,9 +271,9 @@ impl<S: Scanout> Lit<S> {
         }
     }
 
-    /// Queues the frame just drawn, for a desktop and a mirroring screen
-    /// alike. Returns whether it was queued; a rejected one is counted for
-    /// a retry, as `now`, and nothing waits for its flip any more.
+    /// Queues the rendered frame on a desktop or mirror output. Returns
+    /// whether queueing succeeded. On rejection, schedules a retry from
+    /// `now` and clears any wait for the page flip.
     fn queue(&mut self, done: FrameDone, locked: bool, now: Instant) -> bool {
         if let Err(error) = self.drm_output.queue(done) {
             self.failed(now, &format!("queue frame: {error}"));
@@ -288,19 +288,19 @@ impl<S: Scanout> Lit<S> {
         true
     }
 
-    /// Counts a pass that changed nothing on screen: what was committed is
-    /// already shown. That holds after a failure too, as [`Lit::failed`]
-    /// dropped what could make a pass come out empty wrongly: there is
-    /// nothing left to try again.
+    /// Marks the lock state as displayed and clears retries after an empty
+    /// pass. The display is already up to date. After a failure,
+    /// [`Lit::failed`] resets buffer ages so stale damage history cannot
+    /// produce an empty pass.
     fn drew_nothing(&mut self, locked: bool) {
         self.lock_queued = locked;
         self.lock_shown = locked;
         self.retry.clear();
     }
 
-    /// Ends a mirroring screen's pass, given whether what it drew `changed`
-    /// anything or why it could not be drawn. Returns whether a frame was
-    /// queued.
+    /// Handles the mirror render result in `changed`. Queues a changed
+    /// frame, clears retries after an empty pass, or schedules a retry on
+    /// error. Returns whether queueing succeeded.
     fn finish_mirror(&mut self, changed: Result<bool, String>, locked: bool, now: Instant) -> bool {
         match changed {
             Ok(true) => self.queue(FrameDone { feedback: None, fifo: Vec::new() }, locked, now),
@@ -1548,7 +1548,7 @@ mod tests {
 
     const SCREEN: (i32, i32) = (1920, 1080);
 
-    /// Buffers without memory behind them.
+    /// Allocates test buffers with no pixel storage.
     struct NoMemory;
     struct NoMemoryBuffer(Size<i32, BufferCoords>, Format);
 
@@ -1577,26 +1577,26 @@ mod tests {
         }
     }
 
-    /// Stands in for a DRM output: the parts of Smithay's `DrmCompositor`
-    /// that decide whether a frame comes out empty, used in the order it
-    /// uses them, with a driver that can reject frames.
+    /// Simulates DRM output with a driver that can reject frames. Uses
+    /// the same damage tracking and buffer submission order as Smithay's
+    /// `DrmCompositor`.
     struct Screen {
         swapchain: Swapchain<NoMemory>,
         tracker: OutputDamageTracker,
-        /// Drawn and not queued yet.
+        /// Rendered frame awaiting submission.
         next: Option<Slot<NoMemoryBuffer>>,
-        /// On the monitor, so its buffer stays held.
+        /// Displayed frame. Holds the buffer while it is on screen.
         shown: Option<Slot<NoMemoryBuffer>>,
-        /// The driver rejects page flips.
+        /// Whether the simulated driver rejects page flips.
         rejects: bool,
-        /// Whether a reset does anything: without it Smithay's mistake shows.
+        /// Whether to reset buffer ages. Disabling resets reproduces the stale frame.
         resets: bool,
     }
 
     impl Scanout for Screen {
         fn queue(&mut self, _: FrameDone) -> Result<(), String> {
             let slot = self.next.take().expect("a drawn frame");
-            // Smithay does this before the page flip.
+            // Smithay marks the swapchain buffer submitted before the page flip.
             self.swapchain.submitted(&slot);
             if self.rejects {
                 return Err("rejected".into());
@@ -1652,7 +1652,7 @@ mod tests {
     }
 
     impl Lit<Screen> {
-        /// `render_frame`: returns what was drawn.
+        /// Simulates `render_frame` and returns the output damage.
         fn render(&mut self, scene: &[SolidColorRenderElement]) -> Damage {
             let screen = &mut self.drm_output;
             // Smithay keeps a frame that was not queued until the next pass.
@@ -1664,8 +1664,8 @@ mod tests {
             damage
         }
 
-        /// Ends a pass as `render_udev` does for a desktop, and
-        /// `render_mirror` for a mirroring screen.
+        /// Finishes the pass as `render_udev` does for desktops and
+        /// `render_mirror` does for mirrors.
         fn finish(&mut self, mirrors: bool, changed: bool, now: Instant) -> bool {
             if mirrors {
                 self.finish_mirror(Ok(changed), true, now)
@@ -1677,23 +1677,23 @@ mod tests {
             }
         }
 
-        /// Draws `scene` and ends the pass. Returns what was drawn, and
-        /// whether a frame was queued.
+        /// Renders `scene` and finishes the pass. Returns the output damage
+        /// and whether a frame was queued.
         fn pass(&mut self, mirrors: bool, scene: &[SolidColorRenderElement], now: Instant) -> (Damage, bool) {
             let damage = self.render(scene);
             let queued = self.finish(mirrors, damage.is_some(), now);
             (damage, queued)
         }
 
-        /// The page flip completed.
+        /// Simulates page flip completion.
         fn vblank(&mut self) {
             self.frame_pending = false;
             self.lock_shown = self.lock_queued;
         }
 
-        /// Draws `scene` again, still, after it failed: it is queued whole.
-        /// Without the reset, Smithay finds nothing to draw and the monitor
-        /// keeps what it showed.
+        /// Retries the unchanged `scene` after a failure. Checks for a
+        /// full redraw after resetting buffer ages. With resets disabled,
+        /// Smithay reports no damage and the old frame stays on screen.
         fn assert_retried(&mut self, mirrors: bool, scene: &[SolidColorRenderElement], now: Instant) {
             assert!(!self.frame_pending);
             assert!(self.retry.waiting(now), "a failed frame is tried again");
@@ -1713,9 +1713,9 @@ mod tests {
         SolidColorRenderElement::new(element.clone(), geometry, commit, [0.2, 0.4, 0.6, 1.0], Kind::Unspecified)
     }
 
-    /// Scenes before and after a change: a desktop on which a window moves,
-    /// and a mirroring screen's one full picture, drawn anew. With each,
-    /// whether it is the mirroring screen's.
+    /// Returns before-and-after scenes with a flag for mirror output.
+    /// The desktop scene moves a window. The mirror scene redraws its
+    /// full-screen image.
     fn scenes() -> [(bool, [Vec<SolidColorRenderElement>; 2]); 2] {
         let (window, wallpaper, picture) = (Id::new(), Id::new(), Id::new());
         let first = CommitCounter::default();
@@ -1773,7 +1773,7 @@ mod tests {
                 // The newest buffer is free again.
                 lit.drm_output.shown = None;
 
-                // Drawn but never queued.
+                // Render the frame without queueing it.
                 assert!(lit.render(&after).is_some());
                 if mirrors {
                     assert!(!lit.finish_mirror(Err("render sync".into()), true, now));
