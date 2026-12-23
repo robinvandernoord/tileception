@@ -1120,22 +1120,10 @@ impl Tileception {
                         .controls
                         .get(index)
                         .is_some_and(|(_, control)| matches!(control, Control::Fold(name, _) if name == title)));
-                    if focused {
-                        let ring = Shape { border_width: 1., border: theme.accent, radius: 8., ..Default::default() };
-                        painter.shape(*rect, ring);
-                    }
-                    painter.text(
-                        title,
-                        Rect::new(rect.x + PAD, rect.y, rect.w - 2. * PAD - 24., rect.h),
-                        Style::new(12., theme.text).weight(500),
-                    );
-                    let colour = if rect.contains(pointer) { theme.text } else { theme.muted };
-                    painter.glyph(
-                        if *folded { glyph::CHEVRON_DOWN } else { glyph::CHEVRON_UP },
-                        Rect::new(rect.right() - PAD - 16., rect.y, 16., rect.h),
-                        13,
-                        colour,
-                    );
+                    // Inside the card's border, its label in line with the card's text.
+                    let inside = Rect::new(rect.x + 4., rect.y + 4., rect.w - 8., rect.h - 8.);
+                    let heading = Button::quiet(title).disclosure(!folded).focused(focused);
+                    painter.button(inside, heading, rect.contains(pointer));
                 }
                 Laid::Text { text, rect } => {
                     let colour = if text.alert { theme.danger } else { theme.muted };
