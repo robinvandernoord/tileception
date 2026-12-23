@@ -1,0 +1,94 @@
+version = "0.33.0"
+date = 2026-12-23
+lede = "Plugins can now have their own Settings pages, show cards at the bottom of the screen and suggest launcher results without a prefix. The desktop now stays responsive when you type a path on a hung mount or when D-Bus gets stuck at login."
+
+[[features]]
+area = "settings"
+title = "Plugins can add a page to Settings"
+text = "Plugin pages appear below Tileception's own pages in the Settings sidebar. Edit the fields and switches, then click **Apply changes** to send your changes to the plugin or **Discard** to discard them. Enter `plugins configure <id>` in the launcher to open the plugin's page. If it has no page, the command reruns the plugin's setup."
+
+[features.media]
+kind = "image"
+src = "settings-after.jpg"
+alt = "Lamps page in Settings with a Read sensors switch, Discard and Apply changes buttons, and fields for the bridge address, room and API key"
+caption = "A plugin's page appears below Tileception's own pages in the Settings sidebar."
+
+[[features]]
+area = "plugins"
+title = "Plugins can show cards at the bottom of the screen"
+text = "A plugin can show a card where volume and brightness cards appear. For example, it can show a lamp's brightness after you use a key binding. Each new card replaces any card already on screen from the same plugin. Set `osd = false` under `[media]` to turn these cards off."
+
+[features.media]
+kind = "image"
+src = "osd-after.jpg"
+alt = "A card at the bottom of the screen shows a brightness bar for Desk lamp at 40%"
+caption = "A plugin shows a lamp's brightness where volume and brightness cards usually appear."
+
+[[features]]
+area = "notifications"
+title = "Any program can ring an alarm"
+text = "Like a Timers alarm, a notification in the `x-tileception.alarm` category plays the alarm sound from your notification sound set (Vibes, Knock or Breath). The sound repeats until you dismiss the notification or two minutes pass. For example, run `notify-send --urgency=critical --category=x-tileception.alarm \"Tea is ready\"`. Turn on **Alarms still ring** in the Silent menu to hear alarms in Silent mode."
+
+[[features]]
+area = "launcher"
+title = "Plugins can suggest launcher results without a prefix"
+text = "Plugins can now suggest results even if you leave out their prefix in the launcher. For example, Timers suggests a timer when you type \"set a timer for 10 minutes\". Plugin suggestions appear above the other results. To keep a plugin from seeing what you type, set `answers = false` under `[plugins.<id>.launcher]` in `config.toml`. Like the launcher does for apps, plugins can rank results by how often and how recently you've picked them."
+
+[[features]]
+area = "panel"
+title = "Scroll to adjust plugin levels in the notification panel"
+text = "Scroll over a level bar in a plugin's block to adjust the level, such as a lamp's brightness, just as you would with a volume slider. Each scroll wheel step changes the level by 5. On a labelled bar, each step moves to the next or previous label, such as from Warm to Neutral."
+
+[[features]]
+area = "dashboard"
+title = "Plugin cards on the dashboard can show an image"
+text = "Plugin cards on the welcome screen's dashboard can show an image, such as cover art or an avatar. New dashboard items appear after notifications. If you drag the chips in your bar to reorder them, the dashboard shows media and plugin items in the same order."
+
+[[features]]
+area = "cli"
+title = "Panel and Bluetooth commands moved to `tileception msg plugin`"
+text = "To control a plugin's block in the notification panel, use `tileception msg plugin <id> panel` followed by `fold` to collapse it or `unfold` to expand it. Use `view <title>` to switch views or `select <row>` to select a row. These commands replace `tileception msg home fold`, `unfold`, `rooms`, `all` and `select`. For Bluetooth, use `tileception msg plugin bluetooth status` or `tileception msg plugin bluetooth command '{\"text\": \"on\"}'` in place of `tileception msg bluetooth`. The old commands now show their replacements. Update any key bindings and scripts that use the old commands."
+
+[[fixes]]
+area = "pointer"
+text = "With `shake_to_find` on, moving the mouse in circles no longer enlarges the pointer by default. Under `[pointer]`, set `circle_max_size` above 1 to let circles enlarge the pointer, and use `shake_max_size` to limit how large it gets when you shake the mouse."
+
+[[fixes]]
+area = "launcher"
+text = "Typing a path in the launcher no longer freezes the desktop when a folder is on a slow or hung mount."
+
+[[fixes]]
+area = "xwayland"
+text = "If D-Bus or systemd is slow or stuck at login, the desktop now stays responsive."
+
+[[fixes]]
+area = "doctor"
+issue = 218
+text = "The desktop stays responsive when you close a Wizard session or reload the configuration while the agent, a media player or the sound server is unresponsive."
+
+[[fixes]]
+area = "ui"
+issue = 221
+text = "The desktop stays responsive while it loads uncached icons or reads files for the Wizard's agent or `tileception msg copy-image`. An icon's space stays empty until the icon loads."
+
+[[fixes]]
+area = "cli"
+issue = 217
+text = "A program that connects to Tileception's socket and then stops responding no longer holds up the desktop."
+
+[[fixes]]
+area = "notifications"
+issue = 203
+text = "Tileception scales down large notification pictures as they arrive, so notification history uses less memory and the bar no longer stalls while the pictures are resized."
+
+[[fixes]]
+area = "handoff"
+text = "When messages from a browser you're using as a screen stop reaching your computer, the browser can now reconnect after 6 seconds without a ping reply. The screen could previously freeze for 20 seconds. The browser also reconnects if sending fails."
+
+[[fixes]]
+area = "launcher"
+text = "The launcher now detects apps you install or change while it scans for apps."
+
+[[fixes]]
+area = "compositor"
+text = "Tileception does less work while the desktop is idle."
