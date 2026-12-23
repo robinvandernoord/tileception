@@ -1,6 +1,6 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# # This Pillow has no wheel for Python 3.15, where uv would compile it.
+# # Pillow 12.0.0 has no wheel for Python 3.15, so uv would build it from source.
 # requires-python = ">=3.11,<3.15"
 # dependencies = ["markdown-it-py==4.0.0", "pillow==12.0.0"]
 # ///
@@ -211,7 +211,7 @@ def plain_text(tokens):
 
 
 def image(path, alt):
-    """An img tag with the picture's size, so the page keeps its place while it loads."""
+    """Return an img tag with the image dimensions to reserve space while the image loads."""
     with Image.open(PUBLIC / "changelog" / path) as picture:
         width, height = picture.size
     return f'<img src="{path}" alt="{alt}" width="{width}" height="{height}" loading="lazy" />'
