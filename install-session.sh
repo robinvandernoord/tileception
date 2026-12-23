@@ -7,6 +7,10 @@
 # resources/tileception-setup, such as --preset minimal or --greeter
 # tileception, and applied at the end. `make setup` asks the questions.
 #
+# The smart home plugin is installed too with SMART_HOME=yes, when the config
+# still has the old [home] section switched on, or when it is there already.
+# SMART_HOME=no leaves it out.
+#
 # Safe to run from inside a Tileception session: the running compositor keeps
 # going until the end, then is offered a restart into the new build in the
 # same session (open windows close). RESTART=yes or RESTART=no answers that
@@ -37,7 +41,22 @@ sudo -v
 bindir="$HOME/.local/bin"
 # dev-install (Cargo.toml) rebuilds faster after an edit than release.
 build=target/dev-install/tileception
-cargo plane build --profile dev-install -p tileception -p tileception-updates
+config="${XDG_CONFIG_HOME:-$HOME/.config}/tileception/config.toml"
+home_manifest="$HOME/.local/share/tileception/plugins/home.toml"
+smart_home=${SMART_HOME:-}
+if [ -z "$smart_home" ]; then
+    if [ -e "$bindir/tileception-home" ] || { [ -e "$config" ] && awk '
+        /^[[:space:]]*\[/ { home = /^[[:space:]]*\[[[:space:]]*home[[:space:]]*\]/ }
+        home && /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*true/ { on = 1 }
+        END { exit !on }' "$config"; }; then
+        smart_home=yes
+    fi
+fi
+case $smart_home in
+    yes|1|true) smart_home=yes ;;
+    *) smart_home="" ;;
+esac
+cargo plane build --profile dev-install -p tileception -p tileception-updates ${smart_home:+-p tileception-home}
 scripts/build-clipboard-helper.sh target/dev-install
 mkdir -p "$bindir"
 install -m 755 "$build" "$bindir/tileception"
@@ -53,6 +72,19 @@ install -m 755 resources/tileception-setup "$bindir/tileception-setup"
 install -D -m 644 resources/fastfetch/logo "$HOME/.local/share/fastfetch/logos/tileception"
 install -D -m 644 resources/fastfetch/config.jsonc "$HOME/.local/share/tileception/xdg/fastfetch/config.jsonc"
 echo "Installed tileception and its helpers in $bindir"
+
+if [ -n "$smart_home" ]; then
+    install -m 755 target/dev-install/tileception-home "$bindir/tileception-home"
+    sed "s|^command = .*|command = \"$bindir/tileception-home\"|" crates/tileception-home/home.toml \
+        > target/tileception-home.toml
+    # A manifest that runs something else is a plugin of the user's own.
+    if [ -e "$home_manifest" ] && ! grep -q '^command = ".*/tileception-home"' "$home_manifest"; then
+        echo "Kept $home_manifest, which runs another plugin"
+    else
+        install -D -m 644 target/tileception-home.toml "$home_manifest"
+        echo "Installed the smart home plugin ($home_manifest)"
+    fi
+fi
 
 pam_service=/etc/pam.d/tileception
 if ! cmp -s crates/tileception-auth/pam/tileception "$pam_service"; then
