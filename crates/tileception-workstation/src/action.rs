@@ -1,0 +1,143 @@
+//! What installing one missing item takes, and running it.
+
+use crate::{Item, Runner};
+
+/// One program to run, as the user or as root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Command {
+    pub program: String,
+    pub args: Vec<String>,
+    /// Needs root: run through `sudo -n` unless already root.
+    pub root: bool,
+}
+
+impl Command {
+    pub fn user(program: &str, args: &[&str]) -> Command {
+        Command { program: program.into(), args: args.iter().map(|arg| arg.to_string()).collect(), root: false }
+    }
+
+    pub fn root(program: &str, args: &[&str]) -> Command {
+        Command { root: true, ..Command::user(program, args) }
+    }
+
+    /// A shell script with its arguments as `$1`, `$2`…, never spliced into
+    /// the script.
+    pub fn shell(script: &str, args: &[&str], root: bool) -> Command {
+        let mut all = vec!["-c", script, "sh"];
+        all.extend_from_slice(args);
+        Command { root, ..Command::user("sh", &all) }
+    }
+
+    /// The command line for people.
+    pub fn line(&self) -> String {
+        let words = std::iter::once(self.program.as_str()).chain(self.args.iter().map(String::as_str));
+        let line = words.map(quote).collect::<Vec<_>>().join(" ");
+        if self.root { format!("sudo {line}") } else { line }
+    }
+}
+
+fn quote(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word.chars().all(|character| character.is_ascii_alphanumeric() || "-_./:=@+,%~".contains(character));
+    if plain { word.to_string() } else { format!("'{}'", word.replace('\'', r"'\''")) }
+}
+
+/// Installing one item: its commands, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Action {
+    pub item: Item,
+    pub commands: Vec<Command>,
+}
+
+/// What [`apply`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Report {
+    pub done: Vec<Item>,
+    /// Items that could not be installed, with the reason. Later items were
+    /// still tried.
+    pub failed: Vec<(Item, String)>,
+}
+
+impl Report {
+    pub fn succeeded(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
+
+/// Runs the actions in order. A failing command stops its own action only:
+/// everything else is still tried, and the report says what failed. Root
+/// commands go through `sudo -n` unless `as_root` says this is root.
+pub fn apply(runner: &dyn Runner, actions: &[Action], as_root: bool) -> Report {
+    let mut report = Report::default();
+    'actions: for action in actions {
+        for command in &action.commands {
+            let mut args: Vec<&str> = command.args.iter().map(String::as_str).collect();
+            let program = if command.root && !as_root {
+                args.splice(0..0, ["-n", command.program.as_str()]);
+                "sudo"
+            } else {
+                command.program.as_str()
+            };
+            if let Err(error) = runner.run(program, &args) {
+                report.failed.push((action.item.clone(), error));
+                continue 'actions;
+            }
+        }
+        report.done.push(action.item.clone());
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Kind;
+    use crate::testing::Captured;
+
+    #[test]
+    fn a_failing_action_does_not_stop_the_others() {
+        let runner = Captured::default()
+            .with("sudo -n apt-get install -y git", "")
+            .failing("flatpak install -y org.gimp.GIMP", "flatpak: no remote")
+            .with("uv tool install ruff", "");
+        let actions = [
+            Action {
+                item: Item::new(Kind::Apt, "git"),
+                commands: vec![Command::root("apt-get", &["install", "-y", "git"])],
+            },
+            Action {
+                item: Item::new(Kind::Flatpak, "org.gimp.GIMP"),
+                commands: vec![
+                    Command::user("flatpak", &["install", "-y", "org.gimp.GIMP"]),
+                    Command::user("never", &["run"]),
+                ],
+            },
+            Action {
+                item: Item::new(Kind::UvTool, "ruff"),
+                commands: vec![Command::user("uv", &["tool", "install", "ruff"])],
+            },
+        ];
+        let report = apply(&runner, &actions, false);
+        assert_eq!(report.done, [Item::new(Kind::Apt, "git"), Item::new(Kind::UvTool, "ruff")]);
+        assert_eq!(report.failed, [(Item::new(Kind::Flatpak, "org.gimp.GIMP"), "flatpak: no remote".to_string())]);
+        assert!(!runner.ran.borrow().iter().any(|line| line.starts_with("never")));
+        assert!(!report.succeeded());
+    }
+
+    #[test]
+    fn root_runs_root_commands_directly() {
+        let runner = Captured::default().with("apt-get install -y git", "");
+        let actions = [Action {
+            item: Item::new(Kind::Apt, "git"),
+            commands: vec![Command::root("apt-get", &["install", "-y", "git"])],
+        }];
+        assert!(apply(&runner, &actions, true).succeeded());
+    }
+
+    #[test]
+    fn command_lines_quote_what_needs_it() {
+        let command = Command::shell("echo \"$1\" > it's", &["a b"], true);
+        assert_eq!(command.line(), r#"sudo sh -c 'echo "$1" > it'\''s' sh 'a b'"#);
+        assert_eq!(Command::user("uv", &["tool", "install", "ruff"]).line(), "uv tool install ruff");
+    }
+}

@@ -1,0 +1,7 @@
+packages = ["git", "ripgrep", "docker-ce"]
+
+[[repositories]]
+name = "docker"
+url = "https://download.docker.com/linux/ubuntu"
+components = ["stable"]
+key = "https://download.docker.com/linux/ubuntu/gpg"

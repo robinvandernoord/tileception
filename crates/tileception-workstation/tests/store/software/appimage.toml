@@ -1,0 +1,4 @@
+[[apps]]
+name = "Obsidian"
+url = "https://example.org/Obsidian.AppImage"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
