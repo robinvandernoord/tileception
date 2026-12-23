@@ -5,6 +5,7 @@
 //! visited folders, from the bundled folders plugin), and `>` to run a
 //! command and see its output.
 
+mod paths;
 mod prompt;
 mod rows;
 
@@ -35,12 +36,13 @@ use smithay::wayland::selection::{
 
 use crate::{
     Tileception,
-    answers::{self, Answer, Place},
+    answers::{self, Answer, PathQuery, Place},
     power::PowerAction,
+    read_slots::{ReadSlot, ReadSlots},
     render::OutputElement,
     shapes::Shape,
     theme::Colour,
-    ui::{Align, Icons, LocalTime, Painter, Style, ease_out, glyph},
+    ui::{Align, IconState, Icons, LocalTime, Painter, Style, ease_out, glyph},
 };
 
 /// Clipboard contents the compositor owns itself: launcher text, a
@@ -208,6 +210,8 @@ enum Entry {
     Answer(Answer),
     /// A file, folder or link Enter opens.
     Place(Place),
+    /// The folder of a typed path, as typed, is slow to read.
+    ReadingFolder(String),
     /// `>`: the command line to run.
     Run(String),
     /// "Ask the Wizard", with the question.
@@ -464,6 +468,8 @@ pub struct Launcher {
     selecting: bool,
     clipboard: Option<smithay::reexports::calloop::channel::Sender<(Paste, Clip)>>,
     finished: Option<smithay::reexports::calloop::channel::Sender<(u64, String, RunOutput)>>,
+    images: Option<smithay::reexports::calloop::channel::Sender<ImageRead>>,
+    image_slots: ReadSlots,
     epoch: u64,
     selected: usize,
     first: usize,
@@ -488,6 +494,8 @@ pub struct Launcher {
     plugin_pending: bool,
     plugin_rows: Vec<Entry>,
     plugin_actions: Option<(String, crate::plugins::Row)>,
+    /// The folder of a typed path and what is in it.
+    paths: paths::Paths,
     /// A plugin's prompt, shown instead of the results.
     prompt: Option<prompt::PromptView>,
     /// Counts prompt steps entered, to tell pastes for them apart.
@@ -503,8 +511,9 @@ pub struct Launcher {
     row_usage: HashMap<String, Usage>,
 }
 
-impl Default for Launcher {
-    fn default() -> Self {
+impl Launcher {
+    /// A closed launcher that offers the applications in `index`.
+    pub(crate) fn new(index: AppIndex) -> Self {
         Self {
             open: false,
             home: false,
@@ -516,6 +525,8 @@ impl Default for Launcher {
             selecting: false,
             clipboard: None,
             finished: None,
+            images: None,
+            image_slots: ReadSlots::new(MAX_IMAGE_READS),
             epoch: 0,
             selected: 0,
             first: 0,
@@ -524,7 +535,7 @@ impl Default for Launcher {
             copied_row: None,
             run: None,
             output_scroll: 0,
-            index: AppIndex::scan_default(),
+            index,
             lookup: IconLookup::new("hicolor", &IconLookup::default_dirs()),
             icons: Icons::default(),
             compose: crate::ui::compose_state(),
@@ -533,6 +544,7 @@ impl Default for Launcher {
             plugin_pending: false,
             plugin_rows: Vec::new(),
             plugin_actions: None,
+            paths: Default::default(),
             prompt: None,
             prompt_serial: 0,
             routes_changed: false,
@@ -550,11 +562,7 @@ impl Launcher {
         &self.index
     }
 
-    pub fn app_icon(
-        &self,
-        app_id: &str,
-        size: u32,
-    ) -> Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer> {
+    pub fn app_icon(&self, app_id: &str, size: u32) -> IconState {
         let desktop_id = if app_id.ends_with(".desktop") { app_id.to_owned() } else { format!("{app_id}.desktop") };
         let icon = self.index.get(&desktop_id).and_then(|app| app.icon.as_deref()).unwrap_or(app_id);
         self.icon(icon, size)
@@ -570,9 +578,11 @@ impl Launcher {
         self.index.by_program(program).map(|app| (app.name.clone(), app.id.clone()))
     }
 
-    fn icon(&self, name: &str, size: u32) -> Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer> {
-        let path = self.lookup.find(name, self.icons.pixels(size), 1)?;
-        self.icons.image(&path, size)
+    fn icon(&self, name: &str, size: u32) -> IconState {
+        match self.lookup.find(name, self.icons.pixels(size), 1) {
+            Some(path) => self.icons.image(&path, size),
+            None => IconState::Missing,
+        }
     }
 
     /// The command output to show: that of the command typed now.
@@ -593,18 +603,48 @@ impl Tileception {
     }
 
     /// Puts a PNG file on the clipboard, owned by the compositor, so copying a
-    /// screenshot needs no helper window.
-    pub fn copy_image(&mut self, path: &std::path::Path) -> Result<(), String> {
-        use std::io::Read;
-        let mut png = Vec::new();
-        std::fs::File::open(path)
-            .and_then(|file| file.take(MAX_IMAGE + 1).read_to_end(&mut png))
-            .map_err(|err| format!("{}: {err}", path.display()))?;
-        if png.len() as u64 > MAX_IMAGE || !png.starts_with(b"\x89PNG") {
-            return Err(format!("{} is not a PNG of at most 64 MB", path.display()));
+    /// screenshot needs no helper window. Another thread reads the file, and
+    /// `tileception msg` is answered once it is on the clipboard. Something
+    /// copied after this but there before it stays.
+    pub fn copy_image(&mut self, path: std::path::PathBuf) -> Result<(), String> {
+        let sender = self.launcher.images.clone().ok_or("the clipboard is not ready")?;
+        let slot = self.launcher.image_slots.take()?;
+        let copy = self.clipboard.copies.begin();
+        // A key binding or a launcher row has nobody waiting for an answer.
+        let request = self.ipc.is_serving().then(|| self.ipc.next_request());
+        std::thread::Builder::new()
+            .name("copy image".into())
+            .spawn(move || {
+                let png = read_png(&path);
+                let _ = sender.send(ImageRead { request, copy, png, slot });
+            })
+            .map_err(|error| format!("could not start reading: {error}"))?;
+        if let Some(request) = request {
+            self.defer_reply_for(request, IMAGE_WAIT, "reading the image took too long");
         }
-        self.copy_png(png.into());
         Ok(())
+    }
+
+    /// The file [`Tileception::copy_image`] asked for has been read.
+    fn image_read(&mut self, ImageRead { request, copy, png, slot }: ImageRead) {
+        // A command that gave up was told the image is not on the clipboard.
+        if request.is_some_and(|request| !self.reply_awaited(request)) {
+            return;
+        }
+        let reply = png.and_then(|png| {
+            if self.clipboard.copies.superseded(copy) {
+                return Err("the image was not copied: something else was copied while it was read".into());
+            }
+            self.offer_clipboard_as(copy, vec!["image/png".to_string()], Clip::Png(png));
+            Ok(String::new())
+        });
+        // Free before the answer, so whoever waited for it can go on.
+        drop(slot);
+        match (request, reply) {
+            (Some(request), reply) => self.reply_later(request, reply),
+            (None, Err(error)) => tracing::warn!("{error}"),
+            (None, Ok(_)) => {}
+        }
     }
 
     /// Puts PNG data on the clipboard, owned by the compositor, for Wayland and X11.
@@ -684,6 +724,16 @@ impl Tileception {
                 }
             })
             .expect("command output event source");
+        let (sender, receiver) = channel::channel::<ImageRead>();
+        self.launcher.images = Some(sender);
+        self.loop_handle
+            .insert_source(receiver, |event, _, state| {
+                if let channel::Event::Msg(read) = event {
+                    state.image_read(read);
+                }
+            })
+            .expect("copied image event source");
+        self.init_launcher_paths();
     }
 
     /// Plugins came, went or changed their prefixes.
@@ -972,6 +1022,7 @@ impl Tileception {
         self.launcher.prompt = None;
         self.launcher.plugin_query = None;
         self.launcher.plugin_pending = false;
+        self.launcher.paths.clear();
         self.launcher.open = false;
         // Clear earlier answers when the launcher closes and stop requesting new ones.
         self.ask_for_answers();
@@ -1009,6 +1060,7 @@ impl Tileception {
             }
         }
         self.ask_for_answers();
+        self.request_paths();
         self.launcher.entries = self.launcher_entries();
         self.launcher.selected = 0;
         self.launcher.first = 0;
@@ -1028,6 +1080,8 @@ impl Tileception {
         (!route.info.name.is_empty()).then(|| route.info.name.to_uppercase())
     }
 
+    /// The rows for what is typed, from what is known already: this runs on
+    /// the main thread, so it never reads folders.
     fn launcher_entries(&self) -> Vec<Entry> {
         let text = self.launcher.input.text.trim();
         let launcher = &self.launcher;
@@ -1118,14 +1172,15 @@ impl Tileception {
         if let Some(line) = answers::command(text) {
             return if line.is_empty() { Vec::new() } else { vec![Entry::Run(line.to_string())] };
         }
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let found = answers::answers(text, unix_now());
         if text.starts_with(':') {
             return found.into_iter().map(Entry::Answer).collect();
         }
-        let places = answers::places(text, &home);
-        if !places.is_empty() || text.starts_with(['/', '~']) {
-            return places.into_iter().map(Entry::Place).collect();
+        match answers::path_query(text, &paths::home()) {
+            Some(PathQuery::Link(place)) => return vec![Entry::Place(place)],
+            Some(PathQuery::Dir(query)) => return launcher.paths.rows(&query),
+            None if text.starts_with('~') => return Vec::new(),
+            None => {}
         }
 
         // Apps, windows, actions and commands, best matches first, with apps
@@ -1563,7 +1618,7 @@ impl Tileception {
                     self.launcher_action(Some(plugin), kind);
                 }
             }
-            Entry::PluginStatus(_) => {}
+            Entry::PluginStatus(_) | Entry::ReadingFolder(_) => {}
             Entry::Manage(manage) => self.run_manage(manage),
             Entry::Update(row) => {
                 self.close_launcher();
@@ -2579,7 +2634,7 @@ impl Tileception {
 
         if let Some(area) = layout.prompt {
             painter.clipped(area, |painter| self.draw_prompt(painter, area));
-        } else if entries.is_empty() {
+        } else if entries.is_empty() && !self.launcher.paths.pending() {
             let area = Rect::new(
                 layout.panel.x,
                 layout.caption.bottom(),
@@ -2815,6 +2870,10 @@ impl Tileception {
                 glyph_box(painter, glyph, theme.accent);
                 (place.title.clone(), Some(place.detail.clone()))
             }
+            Entry::ReadingFolder(dir) => {
+                glyph_box(painter, glyph::FOLDER, theme.muted);
+                ("Reading folder\u{2026}".into(), Some(dir.clone()))
+            }
             Entry::Run(line) => {
                 glyph_box(painter, glyph::TERMINAL, theme.accent);
                 (format!("Run {line}"), Some("Shows output here; Ctrl+Enter to run in a terminal".into()))
@@ -2936,10 +2995,12 @@ impl Tileception {
             glyph_box(painter, plugin_action_glyph(&action.kind));
         } else if let Some(glyph) = named.and_then(glyph::named) {
             glyph_box(painter, glyph);
-        } else if let Some(buffer) = named.and_then(|name| self.launcher.icon(name, 32)) {
-            painter.image(&buffer, (icon.x, icon.y));
         } else {
-            glyph_box(painter, glyph::PLUG);
+            match named.map_or(IconState::Missing, |name| self.launcher.icon(name, 32)) {
+                IconState::Ready(buffer) => painter.image(&buffer, (icon.x, icon.y)),
+                IconState::Loading => {}
+                IconState::Missing => glyph_box(painter, glyph::PLUG),
+            }
         }
     }
 
@@ -2978,10 +3039,12 @@ impl Tileception {
     /// An app's icon, or its initial on the accent when it has none.
     fn draw_app_icon(&self, painter: &mut Painter, bounds: Rect, app_id: &str, icon: Option<&str>, name: &str) {
         let theme = &self.theme;
-        let image = icon.and_then(|icon| self.launcher.icon(icon, 32)).or_else(|| self.launcher.app_icon(app_id, 32));
-        if let Some(image) = image {
-            painter.image(&image, (bounds.x, bounds.y));
-        } else {
+        let image = icon
+            .map_or(IconState::Missing, |icon| self.launcher.icon(icon, 32))
+            .or_else(|| self.launcher.app_icon(app_id, 32));
+        if let IconState::Ready(image) = &image {
+            painter.image(image, (bounds.x, bounds.y));
+        } else if image.is_missing() {
             painter.shape(
                 bounds,
                 Shape { radius: theme.radius, fill: (theme.accent, theme.accent_end), ..Default::default() },
@@ -3060,9 +3123,10 @@ impl Tileception {
             painter.fill(tile, theme.surface_raised, theme.radius);
         }
         let icon = Rect::new(tile.x + (tile.w - 48.0) / 2.0, tile.y + 12.0, 48.0, 48.0);
-        if let Some(image) = self.launcher.app_icon(&app.id, 48) {
-            painter.image(&image, (icon.x, icon.y));
-        } else {
+        let image = self.launcher.app_icon(&app.id, 48);
+        if let IconState::Ready(image) = &image {
+            painter.image(image, (icon.x, icon.y));
+        } else if image.is_missing() {
             painter.shape(
                 icon,
                 Shape { radius: theme.radius * 1.5, fill: (theme.accent, theme.accent_end), ..Default::default() },
@@ -3336,6 +3400,37 @@ fn subtitle(app: &tileception_apps::App) -> Option<&str> {
 
 /// The largest image `copy-image` takes.
 const MAX_IMAGE: u64 = 64 * 1024 * 1024;
+/// How long `copy-image` waits for the file to be read.
+const IMAGE_WAIT: Duration = Duration::from_secs(30);
+
+/// The most images `copy-image` has under way at a time: being read, stalled
+/// ones included, or read and waiting for the event loop.
+const MAX_IMAGE_READS: usize = 4;
+
+/// An image read for `copy-image`.
+struct ImageRead {
+    /// The command to answer, if one waits.
+    request: Option<u64>,
+    /// Its place among the copies.
+    copy: u64,
+    png: Result<std::sync::Arc<[u8]>, String>,
+    /// Kept until the image is taken off the queue, which holds it in memory.
+    slot: ReadSlot,
+}
+
+/// A PNG file of at most [`MAX_IMAGE`], as it is.
+fn read_png(path: &std::path::Path) -> Result<std::sync::Arc<[u8]>, String> {
+    use std::io::Read;
+    let mut png = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_IMAGE + 1).read_to_end(&mut png))
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    if png.len() as u64 > MAX_IMAGE || !png.starts_with(b"\x89PNG") {
+        return Err(format!("{} is not a PNG of at most 64 MB", path.display()));
+    }
+    Ok(png.into())
+}
+
 /// Fifteen cells of the dashboard's grid, so the items around the welcome
 /// screen's panel line up with its sides.
 pub(crate) const PANEL_W: f64 = 648.0;
@@ -3459,7 +3554,7 @@ fn plugin_action_glyph(kind: &crate::plugins::ActionKind) -> &'static str {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
-    use super::{Clip, RunStatus, capture, clean_output, combo_label, completion, quality, question_in};
+    use super::{Clip, RunStatus, capture, clean_output, combo_label, completion, quality, question_in, read_png};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -3537,5 +3632,19 @@ mod tests {
     #[test]
     fn output_is_plain_text() {
         assert_eq!(clean_output("\u{1b}[1;31mred\u{1b}[0m\r\n\tx"), "red\n    x");
+    }
+
+    #[test]
+    fn reads_only_png_files() {
+        let path = std::env::temp_dir().join(format!("tileception-read-png-{}", std::process::id()));
+        assert!(read_png(&path).unwrap_err().contains("No such file"));
+        std::fs::write(&path, b"GIF89a").unwrap();
+        assert!(read_png(&path).unwrap_err().ends_with("is not a PNG of at most 64 MB"));
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        assert_eq!(&read_png(&path).unwrap()[..], b"\x89PNG\r\n\x1a\nrest");
+        // One byte too many, without writing them.
+        std::fs::File::options().write(true).open(&path).unwrap().set_len(super::MAX_IMAGE + 1).unwrap();
+        assert!(read_png(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 }

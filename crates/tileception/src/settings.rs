@@ -29,7 +29,7 @@ use crate::{
     render::OutputElement,
     shapes::Shape,
     theme::Colour,
-    ui::{Align, Button, Look, Painter, Style, glyph},
+    ui::{Align, Button, IconState, Look, Painter, Style, glyph},
 };
 
 #[derive(Clone, Copy)]
@@ -1602,7 +1602,7 @@ impl Tileception {
         self.schedule_render();
     }
 
-    fn invalidate_settings_client(&self) {
+    pub(crate) fn invalidate_settings_client(&self) {
         if let Some(client) = &self.settings.client {
             client.invalidate();
         }
@@ -3494,7 +3494,8 @@ impl Tileception {
                 if let Some((path, folder)) = &thumbnail {
                     let spot = Rect::new(control.x + 7., control.y + (control.h - 22.) / 2., 22., 22.);
                     match (folder, self.launcher.icons.image(path, 22)) {
-                        (false, Some(image)) => painter.image(&image, (spot.x, spot.y)),
+                        (false, IconState::Ready(image)) => painter.image(&image, (spot.x, spot.y)),
+                        (false, IconState::Loading) => {}
                         _ => painter.glyph(glyph::FOLDER, spot, 16, theme.muted),
                     }
                 }

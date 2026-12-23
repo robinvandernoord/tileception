@@ -7,6 +7,14 @@ use zbus::zvariant::OwnedValue;
 const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 
+/// The largest pixel data a notification keeps; bigger pictures are scaled
+/// down to fit. Twice the compositor's 348x190 card preview, which leaves room
+/// for sharp previews on HiDPI outputs. This crate has a workspace of its own
+/// and cannot use the compositor's `PREVIEW_W` and `PREVIEW_H`, so keep the two
+/// in step by hand.
+pub const IMAGE_MAX_WIDTH: u32 = 696;
+pub const IMAGE_MAX_HEIGHT: u32 = 380;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub default_timeout: Option<Duration>,
@@ -38,7 +46,7 @@ pub enum Urgency {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Image {
-    Rgba { width: u32, height: u32, data: Vec<u8> },
+    Rgba { width: u32, height: u32, data: Arc<[u8]> },
     Path(String),
 }
 
@@ -141,9 +149,15 @@ impl State {
 
 type Shared = Arc<Mutex<State>>;
 
+enum Command {
+    Request(Request),
+    Refresh,
+    Stop,
+}
+
 /// Owns a dedicated service thread. Dropping it joins the thread and releases the bus name.
 pub struct NotifyService {
-    requests: mpsc::Sender<Option<Request>>,
+    requests: mpsc::Sender<Command>,
     state: Shared,
     thread: Option<JoinHandle<()>>,
 }
@@ -166,6 +180,7 @@ impl NotifyService {
         }));
         let worker_state = state.clone();
         let (requests, incoming) = mpsc::channel();
+        let interface_requests = requests.clone();
         let (ready, started) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("tileception-notify".into())
@@ -176,7 +191,7 @@ impl NotifyService {
                         None => zbus::blocking::connection::Builder::session()?,
                     };
                     builder
-                        .serve_at(PATH, Interface(worker_state.clone()))?
+                        .serve_at(PATH, Interface(worker_state.clone(), interface_requests))?
                         .name(NAME)?
                         .replace_existing_names(config.replace)
                         .allow_name_replacements(true)
@@ -209,7 +224,7 @@ impl NotifyService {
     }
 
     pub fn send(&self, request: Request) {
-        let _ = self.requests.send(Some(request));
+        let _ = self.requests.send(Command::Request(request));
     }
 
     /// Returns history in oldest-to-newest order, including active notifications.
@@ -229,7 +244,7 @@ impl NotifyService {
 
 impl Drop for NotifyService {
     fn drop(&mut self) {
-        let _ = self.requests.send(None);
+        let _ = self.requests.send(Command::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -250,31 +265,37 @@ fn close(connection: &zbus::blocking::Connection, state: &Shared, id: u32, reaso
     }
 }
 
-fn run(connection: zbus::blocking::Connection, state: Shared, incoming: mpsc::Receiver<Option<Request>>) {
+fn run(connection: zbus::blocking::Connection, state: Shared, incoming: mpsc::Receiver<Command>) {
     loop {
         let now = Instant::now();
         let (expired, wait) = {
             let mut state = state.lock().expect("notification state mutex must not be poisoned");
-            let deadlines: Vec<_> =
-                state.active.values().filter_map(|item| item.expires.map(|time| (item.id, time))).collect();
-            let expired = deadlines.iter().filter(|(_, time)| *time <= now).map(|(id, _)| *id).collect::<Vec<_>>();
-            let wait = deadlines
-                .iter()
-                .map(|(_, time)| time.saturating_duration_since(now))
-                .min()
-                .unwrap_or(Duration::from_millis(50))
-                .min(Duration::from_millis(50));
+            let mut expired = Vec::new();
+            let mut earliest: Option<Instant> = None;
+            for item in state.active.values() {
+                if let Some(time) = item.expires {
+                    if time <= now {
+                        expired.push(item.id);
+                    } else {
+                        earliest = Some(earliest.map_or(time, |current| current.min(time)));
+                    }
+                }
+            }
             for id in &expired {
                 state.close(*id, CloseReason::Expired);
             }
-            (expired, wait)
+            (expired, earliest.map(|time| time.saturating_duration_since(now)))
         };
         for id in expired {
             emit(&connection, "NotificationClosed", &(id, CloseReason::Expired as u32));
         }
-        match incoming.recv_timeout(wait) {
-            Ok(Some(Request::Dismiss(id))) => close(&connection, &state, id, CloseReason::Dismissed),
-            Ok(Some(Request::DismissAll)) => {
+        let next = match wait {
+            Some(duration) => incoming.recv_timeout(duration),
+            None => incoming.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        match next {
+            Ok(Command::Request(Request::Dismiss(id))) => close(&connection, &state, id, CloseReason::Dismissed),
+            Ok(Command::Request(Request::DismissAll)) => {
                 let ids: Vec<_> = state
                     .lock()
                     .expect("notification state mutex must not be poisoned")
@@ -286,7 +307,7 @@ fn run(connection: zbus::blocking::Connection, state: Shared, incoming: mpsc::Re
                     close(&connection, &state, id, CloseReason::Dismissed);
                 }
             }
-            Ok(Some(Request::Invoke { id, action, token })) => {
+            Ok(Command::Request(Request::Invoke { id, action, token })) => {
                 let resident =
                     state.lock().expect("notification state mutex must not be poisoned").active.get(&id).and_then(
                         |item| {
@@ -305,24 +326,24 @@ fn run(connection: zbus::blocking::Connection, state: Shared, incoming: mpsc::Re
                     }
                 }
             }
-            Ok(Some(Request::SetDoNotDisturb(value))) => {
+            Ok(Command::Request(Request::SetDoNotDisturb(value))) => {
                 state.lock().expect("notification state mutex must not be poisoned").dnd = value
             }
-            Ok(Some(Request::ClearHistory)) => {
+            Ok(Command::Request(Request::ClearHistory)) => {
                 state.lock().expect("notification state mutex must not be poisoned").history.clear()
             }
-            Ok(Some(Request::RemoveFromHistory(id))) => state
+            Ok(Command::Request(Request::RemoveFromHistory(id))) => state
                 .lock()
                 .expect("notification state mutex must not be poisoned")
                 .history
                 .retain(|item| item.id != id),
-            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Command::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }
 
-struct Interface(Shared);
+struct Interface(Shared, mpsc::Sender<Command>);
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl Interface {
@@ -338,6 +359,9 @@ impl Interface {
         hints: HashMap<String, OwnedValue>,
         expire_timeout: i32,
     ) -> u32 {
+        // Scaling a large picture takes milliseconds, and the compositor waits
+        // for this lock while it draws the bar.
+        let image = parse_image(&hints);
         let mut state = self.0.lock().expect("notification state mutex must not be poisoned");
         let replaced = replaces_id != 0 && state.active.contains_key(&replaces_id);
         // The id asked for is kept, also when nothing with it is shown now,
@@ -375,7 +399,7 @@ impl Interface {
             default_action: action_pairs.iter().any(|(key, _)| key == "default"),
             actions: action_pairs.into_iter().filter(|(key, _)| key != "default").collect(),
             urgency,
-            image: parse_image(&hints),
+            image,
             desktop_entry: string_hint(&hints, "desktop-entry"),
             category: string_hint(&hints, "category"),
             resident: bool_hint(&hints, "resident"),
@@ -388,9 +412,14 @@ impl Interface {
             expires: timeout.and_then(|timeout| Instant::now().checked_add(timeout)),
             show_popup: !state.dnd || (urgency == Urgency::Critical && state.config.critical_popups_in_dnd),
         };
+        let has_expiry = notification.expires.is_some();
         state.record(&notification);
         state.active.insert(id, notification.clone());
         state.publish(if replaced { Event::Replaced(notification) } else { Event::Shown(notification) });
+        drop(state);
+        if has_expiry {
+            let _ = self.1.send(Command::Refresh);
+        }
         id
     }
 
@@ -510,5 +539,19 @@ fn decode_image(value: &OwnedValue) -> Option<Image> {
             data.push(if alpha { pixel[3] } else { 255 });
         }
     }
-    Some(Image::Rgba { width: width as u32, height: height as u32, data })
+    let (width, height, data) = fit_preview(width.try_into().ok()?, height.try_into().ok()?, data)?;
+    Some(Image::Rgba { width, height, data: Arc::from(data) })
+}
+
+/// Scales RGBA pixels down to `IMAGE_MAX_WIDTH` by `IMAGE_MAX_HEIGHT`, keeping
+/// the aspect ratio. Pictures that already fit are returned unchanged.
+fn fit_preview(width: u32, height: u32, data: Vec<u8>) -> Option<(u32, u32, Vec<u8>)> {
+    if width <= IMAGE_MAX_WIDTH && height <= IMAGE_MAX_HEIGHT {
+        return Some((width, height, data));
+    }
+    let scale = (IMAGE_MAX_WIDTH as f64 / width as f64).min(IMAGE_MAX_HEIGHT as f64 / height as f64);
+    let fit = |side: u32| ((side as f64 * scale).round() as u32).max(1);
+    let image = image::RgbaImage::from_raw(width, height, data)?;
+    let scaled = image::imageops::thumbnail(&image, fit(width), fit(height));
+    Some((scaled.width(), scaled.height(), scaled.into_raw()))
 }

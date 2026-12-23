@@ -109,6 +109,7 @@ impl Tileception {
         // The button turns back from stop to play when the sound ends.
         let length = crate::sound::length(family, clip) + Duration::from_millis(50);
         let timer = self.loop_handle.insert_source(Timer::from_duration(length), |_, _, state| {
+            state.invalidate_settings_client();
             state.schedule_render();
             TimeoutAction::Drop
         });

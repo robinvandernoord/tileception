@@ -3,10 +3,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
-use crate::{Backlight, Change, Event, Notifier, Percent, Shared, changed, lock};
+use zbus::blocking::Connection;
+
+use crate::{Backlight, Change, Event, Percent, Reporter, bus, changed};
 
 const ROOT: &str = "/sys/class/backlight";
 /// Changes made elsewhere (a firmware hotkey, `brightnessctl`) show up within this.
@@ -16,18 +18,20 @@ const MIN: Percent = 1;
 
 pub struct Worker {
     requests: mpsc::Sender<Option<Change>>,
-    thread: Option<JoinHandle<()>>,
+    reporter: Reporter,
 }
 
 impl Worker {
-    pub fn start(shared: Shared, notifier: Notifier) -> Self {
+    pub fn start(reporter: Reporter) -> Self {
         let (requests, incoming) = mpsc::channel();
-        let thread = thread::Builder::new()
+        let worker = reporter.clone();
+        let started = thread::Builder::new()
             .name("tileception-backlight".into())
-            .spawn(move || run(Path::new(ROOT), &shared, &notifier, &incoming))
-            .map_err(|error| tracing::error!("could not start the backlight worker: {error}"))
-            .ok();
-        Self { requests, thread }
+            .spawn(move || run(Path::new(ROOT), &worker, &incoming));
+        if let Err(error) = started {
+            tracing::error!("could not start the backlight worker: {error}");
+        }
+        Self { requests, reporter }
     }
 
     pub fn send(&self, change: Change) {
@@ -37,10 +41,8 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.reporter.stop();
         let _ = self.requests.send(None);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
@@ -79,22 +81,17 @@ fn level(device: &Path) -> Option<(Percent, u32, u32)> {
     Some((percent as Percent, max, now))
 }
 
-fn run(root: &Path, shared: &Shared, notifier: &Notifier, incoming: &mpsc::Receiver<Option<Change>>) {
+fn run(root: &Path, reporter: &Reporter, incoming: &mpsc::Receiver<Option<Change>>) {
     let device = pick_device(root);
     match &device {
         Some(device) => tracing::info!("backlight: {}", device.display()),
         None => tracing::info!("no adjustable backlight"),
     }
     let mut logind = None;
-    loop {
+    while !reporter.stopped() {
         if let Some(device) = &device {
             let current = level(device).map(|(percent, ..)| Backlight { device: name(device), percent });
-            let mut snapshot = lock(shared);
-            if snapshot.backlight != current {
-                snapshot.backlight = current;
-                drop(snapshot);
-                notifier.send(Event::Backlight);
-            }
+            reporter.update(Event::Backlight, current, |snapshot| &mut snapshot.backlight);
         }
         let change = match incoming.recv_timeout(POLL) {
             Ok(Some(change)) => change,
@@ -103,12 +100,12 @@ fn run(root: &Path, shared: &Shared, notifier: &Notifier, incoming: &mpsc::Recei
         };
         let Some(device) = &device else {
             // Nothing changes, but the compositor still hears back.
-            notifier.send(Event::Backlight);
+            reporter.notify(Event::Backlight);
             continue;
         };
         let Some((current, max, raw)) = level(device) else { continue };
         let value = next_level(current, raw, max, change);
-        if let Err(error) = set(&mut logind, device, value) {
+        if let Err(error) = set(&mut logind, &system_bus, reporter, device, value) {
             tracing::warn!("could not set the brightness: {error}");
         }
     }
@@ -127,16 +124,32 @@ fn next_level(current: Percent, raw: u32, max: u32, change: Change) -> u32 {
     }
 }
 
-fn set(logind: &mut Option<zbus::blocking::Connection>, device: &Path, value: u32) -> Result<(), String> {
+fn system_bus() -> zbus::Result<Connection> {
+    bus::connect(zbus::Address::system()?)
+}
+
+fn set(
+    logind: &mut Option<Connection>,
+    connect: &dyn Fn() -> zbus::Result<Connection>,
+    reporter: &Reporter,
+    device: &Path,
+    value: u32,
+) -> Result<(), String> {
     let via_logind = (|| {
         if logind.is_none() {
-            *logind = Some(zbus::blocking::Connection::system()?);
+            *logind = Some(connect()?);
         }
         let Some(connection) = logind.as_ref() else { return Ok(()) };
-        connection.call_method(
-            Some("org.freedesktop.login1"),
+        // Connecting takes time, and a newer worker may have set another
+        // level meanwhile.
+        if reporter.stopped() {
+            return Ok(());
+        }
+        bus::call(
+            connection,
+            "org.freedesktop.login1",
             "/org/freedesktop/login1/session/auto",
-            Some("org.freedesktop.login1.Session"),
+            "org.freedesktop.login1.Session",
             "SetBrightness",
             &("backlight", name(device), value),
         )?;
@@ -144,6 +157,8 @@ fn set(logind: &mut Option<zbus::blocking::Connection>, device: &Path, value: u3
     })();
     match via_logind {
         Ok(()) => Ok(()),
+        // Nor may it write the level itself.
+        Err(_) if reporter.stopped() => Ok(()),
         Err(error) => {
             *logind = None;
             // Writable directly when a udev rule allows it.
@@ -155,7 +170,14 @@ fn set(logind: &mut Option<zbus::blocking::Connection>, device: &Path, value: u3
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use futures_lite::StreamExt;
+    use zbus::connection::Builder;
+
     use super::*;
+    use crate::{Notifier, Shared};
 
     fn fake(root: &Path, name: &str, kind: &str, max: u32, now: u32) {
         let dir = root.join(name);
@@ -176,6 +198,45 @@ mod tests {
         // Fine-grained panels step normally.
         assert_eq!(next_level(50, 48000, 96000, Change::Step(5)), 52800);
         assert_eq!(next_level(50, 48000, 96000, Change::Set(0)), 960);
+    }
+
+    /// Sets a level through a pretend logind and gives the methods it is
+    /// called with. With `stop`, the worker is stopped while connecting.
+    fn set_through_logind(stop: bool) -> Vec<String> {
+        let (client, server) = UnixStream::pair().expect("a socket pair");
+        let serving = thread::spawn(move || {
+            let builder = Builder::async_io_unix_stream(server).server(zbus::Guid::generate()).expect("a server").p2p();
+            let mut calls = zbus::block_on(builder.build_message_stream()).expect("accept the worker");
+            let connection = zbus::Connection::from(&calls);
+            let mut methods = Vec::new();
+            while let Some(Ok(message)) = zbus::block_on(calls.next()) {
+                let header = message.header();
+                methods.push(header.member().map(ToString::to_string).unwrap_or_default());
+                zbus::block_on(connection.reply(&header, &())).expect("reply");
+            }
+            methods
+        });
+        let (events, _receiver) = mpsc::channel();
+        let reporter = Reporter::new(Shared::default(), Notifier { events, wake: Arc::new(|| {}) });
+        let connect = || {
+            let connection =
+                bus::authenticate(Duration::from_secs(5), Builder::async_io_unix_stream(client.try_clone()?).p2p());
+            if stop {
+                reporter.stop();
+            }
+            connection
+        };
+        let mut logind = None;
+        // Not a device, so writing to it directly would fail.
+        set(&mut logind, &connect, &reporter, Path::new("/nonexistent/panel"), 40).expect("logind answers");
+        logind.expect("connected").close().expect("close the connection");
+        serving.join().expect("logind ends")
+    }
+
+    #[test]
+    fn a_worker_stopped_while_connecting_leaves_the_brightness_alone() {
+        assert_eq!(set_through_logind(false), ["SetBrightness"]);
+        assert!(set_through_logind(true).is_empty());
     }
 
     #[test]

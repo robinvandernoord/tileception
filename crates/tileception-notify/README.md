@@ -58,7 +58,8 @@ time. Existing popups are unaffected by toggling do not disturb.
 
 Raw RGB/RGBA images must use eight bits per channel and valid dimensions,
 channels, stride, and storage. Rows are converted to tightly packed RGBA, with a
-64 MiB decoded image limit. Priority is image-data/image_data, then
+64 MiB decoded image limit. Images larger than 696x380 are then scaled down to
+fit, keeping their aspect ratio. Priority is image-data/image_data, then
 image-path/image_path, then deprecated icon_data. Invalid raw hints are ignored
 and can fall back to another image source. Paths/theme names are exposed without
 loading files. Notification hints also expose urgency, category, desktop entry,

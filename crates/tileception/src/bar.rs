@@ -33,7 +33,7 @@ use crate::{
     shapes::Shape,
     shell::{BarPosition, Part},
     theme::Colour,
-    ui::{Align, LocalTime, Painter, Style, ease_out, glyph},
+    ui::{Align, IconState, LocalTime, Painter, Style, ease_out, glyph},
 };
 
 /// The bar's height while it reserves its edge.
@@ -1854,9 +1854,10 @@ impl Tileception {
     /// An app's icon, or its initial in an accent square.
     pub(crate) fn app_mark(&self, painter: &mut Painter, app: &str, origin: (f64, f64)) {
         let theme = &self.theme;
-        if let Some(icon) = self.launcher.app_icon(app, ICON) {
-            painter.image(&icon, origin);
-            return;
+        match self.launcher.app_icon(app, ICON) {
+            IconState::Ready(icon) => return painter.image(&icon, origin),
+            IconState::Loading => return,
+            IconState::Missing => {}
         }
         let rect = Rect::new(origin.0, origin.1, ICON as f64, ICON as f64);
         // Without an icon, apps still tell apart by colour.
