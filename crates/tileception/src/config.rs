@@ -120,6 +120,8 @@ pub struct General {
     pub welcome: bool,
     /// Map the full edge proportionally when crossing to an adjacent screen.
     pub stretch_screen_edges: bool,
+    /// What closing the laptop lid does to its panel while another screen is on.
+    pub lid: crate::lid::LidPolicy,
 }
 
 impl Default for General {
@@ -140,6 +142,7 @@ impl Default for General {
             default_binds: true,
             welcome: true,
             stretch_screen_edges: false,
+            lid: crate::lid::LidPolicy::PanelOff,
         }
     }
 }
