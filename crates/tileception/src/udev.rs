@@ -237,7 +237,13 @@ impl Lit {
     /// Counts a frame that could not be drawn or queued, for a retry. Only
     /// the first failure in a row is a warning, so a screen that keeps
     /// failing does not fill the log.
+    ///
+    /// Smithay counts the frame's scene and buffer as drawn even when the
+    /// screen never shows them, so an unchanged scene would then come out
+    /// empty and the old picture stay. Without the buffers' ages the next
+    /// pass draws the whole screen; unlike a scanout reset, nothing blanks.
     fn failed(&mut self, now: Instant, error: &str) {
+        self.drm_output.with_compositor(|compositor| compositor.reset_buffer_ages());
         let name = self.output.name();
         if self.retry.failed(now) {
             tracing::warn!("{name}: {error}; trying again");
@@ -246,11 +252,18 @@ impl Lit {
         }
     }
 
-    /// Counts a pass that went through, empty or not.
+    /// Counts a frame that was queued: a screen that failed draws again.
     fn drew(&mut self) {
         if self.retry.succeeded() {
             tracing::info!("{}: drawing again", self.output.name());
         }
+    }
+
+    /// Counts a pass that changed nothing. After a failure the screen then
+    /// already shows the scene, as [`Lit::failed`] dropped what could make
+    /// a pass come out empty wrongly: there is nothing left to try again.
+    fn drew_nothing(&mut self) {
+        self.retry.clear();
     }
 
     /// A frame is being queued: frames that changed nothing stop waiting
@@ -1271,7 +1284,7 @@ impl Tileception {
                             }
                             Ok(result) => {
                                 unchanged = true;
-                                lit.drew();
+                                lit.drew_nothing();
                                 // Nothing changed on screen: what was committed is
                                 // already shown.
                                 let locked = state.is_locked();
@@ -1469,7 +1482,7 @@ impl Tileception {
                 let locked = self.is_locked();
                 lit.lock_queued = locked;
                 lit.lock_shown = locked;
-                lit.drew();
+                lit.drew_nothing();
                 return false;
             }
             Err(error) => {
@@ -1511,6 +1524,167 @@ impl Tileception {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smithay::{
+        backend::{
+            allocator::{Allocator, Buffer, Format, Modifier, Slot, Swapchain},
+            renderer::{
+                damage::OutputDamageTracker,
+                element::{Id, Kind, solid::SolidColorRenderElement},
+                utils::CommitCounter,
+            },
+        },
+        utils::{Buffer as BufferCoords, Physical, Rectangle, Size, Transform},
+    };
+
+    const SCREEN: (i32, i32) = (1920, 1080);
+
+    /// Buffers without memory behind them.
+    struct NoMemory;
+    struct NoMemoryBuffer(Size<i32, BufferCoords>, Format);
+
+    impl Buffer for NoMemoryBuffer {
+        fn size(&self) -> Size<i32, BufferCoords> {
+            self.0
+        }
+        fn format(&self) -> Format {
+            self.1
+        }
+    }
+
+    impl Allocator for NoMemory {
+        type Buffer = NoMemoryBuffer;
+        type Error = std::convert::Infallible;
+
+        fn create_buffer(
+            &mut self,
+            width: u32,
+            height: u32,
+            code: Fourcc,
+            _: &[Modifier],
+        ) -> Result<NoMemoryBuffer, Self::Error> {
+            let format = Format { code, modifier: Modifier::Linear };
+            Ok(NoMemoryBuffer((width as i32, height as i32).into(), format))
+        }
+    }
+
+    /// The parts of Smithay's `DrmCompositor` that decide whether a frame
+    /// comes out empty, used in the order it uses them.
+    struct Screen {
+        swapchain: Swapchain<NoMemory>,
+        tracker: OutputDamageTracker,
+    }
+
+    type Damage = Option<Vec<Rectangle<i32, Physical>>>;
+
+    impl Screen {
+        fn new() -> Self {
+            let (width, height) = SCREEN;
+            Self {
+                swapchain: Swapchain::new(NoMemory, width as u32, height as u32, Fourcc::Argb8888, Vec::new()),
+                tracker: OutputDamageTracker::new(SCREEN, 1.0, Transform::Normal),
+            }
+        }
+
+        /// `render_frame`: the buffer drawn into, and what was drawn.
+        fn render(&mut self, scene: &[SolidColorRenderElement]) -> (Slot<NoMemoryBuffer>, Damage) {
+            let slot = self.swapchain.acquire().unwrap().expect("a free buffer");
+            let (damage, _) = self.tracker.damage_output(slot.age().into(), scene).expect("an output mode");
+            let damage = damage.cloned();
+            (slot, damage)
+        }
+
+        /// `queue_frame` whose page flip the driver rejects: the buffer
+        /// counts as submitted, then nothing holds it.
+        fn rejected(&mut self, slot: Slot<NoMemoryBuffer>) {
+            self.swapchain.submitted(&slot);
+        }
+    }
+
+    fn rect(element: &Id, left: i32, size: (i32, i32), commit: CommitCounter) -> SolidColorRenderElement {
+        let geometry = Rectangle::new((left, 0).into(), size.into());
+        SolidColorRenderElement::new(element.clone(), geometry, commit, [0.2, 0.4, 0.6, 1.0], Kind::Unspecified)
+    }
+
+    /// Scenes before and after a change: a desktop on which a window moves,
+    /// and a mirroring screen's one full picture, drawn anew.
+    fn scenes() -> [[Vec<SolidColorRenderElement>; 2]; 2] {
+        let (window, wallpaper, picture) = (Id::new(), Id::new(), Id::new());
+        let first = CommitCounter::default();
+        let mut second = first;
+        second.increment();
+        let desktop = |left| vec![rect(&window, left, (400, 300), first), rect(&wallpaper, 0, SCREEN, first)];
+        let mirror = |commit| vec![rect(&picture, 0, SCREEN, commit)];
+        [[desktop(0), desktop(500)], [mirror(first), mirror(second)]]
+    }
+
+    fn whole_screen() -> Damage {
+        Some(vec![Rectangle::from_size(SCREEN.into())])
+    }
+
+    #[test]
+    fn a_still_scene_is_drawn_again_after_a_rejected_frame() {
+        for [before, after] in scenes() {
+            for reset in [false, true] {
+                let mut screen = Screen::new();
+                // On the monitor, so its buffer stays held.
+                let (shown, _) = screen.render(&before);
+                screen.swapchain.submitted(&shown);
+
+                let (slot, damage) = screen.render(&after);
+                assert!(damage.is_some());
+                screen.rejected(slot);
+                if reset {
+                    screen.swapchain.reset_buffer_ages();
+                }
+                // Without the reset Smithay finds nothing to draw, though
+                // the monitor still shows the scene before.
+                let expected = if reset { whole_screen() } else { None };
+                assert_eq!(screen.render(&after).1, expected);
+                drop(shown);
+            }
+        }
+    }
+
+    #[test]
+    fn a_still_scene_is_drawn_again_after_a_rejected_first_frame() {
+        for [scene, _] in scenes() {
+            for reset in [false, true] {
+                let mut screen = Screen::new();
+                let (slot, damage) = screen.render(&scene);
+                assert_eq!(damage, whole_screen());
+                screen.rejected(slot);
+                if reset {
+                    screen.swapchain.reset_buffer_ages();
+                }
+                let expected = if reset { whole_screen() } else { None };
+                assert_eq!(screen.render(&scene).1, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_still_scene_is_drawn_again_after_a_failed_fence_wait() {
+        for [before, after] in scenes() {
+            for reset in [false, true] {
+                let mut screen = Screen::new();
+                // The newest buffer is free again.
+                let (slot, _) = screen.render(&before);
+                screen.swapchain.submitted(&slot);
+                drop(slot);
+
+                // Drawn but never submitted. Smithay keeps the frame until
+                // the next pass, so its buffer is held during the reset.
+                let (slot, damage) = screen.render(&after);
+                assert!(damage.is_some());
+                if reset {
+                    screen.swapchain.reset_buffer_ages();
+                }
+                drop(slot);
+                let expected = if reset { whole_screen() } else { None };
+                assert_eq!(screen.render(&after).1, expected);
+            }
+        }
+    }
 
     #[test]
     fn frame_callbacks_wait_for_the_next_refresh() {
