@@ -75,8 +75,9 @@ pub fn apply(
     context: &Context,
     as_root: bool,
 ) -> Result<Report, String> {
-    received.check(store)?;
     let software = store.load(host)?;
+    // After reading, so that a copy that arrived with what was read counts.
+    received.check(store)?;
     let missing = drift(&software, context).missing;
     Ok(run(context.runner, &plan(&software, &missing, context), as_root))
 }
@@ -122,6 +123,13 @@ mod tests {
         let received = Received::for_store(&other.store);
         let report = apply(&received, &other.store, "vm", &context, false).expect("applied");
         assert_eq!((report.done, report.failed), (vec![Item::new(Kind::UvTool, "ruff")], Vec::new()));
+        // Nor after a conflict copy arrived in the store that was received.
+        runner.ran.borrow_mut().clear();
+        other.write("Sync/store/software/tools.sync-conflict-20261201-101010-ABCDEFG.toml", "uv = []");
+        assert!(
+            apply(&received, &other.store, "vm", &context, false).expect_err("refused").contains("conflict copies")
+        );
+        assert!(runner.ran.borrow().is_empty());
     }
 
     #[test]

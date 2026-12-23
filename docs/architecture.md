@@ -289,7 +289,10 @@ applied here. The last one says which side changed:
 One file that fails does not stop the others. Applying never deletes a file
 because the store no longer has it, or because the store's version became
 empty, which chezmoi takes as a deletion: that is reported as failed. A change
-of permissions in the store counts as a change there. Only single files that are named are added
+of permissions in the store counts as a change there. The umask of the first
+run on a machine is kept in Tileception's chezmoi configuration and used from
+then on, so that a shell with another umask than the desktop session does not
+make files look changed. Only single files that are named are added
 to the store, never a folder as a whole; a settings file inside a state folder
 can still be named. The private folder, Tileception's state and the store
 itself are refused, also through a link. chezmoi's check for plaintext secrets
@@ -336,7 +339,8 @@ Syncthing, Nextcloud and Dropbox keep a conflict copy when a file changed on two
 machines at once. `receive` updates the store and refuses it while there are
 any, listing them all. It returns the `Received` that applying software, files
 and desktop settings each require, and each refuses another store than the
-received one. Applying software reads the store and plans by itself, so a plan
+received one. A synced folder can change after that, so each of them looks for
+conflict copies again before it starts. Applying software reads the store and plans by itself, so a plan
 made elsewhere cannot be run and the check cannot be skipped. Capturing and
 sending refuse conflict copies too; sending through git looks again after the
 rebase, before it pushes.

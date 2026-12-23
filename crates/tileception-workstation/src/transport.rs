@@ -19,20 +19,22 @@ pub trait Transport {
     fn send(&self, store: &Store) -> Result<(), String>;
 }
 
-/// A store that is up to date and has no conflict copies. Only [`receive`]
-/// makes one.
+/// A store that was brought up to date and had no conflict copies. Only
+/// [`receive`] makes one. A sync tool can change the folder at any time, so
+/// what applies the store still looks for copies again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
     root: PathBuf,
 }
 
 impl Received {
-    /// Fails when `store` is another store than was received.
+    /// Fails when `store` is another store than was received, or has got
+    /// conflict copies since. Every apply starts with this.
     pub(crate) fn check(&self, store: &Store) -> Result<(), String> {
-        if self.root == store.root {
-            return Ok(());
+        if self.root != store.root {
+            return Err(format!("{} was not received; {} was", store.root.display(), self.root.display()));
         }
-        Err(format!("{} was not received; {} was", store.root.display(), self.root.display()))
+        refuse_conflict_copies(store)
     }
 
     #[cfg(test)]
@@ -286,6 +288,12 @@ mod tests {
         let received = receive(&Folder, &store).expect("received");
         assert_eq!(received.check(&store), Ok(()));
         assert!(received.check(&Store::open("/other")).is_err());
+        // The sync tool goes on after the store was received.
+        let copy = "software/apt.sync-conflict-20261201-101010-ABCDEFG.toml";
+        write(&store, copy, "");
+        assert!(received.check(&store).expect_err("refused").contains(copy));
+        std::fs::remove_file(store.root.join(copy)).expect("removed");
+        assert_eq!(received.check(&store), Ok(()));
     }
 
     #[test]

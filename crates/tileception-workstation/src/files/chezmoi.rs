@@ -24,6 +24,8 @@
 //!   `--secrets=error`, and adds it.
 //! - A single file is not applied when its folder is missing.
 //! - `re-add` ignores templates and links without saying so.
+//! - The `umask` setting replaces that of the process everywhere: in the
+//!   permissions it gives, records and compares.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -118,16 +120,14 @@ struct Compared {
     unrecorded: Vec<Managed>,
 }
 
-/// Prints the SHA-256 of what the store has for a file, and then the umask,
-/// which is part of the permissions chezmoi gives it. The contents stay
+/// Prints the SHA-256 of what the store has for a file. The contents stay
 /// out of the [`crate::Runner`], which reads output as text. The first run
 /// is for its exit status, which a pipe would hide. A link's target is
 /// printed with a newline that is not part of it.
 const HASH: &str = r#"set -e
 link=$1; shift
 "$@" >/dev/null
-if [ "$link" = link ]; then printf %s "$("$@")" | sha256sum; else "$@" | sha256sum; fi
-umask"#;
+if [ "$link" = link ]; then printf %s "$("$@")" | sha256sum; else "$@" | sha256sum; fi"#;
 
 const MISSING: &str = "chezmoi is not installed; config files need it";
 
@@ -145,13 +145,31 @@ impl<'a> Chezmoi<'a> {
         self.machine.sync_dir().join(name)
     }
 
+    /// The umask in chezmoi's configuration.
+    fn umask(&self) -> Option<u32> {
+        let config = std::fs::read_to_string(self.state("chezmoi.toml")).ok()?;
+        config.parse::<toml::Table>().ok()?.get("umask")?.as_integer()?.try_into().ok()
+    }
+
     /// Writes chezmoi's configuration. Fails when chezmoi is not there.
+    ///
+    /// The umask is part of the permissions a file gets, and a shell can have
+    /// another one than the desktop session. The first one seen is kept, so
+    /// that this does not look like a change in the store.
     fn prepare(&self) -> Result<(), String> {
         self.context.runner.run("chezmoi", &["--version"]).map_err(|error| format!("{MISSING} ({error})"))?;
         private_folder(&self.machine.sync_dir())?;
         let mut config = toml::Table::new();
         config.insert("encryption".into(), "age".into());
         config.insert("useBuiltinAge".into(), true.into());
+        let umask = match self.umask() {
+            Some(umask) => umask,
+            None => {
+                let printed = self.context.runner.run("sh", &["-c", "umask"])?;
+                u32::from_str_radix(printed.trim(), 8).map_err(|error| format!("umask: {error}"))?
+            }
+        };
+        config.insert("umask".into(), i64::from(umask).into());
         // Without a key, encrypted files are left out before chezmoi sees them.
         if let Ok(Unlock::Age { identity, recipient }) = self.secrets.unlock() {
             let mut age = toml::Table::new();
@@ -293,7 +311,8 @@ impl<'a> Chezmoi<'a> {
             return Ok(Some(State::ChangedInStore));
         }
         let attributes = Attributes::from_name(&file.source_absolute);
-        let (hash, umask) = self.store_version(file, attributes)?;
+        let hash = self.store_hash(file, attributes)?;
+        let umask = self.umask().ok_or("chezmoi's configuration has no umask")?;
         if hash != last.contents || (!attributes.link && attributes.mode(umask) != last.mode & 0o777) {
             return Ok(Some(State::ChangedInBoth));
         }
@@ -306,17 +325,13 @@ impl<'a> Chezmoi<'a> {
         }))
     }
 
-    /// The SHA-256 of what applying would write, and the umask it would have.
-    fn store_version(&self, file: &Managed, attributes: Attributes) -> Result<(String, u32), String> {
+    /// The SHA-256 of what applying would write.
+    fn store_hash(&self, file: &Managed, attributes: Attributes) -> Result<String, String> {
         let args = self.args(&["cat", "--", text(&file.absolute)?])?;
         let mut shell = vec!["-c", HASH, "sh", if attributes.link { "link" } else { "file" }, "chezmoi"];
         shell.extend(args.iter().map(String::as_str));
         let printed = self.context.runner.run("sh", &shell)?;
-        let mut lines = printed.lines();
-        let hash = lines.next().and_then(|line| line.split_whitespace().next());
-        let umask = lines.next().and_then(|line| u32::from_str_radix(line.trim(), 8).ok());
-        let (hash, umask) = hash.zip(umask).ok_or("chezmoi cat: no hash and umask")?;
-        Ok((hash.to_string(), umask))
+        Ok(printed.split_whitespace().next().ok_or("chezmoi cat: no hash")?.to_string())
     }
 
     fn write(&self, files: &[&Managed]) -> Result<(), String> {
@@ -664,24 +679,34 @@ mod tests {
         }
     }
 
-    /// Runs programs for real, with the sandbox as home, and notes them.
-    struct Real<'a>(&'a Sandbox, RefCell<Vec<String>>);
+    /// Runs programs for real, with the sandbox as home and optionally a
+    /// umask, and notes them.
+    struct Real<'a>(&'a Sandbox, Option<&'a str>, RefCell<Vec<String>>);
 
     impl Runner for Real<'_> {
         fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
-            self.1.borrow_mut().push(format!("{program} {}", args.join(" ")));
+            self.2.borrow_mut().push(format!("{program} {}", args.join(" ")));
             let home = format!("HOME={}", self.0.home().display());
-            let all: Vec<&str> = [home.as_str(), program].into_iter().chain(args.iter().copied()).collect();
+            let mut all = vec![home.as_str()];
+            if let Some(umask) = self.1 {
+                all.extend(["sh", "-c", "umask \"$1\"; shift; exec \"$@\"", "sh", umask]);
+            }
+            all.push(program);
+            all.extend_from_slice(args);
             System.run("env", &all).map_err(|error| error.replacen("env: ", &format!("{program}: "), 1))
         }
     }
 
     fn with_layer(sandbox: &Sandbox, test: impl FnOnce(&Chezmoi)) {
-        let runner = Real(sandbox, RefCell::default());
+        with_umask(sandbox, None, test);
+    }
+
+    fn with_umask(sandbox: &Sandbox, umask: Option<&str>, test: impl FnOnce(&Chezmoi)) {
+        let runner = Real(sandbox, umask, RefCell::default());
         let context = sandbox.context(&runner);
         let key = AgeKey::new(&sandbox.machine, &sandbox.store);
         test(&Chezmoi::new(&context, &sandbox.store, &sandbox.machine, &key));
-        for line in runner.1.borrow().iter().filter(|line| line.starts_with("chezmoi --config")) {
+        for line in runner.2.borrow().iter().filter(|line| line.starts_with("chezmoi --config")) {
             assert!(line.contains("--persistent-state") && line.contains("--destination"), "{line}");
         }
     }
@@ -798,6 +823,48 @@ mod tests {
             assert_eq!(report.skipped[0].1, State::ChangedInBoth, "{before} to {after}");
             assert!(name(after).exists() && !name(before).exists());
         }
+    }
+
+    #[test]
+    fn another_umask_is_not_a_change_in_the_store() {
+        if !have("chezmoi") {
+            return;
+        }
+        for (first, later, mode) in [("022", "077", 0o644), ("077", "022", 0o600), ("002", "022", 0o664)] {
+            let sandbox = Sandbox::new();
+            sandbox.write("Sync/store/home/dot_a", "a");
+            sandbox.write("Sync/store/home/dot_b", "b");
+            let received = Received::for_store(&sandbox.store);
+            with_umask(&sandbox, Some(first), |layer| {
+                assert_eq!(layer.apply(&received).expect("applied").done.len(), 2);
+            });
+            let (edited, same) = (sandbox.home().join(".a"), sandbox.home().join(".b"));
+            let mode_of = |path: &Path| path.metadata().expect("there").permissions().mode() & 0o777;
+            assert_eq!(mode_of(&edited), mode, "{first}");
+            sandbox.write(".a", "here");
+            with_umask(&sandbox, Some(later), |layer| {
+                // The file that was not edited has not changed at all.
+                assert_eq!(layer.status().expect("status").changes, [(edited.clone(), State::ChangedHere)]);
+                assert_eq!(layer.capture(&Capture::Changed).expect("captured").done, [edited]);
+                assert!(layer.status().expect("status").is_empty());
+                assert!(layer.apply(&received).expect("applied").done.is_empty());
+            });
+            assert_eq!(mode_of(&same), mode, "{first} to {later}");
+        }
+
+        // A change of permissions in the store still is one.
+        let sandbox = Sandbox::new();
+        sandbox.write("Sync/store/home/dot_a", "a");
+        with_umask(&sandbox, Some("022"), |layer| {
+            layer.apply(&Received::for_store(&sandbox.store)).expect("applied");
+        });
+        sandbox.write(".a", "here");
+        let name = |name: &str| sandbox.store.home_dir().join(name);
+        std::fs::rename(name("dot_a"), name("private_dot_a")).expect("renamed");
+        with_umask(&sandbox, Some("077"), |layer| {
+            let report = layer.capture(&Capture::Changed).expect("captured");
+            assert_eq!(report.skipped, [(sandbox.home().join(".a"), State::ChangedInBoth)]);
+        });
     }
 
     #[test]

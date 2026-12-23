@@ -16,7 +16,9 @@
 //! prints them. Keys the store does not have are never reset.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::Permissions;
 use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -171,7 +173,8 @@ impl Desktop<'_> {
             write_private(&backup.join("desktop"), &format!("{}.ini", entry.name), &replaced)?;
         }
         if !wanted.is_empty() {
-            let file = write_private(&self.machine.sync_dir(), "dconf-load.ini", &wanted)?;
+            let dir = self.temporary()?;
+            let file = write_private(dir.path(), "load.ini", &wanted)?;
             let file = file.to_string_lossy();
             let loaded = self.runner.run("sh", &["-c", LOAD, "sh", &entry.path, &file]);
             loaded.map_err(|error| error.strip_prefix("sh: ").unwrap_or(&error).to_string())?;
@@ -270,14 +273,25 @@ impl Desktop<'_> {
         if values.is_empty() {
             return Ok(values);
         }
-        let dir = self.machine.sync_dir().join("dconf-normalize");
-        private_folder(&dir)?;
+        let dir = self.temporary()?;
         // Keys at the top of a database have no folder to be listed in.
         let below = values.into_iter().map(|(key, value)| (format!("v/{key}"), value)).collect();
-        write_private(&dir.join("keys"), "values", &below)?;
-        let printed = self.runner.run("sh", &["-c", NORMALIZE, "sh", &dir.to_string_lossy()]);
+        write_private(&dir.path().join("keys"), "values", &below)?;
+        let printed = self.runner.run("sh", &["-c", NORMALIZE, "sh", &dir.path().to_string_lossy()]);
         let printed = printed.map_err(|error| error.strip_prefix("sh: ").unwrap_or(&error).to_string())?;
         read_values(&printed).map_err(|error| format!("dconf dump: {error}"))
+    }
+
+    /// A private folder for one call's files, which goes when it is dropped.
+    /// Never shared: a status can run while settings are being applied.
+    fn temporary(&self) -> Result<tempfile::TempDir, String> {
+        let dir = self.machine.sync_dir();
+        private_folder(&dir)?;
+        tempfile::Builder::new()
+            .prefix("dconf-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(&dir)
+            .map_err(|error| format!("{}: {error}", dir.display()))
     }
 }
 
@@ -339,13 +353,52 @@ fn write_values(values: &Values) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+
     use super::*;
     use crate::System;
     use crate::testing::{Captured, Sandbox, have};
 
     const DCONF: &str = include_str!("../tests/store/desktop/dconf.toml");
     const DUMP: &str = "[/]\nclock-format='24h'\ngtk-theme='Adwaita'\n\n[a11y/keyboard]\nenable=true\n";
-    const DUMP_COMMAND: &str = "dconf dump /org/gnome/desktop/interface/";
+
+    /// Stands in for dconf: every folder has the same settings, and values
+    /// are already spelled as dconf prints them.
+    struct Pretend<'a> {
+        sandbox: &'a Sandbox,
+        dump: &'a str,
+        /// Asks for the status in the middle of the next normalization.
+        interrupt: Cell<bool>,
+        loaded: RefCell<Vec<(String, String)>>,
+    }
+
+    impl<'a> Pretend<'a> {
+        fn new(sandbox: &'a Sandbox, dump: &'a str) -> Pretend<'a> {
+            Pretend { sandbox, dump, interrupt: Cell::new(false), loaded: RefCell::default() }
+        }
+    }
+
+    impl Runner for Pretend<'_> {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+            let read = |path: PathBuf| std::fs::read_to_string(path).map_err(|error| error.to_string());
+            match (program, args) {
+                ("dconf", ["dump", _]) => Ok(self.dump.to_string()),
+                ("sh", ["-c", NORMALIZE, "sh", dir]) => {
+                    if self.interrupt.take() {
+                        let Sandbox { store, machine, .. } = self.sandbox;
+                        Desktop { runner: self, store, machine }.status()?;
+                    }
+                    let values = read(Path::new(dir).join("keys/values"))?;
+                    Ok(values.replace("[v]", "[/]").replace("[v/", "["))
+                }
+                ("sh", ["-c", LOAD, "sh", path, file]) => {
+                    self.loaded.borrow_mut().push((path.to_string(), read(file.into())?));
+                    Ok(String::new())
+                }
+                _ => Err(format!("{program}: not expected")),
+            }
+        }
+    }
 
     #[test]
     fn dumps_are_read_filtered_and_written_sorted() {
@@ -408,18 +461,35 @@ mod tests {
     fn the_first_export_leaves_out_excluded_keys_and_loads_nothing() {
         let sandbox = Sandbox::new();
         sandbox.write("Sync/store/desktop/dconf.toml", DCONF);
-        let folder = sandbox.machine.sync_dir().join("dconf-normalize");
-        let normalize = format!("sh -c {NORMALIZE} sh {}", folder.display());
         let exported = "[/]\nclock-format='24h'\n\n[a11y/keyboard]\nenable=true\n";
-        let runner = Captured::default().with(DUMP_COMMAND, DUMP).with(&normalize, exported);
+        let runner = Pretend::new(&sandbox, DUMP);
         let desktop = Desktop { runner: &runner, store: &sandbox.store, machine: &sandbox.machine };
         assert_eq!(desktop.capture().expect("captured").done.len(), 2);
         assert_eq!(sandbox.read("Sync/store/desktop/interface.ini"), exported);
         let report = desktop.apply(&Received::for_store(&sandbox.store)).expect("applied");
         assert_eq!(report, Report::default());
-        assert!(runner.ran.borrow().iter().all(|line| line == DUMP_COMMAND || *line == normalize));
+        assert!(runner.loaded.borrow().is_empty());
         // Not received: refused before anything is read.
         assert!(desktop.apply(&Received::for_tests()).is_err());
+    }
+
+    #[test]
+    fn a_status_does_not_change_what_is_being_applied() {
+        let sandbox = Sandbox::new();
+        let list = "[[settings]]\nname = \"a\"\npath = \"/a/\"\n[[settings]]\nname = \"b\"\npath = \"/b/\"\n";
+        sandbox.write("Sync/store/desktop/dconf.toml", list);
+        sandbox.write("Sync/store/desktop/a.ini", "[/]\nclock-format='12h'\n");
+        sandbox.write("Sync/store/desktop/b.ini", "[/]\nclock-format='24h'\n");
+        let runner = Pretend::new(&sandbox, "");
+        runner.interrupt.set(true);
+        let desktop = Desktop { runner: &runner, store: &sandbox.store, machine: &sandbox.machine };
+        let report = desktop.apply(&Received::for_store(&sandbox.store)).expect("applied");
+        assert_eq!((report.done.len(), runner.interrupt.get()), (2, false), "{report:?}");
+        let loaded = |path: &str, value: &str| (path.to_string(), format!("[/]\nclock-format={value}\n"));
+        assert_eq!(*runner.loaded.borrow(), [loaded("/a/", "'12h'"), loaded("/b/", "'24h'")]);
+        // Nothing is left of the files in between.
+        let left = std::fs::read_dir(sandbox.machine.sync_dir()).expect("folder");
+        assert_eq!(left.map(|entry| entry.expect("entry").file_name()).collect::<Vec<_>>(), ["desktop"]);
     }
 
     /// Runs dconf with a configuration folder of its own, on the private bus
