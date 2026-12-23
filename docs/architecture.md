@@ -285,7 +285,10 @@ another machine, it keeps its tile, size and focus.
   someone else may be using its screen. Keys from the page go to the window alone
   and run none of the machine's shortcuts. When the machine's own pointer or
   keyboard is used, keys the page holds are released, menus it left open close
-  and the focus returns to where it was.
+  and the focus returns to where it was. While a button is held outside the
+  window and its dialogs, the page's pointer input is dropped until it is
+  released, because the app where the button went down would get it. A menu left
+  open in another app does not block the page.
 - A hidden window stays live, because it keeps getting frame callbacks. If its
   program stops drawing anyway, the page keeps the last picture and says that the
   window is hidden on the machine.

@@ -275,6 +275,26 @@ fn with_dialogs(window: WindowId, parents: &BTreeMap<WindowId, WindowId>) -> Vec
     group
 }
 
+/// The pointer grab there is: the button that started it, 0 for an open menu,
+/// and the window it began in, if any.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Grab {
+    button: u32,
+    owner: Option<WindowId>,
+}
+
+/// Whether a button held outside the mirrored window and its dialogs
+/// (`group`) keeps the pointer from a page. `by_page` are the buttons pages
+/// hold, and `here` says whether this machine or another one holds any. Such
+/// a press may have no grab, as on a panel, or be inside the grab of a menu.
+fn held_elsewhere(grab: Option<Grab>, here: bool, by_page: &BTreeSet<u32>, group: &[WindowId]) -> bool {
+    let started = grab.filter(|grab| grab.button != 0);
+    if started.is_some_and(|grab| by_page.contains(&grab.button)) || (started.is_none() && !here) {
+        return false;
+    }
+    grab.and_then(|grab| grab.owner).is_none_or(|owner| !group.contains(&owner))
+}
+
 /// The window and mirror a message from a page is about.
 fn about(message: &Message) -> Option<WindowId> {
     match message {
@@ -628,14 +648,38 @@ impl Tileception {
         self.handoff.window_watches.shows(peer, window) && !self.is_locked() && !self.idle_activity()
     }
 
-    /// The page's pointer, a button or its wheel, in the window.
+    /// Whether a button is held in something other than the mirrored `window`
+    /// and its dialogs. The surface it went down on gets every pointer event
+    /// until it is let go, whatever focus `away_pointer` gives.
+    fn pointer_held_elsewhere(&self, window: WindowId) -> bool {
+        let start = self.seat.get_pointer().and_then(|pointer| pointer.grab_start_data());
+        let here = self.handoff.held.any_button();
+        if start.is_none() && !here {
+            return false;
+        }
+        let grab = start.map(|start| Grab {
+            button: start.button,
+            owner: start.focus.and_then(|(surface, _)| self.window_of(&surface)),
+        });
+        let by_page = self.handoff.window_watches.watches.values().flat_map(|watch| &watch.held).copied().collect();
+        held_elsewhere(grab, here, &by_page, &self.mirrored_group(window))
+    }
+
+    /// The page's pointer, a button or its wheel, in the window. Dropped
+    /// while something else here holds the pointer.
     fn mirror_pointer(&mut self, peer: PeerId, window: WindowId, message: Message) {
         let key = (peer, window);
+        let held_elsewhere = self.pointer_held_elsewhere(window);
         let Some(watch) = self.handoff.window_watches.watches.get_mut(&key) else { return };
-        watch.health.used = Some(Instant::now());
+        // Also of input that is dropped: a click after it is where the page
+        // has its pointer by then.
         if let Message::WindowPointer { across, down, .. } = message {
             watch.pointer = Some((across, down));
         }
+        if held_elsewhere {
+            return;
+        }
+        watch.health.used = Some(Instant::now());
         let Some((across, down)) = watch.pointer else { return };
         let Some((inside, point)) = watch.layout().and_then(|layout| layout.hit(across, down, watch.held_on)) else {
             return;
@@ -912,6 +956,40 @@ mod tests {
         // Two that claim each other.
         let circle = BTreeMap::from([(win(1), win(2)), (win(2), win(1))]);
         assert_eq!(with_dialogs(win(1), &circle), vec![win(1), win(2)]);
+    }
+
+    #[test]
+    fn a_button_held_elsewhere_keeps_the_pointer_from_a_page() {
+        let win = WindowId;
+        let (none, left) = (BTreeSet::new(), BTreeSet::from([272]));
+        // The mirrored window and its dialog.
+        let group = [win(1), win(2)];
+        let grab = |button, owner: Option<u64>| Some(Grab { button, owner: owner.map(WindowId) });
+        assert!(!held_elsewhere(None, false, &none, &group));
+        assert!(!held_elsewhere(grab(272, Some(1)), true, &none, &group));
+        assert!(!held_elsewhere(grab(272, Some(2)), true, &none, &group));
+        assert!(held_elsewhere(grab(272, Some(3)), true, &none, &group));
+        // On empty desktop, or a drag carried in from another machine.
+        assert!(held_elsewhere(grab(272, None), true, &none, &group));
+        // In a window shown on another machine, whose buttons are not counted
+        // as held here.
+        assert!(held_elsewhere(grab(272, Some(3)), false, &none, &group));
+        // On a panel, which takes the press without a grab.
+        assert!(held_elsewhere(None, true, &none, &group));
+        // A page's own press, also in another mirrored window.
+        assert!(!held_elsewhere(grab(272, Some(1)), false, &left, &group));
+        assert!(!held_elsewhere(grab(272, Some(3)), false, &left, &group));
+    }
+
+    #[test]
+    fn a_menu_left_open_elsewhere_does_not_keep_the_pointer_from_a_page() {
+        let group = [WindowId(1)];
+        let menu = |owner| Some(Grab { button: 0, owner: Some(WindowId(owner)) });
+        let none = BTreeSet::new();
+        assert!(!held_elsewhere(menu(3), false, &none, &group));
+        // A button held in the menu does.
+        assert!(held_elsewhere(menu(3), true, &none, &group));
+        assert!(!held_elsewhere(menu(1), true, &none, &group));
     }
 
     #[test]

@@ -53,6 +53,11 @@ impl Held {
         self.buttons.values().any(|holders| holders.contains(&source))
     }
 
+    /// Whether any source holds a button.
+    pub fn any_button(&self) -> bool {
+        !self.buttons.is_empty()
+    }
+
     pub fn holds(&self, source: Source) -> bool {
         self.keys.values().chain(self.buttons.values()).any(|holders| holders.contains(&source))
     }
@@ -127,6 +132,20 @@ mod tests {
         assert!(held.key(Source::Local, KEY_A, true));
         assert!(!held.key(Source::Peer(1), KEY_A, false));
         assert!(held.holds(Source::Local));
+    }
+
+    #[test]
+    fn a_button_is_held_until_its_last_holder_lets_go() {
+        let mut held = Held::default();
+        assert!(!held.any_button());
+        held.key(Source::Local, KEY_A, true);
+        assert!(!held.any_button());
+        held.button(Source::Local, 272, true);
+        held.button(Source::Peer(1), 272, true);
+        held.button(Source::Local, 272, false);
+        assert!(held.any_button());
+        held.button(Source::Peer(1), 272, false);
+        assert!(!held.any_button());
     }
 
     #[test]
