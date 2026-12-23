@@ -739,7 +739,12 @@ impl Tileception {
         self.apply_shell(&old.shell);
         self.apply_clipboard();
         self.apply_handoff_config(&old.handoff);
-        if old.plugins != self.config.file.plugins || old.launcher != self.config.file.launcher {
+        // `[home] enabled = false`, from the built-in smart home, still keeps
+        // its plugin off.
+        if old.plugins != self.config.file.plugins
+            || old.launcher != self.config.file.launcher
+            || old.home != self.config.file.home
+        {
             self.apply_plugins();
         }
         if old.calendar != self.config.file.calendar {
