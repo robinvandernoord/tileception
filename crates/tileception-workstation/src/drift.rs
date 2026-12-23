@@ -4,9 +4,7 @@
 //! host neither installs it nor reports it again.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, Permissions};
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::File;
 use std::path::Path;
 
 use toml_edit::{Array, DocumentMut, Item as TomlItem, Table, Value};
@@ -149,22 +147,14 @@ fn append(path: &Path, table: Option<&str>, key: &str, name: &str, entry: Value)
         return Ok(());
     }
     list.push(entry);
-    let mut new = tempfile::Builder::new()
-        .prefix(".tileception-")
-        .suffix(".new")
-        .permissions(Permissions::from_mode(0o666)) // Less the umask, as for any new file.
-        .tempfile_in(dir)
-        .map_err(failed)?;
-    if let Ok(old) = std::fs::metadata(path) {
-        new.as_file().set_permissions(old.permissions()).map_err(failed)?;
-    }
-    new.write_all(doc.to_string().as_bytes()).map_err(failed)?;
-    new.persist(path).map_err(|error| failed(error.error))?;
-    Ok(())
+    store::replace(path, doc.to_string().as_bytes(), 0o666)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::testing::{Captured, context};
 

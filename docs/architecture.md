@@ -195,12 +195,27 @@ start while a file with device keys is still in the old place.
 
 ## Workstation software
 
-The second step of workstation sync (#147) declares the software a
-workstation should have. It lives in `crates/tileception-workstation`, which
-knows nothing of the compositor: programs run through the `Runner` of
-`tileception-updates` and system files are looked up below a root folder, so
-every parser is tested on captured output. Only the command and the Settings
-page will be in the `tileception` crate.
+Workstation sync (#147) keeps the software, config files and desktop settings
+a workstation should have in a store. It lives in
+`crates/tileception-workstation`, which knows nothing of the compositor:
+programs run through the `Runner` of `tileception-updates` and system files are
+looked up below a root folder, so every parser is tested on captured output.
+Only the command and the Settings page will be in the `tileception` crate.
+
+| In the store          | Holds                                                          |
+| --------------------- | -------------------------------------------------------------- |
+| `software/`           | declared software                                              |
+| `home/`               | config files, as chezmoi's source folder                       |
+| `desktop/dconf.toml`  | which dconf paths to sync, and the keys to leave out           |
+| `desktop/<name>.ini`  | their values                                                   |
+| `age-recipient.txt`   | the public key that encrypted files are encrypted to           |
+
+What belongs to one machine is never in the store: the age key in
+`$XDG_DATA_HOME/tileception/private/`, a git clone of the store in
+`$XDG_DATA_HOME/tileception/store`, and what was last applied, with backups, in
+`$XDG_STATE_HOME/tileception/workstation/`.
+
+### Software
 
 The store's `software/` folder has one file per install method, because
 each method has its own way of asking what is installed and of installing:
@@ -249,8 +264,73 @@ through `sudo -n` unless the caller is root.
 
 Recipes cover software that spans methods. T3 is the first, kept as a test
 fixture in `tests/store/`: an archive unpacked in `/opt`, a command-line link,
-a wrapper script, and its state folders (kept, for the file layer to
-capture) apart from its leftover folders (reported by drift).
+a wrapper script, and its state folders (kept on this machine and never
+synced) apart from its leftover folders (reported by drift). State folders can
+hold live databases, checkouts and login tokens. Copying those while the app
+runs can corrupt them, and a git remote would keep a token in its history.
+
+### Config files
+
+`FileLayer` (`apply`, `status`, `capture`) is all the rest of the crate knows
+of config files; chezmoi is behind it, in `files/chezmoi.rs`. It runs with its
+own configuration, state, source and destination, so it never meets a chezmoi
+setup the user has. It has to be installed; a missing one is an error.
+
+Every file has three versions: the store's, this machine's, and the one last
+applied here. The last one says which side changed:
+
+| Changed             | Apply                                              | Capture                       |
+| ------------------- | -------------------------------------------------- | ----------------------------- |
+| only in the store   | writes it                                          | leaves it                     |
+| only here           | skips and reports it                               | takes it                      |
+| on both sides       | skips and reports it                               | refuses it                    |
+| never applied here  | saves a copy of what is there, then replaces it    | refuses it when named         |
+
+One file that fails does not stop the others. Applying never deletes a file
+because the store no longer has it. Only single files that are named are added
+to the store, never a folder as a whole; a settings file inside a state folder
+can still be named. The private folder, Tileception's state and the store
+itself are refused, also through a link. chezmoi's check for plaintext secrets
+stops a file from being added unencrypted. Later changes to a file that is
+already in the store are not checked, because chezmoi's `re-add` cannot.
+
+Recipes stay the only way for a store to run commands. Scripts, externals and
+modify scripts are not used, and templates that call `output`, `outputList` or
+`exec` are refused before chezmoi reads them. Other templates work, but a
+change to the file they make has to be put in the template by hand.
+
+### Encrypted files
+
+`Secrets` says how to decrypt and encrypt, so that KeePassXC can become a
+second source. `AgeKey` is the only one now: a key file with mode 0600, handed
+to a machine once, after which nothing has to ask for a password. Files are
+encrypted to the public key in the store. A machine whose key does not belong
+to that one cannot encrypt, since the others could not read the result, and
+without a key the ordinary files still apply. An existing key is never
+replaced, and a new one is only made for a store that has none. Errors never
+quote a key.
+
+### Desktop settings
+
+The dconf paths in `desktop/dconf.toml` are compared per key, by the same rules
+as config files. Keys that the store does not have are never reset, except that
+a reset on one machine is captured by removing the key from the store.
+`gtk-theme` is best left out: Tileception switches it with the light or dark
+style.
+
+### Transport
+
+The store is a folder that the user's own tool syncs, or a clone of a
+self-hosted git remote. Sending commits, puts the commits on top of the
+remote's and pushes. A git conflict is undone and reported with its files, and
+nothing is ever pushed by force. git cannot ask for anything while it runs, and
+credentials in a URL are left out of errors.
+
+Syncthing, Nextcloud and Dropbox keep a conflict copy when a file changed on two
+machines at once. `receive` updates the store and refuses it while there are
+any, listing them all. It returns the `Received` that applying software, files
+and desktop settings each require, so the check cannot be skipped. Capturing
+and sending refuse conflict copies too.
 
 ## Workspace
 

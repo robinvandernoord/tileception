@@ -203,7 +203,12 @@ esac
         let context = context(&runner, &root);
         let missing = ["git", "ripgrep"].map(|name| Item::new(Kind::Apt, name));
         let round = || {
-            let report = crate::apply(&runner, &crate::plan(&Software::default(), &missing, &context), true);
+            let report = crate::apply(
+                &crate::Received::for_tests(),
+                &runner,
+                &crate::plan(&Software::default(), &missing, &context),
+                true,
+            );
             let ran = std::fs::read_to_string(root.join("ran")).expect("read");
             std::fs::remove_file(root.join("ran")).expect("removed");
             (report.done.len(), ran)
@@ -242,7 +247,8 @@ esac
         let docker = Item::new(Kind::AptRepository, "docker");
         let round = || {
             let missing = crate::drift(&software, &context).missing;
-            let report = crate::apply(&runner, &crate::plan(&software, &missing, &context), true);
+            let report =
+                crate::apply(&crate::Received::for_tests(), &runner, &crate::plan(&software, &missing, &context), true);
             (missing, report.succeeded())
         };
         assert_eq!(round(), (vec![docker.clone()], false));

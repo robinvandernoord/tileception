@@ -1,6 +1,6 @@
 //! What installing one missing item takes, and running it.
 
-use crate::{Item, Runner};
+use crate::{Item, Received, Runner};
 
 /// One program to run, as the user or as root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,8 +66,9 @@ impl Report {
 
 /// Runs the actions in order. A failing command stops its own action only:
 /// everything else is still tried, and the report says what failed. Root
-/// commands go through `sudo -n` unless `as_root` says this is root.
-pub fn apply(runner: &dyn Runner, actions: &[Action], as_root: bool) -> Report {
+/// commands go through `sudo -n` unless `as_root` says this is root. The
+/// store the actions were planned from has to be a received one.
+pub fn apply(_received: &Received, runner: &dyn Runner, actions: &[Action], as_root: bool) -> Report {
     let mut report = Report::default();
     'actions: for action in actions {
         for command in &action.commands {
@@ -117,7 +118,7 @@ mod tests {
                 commands: vec![Command::user("uv", &["tool", "install", "ruff"])],
             },
         ];
-        let report = apply(&runner, &actions, false);
+        let report = apply(&Received::for_tests(), &runner, &actions, false);
         assert_eq!(report.done, [Item::new(Kind::Apt, "git"), Item::new(Kind::UvTool, "ruff")]);
         assert_eq!(report.failed, [(Item::new(Kind::Flatpak, "org.gimp.GIMP"), "flatpak: no remote".to_string())]);
         assert!(!runner.ran.borrow().iter().any(|line| line.starts_with("never")));
@@ -131,7 +132,7 @@ mod tests {
             item: Item::new(Kind::Apt, "git"),
             commands: vec![Command::root("apt-get", &["install", "-y", "git"])],
         }];
-        assert!(apply(&runner, &actions, true).succeeded());
+        assert!(apply(&Received::for_tests(), &runner, &actions, true).succeeded());
     }
 
     #[test]

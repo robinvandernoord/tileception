@@ -3,9 +3,12 @@ name = "tileception-workstation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Workstation sync for Tileception: the store, declared software, recipes and drift"
+description = "Workstation sync for Tileception: the store, declared software, config files, desktop settings and transport"
 
 [dependencies]
+bech32 = "0.11"
+curve25519-dalek = "4"
+getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tileception-updates = { path = "../tileception-updates" }
