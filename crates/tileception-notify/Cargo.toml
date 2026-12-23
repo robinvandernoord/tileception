@@ -1,21 +1,12 @@
 [package]
 name = "tileception-notify"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Threaded desktop notification service for Tileception"
 
-[workspace]
-
-[lints.rust]
-unsafe_code = "deny"
-unsafe_op_in_unsafe_fn = "deny"
-unused_unsafe = "deny"
-
-[lints.clippy]
-unwrap_used = "deny"
-undocumented_unsafe_blocks = "deny"
-allow_attributes_without_reason = "deny"
+[lints]
+workspace = true
 
 [dependencies]
 ammonia = "4"

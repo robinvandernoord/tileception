@@ -1,8 +1,7 @@
 # The browser handoff client's protocol half, built to wasm: the page in
 # public/ runs the same handshake and messages as Tileception itself, from
-# tileception-handoff without its I/O. Its own workspace, like the other
-# crates that are not part of the compositor build, because it only builds
-# for wasm32-unknown-unknown. See README.md.
+# tileception-handoff without its I/O. Its own workspace, outside the root
+# one, because it targets wasm32-unknown-unknown. See README.md.
 [package]
 name = "tileception-handoff-web"
 version = "0.1.0"

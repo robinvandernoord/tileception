@@ -32,11 +32,7 @@ impl Directory {
         let target = u64::from(size) * u64::from(scale);
         let min = u64::from(self.min) * u64::from(self.scale);
         let max = u64::from(self.max) * u64::from(self.scale);
-        if target < min {
-            min - target
-        } else {
-            target.saturating_sub(max)
-        }
+        if target < min { min - target } else { target.saturating_sub(max) }
     }
 
     fn matches(&self, size: u32, scale: u32) -> bool {

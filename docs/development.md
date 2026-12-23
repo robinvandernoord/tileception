@@ -55,28 +55,30 @@ without `nested` exits with an error for `--nested`, and also when started
 without a mode inside another desktop, so pass `--headless`. `make lint` checks
 the crate without either feature as well.
 
-### Independent crates
+### Notification tests
 
-`tileception-apps`, `tileception-auth`, `tileception-notify` and
-`tileception-handoff-web` have independent workspaces. Run `make fmt`,
-`make test` and `make lint` from the root to include them.
-
-For an independent crate, run from that crate's directory. For example:
+The notification tests start a private D-Bus session. Clear the builder's
+session-bus variable for them, as `make test` does:
 
 ```sh
-cd crates/tileception-notify
-cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test
+cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test -p tileception-notify
 ```
 
-Clearing the builder's session-bus variable lets tests create a private D-Bus
-session. The plain Cargo command here runs inside the selected builder.
+The plain Cargo command here runs inside the selected builder.
 For hardware-dependent tests, `cargo plane test --local-run` runs locally and
 skips doctests.
 
+### The browser client
+
+`tileception-handoff-web` targets WebAssembly and has its own workspace, so
+root `--workspace` commands skip it. Run `make fmt`, `make test` and
+`make lint` from the root to include it, or run Cargo commands from
+`crates/tileception-handoff-web`.
+
 ## Lint policy
 
-`make lint` checks formatting and all Clippy targets, including the independent
-crates. Warnings fail the check.
+`make lint` checks formatting and all Clippy targets, including the browser
+client. Warnings fail the check.
 
 All crates deny unsafe code by default. Allow it at the smallest practical
 scope with `#[allow(unsafe_code, reason = "why this native operation is needed")]`.
@@ -88,8 +90,8 @@ Production code denies `unwrap()` and `unwrap_err()`. Handle recoverable
 failures, and use `expect("why this must succeed")` for invariants. Test modules
 explicitly allow unwraps for setup and assertions.
 
-The root workspace defines these lints in [Cargo.toml](../Cargo.toml). The
-independent crates carry the same policy in their own manifests.
+The root workspace defines these lints in [Cargo.toml](../Cargo.toml).
+`tileception-handoff-web` carries the same policy in its own manifest.
 
 ## Repository structure
 
@@ -538,7 +540,7 @@ installing a package, since both use the same session files.
 
 - [CI](../.github/workflows/ci.yml) runs on pull requests and manual dispatch.
   Separate jobs run `make lint` and `make test` on Ubuntu with a local
-  cargo-plane builder, including the independent crates.
+  cargo-plane builder, including the browser client.
 - [Release](../.github/workflows/release.yml) runs when a `v*` tag is pushed.
   It validates the version, builds packages and publishes them as described
   [below](#releases).
@@ -625,7 +627,8 @@ moves to `1.2.0` on the next upgrade, with no switch back needed.
 ### Internal crate versions
 
 The root `[workspace.package].version` is inherited by `tileception`,
-`tileception-core`, `tileception-media`, `tileception-acp`, `tileception-handoff`,
+`tileception-core`, `tileception-apps`, `tileception-auth`, `tileception-notify`,
+`tileception-media`, `tileception-acp`, `tileception-handoff`,
 `tileception-home`, `tileception-updates` and `tileception-launcher-example`.
 Vommit updates that shared version and refreshes the workspace lockfile automatically.
 
@@ -634,8 +637,7 @@ so major and minor releases do not need separate dependency-range updates.
 If version requirements are added later, they must also accept the new crate
 versions.
 
-The independent `tileception-apps`, `tileception-auth`, `tileception-notify`
-and `tileception-handoff-web` crates each set their own version.
+`tileception-handoff-web` has its own workspace and sets its own version.
 
 ## Documentation
 

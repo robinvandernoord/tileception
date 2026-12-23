@@ -1,7 +1,7 @@
 # tileception-apps
 
-Standalone launcher support. This crate has its own empty workspace and does not
-depend on Smithay or connect to the desktop session.
+Launcher support for the compositor. This crate does not depend on Smithay or
+connect to the desktop session.
 
 ```rust
 use std::collections::HashMap;
@@ -68,12 +68,13 @@ changes that preserve both mtime and length cannot be detected. It checks files
 without reparsing entries. Re-run or refresh the index if executable availability
 changes without an application-directory change.
 
-Run from this directory:
+`make test` and `make lint` cover this crate. To check it alone, run from the
+repository root:
 
 ```sh
-cargo test
-cargo clippy -- -D warnings
-cargo fmt --check
+cargo plane test -p tileception-apps
+cargo plane clippy -p tileception-apps --all-targets -- -D warnings
+cargo plane fmt -p tileception-apps --check
 ```
 
 Fixture tests cover locale fallback, quoting, visibility, overrides, TryExec,

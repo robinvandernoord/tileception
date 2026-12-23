@@ -88,7 +88,7 @@ to provision the remote builder instead.
 
 Setup stores personal machine settings in `.cargo/plane.toml` and ignores that
 file via `.cargo/.gitignore`. Keep machine settings untracked. Configuration is
-also found from the independent crates below the root. To select among existing
+also found from the crates below the root. To select among existing
 builders, use `CARGO_PLANE_REMOTE=local` or `CARGO_PLANE_REMOTE=codespace`, or
 `cargo plane --remote <name> <command>`. Check with `cargo plane status`; stop a
 remote builder with `cargo plane land` when finished. Codespaces consume GitHub
@@ -101,8 +101,8 @@ Prefer the Make targets, which use the selected cargo-plane builder:
 | Task                                                | Make target   | Cargo equivalent                                                                                                                 |
 | --------------------------------------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | Release compositor                                  | `make build`  | `cargo plane build --release -p tileception`                                                                                     |
-| All tests, including independent crates             | `make test`   | `cargo plane test --workspace`, plus independent crate tests                                                                     |
-| Formatting and Clippy, including independent crates | `make lint`   | `cargo plane fmt --all --check` and `cargo plane clippy --workspace --all-targets -- -D warnings`, plus independent crate checks |
+| All tests, including the browser client             | `make test`   | `cargo plane test --workspace`, plus the browser client's tests                                                                  |
+| Formatting and Clippy, including the browser client | `make lint`   | `cargo plane fmt --all --check` and `cargo plane clippy --workspace --all-targets -- -D warnings`, plus the browser client's     |
 | Nested compositor                                   | `make nested` | `cargo plane run --profile dev-install -p tileception -- --nested`                                                               |
 | Quick check                                         |               | `cargo plane check --workspace`                                                                                                  |
 | One crate's tests                                   |               | `cargo plane test -p tileception-core`                                                                                           |
@@ -117,12 +117,16 @@ with `TILECEPTION_REQUIRE_OPENH264=1`. The handoff video tests fail if they
 cannot load the library. Run `make test REQUIRE_OPENH264=0` to let them skip
 when OpenH264 is unavailable.
 
-`tileception-apps`, `tileception-auth`, `tileception-notify` and
-`tileception-handoff-web` have independent workspaces. Root `--workspace` commands do not check or test them. Run commands
-from each crate's directory, as Make does. Their tests run on the builder;
-Make uses `cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test` to
-clear the builder's session bus variable for tests that start a private bus.
-The plain Cargo invocation inside `exec` runs on the selected builder.
+`tileception-handoff-web` targets WebAssembly and has an independent workspace.
+Root `--workspace` commands do not check or test it. Run commands from its
+directory, as Make does.
+
+The `tileception-notify` tests start a private session bus. `make test` runs
+the workspace tests through `cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS
+cargo test` to clear the builder's session bus variable. Do the same when
+testing that crate alone. The plain Cargo invocation inside `exec` runs on the
+selected builder.
+
 `make test` also runs the browser client's tests in
 `crates/tileception-handoff-web/tests` locally with Node.js (`node --test`).
 

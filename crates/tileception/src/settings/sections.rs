@@ -563,11 +563,11 @@ impl Tileception {
                         Kind::Startup => tileception_apps::command_line(app, &terminal),
                         Kind::Shortcuts => format!("spawn {}", tileception_apps::command_line(app, &terminal)),
                         Kind::Rules => {
-                            app.wm_class.clone().unwrap_or_else(|| app.id.trim_end_matches(".desktop").into())
+                            app.wm_class.clone().unwrap_or_else(|| app.desktop_id.trim_end_matches(".desktop").into())
                         }
-                        _ => app.id.clone(),
+                        _ => app.desktop_id.clone(),
                     };
-                    icons.insert(value.clone(), app.id.clone());
+                    icons.insert(value.clone(), app.desktop_id.clone());
                     options.push((app.name.clone(), value));
                 }
                 screen.menu = Some(Menu {
