@@ -75,9 +75,11 @@ pub fn apply(
     context: &Context,
     as_root: bool,
 ) -> Result<Report, String> {
-    let software = store.load(host)?;
-    // After reading, so that a copy that arrived with what was read counts.
+    let software = store.load(host);
+    // After reading, so that a copy that arrived with what was read counts,
+    // and before its error: the copy of a recipe can be what is wrong.
     received.check(store)?;
+    let software = software?;
     let missing = drift(&software, context).missing;
     Ok(run(context.runner, &plan(&software, &missing, context), as_root))
 }
@@ -129,6 +131,15 @@ mod tests {
         assert!(
             apply(&received, &other.store, "vm", &context, false).expect_err("refused").contains("conflict copies")
         );
+        assert!(runner.ran.borrow().is_empty());
+        // Also when that is why the store cannot be read.
+        let recipe = "name = \"t3\"\ncheck = [\"/opt/t3\"]\n[[steps]]\nlink = \"/opt/t3\"\ntarget = \"/x\"\n";
+        clean.write("Sync/store/software/recipes/t3.toml", recipe);
+        let received = Received::for_store(&clean.store);
+        let copy = clean.write("Sync/store/software/recipes/t3.sync-conflict-20261201-101010-ABCDEFG.toml", recipe);
+        assert!(clean.store.load("vm").expect_err("twice").contains("declared twice"));
+        let error = apply(&received, &clean.store, "vm", &context, false).expect_err("refused");
+        assert!(error.contains(&copy.display().to_string()), "{error}");
         assert!(runner.ran.borrow().is_empty());
     }
 

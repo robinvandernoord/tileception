@@ -25,12 +25,14 @@
 //! - A single file is not applied when its folder is missing.
 //! - `re-add` ignores templates and links without saying so.
 //! - The `umask` setting replaces that of the process everywhere: in the
-//!   permissions it gives, records and compares.
+//!   permissions it gives, records and compares. Only `add` and `re-add`
+//!   record the permissions the file has.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Capture, FileLayer, Protected, Report, State, Status, back_up, named_file};
 use crate::machine::private_folder;
@@ -50,6 +52,23 @@ pub struct Chezmoi<'a> {
 struct Managed {
     absolute: PathBuf,
     source_absolute: PathBuf,
+    /// The umask the file here got its permissions with, from [`Umasks`].
+    #[serde(skip)]
+    umask: u32,
+}
+
+/// The umasks that files here got their permissions with.
+///
+/// A shell can have another umask than the desktop session. Comparing with
+/// that one would make files look changed in the store, so files are compared
+/// with the umask of the first run, or with their own when they were written
+/// under a stricter one. Writing also takes away what the current umask does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Umasks {
+    first: u32,
+    /// Only files for which it makes a difference.
+    #[serde(default)]
+    files: BTreeMap<PathBuf, u32>,
 }
 
 /// What chezmoi last wrote, from its state.
@@ -130,6 +149,7 @@ link=$1; shift
 if [ "$link" = link ]; then printf %s "$("$@")" | sha256sum; else "$@" | sha256sum; fi"#;
 
 const MISSING: &str = "chezmoi is not installed; config files need it";
+const NO_UMASK: &str = "the umask of the first run was not saved";
 
 impl<'a> Chezmoi<'a> {
     pub fn new(
@@ -145,30 +165,61 @@ impl<'a> Chezmoi<'a> {
         self.machine.sync_dir().join(name)
     }
 
-    /// The umask in chezmoi's configuration.
-    fn umask(&self) -> Option<u32> {
-        let config = std::fs::read_to_string(self.state("chezmoi.toml")).ok()?;
-        config.parse::<toml::Table>().ok()?.get("umask")?.as_integer()?.try_into().ok()
+    fn umasks(&self) -> Result<Option<Umasks>, String> {
+        store::read(&self.state("umasks.toml"))
     }
 
-    /// Writes chezmoi's configuration. Fails when chezmoi is not there.
-    ///
-    /// The umask is part of the permissions a file gets, and a shell can have
-    /// another one than the desktop session. The first one seen is kept, so
-    /// that this does not look like a change in the store.
-    fn prepare(&self) -> Result<(), String> {
+    fn save_umasks(&self, umasks: &Umasks) -> Result<(), String> {
+        let saved = toml::to_string(umasks).map_err(|error| format!("umasks: {error}"))?;
+        store::replace(&self.state("umasks.toml"), saved.as_bytes(), 0o600)
+    }
+
+    /// Notes the umask a file gets its permissions with, and returns what was
+    /// noted before. `None` is the umask of the first run.
+    fn note_umask(&self, file: &Path, umask: Option<u32>) -> Result<Option<u32>, String> {
+        let mut umasks = self.umasks()?.ok_or(NO_UMASK)?;
+        let before = match umask {
+            Some(umask) => umasks.files.insert(file.to_path_buf(), umask),
+            None => umasks.files.remove(file),
+        };
+        if before != umask {
+            self.save_umasks(&umasks)?;
+        }
+        Ok(before)
+    }
+
+    /// Writes chezmoi's configurations, and returns the current umask. Fails
+    /// when chezmoi is not there.
+    fn prepare(&self) -> Result<u32, String> {
         self.context.runner.run("chezmoi", &["--version"]).map_err(|error| format!("{MISSING} ({error})"))?;
         private_folder(&self.machine.sync_dir())?;
+        let printed = self.context.runner.run("sh", &["-c", "umask"])?;
+        let current = u32::from_str_radix(printed.trim(), 8).map_err(|error| format!("umask: {error}"))?;
+        let umasks = match self.umasks()? {
+            Some(umasks) => umasks,
+            None => {
+                let umasks = Umasks { first: current, files: BTreeMap::new() };
+                self.save_umasks(&umasks)?;
+                umasks
+            }
+        };
+        // Everything is read with the one, and written with the other.
+        let used = umasks.files.values().chain([&umasks.first]).flat_map(|umask| [*umask, umask | current]);
+        for umask in used.collect::<BTreeSet<_>>() {
+            self.configure(umask)?;
+        }
+        Ok(current)
+    }
+
+    fn config(&self, umask: u32) -> PathBuf {
+        self.state(&format!("chezmoi-{umask:03o}.toml"))
+    }
+
+    /// Writes chezmoi's configuration with this umask.
+    fn configure(&self, umask: u32) -> Result<(), String> {
         let mut config = toml::Table::new();
         config.insert("encryption".into(), "age".into());
         config.insert("useBuiltinAge".into(), true.into());
-        let umask = match self.umask() {
-            Some(umask) => umask,
-            None => {
-                let printed = self.context.runner.run("sh", &["-c", "umask"])?;
-                u32::from_str_radix(printed.trim(), 8).map_err(|error| format!("umask: {error}"))?
-            }
-        };
         config.insert("umask".into(), i64::from(umask).into());
         // Without a key, encrypted files are left out before chezmoi sees them.
         if let Ok(Unlock::Age { identity, recipient }) = self.secrets.unlock() {
@@ -179,14 +230,14 @@ impl<'a> Chezmoi<'a> {
             }
             config.insert("age".into(), age.into());
         }
-        store::replace(&self.state("chezmoi.toml"), config.to_string().as_bytes(), 0o600)
+        store::replace(&self.config(umask), config.to_string().as_bytes(), 0o600)
     }
 
     /// A chezmoi call with everything that keeps it apart from the user's own.
-    fn args(&self, command: &[&str]) -> Result<Vec<String>, String> {
+    fn args(&self, umask: u32, command: &[&str]) -> Result<Vec<String>, String> {
         let mut args = Vec::new();
         for (flag, path) in [
-            ("--config", self.state("chezmoi.toml")),
+            ("--config", self.config(umask)),
             ("--persistent-state", self.state("chezmoi.boltdb")),
             ("--cache", self.state("cache")),
             ("--source", self.store.home_dir()),
@@ -199,8 +250,8 @@ impl<'a> Chezmoi<'a> {
         Ok(args)
     }
 
-    fn run(&self, command: &[&str]) -> Result<String, String> {
-        let args = self.args(command)?;
+    fn run(&self, umask: u32, command: &[&str]) -> Result<String, String> {
+        let args = self.args(umask, command)?;
         self.context.runner.run("chezmoi", &args.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
@@ -211,20 +262,19 @@ impl<'a> Chezmoi<'a> {
         }
         // Before the first call: chezmoi fills these in to list the files.
         refuse_commands(&self.store.home_dir())?;
-        let listed = self.run(&[
-            "managed",
-            "--include=files,symlinks",
-            "--exclude=scripts,externals",
-            "--path-style=all",
-            "--format=json",
-        ])?;
+        let umasks = self.umasks()?.ok_or(NO_UMASK)?;
+        let command =
+            ["managed", "--include=files,symlinks", "--exclude=scripts,externals", "--path-style=all", "--format=json"];
+        let listed = self.run(umasks.first, &command)?;
         let files: BTreeMap<String, Managed> =
             serde_json::from_str(&listed).map_err(|error| format!("chezmoi managed: {error}"))?;
-        Ok(files.into_values().collect())
+        let umask = |file: &Managed| umasks.files.get(&file.absolute).copied().unwrap_or(umasks.first);
+        Ok(files.into_values().map(|file| Managed { umask: umask(&file), ..file }).collect())
     }
 
     fn written(&self) -> Result<BTreeMap<PathBuf, Written>, String> {
-        let state = self.run(&["state", "get-bucket", "--bucket=entryState", "--format=json"])?;
+        let umask = self.umasks()?.ok_or(NO_UMASK)?.first;
+        let state = self.run(umask, &["state", "get-bucket", "--bucket=entryState", "--format=json"])?;
         serde_json::from_str(&state).map_err(|error| format!("chezmoi state: {error}"))
     }
 
@@ -250,17 +300,15 @@ impl<'a> Chezmoi<'a> {
         Ok(())
     }
 
-    /// The two status letters of each of these files that differs.
-    fn letters(&self, files: &[&Managed]) -> Result<BTreeMap<PathBuf, (char, char)>, String> {
-        if files.is_empty() {
-            return Ok(BTreeMap::new());
-        }
+    /// The two status letters of each of these files that differs. They all
+    /// have this umask.
+    fn letters(&self, umask: u32, files: &[&Managed]) -> Result<BTreeMap<PathBuf, (char, char)>, String> {
         let mut command =
             vec!["status", "--exclude=scripts,externals", "--recursive=false", "--path-style=absolute", "--"];
         for file in files {
             command.push(text(&file.absolute)?);
         }
-        parse_status(&self.run(&command)?)
+        parse_status(&self.run(umask, &command)?)
     }
 
     /// Compares every file in the store.
@@ -275,13 +323,14 @@ impl<'a> Chezmoi<'a> {
             }
         }
         let written = self.written()?;
-        let all = self.letters(&files.iter().collect::<Vec<_>>());
+        let all: BTreeMap<u32, _> =
+            by_umask(&files).into_iter().map(|(umask, files)| (umask, self.letters(umask, &files))).collect();
         for file in files {
             // One file that cannot be read fails the whole call: ask again
             // for each.
-            let letters = match &all {
-                Ok(letters) => Ok(letters.get(&file.absolute).copied()),
-                Err(_) => self.letters(&[&file]).map(|letters| letters.get(&file.absolute).copied()),
+            let letters = match all.get(&file.umask) {
+                Some(Ok(letters)) => Ok(letters.get(&file.absolute).copied()),
+                _ => self.letters(file.umask, &[&file]).map(|letters| letters.get(&file.absolute).copied()),
             };
             let last = written.get(&file.absolute);
             match letters.and_then(|letters| self.state_of(&file, letters, last)) {
@@ -312,8 +361,7 @@ impl<'a> Chezmoi<'a> {
         }
         let attributes = Attributes::from_name(&file.source_absolute);
         let hash = self.store_hash(file, attributes)?;
-        let umask = self.umask().ok_or("chezmoi's configuration has no umask")?;
-        if hash != last.contents || (!attributes.link && attributes.mode(umask) != last.mode & 0o777) {
+        if hash != last.contents || (!attributes.link && attributes.mode(file.umask) != last.mode & 0o777) {
             return Ok(Some(State::ChangedInBoth));
         }
         Ok(Some(if here == 'D' {
@@ -327,39 +375,43 @@ impl<'a> Chezmoi<'a> {
 
     /// The SHA-256 of what applying would write.
     fn store_hash(&self, file: &Managed, attributes: Attributes) -> Result<String, String> {
-        let args = self.args(&["cat", "--", text(&file.absolute)?])?;
+        let args = self.args(file.umask, &["cat", "--", text(&file.absolute)?])?;
         let mut shell = vec!["-c", HASH, "sh", if attributes.link { "link" } else { "file" }, "chezmoi"];
         shell.extend(args.iter().map(String::as_str));
         let printed = self.context.runner.run("sh", &shell)?;
         Ok(printed.split_whitespace().next().ok_or("chezmoi cat: no hash")?.to_string())
     }
 
-    fn write(&self, files: &[&Managed]) -> Result<(), String> {
+    fn write(&self, umask: u32, files: &[&Managed]) -> Result<(), String> {
         let mut command =
             vec!["apply", "--error-on-conflict", "--exclude=scripts,externals", "--recursive=false", "--"];
         for file in files {
             command.push(text(&file.absolute)?);
         }
-        self.run(&command).map(|_| ())
+        self.run(umask, &command).map(|_| ())
     }
 
     /// Makes the missing folders above a file, with the permissions the store
     /// gives them. Folders that are there stay as they are: chezmoi's own
     /// `--parent-dirs` would replace one that is a link, which hides
     /// everything in it.
-    fn create_folders(&self, file: &Path) -> Result<(), String> {
+    fn create_folders(&self, umask: u32, file: &Path) -> Result<(), String> {
         let missing: Vec<&Path> =
             file.ancestors().skip(1).take_while(|folder| folder.symlink_metadata().is_err()).collect();
         for folder in missing.into_iter().rev() {
             // Forced, because a folder that was written and deleted since is
             // a conflict too, while there is nothing to lose.
-            self.run(&["apply", "--force", "--exclude=scripts,externals", "--recursive=false", "--", text(folder)?])?;
+            let command = ["apply", "--force", "--exclude=scripts,externals", "--recursive=false", "--", text(folder)?];
+            self.run(umask, &command)?;
         }
         Ok(())
     }
 
-    fn apply_file(&self, file: &Managed, state: &State, backup: &Path) -> Result<(), String> {
-        self.create_folders(&file.absolute)?;
+    /// Writes one file, without permissions that the current umask or the one
+    /// it had before takes away.
+    fn apply_file(&self, file: &Managed, state: &State, backup: &Path, current: u32) -> Result<(), String> {
+        let umask = file.umask | current;
+        self.create_folders(umask, &file.absolute)?;
         let is_there = file.absolute.symlink_metadata();
         if is_there.as_ref().is_ok_and(|found| found.is_dir()) {
             return Err("a folder is in its place; move it away first".into());
@@ -367,28 +419,47 @@ impl<'a> Chezmoi<'a> {
         if *state == State::New && is_there.is_ok() {
             back_up(&file.absolute, &self.context.home, backup)?;
         }
-        self.write(&[file]).map_err(|error| {
+        let attributes = Attributes::from_name(&file.source_absolute);
+        let first = self.umasks()?.ok_or(NO_UMASK)?.first;
+        let differs = !attributes.link && attributes.mode(umask) != attributes.mode(first);
+        // Before writing: without the note, a next run could give more.
+        let before = self.note_umask(&file.absolute, differs.then_some(umask))?;
+        self.write(umask, &[file]).map_err(|error| {
+            // When this fails too, the stricter one stays.
+            let _ = self.note_umask(&file.absolute, before);
             // chezmoi says nothing about a conflict it was told to fail on.
             if error == "chezmoi: failed" { "it changed while it was being applied".into() } else { error }
         })
     }
 
     /// Takes one changed file that is already in the store.
-    fn take(&self, file: &Managed) -> Result<(), String> {
+    fn take(&self, file: &Managed, current: u32) -> Result<(), String> {
         let attributes = Attributes::from_name(&file.source_absolute);
         if attributes.encrypted {
             self.secrets.encrypt()?;
         }
         let path = text(&file.absolute)?;
-        let link = file.absolute.symlink_metadata().map_err(|error| error.to_string())?.is_symlink();
-        if attributes.link || link {
-            self.add(&file.absolute, attributes.encrypted)
+        let found = file.absolute.symlink_metadata().map_err(|error| error.to_string())?;
+        let umask = file.umask | current;
+        if attributes.link || found.is_symlink() {
+            self.add(umask, &file.absolute, attributes.encrypted)?;
         } else {
-            self.run(&["re-add", "--recursive=false", "--", path]).map(|_| ())
+            self.run(umask, &["re-add", "--recursive=false", "--", path])?;
         }
+        self.captured(file, found.permissions().mode())
     }
 
-    fn add(&self, path: &Path, encrypt: bool) -> Result<(), String> {
+    /// Forgets the umask of a file that was just captured with these
+    /// permissions, when they no longer come from it: they were widened here,
+    /// or the store now has the file as private.
+    fn captured(&self, file: &Managed, mode: u32) -> Result<(), String> {
+        if mode & file.umask & 0o777 != 0 || mode & 0o077 == 0 {
+            self.note_umask(&file.absolute, None)?;
+        }
+        Ok(())
+    }
+
+    fn add(&self, umask: u32, path: &Path, encrypt: bool) -> Result<(), String> {
         let mut command = vec!["add", "--secrets=error", "--recursive=false"];
         if encrypt {
             self.secrets.encrypt()?;
@@ -400,15 +471,16 @@ impl<'a> Chezmoi<'a> {
             command.push("--force");
         }
         command.extend(["--", text(path)?]);
-        self.run(&command).map(|_| ())
+        self.run(umask, &command).map(|_| ())
     }
 
     /// Captures one file by name, whether the store has it or not.
-    fn capture_file(&self, path: &Path, encrypt: bool, report: &mut Report) -> Result<(), String> {
+    fn capture_file(&self, path: &Path, encrypt: bool, current: u32, report: &mut Report) -> Result<(), String> {
         Protected::new(self.machine, self.store).check(path)?;
         let managed = self.managed()?.into_iter().find(|file| file.absolute == path);
         let Some(file) = managed else {
-            self.add(path, encrypt)?;
+            let first = self.umasks()?.ok_or(NO_UMASK)?.first;
+            self.add(first | current, path, encrypt)?;
             // An ignore list in the store makes chezmoi leave it out quietly.
             if !self.managed()?.iter().any(|file| file.absolute == path) {
                 return Err("chezmoi did not add it; an ignore list in the store may name it".into());
@@ -427,9 +499,13 @@ impl<'a> Chezmoi<'a> {
             None | Some(State::ChangedHere) if encrypt && attributes.template => {
                 return Err("the store has a template for it, which is not encrypted".into());
             }
-            None | Some(State::ChangedHere) if encrypt => self.add(path, true)?,
+            None | Some(State::ChangedHere) if encrypt => {
+                let mode = path.symlink_metadata().map_err(|error| error.to_string())?.permissions().mode();
+                self.add(file.umask | current, path, true)?;
+                self.captured(&file, mode)?;
+            }
             None => {}
-            Some(State::ChangedHere) => self.take(&file)?,
+            Some(State::ChangedHere) => self.take(&file, current)?,
             Some(state) => {
                 report.skipped.push((path.to_path_buf(), state));
                 return Ok(());
@@ -443,7 +519,7 @@ impl<'a> Chezmoi<'a> {
 impl FileLayer for Chezmoi<'_> {
     fn apply(&self, received: &Received) -> Result<Report, String> {
         received.check(self.store)?;
-        self.prepare()?;
+        let current = self.prepare()?;
         let Compared { changes, failed, unrecorded } = self.compare()?;
         let mut report = Report { failed, ..Report::default() };
         let backup = self.machine.new_backup_dir();
@@ -452,15 +528,16 @@ impl FileLayer for Chezmoi<'_> {
                 report.skipped.push((file.absolute, state));
                 continue;
             }
-            match self.apply_file(&file, &state, &backup) {
+            match self.apply_file(&file, &state, &backup, current) {
                 Ok(()) => report.done.push(file.absolute),
                 Err(error) => report.failed.push((file.absolute, error)),
             }
         }
-        if !unrecorded.is_empty()
-            && let Err(error) = self.write(&unrecorded.iter().collect::<Vec<_>>())
-        {
-            report.failed.extend(unrecorded.into_iter().map(|file| (file.absolute, error.clone())));
+        // These have the permissions of their own umask already.
+        for (umask, files) in by_umask(&unrecorded) {
+            if let Err(error) = self.write(umask, &files) {
+                report.failed.extend(files.into_iter().map(|file| (file.absolute.clone(), error.clone())));
+            }
         }
         report.backup = backup.exists().then_some(backup);
         Ok(report)
@@ -474,13 +551,13 @@ impl FileLayer for Chezmoi<'_> {
 
     fn capture(&self, what: &Capture) -> Result<Report, String> {
         transport::refuse_conflict_copies(self.store)?;
-        self.prepare()?;
+        let current = self.prepare()?;
         let mut report = Report::default();
         if let Capture::File { path, encrypt } = what {
             let home = self.store.home_dir();
             std::fs::create_dir_all(&home).map_err(|error| format!("{}: {error}", home.display()))?;
-            let result =
-                named_file(self.context, path).and_then(|path| self.capture_file(&path, *encrypt, &mut report));
+            let result = named_file(self.context, path)
+                .and_then(|path| self.capture_file(&path, *encrypt, current, &mut report));
             if let Err(error) = result {
                 report.failed.push((self.context.real(path), error));
             }
@@ -491,7 +568,7 @@ impl FileLayer for Chezmoi<'_> {
         let mut taken = Vec::new();
         for (file, state) in changes {
             match state {
-                State::ChangedHere => match self.take(&file) {
+                State::ChangedHere => match self.take(&file, current) {
                     Ok(()) => taken.push(file.absolute),
                     Err(error) => report.failed.push((file.absolute, error)),
                 },
@@ -511,6 +588,14 @@ impl FileLayer for Chezmoi<'_> {
         }
         Ok(report)
     }
+}
+
+fn by_umask(files: &[Managed]) -> BTreeMap<u32, Vec<&Managed>> {
+    let mut found = BTreeMap::<u32, Vec<&Managed>>::new();
+    for file in files {
+        found.entry(file.umask).or_default().push(file);
+    }
+    found
 }
 
 /// `status` as letters per file.
@@ -616,7 +701,7 @@ fn text(path: &Path) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     use super::*;
     use crate::testing::{Sandbox, have};
@@ -865,6 +950,111 @@ mod tests {
             let report = layer.capture(&Capture::Changed).expect("captured");
             assert_eq!(report.skipped, [(sandbox.home().join(".a"), State::ChangedInBoth)]);
         });
+    }
+
+    #[test]
+    fn a_stricter_umask_later_is_respected_and_remembered() {
+        if !have("chezmoi") {
+            return;
+        }
+        let sandbox = Sandbox::new();
+        let received = Received::for_store(&sandbox.store);
+        let path = |name: &str| sandbox.home().join(name);
+        let mode = |path: &Path| path.metadata().expect("there").permissions().mode() & 0o777;
+        let stored = |name: &str| sandbox.store.home_dir().join(name);
+        let apply = |umask: &str| {
+            let mut done = Vec::new();
+            with_umask(&sandbox, Some(umask), |layer| {
+                let report = layer.apply(&received).expect("applied");
+                assert!(report.succeeded(), "{report:?}");
+                done = report.done;
+            });
+            done
+        };
+        let capture = |umask: &str, what: &Capture| {
+            with_umask(&sandbox, Some(umask), |layer| {
+                let report = layer.capture(what).expect("captured");
+                assert_eq!((report.done.len(), report.failed.len()), (1, 0), "{report:?}");
+            });
+        };
+        let changes = |umask: &str| {
+            let mut changes = Vec::new();
+            with_umask(&sandbox, Some(umask), |layer| changes = layer.status().expect("status").changes);
+            changes
+        };
+        sandbox.write("Sync/store/home/dot_old", "old");
+        sandbox.write("Sync/store/home/dot_same", "same");
+        apply("022");
+
+        // New files and folders, one that changed in the store, and one that
+        // did not.
+        sandbox.write("Sync/store/home/dot_new", "new");
+        sandbox.write("Sync/store/home/dot_folder/executable_x", "x");
+        sandbox.write("Sync/store/home/private_dot_private", "private");
+        sandbox.write("Sync/store/home/dot_old", "changed");
+        assert_eq!(apply("077").len(), 4);
+        for (name, expected) in
+            [(".new", 0o600), (".folder", 0o700), (".folder/x", 0o700), (".old", 0o600), (".same", 0o644)]
+        {
+            assert_eq!(mode(&path(name)), expected, "{name}");
+        }
+
+        // Nothing changed, whatever the umask is, and an edit is only that.
+        for umask in ["022", "077", "002"] {
+            assert_eq!(changes(umask), [], "{umask}");
+            assert_eq!(apply(umask), Vec::<PathBuf>::new(), "{umask}");
+        }
+        sandbox.write(".folder/x", "edited");
+        assert_eq!(changes("022"), [(path(".folder/x"), State::ChangedHere)]);
+        std::fs::rename(stored("dot_folder/executable_x"), stored("dot_folder/x")).expect("renamed");
+        assert_eq!(changes("022"), [(path(".folder/x"), State::ChangedInBoth)]);
+        std::fs::rename(stored("dot_folder/x"), stored("dot_folder/executable_x")).expect("renamed");
+        capture("022", &Capture::Changed);
+        assert_eq!(changes("022"), []);
+
+        // A later change does not widen them, and one that makes a private
+        // file public is still seen.
+        sandbox.write("Sync/store/home/dot_new", "newer");
+        std::fs::rename(stored("private_dot_private"), stored("dot_private")).expect("renamed");
+        assert_eq!(changes("077"), [".new", ".private"].map(|name| (path(name), State::ChangedInStore)));
+        assert_eq!(apply("022").len(), 2);
+        assert_eq!((mode(&path(".new")), mode(&path(".private"))), (0o600, 0o644));
+
+        // Unless the user widens them here.
+        std::fs::set_permissions(path(".new"), std::fs::Permissions::from_mode(0o644)).expect("changed");
+        assert_eq!(changes("022"), [(path(".new"), State::ChangedHere)]);
+        capture("022", &Capture::Changed);
+        assert_eq!((changes("022"), apply("022").len(), mode(&path(".new"))), (vec![], 0, 0o644));
+
+        // What capture writes in the store is not wider either.
+        sandbox.write(".added", "added");
+        std::fs::set_permissions(path(".added"), std::fs::Permissions::from_mode(0o644)).expect("changed");
+        capture("077", &file("~/.added", false));
+        assert_eq!((mode(&stored("dot_added")), mode(&path(".added"))), (0o600, 0o644));
+        assert_eq!((changes("077"), changes("022")), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_failed_apply_forgets_the_stricter_umask() {
+        if !have("chezmoi") {
+            return;
+        }
+        let sandbox = Sandbox::new();
+        sandbox.write("Sync/store/home/dot_a", "a");
+        with_umask(&sandbox, Some("022"), |layer| {
+            layer.apply(&Received::for_store(&sandbox.store)).expect("applied");
+        });
+        sandbox.write("Sync/store/home/dot_a", "changed");
+        with_umask(&sandbox, Some("077"), |layer| {
+            let current = layer.prepare().expect("prepared");
+            let (file, state) = layer.compare().expect("compared").changes.remove(0);
+            // Edited since the comparison.
+            sandbox.write(".a", "here");
+            let backup = sandbox.machine.new_backup_dir();
+            assert!(layer.apply_file(&file, &state, &backup, current).expect_err("refused").contains("it changed"));
+            assert_eq!(layer.umasks().expect("read").expect("saved").files, BTreeMap::new());
+        });
+        assert_eq!(sandbox.read(".a"), "here");
     }
 
     #[test]

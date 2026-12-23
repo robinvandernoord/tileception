@@ -289,10 +289,13 @@ applied here. The last one says which side changed:
 One file that fails does not stop the others. Applying never deletes a file
 because the store no longer has it, or because the store's version became
 empty, which chezmoi takes as a deletion: that is reported as failed. A change
-of permissions in the store counts as a change there. The umask of the first
-run on a machine is kept in Tileception's chezmoi configuration and used from
-then on, so that a shell with another umask than the desktop session does not
-make files look changed. Only single files that are named are added
+of permissions in the store counts as a change there. Files are compared with
+the umask of the first run on a machine, so that a shell with another umask
+than the desktop session does not make them look changed. Writing also takes
+away what the current umask does: a file written under a stricter one gets
+fewer permissions, and `umasks.toml` in Tileception's state notes its umask to
+compare it with from then on. Later runs do not widen such a file. Capturing
+one that is `0600` marks it as private in the store. Only single files that are named are added
 to the store, never a folder as a whole; a settings file inside a state folder
 can still be named. The private folder, Tileception's state and the store
 itself are refused, also through a link. chezmoi's check for plaintext secrets
