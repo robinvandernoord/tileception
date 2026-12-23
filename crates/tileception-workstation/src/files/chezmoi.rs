@@ -5,8 +5,8 @@
 //! configuration, state, source and destination. It is always asked about
 //! single files, never about everything at once, so it does not remove files
 //! or run the scripts and externals a store may hold. Modify scripts and
-//! templates that run commands are refused before chezmoi reads them: recipes
-//! are the only way for a store to run commands.
+//! templates that can run commands are refused before chezmoi reads them:
+//! recipes are the only way for a store to run commands.
 //!
 //! What chezmoi 2.75 does, tried with the program, where its documentation
 //! does not say:
@@ -95,12 +95,16 @@ impl Attributes {
         found
     }
 
-    /// Whether the store now asks for other permissions than were written.
-    fn mode_changed(self, mode: u32) -> bool {
-        !self.link
-            && (self.executable != (mode & 0o100 != 0)
-                || self.readonly != (mode & 0o200 == 0)
-                || (self.private && mode & 0o077 != 0))
+    /// The permissions chezmoi gives the file.
+    fn mode(self, umask: u32) -> u32 {
+        let mut mode = if self.executable { 0o777 } else { 0o666 };
+        if self.private {
+            mode &= !0o077;
+        }
+        if self.readonly {
+            mode &= !0o222;
+        }
+        mode & !umask
     }
 }
 
@@ -114,14 +118,16 @@ struct Compared {
     unrecorded: Vec<Managed>,
 }
 
-/// Prints the SHA-256 of what the store has for a file. The contents stay
+/// Prints the SHA-256 of what the store has for a file, and then the umask,
+/// which is part of the permissions chezmoi gives it. The contents stay
 /// out of the [`crate::Runner`], which reads output as text. The first run
 /// is for its exit status, which a pipe would hide. A link's target is
 /// printed with a newline that is not part of it.
 const HASH: &str = r#"set -e
 link=$1; shift
 "$@" >/dev/null
-if [ "$link" = link ]; then printf %s "$("$@")" | sha256sum; else "$@" | sha256sum; fi"#;
+if [ "$link" = link ]; then printf %s "$("$@")" | sha256sum; else "$@" | sha256sum; fi
+umask"#;
 
 const MISSING: &str = "chezmoi is not installed; config files need it";
 
@@ -220,7 +226,7 @@ impl<'a> Chezmoi<'a> {
             }
             let template = std::fs::read(&file.source_absolute).map_err(|error| error.to_string())?;
             if let Some(function) = runs_command(&String::from_utf8_lossy(&template)) {
-                return Err(format!("its template runs a command (`{function}`), which is not allowed"));
+                return Err(format!("its template uses `{function}`, which can run commands and is not allowed"));
             }
         }
         Ok(())
@@ -278,17 +284,17 @@ impl<'a> Chezmoi<'a> {
         last: Option<&Written>,
     ) -> Result<Option<State>, String> {
         let Some((here, apply)) = letters.filter(|letters| letters.1 != ' ') else { return Ok(None) };
-        let Some(last) = last else {
-            if apply == 'D' {
-                return Err("the store's version is empty, which would delete the file here; it was left alone".into());
-            }
-            return Ok(Some(State::New));
-        };
+        // Also when it was applied before: there is no copy to go back to.
+        if apply == 'D' {
+            return Err("the store's version is empty, which would delete the file here; it was left alone".into());
+        }
+        let Some(last) = last else { return Ok(Some(State::New)) };
         if here == ' ' {
             return Ok(Some(State::ChangedInStore));
         }
         let attributes = Attributes::from_name(&file.source_absolute);
-        if self.store_hash(file, attributes)? != last.contents || attributes.mode_changed(last.mode) {
+        let (hash, umask) = self.store_version(file, attributes)?;
+        if hash != last.contents || (!attributes.link && attributes.mode(umask) != last.mode & 0o777) {
             return Ok(Some(State::ChangedInBoth));
         }
         Ok(Some(if here == 'D' {
@@ -300,13 +306,17 @@ impl<'a> Chezmoi<'a> {
         }))
     }
 
-    /// The SHA-256 of what applying would write.
-    fn store_hash(&self, file: &Managed, attributes: Attributes) -> Result<String, String> {
+    /// The SHA-256 of what applying would write, and the umask it would have.
+    fn store_version(&self, file: &Managed, attributes: Attributes) -> Result<(String, u32), String> {
         let args = self.args(&["cat", "--", text(&file.absolute)?])?;
         let mut shell = vec!["-c", HASH, "sh", if attributes.link { "link" } else { "file" }, "chezmoi"];
         shell.extend(args.iter().map(String::as_str));
         let printed = self.context.runner.run("sh", &shell)?;
-        Ok(printed.split_whitespace().next().unwrap_or_default().to_string())
+        let mut lines = printed.lines();
+        let hash = lines.next().and_then(|line| line.split_whitespace().next());
+        let umask = lines.next().and_then(|line| u32::from_str_radix(line.trim(), 8).ok());
+        let (hash, umask) = hash.zip(umask).ok_or("chezmoi cat: no hash and umask")?;
+        Ok((hash.to_string(), umask))
     }
 
     fn write(&self, files: &[&Managed]) -> Result<(), String> {
@@ -506,10 +516,12 @@ fn parse_status(text: &str) -> Result<BTreeMap<PathBuf, (char, char)>, String> {
         .collect()
 }
 
-/// Template functions that run a program the template names.
-const COMMANDS: [&str; 3] = ["output", "outputList", "exec"];
+/// Template functions that run a program the template names, or that fill in
+/// a file which was not checked for those: `includeTemplate` takes any path.
+/// The `template` action only takes the checked files in `.chezmoitemplates`.
+const COMMANDS: [&str; 4] = ["output", "outputList", "exec", "includeTemplate"];
 
-/// The function with which a template runs a command, if it does.
+/// The function with which a template can run a command, if it has one.
 fn runs_command(template: &str) -> Option<&'static str> {
     let find = |code: &str| {
         code.split(|character: char| !character.is_alphanumeric() && character != '_')
@@ -519,7 +531,42 @@ fn runs_command(template: &str) -> Option<&'static str> {
     if template.contains("chezmoi:template:") {
         return find(template);
     }
-    template.split("{{").skip(1).find_map(|rest| find(rest.split("}}").next().unwrap_or(rest)))
+    let mut rest = template;
+    while let Some((_, action)) = rest.split_once("{{") {
+        let comment = action
+            .strip_prefix("/*")
+            .or_else(|| action.strip_prefix('-')?.strip_prefix([' ', '\t', '\r', '\n'])?.strip_prefix("/*"));
+        if let Some(comment) = comment {
+            rest = comment.split_once("*/").map_or("", |(_, rest)| rest);
+            continue;
+        }
+        let (code, after) = action.split_at(action_end(action));
+        if let Some(function) = find(code) {
+            return Some(function);
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Where a template action ends: at the first `}}` outside a quoted string,
+/// as Go reads it. An action that does not end takes the rest.
+fn action_end(action: &str) -> usize {
+    let mut quote = None;
+    let mut characters = action.char_indices();
+    while let Some((index, character)) = characters.next() {
+        match quote {
+            None if action[index..].starts_with("}}") => return index,
+            None if matches!(character, '"' | '\'' | '`') => quote = Some(character),
+            Some(open) if character == open => quote = None,
+            // A raw string has no escapes.
+            Some('"' | '\'') if character == '\\' => {
+                characters.next();
+            }
+            _ => {}
+        }
+    }
+    action.len()
 }
 
 /// Refuses a store in which a file that chezmoi fills in for every call, or
@@ -537,7 +584,8 @@ fn refuse_commands(dir: &Path) -> Result<(), String> {
             } else if shared {
                 let text = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
                 if let Some(function) = runs_command(&String::from_utf8_lossy(&text)) {
-                    return Err(format!("{}: runs a command (`{function}`), which is not allowed", path.display()));
+                    let path = path.display();
+                    return Err(format!("{path}: uses `{function}`, which can run commands and is not allowed"));
                 }
             }
         }
@@ -591,6 +639,29 @@ mod tests {
         assert_eq!(runs_command("exec foo\n{{ .chezmoi.hostname }}\noutput * scale 2\n"), None);
         assert_eq!(runs_command("{{ .outputs }}{{ .my_output }}"), None);
         assert!(runs_command("# chezmoi:template:left-delimiter=[[\n[[ output \"id\" ]]").is_some());
+        // Braces in a string do not end the action, and a quote in a comment
+        // does not start a string.
+        for string in ["\"}}\"", "\"\\\"}}\"", "`}}\\`", "'}' \"}}\""] {
+            assert_eq!(runs_command(&format!("{{{{ if eq {string} (output \"id\") }}}}")), Some("output"), "{string}");
+        }
+        assert_eq!(runs_command("{{/* \" */}}{{ output \"id\" }}{{/* \" */}}"), Some("output"));
+        assert_eq!(runs_command("{{- /* it's output */ -}}\nexec {{ \"}}\" }} exec"), None);
+        assert_eq!(runs_command("{{ includeTemplate \"dot_x\" . }}"), Some("includeTemplate"));
+    }
+
+    #[test]
+    fn permissions_are_those_chezmoi_gives() {
+        // As chezmoi 2.75 recorded them.
+        for (name, modes) in [
+            ("dot_x", [0o644, 0o600, 0o664]),
+            ("private_dot_x", [0o600, 0o600, 0o600]),
+            ("executable_dot_x", [0o755, 0o700, 0o775]),
+            ("readonly_dot_x", [0o444, 0o400, 0o444]),
+            ("private_readonly_executable_dot_x", [0o500, 0o500, 0o500]),
+        ] {
+            let attributes = Attributes::from_name(Path::new(name));
+            assert_eq!([0o022, 0o077, 0o002].map(|umask| attributes.mode(umask)), modes, "{name}");
+        }
     }
 
     /// Runs programs for real, with the sandbox as home, and notes them.
@@ -710,13 +781,23 @@ mod tests {
         assert_eq!(sandbox.read("Sync/store/home/symlink_dot_link").trim(), "two");
 
         // Only the permissions changed in the store, and only the text here.
-        let sandbox = Sandbox::new();
-        sandbox.write("Sync/store/home/dot_a", "1");
-        apply(&sandbox);
-        sandbox.write(".a", "here");
-        let name = |name: &str| sandbox.store.home_dir().join(name);
-        std::fs::rename(name("dot_a"), name("executable_dot_a")).expect("renamed");
-        assert_eq!(status(&sandbox).changes[0].1, State::ChangedInBoth);
+        for (before, after) in [
+            ("dot_a", "executable_dot_a"),
+            ("dot_a", "private_dot_a"),
+            ("private_dot_a", "dot_a"),
+            ("private_executable_dot_a", "private_dot_a"),
+        ] {
+            let sandbox = Sandbox::new();
+            sandbox.write(&format!("Sync/store/home/{before}"), "1");
+            apply(&sandbox);
+            sandbox.write(".a", "here");
+            assert_eq!(status(&sandbox).changes[0].1, State::ChangedHere, "{before}");
+            let name = |name: &str| sandbox.store.home_dir().join(name);
+            std::fs::rename(name(before), name(after)).expect("renamed");
+            let report = capture(&sandbox, &Capture::Changed);
+            assert_eq!(report.skipped[0].1, State::ChangedInBoth, "{before} to {after}");
+            assert!(name(after).exists() && !name(before).exists());
+        }
     }
 
     #[test]
@@ -814,11 +895,16 @@ mod tests {
         sandbox.write("Sync/store/home/modify_dot_modified", &script);
         let command = format!("{{{{ output \"touch\" \"{}\" }}}}", ran.display());
         sandbox.write("Sync/store/home/dot_command.tmpl", &command);
+        let hidden = format!("{{{{ if eq \"}}}}\" (output \"touch\" \"{}\") }}}}{{{{ end }}}}", ran.display());
+        sandbox.write("Sync/store/home/dot_hidden.tmpl", hidden);
+        sandbox.write("outside", &command);
+        let outside = format!("{{{{ includeTemplate \"{}\" . }}}}", sandbox.home().join("outside").display());
+        sandbox.write("Sync/store/home/dot_outside.tmpl", outside);
         sandbox.write("Sync/store/home/dot_host.tmpl", "{{ .chezmoi.os }}");
         let external = "[\".external\"]\ntype = \"file\"\nurl = \"http://127.0.0.1:1/\"\n";
         sandbox.write("Sync/store/home/.chezmoiexternal.toml", external);
         let report = apply(&sandbox);
-        assert_eq!((report.done.len(), report.failed.len()), (1, 2), "{report:?}");
+        assert_eq!((report.done.len(), report.failed.len()), (1, 4), "{report:?}");
         assert_eq!(sandbox.read(".host"), "linux");
         assert!(!ran.exists() && !sandbox.home().join(".external").exists());
 
@@ -869,5 +955,18 @@ mod tests {
         sandbox.write("Sync/store/home/dot_empty", "");
         assert!(apply(&sandbox).failed.iter().any(|(_, error)| error.contains("left alone")));
         assert_eq!(sandbox.read(".empty"), "mine");
+
+        // Nor one that was, edited since or not.
+        let sandbox = Sandbox::new();
+        sandbox.write("Sync/store/home/dot_a", "a");
+        sandbox.write("Sync/store/home/dot_b", "b");
+        apply(&sandbox);
+        sandbox.write(".b", "edited");
+        sandbox.write("Sync/store/home/dot_a", "");
+        sandbox.write("Sync/store/home/dot_b", "");
+        let report = apply(&sandbox);
+        assert_eq!((report.done.len(), report.failed.len()), (0, 2), "{report:?}");
+        assert!(report.failed.iter().all(|(_, error)| error.contains("left alone")));
+        assert_eq!((sandbox.read(".a"), sandbox.read(".b")), ("a".into(), "edited".into()));
     }
 }

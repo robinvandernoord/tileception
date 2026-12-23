@@ -221,6 +221,8 @@ impl Transport for Git<'_> {
         if self.git(&store.root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err() {
             return Ok(()); // Nothing was ever committed.
         }
+        // The rebase can have brought in copies that another tool pushed.
+        refuse_conflict_copies(store)?;
         self.git(&store.root, &["push", "--quiet", "--set-upstream", "origin", &branch]).map(|_| ())
     }
 }
@@ -345,6 +347,22 @@ mod tests {
         assert_eq!(read(&on_desktop, "home/dot_a"), "two");
         let status = desktop.git(&on_desktop.root, &["status", "--porcelain", "--branch"]).expect("status");
         assert!(status.lines().count() == 1 && status.contains("[ahead 1, behind 1]"), "{status}");
+
+        // A conflict copy that arrives while sending stops it as well.
+        let (phone, on_phone) = machine("phone");
+        receive(&phone, &on_phone).expect("cloned");
+        let copy = "home/dot_a.sync-conflict-20261201-101010-ABCDEFG";
+        write(&on_laptop, copy, "copy");
+        laptop.git(&on_laptop.root, &["add", "--all"]).expect("added");
+        laptop.git(&on_laptop.root, &["commit", "--quiet", "-m", "By hand"]).expect("committed");
+        laptop.git(&on_laptop.root, &["push", "--quiet"]).expect("pushed");
+        write(&on_phone, "home/dot_c", "phone");
+        assert!(send(&phone, &on_phone).expect_err("refused").contains(copy));
+        let log = || System.run("git", &["-C", &remote, "log", "-1", "--format=%s"]).expect("log");
+        assert_eq!(log(), "By hand\n");
+        std::fs::remove_file(on_phone.root.join(copy)).expect("removed");
+        send(&phone, &on_phone).expect("sent");
+        assert_eq!(log(), "Update from phone\n");
 
         // Another remote, or a folder that is something else, is left alone.
         let other = Git { runner: &System, url: "/elsewhere".into(), host: "laptop".into() };

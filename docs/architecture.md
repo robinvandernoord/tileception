@@ -287,7 +287,9 @@ applied here. The last one says which side changed:
 | never applied here  | saves a copy of what is there, then replaces it    | refuses it when named         |
 
 One file that fails does not stop the others. Applying never deletes a file
-because the store no longer has it. Only single files that are named are added
+because the store no longer has it, or because the store's version became
+empty, which chezmoi takes as a deletion: that is reported as failed. A change
+of permissions in the store counts as a change there. Only single files that are named are added
 to the store, never a folder as a whole; a settings file inside a state folder
 can still be named. The private folder, Tileception's state and the store
 itself are refused, also through a link. chezmoi's check for plaintext secrets
@@ -296,7 +298,9 @@ already in the store are not checked, because chezmoi's `re-add` cannot.
 
 Recipes stay the only way for a store to run commands. Scripts, externals and
 modify scripts are not used, and templates that call `output`, `outputList` or
-`exec` are refused before chezmoi reads them. Other templates work, but a
+`exec` are refused before chezmoi reads them. So is `includeTemplate`, which
+fills in any file, also one that was not checked; the `template` action, which
+only takes files from `.chezmoitemplates`, does the same job. Other templates work, but a
 change to the file they make has to be put in the template by hand.
 
 ### Encrypted files
@@ -313,7 +317,9 @@ quote a key.
 ### Desktop settings
 
 The dconf paths in `desktop/dconf.toml` are compared per key, by the same rules
-as config files. Keys that the store does not have are never reset, except that
+as config files. A value can be spelled in several ways, so the store's values
+go through a temporary database (`dconf compile`) and are compared as dconf
+prints them. Keys that the store does not have are never reset, except that
 a reset on one machine is captured by removing the key from the store.
 `gtk-theme` is best left out: Tileception switches it with the light or dark
 style.
@@ -329,8 +335,11 @@ credentials in a URL are left out of errors.
 Syncthing, Nextcloud and Dropbox keep a conflict copy when a file changed on two
 machines at once. `receive` updates the store and refuses it while there are
 any, listing them all. It returns the `Received` that applying software, files
-and desktop settings each require, so the check cannot be skipped. Capturing
-and sending refuse conflict copies too.
+and desktop settings each require, and each refuses another store than the
+received one. Applying software reads the store and plans by itself, so a plan
+made elsewhere cannot be run and the check cannot be skipped. Capturing and
+sending refuse conflict copies too; sending through git looks again after the
+rebase, before it pushes.
 
 ## Workspace
 

@@ -361,8 +361,7 @@ into = "~/bin/wrapper"
         let item = Item::new(Kind::Recipe, "app");
         let round = || {
             let missing = crate::drift(&software, &context).missing;
-            let report =
-                crate::apply(&crate::Received::for_tests(), &Real, &crate::plan(&software, &missing, &context), true);
+            let report = crate::action::run(&Real, &crate::plan(&software, &missing, &context), true);
             (missing, report.succeeded())
         };
         // The file to copy is not there yet: it fails after `check` exists.
@@ -397,8 +396,7 @@ into = "~/bin/wrapper"
         let software = crate::Software { recipes: vec![recipe], ..Default::default() };
         let round = || {
             let missing = crate::drift(&software, &context).missing;
-            let report =
-                crate::apply(&crate::Received::for_tests(), &Real, &crate::plan(&software, &missing, &context), true);
+            let report = crate::action::run(&Real, &crate::plan(&software, &missing, &context), true);
             (missing.len(), report.succeeded())
         };
         assert_eq!(round(), (1, true));
@@ -511,8 +509,7 @@ into = "~/bin/wrapper"
         let runner = Sandbox { root: root.to_path_buf() };
         let context = Context { runner: &runner, root: "/".into(), home: root.join("home"), suite: "noble".into() };
         let missing = crate::drift(software, &context).missing;
-        let report =
-            crate::apply(&crate::Received::for_tests(), &runner, &crate::plan(software, &missing, &context), true);
+        let report = crate::action::run(&runner, &crate::plan(software, &missing, &context), true);
         (missing.len(), report)
     }
 

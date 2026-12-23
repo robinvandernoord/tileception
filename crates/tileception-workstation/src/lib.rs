@@ -7,8 +7,8 @@
 //! ([`store`]), custom recipes for setups that span several methods
 //! ([`recipe`]) and, per host, what that host ignores. [`drift`] compares
 //! the store with the system and offers adopt or ignore for each
-//! difference; [`plan`] turns what is missing into commands, and [`apply`]
-//! runs them.
+//! difference; [`plan`] turns what is missing into commands, and [`apply()`]
+//! does both and runs them.
 //!
 //! Config files go through a [`FileLayer`] ([`files`]), with encrypted ones
 //! unlocked by [`secrets`], and dconf settings through [`desktop`]. Both

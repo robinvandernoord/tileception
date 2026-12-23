@@ -11,8 +11,9 @@
 //! ```
 //!
 //! The values are in `desktop/<name>.ini`, as `dconf dump` writes them. Every
-//! key is compared on its own with the value last applied here. Keys the
-//! store does not have are never reset.
+//! key is compared on its own with the value last applied here. A value can
+//! be spelled in several ways (`"a"` and `'a'`), so all are compared as dconf
+//! prints them. Keys the store does not have are never reset.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
@@ -249,20 +250,45 @@ impl Desktop<'_> {
         let dump = self.runner.run("dconf", &["dump", &entry.path])?;
         let here = read_values(&dump).map_err(|error| format!("dconf dump: {error}"))?;
         let read = |path: PathBuf| match std::fs::read_to_string(&path) {
-            Ok(text) => read_values(&text).map_err(|error| format!("{}: {error}", path.display())),
+            Ok(text) => {
+                let values = read_values(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+                self.normalize(entry.filter(values)).map_err(|error| format!("{}: {error}", path.display()))
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Values::new()),
             Err(error) => Err(format!("{}: {error}", path.display())),
         };
         Ok(Versions {
-            store: entry.filter(read(self.store_file(entry))?),
+            store: read(self.store_file(entry))?,
             here: entry.filter(here),
-            last: entry.filter(read(self.last_dir().join(format!("{}.ini", entry.name)))?),
+            last: read(self.last_dir().join(format!("{}.ini", entry.name)))?,
         })
+    }
+
+    /// The values as `dconf dump` prints them, by way of a database file of
+    /// their own. The user's settings are not involved.
+    fn normalize(&self, values: Values) -> Result<Values, String> {
+        if values.is_empty() {
+            return Ok(values);
+        }
+        let dir = self.machine.sync_dir().join("dconf-normalize");
+        private_folder(&dir)?;
+        // Keys at the top of a database have no folder to be listed in.
+        let below = values.into_iter().map(|(key, value)| (format!("v/{key}"), value)).collect();
+        write_private(&dir.join("keys"), "values", &below)?;
+        let printed = self.runner.run("sh", &["-c", NORMALIZE, "sh", &dir.to_string_lossy()]);
+        let printed = printed.map_err(|error| error.strip_prefix("sh: ").unwrap_or(&error).to_string())?;
+        read_values(&printed).map_err(|error| format!("dconf dump: {error}"))
     }
 }
 
 /// Loads a file into a dconf folder. Only the keys in the file change.
 const LOAD: &str = r#"exec dconf load "$1" < "$2""#;
+
+/// Prints the values in `keys/` of a folder as dconf writes them.
+const NORMALIZE: &str = r#"set -e
+dconf compile "$1/db" "$1/keys"
+printf 'file-db:%s\n' "$1/db" > "$1/profile"
+DCONF_PROFILE="$1/profile" exec dconf dump /v/"#;
 
 fn write_private(dir: &Path, name: &str, values: &Values) -> Result<PathBuf, String> {
     private_folder(dir)?;
@@ -382,16 +408,16 @@ mod tests {
     fn the_first_export_leaves_out_excluded_keys_and_loads_nothing() {
         let sandbox = Sandbox::new();
         sandbox.write("Sync/store/desktop/dconf.toml", DCONF);
-        let runner = Captured::default().with(DUMP_COMMAND, DUMP);
+        let folder = sandbox.machine.sync_dir().join("dconf-normalize");
+        let normalize = format!("sh -c {NORMALIZE} sh {}", folder.display());
+        let exported = "[/]\nclock-format='24h'\n\n[a11y/keyboard]\nenable=true\n";
+        let runner = Captured::default().with(DUMP_COMMAND, DUMP).with(&normalize, exported);
         let desktop = Desktop { runner: &runner, store: &sandbox.store, machine: &sandbox.machine };
         assert_eq!(desktop.capture().expect("captured").done.len(), 2);
-        assert_eq!(
-            sandbox.read("Sync/store/desktop/interface.ini"),
-            "[/]\nclock-format='24h'\n\n[a11y/keyboard]\nenable=true\n"
-        );
+        assert_eq!(sandbox.read("Sync/store/desktop/interface.ini"), exported);
         let report = desktop.apply(&Received::for_store(&sandbox.store)).expect("applied");
         assert_eq!(report, Report::default());
-        assert!(runner.ran.borrow().iter().all(|line| line == DUMP_COMMAND));
+        assert!(runner.ran.borrow().iter().all(|line| line == DUMP_COMMAND || *line == normalize));
         // Not received: refused before anything is read.
         assert!(desktop.apply(&Received::for_tests()).is_err());
     }
@@ -463,6 +489,22 @@ mod tests {
             "[/]\nclock-format='12h'\ncursor-size=32\ntext-scaling-factor=1.5\n\n[deep/er]\nlist=['there']\n"
         );
         assert_eq!(desktop.status().expect("status").changes, [both]);
+
+        // Another spelling is the same value, and no change here once applied.
+        let sandbox_store = |text: &str| sandbox.write("Sync/store/desktop/interface.ini", text);
+        write("cursor-size", "48");
+        write("deep/er/list", "['there']");
+        assert_eq!(desktop.capture().expect("captured").done.len(), 1);
+        sandbox_store(
+            "[/]\nclock-format=\"24h\"\ncursor-size=0x30\ntext-scaling-factor=1.50\n\n[deep/er]\nlist=[\"there\"]\n",
+        );
+        let clock = "/org/gnome/desktop/interface/clock-format".to_string();
+        assert_eq!(desktop.status().expect("status").changes, [(clock.clone(), State::ChangedInStore)]);
+        assert_eq!(desktop.apply(&received).expect("applied").done, std::slice::from_ref(&clock));
+        assert!(desktop.status().expect("status").is_empty());
+        sandbox_store("[/]\nclock-format=\"12h\"\ncursor-size=48\ntext-scaling-factor=1.5\n");
+        assert_eq!(desktop.apply(&received).expect("applied").done, [clock]);
+        assert_eq!(read("clock-format"), "'12h'");
 
         // A value that dconf cannot read is reported and not noted as applied.
         sandbox.write("Sync/store/desktop/interface.ini", "[/]\ntext-scaling-factor=nonsense\n");
