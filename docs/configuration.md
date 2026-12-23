@@ -973,7 +973,16 @@ sudo apt install tileception-home
 tileception msg plugins reload
 ```
 
-From a source checkout, run `make install SMART_HOME=yes`. Later installs keep
+If your `config.toml` has `[home] enabled = false`, from when the smart home was
+built in, the plugin stays off until you switch it on. Earlier versions wrote
+that line into every new config:
+
+```sh
+tileception config set plugins.home.enabled true
+```
+
+From a source checkout, run `make install SMART_HOME=yes`, which also switches
+it on unless `[plugins.home]` says otherwise. Later installs keep
 the plugin up to date; `SMART_HOME=no` skips it.
 
 The smart home was built into earlier versions. If it was switched on with
@@ -989,6 +998,7 @@ change in it:
 | Before                              | Now                                                         |
 | ----------------------------------- | ----------------------------------------------------------- |
 | `[home] enabled = true`             | Installing the plugin switches it on                        |
+| `[home] enabled = false`            | Still keeps the plugin off, unless `[plugins.home]` sets `enabled` |
 | `[home] devices = "/path"`          | `[plugins.home] args = ["serve", "--devices", "/path"]`     |
 | `"home toggle Lamp"` under `[binds]` | `'plugin home command {"text":"toggle Lamp"}'`             |
 | `tileception msg home toggle Lamp`  | `tileception msg plugin home command '{"text":"toggle Lamp"}'` |

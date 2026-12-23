@@ -212,6 +212,8 @@ pub struct Settings {
     warnings: Vec<String>,
     /// What the bundled plugins' manifests depend on.
     pub bundled: crate::bundled::Options,
+    /// `[home] enabled = false`, from when the smart home was built in.
+    pub smart_home_off: bool,
 }
 
 impl Settings {
@@ -226,7 +228,7 @@ impl Settings {
             let config = normalize(plugin_id, config.clone(), &mut warnings);
             overlay(merged.entry(plugin_id.clone()).or_default(), config);
         }
-        Self { plugins: merged, warnings, bundled: crate::bundled::Options::default() }
+        Self { plugins: merged, warnings, bundled: crate::bundled::Options::default(), smart_home_off: false }
     }
 }
 
@@ -1686,6 +1688,7 @@ impl Tileception {
             bluetooth_no_reconnect: !self.config.file.bluetooth.reconnect,
             timers_unsaved: self.nested || self.headless.is_some(),
         };
+        settings.smart_home_off = self.config.file.home.as_ref().and_then(|home| home.enabled) == Some(false);
         settings
     }
 
@@ -2192,6 +2195,11 @@ pub(crate) fn discover(settings: Settings) -> (Vec<(String, PluginConfig)>, Vec<
         let (priority, base) = manifests.entry(plugin_id).or_default();
         *priority = 3;
         overlay(base, config);
+    }
+    if settings.smart_home_off {
+        diagnostics.extend(
+            manifests.iter_mut().filter_map(|(plugin_id, (_, config))| crate::smart_home::keep_off(plugin_id, config)),
+        );
     }
     let mut values: Vec<_> = manifests.into_iter().collect();
     values.sort_by(|(left_id, (left, _)), (right_id, (right, _))| right.cmp(left).then(left_id.cmp(right_id)));

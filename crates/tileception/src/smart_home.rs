@@ -33,7 +33,7 @@ const SUMMARY: &str = "Smart home";
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HomeConfig {
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     /// The device file, when it is not the usual one.
     pub devices: Option<String>,
 }
@@ -48,6 +48,27 @@ enum Found {
     Other,
 }
 
+/// Whether a program is the smart home plugin's own.
+fn is_ours(command: &str) -> bool {
+    Path::new(command).file_name().is_some_and(|name| name == PROGRAM)
+}
+
+/// Keeps the plugin off for someone who had switched the built-in smart home
+/// off, with `[home] enabled = false`: its package is installed for everyone
+/// on the computer. `[plugins.home] enabled` goes before the old switch.
+/// Returns what to tell the user when it does so.
+pub(crate) fn keep_off(plugin_id: &str, plugin: &mut PluginConfig) -> Option<String> {
+    let ours = plugin_id == PLUGIN && plugin.command.as_deref().is_some_and(is_ours);
+    if !ours || plugin.enabled.is_some() {
+        return None;
+    }
+    plugin.enabled = Some(false);
+    Some(format!(
+        "Plugin {PLUGIN}: off because of [home] enabled = false; to use it, run `tileception config set \
+         plugins.{PLUGIN}.enabled true`"
+    ))
+}
+
 fn found(plugins: &[(String, PluginConfig)]) -> Found {
     let command = plugins.iter().find(|(plugin_id, _)| plugin_id == PLUGIN).and_then(|(_, config)| {
         // `[plugins.home]` alone, without the plugin, has no command.
@@ -55,7 +76,7 @@ fn found(plugins: &[(String, PluginConfig)]) -> Found {
     });
     match command {
         None => Found::Missing,
-        Some(command) if Path::new(command).file_name().is_some_and(|name| name == PROGRAM) => Found::Ours,
+        Some(command) if is_ours(command) => Found::Ours,
         Some(_) => Found::Other,
     }
 }
@@ -292,7 +313,7 @@ impl Tileception {
     /// Whether the config still has a built-in smart home in use.
     fn smart_home_waiting(&self) -> bool {
         let file = &self.config.file;
-        file.home.as_ref().is_some_and(|home| home.enabled)
+        file.home.as_ref().is_some_and(|home| home.enabled == Some(true))
             && file.plugins.get(PLUGIN).and_then(|plugin| plugin.enabled) != Some(false)
     }
 
@@ -530,7 +551,7 @@ alerts = true
             assert!(move_config(&real, Path::new(USUAL)).is_err());
         }
         assert_eq!(std::fs::read_to_string(&real).unwrap(), text);
-        let home = HomeConfig { enabled: true, devices: Some("/d.json".into()) };
+        let home = HomeConfig { enabled: Some(true), devices: Some("/d.json".into()) };
         assert!(by_hand(&home, Path::new(USUAL)).contains(r#"args = ["serve", "--devices", "/d.json"]"#));
     }
 
@@ -553,6 +574,31 @@ alerts = true
         assert_eq!(found(&plugin(Some("tileception-home"))), Found::Ours);
         assert_eq!(found(&plugin(Some("/home/r/.local/bin/tileception-home"))), Found::Ours);
         assert_eq!(found(&plugin(Some("my-lamps"))), Found::Other);
+    }
+
+    #[test]
+    fn a_smart_home_that_was_off_stays_off() {
+        let plugin =
+            |command: &str, enabled| PluginConfig { command: Some(command.into()), enabled, ..PluginConfig::default() };
+        let mut ours = plugin("/usr/bin/tileception-home", None);
+        assert!(keep_off("home", &mut ours).unwrap().contains("plugins.home.enabled true"));
+        assert_eq!(ours.enabled, Some(false));
+        // The plugin's own setting wins, and other plugins are not touched.
+        for (plugin_id, mut other) in [
+            ("home", plugin("/usr/bin/tileception-home", Some(true))),
+            ("home", plugin("my-lamps", None)),
+            ("lamps", plugin("/usr/bin/tileception-home", None)),
+        ] {
+            let before = other.clone();
+            assert_eq!(keep_off(plugin_id, &mut other), None);
+            assert_eq!(other, before);
+        }
+        // Only a switch that is written down counts.
+        let enabled = |text: &str| Config::parse(text).unwrap().file.home.and_then(|home| home.enabled);
+        assert_eq!(enabled("[home]\nenabled = false\n"), Some(false));
+        assert_eq!(enabled("home = { enabled = false }\n"), Some(false));
+        assert_eq!(enabled("[home]\n"), None);
+        assert_eq!(enabled(""), None);
     }
 
     #[test]
