@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "tileception-handoff"
-version = "0.32.0"
+version = "0.33.0"
 dependencies = [
  "lz4_flex",
  "p256 0.13.2",
