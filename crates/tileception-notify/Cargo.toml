@@ -19,6 +19,7 @@ allow_attributes_without_reason = "deny"
 
 [dependencies]
 ammonia = "4"
+image = { version = "0.25", default-features = false }
 serde = "1"
 zbus = "5"
 

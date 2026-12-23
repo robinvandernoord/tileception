@@ -472,6 +472,7 @@ impl Tileception {
                     action: tool("cancel", serde_json::json!({})),
                     ..FooterAction::default()
                 }),
+                ..Field::default()
             }));
         } else if self.network_listing() {
             if snapshot.networks.is_empty() {

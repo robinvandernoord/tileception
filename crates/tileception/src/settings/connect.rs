@@ -301,11 +301,13 @@ impl Tileception {
                 channel::Event::Msg(Event::Finished(result)) => state.finish_settings_connect(result),
                 channel::Event::Closed => state.finish_settings_connect(Err("Connection worker stopped.".into())),
             }
+            state.invalidate_settings_client();
             state.schedule_render();
         }) {
             Ok(token) => token,
             Err(error) => {
                 form.error = format!("Could not start connection: {error}");
+                self.invalidate_settings_client();
                 self.schedule_render();
                 return;
             }

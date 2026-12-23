@@ -2,8 +2,10 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::mpsc,
 };
 
 use smithay::input::keyboard::xkb;
@@ -437,7 +439,16 @@ pub mod glyph {
             "plus" => PLUS,
             "minus" => MINUS,
             "check" => CHECK,
+            "calculator" => CALCULATOR,
+            "calendar" => CALENDAR,
             "close" => CLOSE,
+            "sun" => SUN,
+            "mic" => MIC,
+            "mic_off" => MIC_OFF,
+            "volume_off" => VOLUME_OFF,
+            "volume_none" => VOLUME_NONE,
+            "volume_low" => VOLUME_LOW,
+            "volume_high" => VOLUME_HIGH,
             "alert" => ALERT,
             "restart" => RESTART,
             "update" => UPDATE,
@@ -445,7 +456,6 @@ pub mod glyph {
             "chat" => CHAT,
             "message" => MESSAGE,
             "external" => EXTERNAL,
-            "calendar" => CALENDAR,
             "wifi" => WIFI,
             "wifi-0" => WIFI_0,
             "wifi-1" => WIFI_1,
@@ -467,13 +477,54 @@ const GLYPHS_LIMIT: usize = 256;
 pub struct Icons {
     cache: RefCell<TwoGen<IconKey<PathBuf>, Option<MemoryRenderBuffer>>>,
     scale: Cell<f64>,
+    /// Icons being decoded, by path and physical size, with the output scale
+    /// they are for.
+    loading: RefCell<HashMap<(PathBuf, u32), f64>>,
+    /// Where the decoding thread takes its work from. Without one, as in the
+    /// greeter, icons are decoded where they are drawn.
+    decoder: Option<mpsc::Sender<(PathBuf, u32)>>,
 }
 
 impl Default for Icons {
     fn default() -> Self {
-        Icons { cache: RefCell::new(TwoGen::new(ICONS_LIMIT)), scale: Cell::new(1.0) }
+        Icons {
+            cache: RefCell::new(TwoGen::new(ICONS_LIMIT)),
+            scale: Cell::new(1.0),
+            loading: RefCell::default(),
+            decoder: None,
+        }
     }
 }
+
+/// An icon as far as it is known when something draws it.
+#[derive(Debug, Clone)]
+pub enum IconState {
+    Ready(MemoryRenderBuffer),
+    /// Being decoded, and drawn again once it is: leave its space empty, so
+    /// that no fallback flashes by.
+    Loading,
+    /// There is no such icon, or it cannot be read: draw a fallback.
+    Missing,
+}
+
+impl IconState {
+    fn new(image: Option<MemoryRenderBuffer>) -> Self {
+        image.map_or(IconState::Missing, IconState::Ready)
+    }
+
+    /// Another icon when this one is missing.
+    pub fn or_else(self, other: impl FnOnce() -> IconState) -> IconState {
+        if self.is_missing() { other() } else { self }
+    }
+
+    pub fn is_missing(&self) -> bool {
+        matches!(self, IconState::Missing)
+    }
+}
+
+/// An icon the decoding thread finished: its path, physical size and
+/// premultiplied RGBA pixels, or `None` when it cannot be read.
+type DecodedIcon = (PathBuf, u32, Option<Vec<u8>>);
 
 /// Cache key for icons (source and physical pixel size): stored as `IconKey<PathBuf>`
 /// and queried as `IconKey<&Path>`.
@@ -558,27 +609,68 @@ impl Icons {
     }
 
     /// The icon at `path`, `size` logical pixels square.
-    pub fn image(&self, path: &Path, size: u32) -> Option<MemoryRenderBuffer> {
+    pub fn image(&self, path: &Path, size: u32) -> IconState {
         let size = self.pixels(size);
         if let Some(image) = self.cache.borrow_mut().get(&IconKey::File(path, size)) {
-            return image.clone();
+            return IconState::new(image.clone());
         }
-        let image = load_icon(path, size);
+        if let Some(decoder) = &self.decoder {
+            let key = (path.to_path_buf(), size);
+            let mut loading = self.loading.borrow_mut();
+            if loading.contains_key(&key) {
+                return IconState::Loading;
+            }
+            if decoder.send(key.clone()).is_ok() {
+                loading.insert(key, self.scale.get());
+                return IconState::Loading;
+            }
+        }
+        let image = icon_pixels(path, size).map(|pixels| square_buffer(&pixels, size));
         self.cache.borrow_mut().insert(IconKey::File(path.to_path_buf(), size), image.clone());
-        image
+        IconState::new(image)
+    }
+
+    /// Decodes icons on one thread of their own from now on, in the order
+    /// they are asked for. It hands each to `finished`, for
+    /// [`Icons::decoded`], until that returns false.
+    fn decode_on_thread(&mut self, finished: impl Fn(DecodedIcon) -> bool + Send + 'static) -> std::io::Result<()> {
+        let (sender, wanted) = mpsc::channel::<(PathBuf, u32)>();
+        std::thread::Builder::new().name("icon decoder".into()).spawn(move || {
+            for (path, size) in wanted {
+                // One broken file must not keep every later icon from loading.
+                let pixels = std::panic::catch_unwind(|| icon_pixels(&path, size)).unwrap_or_default();
+                if !finished((path, size, pixels)) {
+                    break;
+                }
+            }
+        })?;
+        self.decoder = Some(sender);
+        Ok(())
+    }
+
+    /// Takes in an icon from the decoding thread. Dropped when no output has
+    /// the scale it was for any more; what still draws it asks again.
+    fn decoded(&self, (path, size, pixels): DecodedIcon, scales: &[f64]) {
+        let key = (path, size);
+        let Some(scale) = self.loading.borrow_mut().remove(&key) else { return };
+        if !scales.contains(&scale) {
+            return;
+        }
+        let image = pixels.map(|pixels| square_buffer(&pixels, size));
+        self.cache.borrow_mut().insert(IconKey::File(key.0, size), image);
     }
 
     /// An SVG built into the program, `size` logical pixels square; `name`
     /// keys it in the cache.
-    pub fn embedded(&self, name: &'static str, svg: &[u8], size: u32) -> Option<MemoryRenderBuffer> {
+    pub fn embedded(&self, name: &'static str, svg: &[u8], size: u32) -> IconState {
         let size = self.pixels(size);
         let key = IconKey::Embedded(name, size);
         if let Some(image) = self.cache.borrow_mut().get(&key) {
-            return image.clone();
+            return IconState::new(image.clone());
         }
         let image = render_svg(svg, None, size).map(|pixels| square_buffer(&pixels, size));
         self.cache.borrow_mut().insert(key, image.clone());
-        image
+        IconState::new(image)
     }
 }
 
@@ -1423,7 +1515,13 @@ fn square_buffer(pixels: &[u8], size: u32) -> MemoryRenderBuffer {
     MemoryRenderBuffer::from_slice(pixels, Fourcc::Abgr8888, (size as i32, size as i32), 1, Transform::Normal, None)
 }
 
-fn load_icon(path: &Path, size: u32) -> Option<MemoryRenderBuffer> {
+/// The icon file at `path`, fitted and centred in a square of `size` pixels,
+/// premultiplied RGBA.
+fn icon_pixels(path: &Path, size: u32) -> Option<Vec<u8>> {
+    // Programs name icons too, and reading a pipe would never end.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let pixels = if path.extension().is_some_and(|extension| extension == "svg") {
         render_svg(&std::fs::read(path).ok()?, path.parent().map(Path::to_path_buf), size)?
     } else {
@@ -1444,10 +1542,32 @@ fn load_icon(path: &Path, size: u32) -> Option<MemoryRenderBuffer> {
         }
         canvas.into_raw()
     };
-    Some(square_buffer(&pixels, size))
+    Some(pixels)
 }
 
 impl Tileception {
+    /// Starts decoding app and file icons on another thread, so that reading
+    /// them holds up neither drawing nor input.
+    pub fn init_icons(&mut self) {
+        use smithay::reexports::calloop::channel;
+        let (sender, receiver) = channel::channel::<DecodedIcon>();
+        let inserted = self.loop_handle.insert_source(receiver, |event, _, state| {
+            if let channel::Event::Msg(icon) = event {
+                state.launcher.icons.decoded(icon, &state.screen_scales());
+                // Invalidate Settings so it can redraw with the decoded app icon.
+                state.invalidate_settings_client();
+                state.schedule_render();
+            }
+        });
+        if let Err(error) = inserted {
+            tracing::warn!("icons are decoded while drawing: {error}");
+            return;
+        }
+        if let Err(error) = self.launcher.icons.decode_on_thread(move |icon| sender.send(icon).is_ok()) {
+            tracing::warn!("icons are decoded while drawing: {error}");
+        }
+    }
+
     pub fn ui_label(
         &self,
         out: &mut Vec<OutputElement>,
@@ -1562,7 +1682,98 @@ impl Placed {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, fs, path::Path};
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::{Path, PathBuf},
+        sync::mpsc,
+    };
+
+    use super::{DecodedIcon, IconState, Icons};
+
+    /// A folder for one test's icon files, removed with the value.
+    struct IconDir(PathBuf);
+
+    impl IconDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("tileception-icons-{name}-{}", std::process::id()));
+            fs::create_dir_all(&dir).expect("a folder for icons");
+            IconDir(dir)
+        }
+
+        fn file(&self, name: &str, content: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, content).expect("an icon file");
+            path
+        }
+    }
+
+    impl Drop for IconDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const SQUARE: &str =
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#;
+
+    /// Icons decoded on a thread, and where what it finished comes out.
+    fn threaded() -> (Icons, mpsc::Receiver<DecodedIcon>) {
+        let (sender, receiver) = mpsc::channel();
+        let mut icons = Icons::default();
+        icons.decode_on_thread(move |icon| sender.send(icon).is_ok()).expect("a decoding thread");
+        (icons, receiver)
+    }
+
+    #[test]
+    fn icons_without_a_thread_are_there_at_once() {
+        let dir = IconDir::new("sync");
+        let icons = Icons::default();
+        assert!(matches!(icons.image(&dir.file("a.svg", SQUARE), 8), IconState::Ready(_)));
+        assert!(icons.image(&dir.file("b.svg", "not a picture"), 8).is_missing());
+        assert!(icons.image(&dir.0.join("none.svg"), 8).is_missing());
+        // Not a file to read, like a pipe.
+        assert!(icons.image(&dir.0, 8).is_missing());
+    }
+
+    #[test]
+    fn icons_load_on_a_thread_and_are_asked_for_once() {
+        let dir = IconDir::new("thread");
+        let (icons, finished) = threaded();
+        let (good, broken) = (dir.file("a.svg", SQUARE), dir.file("b.svg", "not a picture"));
+        for _ in 0..3 {
+            assert!(matches!(icons.image(&good, 8), IconState::Loading));
+            assert!(matches!(icons.image(&broken, 8), IconState::Loading));
+        }
+        for _ in 0..2 {
+            icons.decoded(finished.recv().expect("a finished icon"), &[1.0]);
+        }
+        assert!(matches!(icons.image(&good, 8), IconState::Ready(_)));
+        assert!(icons.image(&broken, 8).is_missing(), "a fallback is for icons that cannot be read");
+        assert!(finished.try_recv().is_err(), "each was decoded once");
+        // Another size is another image.
+        assert!(matches!(icons.image(&good, 16), IconState::Loading));
+    }
+
+    #[test]
+    fn icons_for_a_scale_no_output_has_are_dropped() {
+        let dir = IconDir::new("scale");
+        let (icons, finished) = threaded();
+        let path = dir.file("a.svg", SQUARE);
+        assert!(matches!(icons.image(&path, 8), IconState::Loading));
+        icons.decoded(finished.recv().expect("a finished icon"), &[2.0]);
+        assert_eq!(icons.stats().0, 0);
+        // Asked for again, it is kept while any output has its scale.
+        assert!(matches!(icons.image(&path, 8), IconState::Loading));
+        icons.decoded(finished.recv().expect("a finished icon"), &[2.0, 1.0]);
+        assert!(matches!(icons.image(&path, 8), IconState::Ready(_)));
+    }
+
+    #[test]
+    fn only_a_missing_icon_gives_way_to_another() {
+        assert!(matches!(IconState::Missing.or_else(|| IconState::Loading), IconState::Loading));
+        assert!(matches!(IconState::Loading.or_else(|| IconState::Missing), IconState::Loading));
+    }
 
     /// Boxes inside boxes come back where they are on screen, not within
     /// their parent.

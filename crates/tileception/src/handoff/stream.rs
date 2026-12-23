@@ -20,9 +20,8 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -261,6 +260,108 @@ impl Sent {
     }
 }
 
+struct Wake {
+    job: Option<Job>,
+    piece_acked: bool,
+    closed: bool,
+}
+
+enum Next {
+    Job(Job),
+    PieceAcked,
+    Timeout,
+    Closed,
+}
+
+/// Single-slot job mailbox that also wakes the worker on piece acknowledgements
+/// without occupying the job slot.
+struct Mailbox {
+    state: Mutex<Wake>,
+    ready: Condvar,
+}
+
+impl Mailbox {
+    fn new() -> Self {
+        Self { state: Mutex::new(Wake { job: None, piece_acked: false, closed: false }), ready: Condvar::new() }
+    }
+
+    fn try_send(&self, job: Job) -> bool {
+        let mut state = self.state.lock().expect("handoff mailbox mutex");
+        if state.job.is_some() || state.closed {
+            return false;
+        }
+        state.job = Some(job);
+        self.ready.notify_one();
+        true
+    }
+
+    #[cfg(test)]
+    fn send(&self, job: Job) -> bool {
+        let mut state = self.state.lock().expect("handoff mailbox mutex");
+        while state.job.is_some() && !state.closed {
+            state = self.ready.wait(state).expect("handoff mailbox mutex");
+        }
+        if state.closed {
+            return false;
+        }
+        state.job = Some(job);
+        self.ready.notify_one();
+        true
+    }
+
+    fn notify_piece(&self) {
+        let mut state = self.state.lock().expect("handoff mailbox mutex");
+        state.piece_acked = true;
+        self.ready.notify_one();
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().expect("handoff mailbox mutex");
+        state.closed = true;
+        self.ready.notify_one();
+    }
+
+    fn recv(&self) -> Next {
+        let mut state = self.state.lock().expect("handoff mailbox mutex");
+        loop {
+            if let Some(job) = state.job.take() {
+                self.ready.notify_one();
+                return Next::Job(job);
+            }
+            if std::mem::take(&mut state.piece_acked) {
+                return Next::PieceAcked;
+            }
+            if state.closed {
+                return Next::Closed;
+            }
+            state = self.ready.wait(state).expect("handoff mailbox mutex");
+        }
+    }
+
+    fn recv_timeout(&self, wait: Duration) -> Next {
+        let deadline = Instant::now() + wait;
+        let mut state = self.state.lock().expect("handoff mailbox mutex");
+        loop {
+            if let Some(job) = state.job.take() {
+                self.ready.notify_one();
+                return Next::Job(job);
+            }
+            if std::mem::take(&mut state.piece_acked) {
+                return Next::PieceAcked;
+            }
+            if state.closed {
+                return Next::Closed;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Next::Timeout;
+            }
+            let (next_state, _) = self.ready.wait_timeout(state, remaining).expect("handoff mailbox mutex");
+            state = next_state;
+        }
+    }
+}
+
 pub(crate) struct Stream {
     texture: Option<GlesTexture>,
     damage: Option<OutputDamageTracker>,
@@ -270,7 +371,7 @@ pub(crate) struct Stream {
     in_flight: InFlight,
     /// Since when pictures wait for an answer.
     unanswered: Option<Instant>,
-    jobs: mpsc::SyncSender<Job>,
+    mailbox: Arc<Mailbox>,
     busy: Arc<AtomicBool>,
     /// Goes up whenever sharing pauses, so pictures still queued then are
     /// not sent after all.
@@ -279,6 +380,12 @@ pub(crate) struct Stream {
     /// be a key frame.
     key: Arc<AtomicBool>,
     pub(crate) totals: Arc<Sent>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.mailbox.close();
+    }
 }
 
 /// Where a stream's thread puts the messages for the other machine: the
@@ -331,12 +438,11 @@ impl<O: Outlet> Worker<O> {
         self.round.load(Ordering::Acquire) == round
     }
 
-    /// Sends the tiles of `areas` that differ from what the other machine
-    /// shows. False when the connection is gone.
-    fn send_tiles(&mut self, job: &Job, areas: &[Area]) -> bool {
-        let areas = self.shown.differences(job.header.width, job.header.height, &job.pixels, areas);
-        for message in pack(&job.header, &job.pixels, &areas) {
-            if !self.current(job.round) {
+    /// Sends already-packed picture messages until the round changes or the
+    /// link closes. False when the connection is gone.
+    fn send_packed(&self, round: u64, messages: Vec<tileception_handoff::Picture>) -> bool {
+        for message in messages {
+            if !self.current(round) {
                 break;
             }
             let bytes: usize = message.tiles.iter().map(|tile| tile.pixels.len()).sum();
@@ -346,6 +452,14 @@ impl<O: Outlet> Worker<O> {
             self.totals.tile_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
         }
         true
+    }
+
+    /// Sends the tiles of `areas` that differ from what the other machine
+    /// shows. False when the connection is gone.
+    fn send_tiles(&mut self, job: &Job, areas: &[Area]) -> bool {
+        let areas = self.shown.differences(job.header.width, job.header.height, &job.pixels, areas);
+        let messages = pack(&job.header, &job.pixels, &areas);
+        self.send_packed(job.round, messages)
     }
 
     /// Sends the parts of a video frame, as long as sharing was not paused
@@ -401,7 +515,7 @@ impl<O: Outlet> Worker<O> {
         }
         let now = self.started.elapsed();
         let beside = sender.beside(now, job.header.width, job.header.height, &changed);
-        let hurry = self.takes_long(&job, &beside);
+        let (hurry, packed) = self.takes_long(&job, &beside);
         let Some(sender) = self.video.as_mut() else { return true };
         if hurry {
             sender.begin(now, job.header.width, job.header.height, &job.pixels, &changed);
@@ -410,10 +524,12 @@ impl<O: Outlet> Worker<O> {
         let playing = sender.playing();
         self.totals.playing(playing);
         self.totals.pictures.fetch_add(1, Ordering::Relaxed);
+        let mut forgot = false;
         if !outgoing.video.is_empty() {
             self.totals.video_frames.fetch_add(1, Ordering::Relaxed);
             if let Some(area) = playing {
                 self.shown.forget(area);
+                forgot = true;
                 // Drop pending lossless tiles where video resumes. Send that
                 // area losslessly once it stops moving again. Keep the tiles
                 // outside the video area queued.
@@ -430,7 +546,12 @@ impl<O: Outlet> Worker<O> {
         } else {
             tiles.extend(outgoing.exact);
         }
-        let sent = self.send_tiles(&job, &tiles);
+        let sent = if let Some(messages) = packed.filter(|_| !forgot && tiles == beside) {
+            let _ = self.shown.differences(job.header.width, job.header.height, &job.pixels, &beside);
+            self.send_packed(job.round, messages)
+        } else {
+            self.send_tiles(&job, &tiles)
+        };
         // Kept only while video plays: its area is sent from it once still.
         // Not a capture of a window nobody watches any more.
         self.last = (playing.is_some() || !self.pieces.is_empty()).then_some(job);
@@ -453,13 +574,17 @@ impl<O: Outlet> Worker<O> {
         if pixels(&areas) * 2 >= pixels(&job.changed) { job.changed.clone() } else { areas }
     }
 
-    /// Whether sending `changed` as tiles would hold up the pictures after it.
-    fn takes_long(&self, job: &Job, changed: &[Area]) -> bool {
-        self.totals.takes_long(pixels(changed) * 4) && {
-            let messages = pack(&job.header, &job.pixels, changed);
-            let tiles = messages.iter().flat_map(|message| &message.tiles);
-            self.totals.takes_long(tiles.map(|tile| tile.pixels.len()).sum())
+    /// Whether sending `changed` as tiles would hold up the pictures after it,
+    /// returning the packed messages when they were compressed so the caller
+    /// can reuse them instead of packing a second time.
+    fn takes_long(&self, job: &Job, changed: &[Area]) -> (bool, Option<Vec<tileception_handoff::Picture>>) {
+        if !self.totals.takes_long(pixels(changed) * 4) {
+            return (false, None);
         }
+        let differs = self.shown.look(job.header.width, job.header.height, &job.pixels, changed);
+        let messages = pack(&job.header, &job.pixels, &differs);
+        let bytes = messages.iter().flat_map(|message| &message.tiles).map(|tile| tile.pixels.len()).sum();
+        (self.totals.takes_long(bytes), Some(messages))
     }
 
     /// Queues `areas` as lossless tiles to send in pieces between pictures.
@@ -488,22 +613,36 @@ impl<O: Outlet> Worker<O> {
             self.pieces.clear();
             return true;
         };
-        let mut areas = Vec::new();
+        if !self.current(job.round) {
+            self.pieces.clear();
+            return true;
+        }
+        let next_piece = self.piece + 1;
+        let serial = std::mem::replace(&mut job.header.serial, next_piece);
+        let mut packed = Vec::new();
         let mut bytes = 0;
         while bytes < PIECE
             && let Some(tile) = self.pieces.pop_front()
         {
             let Header { width, height, .. } = job.header;
-            let differs = self.shown.look(width, height, &job.pixels, &[tile]);
-            let messages = pack(&job.header, &job.pixels, &differs);
-            bytes += messages.iter().flat_map(|message| &message.tiles).map(|tile| tile.pixels.len()).sum::<usize>();
-            areas.push(tile);
+            let differs = self.shown.differences(width, height, &job.pixels, &[tile]);
+            for mut message in pack(&job.header, &job.pixels, &differs) {
+                bytes += message.tiles.iter().map(|tile| tile.pixels.len()).sum::<usize>();
+                if !message.tiles.is_empty() {
+                    message.last = false;
+                    packed.push(message);
+                }
+            }
         }
-        self.piece += 1;
-        self.piece_at = Instant::now();
-        let serial = std::mem::replace(&mut job.header.serial, self.piece);
-        let sent = self.send_tiles(&job, &areas);
+        if let Some(last) = packed.last_mut() {
+            last.last = true;
+        } else {
+            packed = pack(&job.header, &job.pixels, &[]);
+        }
         job.header.serial = serial;
+        self.piece = next_piece;
+        self.piece_at = Instant::now();
+        let sent = self.send_packed(job.round, packed);
         let keep = !self.pieces.is_empty() || self.video.as_ref().is_some_and(|sender| sender.playing().is_some());
         self.last = keep.then_some(job);
         sent
@@ -539,32 +678,45 @@ impl<O: Outlet> Worker<O> {
         sent && self.piece()
     }
 
-    fn run(mut self, jobs: &mpsc::Receiver<Job>) {
-        loop {
-            let mut wait = self.video.as_ref().and_then(video::Sender::next_check);
-            if !self.pieces.is_empty() {
-                // Looks for answers to the pieces sent.
-                let soon = self.started.elapsed() + Duration::from_millis(4);
-                wait = Some(wait.map_or(soon, |due| due.min(soon)));
+    fn next_piece_check(&self) -> Option<Duration> {
+        if self.pieces.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        if now < self.pieces_from {
+            return Some(self.pieces_from.saturating_duration_since(now));
+        }
+        let answered = self.totals.piece.load(Ordering::Acquire);
+        if self.piece.saturating_sub(answered) >= PIECES {
+            let elapsed = self.piece_at.elapsed();
+            if elapsed < ACK_WAIT {
+                return Some(ACK_WAIT.saturating_sub(elapsed));
             }
-            let job = match wait {
-                Some(due) => match jobs.recv_timeout(due.saturating_sub(self.started.elapsed())) {
-                    Ok(job) => Some(job),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                },
-                None => match jobs.recv() {
-                    Ok(job) => Some(job),
-                    Err(mpsc::RecvError) => return,
-                },
+        }
+        Some(Duration::ZERO)
+    }
+
+    fn run(mut self, mailbox: Arc<Mailbox>) {
+        loop {
+            let elapsed = self.started.elapsed();
+            let mut wait =
+                self.video.as_ref().and_then(video::Sender::next_check).map(|due| due.saturating_sub(elapsed));
+            if let Some(piece_wait) = self.next_piece_check() {
+                wait = Some(wait.map_or(piece_wait, |due| due.min(piece_wait)));
+            }
+            let next = match wait {
+                Some(duration) => mailbox.recv_timeout(duration),
+                None => mailbox.recv(),
             };
-            let connected = match job {
-                Some(job) => {
+            let connected = match next {
+                Next::Job(job) => {
                     let connected = self.picture(job);
                     self.busy.store(false, Ordering::Release);
                     connected
                 }
-                None => self.still(),
+                Next::PieceAcked => self.piece(),
+                Next::Timeout => self.still(),
+                Next::Closed => return,
             };
             if !connected {
                 return;
@@ -581,7 +733,8 @@ impl Stream {
     }
 
     fn start_with(peer: PeerId, window: u64, outlet: impl Outlet, codec: Option<Codec>) -> Option<Stream> {
-        let (jobs, receiver) = mpsc::sync_channel::<Job>(1);
+        let mailbox = Arc::new(Mailbox::new());
+        let worker_mailbox = mailbox.clone();
         let round = Arc::new(AtomicU64::new(0));
         let busy = Arc::new(AtomicBool::new(false));
         let key = Arc::new(AtomicBool::new(false));
@@ -604,8 +757,9 @@ impl Stream {
             piece_at: Instant::now(),
             started: Instant::now(),
         };
-        let started =
-            std::thread::Builder::new().name("tileception-handoff-picture".into()).spawn(move || worker.run(&receiver));
+        let started = std::thread::Builder::new()
+            .name("tileception-handoff-picture".into())
+            .spawn(move || worker.run(worker_mailbox));
         if let Err(error) = started {
             tracing::warn!("handoff: cannot send pictures of window {window}: {error}");
             return None;
@@ -617,7 +771,7 @@ impl Stream {
             serial: 0,
             in_flight: InFlight::default(),
             unanswered: None,
-            jobs,
+            mailbox,
             busy,
             round,
             key,
@@ -632,7 +786,10 @@ impl Stream {
 
     pub(crate) fn acked(&mut self, serial: u64) {
         if serial >= FIRST_PIECE {
-            self.totals.piece.fetch_max(serial, Ordering::Release);
+            let previous = self.totals.piece.fetch_max(serial, Ordering::Release);
+            if serial > previous {
+                self.mailbox.notify_piece();
+            }
             return;
         }
         // Any answer shows that the other side still draws; a newer picture
@@ -685,7 +842,7 @@ impl Stream {
         let round = self.round.load(Ordering::Acquire);
         self.in_flight.add(self.serial, self.totals.bytes());
         self.busy.store(true, Ordering::Release);
-        if self.jobs.try_send(Job { round, header, pixels, changed }).is_err() {
+        if !self.mailbox.try_send(Job { round, header, pixels, changed }) {
             // The worker is still sending an older picture. This capture
             // advanced damage tracking, so a dropped job must be followed by
             // a whole picture, never a delta. Keep any picture already in
@@ -1359,7 +1516,7 @@ mod tests {
         // As `process_streams` hands the thread one picture at a time.
         let send = |step: u32| {
             stream.busy.store(true, Ordering::Release);
-            stream.jobs.send(job(stream.round.load(Ordering::Acquire), step)).expect("the thread is there");
+            assert!(stream.mailbox.send(job(stream.round.load(Ordering::Acquire), step)), "the thread is there");
             while stream.busy.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(1));
             }

@@ -1,6 +1,14 @@
 use super::*;
 
 impl Tileception {
+    /// Running plugin metadata for shortcut labels.
+    fn plugin_labels(&self) -> &dyn model::PluginLabels {
+        match &self.plugins {
+            Some(host) => host,
+            None => &(),
+        }
+    }
+
     pub(super) fn section_layout(&self) -> Layout {
         // A screen covers the page area next to the sidebar exactly, so it
         // reads as a page opened from Settings rather than a window over it.
@@ -307,7 +315,7 @@ impl Tileception {
                             Style::new(12., theme.text).weight(500),
                         );
                         painter.text(
-                            &model::describe_action(&row.value),
+                            &model::describe_action(&row.value, self.plugin_labels()),
                             Rect::new(rect.x + 10., rect.y + 25., rect.w - 20., 20.),
                             Style::new(10., theme.muted),
                         );
@@ -515,7 +523,10 @@ impl Tileception {
                                     if value.is_empty() {
                                         "Choose...".into()
                                     } else if screen.kind == Kind::Shortcuts {
-                                        model::describe_action(&toml::Value::String(value.clone()))
+                                        model::describe_action(
+                                            &toml::Value::String(value.clone()),
+                                            self.plugin_labels(),
+                                        )
                                     } else {
                                         value.clone()
                                     }
@@ -855,10 +866,14 @@ impl Tileception {
                     painter.fill(row, theme.accent.alpha(0.12), 4.);
                 }
                 let left = if menu.picker {
-                    if let Some(icon) = menu.icons.get(*value).and_then(|app| self.launcher.app_icon(app, 24)) {
-                        painter.image(&icon, (row.x + 8., row.y + 4.));
-                    } else {
-                        painter.glyph(glyph::WINDOW, Rect::new(row.x + 10., row.y + 6., 20., 20.), 18, theme.muted);
+                    let app = menu.icons.get(*value);
+                    match app.map_or(IconState::Missing, |app| self.launcher.app_icon(app, 24)) {
+                        IconState::Ready(icon) => painter.image(&icon, (row.x + 8., row.y + 4.)),
+                        IconState::Loading => {}
+                        IconState::Missing => {
+                            let spot = Rect::new(row.x + 10., row.y + 6., 20., 20.);
+                            painter.glyph(glyph::WINDOW, spot, 18, theme.muted);
+                        }
                     }
                     42.
                 } else {

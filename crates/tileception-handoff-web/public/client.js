@@ -10,7 +10,10 @@ import init, {
   cleanCode,
   protocolVersion,
 } from "./pkg/tileception_handoff_web.js";
+// What only newer builds have, looked up so an older build still loads.
+import * as wasm from "./pkg/tileception_handoff_web.js";
 import { codeOf, typable, typed } from "./keys.js";
+import { Liveness } from "./liveness.js";
 import { ago, journal } from "./report.js";
 
 const PORT = 24850;
@@ -30,10 +33,9 @@ const QUIET_MS = 1500;
 const RESUME_MS = 4000;
 // A connection that held this long was a good one: tries count anew (ms).
 const HELD_MS = 10000;
-// The machine sends something at least every 2 seconds. One that sent
-// nothing for this long is gone, whatever the browser still thinks of the
-// connection: it can take half a minute to notice (ms).
-const SILENT_MS = 6000;
+// Writes go to the stream in pieces of at most this many bytes, so a large
+// paste shows its progress and does not look stuck on a slow link.
+const WRITE_PIECE = 64 * 1024;
 const WATCH_MS = 1000;
 // A page that did not run for this long was asleep, and heard nothing
 // because of that (ms).
@@ -51,6 +53,8 @@ const BUTTONS = [0x110, 0x112, 0x111, 0x113, 0x114];
 const VIDEO = 1;
 const MIRROR = 2;
 const EXTRA = 4;
+// The machine answers each ping at once (tileception_handoff::Features).
+const ANSWERS = 8;
 // The window that is the machine's whole screen (tileception_handoff::MIRROR).
 export const SCREEN = Number.MAX_SAFE_INTEGER;
 // How far a mirrored screen zooms in.
@@ -197,6 +201,18 @@ export function browserName() {
   return platform ? `${brand} on ${platform}` : brand;
 }
 
+// Whether the wasm reports the machine's answers to pings. The service
+// worker fetches it apart from this file, so after a failed fetch an older
+// build may run with this page: it takes the answers without a word, and
+// waiting for them would connect again and again on a working link.
+function hearsAnswers() {
+  try {
+    return wasm.hearsAnswers?.() === true;
+  } catch {
+    return false;
+  }
+}
+
 function toBase64(bytes) {
   return btoa(String.fromCharCode(...bytes));
 }
@@ -293,22 +309,25 @@ export class Client extends EventTarget {
     const link = this.#link;
     if (slept > ASLEEP_MS) {
       journal.note(`the page did not run for ${(slept / 1000).toFixed(1)} s`);
-      // What came meanwhile is still to be read.
-      if (link) {
-        link.heard = now;
-      }
+      link?.live.woke(now);
       return;
     }
     if (!link?.since) {
       return;
     }
     this.#desk?.checkVideo();
-    if (now - link.heard > SILENT_MS) {
-      this.#ended(
-        link,
-        `nothing came from the machine for ${((now - link.heard) / 1000).toFixed(1)} s`,
-      );
+    const reason = link.live.check(now);
+    if (reason) {
+      this.#ended(link, reason);
     }
+  }
+
+  // What waits to be sent, in words.
+  #sending(link) {
+    if (!link?.writer) {
+      return "no stream";
+    }
+    return link.live.sending(ago);
   }
 
   // How the connection does and what happened to it, as text to copy.
@@ -322,10 +341,17 @@ export class Client extends EventTarget {
         `${this.state}${this.#resuming ? ", connecting again" : ""}${this.extra ? ", a screen of the machine" : ""}${this.mirroring ? ", mirroring" : ""}${this.locked ? ", locked" : ""}`,
       ],
       ["Connected", link?.since ? ago(link.since) : "no"],
-      ["Last heard", ago(link?.heard)],
+      ["Last heard", ago(link?.live.heard)],
       [
         "Received",
         link ? `${link.bytes} bytes in ${link.chunks} pieces` : "nothing",
+      ],
+      ["Sending", link ? this.#sending(link) : "nothing"],
+      [
+        "Answered",
+        link?.live.answers
+          ? ago(link.live.answered)
+          : "the machine does not answer pings",
       ],
       [
         "Network",
@@ -632,10 +658,11 @@ export class Client extends EventTarget {
       address,
       ping: null,
       since: 0,
-      heard: 0,
       bytes: 0,
       chunks: 0,
       stats: null,
+      // What came and what was sent, and whether it still goes both ways.
+      live: new Liveness(),
     };
     journal.note(
       `connecting${this.#resuming ? ` again, try ${this.#reconnects}` : ""}`,
@@ -692,7 +719,7 @@ export class Client extends EventTarget {
       if (chunk.done || this.#link !== link) {
         break;
       }
-      link.heard = performance.now();
+      link.live.hear(performance.now(), chunk.value.length);
       link.bytes += chunk.value.length;
       link.chunks++;
       let events;
@@ -710,19 +737,36 @@ export class Client extends EventTarget {
     this.#ended(link, reason);
   }
 
-  #flush() {
+  // Writes what waits to be sent; `taken` is called once the browser took
+  // all of it.
+  #flush(taken) {
     const link = this.#link;
     if (!link?.writer) {
       return;
     }
     const bytes = link.connection.output();
-    if (bytes.length) {
-      link.writer.write(bytes).catch((error) => {
-        if (!link.unwritable) {
-          journal.note(`sending failed: ${error?.message ?? error}`);
-        }
-        link.unwritable = true;
-      });
+    for (let at = 0; at < bytes.length; at += WRITE_PIECE) {
+      const piece = bytes.subarray(at, at + WRITE_PIECE);
+      const last = at + WRITE_PIECE >= bytes.length;
+      link.live.write(performance.now(), piece.length);
+      link.writer.write(piece).then(
+        () => {
+          const now = performance.now();
+          link.live.took(now, piece.length);
+          if (last) {
+            taken?.(now);
+          }
+        },
+        (error) => {
+          link.live.took(performance.now(), piece.length, true);
+          // What follows a lost write would not make sense to the machine:
+          // connect again instead of sending into nothing.
+          if (!link.unwritable) {
+            link.unwritable = true;
+            this.#ended(link, `sending failed: ${error?.message ?? error}`);
+          }
+        },
+      );
     }
   }
 
@@ -767,7 +811,11 @@ export class Client extends EventTarget {
           );
           return;
         }
-        link.since = link.heard = performance.now();
+        link.since = performance.now();
+        link.live.linked(
+          link.since,
+          (event.features & ANSWERS) !== 0 && hearsAnswers(),
+        );
         journal.note(`connected, features ${event.features}`);
         this.stopped = this.locked = this.extra = false;
         this.#makesScreens = (event.features & EXTRA) !== 0;
@@ -803,6 +851,9 @@ export class Client extends EventTarget {
       case "message":
         this.#message(event.message);
         break;
+      case "ping":
+        link.live.answer(performance.now());
+        break;
       default:
         this.#desk?.event(event);
     }
@@ -824,7 +875,9 @@ export class Client extends EventTarget {
     }
     try {
       link.connection.ping();
-      this.#flush();
+      // A ping counts as unanswered only once the browser took it, as one
+      // that waits behind a large paste cannot reach the machine sooner.
+      this.#flush(link.live.answers ? link.live.ping() : undefined);
     } catch {}
     // The round trip, as QUIC measures it.
     link.transport
@@ -948,7 +1001,7 @@ export class Client extends EventTarget {
       return;
     }
     journal.note(
-      `connection lost: ${reason}; heard ${ago(link.heard)}, held ${link.since ? ((performance.now() - link.since) / 1000).toFixed(0) : 0} s, ${this.#desk?.summary() ?? ""}`,
+      `connection lost: ${reason}; heard ${ago(link.live.heard)}, ${link.live.answers ? `answered ${ago(link.live.answered)}, ` : ""}${this.#sending(link)}, held ${link.since ? ((performance.now() - link.since) / 1000).toFixed(0) : 0} s, ${this.#desk?.summary() ?? ""}`,
     );
     const was = this.state;
     // One that lets go of every try may have forgotten this browser.

@@ -11,7 +11,7 @@ use crate::{
     Tileception,
     media::{Adjust, Level, SliderId},
     shapes::Shape,
-    ui::{Align, Button, Look, Painter, Style, glyph},
+    ui::{Align, Button, IconState, Look, Painter, Style, glyph},
 };
 
 /// Height of one slider row.
@@ -329,13 +329,10 @@ impl Tileception {
         }) else {
             return controls.rect.contains(point);
         };
-        // A wheel notch is a step; on a touchpad, every 24 pixels are.
-        self.media.scrolled += if discrete { amount.signum() * 24.0 } else { amount };
-        let steps = (self.media.scrolled / 24.0).trunc();
+        let steps = f64::from(wheel_steps(&mut self.media.scrolled, amount, discrete));
         if steps == 0.0 {
             return true;
         }
-        self.media.scrolled -= steps * 24.0;
         let count = steps.abs() as u32;
         let adjust = if steps < 0.0 { Adjust::Up(None) } else { Adjust::Down(None) };
         for _ in 0..count {
@@ -445,11 +442,14 @@ impl Tileception {
                     .apps
                     .iter()
                     .find(|stream| stream.index == index)
-                    .and_then(|stream| self.stream_icon(stream, 20)),
-                _ => None,
+                    .map_or(IconState::Missing, |stream| self.stream_icon(stream, 20)),
+                _ => IconState::Missing,
             };
             match app_icon {
-                Some(image) if !hover => painter.image(&image, (slider.button.x + 6.0, slider.button.y + 6.0)),
+                IconState::Ready(image) if !hover => {
+                    painter.image(&image, (slider.button.x + 6.0, slider.button.y + 6.0));
+                }
+                IconState::Loading if !hover => {}
                 _ => painter.glyph(icon, slider.button, 16, if slider.muted { theme.muted } else { theme.text }),
             }
             if let Some((rect, name)) = label {
@@ -558,14 +558,15 @@ impl Tileception {
         let icon = player
             .desktop_entry
             .as_deref()
-            .and_then(|entry| self.launcher.app_icon(entry, icon_size))
+            .map_or(IconState::Missing, |entry| self.launcher.app_icon(entry, icon_size))
             .or_else(|| self.launcher.app_icon(&player.identity.to_lowercase(), icon_size));
         match icon {
-            Some(icon) => {
+            IconState::Ready(icon) => {
                 let icon_x = rect.x + (rect.w - icon_size as f64) / 2.0;
                 painter.image(&icon, (icon_x, rect.y + (rect.h - icon_size as f64) / 2.0));
             }
-            None => painter.glyph(glyph::MUSIC, rect, icon_size.min(28), theme.muted),
+            IconState::Loading => {}
+            IconState::Missing => painter.glyph(glyph::MUSIC, rect, icon_size.min(28), theme.muted),
         }
     }
 
@@ -586,11 +587,11 @@ impl Tileception {
         art
     }
 
-    fn stream_icon(&self, stream: &tileception_media::Stream, size: u32) -> Option<MemoryRenderBuffer> {
+    fn stream_icon(&self, stream: &tileception_media::Stream, size: u32) -> IconState {
         [stream.icon.as_deref(), stream.binary.as_deref(), Some(stream.app.to_lowercase().as_str())]
             .into_iter()
             .flatten()
-            .find_map(|name| self.launcher.app_icon(name, size))
+            .fold(IconState::Missing, |icon, name| icon.or_else(|| self.launcher.app_icon(name, size)))
     }
 
     /// The controls as laid out in the open panel.
@@ -653,13 +654,27 @@ pub fn media_card_layout(left: f64, top: f64, width: f64) -> MediaCard {
     }
 }
 
+/// Returns whole scroll steps for panel sliders and plugin level bars. Each wheel notch or 24
+/// touchpad pixels counts as one step. Down is positive. Stores the remainder in `scrolled`.
+pub fn wheel_steps(scrolled: &mut f64, amount: f64, discrete: bool) -> i32 {
+    *scrolled += if discrete { amount.signum() * 24.0 } else { amount };
+    let steps = (*scrolled / 24.0).trunc();
+    *scrolled -= steps * 24.0;
+    steps as i32
+}
+
 /// The speaker icon for a level.
 pub fn volume_glyph(value: u32, muted: bool) -> &'static str {
+    glyph::named(volume_icon(value, muted)).unwrap_or(glyph::VOLUME_HIGH)
+}
+
+/// Returns the `glyph:` name for [`volume_glyph`] in the on-screen display format.
+pub fn volume_icon(value: u32, muted: bool) -> &'static str {
     match value {
-        _ if muted => glyph::VOLUME_OFF,
-        0 => glyph::VOLUME_NONE,
-        1..=50 => glyph::VOLUME_LOW,
-        _ => glyph::VOLUME_HIGH,
+        _ if muted => "glyph:volume_off",
+        0 => "glyph:volume_none",
+        1..=50 => "glyph:volume_low",
+        _ => "glyph:volume_high",
     }
 }
 

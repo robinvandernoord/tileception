@@ -251,6 +251,7 @@ impl Tileception {
     }
 
     pub(super) fn open_settings_page_section(&mut self) {
+        self.settings_plugin_arrive();
         if self.settings.page == Some(5) {
             self.settings_home_arrive();
         }

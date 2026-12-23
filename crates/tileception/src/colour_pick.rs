@@ -258,8 +258,8 @@ fn opaque([red, green, blue]: [u8; 3]) -> Colour {
 /// A small square of the colour, as the notification's picture.
 fn swatch(rgb: [u8; 3]) -> Image {
     let side = 32;
-    let data = std::iter::repeat_n([rgb[0], rgb[1], rgb[2], 255], side * side).flatten().collect();
-    Image::Rgba { width: side as u32, height: side as u32, data }
+    let data: Vec<u8> = std::iter::repeat_n([rgb[0], rgb[1], rgb[2], 255], side * side).flatten().collect();
+    Image::Rgba { width: side as u32, height: side as u32, data: data.into() }
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 //! The `bluetooth` plugin: paired devices through BlueZ in the panel block,
-//! `bt` in the launcher and `tileception msg bluetooth`.
+//! `bt` in the launcher and `tileception msg plugin bluetooth <tool>`.
 //!
 //! It also reconnects devices that were connected before the computer slept
 //! or the adapter was switched off, and says why when that fails. BlueZ
@@ -591,7 +591,7 @@ impl BluetoothPlugin {
         json!({ "rows": rows })
     }
 
-    /// `tileception msg bluetooth ...`.
+    /// Runs a one-line Bluetooth command such as `connect Headphones` through the `command` tool.
     fn command(&self, text: &str) -> Result<String, String> {
         let text = text.trim();
         let (verb, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
@@ -672,7 +672,13 @@ impl Plugin for BluetoothPlugin {
             answer,
             tool("forget", "Unpair a device", &["device"]),
             tool("reconnect", "Reconnect devices that were connected before sleep or the adapter going off", &[]),
-            tool("command", "Run a `tileception msg bluetooth` command, such as `status`", &["text"]),
+            tool("status", "List Bluetooth adapters and paired devices, including status and errors", &[]),
+            tool(
+                "command",
+                "Run a command in words: status, on, off, reconnect, connect <device>, disconnect <device>, search, \
+                 stop, pair <device>, confirm, reject or forget <device>",
+                &["text"],
+            ),
         ])
     }
 
@@ -696,6 +702,7 @@ impl Plugin for BluetoothPlugin {
             "forget" => self.forget(&text("device")),
             "reconnect" => self.reconnect_now().map(|names| json!({ "reconnecting": names })),
             "command" => self.command(&text("text")).map(|text| json!({ "text": text })),
+            "status" => Ok(json!({ "text": self.status() })),
             _ => Err(format!("Unknown tool {name}")),
         }
     }
@@ -2369,8 +2376,7 @@ mod tests {
         let (sender, _changes) = mpsc::channel();
         let client = bus.connect();
         plugin.run(client.clone(), Some(client), false, Notifier { sender });
-        let status =
-            |plugin: &mut BluetoothPlugin| plugin.call("command", &json!({ "text": "" })).unwrap()["text"].to_string();
+        let status = |plugin: &mut BluetoothPlugin| plugin.call("status", &json!({})).unwrap()["text"].to_string();
         wait_for("both connected", || {
             let text = status(&mut plugin);
             text.contains("Headphones [00:11:22:33:44:55] connected")

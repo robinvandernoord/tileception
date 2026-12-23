@@ -169,10 +169,13 @@ impl AppIndex {
     pub fn refresh(&mut self) {
         self.apps.clear();
         self.normalized.clear();
+        // Taken before the files are read, so a change made meanwhile is seen
+        // by `changed_since_scan`.
+        let mut snapshot = BTreeMap::new();
         let mut seen = HashSet::new();
         for dir in &self.dirs {
             let mut files = Vec::new();
-            walk(dir, &mut files, &mut BTreeMap::new());
+            walk(dir, &mut files, &mut snapshot);
             files.sort();
             for file in files {
                 let Some(relative) = file.strip_prefix(dir).ok() else {
@@ -206,7 +209,7 @@ impl AppIndex {
                 self.apps.insert(id, app);
             }
         }
-        self.snapshot = snapshot(&self.dirs);
+        self.snapshot = snapshot;
     }
 
     pub fn changed_since_scan(&self) -> bool {

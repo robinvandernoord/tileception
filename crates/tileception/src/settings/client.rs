@@ -204,11 +204,7 @@ impl Client {
             return false;
         }
         let dirty = self.dirty.replace(false);
-        if dirty
-            || self.last_draw.get().is_none_or(|(time, previous_scale)| {
-                previous_scale != scale || time.elapsed() >= Duration::from_secs(1)
-            })
-        {
+        if dirty || self.last_draw.get().is_none_or(|(_, previous_scale)| previous_scale != scale) {
             self.last_draw.set(Some((Instant::now(), scale)));
             self.last_size.set(Some(size));
             return true;

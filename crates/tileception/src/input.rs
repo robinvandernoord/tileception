@@ -1522,6 +1522,12 @@ impl Tileception {
                 return;
             }
             if amount != 0.0 {
+                let layout = self.panel_controls().plugins;
+                if self.panel_level_scroll(&layout, point, amount, discrete) {
+                    return;
+                }
+            }
+            if amount != 0.0 {
                 self.notification_scroll(if amount > 0.0 { 1 } else { -1 });
             }
             return;

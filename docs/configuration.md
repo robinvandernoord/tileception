@@ -446,9 +446,9 @@ commands under `[binds]`.
 ### Plugins
 
 Plugins are executables that speak MCP over stdio. They add launcher sources,
-cards under the launcher, panel blocks, bar chips, dashboard items and readings
-on the lock screen. The smart home, Bluetooth, `z` folders and timers are
-bundled plugins. Each plugin has a `[plugins.<id>]` table:
+cards under the launcher, panel blocks, bar chips, dashboard items, readings
+on the lock screen and pages in Settings. The smart home, Bluetooth,
+`z` folders and timers are bundled plugins. Each plugin has a `[plugins.<id>]` table:
 
 ```toml
 [plugins.bluetooth]
@@ -473,6 +473,12 @@ Type `plugins add owner/repo` in the launcher to install a plugin from GitHub.
 [Plugins](plugins.md) covers installing, manifests, every `[plugins.<id>]`
 field and writing your own. Only install plugins you trust, as with autostart
 commands.
+
+Plugin pages appear after Tileception's pages in the Settings sidebar.
+Click **Apply changes** to send your edits to the plugin. The plugin stores
+them outside `config.toml`. Click **Discard** to drop unapplied edits to
+plugin pages and Tileception's settings. Other buttons on a plugin's page,
+such as Test, run their actions immediately.
 
 ### System tray
 
@@ -511,8 +517,9 @@ evening = "18:00"
 
 `sounds` selects Vibes (`"vibes"`, the default), Knock (`"knock"`) or
 Breath (`"breath"`). Each family has a sound for low, normal and critical
-urgency, plus a looping alarm for Timers. `volume` runs from 0 to 100 percent.
-Set `alarms_in_silent = true` to let Timers alarms ring in Silent mode.
+urgency, plus a looping [alarm](plugins.md#alarms) sound. Timers uses the
+alarm sound. Set `volume` from 0 to 100 percent.
+Set `alarms_in_silent = true` to let alarms ring in Silent mode.
 `morning` and `evening` set the times used by the panel's morning and evening
 presets.
 
@@ -772,6 +779,21 @@ Shake the mouse to make the pointer grow. Off by default.
 ```toml
 [pointer]
 shake_to_find = true
+```
+
+Move the mouse quickly back and forth to grow the pointer. It keeps growing
+while you shake and bursts if it outgrows the screen. Set `shake_max_size`
+to a multiple of the pointer's normal size to cap its growth. The default
+of `0` leaves it uncapped.
+
+Moving the mouse in circles leaves the pointer at its normal size by
+default. Set `circle_max_size` above `1` to let circles enlarge it too.
+
+```toml
+[pointer]
+shake_to_find = true
+shake_max_size = 5
+circle_max_size = 2
 ```
 
 ## Power and battery

@@ -5,9 +5,8 @@
 //! Timers are kept in the state folder, so they survive the plugin starting
 //! again, and ring late when they ended meanwhile.
 //!
-//! The launcher itself reads plain sentences such as "set a timer for 10
-//! minutes" ([`understood`]) and offers a row that calls this plugin, since
-//! plugins only get what follows their prefix.
+//! Handles unprefixed requests such as "set a timer for 10 minutes" ([`understood`]) through the
+//! shared `launcher_answer` interface and returns a row that starts the timer.
 
 use std::{
     path::PathBuf,
@@ -490,7 +489,7 @@ fn lowered(text: &str) -> String {
 /// "10 minute timer", "set an alarm at 7", "remind me at 3 to call the
 /// dentist", "remind me to stretch in 20 minutes", "wake me up at 6:30".
 /// None for anything else, so searching apps is never in the way.
-pub(crate) fn understood(text: &str, now: i64) -> Option<crate::plugins::Row> {
+fn understood(text: &str, now: i64) -> Option<Value> {
     let words: Vec<&str> = text.split_whitespace().collect();
     let lower: Vec<String> = words.iter().map(|word| word.to_lowercase()).collect();
     let word_is = |index: usize, among: &[&str]| lower.get(index).is_some_and(|word| among.contains(&word.as_str()));
@@ -524,7 +523,7 @@ pub(crate) fn understood(text: &str, now: i64) -> Option<crate::plugins::Row> {
             }
             let label = words[noun + 1..].join(" ");
             let label = label.strip_prefix("for ").unwrap_or(&label);
-            return serde_json::from_value(start_row(Ask::Length(seconds), label, Said::Timer, now)).ok();
+            return Some(start_row(Ask::Length(seconds), label, Said::Timer, now));
         }
     };
     let mut rest = rest.to_vec();
@@ -533,7 +532,7 @@ pub(crate) fn understood(text: &str, now: i64) -> Option<crate::plugins::Row> {
     }
     let (ask, label) = parse(&rest.join(" "))?;
     let label = if wake && label.is_empty() { "Wake up".to_string() } else { label };
-    serde_json::from_value(start_row(ask, &label, said, now)).ok()
+    Some(start_row(ask, &label, said, now))
 }
 
 /// The duration at the start of the words, and how many words it takes.
@@ -750,6 +749,7 @@ impl Plugin for TimersPlugin {
         json!([
             tool("launcher_info", "Launcher metadata", &[]),
             tool("launcher_search", "A timer to start, and the timers there are", &["prefix", "query"]),
+            tool("launcher_answer", "Suggest a timer for a request such as 'set a timer for 10 minutes'", &["query"]),
             { "name": "start", "description": "Start a timer for a length of time, or an alarm at a time of day",
               "inputSchema": schema(json!({
                   "duration": { "type": "string", "description": "How long, such as 10m, 1h30m, 90s or 2:30" },
@@ -776,9 +776,14 @@ impl Plugin for TimersPlugin {
                     "description": "Countdown timers, alarms, and reminders",
                     "icon": "glyph:clock",
                     "prefixes": ["timer"],
+                    "answers": true,
                 }));
             }
             "launcher_search" => return Ok(timers.rows(arguments["query"].as_str().unwrap_or_default(), now)),
+            "launcher_answer" => {
+                let row = understood(arguments["query"].as_str().unwrap_or_default(), now);
+                return Ok(json!({ "rows": row.into_iter().collect::<Vec<_>>() }));
+            }
             "list" => return Ok(json!({ "text": timers.listed(now) })),
             "start" => {
                 let asked = match (arguments["duration"].as_str(), arguments["at"].as_str()) {
@@ -918,7 +923,7 @@ mod tests {
     #[test]
     fn understands_plain_sentences() {
         let start = |text: &str| {
-            let row = understood(text, 1000)?;
+            let row: crate::plugins::Row = serde_json::from_value(understood(text, 1000)?).ok()?;
             let crate::plugins::ActionKind::Tool { name, arguments } = row.actions[0].kind.clone() else { return None };
             assert_eq!(name, "start");
             Some((row.title, arguments))
@@ -954,6 +959,18 @@ mod tests {
         {
             assert!(understood(other, 1000).is_none(), "{other:?}");
         }
+    }
+
+    #[test]
+    fn answers_sentences_without_its_prefix() {
+        let mut plugin = TimersPlugin::new(&["--no-save".into()]);
+        assert_eq!(plugin.call("launcher_info", &json!({})).unwrap()["answers"], true);
+        let answered = plugin.call("launcher_answer", &json!({ "query": "set a timer for 10 minutes" })).unwrap();
+        let rows = crate::plugins::parse_rows(answered).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Set a timer for 10 minutes");
+        let nothing = plugin.call("launcher_answer", &json!({ "query": "firefox" })).unwrap();
+        assert!(crate::plugins::parse_rows(nothing).unwrap().is_empty());
     }
 
     #[test]

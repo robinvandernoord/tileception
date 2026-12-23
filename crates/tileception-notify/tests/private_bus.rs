@@ -307,6 +307,36 @@ fn image_value(raw: (i32, i32, i32, bool, i32, i32, Vec<u8>)) -> OwnedValue {
 }
 
 #[test]
+fn large_image_data_is_scaled_down() {
+    let bus = Bus::new();
+    let (service, events) = bus.start(persistent());
+    // Unoptimized builds take seconds to pass millions of bytes over D-Bus.
+    let connection =
+        Builder::address(bus.address.as_str()).unwrap().method_timeout(Duration::from_secs(60)).build().unwrap();
+    let proxy = proxy(&connection);
+    for (size, expected) in [
+        // Limited by width, by height, and a strip that must keep a row.
+        ((2000, 1000), (696, 348)),
+        ((400, 2000), (76, 380)),
+        ((5000, 1), (696, 1)),
+        // The largest size that is kept as it is.
+        ((696, 380), (696, 380)),
+    ] {
+        let (width, height): (i32, i32) = size;
+        let pixels = [10, 20, 30, 255].repeat((width * height) as usize);
+        let hints = HashMap::from([("image-data", image_value((width, height, width * 4, true, 8, 4, pixels)))]);
+        notify(&proxy, 0, "large image", &[], hints, 0);
+        let (width, height) = expected;
+        let data = [10, 20, 30, 255].repeat((width * height) as usize);
+        assert!(
+            shown(&events).image == Some(Image::Rgba { width, height, data: data.into() }),
+            "{size:?} should become {expected:?}"
+        );
+    }
+    assert_eq!(service.history().len(), 4);
+}
+
+#[test]
 fn image_data_aliases_stride_validation_and_hints() {
     let bus = Bus::new();
     let (_service, events) = bus.start(persistent());
@@ -325,7 +355,10 @@ fn image_data_aliases_stride_validation_and_hints() {
         ]);
         notify(&proxy, 0, "image", &[], hints, 0);
         let item = shown(&events);
-        assert_eq!(item.image, Some(Image::Rgba { width: 1, height: 2, data: vec![1, 2, 3, 255, 4, 5, 6, 255] }));
+        assert_eq!(
+            item.image,
+            Some(Image::Rgba { width: 1, height: 2, data: vec![1, 2, 3, 255, 4, 5, 6, 255].into() })
+        );
         assert_eq!(item.urgency, Urgency::Low);
         assert_eq!(item.desktop_entry.as_deref(), Some("org.test.App"));
         assert_eq!(item.category.as_deref(), Some("email.arrived"));
@@ -341,7 +374,7 @@ fn image_data_aliases_stride_validation_and_hints() {
         HashMap::from([("image-data", image_value((1, 1, 4, true, 8, 4, vec![1, 2, 3, 4])))]),
         0,
     );
-    assert_eq!(shown(&events).image, Some(Image::Rgba { width: 1, height: 1, data: vec![1, 2, 3, 4] }));
+    assert_eq!(shown(&events).image, Some(Image::Rgba { width: 1, height: 1, data: vec![1, 2, 3, 4].into() }));
     for invalid in [
         (1, 1, 2, false, 8, 3, vec![0; 3]),
         (-1, 1, 4, true, 8, 4, vec![0; 4]),

@@ -1,18 +1,47 @@
-//! Shake to find the pointer: moving the mouse quickly back and forth makes
-//! the arrow grow, and it shrinks back once the shaking stops. There is no
-//! upper limit; an arrow that outgrows the screen bursts into a shower of
-//! small arrows.
+//! Move the mouse quickly back and forth to enlarge the pointer. The arrow shrinks when shaking
+//! stops. Without a `shake_max_size` limit, the arrow bursts into small arrows if it outgrows the
+//! screen. Circular motion grows the pointer only if `circle_max_size` allows it.
 
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 /// The `[pointer]` section of the config.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PointerConfig {
     /// Shake the mouse to make the pointer grow.
     pub shake_to_find: bool,
+    /// Maximum pointer size while shaking, as a multiple of normal size. Use 0 for no limit.
+    pub shake_max_size: f64,
+    /// Maximum pointer size while circling, as a multiple of normal size. Use 1 to disable growth
+    /// from circles.
+    pub circle_max_size: f64,
+}
+
+impl Default for PointerConfig {
+    fn default() -> Self {
+        Self { shake_to_find: false, shake_max_size: 0.0, circle_max_size: 1.0 }
+    }
+}
+
+impl PointerConfig {
+    /// Pointer size limits for shaking and circling.
+    pub fn limits(&self) -> Limits {
+        Limits {
+            shake: if self.shake_max_size > 0.0 { self.shake_max_size.max(1.0) } else { f64::INFINITY },
+            circle: self.circle_max_size.max(1.0),
+        }
+    }
+}
+
+/// Maximum pointer size as a multiple of normal size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    /// Shake limit. Infinity means no limit.
+    pub shake: f64,
+    /// Circle limit. A value of 1 disables growth.
+    pub circle: f64,
 }
 
 /// A stroke shorter than this, in logical pixels, does not count towards a shake.
@@ -21,6 +50,13 @@ const MIN_STROKE: f64 = 24.0;
 const WINDOW: Duration = Duration::from_millis(800);
 /// Turns within `WINDOW` before the pointer grows.
 const TURNS: usize = 3;
+/// Minimum ratio of displacement to stroke length before reversing counts as a shake. A circle
+/// turns back after two thirds of a revolution, when displacement is less than half the arc length.
+const STRAIGHT: f64 = 0.7;
+/// Minimum ratio of stroke length to displacement that counts as a completed circle. A stroke
+/// starting on the circle turns back before reaching this ratio. One starting at the centre never
+/// turns back.
+const CURLED: f64 = 3.0;
 /// Slowest stroke that counts, in logical pixels per millisecond.
 const MIN_SPEED: f64 = 0.6;
 /// Enlargement per logical pixel moved while shaking.
@@ -51,6 +87,8 @@ pub struct Shake {
     stroke: Option<Stroke>,
     /// When the recent changes of direction happened.
     turns: Vec<Instant>,
+    /// Times of recent curved strokes that completed a loop.
+    rounds: Vec<Instant>,
     /// The enlargement when it last grew, and when that was.
     grown: Option<(f64, Instant)>,
     /// Where and when the arrow burst.
@@ -69,21 +107,27 @@ pub struct Piece {
 
 impl Shake {
     /// Takes the pointer moving by `(across, down)`.
-    pub fn motion(&mut self, across: f64, down: f64, now: Instant) {
+    pub fn motion(&mut self, across: f64, down: f64, now: Instant, limits: Limits) {
         let length = across.hypot(down);
         if length == 0.0 {
             return;
         }
         let stroke = self.stroke.get_or_insert(Stroke { across: 0.0, down: 0.0, length: 0.0, started: now });
         let along = stroke.across.hypot(stroke.down);
-        // Back against the stroke so far: a turn, when the stroke was long and fast.
+        // For a long, fast stroke, detect a reversal after straight motion or a completed loop
+        // after curved motion.
         let reversed = along > 0.0 && (across * stroke.across + down * stroke.down) / (length * along) < -0.5;
-        if reversed {
+        // Count a loop around the starting point even if the pointer never reverses toward it.
+        let curled = stroke.length >= MIN_STROKE && along * CURLED < stroke.length;
+        if reversed || curled {
             let millis = now.duration_since(stroke.started).as_secs_f64() * 1000.0;
-            if stroke.length >= MIN_STROKE && stroke.length / millis.max(1.0) >= MIN_SPEED {
+            if stroke.length < MIN_STROKE || stroke.length / millis.max(1.0) < MIN_SPEED {
+                self.turns.clear();
+                self.rounds.clear();
+            } else if along / stroke.length >= STRAIGHT {
                 self.turns.push(now);
             } else {
-                self.turns.clear();
+                self.rounds.push(now);
             }
             *stroke = Stroke { across: 0.0, down: 0.0, length: 0.0, started: now };
         }
@@ -91,9 +135,19 @@ impl Shake {
         stroke.down += down;
         stroke.length += length;
         self.turns.retain(|turn| now.duration_since(*turn) < WINDOW);
-        if self.turns.len() >= TURNS {
-            let scale = self.scale(now) + length * GROWTH;
-            self.grown = Some((scale, now));
+        self.rounds.retain(|round| now.duration_since(*round) < WINDOW);
+        let limit = if self.turns.len() >= TURNS {
+            limits.shake
+        } else if self.rounds.len() >= TURNS {
+            limits.circle
+        } else {
+            return;
+        };
+        // Let the pointer shrink naturally if a previous shake left it larger than the circle
+        // limit.
+        let scale = self.scale(now);
+        if limit > 1.0 && scale <= limit {
+            self.grown = Some(((scale + length * GROWTH).min(limit), now));
         }
     }
 
@@ -114,6 +168,7 @@ impl Shake {
     pub fn burst(&mut self, left: f64, top: f64, now: Instant) {
         self.grown = None;
         self.turns.clear();
+        self.rounds.clear();
         self.burst = Some((left, top, now));
     }
 
@@ -152,7 +207,8 @@ impl crate::state::Tileception {
             return;
         }
         let now = Instant::now();
-        self.shake.motion(pos.x - self.pointer.x, pos.y - self.pointer.y, now);
+        let limits = self.config.file.pointer.limits();
+        self.shake.motion(pos.x - self.pointer.x, pos.y - self.pointer.y, now, limits);
         if self.shake.active(now) {
             self.schedule_render();
         }
@@ -246,16 +302,53 @@ fn scatter(index: usize) -> f64 {
 mod tests {
     use super::*;
 
+    const NO_LIMIT: Limits = Limits { shake: f64::INFINITY, circle: 1.0 };
+
     /// Moves the pointer back and forth `strokes` times, `step` pixels per
     /// event and `per_stroke` events per stroke, one event every 8 ms.
     fn shake(shake: &mut Shake, start: Instant, strokes: usize, per_stroke: usize, step: f64) -> Instant {
+        shake_within(shake, start, strokes, per_stroke, step, NO_LIMIT)
+    }
+
+    fn shake_within(
+        shake: &mut Shake,
+        start: Instant,
+        strokes: usize,
+        per_stroke: usize,
+        step: f64,
+        limits: Limits,
+    ) -> Instant {
         let mut now = start;
         for stroke in 0..strokes {
             let sign = if stroke % 2 == 0 { 1.0 } else { -1.0 };
             for _ in 0..per_stroke {
                 now += Duration::from_millis(8);
-                shake.motion(sign * step, 0.0, now);
+                shake.motion(sign * step, 0.0, now, limits);
             }
+        }
+        now
+    }
+
+    /// Moves the pointer `rounds` times round an ellipse `radius` pixels
+    /// wide and `flat` times that high, each round taking `per_round` events
+    /// 8 ms apart.
+    fn circle(
+        shake: &mut Shake,
+        start: Instant,
+        rounds: usize,
+        per_round: usize,
+        (radius, flat): (f64, f64),
+        limits: Limits,
+    ) -> Instant {
+        let point = |event: usize| {
+            let angle = event as f64 / per_round as f64 * std::f64::consts::TAU;
+            (radius * angle.cos(), radius * flat * angle.sin())
+        };
+        let mut now = start;
+        for event in 1..=rounds * per_round {
+            now += Duration::from_millis(8);
+            let (before, after) = (point(event - 1), point(event));
+            shake.motion(after.0 - before.0, after.1 - before.1, now, limits);
         }
         now
     }
@@ -307,5 +400,80 @@ mod tests {
         assert!(pieces.iter().any(|piece| piece.left < 100.0) && pieces.iter().any(|piece| piece.left > 100.0));
         assert!(tracker.active(now + BURST / 2));
         assert!(tracker.pieces(24.0, now + BURST).is_empty());
+    }
+
+    #[test]
+    fn moving_in_circles_is_not_a_shake() {
+        // Small and large, quick and slower, both ways round, and ovals up to
+        // 0.6 times as high as wide (from half as high, it is a shake).
+        for (radius, per_round) in [(30.0, 20), (80.0, 30), (200.0, 60), (400.0, 90)] {
+            for flat in [1.0, -1.0, 0.8, 0.6] {
+                let mut tracker = Shake::default();
+                let now = circle(&mut tracker, Instant::now(), 12, per_round, (radius, flat), NO_LIMIT);
+                assert_eq!(tracker.scale(now), 1.0, "radius {radius}, {per_round} events a round, {flat} high");
+            }
+        }
+    }
+
+    #[test]
+    fn circling_round_where_the_motion_started_counts_as_circles() {
+        let limits = Limits { shake: 5.0, circle: 2.0 };
+        for limits in [NO_LIMIT, limits] {
+            let mut tracker = Shake::default();
+            let start = Instant::now();
+            // Start at the centre, move to the edge, then follow the circle.
+            tracker.motion(80.0, 0.0, start, limits);
+            let now = circle(&mut tracker, start, 12, 30, (80.0, 1.0), limits);
+            assert_eq!(tracker.scale(now), limits.circle);
+        }
+    }
+
+    #[test]
+    fn a_shake_along_a_narrow_loop_still_counts() {
+        let mut tracker = Shake::default();
+        let now = circle(&mut tracker, Instant::now(), 8, 24, (80.0, 0.2), NO_LIMIT);
+        assert!(tracker.scale(now) > 1.5, "grew to {}", tracker.scale(now));
+    }
+
+    #[test]
+    fn circles_grow_the_pointer_up_to_their_own_limit() {
+        let limits = Limits { shake: 5.0, circle: 2.0 };
+        let mut tracker = Shake::default();
+        let now = circle(&mut tracker, Instant::now(), 3, 30, (80.0, 1.0), limits);
+        let grown = tracker.scale(now);
+        assert!(grown > 1.2 && grown <= 2.0, "grew to {grown}");
+        let now = circle(&mut tracker, now, 30, 30, (80.0, 1.0), limits);
+        assert_eq!(tracker.scale(now), 2.0);
+    }
+
+    #[test]
+    fn shaking_stops_growing_at_its_limit() {
+        let limits = Limits { shake: 5.0, circle: 1.0 };
+        let mut tracker = Shake::default();
+        let now = shake_within(&mut tracker, Instant::now(), 80, 10, 10.0, limits);
+        assert_eq!(tracker.scale(now), 5.0);
+        // Hold the size while shaking, then shrink when shaking stops.
+        let now = shake_within(&mut tracker, now, 40, 10, 10.0, limits);
+        assert_eq!(tracker.scale(now), 5.0);
+        assert!(tracker.scale(now + Duration::from_secs(3)) < 1.01);
+    }
+
+    #[test]
+    fn circling_after_a_shake_lets_the_pointer_shrink_to_the_circle_limit() {
+        let limits = Limits { shake: 5.0, circle: 2.0 };
+        let mut tracker = Shake::default();
+        let now = shake_within(&mut tracker, Instant::now(), 80, 10, 10.0, limits);
+        let now = circle(&mut tracker, now, 20, 30, (80.0, 1.0), limits);
+        assert_eq!(tracker.scale(now), 2.0);
+    }
+
+    #[test]
+    fn config_sizes_become_limits() {
+        assert_eq!(PointerConfig::default().limits(), NO_LIMIT);
+        let config = PointerConfig { shake_to_find: true, shake_max_size: 5.0, circle_max_size: 2.0 };
+        assert_eq!(config.limits(), Limits { shake: 5.0, circle: 2.0 });
+        // Limits below normal size never shrink the pointer.
+        let config = PointerConfig { shake_to_find: true, shake_max_size: 0.5, circle_max_size: 0.0 };
+        assert_eq!(config.limits(), Limits { shake: 1.0, circle: 1.0 });
     }
 }

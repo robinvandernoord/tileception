@@ -7,6 +7,7 @@
 
 pub mod install;
 pub mod local;
+mod pipe;
 pub mod registry;
 mod session;
 
