@@ -124,14 +124,33 @@ struct Gpu {
     renderer: Option<GlesRenderer>,
 }
 
-struct Lit {
+/// What queueing a frame needs of a screen's DRM output. Tests stand in for
+/// it, as only a real one can have its page flip rejected.
+trait Scanout {
+    /// Queues the frame drawn last.
+    fn queue(&mut self, done: FrameDone) -> Result<(), String>;
+    /// Forgets what the buffers hold, so the next frame draws all of it.
+    fn reset_buffer_ages(&mut self);
+}
+
+impl Scanout for Surface {
+    fn queue(&mut self, done: FrameDone) -> Result<(), String> {
+        self.queue_frame(done).map_err(|error| error.to_string())
+    }
+
+    fn reset_buffer_ages(&mut self) {
+        self.with_compositor(|compositor| compositor.reset_buffer_ages());
+    }
+}
+
+struct Lit<S = Surface> {
     connector: connector::Handle,
     modes: Vec<smithay::reexports::drm::control::Mode>,
     mode: WlMode,
     enabled: bool,
     crtc: crtc::Handle,
     output: Output,
-    drm_output: Surface,
+    drm_output: S,
     frame_pending: bool,
     /// Vblank pacing timer waiting until just before this output's next refresh.
     render_timer: Option<RegistrationToken>,
@@ -233,7 +252,7 @@ fn refreshed_since(latest: Option<(u32, Duration)>, after: u32) -> Option<(u32, 
     latest.filter(|(sequence, _)| sequence.wrapping_sub(after) as i32 > 0)
 }
 
-impl Lit {
+impl<S: Scanout> Lit<S> {
     /// Counts a frame that could not be drawn or queued, for a retry. Only
     /// the first failure in a row is a warning, so a screen that keeps
     /// failing does not fill the log.
@@ -243,7 +262,7 @@ impl Lit {
     /// empty and the old picture stay. Without the buffers' ages the next
     /// pass draws the whole screen; unlike a scanout reset, nothing blanks.
     fn failed(&mut self, now: Instant, error: &str) {
-        self.drm_output.with_compositor(|compositor| compositor.reset_buffer_ages());
+        self.drm_output.reset_buffer_ages();
         let name = self.output.name();
         if self.retry.failed(now) {
             tracing::warn!("{name}: {error}; trying again");
@@ -252,18 +271,48 @@ impl Lit {
         }
     }
 
-    /// Counts a frame that was queued: a screen that failed draws again.
-    fn drew(&mut self) {
+    /// Queues the frame just drawn, for a desktop and a mirroring screen
+    /// alike. Returns whether it was queued; a rejected one is counted for
+    /// a retry, as `now`, and nothing waits for its flip any more.
+    fn queue(&mut self, done: FrameDone, locked: bool, now: Instant) -> bool {
+        if let Err(error) = self.drm_output.queue(done) {
+            self.failed(now, &format!("queue frame: {error}"));
+            self.flipped(None);
+            return false;
+        }
+        self.frame_pending = true;
+        self.lock_queued = locked;
         if self.retry.succeeded() {
             tracing::info!("{}: drawing again", self.output.name());
         }
+        true
     }
 
-    /// Counts a pass that changed nothing. After a failure the screen then
-    /// already shows the scene, as [`Lit::failed`] dropped what could make
-    /// a pass come out empty wrongly: there is nothing left to try again.
-    fn drew_nothing(&mut self) {
+    /// Counts a pass that changed nothing on screen: what was committed is
+    /// already shown. That holds after a failure too, as [`Lit::failed`]
+    /// dropped what could make a pass come out empty wrongly: there is
+    /// nothing left to try again.
+    fn drew_nothing(&mut self, locked: bool) {
+        self.lock_queued = locked;
+        self.lock_shown = locked;
         self.retry.clear();
+    }
+
+    /// Ends a mirroring screen's pass, given whether what it drew `changed`
+    /// anything or why it could not be drawn. Returns whether a frame was
+    /// queued.
+    fn finish_mirror(&mut self, changed: Result<bool, String>, locked: bool, now: Instant) -> bool {
+        match changed {
+            Ok(true) => self.queue(FrameDone { feedback: None, fifo: Vec::new() }, locked, now),
+            Ok(false) => {
+                self.drew_nothing(locked);
+                false
+            }
+            Err(error) => {
+                self.failed(now, &error);
+                false
+            }
+        }
     }
 
     /// A frame is being queued: frames that changed nothing stop waiting
@@ -329,7 +378,9 @@ impl Lit {
         self.lock_shown = false;
         self.drop_unchanged();
     }
+}
 
+impl Lit {
     /// Drops Smithay's queued and stale scanout state, then the frame this
     /// screen waited for: a page flip from before a suspend may never
     /// complete. The screen may blank for a frame.
@@ -345,9 +396,7 @@ impl Lit {
         });
         self.retire_frame(handle);
     }
-}
 
-impl Lit {
     /// The primary renderer's frame, shown on this secondary-GPU output.
     fn mirrored(
         &mut self,
@@ -1264,32 +1313,17 @@ impl Tileception {
                                     lit.failed(drawn_at, &error);
                                     lit.flipped(None);
                                     release_now.extend(fifo);
+                                } else if lit.queue(done, state.is_locked(), drawn_at) {
+                                    queued = true;
+                                    changed.push(lit.output.name());
+                                    lit.in_flight = state.frame_buffers(&lit.output);
                                 } else {
-                                    match lit.drm_output.queue_frame(done) {
-                                        Ok(()) => {
-                                            queued = true;
-                                            lit.drew();
-                                            changed.push(lit.output.name());
-                                            lit.frame_pending = true;
-                                            lit.lock_queued = state.is_locked();
-                                            lit.in_flight = state.frame_buffers(&lit.output);
-                                        }
-                                        Err(err) => {
-                                            lit.failed(drawn_at, &format!("queue frame: {err}"));
-                                            lit.flipped(None);
-                                            release_now.extend(fifo);
-                                        }
-                                    }
+                                    release_now.extend(fifo);
                                 }
                             }
                             Ok(result) => {
                                 unchanged = true;
-                                lit.drew_nothing();
-                                // Nothing changed on screen: what was committed is
-                                // already shown.
-                                let locked = state.is_locked();
-                                lit.lock_queued = locked;
-                                lit.lock_shown = locked;
+                                lit.drew_nothing(state.is_locked());
                                 let states = if secondary {
                                     lit.mirror.as_ref().map(|mirror| mirror.states())
                                 } else {
@@ -1475,40 +1509,16 @@ impl Tileception {
             }
             None => (scene, primary),
         };
-        let result = match lit.drm_output.render_frame(renderer, &elements, black, FrameFlags::DEFAULT) {
-            Ok(result) if !result.is_empty => result,
-            Ok(_) => {
-                // Nothing changed on screen: what was committed is already shown.
-                let locked = self.is_locked();
-                lit.lock_queued = locked;
-                lit.lock_shown = locked;
-                lit.drew_nothing();
-                return false;
-            }
-            Err(error) => {
-                lit.failed(now, &format!("render: {error:?}"));
-                return false;
-            }
+        let changed = match lit.drm_output.render_frame(renderer, &elements, black, FrameFlags::DEFAULT) {
+            Ok(result) => match &result.primary_element {
+                PrimaryPlaneElement::Swapchain(element) if !result.is_empty && result.needs_sync() => {
+                    element.sync.wait().map(|()| true).map_err(|error| format!("render sync: {error:?}"))
+                }
+                _ => Ok(!result.is_empty),
+            },
+            Err(error) => Err(format!("render: {error:?}")),
         };
-        if let PrimaryPlaneElement::Swapchain(element) = &result.primary_element
-            && result.needs_sync()
-            && let Err(error) = element.sync.wait()
-        {
-            lit.failed(now, &format!("render sync: {error:?}"));
-            return false;
-        }
-        match lit.drm_output.queue_frame(FrameDone { feedback: None, fifo: Vec::new() }) {
-            Ok(()) => {
-                lit.frame_pending = true;
-                lit.lock_queued = self.is_locked();
-                lit.drew();
-                true
-            }
-            Err(error) => {
-                lit.failed(now, &format!("queue frame: {error}"));
-                false
-            }
-        }
+        lit.finish_mirror(changed, self.is_locked(), now)
     }
 
     /// Opens a device for a VT switch, from the keyboard shortcut.
@@ -1567,36 +1577,134 @@ mod tests {
         }
     }
 
-    /// The parts of Smithay's `DrmCompositor` that decide whether a frame
-    /// comes out empty, used in the order it uses them.
+    /// Stands in for a DRM output: the parts of Smithay's `DrmCompositor`
+    /// that decide whether a frame comes out empty, used in the order it
+    /// uses them, with a driver that can reject frames.
     struct Screen {
         swapchain: Swapchain<NoMemory>,
         tracker: OutputDamageTracker,
+        /// Drawn and not queued yet.
+        next: Option<Slot<NoMemoryBuffer>>,
+        /// On the monitor, so its buffer stays held.
+        shown: Option<Slot<NoMemoryBuffer>>,
+        /// The driver rejects page flips.
+        rejects: bool,
+        /// Whether a reset does anything: without it Smithay's mistake shows.
+        resets: bool,
+    }
+
+    impl Scanout for Screen {
+        fn queue(&mut self, _: FrameDone) -> Result<(), String> {
+            let slot = self.next.take().expect("a drawn frame");
+            // Smithay does this before the page flip.
+            self.swapchain.submitted(&slot);
+            if self.rejects {
+                return Err("rejected".into());
+            }
+            self.shown = Some(slot);
+            Ok(())
+        }
+
+        fn reset_buffer_ages(&mut self) {
+            if self.resets {
+                self.swapchain.reset_buffer_ages();
+            }
+        }
     }
 
     type Damage = Option<Vec<Rectangle<i32, Physical>>>;
 
-    impl Screen {
-        fn new() -> Self {
-            let (width, height) = SCREEN;
-            Self {
+    fn lit(resets: bool) -> Lit<Screen> {
+        let (width, height) = SCREEN;
+        let properties = PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: smithay::output::Subpixel::Unknown,
+            make: String::new(),
+            model: String::new(),
+        };
+        let handle = std::num::NonZeroU32::MIN;
+        Lit {
+            connector: handle.into(),
+            modes: Vec::new(),
+            mode: WlMode { size: SCREEN.into(), refresh: 60_000 },
+            enabled: true,
+            crtc: handle.into(),
+            output: Output::new("TEST-1".into(), properties),
+            drm_output: Screen {
                 swapchain: Swapchain::new(NoMemory, width as u32, height as u32, Fourcc::Argb8888, Vec::new()),
                 tracker: OutputDamageTracker::new(SCREEN, 1.0, Transform::Normal),
+                next: None,
+                shown: None,
+                rejects: false,
+                resets,
+            },
+            frame_pending: false,
+            render_timer: None,
+            in_flight: Vec::new(),
+            lock_queued: false,
+            lock_shown: false,
+            mirror: None,
+            unchanged: Vec::new(),
+            flipping: Vec::new(),
+            callbacks: None,
+            retry: Default::default(),
+        }
+    }
+
+    impl Lit<Screen> {
+        /// `render_frame`: returns what was drawn.
+        fn render(&mut self, scene: &[SolidColorRenderElement]) -> Damage {
+            let screen = &mut self.drm_output;
+            // Smithay keeps a frame that was not queued until the next pass.
+            screen.next = None;
+            let slot = screen.swapchain.acquire().unwrap().expect("a free buffer");
+            let (damage, _) = screen.tracker.damage_output(slot.age().into(), scene).expect("an output mode");
+            let damage = damage.cloned();
+            screen.next = Some(slot);
+            damage
+        }
+
+        /// Ends a pass as `render_udev` does for a desktop, and
+        /// `render_mirror` for a mirroring screen.
+        fn finish(&mut self, mirrors: bool, changed: bool, now: Instant) -> bool {
+            if mirrors {
+                self.finish_mirror(Ok(changed), true, now)
+            } else if changed {
+                self.queue(FrameDone { feedback: None, fifo: Vec::new() }, true, now)
+            } else {
+                self.drew_nothing(true);
+                false
             }
         }
 
-        /// `render_frame`: the buffer drawn into, and what was drawn.
-        fn render(&mut self, scene: &[SolidColorRenderElement]) -> (Slot<NoMemoryBuffer>, Damage) {
-            let slot = self.swapchain.acquire().unwrap().expect("a free buffer");
-            let (damage, _) = self.tracker.damage_output(slot.age().into(), scene).expect("an output mode");
-            let damage = damage.cloned();
-            (slot, damage)
+        /// Draws `scene` and ends the pass. Returns what was drawn, and
+        /// whether a frame was queued.
+        fn pass(&mut self, mirrors: bool, scene: &[SolidColorRenderElement], now: Instant) -> (Damage, bool) {
+            let damage = self.render(scene);
+            let queued = self.finish(mirrors, damage.is_some(), now);
+            (damage, queued)
         }
 
-        /// `queue_frame` whose page flip the driver rejects: the buffer
-        /// counts as submitted, then nothing holds it.
-        fn rejected(&mut self, slot: Slot<NoMemoryBuffer>) {
-            self.swapchain.submitted(&slot);
+        /// The page flip completed.
+        fn vblank(&mut self) {
+            self.frame_pending = false;
+            self.lock_shown = self.lock_queued;
+        }
+
+        /// Draws `scene` again, still, after it failed: it is queued whole.
+        /// Without the reset, Smithay finds nothing to draw and the monitor
+        /// keeps what it showed.
+        fn assert_retried(&mut self, mirrors: bool, scene: &[SolidColorRenderElement], now: Instant) {
+            assert!(!self.frame_pending);
+            assert!(self.retry.waiting(now), "a failed frame is tried again");
+            assert!(!self.lock_shown, "what failed does not count as shown");
+            self.drm_output.rejects = false;
+            let resets = self.drm_output.resets;
+            let expected = if resets { whole_screen() } else { None };
+            assert_eq!(self.pass(mirrors, scene, now), (expected, resets), "mirrors: {mirrors}");
+            assert_eq!(self.frame_pending, resets);
+            assert!(self.lock_queued);
+            assert!(!self.retry.waiting(now));
         }
     }
 
@@ -1606,15 +1714,16 @@ mod tests {
     }
 
     /// Scenes before and after a change: a desktop on which a window moves,
-    /// and a mirroring screen's one full picture, drawn anew.
-    fn scenes() -> [[Vec<SolidColorRenderElement>; 2]; 2] {
+    /// and a mirroring screen's one full picture, drawn anew. With each,
+    /// whether it is the mirroring screen's.
+    fn scenes() -> [(bool, [Vec<SolidColorRenderElement>; 2]); 2] {
         let (window, wallpaper, picture) = (Id::new(), Id::new(), Id::new());
         let first = CommitCounter::default();
         let mut second = first;
         second.increment();
         let desktop = |left| vec![rect(&window, left, (400, 300), first), rect(&wallpaper, 0, SCREEN, first)];
         let mirror = |commit| vec![rect(&picture, 0, SCREEN, commit)];
-        [[desktop(0), desktop(500)], [mirror(first), mirror(second)]]
+        [(false, [desktop(0), desktop(500)]), (true, [mirror(first), mirror(second)])]
     }
 
     fn whole_screen() -> Damage {
@@ -1622,66 +1731,56 @@ mod tests {
     }
 
     #[test]
-    fn a_still_scene_is_drawn_again_after_a_rejected_frame() {
-        for [before, after] in scenes() {
-            for reset in [false, true] {
-                let mut screen = Screen::new();
-                // On the monitor, so its buffer stays held.
-                let (shown, _) = screen.render(&before);
-                screen.swapchain.submitted(&shown);
+    fn a_still_scene_is_queued_again_after_a_rejected_frame() {
+        let now = Instant::now();
+        for (mirrors, [before, after]) in scenes() {
+            for resets in [false, true] {
+                let mut lit = lit(resets);
+                assert!(lit.pass(mirrors, &before, now).1);
+                lit.vblank();
+                lit.lock_shown = false;
 
-                let (slot, damage) = screen.render(&after);
-                assert!(damage.is_some());
-                screen.rejected(slot);
-                if reset {
-                    screen.swapchain.reset_buffer_ages();
-                }
-                // Without the reset Smithay finds nothing to draw, though
-                // the monitor still shows the scene before.
-                let expected = if reset { whole_screen() } else { None };
-                assert_eq!(screen.render(&after).1, expected);
-                drop(shown);
+                lit.drm_output.rejects = true;
+                let (damage, queued) = lit.pass(mirrors, &after, now);
+                assert!(damage.is_some() && !queued);
+                lit.assert_retried(mirrors, &after, now);
             }
         }
     }
 
     #[test]
-    fn a_still_scene_is_drawn_again_after_a_rejected_first_frame() {
-        for [scene, _] in scenes() {
-            for reset in [false, true] {
-                let mut screen = Screen::new();
-                let (slot, damage) = screen.render(&scene);
-                assert_eq!(damage, whole_screen());
-                screen.rejected(slot);
-                if reset {
-                    screen.swapchain.reset_buffer_ages();
-                }
-                let expected = if reset { whole_screen() } else { None };
-                assert_eq!(screen.render(&scene).1, expected);
+    fn a_still_scene_is_queued_again_after_a_rejected_first_frame() {
+        let now = Instant::now();
+        for (mirrors, [scene, _]) in scenes() {
+            for resets in [false, true] {
+                let mut lit = lit(resets);
+                lit.drm_output.rejects = true;
+                assert_eq!(lit.pass(mirrors, &scene, now), (whole_screen(), false));
+                lit.assert_retried(mirrors, &scene, now);
             }
         }
     }
 
     #[test]
-    fn a_still_scene_is_drawn_again_after_a_failed_fence_wait() {
-        for [before, after] in scenes() {
-            for reset in [false, true] {
-                let mut screen = Screen::new();
+    fn a_still_scene_is_queued_again_after_a_failed_fence_wait() {
+        let now = Instant::now();
+        for (mirrors, [before, after]) in scenes() {
+            for resets in [false, true] {
+                let mut lit = lit(resets);
+                assert!(lit.pass(mirrors, &before, now).1);
+                lit.vblank();
+                lit.lock_shown = false;
                 // The newest buffer is free again.
-                let (slot, _) = screen.render(&before);
-                screen.swapchain.submitted(&slot);
-                drop(slot);
+                lit.drm_output.shown = None;
 
-                // Drawn but never submitted. Smithay keeps the frame until
-                // the next pass, so its buffer is held during the reset.
-                let (slot, damage) = screen.render(&after);
-                assert!(damage.is_some());
-                if reset {
-                    screen.swapchain.reset_buffer_ages();
+                // Drawn but never queued.
+                assert!(lit.render(&after).is_some());
+                if mirrors {
+                    assert!(!lit.finish_mirror(Err("render sync".into()), true, now));
+                } else {
+                    lit.failed(now, "render sync");
                 }
-                drop(slot);
-                let expected = if reset { whole_screen() } else { None };
-                assert_eq!(screen.render(&after).1, expected);
+                lit.assert_retried(mirrors, &after, now);
             }
         }
     }
