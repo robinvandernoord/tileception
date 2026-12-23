@@ -79,6 +79,9 @@ Development builds use the selected cargo-plane builder and copy the helper
 back; Debian builds compile it inside their distribution build environment.
 `make build`, `make nested` and session installation put it beside the compositor
 as `tileception-clip-persist`. Debian packages install both in `/usr/bin`.
+A `tileception-clip-persist.revision` file beside the development copy records
+its revision; while that matches the pinned one, the helper is not built again.
+Delete either file to force a rebuild.
 
 When updating the revision, update the version and revision in
 `packaging/clipboard-helper-notices.hbs` too. Generate the committed notices
