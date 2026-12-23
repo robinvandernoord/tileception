@@ -129,7 +129,9 @@ type Pixels = (Vec<u8>, u32, u32);
 
 /// Work done on other threads, coming back.
 enum Loaded {
-    Picture(String, Option<Pixels>),
+    /// A picture in an answer: the [`Doctor::conversation`] that asked for it,
+    /// its address and what was loaded.
+    Picture(u64, String, Option<Pixels>),
     /// A pasted picture: as PNG to send, and its thumbnail.
     Attachment(Result<(Vec<u8>, Pixels), String>),
     /// A file the agent asked for, to answer its request in the session
@@ -548,6 +550,9 @@ pub struct Doctor {
     stopping: Option<Instant>,
     /// Pictures in answers, by address.
     pictures: std::collections::HashMap<String, Picture>,
+    /// Counts up on every `/clear`, so that a picture still loading for the
+    /// old conversation is told apart from the same address in the new one.
+    conversation: u64,
     loads: Option<(channel::Sender<Loaded>, RegistrationToken)>,
     /// Kept over sessions, as a stalled read outlives its own.
     read_slots: ReadSlots,
@@ -658,6 +663,7 @@ impl Default for Doctor {
             waiting: None,
             stopping: None,
             pictures: Default::default(),
+            conversation: 0,
             loads: None,
             read_slots: ReadSlots::new(MAX_AGENT_READS),
             copied: None,
@@ -673,6 +679,31 @@ impl Default for Doctor {
             size: (PANEL_W + 160.0, 720.0),
             pointer: (-1.0, -1.0),
         }
+    }
+}
+
+impl Doctor {
+    /// Drops the messages, the pictures in their answers and what was approved
+    /// in them. Pictures pasted for the next message are a draft and stay.
+    fn forget_conversation(&mut self) {
+        self.messages.clear();
+        self.pictures.clear();
+        self.approved.clear();
+        self.conversation += 1;
+    }
+
+    /// Puts a loaded picture in its place. Returns `false`, keeping nothing,
+    /// when `/clear` dropped the conversation that asked for it.
+    fn finish_picture(&mut self, conversation: u64, url: String, pixels: Option<Pixels>) -> bool {
+        if conversation != self.conversation {
+            return false;
+        }
+        let picture = match pixels {
+            Some((rgba, width, height)) => Picture::Ready(Thumb::new(&rgba, (width, height))),
+            None => Picture::Failed,
+        };
+        self.pictures.insert(url, picture);
+        true
     }
 }
 
@@ -2097,12 +2128,10 @@ impl Tileception {
 
     fn doctor_loaded(&mut self, loaded: Loaded) {
         match loaded {
-            Loaded::Picture(url, pixels) => {
-                let picture = match pixels {
-                    Some((rgba, width, height)) => Picture::Ready(Thumb::new(&rgba, (width, height))),
-                    None => Picture::Failed,
-                };
-                self.doctor.pictures.insert(url, picture);
+            Loaded::Picture(conversation, url, pixels) => {
+                if !self.doctor.finish_picture(conversation, url, pixels) {
+                    return;
+                }
             }
             Loaded::Attachment(Ok((png, (rgba, width, height)))) => {
                 if self.doctor.attachments.len() < MAX_ATTACHMENTS {
@@ -2158,12 +2187,13 @@ impl Tileception {
             return;
         }
         let Some(sender) = self.doctor_loads() else { return };
+        let conversation = self.doctor.conversation;
         for url in wanted {
             self.doctor.pictures.insert(url.clone(), Picture::Loading);
             let sender = sender.clone();
             std::thread::spawn(move || {
                 let pixels = load_picture(&url);
-                let _ = sender.send(Loaded::Picture(url, pixels));
+                let _ = sender.send(Loaded::Picture(conversation, url, pixels));
             });
         }
     }
@@ -4005,8 +4035,7 @@ impl Tileception {
         if self.doctor.busy {
             self.doctor_hit(Hit::Stop);
         }
-        self.doctor.messages.clear();
-        self.doctor.approved.clear();
+        self.doctor.forget_conversation();
         self.doctor.waiting = None;
         self.doctor.follow_up = None;
         self.doctor.form = None;
@@ -6218,6 +6247,37 @@ mod tests {
         assert_eq!(uninstall_offer(&on_path, false, false), None);
         // Run with npx or uvx: nothing of Wizard's to remove.
         assert_eq!(uninstall_offer(&packaged, true, false), None);
+    }
+
+    #[test]
+    fn clearing_drops_pictures_even_those_still_loading() {
+        let pixels = || Some((vec![0; 4], 1, 1));
+        let mut doctor = Doctor::default();
+        doctor.messages.push(Message::Agent("![a](a.png) ![b](b.png)".into()));
+        doctor.attachments.push(Attachment { png: Arc::from([0u8]), thumb: Thumb::new(&[0; 4], (1, 1)) });
+        let old = doctor.conversation;
+        for url in ["a.png", "b.png"] {
+            doctor.pictures.insert(url.into(), Picture::Loading);
+        }
+        assert!(doctor.finish_picture(old, "a.png".into(), pixels()));
+        assert!(matches!(doctor.pictures["a.png"], Picture::Ready(_)));
+
+        doctor.forget_conversation();
+        assert!(doctor.messages.is_empty() && doctor.pictures.is_empty());
+        assert_eq!(doctor.attachments.len(), 1, "a pasted picture is a draft and stays");
+        // One that was still loading arrives after all.
+        assert!(!doctor.finish_picture(old, "b.png".into(), pixels()));
+        assert!(doctor.pictures.is_empty());
+
+        // The new conversation asks for the same address: only its own load
+        // counts, whether the old one arrives before or after it.
+        let new = doctor.conversation;
+        doctor.pictures.insert("b.png".into(), Picture::Loading);
+        assert!(!doctor.finish_picture(old, "b.png".into(), pixels()));
+        assert!(matches!(doctor.pictures["b.png"], Picture::Loading));
+        assert!(doctor.finish_picture(new, "b.png".into(), pixels()));
+        assert!(!doctor.finish_picture(old, "b.png".into(), None));
+        assert!(matches!(doctor.pictures["b.png"], Picture::Ready(_)));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::{
     cell::{Cell, RefCell},
     fs::File,
     io::{Read, Write},
+    ops::Range,
     os::{
         fd::AsFd,
         unix::{fs::FileExt, net::UnixStream},
@@ -352,6 +353,107 @@ struct App {
     /// What changed in the picture since it was last shown: only that is
     /// damaged, so the compositor uploads only that.
     changed: Vec<Rectangle<i32, BufferCoords>>,
+    /// The shared memory the picture is shown from, made for `picture_size`.
+    buffers: Option<Buffers>,
+}
+
+/// Two buffers of one size in shared memory: the picture's next frame is
+/// written into one while the compositor may still read the other.
+struct Buffers {
+    slots: Slots,
+    buffers: [wl_buffer::WlBuffer; 2],
+}
+
+impl Buffers {
+    fn new(shm: &wl_shm::WlShm, (width, height): (i32, i32), queue_handle: &QueueHandle<App>) -> Result<Self, String> {
+        let slots = Slots::new((width, height)).map_err(|error| error.to_string())?;
+        let bytes = i32::try_from(slots.bytes * 2).map_err(|_| format!("{width}x{height} is too large to show"))?;
+        let pool = shm.create_pool(slots.file.as_fd(), bytes, queue_handle, ());
+        let buffers = [0, 1].map(|slot| {
+            let offset = slot as i32 * (bytes / 2);
+            pool.create_buffer(offset, width, height, width * 4, wl_shm::Format::Argb8888, queue_handle, slot)
+        });
+        // The buffers keep its memory.
+        pool.destroy();
+        Ok(Self { slots, buffers })
+    }
+
+    /// Destroys the buffers the compositor is done with; one it still shows
+    /// is destroyed on its release.
+    fn retire(self) {
+        for (buffer, slot) in self.buffers.iter().zip(&self.slots.slots) {
+            if !slot.busy {
+                buffer.destroy();
+            }
+        }
+    }
+}
+
+/// The memory of [`Buffers`], one picture after the other.
+struct Slots {
+    file: File,
+    /// Bytes in a row, and in a picture.
+    stride: usize,
+    bytes: usize,
+    slots: [Slot; 2],
+}
+
+struct Slot {
+    /// Shown, and not released by the compositor yet.
+    busy: bool,
+    /// The rows that changed in the picture since this slot was last written,
+    /// as [`add_rows`] keeps them.
+    missed: Vec<Range<usize>>,
+}
+
+/// Adds `rows` to `ranges`, which stay in order and apart: ranges that overlap
+/// or touch become one, so that every row is written once.
+fn add_rows(ranges: &mut Vec<Range<usize>>, mut rows: Range<usize>) {
+    if rows.is_empty() {
+        return;
+    }
+    let first = ranges.partition_point(|range| range.end < rows.start);
+    let after = ranges.partition_point(|range| range.start <= rows.end);
+    if first < after {
+        rows = rows.start.min(ranges[first].start)..rows.end.max(ranges[after - 1].end);
+    }
+    ranges.splice(first..after, [rows]);
+}
+
+impl Slots {
+    fn new((width, height): (i32, i32)) -> std::io::Result<Self> {
+        let stride = width as usize * 4;
+        let bytes = stride * height as usize;
+        let file = File::from(memfd_create(c"tileception-settings", MemfdFlags::CLOEXEC)?);
+        file.set_len(bytes as u64 * 2)?;
+        let slots = [(); 2].map(|()| {
+            let mut missed = Vec::new();
+            add_rows(&mut missed, 0..height as usize);
+            Slot { busy: false, missed }
+        });
+        Ok(Self { file, stride, bytes, slots })
+    }
+
+    /// Brings a free slot up to date with `picture`, in which `changed` is
+    /// new, and marks it busy. Returns `None`, changing nothing, while the
+    /// compositor holds both.
+    fn write(&mut self, picture: &[u8], changed: &[Rectangle<i32, BufferCoords>]) -> std::io::Result<Option<usize>> {
+        let Some(free) = self.slots.iter().position(|slot| !slot.busy) else { return Ok(None) };
+        for slot in &mut self.slots {
+            for rect in changed {
+                let start = rect.loc.y as usize;
+                add_rows(&mut slot.missed, start..start + rect.size.h as usize);
+            }
+        }
+        for rows in std::mem::take(&mut self.slots[free].missed) {
+            // Whole rows, in one write: the picture is right beside the
+            // changed part too.
+            let (start, end) = (rows.start * self.stride, rows.end * self.stride);
+            self.file.write_all_at(&picture[start..end], (free * self.bytes + start) as u64)?;
+        }
+        self.slots[free].busy = true;
+        Ok(Some(free))
+    }
 }
 
 /// How long a window's size holds still before a resize counts as done.
@@ -411,6 +513,7 @@ fn run(
         picture: Vec::new(),
         picture_size: (0, 0),
         changed: Vec::new(),
+        buffers: None,
     };
     wake.set_nonblocking(true).map_err(|error| error.to_string())?;
     loop {
@@ -485,6 +588,9 @@ impl App {
             self.picture_size = (width, height);
             self.picture = vec![0; width as usize * height as usize * 4];
             self.changed = vec![whole];
+            if let Some(buffers) = self.buffers.take() {
+                buffers.retire();
+            }
         }
         for (rect, rows) in frame.parts {
             if crate::capture::patch_rows(&mut self.picture, width, rect, &rows) {
@@ -496,28 +602,29 @@ impl App {
     }
 
     /// Shows the picture, damaging what changed since it was last shown.
+    /// While the compositor holds both buffers, the changes wait for a
+    /// release, after which this is called again.
     fn draw(&mut self, queue_handle: &QueueHandle<Self>) -> Result<(), String> {
         let (width, height) = self.picture_size;
         if width == 0 || height == 0 {
             return Ok(());
         }
-        let descriptor =
-            memfd_create(c"tileception-settings", MemfdFlags::CLOEXEC).map_err(|error| error.to_string())?;
-        let mut file = File::from(descriptor);
-        file.write_all(&self.picture).map_err(|error| error.to_string())?;
-        let pool = self.shm.create_pool(file.as_fd(), self.picture.len() as i32, queue_handle, ());
-        let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, queue_handle, ());
+        let buffers = match &mut self.buffers {
+            Some(buffers) => buffers,
+            none => none.insert(Buffers::new(&self.shm, (width, height), queue_handle)?),
+        };
+        let written = buffers.slots.write(&self.picture, &self.changed).map_err(|error| error.to_string())?;
+        let Some(slot) = written else { return Ok(()) };
         // Drawn for another size, it is stretched to the window's.
         self.viewport.set_destination(self.size.0, self.size.1);
         self.shell.set_window_geometry(0, 0, self.size.0, self.size.1);
-        self.surface.attach(Some(&buffer), 0, 0);
+        self.surface.attach(Some(&buffers.buffers[slot]), 0, 0);
         // The compositor keeps the texture it made from the last buffer and
         // uploads only what is damaged into it.
         for rect in self.changed.drain(..) {
             self.surface.damage_buffer(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h);
         }
         self.surface.commit();
-        pool.destroy();
         Ok(())
     }
 }
@@ -762,17 +869,22 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     }
 }
 
-impl Dispatch<wl_buffer::WlBuffer, ()> for App {
+/// A buffer's data is its slot.
+impl Dispatch<wl_buffer::WlBuffer, usize> for App {
     fn event(
-        _: &mut Self,
+        app: &mut Self,
         buffer: &wl_buffer::WlBuffer,
         event: wl_buffer::Event,
-        _: &(),
+        slot: &usize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
-            buffer.destroy();
+            match &mut app.buffers {
+                Some(buffers) if buffers.buffers[*slot] == *buffer => buffers.slots.slots[*slot].busy = false,
+                // Made for a size the picture no longer has.
+                _ => buffer.destroy(),
+            }
         }
     }
 }
@@ -785,3 +897,87 @@ delegate_noop!(App: ignore wp_viewporter::WpViewporter);
 delegate_noop!(App: ignore wp_viewport::WpViewport);
 delegate_noop!(App: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(App: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: (i32, i32) = (4, 8);
+
+    fn slots() -> Slots {
+        Slots::new(SIZE).expect("shared memory")
+    }
+
+    /// A one-pixel-high change in `row`, copied into `picture`.
+    fn change(picture: &mut [u8], row: i32, value: u8) -> Rectangle<i32, BufferCoords> {
+        let rect = Rectangle::new((1, row).into(), (2, 1).into());
+        assert!(crate::capture::patch_rows(picture, SIZE.0, rect, &[value; 8]));
+        rect
+    }
+
+    fn write(slots: &mut Slots, picture: &[u8], changed: &[Rectangle<i32, BufferCoords>]) -> Option<usize> {
+        slots.write(picture, changed).expect("written")
+    }
+
+    fn held(slots: &Slots, slot: usize) -> Vec<u8> {
+        let mut held = vec![0; slots.bytes];
+        slots.file.read_exact_at(&mut held, (slot * slots.bytes) as u64).expect("read back");
+        held
+    }
+
+    #[test]
+    fn each_slot_catches_up_on_what_it_missed() {
+        let mut slots = slots();
+        let mut picture = vec![1; 4 * 8 * 4];
+        let whole = Rectangle::from_size(SIZE.into());
+        assert_eq!(write(&mut slots, &picture, &[whole]), Some(0));
+        // The first is still shown: the other gets the whole picture.
+        let second = change(&mut picture, 2, 2);
+        assert_eq!(write(&mut slots, &picture, &[second]), Some(1));
+        assert_eq!(held(&slots, 1), picture);
+        // Both are held, so nothing is written into either.
+        let shown = picture.clone();
+        let third = change(&mut picture, 5, 3);
+        assert_eq!(write(&mut slots, &picture, &[third]), None);
+        assert_eq!(held(&slots, 1), shown);
+        // Released, the first gets that change and the one it missed.
+        slots.slots[0].busy = false;
+        assert_eq!(write(&mut slots, &picture, &[third]), Some(0));
+        assert_eq!(held(&slots, 0), picture);
+    }
+
+    fn starts_and_ends(ranges: &[Range<usize>]) -> Vec<(usize, usize)> {
+        ranges.iter().map(|rows| (rows.start, rows.end)).collect()
+    }
+
+    #[test]
+    fn rows_that_overlap_or_touch_are_written_once() {
+        let added = |all: &[(usize, usize)]| {
+            let mut ranges = Vec::new();
+            all.iter().for_each(|&(start, end)| add_rows(&mut ranges, start..end));
+            starts_and_ends(&ranges)
+        };
+        // A resize: the fresh slot, the new picture and its full redraw.
+        assert_eq!(added(&[(0, 8), (0, 8), (0, 8)]), [(0, 8)]);
+        assert_eq!(added(&[(6, 8), (0, 2), (3, 4)]), [(0, 2), (3, 4), (6, 8)], "apart, in order");
+        assert_eq!(added(&[(0, 2), (3, 4), (6, 8), (1, 7)]), [(0, 8)], "one across several");
+        assert_eq!(added(&[(0, 2), (6, 8), (2, 4)]), [(0, 4), (6, 8)], "touching");
+        assert_eq!(added(&[(0, 8), (2, 3)]), [(0, 8)], "inside");
+        assert_eq!(added(&[(4, 6), (5, 5)]), [(4, 6)], "empty");
+    }
+
+    #[test]
+    fn a_slot_left_behind_keeps_no_endless_list() {
+        let mut slots = slots();
+        let mut picture = vec![0; 4 * 8 * 4];
+        for value in 0..100 {
+            let changed = change(&mut picture, i32::from(value % 8), value);
+            assert_eq!(write(&mut slots, &picture, &[changed]), Some(0));
+            slots.slots[0].busy = false;
+        }
+        assert_eq!(starts_and_ends(&slots.slots[1].missed), [(0, 8)]);
+        slots.slots[0].busy = true;
+        assert_eq!(write(&mut slots, &picture, &[]), Some(1));
+        assert_eq!(held(&slots, 1), picture);
+    }
+}
