@@ -4,6 +4,31 @@ The release notes with screenshots are on [tileception.space/changelog](https://
 
 <!-- next-version-placeholder -->
 
+## v0.33.0 (2026-12-23)
+
+### Features
+* **settings:** Plugins can now add their own pages to the Settings sidebar so you can configure them directly in the UI.
+* **plugins:** Plugins can now show on-screen display (OSD) cards, ring looping alarms until dismissed, and expose panel commands; the bundled Bluetooth plugin now supports `bt` in the launcher and `tileception msg plugin bluetooth` commands.
+* **dashboard:** Dashboard, panel, and launcher cards can now display images, and dashboard items follow your bar chip order once reordered.
+* **launcher:** Unified plugin and built-in launcher row layouts for a consistent look across sources.
+
+### Fixes
+* **performance:** Reduced idle CPU wakeups and moved slow work off the compositor's main thread—including icon decoding, launcher folder path completion, Xwayland `DISPLAY` export, `copy-image` reads, and Wizard file reads—to prevent input and frame stutters.
+* **wizard & media:** Kept the desktop responsive when a Wizard agent, media player, sound server, or D-Bus connection hangs by detaching stopped workers and timing out stalled connections.
+* **handoff:** Faster recovery when a browser screen stops reaching your machine (such as a phone freezing on a lossy network), while keeping the link alive during large pastes, slow downloads, and cached web client updates.
+* **notifications:** Downscaled large notification images to preview size on arrival and decoded them without locking notification state, cutting memory use and avoiding bar frame drops.
+* **clipboard:** Preserved copied images when clipboard persistence is enabled and prevented slow image reads from overwriting newer clipboard entries.
+* **ipc:** Made `tileception msg` connections non-blocking so slow or stalled clients cannot freeze the compositor, and reported truncated replies instead of silently succeeding.
+* **settings:** Refreshed Settings when app icons finish decoding or sound previews finish playing, and fixed applying pending drafts on plugin pages.
+* **pointer:** Ignored circular mouse motion during shake-to-find by default, and added `shake_max_size` and `circle_max_size` options under `[pointer]` to cap cursor growth.
+* **apps:** Fixed a race where app `.desktop` file changes made during a scan could be missed.
+* **cli:** Added a migration hint pointing to `tileception msg plugin bluetooth` when running the removed `bluetooth` command.
+
+### Documentation
+* **configuration:** Clarified how plugin settings pages save changes separately from `config.toml`, and documented plugin capabilities and `[pointer]` shake limits.
+* **architecture:** Documented how browser Handoff detects stalled connections without dropping slow downloads or large pastes.
+* **handoff-web:** Documented headless Chromium touch testing for web handoff.
+
 ## v0.32.0 (2026-12-20)
 
 ### Features
