@@ -169,7 +169,9 @@ Use these labels to track issues and PRs.
   issue needs someone else to act.
 - `from:user` marks a user report. `requires:hardware` means testing requires
   specific hardware.
-- Split the commits again before merging a PR labeled `merge:split`.
+- At `test`, Robin may ask for clean commits in a comment on the issue or PR. The
+  Test agent then opens a new PR with clean commits, which Robin merges with
+  **Rebase and merge**.
 
 Keep the stage label on the issue, including while its PR is open. When you
 start work, set the stage and link your work in the issue. If the issue already
