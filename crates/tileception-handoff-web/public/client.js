@@ -1587,6 +1587,9 @@ class Desk {
       { Left: "right", Right: "left", Top: "bottom", Bottom: "top" }[side] ??
       "left";
     this.#told = "";
+    // The machine takes a size for its screen here only while it does not
+    // mirror to this page, so one told before may not have counted.
+    this.#screenTold = "";
     this.#tellSize();
     this.#count();
   }
