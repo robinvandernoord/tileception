@@ -982,7 +982,8 @@ tileception config set plugins.home.enabled true
 ```
 
 From a source checkout, run `make install SMART_HOME=yes`, which also switches
-it on unless `[plugins.home]` says otherwise. Later installs keep
+it on unless `[plugins.home]` says otherwise. If `config.toml` is read-only or
+a link, it is left alone and the installer says what to set. Later installs keep
 the plugin up to date; `SMART_HOME=no` skips it.
 
 The smart home was built into earlier versions. If it was switched on with

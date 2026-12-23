@@ -89,10 +89,13 @@ if [ -n "$smart_home" ]; then
     # Asked for by name, it also runs when the built-in one was switched off.
     if [ -n "${SMART_HOME:-}" ] && [ "$home_switch" = false ] \
         && ! "$build" config get plugins.home.enabled >/dev/null 2>&1; then
-        if "$build" config set plugins.home.enabled true; then
+        # Setting it replaces the file, which would cut a linked config off
+        # from where it is managed.
+        config="${XDG_CONFIG_HOME:-$HOME/.config}/tileception/config.toml"
+        if [ ! -L "$config" ] && [ -w "$config" ] && "$build" config set plugins.home.enabled true; then
             echo "Switched the smart home plugin on in config.toml"
         else
-            echo "Set enabled = true under [plugins.home] in config.toml to switch the smart home plugin on" >&2
+            echo "Set enabled = true under [plugins.home] in $config to switch the smart home plugin on" >&2
         fi
     fi
 fi
