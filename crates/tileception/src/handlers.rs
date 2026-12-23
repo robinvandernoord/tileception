@@ -266,6 +266,7 @@ impl SeatHandler for Tileception {
     fn led_state_changed(&mut self, seat: &Seat<Self>, led_state: smithay::input::keyboard::LedState) {
         if *seat == self.seat {
             self.update_lock_lights(led_state);
+            self.num_lock_told_again();
         }
     }
 }
