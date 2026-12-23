@@ -13,8 +13,9 @@
 # CHANGELOG_MODEL to choose its model, and FORCE=1 to rewrite an entry that
 # exists.
 #
-# Claude's wording then gets a rewrite by another model, through agy or opencode
-# (scripts/changelog/deslop.py; DESLOP_MODEL chooses it). DESLOP=0 skips it.
+# The deslop skill revises Claude's wording through scripts/changelog/deslop.py.
+# It uses Sol through Codex by default. Set DESLOP_MODEL to change the tool and model.
+# Set DESLOP=0 to skip the rewrite.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -70,7 +71,7 @@ claude -p "$prompt" "${model[@]}" \
 
 if [ "${DESLOP:-1}" != 0 ]; then
     uv run scripts/changelog/deslop.py "$version" ||
-        echo "WARNING: the entry is as Claude wrote it. Once the DESLOP_MODEL tool is installed and signed in, run make deslop VERSION=$version to rewrite it" >&2
+        echo "WARNING: Deslop failed. The entry still uses Claude's wording. Fix the error above, then run make deslop VERSION=$version." >&2
 fi
 
 # Pictures of scenes that were dropped, or not used in the entry.

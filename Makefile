@@ -34,7 +34,7 @@ help:
 	@echo "                 (VOMMIT_ARGS='--patch' passes options to vommit, such as --noop)"
 	@echo "make changelog   write the changelog page's entry for the latest release"
 	@echo "                 with Claude Code (VERSION=0.19.0 picks one, FORCE=1 rewrites),"
-	@echo "                 then rewrites its wording with another model (DESLOP=0 skips that)"
+	@echo "                 then use the deslop skill to revise the wording (set DESLOP=0 to skip)"
 	@echo "make deslop      rewrite the wording of a changelog entry (VERSION=0.19.0, DESLOP_MODEL)"
 
 tools:
