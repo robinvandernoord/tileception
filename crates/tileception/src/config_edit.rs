@@ -574,6 +574,10 @@ fn get(doc: &DocumentMut, key: &str) -> Result<String, String> {
         let value = doc.get("plugins").and_then(|plugins| plugins.get(plugin_id)?.get(name)?.as_value());
         return value.map(show).ok_or_else(|| format!("{key} is not set, so the plugin decides"));
     }
+    // Only read, by install-session.sh: the smart home is a plugin now.
+    if let Some(name) = key.strip_prefix("home.") {
+        return lookup(doc, "home", name).map(show).ok_or_else(|| format!("{key} is not set"));
+    }
     let (section, name) = split(key)?;
     if let Some(value) = lookup(doc, section, name) {
         return Ok(show(value));
@@ -805,6 +809,10 @@ mod tests {
         assert!(config.to_string().contains("# quiet"));
         assert!(set(&mut config, "plugins.home.lock.enabled", "true").is_err());
         assert!(set(&mut config, "home.enabled", "true").is_err_and(|error| error.contains("plugins.home.enabled")));
+        assert!(get(&config, "home.enabled").is_err());
+        for old in ["[home]\nenabled = true\n", "home = { enabled = true }\n", "home.enabled = true\n"] {
+            assert_eq!(get(&doc(old), "home.enabled").as_deref(), Ok("true"), "{old}");
+        }
     }
 
     #[test]
