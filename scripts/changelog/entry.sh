@@ -12,6 +12,10 @@
 # page generator; everything else is refused without asking. Set
 # CHANGELOG_MODEL to choose its model, and FORCE=1 to rewrite an entry that
 # exists.
+#
+# The deslop skill revises Claude's wording through scripts/changelog/deslop.py.
+# It uses Sol through Codex by default. Set DESLOP_MODEL to change the tool and model.
+# Set DESLOP=0 to skip the rewrite.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -64,6 +68,11 @@ claude -p "$prompt" "${model[@]}" \
     --permission-mode dontAsk \
     --allowedTools "${allowed[@]}" \
     --no-session-persistence
+
+if [ "${DESLOP:-1}" != 0 ]; then
+    uv run scripts/changelog/deslop.py "$version" ||
+        echo "WARNING: Deslop failed. The entry still uses Claude's wording. Fix the error above, then run make deslop VERSION=$version." >&2
+fi
 
 # Pictures of scenes that were dropped, or not used in the entry.
 for picture in website/public/changelog/v"$version"/*; do

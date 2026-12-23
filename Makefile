@@ -1,6 +1,10 @@
 # Tileception: common tasks. `make` on its own lists them.
 
+<<<<<<< HEAD
+.PHONY: help tools codespace container deps check-deps build clean test fmt lint install uninstall setup install-greeter uninstall-greeter try-greeter nested video deb deb-docker release changelog deslop
+=======
 .PHONY: help tools codespace container deps check-deps build clean test fmt lint install uninstall setup install-greeter uninstall-greeter try-greeter nested web video deb deb-docker release changelog lockfiles
+>>>>>>> 012cf4f7ebaf191bdc7933aefa1dbc7a12d4216c
 
 # The binary bootstrap installs here, including when CARGO_HOME is customised.
 export PATH := $(if $(CARGO_HOME),$(CARGO_HOME),$(HOME)/.cargo)/bin:$(PATH)
@@ -36,7 +40,9 @@ help:
 	@echo "                 (VOMMIT_ARGS='--patch' passes options to vommit, such as --noop)"
 	@echo "make lockfiles   relock the independent crates on the workspace version"
 	@echo "make changelog   write the changelog page's entry for the latest release"
-	@echo "                 with Claude Code (VERSION=0.19.0 picks one, FORCE=1 rewrites)"
+	@echo "                 with Claude Code (VERSION=0.19.0 picks one, FORCE=1 rewrites),"
+	@echo "                 then use the deslop skill to revise the wording (set DESLOP=0 to skip)"
+	@echo "make deslop      rewrite the wording of a changelog entry (VERSION=0.19.0, DESLOP_MODEL)"
 
 tools:
 	@if ! cargo plane setup codespace --help 2>/dev/null | grep -q -- '--yes'; then \
@@ -196,3 +202,7 @@ lockfiles:
 
 changelog: tools
 	scripts/changelog/entry.sh $(VERSION)
+
+deslop:
+	uv run scripts/changelog/deslop.py $(or $(VERSION),$$(git describe --tags --abbrev=0))
+	uv run website/tools/changelog.py
