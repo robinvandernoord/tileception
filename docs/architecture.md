@@ -27,8 +27,8 @@ reimplementation: it copies behaviour, not code or assets (icons, copy text).
 | Computer use          | One MCP server, `tileception computer-mcp`, for any agent: the Wizard, Claude Code, Codex or others. Its `act` takes a list of actions and answers with one screenshot, so an agent does several things per turn. After each action the compositor waits until no window draws more than 32x32 pixels for 150 ms (a blinking caret does not count), at most 3 s, instead of a fixed sleep; a window opening or closing stops the list. Pictures fit 1280x800 by default and coordinates are the picture's pixels. Actions go to a second `wl_seat` of the agent's own, so it works in windows alongside the person without moving their pointer, focus or layout. Tileception's own panels, bar and key bindings, plus single-seat programs (X11, Chromium), use the person's seat instead, putting the person's pointer back after a click; logging out, restarting and switching consoles are refused. A notification asks the person before an agent first looks or acts in a session, and only the person's click on it allows it: nothing an agent asks for runs before. |
 | Plugin parity         | Built-in features use the plugin formats and views: a bar chip, its popover, a panel block or a card is described in the same format whoever offers it, and drawn by the same code. When a built-in feature needs something the format cannot say, the format gets it, so plugins can do it too. Bar chips share one view (`bar.rs` `draw_chip`), and every chip's popover, the Updates, Network and calendar cards included, is a block drawn and handled by `panel/popover.rs`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Plugin settings pages | Settings renders each `tileception://settings` panel block in `settings/plugin_page.rs` with shared field and button code. It lays out groups as cards in one column, with text, secret and choice fields, switches, buttons and notes. Settings tracks field, choice and switch edits in the same draft as built-in settings. Clicking Apply sends each changed page to the plugin's `settings_apply` tool. Discarding drops the edits. Pages use these shared controls, with their own buttons reserved for separate actions. The plugin validates inputs and can return field `errors` and a `status` line. Field errors preserve the draft. The format has no validation rules. Only the status line updates live (decided 2026-12).                                                                                                                                                                                                                                                                                                                                      |
-| Game recognition      | Signals that a window is a game are **strong** or **weak** (`game.rs`). A strong signal makes it a game, so game mode comes on once it is fullscreen or locks the pointer: a window rule, the Wayland game content type, Wine, a `Game` desktop entry for the program or an ancestor (Steam, Lutris and its `lutris-wrapper`, Heroic, Bottles, a Flatpak launcher's app), a library only games ship (FMOD, Steamworks, GameMode's client) and a registration with Feral GameMode. A weak signal is also true of ordinary programs: Unity's player is in every program built with Unity (a walkthrough, a kiosk), SDL and OpenAL are mapped by everything built on FFmpeg's libavdevice (mpv, VLC) and by Blender, and `_NET_WM_BYPASS_COMPOSITOR` is set by SDL on every window and by players and browsers when fullscreen. Weak signals therefore never add up to a strong one, in any number; they only lower what the window must do, to fullscreen with the pointer **locked** (relative motion, as mouse-look), without also hiding the cursor. A pointer that is only **confined** does not count: FreeRDP's SDL client confines it fullscreen, and a game that is taken for a remote desktop would send local shortcuts to the remote session. Known remote desktop and virtual machine app ids are also never taken for a game by weak signals. The mouse-look rule for any window (fullscreen, locked, cursor hidden) is unchanged. Tileception listens to `gamemoded` and never takes its bus name or starts it. Registrations and ancestries are kept with each process's start time (field 22 of `/proc/<pid>/stat`), so a process id that is reused never matches. Nothing on the compositor's thread waits for Xwayland: `_NET_WM_BYPASS_COMPOSITOR` is read on a thread of its own, per X11 window, and a decision uses the last answer (none yet counts as no hint). Processes are read from `/proc` (up to 8 MiB of `maps`) once per window and app id, and up to twice more while not a game; there is no scan per frame. |
-| X11 key grabs         | An X11 program's keyboard grab (`zwp_xwayland_keyboard_grab_v1`, advertised to Xwayland only) is always accepted but counts only for a window that game recognition calls a game (window rule, content type or what runs it; game mode need not be on), so a menu that grabs the keyboard does not take Super. A game's grab is noted, not made the seat's keyboard grab: it counts as holding every key, like keyboard shortcuts inhibition, only while its window has the keyboard, so focus still moves by pointer and commands. Super+Caps Lock sets a grab aside until the program lets go of it, so no X11 program can keep the shortcuts from the user (`x11_keyboard_grab.rs`).                                                                                                                                                                                                                                                                                                                                                                                       |
+| Game recognition | `game.rs` uses **strong** and **weak** signals. A strong signal identifies a game. Game mode starts when that window is fullscreen or locks the pointer. Strong signals include a window rule, the Wayland game content type, Wine, and a `Game` desktop entry for the program or an ancestor. Examples include Steam, Lutris and its `lutris-wrapper`, Heroic, Bottles and a Flatpak launcher's app. FMOD, Steamworks, the GameMode client library and registration with Feral GameMode also count. Weak signals occur in ordinary programs. All Unity builds ship the Unity player, including walkthroughs and kiosks. Programs built on FFmpeg's libavdevice, such as mpv and VLC, map SDL and OpenAL, as does Blender. SDL sets `_NET_WM_BYPASS_COMPOSITOR` on every window, and players and browsers set it when fullscreen. With any number of weak signals, game mode requires fullscreen and a **locked** pointer (relative motion, as in mouse-look). The cursor may stay visible. A **confined** pointer is insufficient. FreeRDP's SDL client confines it in fullscreen, and a false positive would send local shortcuts to the remote session. Tileception ignores weak signals for known remote desktop and virtual machine app IDs. Any fullscreen window with a locked pointer and a hidden cursor still qualifies under the mouse-look rule. Tileception listens to `gamemoded` without starting it or claiming its bus name. It stores process start times (field 22 of `/proc/<pid>/stat`) with registrations and ancestry records to rule out reused process IDs. A worker reads `_NET_WM_BYPASS_COMPOSITOR` per X11 window. The compositor uses the latest result, with no hint until the first response. Tileception reads `/proc` (up to 8 MiB of `maps`) once per window and app ID and retries up to twice while the window has yet to be classified as a game. It never scans per frame. |
+| X11 key grabs | Tileception accepts keyboard grabs via `zwp_xwayland_keyboard_grab_v1`, which it advertises only to Xwayland. Only a window recognised as a game by a rule, content type or process identification can use a grab to receive Super shortcuts. Game mode can be off. Menus that grab the keyboard leave Super shortcuts available. Tileception records the game's grab without changing the seat's keyboard grab. Like keyboard shortcuts inhibition, it routes all keys to the game only while it has keyboard focus. Pointer and command focus changes still work. Press Super+Caps Lock to restore Tileception shortcuts until the game releases its grab (`x11_keyboard_grab.rs`). |
 
 ## Workspace
 
@@ -80,17 +80,16 @@ reply alone.
 
 ### Why the compositor stays one crate
 
-Splitting `tileception` to make rebuilds faster was tried and measured in
-December 2026
-([#211](https://github.com/robinvandernoord/tileception/issues/211)). The plugin
-host, the panel block format, plugin confinement and the plugins' dashboard
-items, about 4,800 lines, moved into a crate without Smithay. The compositor
-kept only the code that connects them to it.
+In December 2026, we moved about 4,800 lines out of `tileception` to measure
+the effect on rebuild times. The new crate held the plugin host, panel block
+format, plugin confinement and plugin dashboard items. It had no Smithay
+dependency. The compositor kept only the integration code.
+([#211](https://github.com/robinvandernoord/tileception/issues/211))
 
-Each time is the median wall time of three incremental
-`cargo plane build -p tileception --timings` runs after changing one string
-inside a function, on a local builder with 32 threads and Rust 1.100. Builds
-with and without the extra crate took turns.
+We alternated builds with and without the extra crate on a local builder with
+32 threads and Rust 1.100. Each result is the median wall time of three
+incremental `cargo plane build -p tileception --timings` runs after changing
+one string inside a function.
 
 | Profile       | Edited file   | One crate | Plugins split off | Change |
 | ------------- | ------------- | --------- | ----------------- | ------ |
@@ -99,23 +98,20 @@ with and without the extra crate took turns.
 | `dev-install` | `settings.rs` | 24.7 s    | 25.1 s            | +2%    |
 | `dev`         | `settings.rs` | 23.7 s    | 23.4 s            | -1%    |
 
-To be worth its extra public interface, a split has to meet two conditions:
+The extra public interface is worth maintaining only if changes to the extracted
+code rebuild at least 20% faster and changes elsewhere in the compositor, such
+as in `settings.rs`, rebuild at least as fast.
 
-- edits inside the extracted code rebuild at least 20% faster;
-- edits elsewhere in the compositor, such as in `settings.rs`, rebuild no
-  slower.
+The plugin split fell short of the 20% target, so we kept it and the other
+compositor code in one crate. The `settings.rs` differences were smaller than
+the variation between runs.
 
-This split failed the first, so it was not merged and no further crates were
-split off. The `settings.rs` differences are smaller than the variation between
-runs, so they show neither a gain nor a loss.
+Cargo rebuilds the compositor after any dependency changes. After a plugin edit,
+rebuilding the compositor still took 5 to 7 seconds, about as long as the
+entire rebuild before the split. Building the plugin crate added to that time.
 
-Cargo builds the compositor again whenever a crate it uses changes. After a
-plugin edit that still took 5 to 7 seconds, about as long as the whole rebuild
-took without the split, and compiling the plugin crate came on top.
-
-The documentation that `doctor.rs` embeds counts as source too: editing
-`docs/usage.md` rebuilds the compositor in about 6 seconds with `dev-install`,
-much like a small code edit.
+`doctor.rs` embeds documentation. Editing `docs/usage.md` triggers a compositor
+rebuild that takes about 6 seconds with `dev-install`, similar to a small code edit.
 
 ## Handoff
 
@@ -286,21 +282,21 @@ is the compositor's own, and the page only shows a picture and passes input on.
   scale.
 - Fingers arrive as `WindowTouch` and become touches of the machine's seat, so
   gestures and programs see a touchscreen.
-- Two-finger scrolling in programs that cannot scroll by touch (`touch.rs`)
-  works the same on a page as on a touchscreen. It goes by a list of programs,
-  `TOUCH_SCROLL_APPS`, that `touch_scroll` in a window rule overrides:
-  - A program cannot be recognised at run time. GTK takes the touch focus
-    whether or not the widget under the finger handles touch.
-  - Recognising a two-finger pan in every window was tried and dropped.
-    Browsers took the two fingers as a right click, and no single speed suits
-    both browsers and terminals.
-  - The listed terminals need different amounts for the same distance. VTE for
-    GTK 3 scrolls a tenth of its rows per 10 units, so the amount depends on the
-    window's height. GTK 4's scrolled window multiplies it by 2.5.
-  - The first finger is lifted, not cancelled, when scrolling starts. After
-    `wl_touch.cancel`, VTE keeps the button pressed and goes on selecting.
-    When a third finger makes it a gesture first, it is cancelled: lifting it
-    would click a button under it, such as the one that closes the window.
+- `touch.rs` adds two-finger scrolling to applications in `TOUCH_SCROLL_APPS`
+  on both handoff pages and touchscreens. A `touch_scroll` window rule overrides
+  the list.
+  - Tileception cannot detect touch scrolling support at runtime. GTK takes touch
+    focus even if the widget under the finger ignores touch.
+  - We tried detecting two-finger pans in every window. Browsers interpreted
+    two touches as a right-click, and browsers and terminals needed different
+    scroll speeds.
+  - The scroll distance varies by terminal. VTE for GTK 3 scrolls a tenth of its
+    rows per 10 units, so the distance depends on window height. GTK 4's scrolled
+    window moves 2.5 pixels per unit.
+  - When scrolling starts, Tileception sends a release for the first finger.
+    VTE keeps the button pressed and continues selecting after `wl_touch.cancel`.
+    If a third finger starts a gesture first, Tileception cancels the touch
+    because a release could click a button such as Close.
 - **The pointer must never be lost.** It may be on a browser's output only while
   the page shows that output. The page answers a picture after it has drawn it,
   not when it arrives, so a page that is frozen or hidden, or a link that is down,

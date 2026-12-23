@@ -241,13 +241,13 @@ impl Frost {
         self.scratch = Default::default();
     }
 
-    /// Lets go of scratch textures much larger than the pictures of all
-    /// outputs need, as after an output's mode shrank or a large blurred
-    /// window closed. Within a frame they only grow, so outputs of different
-    /// sizes keep sharing them.
+    /// Releases scratch textures much larger than any output needs, for
+    /// example after a mode shrinks or a large blurred window closes.
+    /// The textures only grow within a frame so outputs of different sizes
+    /// can share them.
     fn shrink_scratch(&mut self) {
         let sizes = self.outputs.values().flat_map(HashMap::values).map(|cache| cache.size);
-        // The scratch textures grow to the largest width and height apart.
+        // The maximum width and height may come from different outputs.
         let needed = sizes.reduce(|most, size| (most.w.max(size.w), most.h.max(size.h)).into());
         let needed = needed.map_or([Size::default(); 2], |size| [size, level_size(size, 1)]);
         for (slot, needed) in self.scratch.iter_mut().zip(needed) {
@@ -998,7 +998,7 @@ fn new_cache(renderer: &mut GlesRenderer, size: Size<i32, Physical>) -> Result<C
     })
 }
 
-/// Whether a scratch texture has more than twice the area `needed`.
+/// Checks whether a scratch texture has more than twice the area `needed`.
 fn oversized(allocated: Size<i32, BufferCoords>, needed: Size<i32, Physical>) -> bool {
     let area = |width: i32, height: i32| i64::from(width) * i64::from(height);
     area(allocated.w, allocated.h) > 2 * area(needed.w, needed.h)

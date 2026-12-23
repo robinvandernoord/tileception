@@ -395,14 +395,12 @@ impl Tileception {
         }
     }
 
-    /// Asks Xwayland, without waiting, whether an X11 window sets
-    /// `_NET_WM_BYPASS_COMPOSITOR` to 1, as games and fullscreen players do.
-    /// smithay's window manager does not follow the property, so it is read
-    /// on a thread of its own: Xwayland may be busy, or held by another
-    /// client's server grab, and nothing on the compositor's thread may wait
-    /// for it. The answer arrives through the event loop (see
-    /// [`crate::game::GameMode::answer_bypass`]). Returns whether the
-    /// question could be sent.
+    /// Requests an asynchronous read of `_NET_WM_BYPASS_COMPOSITOR`. Games and
+    /// fullscreen players set it to 1. Smithay's window manager does not track
+    /// this property. Read it on a worker so a busy server or a client's server
+    /// grab cannot block the compositor. The result arrives through the event
+    /// loop (see [`crate::game::GameMode::answer_bypass`]). Returns whether the
+    /// request was queued.
     pub(crate) fn ask_x11_bypass(&mut self, window: u32) -> bool {
         if self.x11_bypass_probe.is_none() {
             let Some(display) = self.xdisplay else { return false };
@@ -413,13 +411,13 @@ impl Tileception {
                 }
             });
             if let Err(error) = registered {
-                tracing::warn!("could not watch for Xwayland's answers: {error}");
+                tracing::warn!("could not register the Xwayland hint channel: {error}");
                 return false;
             }
             match BypassProbe::start(display, answers) {
                 Ok(probe) => self.x11_bypass_probe = Some(probe),
                 Err(error) => {
-                    tracing::warn!("could not start asking Xwayland for window hints: {error}");
+                    tracing::warn!("could not start the Xwayland hint worker: {error}");
                     return false;
                 }
             }
@@ -427,7 +425,7 @@ impl Tileception {
         if self.x11_bypass_probe.as_ref().is_some_and(|probe| probe.ask(window)) {
             return true;
         }
-        // Its connection was lost: the next question starts it again.
+        // The connection closed. Restart the worker on the next request.
         self.x11_bypass_probe = None;
         false
     }
@@ -490,16 +488,14 @@ impl Tileception {
     }
 }
 
-/// What a `_NET_WM_BYPASS_COMPOSITOR` property says: one 32-bit number,
-/// where 1 asks to bypass the compositor, 0 has no preference and 2 asks
-/// to stay composited.
+/// The `_NET_WM_BYPASS_COMPOSITOR` property is a single 32-bit value.
+/// 1 requests bypass, 0 expresses no preference and 2 requests compositing.
 fn bypass_hint(format: u8, value: &[u8]) -> bool {
     format == 32 && value.get(..4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_ne_bytes) == Some(1)
 }
 
-/// Reads `_NET_WM_BYPASS_COMPOSITOR` from Xwayland on a thread of its own,
-/// with a connection of its own, so that a server that does not answer holds
-/// up only that thread.
+/// Reads `_NET_WM_BYPASS_COMPOSITOR` over a dedicated Xwayland connection on
+/// a worker thread. An unresponsive server blocks only the worker.
 pub struct BypassProbe {
     questions: std::sync::mpsc::Sender<u32>,
 }
@@ -528,7 +524,7 @@ impl BypassProbe {
                     Ok(Ok(property)) => Some(bypass_hint(property.format, &property.value)),
                     // The window is gone.
                     Ok(Err(_)) => Some(false),
-                    // The connection is.
+                    // The connection closed.
                     Err(_) => None,
                 }
             });
@@ -536,14 +532,14 @@ impl BypassProbe {
         Ok(Self { questions })
     }
 
-    /// Queues a question; `false` once the thread has ended.
+    /// Queues a read request. Returns `false` if the worker has exited.
     fn ask(&self, window: u32) -> bool {
         self.questions.send(window).is_ok()
     }
 }
 
-/// Answers each window asked about with `read`, until it gives up (`None`)
-/// or either end is dropped.
+/// Reads each requested window with `read` until it returns `None` or
+/// either channel closes.
 fn answer_questions(
     questions: &std::sync::mpsc::Receiver<u32>,
     answers: &smithay::reexports::calloop::channel::Sender<(u32, bool)>,
@@ -949,7 +945,7 @@ mod tests {
                 Some(window == 2)
             });
         });
-        // Asking returns at once however long Xwayland takes.
+        // Queue requests without waiting for Xwayland.
         let started = Instant::now();
         questions.send(1).unwrap();
         questions.send(2).unwrap();

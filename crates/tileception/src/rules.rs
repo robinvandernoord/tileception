@@ -20,9 +20,9 @@ pub struct WindowRule {
     /// Whether the window is a game, for game mode coming on by itself:
     /// true for one Tileception does not recognise, false to keep it off.
     pub game: Option<bool>,
-    /// Whether a two-finger drag on a touchscreen scrolls the window (true)
-    /// or goes to it as touch (false). Unset, Tileception does it for the
-    /// terminals it knows cannot scroll by touch themselves.
+    /// Whether a two-finger touchscreen drag scrolls the window (`true`) or
+    /// passes through as touch (`false`). By default, Tileception scrolls only
+    /// terminals known to lack touch scrolling.
     pub touch_scroll: Option<bool>,
     /// Tell the window it is at least `DESKTOP_WIDTH` wide and draw it
     /// scaled down into a narrower tile, so it keeps its desktop layout.

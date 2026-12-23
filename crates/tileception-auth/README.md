@@ -71,8 +71,8 @@ Never automatically resubmit, particularly after `PAM_MAXTRIES`.
 ## Build and verification
 
 The builder needs the PAM development package (`libpam0g-dev` on Debian and
-Ubuntu). `make deps` installs it on the local machine, `make codespace` on a
-Codespace. With a builder selected, run from the repository root:
+Ubuntu). Use `make deps` for a local builder or `make codespace` for a Codespace.
+Select the builder, then run these commands from the repository root:
 
 ```sh
 cargo plane test -p tileception-auth
@@ -81,10 +81,10 @@ cargo plane fmt -p tileception-auth --check
 cargo plane run -p tileception-auth --example check -- "$USER"
 ```
 
-`cargo plane run` builds the manual example on the builder and runs it on the
-local machine, against that machine's PAM configuration. The example reads a
-password from stdin with terminal echo disabled; never pass it on the command
-line. Tests use only synthetic secrets. They cover
+`cargo plane run` builds the example on the builder and runs it locally using
+the local PAM configuration. It reads the password from stdin with terminal
+echo disabled. Never pass it on the command line. Tests use only synthetic
+secrets. They cover
 conversation response ownership, rejection and partial-response cleanup,
 outcome mapping, invalid inputs, worker busy rejection, result delivery, and
 wake ordering. The private-confdir test dynamically checks for the optional

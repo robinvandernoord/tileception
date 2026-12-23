@@ -449,8 +449,8 @@ impl Tileception {
             if inhibited {
                 // The focused window takes every key (a virtual machine or a
                 // remote desktop), except switching consoles and quitting.
-                // So does an X11 game that grabbed the keyboard; Super on
-                // its own shows how to take the keys back from it.
+                // An X11 game with a keyboard grab also receives Super. Tapping
+                // Super shows how to restore Tileception shortcuts.
                 let tapped =
                     grabbed.then(|| state.track_tap(pressed, raw_sym, Mods::from_state(mods), TapFor::Grab)).flatten();
                 if tapped.is_some_and(|tap| tap.logo || (state.nested && tap.alt)) {
@@ -693,9 +693,8 @@ impl Tileception {
         !self.launcher.home || (self.home_contains(point) && !self.notifications_contain(point))
     }
 
-    /// Follows a modifier pressed on its own. Returns the modifier when it is
-    /// let go without anything else happening in between, for the one its
-    /// press was for.
+    /// Returns a tapped modifier if it is released without intervening input
+    /// and still has the same recipient.
     fn track_tap(&mut self, pressed: bool, sym: u32, held: Mods, whose: TapFor) -> Option<Mods> {
         track_tap(&mut self.tap_armed, pressed, crate::config::modifier_of(sym), held, whose)
     }
@@ -1887,22 +1886,22 @@ impl AxisInput {
     }
 }
 
-/// Whose a modifier pressed on its own is: a tap means one thing on the
-/// desktop and another for a game that has every key.
+/// Where a modifier-only tap goes: the desktop, a window in game mode or
+/// an X11 game with a keyboard grab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TapFor {
     /// Tileception's own tap bindings, such as Super for the launcher.
     Desktop,
-    /// A game in game mode, which got the press: the tap shows its notice.
+    /// A game in game mode received the press. The tap shows its notice.
     Game,
-    /// An X11 game holding every key with a keyboard grab, likewise.
+    /// An X11 game with an active keyboard grab received the press.
     Grab,
 }
 
-/// Follows a modifier pressed on its own, in `armed`. Returns the modifier
-/// when it is let go without anything else happening in between, and only
-/// to the one its press was for: Super pressed for a game that then lets go
-/// of the keyboard is not a tap on the desktop when it comes up.
+/// Tracks a modifier-only press in `armed`. Returns the modifier if it is
+/// released with no intervening input and still has the same recipient.
+/// If a game releases the keyboard before Super comes up, ignore the tap
+/// instead of running the desktop binding.
 fn track_tap(
     armed: &mut Option<(Mods, TapFor)>,
     pressed: bool,
@@ -1911,7 +1910,7 @@ fn track_tap(
     whose: TapFor,
 ) -> Option<Mods> {
     match (pressed, this) {
-        // Held now means held including this key: only it may be down.
+        // The held count includes this key. It must be the only key down.
         (true, Some(modifier)) if held == modifier || held == Mods::default() => *armed = Some((modifier, whose)),
         (true, _) => *armed = None,
         (false, Some(modifier)) if armed.is_some_and(|(tapped, _)| tapped == modifier) => {

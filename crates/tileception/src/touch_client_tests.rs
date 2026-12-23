@@ -27,7 +27,7 @@ use crate::{Tileception, config::Config, input::BTN_LEFT, rules::WindowRule};
 /// its own for the compositor's socket.
 const INSIDE: &str = "TILECEPTION_TOUCH_TEST";
 
-/// How far scrolling may be off, as each event is sent in 256ths.
+/// Scroll tolerance for events quantized to 1/256 of a unit.
 const ROUNDING: f64 = 0.1;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,8 +127,7 @@ impl Desk {
         self.paint(&shm, &surface);
     }
 
-    /// Draws the window at the size it is asked for, until it is asked for no
-    /// other.
+    /// Draws the window at each configured size until the size stabilises.
     fn paint(&mut self, shm: &wl_shm::WlShm, surface: &wl_surface::WlSurface) {
         let handle = self.queue.handle();
         while let Some((shell_surface, serial)) = self.client.configured.take() {
@@ -146,7 +145,7 @@ impl Desk {
 
     /// Runs both sides until the client has everything sent to it so far.
     fn settle(&mut self) {
-        // Twice: what the first exchange asked for is answered by the second.
+        // The second exchange delivers replies to requests from the first.
         for _ in 0..2 {
             self.client.answered = false;
             self.connection.display().sync(&self.queue.handle(), ());
@@ -155,7 +154,7 @@ impl Desk {
                 self.event_loop.dispatch(Some(Duration::from_millis(1)), &mut self.state).unwrap();
                 self.state.display_handle.flush_clients().unwrap();
                 if let Some(guard) = self.queue.prepare_read() {
-                    // Nothing to read yet is fine: the loop comes back.
+                    // Try again on the next pass if no data is ready.
                     let _ = guard.read();
                 }
                 self.queue.dispatch_pending(&mut self.client).unwrap();
@@ -163,14 +162,14 @@ impl Desk {
         }
     }
 
-    /// What the client got since the last look.
+    /// Returns events received since the last call.
     fn got(&mut self) -> Vec<Got> {
         self.settle();
         std::mem::take(&mut self.client.got)
     }
 
-    /// How far `got` scrolled on the screen: the window is drawn slightly
-    /// smaller than it is, and scrolls by its own points.
+    /// Converts scroll events in `got` from window points to screen distance.
+    /// The window is drawn slightly smaller than its logical size.
     fn scrolled(&self, got: &[Got]) -> f64 {
         let drawn = self.state.drawn_windows(self.state.now());
         scrolled(got) * drawn[0].scale.1
@@ -231,7 +230,7 @@ fn two_fingers_scroll_a_listed_window() {
         assert_eq!(got.iter().filter(|event| **event == Got::Up(0)).count(), 1, "{got:?}");
         assert!(matches!(got[0], Got::Up(0)), "the press ends before the scrolling: {got:?}");
         assert!(got[1..].iter().all(|event| matches!(event, Got::Scroll(_))), "{got:?}");
-        // All of the way the fingers went, with nothing lost to the threshold.
+        // Count the full finger travel, including motion before the threshold.
         assert!((desk.scrolled(&got) + 100.0 * 0.4).abs() < ROUNDING, "{got:?}");
         desk.finger(0, false, None);
         assert_eq!(desk.got(), [Got::Stop], "so the program can go on by itself");
@@ -311,7 +310,7 @@ fn a_third_finger_makes_it_a_gesture() {
 fn movement_too_short_to_scroll_reaches_the_program() {
     with_runtime_dir("movement_too_short_to_scroll_reaches_the_program", || {
         let mut desk = Desk::new("org.gnome.Console", Vec::new());
-        // The middle of the two moves half as far as the first finger.
+        // The midpoint moves half as far as the first finger.
         for (lifted, left) in [(1, 0), (0, 1)] {
             desk.two_down();
             desk.finger(0, false, Some((600.0, 412.0)));
@@ -328,7 +327,7 @@ fn the_window_that_has_the_first_finger_decides() {
     with_runtime_dir("the_window_that_has_the_first_finger_decides", || {
         let mut desk = Desk::new("firefox", Vec::new());
         desk.finger(0, true, Some((900.0, 400.0)));
-        // It takes the place under the finger, which stays with the browser.
+        // The terminal moves under the finger, which remains bound to the browser.
         desk.open("org.gnome.Console");
         let under = desk.state.touch_window((900.0, 400.0).into()).unwrap();
         assert!(desk.state.touch_scroll_speed(under).is_some(), "the terminal is under the finger");

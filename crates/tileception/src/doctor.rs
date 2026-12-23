@@ -129,8 +129,8 @@ type Pixels = (Vec<u8>, u32, u32);
 
 /// Work done on other threads, coming back.
 enum Loaded {
-    /// A picture in an answer: the [`Doctor::conversation`] that asked for it,
-    /// its address and what was loaded.
+    /// Image in a reply, with the originating [`Doctor::conversation`], URL
+    /// and load result.
     Picture(u64, String, Option<Pixels>),
     /// A pasted picture: as PNG to send, and its thumbnail.
     Attachment(Result<(Vec<u8>, Pixels), String>),
@@ -550,8 +550,8 @@ pub struct Doctor {
     stopping: Option<Instant>,
     /// Pictures in answers, by address.
     pictures: std::collections::HashMap<String, Picture>,
-    /// Counts up on every `/clear`, so that a picture still loading for the
-    /// old conversation is told apart from the same address in the new one.
+    /// Incremented on every `/clear` to distinguish pending image loads from
+    /// requests for the same URL in a new conversation.
     conversation: u64,
     loads: Option<(channel::Sender<Loaded>, RegistrationToken)>,
     /// Kept over sessions, as a stalled read outlives its own.
@@ -683,8 +683,8 @@ impl Default for Doctor {
 }
 
 impl Doctor {
-    /// Drops the messages, the pictures in their answers and what was approved
-    /// in them. Pictures pasted for the next message are a draft and stay.
+    /// Clears conversation messages, reply images and approvals. Keeps images
+    /// pasted into the next message's draft.
     fn forget_conversation(&mut self) {
         self.messages.clear();
         self.pictures.clear();
@@ -692,8 +692,8 @@ impl Doctor {
         self.conversation += 1;
     }
 
-    /// Puts a loaded picture in its place. Returns `false`, keeping nothing,
-    /// when `/clear` dropped the conversation that asked for it.
+    /// Stores a loaded image. Returns `false` without storing it if `/clear`
+    /// removed the conversation that requested it.
     fn finish_picture(&mut self, conversation: u64, url: String, pixels: Option<Pixels>) -> bool {
         if conversation != self.conversation {
             return false;
@@ -6303,12 +6303,12 @@ mod tests {
         doctor.forget_conversation();
         assert!(doctor.messages.is_empty() && doctor.pictures.is_empty());
         assert_eq!(doctor.attachments.len(), 1, "a pasted picture is a draft and stays");
-        // One that was still loading arrives after all.
+        // A pending image load finishes after the conversation is cleared.
         assert!(!doctor.finish_picture(old, "b.png".into(), pixels()));
         assert!(doctor.pictures.is_empty());
 
-        // The new conversation asks for the same address: only its own load
-        // counts, whether the old one arrives before or after it.
+        // Only the new conversation's load counts for the same URL, regardless
+        // of which request finishes first.
         let new = doctor.conversation;
         doctor.pictures.insert("b.png".into(), Picture::Loading);
         assert!(!doctor.finish_picture(old, "b.png".into(), pixels()));

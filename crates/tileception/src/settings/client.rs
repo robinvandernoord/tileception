@@ -353,12 +353,12 @@ struct App {
     /// What changed in the picture since it was last shown: only that is
     /// damaged, so the compositor uploads only that.
     changed: Vec<Rectangle<i32, BufferCoords>>,
-    /// The shared memory the picture is shown from, made for `picture_size`.
+    /// Shared memory backing the image at `picture_size`.
     buffers: Option<Buffers>,
 }
 
-/// Two buffers of one size in shared memory: the picture's next frame is
-/// written into one while the compositor may still read the other.
+/// Two equal-sized shared memory buffers. Write the next frame to one while
+/// the compositor may still read the other.
 struct Buffers {
     slots: Slots,
     buffers: [wl_buffer::WlBuffer; 2],
@@ -378,8 +378,8 @@ impl Buffers {
         Ok(Self { slots, buffers })
     }
 
-    /// Destroys the buffers the compositor is done with; one it still shows
-    /// is destroyed on its release.
+    /// Destroys buffers the compositor has released. Defers destruction of
+    /// buffers still in use until their release.
     fn retire(self) {
         for (buffer, slot) in self.buffers.iter().zip(&self.slots.slots) {
             if !slot.busy {
@@ -389,7 +389,7 @@ impl Buffers {
     }
 }
 
-/// The memory of [`Buffers`], one picture after the other.
+/// Shared memory backing [`Buffers`], with two contiguous image slots.
 struct Slots {
     file: File,
     /// Bytes in a row, and in a picture.
@@ -401,13 +401,12 @@ struct Slots {
 struct Slot {
     /// Shown, and not released by the compositor yet.
     busy: bool,
-    /// The rows that changed in the picture since this slot was last written,
-    /// as [`add_rows`] keeps them.
+    /// Rows changed since this slot was last written, merged by [`add_rows`].
     missed: Vec<Range<usize>>,
 }
 
-/// Adds `rows` to `ranges`, which stay in order and apart: ranges that overlap
-/// or touch become one, so that every row is written once.
+/// Adds `rows` to `ranges` in order, merging adjacent or overlapping ranges
+/// so each row is written once.
 fn add_rows(ranges: &mut Vec<Range<usize>>, mut rows: Range<usize>) {
     if rows.is_empty() {
         return;
@@ -434,9 +433,9 @@ impl Slots {
         Ok(Self { file, stride, bytes, slots })
     }
 
-    /// Brings a free slot up to date with `picture`, in which `changed` is
-    /// new, and marks it busy. Returns `None`, changing nothing, while the
-    /// compositor holds both.
+    /// Returns `None` without changes if the compositor holds both slots.
+    /// Otherwise adds `changed` to the pending rows, updates a free slot
+    /// from `picture` and marks it busy.
     fn write(&mut self, picture: &[u8], changed: &[Rectangle<i32, BufferCoords>]) -> std::io::Result<Option<usize>> {
         let Some(free) = self.slots.iter().position(|slot| !slot.busy) else { return Ok(None) };
         for slot in &mut self.slots {
@@ -446,8 +445,7 @@ impl Slots {
             }
         }
         for rows in std::mem::take(&mut self.slots[free].missed) {
-            // Whole rows, in one write: the picture is right beside the
-            // changed part too.
+            // Write whole rows from the complete image in one operation.
             let (start, end) = (rows.start * self.stride, rows.end * self.stride);
             self.file.write_all_at(&picture[start..end], (free * self.bytes + start) as u64)?;
         }
@@ -602,8 +600,8 @@ impl App {
     }
 
     /// Shows the picture, damaging what changed since it was last shown.
-    /// While the compositor holds both buffers, the changes wait for a
-    /// release, after which this is called again.
+    /// Defers updates while the compositor holds both buffers. Retries on
+    /// buffer release.
     fn draw(&mut self, queue_handle: &QueueHandle<Self>) -> Result<(), String> {
         let (width, height) = self.picture_size;
         if width == 0 || height == 0 {
@@ -882,7 +880,7 @@ impl Dispatch<wl_buffer::WlBuffer, usize> for App {
         if let wl_buffer::Event::Release = event {
             match &mut app.buffers {
                 Some(buffers) if buffers.buffers[*slot] == *buffer => buffers.slots.slots[*slot].busy = false,
-                // Made for a size the picture no longer has.
+                // The buffer belongs to a previous image size.
                 _ => buffer.destroy(),
             }
         }
@@ -931,7 +929,7 @@ mod tests {
         let mut picture = vec![1; 4 * 8 * 4];
         let whole = Rectangle::from_size(SIZE.into());
         assert_eq!(write(&mut slots, &picture, &[whole]), Some(0));
-        // The first is still shown: the other gets the whole picture.
+        // Write the full image to the second slot while the first is busy.
         let second = change(&mut picture, 2, 2);
         assert_eq!(write(&mut slots, &picture, &[second]), Some(1));
         assert_eq!(held(&slots, 1), picture);
@@ -940,7 +938,7 @@ mod tests {
         let third = change(&mut picture, 5, 3);
         assert_eq!(write(&mut slots, &picture, &[third]), None);
         assert_eq!(held(&slots, 1), shown);
-        // Released, the first gets that change and the one it missed.
+        // Once released, the first slot gets both pending changes.
         slots.slots[0].busy = false;
         assert_eq!(write(&mut slots, &picture, &[third]), Some(0));
         assert_eq!(held(&slots, 0), picture);
@@ -957,7 +955,7 @@ mod tests {
             all.iter().for_each(|&(start, end)| add_rows(&mut ranges, start..end));
             starts_and_ends(&ranges)
         };
-        // A resize: the fresh slot, the new picture and its full redraw.
+        // Resizing allocates a fresh slot and redraws the full image.
         assert_eq!(added(&[(0, 8), (0, 8), (0, 8)]), [(0, 8)]);
         assert_eq!(added(&[(6, 8), (0, 2), (3, 4)]), [(0, 2), (3, 4), (6, 8)], "apart, in order");
         assert_eq!(added(&[(0, 2), (3, 4), (6, 8), (1, 7)]), [(0, 8)], "one across several");

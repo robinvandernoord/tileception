@@ -3,23 +3,21 @@
 //!
 //! Super+Caps Lock (the `game-mode` command) switches it for the focused
 //! window. It also comes on by itself, whichever launcher started the game:
-//! for the focused window when it is a game and is fullscreen or holds a
-//! pointer lock, and for any fullscreen window that locks the pointer and
-//! hides the cursor, as mouse-look does. It ends when the game loses the
-//! keyboard, and when one it came on for by itself leaves fullscreen and
-//! lets go of the pointer.
+//! when the focused game goes fullscreen or locks the pointer, or when any
+//! fullscreen window locks the pointer and hides the cursor for mouse-look.
+//! Tileception shortcuts resume when the game loses keyboard focus. Game mode
+//! stays with the window until it closes or, if enabled automatically, stops
+//! playing.
 //!
-//! What tells a game comes in two strengths (see [`Verdict`]). A strong
-//! signal makes the window a game: a window rule, the Wayland game content
-//! type, what runs it and what started it ([`identify`]), a library only
-//! games ship ([`crate::game_engines`]) and a registration with Feral
-//! GameMode ([`crate::feral_gamemode`]). A weak one (Unity, SDL or OpenAL in
-//! the process, an X11 window asking to bypass the compositor) is also true
-//! of video players, editors, kiosks and remote desktop clients, so it only
-//! lowers what the window must do: fullscreen with the pointer locked (the
-//! relative motion of mouse-look), with the cursor shown or not. A pointer
-//! that is only confined is not enough: remote desktop clients confine it
-//! too. Weak signals do not add up to a strong one.
+//! Strong signals identify a game (see [`Verdict`]). They include a window rule,
+//! the Wayland game content type, the program or its launcher ([`identify`]),
+//! a game-specific library ([`crate::game_engines`]) and Feral GameMode
+//! registration ([`crate::feral_gamemode`]). Weak signals include Unity, SDL
+//! or OpenAL in the process and an X11 compositor bypass request. They also
+//! occur in video players, editors, kiosks and remote desktop clients. With
+//! any number of weak signals, game mode requires fullscreen and a pointer
+//! lock for relative motion. The cursor may stay visible. Confinement alone
+//! is insufficient because remote desktop clients also confine the pointer.
 
 use std::{
     collections::HashMap,
@@ -62,14 +60,13 @@ const FADE_IN: f64 = 0.12;
 const FADE_OUT: f64 = 0.4;
 /// Ancestors looked at before giving up, well past any launcher's depth.
 const MAX_ANCESTORS: usize = 32;
-/// When a process that was not a game is looked at again, counted from the
-/// look before: a game loads its engine and registers with GameMode a
-/// while after its first window opens. After these it is left alone.
+/// Delay after each check before rechecking a process still unclassified as a
+/// game. Games may load their engine or register with GameMode after opening
+/// their first window. Stop rechecking after these retries.
 const LOOK_AGAIN: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
-/// How long an X11 window's bypass-compositor hint is taken as read.
+/// How long to reuse an X11 window's cached compositor bypass hint.
 const HINT_AGE: Duration = Duration::from_secs(1);
-/// How long an unanswered question about a hint is waited for before it is
-/// asked again.
+/// How long to wait before retrying an unanswered request for a bypass hint.
 const HINT_PATIENCE: Duration = Duration::from_secs(5);
 
 /// `tileception msg game-mode ...`.
@@ -108,13 +105,13 @@ pub struct GameMode {
     /// for by itself until that window stops playing or closes; each with
     /// whether it was fullscreen when it last had the keyboard.
     declined: HashMap<WindowId, bool>,
-    /// What each window's process says about being a game, worked out once
-    /// per app id (a window that changes it is looked at again) and, while
-    /// it is not a game, again at [`LOOK_AGAIN`].
+    /// Process classification per window and app ID. Refresh on app ID
+    /// changes and retry at [`LOOK_AGAIN`] while the process remains unclassified
+    /// as a game.
     identities: HashMap<WindowId, Identity>,
     /// The processes registered with Feral GameMode.
     pub(crate) registered: crate::feral_gamemode::Registered,
-    /// What each X11 window's bypass-compositor hint last said.
+    /// Latest compositor bypass hints for X11 windows.
     hints: Hints,
     /// When the toast was shown, and what it says.
     toast: Option<(Instant, Toast)>,
@@ -131,7 +128,7 @@ pub struct GameMode {
     chord_key: Option<Keycode>,
 }
 
-/// What an X11 window's bypass-compositor hint said, and when.
+/// Cached X11 compositor bypass hint and request timing.
 struct Hint {
     bypass: bool,
     /// When it was asked for, or answered.
@@ -140,15 +137,14 @@ struct Hint {
     pending: bool,
 }
 
-/// The bypass-compositor hints of the X11 windows seen, one each, read off
-/// the main thread: what is here is what Xwayland last said.
+/// Latest compositor bypass hints per X11 window, read off the main thread.
 #[derive(Default)]
 struct Hints(HashMap<u32, Hint>);
 
 impl Hints {
-    /// What is known of a window's hint, and whether to ask Xwayland again:
-    /// when it was never asked, when the answer is [`HINT_AGE`] old, or when
-    /// no answer came for [`HINT_PATIENCE`]. Asking marks it pending.
+    /// Returns the cached bypass hint and whether to request it from Xwayland.
+    /// Marks the hint pending on the first request, after [`HINT_AGE`] for
+    /// a cached response or after [`HINT_PATIENCE`] for an unanswered request.
     fn read(&mut self, window: u32, now: Instant) -> (bool, bool) {
         let Some(hint) = self.0.get_mut(&window) else {
             self.0.insert(window, Hint { bypass: false, when: now, pending: true });
@@ -163,8 +159,8 @@ impl Hints {
         (hint.bypass, true)
     }
 
-    /// Xwayland's answer for a window, which may be gone from here by now.
-    /// Returns whether it differs from what was known.
+    /// Stores Xwayland's response if the window is still tracked.
+    /// Returns whether the cached hint changed.
     fn answer(&mut self, window: u32, bypass: bool, now: Instant) -> bool {
         let Some(hint) = self.0.get_mut(&window) else { return false };
         let changed = hint.bypass != bypass;
@@ -174,9 +170,8 @@ impl Hints {
 }
 
 impl GameMode {
-    /// What Xwayland answered about an X11 window's bypass-compositor hint,
-    /// taken from the event loop. A hint that changed what the window
-    /// counts as is looked at straight away, not after [`RECHECK`].
+    /// Records Xwayland's bypass hint from the event loop. If the hint changed,
+    /// recheck the window without waiting for [`RECHECK`].
     pub(crate) fn answer_bypass(&mut self, window: u32, bypass: bool) {
         if self.hints.answer(window, bypass, Instant::now()) {
             self.last_check = None;
@@ -184,23 +179,22 @@ impl GameMode {
     }
 }
 
-/// What a window's process said when it was last looked at.
+/// Most recent game classification from a window's process.
 struct Identity {
     app_id: String,
     /// Why it is a game, by a strong signal.
     game: Option<String>,
     /// Why it may be one, by a weak signal.
     hint: Option<String>,
-    /// The process and its ancestors up to Tileception, which GameMode may
-    /// hold any of.
+    /// The process and its ancestors up to Tileception. GameMode may have
+    /// registered any of them.
     pids: Vec<Pid>,
     looked: Instant,
     looks: usize,
 }
 
 impl Identity {
-    /// Whether the process is due another look: only while it is not a
-    /// game, and a few times.
+    /// Returns whether an unclassified process is due for another check.
     fn stale(&self, now: Instant) -> bool {
         self.game.is_none()
             && self
@@ -211,8 +205,8 @@ impl Identity {
     }
 }
 
-/// Who keeps Tileception's shortcuts from the user for the window with the
-/// keyboard: game mode, an X11 game's keyboard grab, or both at once.
+/// What suppresses Tileception shortcuts in the focused window: game mode,
+/// an X11 game's keyboard grab, or both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Holders {
     game: bool,
@@ -224,37 +218,35 @@ impl Holders {
         self.game || self.grab
     }
 
-    /// Super+Caps Lock, the way out: one press lets go of everything.
+    /// Returns the shortcut state after Super+Caps Lock clears both causes.
     fn after_way_out(self) -> Self {
         Self { game: false, grab: false }
     }
 
-    /// What the toast says after the way out, when the shortcuts work
-    /// again: that game mode is off when it was on, else that the keyboard
-    /// was taken back from the grab.
+    /// Reports that game mode ended if it was active. Otherwise reports that
+    /// Tileception restored its shortcuts despite the grab.
     fn toast_after_way_out(self) -> Toast {
         debug_assert!(!self.after_way_out().any());
         if self.game { Toast::Off } else { Toast::GrabAside }
     }
 
-    /// What the toast says when game mode ended: that the shortcuts work
-    /// again, unless a grab still has every key.
+    /// Shows the grab notice if a grab still receives keys. Otherwise confirms
+    /// that game mode ended and shortcuts are available.
     fn toast_after_game_mode(self) -> Toast {
         if self.grab { Toast::Grab } else { Toast::Off }
     }
 }
 
-/// What the toast at the top of the screen says.
+/// Game mode and keyboard grab notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Toast {
     /// Game mode is on, and how to leave it.
     On,
     /// Game mode is off.
     Off,
-    /// An X11 game's keyboard grab takes every key, and how to set it
-    /// aside.
+    /// An X11 game holds the keyboard. Show how to restore shortcuts.
     Grab,
-    /// The grab was set aside.
+    /// Tileception shortcuts are available again.
     GrabAside,
 }
 
@@ -269,15 +261,14 @@ impl Toast {
 enum Verdict {
     /// A game, by a strong signal.
     Game(String),
-    /// Perhaps a game, by a weak signal: it counts with what the window
-    /// does (see [`Play::playing`]).
+    /// A weak game signal. Check the window's behaviour with [`Play::playing`].
     Hint(String),
     NotGame,
     /// A window rule says it is not a game.
     RuledOut,
 }
 
-/// How sure a window is a game.
+/// Strength of the game classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sure {
     Game,
@@ -299,13 +290,11 @@ struct Play {
 }
 
 impl Play {
-    /// Whether this is playing, for a window that is this sure a game. The
-    /// less is known, the more the window must do: a game need only be
-    /// fullscreen or lock the pointer; a hinted one must be fullscreen and
-    /// lock it (a fullscreen film holds none; Blender, which maps SDL and
-    /// OpenAL, locks the pointer to drag a value, but in a window; a
-    /// fullscreen remote desktop client built on SDL only confines it);
-    /// anything else must also hide the cursor.
+    /// Checks whether the window meets the requirements for its classification.
+    /// A known game needs fullscreen or a pointer lock. A weak signal needs both.
+    /// Fullscreen video has no lock, Blender locks the pointer while dragging
+    /// a value in a window, and fullscreen SDL remote desktop clients confine
+    /// the pointer. Without a signal, the window must also hide the cursor.
     fn playing(self, sure: Sure) -> bool {
         match sure {
             Sure::Game => self.fullscreen || self.locked,
@@ -388,12 +377,12 @@ impl Tileception {
             // What the focused window counts as, to see why game mode
             // stays off for it.
             return match self.keyboard_window() {
-                Some(window) => format!("game mode off; window {} game: {}", window.0, why(self.verdict(window))),
+                Some(window) => format!("game mode off. Window {}: {}", window.0, why(self.verdict(window))),
                 None => "game mode off".into(),
             };
         };
-        let how = if active.manual { "switched on" } else { "by itself" };
-        format!("game mode on window {} ({how}); game: {}", active.window.0, why(self.verdict(active.window)))
+        let how = if active.manual { "manual" } else { "automatic" };
+        format!("game mode on for window {} ({how}): {}", active.window.0, why(self.verdict(active.window)))
     }
 
     fn enter_game_mode(&mut self, window: WindowId, manual: bool) {
@@ -667,18 +656,17 @@ impl Tileception {
         }
     }
 
-    /// Whether a window counts as a game, whether or not game mode is on
-    /// for it: what an X11 keyboard grab asks. Only a strong signal counts:
-    /// a weak one also needs the window to be playing, which a grab does not
-    /// tell.
+    /// Returns whether the window has a strong game signal, regardless of
+    /// whether game mode is active. X11 grabs use this check because a weak
+    /// signal also needs evidence of play beyond the grab.
     pub(crate) fn counts_as_game(&mut self, window: WindowId) -> bool {
         self.is_game(window) == Some(Sure::Game)
     }
 
-    /// Whether, and why, a window is a game. Rules, the content type,
-    /// GameMode's registrations and an X11 window's hint are asked every
-    /// time, as they can change; the process once per app id, and a few
-    /// times more while it is not a game.
+    /// Classifies a window and records the reason. Checks rules, content type,
+    /// GameMode registration and the X11 hint for changes on each call.
+    /// Inspects the process once per app ID and retries while it remains
+    /// unclassified as a game.
     fn verdict(&mut self, window_id: WindowId) -> Verdict {
         let Some(window) = self.windows.get(&window_id) else { return Verdict::NotGame };
         let app_id = crate::state::app_id(window);
@@ -713,23 +701,22 @@ impl Tileception {
         let engine = identity.hint.clone();
         let bypass = x11.is_some_and(|x11| self.bypasses_compositor(x11, now));
         if remote {
-            // These grab the pointer and use SDL for the remote screen they
-            // show; weak signs say nothing of a game here.
+            // Remote desktop clients can grab the pointer and use SDL to
+            // display the remote screen. Ignore weak signals for these apps.
             return Verdict::NotGame;
         }
         match (engine, bypass) {
-            (Some(engine), true) => Verdict::Hint(format!("{engine}, and asks to bypass the compositor")),
+            (Some(engine), true) => Verdict::Hint(format!("{engine} and requests compositor bypass")),
             (Some(engine), false) => Verdict::Hint(engine),
-            (None, true) => Verdict::Hint("asks to bypass the compositor".into()),
+            (None, true) => Verdict::Hint("requests compositor bypass".into()),
             (None, false) => Verdict::NotGame,
         }
     }
 
-    /// Whether an X11 window sets `_NET_WM_BYPASS_COMPOSITOR` to 1, as last
-    /// known. Xwayland is asked again once the answer is [`HINT_AGE`] old,
-    /// but never waited for: until it answers, the window counts as it did
-    /// (or, never asked, as not asking), and the answer, when it changes
-    /// anything, brings the next look forward.
+    /// Returns the cached value of whether `_NET_WM_BYPASS_COMPOSITOR` is 1.
+    /// Requests an asynchronous refresh after [`HINT_AGE`]. Uses the cached
+    /// value while waiting, or false before the first response. A changed
+    /// hint triggers an early recheck.
     fn bypasses_compositor(&mut self, x11: u32, now: Instant) -> bool {
         let (bypass, ask) = self.game.hints.read(x11, now);
         if ask {
@@ -780,8 +767,8 @@ impl Tileception {
         let title = match toast {
             Toast::On => "Game mode on",
             Toast::Off => "Game mode off",
-            Toast::Grab => "This window has every key",
-            Toast::GrabAside => "Keyboard taken back",
+            Toast::Grab => "Game grabbed the keyboard",
+            Toast::GrabAside => "Shortcuts restored",
         };
         painter.text(
             title,
@@ -790,7 +777,7 @@ impl Tileception {
         );
         let keys = match toast {
             Toast::On => format!("{} to turn off", self.game_exit_label()),
-            Toast::Grab => format!("{} to take them back", self.game_exit_label()),
+            Toast::Grab => format!("{} to restore shortcuts", self.game_exit_label()),
             Toast::Off | Toast::GrabAside => {
                 let mods = if self.nested { "Alt" } else { "Super" };
                 format!("{mods} shortcuts work again")
@@ -805,12 +792,10 @@ impl Tileception {
     }
 }
 
-/// The process behind a window: the X11 client's own, or the Wayland
-/// client's (an X11 window's Wayland client would be Xwayland). An X11
-/// client is asked of the X server, which knows the process on the other
-/// end of its socket: the `_NET_WM_PID` a window carries is the number the
-/// program has for itself, which inside a Flatpak or other sandbox with its
-/// own process ids is another process's out here.
+/// Returns the application PID for a Wayland or X11 window. For X11, prefer
+/// the X server's client PID, which identifies the application rather than
+/// Xwayland. Fall back to `_NET_WM_PID`, which can refer to an unrelated host
+/// process when a Flatpak or another sandbox reports its own namespace PID.
 fn window_pid(state: &Tileception, window: &smithay::desktop::Window) -> Option<u32> {
     if let Some(x11) = window.x11_surface() {
         return x11.get_client_pid().ok().filter(|pid| *pid != 0).or_else(|| x11.pid());
@@ -846,10 +831,9 @@ fn read_process(proc: &Path, pid: u32) -> Option<Process> {
     })
 }
 
-/// The Flatpak app the process in `dir` runs in: named by its systemd
-/// scope, or else by the `.flatpak-info` every Flatpak sandbox has at its
-/// root, which is how the desktop portals tell too. The file is there
-/// whoever started the sandbox, a scope only when systemd made one.
+/// Identifies the Flatpak app for the process in `dir` from its systemd scope
+/// or its sandbox's `.flatpak-info`. Desktop portals also read this file.
+/// Every Flatpak sandbox has it, regardless of how it was launched.
 fn flatpak_of(dir: &Path) -> Option<String> {
     let cgroup = std::fs::read_to_string(dir.join("cgroup")).unwrap_or_default();
     if let Some(app) = flatpak_app(&cgroup) {
@@ -859,7 +843,7 @@ fn flatpak_of(dir: &Path) -> Option<String> {
     flatpak_info_app(&info).map(str::to_owned)
 }
 
-/// The app a sandbox's `.flatpak-info` names: `name` under `[Application]`.
+/// Reads `name` from the `[Application]` section of `.flatpak-info`.
 fn flatpak_info_app(info: &str) -> Option<&str> {
     let lines = info.lines().map(str::trim).skip_while(|line| *line != "[Application]").skip(1);
     lines.take_while(|line| !line.starts_with('[')).find_map(|line| {
@@ -868,10 +852,10 @@ fn flatpak_info_app(info: &str) -> Option<&str> {
     })
 }
 
-/// Lutris starts every game under its `lutris-wrapper`, which stays the
-/// game's ancestor after Lutris itself is closed: it adopts the game's
-/// orphaned processes. It renames itself `lutris-wrapper: <game>` where it
-/// can, and is otherwise a Python script of that name.
+/// Recognises `lutris-wrapper`, which starts each Lutris game and adopts its
+/// orphaned processes if Lutris exits. It uses `lutris-wrapper: <game>` as
+/// its process title when possible. Otherwise it runs as a Python script of
+/// that name.
 fn is_lutris_wrapper(process: &Process) -> bool {
     process.cmdline.first().is_some_and(|first| first.starts_with("lutris-wrapper:"))
         || process
@@ -881,8 +865,8 @@ fn is_lutris_wrapper(process: &Process) -> bool {
             .any(|arg| Path::new(arg).file_name().is_some_and(|name| name == "lutris-wrapper"))
 }
 
-/// A process, told from another that gets its process id later: the id
-/// with the moment the process started, which no process after it shares.
+/// Process identity including its start time, so it remains distinct when
+/// the PID is reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Pid {
     pub pid: u32,
@@ -967,7 +951,7 @@ fn is_game_entry(app: &tileception_apps::App) -> bool {
     app.categories.iter().any(|category| category == "Game")
 }
 
-/// What one look at a window's process found.
+/// Game signals and process ancestry from one inspection.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Look {
     /// Why it is a game.
@@ -978,8 +962,8 @@ struct Look {
     pids: Vec<Pid>,
 }
 
-/// Looks at the process `pid` of a window with `app_id`: what runs it and
-/// what started it ([`identify`]), then the engines it has loaded.
+/// Checks process `pid` for window `app_id`. Identifies the program or
+/// launcher with [`identify`] before inspecting its loaded libraries.
 fn look(proc: &Path, pid: Option<u32>, own_pid: u32, app_id: &str, apps: &AppIndex) -> Look {
     use crate::game_engines::{Strength, engines_of, names};
     let mut look = Look { game: identify(proc, pid, own_pid, app_id, apps), ..Look::default() };
@@ -993,9 +977,8 @@ fn look(proc: &Path, pid: Option<u32>, own_pid: u32, app_id: &str, apps: &AppInd
     look
 }
 
-/// A process and its ancestors, the nearest first, up to but without
-/// `own_pid` and init, each with its start time: an ancestor that is gone
-/// by now may have its process id given to an unrelated process.
+/// Returns the process and its nearest ancestors with their start times to
+/// detect PID reuse. Stops before `own_pid` or init.
 fn lineage(proc: &Path, pid: u32, own_pid: u32) -> Vec<Pid> {
     let mut pids: Vec<Pid> = Vec::new();
     let mut pid = pid;

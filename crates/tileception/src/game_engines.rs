@@ -1,27 +1,23 @@
-//! Game engine libraries mapped into a process, read from its
-//! `/proc/<pid>/maps`: one of the ways [`crate::game`] tells a game.
+//! Reads game engine libraries from a process's `/proc/<pid>/maps` for
+//! [`crate::game`]. Libraries provide two kinds of evidence.
 //!
-//! A library either settles it or only hints at it:
-//!
-//! - **Strong**, a game on its own: FMOD, the Steamworks API and Feral
-//!   GameMode's client library. Only games ship these.
-//! - **Weak**, a hint that counts only with what the window does: Unity's
-//!   player, SDL and OpenAL. Plenty of ordinary programs map them. Every
-//!   Linux build made with Unity ships `UnityPlayer.so`, an architectural
-//!   walkthrough or a kiosk as much as a game; FFmpeg's libavdevice links
-//!   SDL and OpenAL, and through it every player built on FFmpeg (mpv,
-//!   VLC's plugins); Blender links both, emulator front ends and audio tools
-//!   one or the other. Unity makes a game with a strong library beside it
-//!   (Unity games on Steam map the Steamworks API). Weak libraries together
-//!   are no stronger than one.
+//! - **Strong** libraries identify a game. Only games ship FMOD, the Steamworks
+//!   API and Feral GameMode's client library.
+//! - **Weak** libraries count only with the window's behaviour. Every Unity
+//!   build on Linux ships `UnityPlayer.so`, including walkthroughs and kiosks.
+//!   FFmpeg's libavdevice links SDL and OpenAL, as do players built on it
+//!   (mpv and VLC's plugins). Blender links both, and emulator front ends and
+//!   audio tools link one or the other. A Unity game may also load a strong
+//!   library, such as the Steamworks API on Steam. Multiple weak libraries
+//!   carry the same weight as one.
 
 use std::{io::Read as _, path::Path};
 
-/// The most of a process's map that is read: a large game's is under a
-/// megabyte.
+/// Maximum bytes read from a process's maps file. Even a large game's maps
+/// file is under a megabyte.
 const MAPS_LIMIT: u64 = 8 * 1024 * 1024;
 
-/// How much a library says about its process.
+/// Strength of a library as evidence that the process is a game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Strength {
     /// Only games map it.
@@ -30,7 +26,7 @@ pub enum Strength {
     Weak,
 }
 
-/// A library a game engine or game service comes as.
+/// A game engine or game service library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Engine {
     pub name: &'static str,
@@ -44,7 +40,7 @@ const GAMEMODE: Engine = Engine { name: "GameMode", strength: Strength::Strong }
 const SDL: Engine = Engine { name: "SDL", strength: Strength::Weak };
 const OPENAL: Engine = Engine { name: "OpenAL", strength: Strength::Weak };
 
-/// The engine a mapped file belongs to, by its file name.
+/// Identifies an engine by the mapped library's filename.
 fn engine_of(file_name: &str) -> Option<Engine> {
     // `libSDL2-2.0.so.0.3000.0`: the name up to `.so`, without `lib`.
     let (stem, _) = file_name.split_once(".so")?;
@@ -74,8 +70,8 @@ fn engine_of(file_name: &str) -> Option<Engine> {
     }
 }
 
-/// The engines among the files a process has mapped, from the text of its
-/// `/proc/<pid>/maps`, each once, the strong ones first.
+/// Returns distinct engines from the text of `/proc/<pid>/maps`, with
+/// strong signals first.
 pub fn engines(maps: &str) -> Vec<Engine> {
     let mut found: Vec<Engine> = Vec::new();
     for line in maps.lines() {
@@ -93,8 +89,8 @@ pub fn engines(maps: &str) -> Vec<Engine> {
     found
 }
 
-/// The engines mapped into process `pid`; none when it is gone or its map
-/// is not ours to read.
+/// Returns the engines mapped into process `pid`. Returns an empty list
+/// if the process is gone or its maps file is unreadable.
 pub fn engines_of(proc: &Path, pid: u32) -> Vec<Engine> {
     let Ok(file) = std::fs::File::open(proc.join(pid.to_string()).join("maps")) else { return Vec::new() };
     let mut bytes = Vec::new();
@@ -104,7 +100,7 @@ pub fn engines_of(proc: &Path, pid: u32) -> Vec<Engine> {
     engines(&String::from_utf8_lossy(&bytes))
 }
 
-/// The names of the engines of one strength, for saying why: `SDL and OpenAL`.
+/// Lists engine names of one strength, for example `SDL and OpenAL`.
 pub fn names(engines: &[Engine], strength: Strength) -> Option<String> {
     let names: Vec<&str> =
         engines.iter().filter(|engine| engine.strength == strength).map(|engine| engine.name).collect();

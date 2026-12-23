@@ -1,8 +1,8 @@
 name: Deb Cargo cache
 
-# Downloads the crates the .deb builds in release.yml need and caches them.
-# Release tags can restore caches saved on master, but not each other's, so
-# this runs on master. One cache serves every suite and architecture.
+# Cache the crates needed for the .deb builds in release.yml.
+# Release tags can restore caches from master. A cache saved under one tag
+# is unavailable to later tags. One cache serves every suite and architecture.
 
 on:
   push:
@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      # The paths must match release.yml's exactly, or it finds no cache.
+      # Keep the paths identical to release.yml so it can restore this cache.
       - uses: actions/cache@v4
         with:
           path: |
@@ -38,7 +38,7 @@ jobs:
       - name: Fetch the workspace's crates
         run: CARGO_HOME=~/.cache/tileception-deb-cargo cargo fetch --locked
       - name: Fetch the clipboard helper and its crates
-        # cargo install has no fetch-only mode; the small build is discarded.
+        # Discard the build output. cargo install has no fetch-only mode.
         run: |
           export CARGO_HOME=~/.cache/tileception-deb-cargo
           CARGO_TARGET_DIR="$RUNNER_TEMP/clipboard-helper" scripts/build-clipboard-helper.sh --package

@@ -3,10 +3,10 @@
 //! starts on Tileception's own interface (launcher, bar, panels, Overview,
 //! gaps and tabs) acts as the left mouse button there.
 //!
-//! Some programs, mostly terminals, take touch but only turn the first finger
-//! into a mouse, so they cannot be scrolled by touch. In those (see
-//! [`TOUCH_SCROLL_APPS`] and `touch_scroll` in `[[rules]]`) one finger still
-//! goes to the program, and two fingers scroll like on a touchpad.
+//! Some programs, mostly terminals, turn the first touch into a mouse press
+//! and cannot scroll by touch. For these programs (see [`TOUCH_SCROLL_APPS`]
+//! and `touch_scroll` in `[[rules]]`), pass through one finger and use two
+//! fingers to scroll as on a touchpad.
 //!
 //! Tileception keeps a few gestures for itself: a swipe in from a screen edge
 //! (`TouchEdgeTop` and the others in `[binds]`), three or more fingers that
@@ -45,11 +45,12 @@ const PINCH_IN: f64 = 0.7;
 const PINCH_OUT: f64 = 1.4;
 /// Fingers landing within this many milliseconds of the first form one gesture.
 const TOGETHER_MS: u32 = 400;
-/// How far the middle of two fingers travels before they scroll: less is a tap.
+/// Minimum travel of the midpoint between two fingers to start scrolling.
+/// Shorter movements count as taps.
 const SCROLL_TRAVEL: f64 = 8.0;
 
-/// How far a program scrolls for what it is sent, which decides how much to
-/// send so that its content stays under the fingers.
+/// Converts finger travel to the scroll units each program uses so the content
+/// follows the fingers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ScrollSpeed {
     /// VTE for GTK 3 moves a tenth of its rows for every 10 units, so a unit
@@ -60,10 +61,9 @@ enum ScrollSpeed {
     Pixels,
 }
 
-/// Programs that cannot be scrolled by touch, by app id or X11 class:
-/// terminals built on VTE, which select text with a finger. Ghostty, foot and
-/// Alacritty are left out, as they scroll by touch themselves. `touch_scroll`
-/// in a window rule overrides this.
+/// App IDs and X11 classes of VTE terminals that select text on touch and need
+/// Tileception to scroll. Ghostty, foot and Alacritty scroll by touch on their
+/// own. A `touch_scroll` window rule overrides this list.
 const TOUCH_SCROLL_APPS: [(&str, ScrollSpeed); 10] = [
     // GNOME Terminal: on Wayland, as X11 class, and its application's name.
     ("gnome-terminal-server", ScrollSpeed::Rows),
@@ -79,12 +79,12 @@ const TOUCH_SCROLL_APPS: [(&str, ScrollSpeed); 10] = [
     ("lxterminal", ScrollSpeed::Rows),
 ];
 
-/// The speed of a program known to need its two-finger scrolling done for it.
+/// Returns the scroll speed for a listed program.
 fn known_scroll_speed(app_id: &str) -> Option<ScrollSpeed> {
     TOUCH_SCROLL_APPS.iter().find(|(known, _)| known.eq_ignore_ascii_case(app_id)).map(|(_, speed)| *speed)
 }
 
-/// How much to scroll per point the fingers travel, in a window `height` high.
+/// Returns the scroll units per point of finger travel for a window of `height`.
 fn scroll_factor(speed: ScrollSpeed, height: f64) -> f64 {
     match speed {
         ScrollSpeed::Rows => (100.0 / height.max(1.0)).min(1.0),
@@ -144,14 +144,14 @@ enum Mode {
 struct Scroll {
     window: WindowId,
     speed: ScrollSpeed,
-    /// The finger the program knows about, until the scrolling starts.
+    /// First finger, passed to the program until scrolling starts.
     first: TouchSlot,
-    /// The one that joined it, which the program never sees.
+    /// Second finger, which Tileception handles internally.
     second: TouchSlot,
-    /// The middle of the two when it was last looked at.
+    /// Last recorded midpoint between the fingers.
     centre: Point<f64, Logical>,
-    /// Where the program last saw the first finger: it hears nothing of the
-    /// movement while the two may still scroll.
+    /// Last position sent to the program for the first finger. Delay sending
+    /// further motion while the gesture could still become a scroll.
     seen: Point<f64, Logical>,
     /// Where the pointer is while they scroll; `None` before they do.
     aim: Option<Point<f64, Logical>>,
@@ -277,8 +277,8 @@ impl Tileception {
         }
     }
 
-    /// Another finger: it scrolls with the first where the program cannot, and
-    /// is touch for the program otherwise.
+    /// Starts two-finger scrolling in windows that need it. Otherwise forwards
+    /// the touch to the program.
     fn touch_join(&mut self, slot: TouchSlot, pos: Point<f64, Logical>, time: u32) {
         let scroll = if self.touch.mode == Some(Mode::Client) { self.touch_scroll_joined(slot, pos) } else { None };
         match scroll {
@@ -296,13 +296,13 @@ impl Tileception {
         }
     }
 
-    /// The window a touch at `pos` reaches, if it is a program's.
+    /// Returns the application window that receives a touch at `pos`.
     fn touch_window(&self, pos: Point<f64, Logical>) -> Option<WindowId> {
         self.window_of_surface(&self.touch_target(pos)?.0)
     }
 
-    /// Whether two fingers on a window scroll it, and how fast: a rule says
-    /// so, or it is a program known to need it.
+    /// Returns the scroll speed from the window rule or the list of programs
+    /// that need two-finger scrolling.
     fn touch_scroll_speed(&self, window_id: WindowId) -> Option<ScrollSpeed> {
         let window = self.windows.get(&window_id)?;
         let app_id = crate::state::app_id(window);
@@ -310,19 +310,19 @@ impl Tileception {
         let known = known_scroll_speed(&app_id);
         match crate::rules::decide(&self.config.file.rules, &app_id, &title).touch_scroll {
             Some(false) => None,
-            // The speed between the others, for a program not known here.
+            // Use a speed between the known values for an unlisted program.
             Some(true) => Some(known.unwrap_or(ScrollSpeed::Pixels)),
             None => known,
         }
     }
 
-    /// The scrolling that a finger landing at `pos` starts, as the second one
-    /// on a window that needs it.
+    /// Returns the initial scroll state if a touch at `pos` is the second
+    /// finger on a window that needs two-finger scrolling.
     fn touch_scroll_joined(&self, second: TouchSlot, pos: Point<f64, Logical>) -> Option<Scroll> {
         let mut others = self.touch.fingers.iter().filter(|(slot, _)| **slot != second);
         let (Some((first, finger)), None) = (others.next(), others.next()) else { return None };
-        // The window that has the first finger, which may no longer be what
-        // lies under it.
+        // Use the window that received the first touch even if another window
+        // is now under that finger.
         let start = self.seat.get_touch()?.grab_start_data()?;
         let window = self.window_of_surface(&start.focus?.0)?;
         if self.touch_window(pos) != Some(window) {
@@ -345,8 +345,8 @@ impl Tileception {
             return;
         }
         if starting {
-            // Lifting the finger ends the press the program made of it, where
-            // a cancel would leave some with the button held.
+            // Send a release to end the emulated mouse press. Cancelling leaves the
+            // button pressed in some programs.
             self.touch_send_up(scroll.first, time);
             // The middle may be over something else, such as a floating window.
             let aim = Some(scroll.centre).filter(|middle| self.touch_window(*middle) == Some(scroll.window));
@@ -368,8 +368,8 @@ impl Tileception {
         self.touch_scroll_send(amount(delta.x), amount(delta.y), time);
     }
 
-    /// Points at what the fingers scroll, unless a mouse button is held: the
-    /// drag, a program's or Tileception's own, would follow.
+    /// Moves the pointer to the scroll target unless a mouse button is held.
+    /// Moving it then would move an application or Tileception drag.
     fn touch_scroll_aim(&mut self, aim: Point<f64, Logical>, time: u32) {
         if !self.buttons_held.is_empty() {
             return;
@@ -388,7 +388,7 @@ impl Tileception {
         self.on_motion(aim, time);
     }
 
-    /// Whether scrolling still reaches the window it started on.
+    /// Returns whether scrolling still reaches the original window.
     fn touch_scroll_reaches(&self, scroll: &Scroll) -> bool {
         let covered = self.shot.is_some()
             || self.colour_pick.is_some()
@@ -402,14 +402,14 @@ impl Tileception {
             && pointer.current_focus().and_then(|focus| self.window_of_surface(&focus)) == Some(scroll.window)
     }
 
-    /// The fingers are not the program's after all, such as when a third makes
-    /// it a gesture. A finger it still has is taken back, as lifting it could
-    /// click what is under it.
+    /// Withdraws the touches when Tileception takes over, such as when a third
+    /// finger starts a gesture. Cancel any touch the client still has because
+    /// releasing it could click the control under the finger.
     fn touch_scroll_cancel(&mut self, scroll: Scroll, time: u32) {
         if scroll.aim.is_none() {
             let touch = self.seat.get_touch().expect("seat has touch");
-            // Smithay only cancels a finger with something new since the last
-            // frame, so it goes once more to where it already is.
+            // Resend the current position. Smithay only cancels a touch with an
+            // event since the previous frame.
             touch.motion(self, None, &MotionEvent { slot: scroll.first, location: scroll.seen, time });
             touch.cancel(self);
         } else {
@@ -417,8 +417,7 @@ impl Tileception {
         }
     }
 
-    /// Tells the program where the first finger went while the two could still
-    /// have scrolled.
+    /// Sends the delayed first-finger movement after ruling out scrolling.
     fn touch_scroll_catch_up(&mut self, scroll: &Scroll, time: u32) {
         let Some(finger) = self.touch.fingers.get(&scroll.first).copied() else { return };
         if finger.now != scroll.seen {
@@ -428,8 +427,8 @@ impl Tileception {
         }
     }
 
-    /// One of the two fingers lifted. The program goes on by itself if it
-    /// scrolls kinetically.
+    /// Ends the scroll when either finger lifts. The program can continue
+    /// scrolling if it supports kinetic scrolling.
     fn touch_scroll_end(&mut self, scroll: Scroll, time: u32) {
         if scroll.aim.is_none() {
             self.touch_scroll_catch_up(&scroll, time);
@@ -450,7 +449,7 @@ impl Tileception {
         });
     }
 
-    /// Lifts a finger the program knows about.
+    /// Sends a release for a touch the program received.
     fn touch_send_up(&mut self, slot: TouchSlot, time: u32) {
         let touch = self.seat.get_touch().expect("seat has touch");
         touch.up(self, &UpEvent { slot, serial: SERIAL_COUNTER.next_serial(), time });
@@ -616,7 +615,7 @@ impl Tileception {
             // A finger lifted before the gesture counted: the rest would
             // move its middle, so it ends here.
             Some(Mode::Gesture { .. }) => self.touch.mode = Some(Mode::Done),
-            // It left before the two scrolled: the first goes on by itself.
+            // The second finger lifted before scrolling. Resume the first touch.
             Some(Mode::Scroll(scroll)) if scroll.aim.is_none() && scroll.second == slot => {
                 self.touch_scroll_catch_up(&scroll, time);
                 self.touch.mode = Some(Mode::Client);
@@ -800,8 +799,7 @@ mod tests {
     }
 }
 
-/// What a program gets from fingers on its window, with a real client on the
-/// other end of the socket.
+/// Checks touch events received by a real client over the compositor socket.
 #[cfg(test)]
 #[path = "touch_client_tests.rs"]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]

@@ -13,10 +13,9 @@
 # Environment: DEB_VERSION and DEB_MAINTAINER as for build-deb.sh, DEB_ARCHS,
 # DEB_SUITE (override the image's codename; debian:sid defaults to sid),
 # RUST_TOOLCHAIN (default: stable), DOCKER_ARGS for extra `docker run`
-# options (a proxy, a CA certificate), and DEB_CARGO_CACHE, a directory that
-# keeps Cargo's registry/ and git/ between builds, so crates are downloaded
-# once. Its files are handed to the calling user after each build, even a
-# failed one.
+# options (a proxy, a CA certificate), and DEB_CARGO_CACHE. Set DEB_CARGO_CACHE
+# to reuse Cargo's registry/ and git/ downloads across builds. The container
+# returns ownership of cached files to the invoking user even if a build fails.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -32,7 +31,7 @@ epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
 cargo_cache=""
 if [ -n "${DEB_CARGO_CACHE:-}" ]; then
     mkdir -p "$DEB_CARGO_CACHE/registry" "$DEB_CARGO_CACHE/git"
-    # docker takes a relative path for a volume name.
+    # Use an absolute path so Docker treats it as a bind mount.
     cargo_cache=$(realpath "$DEB_CARGO_CACHE")
 fi
 

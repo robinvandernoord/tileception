@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Lookups remembered, found or not, before starting over.
+/// Maximum cached lookups, including misses, before clearing the cache.
 const CACHE_LIMIT: usize = 1024;
 
 type Cache = HashMap<(String, u32, u32), Option<PathBuf>>;
@@ -41,8 +41,8 @@ impl Directory {
 }
 
 impl IconLookup {
-    /// Search roots contain theme directories. Recreate this value to invalidate caches:
-    /// a lookup is otherwise only repeated after `CACHE_LIMIT` others.
+    /// Search roots contain theme directories. Recreate this value to clear the
+    /// caches. Entries otherwise persist until the cache reaches `CACHE_LIMIT`.
     pub fn new(theme: &str, search_dirs: &[PathBuf]) -> Self {
         let mut themes = Vec::new();
         let mut visited = HashSet::new();
@@ -172,7 +172,7 @@ mod tests {
             icons.find(&format!("missing-tileception-icon-{index}"), 32, 1);
             assert!(icons.cache.borrow().len() <= CACHE_LIMIT);
         }
-        // It started over twice, keeping the newest.
+        // The cache cleared twice and kept the newest lookup.
         assert_eq!(icons.cache.borrow().len(), 1);
         assert!(icons.cache.borrow().contains_key(&(format!("missing-tileception-icon-{}", CACHE_LIMIT * 2), 32, 1)));
     }

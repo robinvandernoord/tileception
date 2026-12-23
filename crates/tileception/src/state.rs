@@ -211,7 +211,7 @@ pub struct Tileception {
     /// Set by a lock screen or greeter key to repeat while it is held.
     pub greeter_repeat: Option<crate::key_repeat::Repeat>,
     pub pending_press: Option<PendingPress>,
-    /// Buttons held down now, whoever took the press.
+    /// Pressed mouse buttons, regardless of which target received the press.
     pub(crate) buttons_held: std::collections::HashSet<u32>,
     pub terminal: String,
     pub ipc_socket: Option<std::path::PathBuf>,

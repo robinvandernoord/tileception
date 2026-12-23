@@ -1,14 +1,12 @@
-//! The games registered with Feral GameMode, one of the ways
-//! [`crate::game`] tells a game.
+//! Tracks Feral GameMode registrations for [`crate::game`].
 //!
-//! A game, or the launcher that starts it (Lutris, Heroic, `gamemoderun`),
-//! registers the game's process with `gamemoded` on the session bus.
-//! Tileception listens to that daemon: it asks `ListGames` and follows
-//! `GameRegistered` and `GameUnregistered` (GameMode 1.4 and later). It
-//! neither takes the daemon's name nor starts it, so without GameMode
-//! installed or running there is simply nothing registered. Sandboxed
-//! games register through the GameMode portal, which hands the daemon their
-//! process ids as seen from outside, the same ones Tileception sees.
+//! Games and launchers such as Lutris, Heroic and `gamemoderun` register game
+//! processes with `gamemoded` on the session bus. Tileception calls `ListGames`
+//! and listens for `GameRegistered` and `GameUnregistered` (GameMode 1.4 and
+//! later). Tileception never starts the daemon or claims its bus name. Without
+//! a running daemon, the registry is empty. Sandboxed games use the GameMode
+//! portal, which passes host process IDs to the daemon so Tileception can
+//! match them.
 
 use std::{
     collections::HashSet,
@@ -30,9 +28,8 @@ const PATH: &str = "/com/feralinteractive/GameMode";
 const INTERFACE: &str = "com.feralinteractive.GameMode";
 const BUS: &str = "org.freedesktop.DBus";
 
-/// The processes GameMode holds as games, shared with the compositor. Each
-/// is kept with the moment it started, read when it was registered: a
-/// process id given later to another process is not the game.
+/// GameMode registrations shared with the compositor. Store each process's
+/// start time at registration to distinguish reused process IDs.
 #[derive(Clone)]
 pub struct Registered {
     games: Arc<Mutex<HashSet<Pid>>>,
@@ -46,7 +43,7 @@ impl Default for Registered {
 }
 
 impl Registered {
-    /// Reads processes from `proc`, a pretend `/proc` in tests.
+    /// Uses `proc` to look up process information. Tests supply a fake `/proc`.
     pub fn with_proc(proc: impl Into<PathBuf>) -> Self {
         Self { games: Arc::default(), proc: Arc::new(proc.into()) }
     }
@@ -56,15 +53,15 @@ impl Registered {
         self.games.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The process as it is now; `None` when it is gone or no process id,
-    /// which cannot be told from a successor and so is not kept.
+    /// Returns the current process identity. Returns `None` if the PID is invalid
+    /// or the process is gone and cannot be distinguished from a later process.
     fn alive(&self, pid: i32) -> Option<Pid> {
         let pid = Pid::read(&self.proc, u32::try_from(pid).ok()?);
         pid.started.map(|_| pid)
     }
 
-    /// Whether any of these processes, the same ones and not just the same
-    /// process ids, is registered as a game.
+    /// Checks whether any of these processes is registered, matching both the
+    /// PID and start time.
     pub fn any_of(&self, processes: &[Pid]) -> bool {
         let registered = self.lock();
         !registered.is_empty()
@@ -83,7 +80,7 @@ impl Registered {
         }
     }
 
-    /// What `ListGames` answered replaces what was known.
+    /// Replaces the registry with the response from `ListGames`.
     fn replace(&self, pids: impl IntoIterator<Item = i32>) {
         *self.lock() = pids.into_iter().filter_map(|pid| self.alive(pid)).collect();
     }
@@ -104,8 +101,8 @@ struct Watch {
 }
 
 impl Watch {
-    /// Asks the daemon which games it holds, without starting it: a bus
-    /// with no GameMode answers with an error, which is ignored.
+    /// Queries the daemon without starting it. Ignores the bus error when
+    /// GameMode is unavailable.
     fn ask(&mut self) -> zbus::Result<()> {
         let call = Message::method_call(PATH, "ListGames")?
             .destination(NAME)?
@@ -133,8 +130,8 @@ impl Watch {
             (Type::Signal, Some(BUS), Some("NameOwnerChanged")) if sender.as_deref() == Some(BUS) => {
                 let (name, _, new_owner): (String, String, String) = message.body().deserialize()?;
                 if name == NAME {
-                    // A daemon that stopped holds no games, and one that
-                    // started may have been given some already.
+                    // Clear registrations when the daemon stops. Load any existing
+                    // registrations when a daemon appears.
                     self.registered.clear();
                     self.daemon = None;
                     self.asked = None;
@@ -196,7 +193,7 @@ impl crate::Tileception {
     /// Follows GameMode's registrations on the session bus, if there is one.
     pub fn start_gamemode_watch(&mut self) {
         if let Err(error) = Builder::session().and_then(|bus| watch(bus, &self.game.registered)) {
-            tracing::debug!("not following Feral GameMode: {error}");
+            tracing::debug!("could not watch Feral GameMode registrations: {error}");
         }
     }
 }
@@ -254,7 +251,7 @@ mod tests {
         assert!(!procs.held(&registered, &[5]));
     }
 
-    /// A pretend `/proc` with the processes the tests register.
+    /// A `/proc` fixture for registered processes.
     struct Procs(std::path::PathBuf);
 
     impl Procs {
@@ -272,8 +269,8 @@ mod tests {
             procs
         }
 
-        /// Makes process `pid` one that started at `started`, replacing
-        /// whichever had the id.
+        /// Sets the start time for `pid` to `started`, replacing any previous
+        /// process with the same PID.
         fn start(&self, pid: u32, started: u64) {
             let dir = self.0.join(pid.to_string());
             std::fs::create_dir_all(&dir).unwrap();
@@ -377,7 +374,7 @@ mod tests {
         eventually("the daemon's next registration is seen", || procs.held(&registered, &[5001]));
         assert!(!procs.held(&registered, &[7777]));
 
-        // A daemon that stops takes its games with it.
+        // Clear registrations when the daemon stops.
         drop(gamemoded);
         eventually("the games go with the daemon", || !procs.held(&registered, &[5000, 5001]));
     }
@@ -394,7 +391,7 @@ mod tests {
         assert!(!dbus.name_has_owner(NAME.try_into().unwrap()).unwrap());
         assert!(!procs.held(&registered, &[1, 4021]));
 
-        // One that starts later is asked what it holds.
+        // Load existing registrations when the daemon starts later.
         let gamemoded = daemon(&bus, &[4021]);
         eventually("a daemon started later is asked", || procs.held(&registered, &[4021]));
         emit(&gamemoded, "GameRegistered", 5000);

@@ -77,7 +77,7 @@ jobs:
     name: build (${{ matrix.release.suite }}, ${{ matrix.arch }})
     steps:
       - uses: actions/checkout@v4
-      # Restore only: a cache saved under a tag is invisible to later tags, so deb-cache.yml saves it from master.
+      # Restore the cache saved by deb-cache.yml on master. Later tags cannot see caches saved under this tag.
       - name: Restore the Cargo registry
         uses: actions/cache/restore@v4
         with:

@@ -22,7 +22,7 @@ use wasm_bindgen::prelude::*;
 
 /// The most bytes of one video frame collected before giving it up.
 const LARGEST_FRAME: usize = 8 * 1024 * 1024;
-/// A buffer for video frames up to this size is kept as it is.
+/// Video frame buffer capacity to keep without shrinking.
 const SPARE_FRAME: usize = 1024 * 1024;
 
 /// The certificate hashes to offer at this time (`serverCertificateHashes`):
@@ -82,13 +82,13 @@ struct Window {
     /// The parts of the video frame received so far.
     video: Vec<u8>,
     parts: u32,
-    /// How long the last whole frame was.
+    /// Size of the last complete frame in bytes.
     frame_len: usize,
 }
 
 impl Window {
-    /// Starts over for the next video frame. The room a large frame took is
-    /// given back once frames are much smaller again.
+    /// Clears the buffer for the next frame and releases excess capacity when
+    /// frames become much smaller.
     fn clear_video(&mut self) {
         self.video.clear();
         self.parts = 0;
@@ -478,13 +478,13 @@ mod tests {
     fn a_large_video_frame_s_room_is_given_back() {
         let mut window = Window::default();
         whole_frame(&mut window, LARGEST_FRAME);
-        // The next may be as large.
+        // Keep the capacity in case the next frame is just as large.
         assert!(window.video.capacity() >= LARGEST_FRAME);
         whole_frame(&mut window, LARGEST_FRAME / 2);
         assert!(window.video.capacity() >= LARGEST_FRAME);
         whole_frame(&mut window, 50_000);
         assert!((100_000..SPARE_FRAME).contains(&window.video.capacity()));
-        // One given up says nothing about the size of the next.
+        // An abandoned frame does not predict the next frame's size.
         window.video.resize(LARGEST_FRAME, 0);
         window.parts = 3;
         window.clear_video();

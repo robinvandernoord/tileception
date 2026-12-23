@@ -349,8 +349,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if nested && !cfg!(feature = "nested") {
         eprintln!(
-            "tileception: this build has no nested mode (built without the `nested` feature); \
-             run with --headless or rebuild with default features"
+            "tileception: Nested mode requires the `nested` feature. \
+             Run with --headless or rebuild with default features."
         );
         std::process::exit(1);
     }

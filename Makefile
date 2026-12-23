@@ -96,16 +96,16 @@ build: tools
 clean:
 	rm -rf target crates/*/target
 
-# The browser client targets wasm, so it keeps its own workspace. The root
-# workspace commands skip it, so run its tests and checks explicitly too.
+# The browser client targets wasm and has its own workspace, so run its
+# tests and checks separately from the root workspace.
 CRATES := crates/tileception-handoff-web
 
 # Fail the video codec tests if they cannot load OpenH264.
 # Set REQUIRE_OPENH264=0 to allow those tests to skip when the library is unavailable.
 REQUIRE_OPENH264 ?= 1
 
-# The builder's session bus is hidden from the tests: those of
-# tileception-notify start a private one.
+# Clear the builder's session bus address so tileception-notify tests can
+# start a private bus.
 test: tools
 	cargo plane exec scripts/deps.sh check build $(if $(filter 1,$(REQUIRE_OPENH264)),recommended)
 	cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS TILECEPTION_REQUIRE_OPENH264=$(REQUIRE_OPENH264) cargo test --workspace

@@ -1161,7 +1161,7 @@ impl Tileception {
     fn handoff_browsers(&self) -> String {
         let Some(service) = &self.handoff.service else { return "handoff is off\n".into() };
         if !cfg!(feature = "handoff-web") {
-            return "this build has no browser support (built without the `handoff-web` feature)\n".into();
+            return "Browser handoff requires a build with the `handoff-web` feature.\n".into();
         }
         let Some(port) = service.web_port() else { return "browsers are disabled ([handoff] web = false)\n".into() };
         let mut list = format!("browsers connect on UDP port {port}\n");

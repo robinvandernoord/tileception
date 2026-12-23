@@ -185,8 +185,8 @@ pub fn parse_key(name: &str) -> Option<Result<u32, String>> {
     parse_gesture(name, false).map(|gesture| gesture.map(GestureKey::key))
 }
 
-/// As `parse_key`, also allowing two fingers on the touchscreen, which no
-/// binding can have: for scripted tests.
+/// Parses a gesture like `parse_key`. Also accepts two-finger touchscreen
+/// gestures for scripted tests. Bindings cannot use those gestures.
 pub fn parse_gesture(name: &str, test: bool) -> Option<Result<GestureKey, String>> {
     let lower = name.to_ascii_lowercase();
     let (touch, lower) = match lower.strip_prefix("touch") {

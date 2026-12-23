@@ -1682,8 +1682,8 @@ pub(crate) fn plain_body(markup: &str) -> String {
     html_escape::decode_html_entities(&out).into_owned()
 }
 
-/// Whether keys go to the notification panel: it is open and was the last
-/// thing clicked. An open panel left for a window does not have them.
+/// Whether the notification panel has keyboard focus. It must be open and
+/// remain the last place clicked.
 fn panel_has_keyboard(open: bool, focused: bool) -> bool {
     open && focused
 }

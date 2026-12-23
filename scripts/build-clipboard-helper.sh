@@ -38,11 +38,11 @@ case "${1:-}" in
         trap 'rm -rf "$staging" ${pending_stamp:+"$pending_stamp"}' EXIT
         cargo plane exec base64 target/clipboard-helper/bin/wl-clip-persist \
             | base64 --decode > "$staging/wl-clip-persist"
-        # Without a stamp, an interrupted copy is built again next time.
+        # Rebuild on the next run if an interrupted install left no stamp.
         rm -f "$stamp"
         install -D -m 755 "$staging/wl-clip-persist" "$helper"
-        # Rename a complete stamp into place, so that a concurrent build or a
-        # failed write never sees a partial one.
+        # Rename the finished stamp into place so concurrent builds and failed
+        # writes cannot expose an incomplete stamp.
         pending_stamp=$(mktemp "$stamp.XXXXXX")
         printf '%s\n' "$revision" > "$pending_stamp"
         mv -f "$pending_stamp" "$stamp"

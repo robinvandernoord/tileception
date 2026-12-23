@@ -35,25 +35,24 @@ cargo plane test -p tileception-core
 
 ### Cargo features
 
-The `tileception` crate has two features, both on by default. The Make targets
-and packages keep them.
+The Make targets and packages build `tileception` with both default features.
 
 | Feature       | Enables                                                |
 | ------------- | ------------------------------------------------------ |
 | `nested`      | `--nested`, running in a window inside another desktop |
 | `handoff-web` | Browsers connecting to handoff over WebTransport       |
 
-Together they pull in about 75 crates that nothing else uses. For
-headless-only work, or a clean build on a small machine, leave them out:
+These features add about 75 dependencies. To skip them for headless work or
+a clean build on a small machine, run:
 
 ```sh
 cargo plane build -p tileception --no-default-features
 ```
 
-Add `--features nested` or `--features handoff-web` to keep one of them. A build
-without `nested` exits with an error for `--nested`, and also when started
-without a mode inside another desktop, so pass `--headless`. `make lint` checks
-the crate without either feature as well.
+Add `--features nested` or `--features handoff-web` to enable one feature.
+Without `nested`, the compositor exits with an error if you pass `--nested` or
+start it inside another desktop without specifying a mode. Pass `--headless`
+for headless work. `make lint` also checks the crate with both features disabled.
 
 ### Notification tests
 
@@ -103,9 +102,9 @@ Development builds use the selected cargo-plane builder and copy the helper
 back; Debian builds compile it inside their distribution build environment.
 `make build`, `make nested` and session installation put it beside the compositor
 as `tileception-clip-persist`. Debian packages install both in `/usr/bin`.
-A `tileception-clip-persist.revision` file beside the development copy records
-its revision; while that matches the pinned one, the helper is not built again.
-Delete either file to force a rebuild.
+The build reuses the development copy while the revision recorded in
+`tileception-clip-persist.revision` matches the pinned revision. Delete either
+file to force a rebuild.
 
 When updating the revision, update the version and revision in
 `packaging/clipboard-helper-notices.hbs` too. Generate the committed notices
@@ -236,10 +235,11 @@ program that reacts to input still needs time to draw its answer before the
 screenshot. So does an app icon drawn for the first time: another thread
 decodes it, and its space stays empty until then.
 
-`gesture` and `touch` stand in for a touchscreen. `gesture TouchSwipe2Up` swipes
-with two fingers at once around the pointer. To move fingers one at a time and
-at your own pace, as handoff pages send them, number them: `touch down 0 300 400`,
-`touch down 1 380 400`, `touch move 0 300 380` and `touch up 0`.
+Use `gesture` and `touch` to simulate touchscreen input. `gesture TouchSwipe2Up`
+swipes with two fingers at once around the pointer. Use numbered fingers to
+send separate events at your own pace, as handoff pages do. For example, run
+`touch down 0 300 400`, `touch down 1 380 400`, `touch move 0 300 380` and
+`touch up 0`.
 
 ### Computer use
 
@@ -426,26 +426,27 @@ stream-properties="props,media.type=Video,media.category=Capture,media.role=Scre
 
 ### Game mode
 
-`tileception msg game-mode status` says what the focused window counts as,
-also while game mode is off, and the log has a `game check` line for each
-look at a window's process. Game mode itself needs the window fullscreen
-(`tileception msg fullscreen`) or holding the pointer, which it only gets
-once the pointer has moved over it (`tileception msg pointer <x> <y>`).
+Run `tileception msg game-mode status` to see how Tileception classifies the
+focused window, even while game mode is off. Each inspection of a window's
+process logs `game check`. For automatic game mode, make the window
+fullscreen with `tileception msg fullscreen` or let it grab the pointer. To
+test the pointer grab, first move the pointer over the window with
+`tileception msg pointer <x> <y>`.
 
-- A library in the process: any program started with a library of that name
-  preloaded counts, for example `LD_PRELOAD=/tmp/libfmod.so.13 xterm` with
-  an empty shared library (`gcc -shared`), or `UnityPlayer.so` or an SDL
-  program for the weaker signs: those alone make `status` say `perhaps`, and
-  only count with the pointer locked while fullscreen.
-- Xwayland not answering: with an X11 window fullscreen, `kill -STOP` the
-  `Xwayland` process, and `tileception msg game-mode status` must still
-  answer at once; `kill -CONT` it afterwards.
-- Feral GameMode: give the instance a session bus of its own, as above, and
-  run `gamemoded` (package `gamemode`) on it. `gamemoderun <program>`
-  registers a program, and so does calling `RegisterGameByPID` with `gdbus`
-  for one that is already running. Tileception never starts the daemon.
-- The X11 hint: `xprop -name <title> -f _NET_WM_BYPASS_COMPOSITOR 32c -set
-  _NET_WM_BYPASS_COMPOSITOR 1` on any X11 window; SDL sets it by itself.
+- To test library detection, preload a library with a recognised name. For
+  example, build an empty shared library with `gcc -shared` and run
+  `LD_PRELOAD=/tmp/libfmod.so.13 xterm`. For a weak signal, preload
+  `UnityPlayer.so` or use an SDL program. With only weak signals, `status`
+  reports `perhaps` and game mode requires fullscreen and a pointer lock.
+- To test an unresponsive `Xwayland`, open an X11 window fullscreen and pause
+  the process with `kill -STOP`. Check that `tileception msg game-mode status`
+  still returns immediately. Resume the process with `kill -CONT`.
+- To test Feral GameMode, give the instance its own session bus as shown above
+  and run `gamemoded` (package `gamemode`) on it. Start a program with
+  `gamemoderun <program>` or call `RegisterGameByPID` with `gdbus` to register
+  a running program. Tileception never starts the daemon.
+- To test the X11 hint, run `xprop -name <title> -f _NET_WM_BYPASS_COMPOSITOR 32c -set
+  _NET_WM_BYPASS_COMPOSITOR 1` on any X11 window. SDL sets the hint automatically.
 
 ### Handoff between two instances
 
@@ -549,15 +550,15 @@ than the host's are cross-compiled. For a direct cross-build, `make deb
 DEB_ARCH=arm64` also works, provided you have the cross compiler and arm64 build
 dependencies installed; the container workflow sets those up for you.
 
-Each container starts without any crates. To download them only once, name a
-directory to keep them in between builds:
+Each container starts with an empty Cargo cache by default. To reuse downloaded
+crates across builds, set a cache directory:
 
 ```sh
 DEB_CARGO_CACHE=~/.cache/tileception-deb-cargo make deb-docker
 ```
 
-Run one build at a time with the same directory: containers do not see each
-other's Cargo locks.
+Run one build at a time per cache directory. Containers cannot see each other's
+Cargo locks.
 
 Packaging deliberately uses plain Cargo inside its build environment, so linked
 libraries and detected package dependencies match the target distribution.

@@ -1,18 +1,16 @@
-//! X11 keyboard grabs (xwayland-keyboard-grab): an X11 game that grabs the
-//! keyboard is counted as holding every key while its window has the
-//! keyboard, like a virtual machine with keyboard shortcuts inhibition, so
-//! it gets Super without game mode. Xwayland asks for the grab when a
-//! program calls `XGrabKeyboard` and lets go when the program does.
+//! Handles X11 keyboard grabs (xwayland-keyboard-grab). An X11 game with an
+//! active grab receives all keys while it has keyboard focus, even with game
+//! mode off. This works like keyboard shortcuts inhibition for a virtual
+//! machine. Xwayland requests the grab when a program calls `XGrabKeyboard`
+//! and releases it when the program does.
 //!
-//! Only a window Tileception counts as a game (as game mode does: by window
-//! rule, content type or what runs it) holds the keys this way. Any other
-//! program's grab is accepted and means nothing, so a menu that grabs the
-//! keyboard while it is open does not take Super with it.
+//! The window must qualify as a game by a window rule, content type or process
+//! identification. Tileception accepts other grabs without routing Super to
+//! those programs, so keyboard grabs from menus leave shortcuts available.
 //!
-//! Smithay's own grab for this protocol pins the keyboard focus to the
-//! window, which would let a program keep the keyboard from every other
-//! window. The grab is only noted here instead: focus moves as usual, and
-//! Super+Caps Lock sets the grab aside.
+//! Smithay's grab would pin keyboard focus and let a program keep the keyboard
+//! from other windows. Tileception records the grab without pinning focus.
+//! Press Super+Caps Lock to restore Tileception shortcuts.
 
 use smithay::{
     delegate_xwayland_keyboard_grab,
@@ -26,23 +24,22 @@ use smithay::{
 
 use crate::{Tileception, focus::KeyboardFocus};
 
-/// The grab Xwayland holds for one of its windows. Xwayland keeps one at a
-/// time, so a new one replaces the last.
+/// Xwayland's current grab. Each new grab replaces the previous one.
 pub struct X11KeyboardGrab {
     grab: XWaylandKeyboardGrab<Tileception>,
     held: Held<WlSurface>,
 }
 
-/// What a grab on `surface` means for the keys, apart from whether the
+/// Whether a grab on `surface` can receive keys, independent of whether the
 /// program still holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Held<S> {
     surface: S,
-    /// Whether the surface's window counts as a game, as of the last key:
-    /// only a game's grab takes the keys.
+    /// Game classification at the last key event. Only games receive shortcuts
+    /// through a grab.
     game: bool,
-    /// Set aside with Super+Caps Lock: Tileception's shortcuts work again
-    /// for as long as the program keeps this grab.
+    /// Whether the user pressed Super+Caps Lock to restore Tileception shortcuts
+    /// for the rest of this grab.
     set_aside: bool,
 }
 
@@ -59,7 +56,7 @@ impl<S: PartialEq> Held<S> {
 }
 
 impl XWaylandKeyboardGrabHandler for Tileception {
-    /// Noted, and not made the keyboard's grab: see the module's notes.
+    /// Records the grab without changing the seat's keyboard grab.
     fn grab(&mut self, surface: WlSurface, _seat: Seat<Self>, grab: XWaylandKeyboardGrab<Self>) {
         tracing::debug!(surface = ?surface.id(), "X11 keyboard grab");
         self.x11_keyboard_grab = Some(X11KeyboardGrab { grab, held: Held::new(surface) });
@@ -89,24 +86,23 @@ impl Tileception {
         grab.held.has_keys(surface.as_deref())
     }
 
-    /// The window of the grab the program still holds.
+    /// Returns the window with the current grab, if the program still holds it.
     pub(crate) fn x11_grab_window(&self) -> Option<tileception_core::WindowId> {
         let grab = self.x11_keyboard_grab.as_ref().filter(|grab| grab.grab.grab().is_alive())?;
         self.window_of_surface(&grab.held.surface)
     }
 
-    /// Super+Caps Lock while a grab takes every key: Tileception's
-    /// shortcuts work again until the program lets go of this grab.
+    /// Restores Tileception shortcuts when Super+Caps Lock is pressed during an
+    /// active grab. The override lasts until the program releases the grab.
     pub(crate) fn set_x11_grab_aside(&mut self) {
         if let Some(grab) = self.x11_keyboard_grab.as_mut() {
-            tracing::debug!("X11 keyboard grab set aside");
+            tracing::debug!("Tileception shortcuts restored during X11 keyboard grab");
             grab.held.set_aside = true;
         }
     }
 
-    /// Before each key: forgets a grab the program let go of, and asks
-    /// again whether the grabbing window is a game, which a rule, its
-    /// content type or its app id can change.
+    /// Before each key event, clears released grabs and refreshes the game's
+    /// classification. A rule, content type or app ID change can affect it.
     pub(crate) fn refresh_x11_grab(&mut self) {
         let Some(grab) = self.x11_keyboard_grab.as_ref() else { return };
         if !grab.grab.grab().is_alive() {

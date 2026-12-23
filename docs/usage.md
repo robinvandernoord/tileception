@@ -325,27 +325,24 @@ mouse pointer. Tileception counts a window as a game when:
 
 - it reports the Wayland game content type;
 - it runs under Wine, as Windows games do;
-- its program, or the program that started it (Steam, Lutris, Heroic, Bottles,
-  a game's own launcher), has an application entry in the **Game** category.
-  This includes launchers installed as Flatpaks;
-- its program has loaded FMOD, the Steamworks library or the GameMode
-  library;
-- it is registered with [Feral GameMode](https://github.com/FeralInteractive/gamemode),
-  for example because it was started with `gamemoderun`. Tileception only
-  listens to GameMode when it is running; it does not need it.
+- the game or its launcher (Steam, Lutris, Heroic, Bottles or the game's own
+  launcher) has an application entry in the **Game** category, including
+  launchers installed as Flatpaks;
+- the game has loaded FMOD, the Steamworks library or the GameMode library;
+- the game is registered with [Feral GameMode](https://github.com/FeralInteractive/gamemode),
+  for example via `gamemoderun`. Tileception listens when the daemon is running.
+  GameMode is optional.
 
-Some signs are shared with programs that are not games, so they count for
-less: a program that has loaded Unity (every program built with Unity does,
-walkthroughs and kiosks as much as games), SDL or OpenAL (video players and
-editors do too), and an X11 window that asks to bypass the compositor. For
-such a window, game mode comes on when it is fullscreen and locks the pointer
-in place, as mouse-look does. A pointer that is only kept inside the window
-is not enough, because remote desktop clients do that too; a Unity program
-that also has loaded FMOD or the Steamworks library counts as a game. Several
-of these signs together count the same as one. For a game that none of this
-catches, a window rule with `game = true` decides. Remote desktop and virtual
-machine clients (FreeRDP, Remmina, virt-viewer, Boxes and the like) are never
-taken for a game by these signs.
+Other applications use Unity (including walkthroughs and kiosks), SDL and
+OpenAL (including video players and editors). X11 applications can also
+request that the compositor be bypassed. With any combination of these weaker
+signals, game mode requires a fullscreen window and a pointer lock, as with
+mouse-look. Confining the pointer to the window is insufficient because remote
+desktop clients do that too. A Unity program that also loads FMOD or the
+Steamworks library counts as a game.
+
+Tileception ignores weak signals for known remote desktop and virtual machine
+clients such as FreeRDP, Remmina, virt-viewer and Boxes.
 
 Any fullscreen window that locks the pointer and hides it, as games do for
 mouse-look, counts too. A window rule with `game = true` or `game = false`
@@ -363,28 +360,27 @@ without switching Caps Lock. While a game has the keyboard, Super+Caps Lock
 always leaves game mode, whatever your key bindings say. After you switch it
 off, it does not come back by itself for that game until the game leaves
 fullscreen and lets go of the pointer, or closes. From a script or another key
-binding, use `tileception msg game-mode` (`on`, `off`, or `status`, which says
-why a window counts as a game; while game mode is off, it says what the
-focused window counts as, with `perhaps` for the signs that count for less).
+binding, use `tileception msg game-mode` with `on`, `off` or `status`.
+Use `status` to see how Tileception classifies the window, even while game
+mode is off. It reports `perhaps` for weak signals.
 Switching consoles with **Ctrl+Alt+F1** to **F12** keeps working in game mode.
 
-X11 games that grab the keyboard get Super and every Super combination
-without game mode, while their window has the keyboard: the window only has
-to count as a game, as above, and need not be fullscreen or hold the pointer.
-Clicking another window gives the shortcuts back, and so does
-**Super+Caps Lock**, until the game lets go of the keyboard and grabs it
-again. One press is enough whether game mode is on, the game grabbed the
-keyboard or both. Pressing Super on its own shows a notice that says so.
-Pressing Super+Caps Lock once more switches game mode on for the window.
-Switching consoles keeps working here too. Other X11 programs that grab the
-keyboard, such as a menu while it is open, do not take Super.
+An X11 game that grabs the keyboard receives Super and all Super combinations
+while its window has keyboard focus. The grab works even in a window, with
+game mode off and the pointer free. Click another window to restore Tileception
+shortcuts, or press **Super+Caps Lock** to restore them until the game releases
+the grab and grabs the keyboard again. One press restores shortcuts even if
+game mode and the grab are both active. Tap Super to see the hint. Press
+Super+Caps Lock a second time to enable game mode. You can still switch consoles.
+Keyboard grabs from other X11 programs, such as open menus, leave Super
+shortcuts available.
 
-The grab itself is the game's and belongs to the X server: Tileception cannot
-lift it. While a game holds it, the X server sends the keys typed into any
-other X11 window to the game too, even after you click that window, and
-Super+Caps Lock only gives the Super shortcuts back. Wayland windows are not
-affected. Games normally let go of the grab when they lose focus; for one
-that does not, switch back to it or close it before typing elsewhere.
+The grab belongs to the game on the X server, and Tileception cannot release
+it. While the grab is active, the X server sends keystrokes to the game even
+after you click and type in another X11 window. Super+Caps Lock restores Super
+shortcuts only. Wayland windows are unaffected. Games usually release the grab
+when they lose focus.
+If a game keeps the grab, switch back to it or close it before typing elsewhere.
 
 ## Desktop controls
 
@@ -1211,11 +1207,11 @@ their touchpad equivalents.
 In the overview, a two-finger pinch out zooms into a tile; pinching in leaves
 the overview. Ordinary touches on application windows are passed to the app.
 
-Some terminals can't be scrolled with two fingers themselves. In GNOME Terminal,
-Ptyxis, GNOME Console, Tilix, Xfce Terminal, Terminator and LXTerminal,
-Tileception scrolls the text when you drag with two fingers. One finger still
-goes to the terminal, which usually selects text. This also works on a phone or
-tablet in **Direct touch** mode. To turn it on or off for an application, set
+Tileception adds two-finger scrolling to GNOME Terminal, Ptyxis, GNOME Console,
+Tilix, Xfce Terminal, Terminator and LXTerminal. Drag with two fingers to scroll.
+A one-finger drag still goes to the terminal, where it usually selects text.
+This also works on a phone or tablet in **Direct touch** mode. To turn scrolling
+on or off for an application, set
 `touch_scroll` in a [window rule](configuration.md#window-rules).
 
 The [default configuration](../crates/tileception/src/default-config.toml) lists

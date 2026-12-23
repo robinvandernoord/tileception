@@ -95,8 +95,8 @@ struct BrowserScreen {
 #[derive(Default)]
 pub(crate) struct BrowserScreens {
     by_peer: BTreeMap<PeerId, BrowserScreen>,
-    /// What each page last said its size is, until its browser is gone. A
-    /// connected page says it only when it changes, so it outlives its screen.
+    /// Last reported size per connected page. Pages report only size changes,
+    /// so keep the cached size even if their output is removed.
     sizes: BTreeMap<PeerId, PageSize>,
     /// Where the mouse was when a page was touched: it goes on there.
     mouse: Option<(Output, Point<f64, Logical>)>,
@@ -116,13 +116,13 @@ impl BrowserScreens {
         self.by_peer.keys().copied().collect()
     }
 
-    /// The size for `peer`'s screen: what its page said, also ahead of
-    /// being placed.
+    /// Returns the last reported size for `peer`, even before its output
+    /// is placed.
     fn size_for(&self, peer: PeerId) -> PageSize {
         self.sizes.get(&peer).copied().unwrap_or(DEFAULT)
     }
 
-    /// Forgets the size of a page whose browser is gone.
+    /// Drops the cached size for a disconnected browser.
     pub(super) fn forget_size(&mut self, peer: PeerId) {
         self.sizes.remove(&peer);
     }
@@ -132,8 +132,8 @@ impl BrowserScreens {
         self.sizes.clear();
     }
 
-    /// Takes a screen out. Its page's size stays while the browser is
-    /// `connected`, as it may be placed again without saying it anew.
+    /// Removes an output. Keeps the reported size while the browser is
+    /// `connected` so it can be placed again without another size report.
     fn remove(&mut self, peer: PeerId, connected: bool) -> Option<BrowserScreen> {
         if !connected {
             self.forget_size(peer);
@@ -552,14 +552,14 @@ mod tests {
         let said = PageSize { pixels: (1280, 720), scale: 1.0 };
         let mut screens = BrowserScreens::default();
         assert_eq!(screens.size_for(1), DEFAULT);
-        // Said before it is placed.
+        // The browser reports its size before placement.
         screens.sizes.insert(1, said);
         assert_eq!(screens.size_for(1), said);
-        // Its screen goes, but the page stays connected and says no size again.
+        // The browser stays connected after output removal and sends no new size.
         screens.by_peer.insert(1, screen(said));
         assert!(screens.remove(1, true).is_some());
         assert_eq!(screens.size_for(1), said);
-        // Its screen goes after the browser did. Others keep theirs.
+        // The browser disconnected before output removal. Other sizes stay cached.
         screens.sizes.insert(2, said);
         screens.by_peer.insert(1, screen(said));
         assert!(screens.remove(1, false).is_some());

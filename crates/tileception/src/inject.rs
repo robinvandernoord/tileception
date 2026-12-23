@@ -49,8 +49,8 @@ pub enum Inject {
     GestureLift,
     /// One finger on the touchscreen: a tap, or a drag to a second point.
     Touch { from: (f64, f64), target: (f64, f64) },
-    /// One finger of several, by number, each in a frame of its own: it goes
-    /// down at or moves to a point, or lifts without one.
+    /// One touch event per frame for a numbered finger. A press or move
+    /// carries a position. A release only needs the finger number.
     Finger { finger: u32, down: bool, position: Option<(f64, f64)> },
 }
 
@@ -114,12 +114,12 @@ pub fn parse(verb: &str, rest: &str) -> Result<Inject, String> {
         "type" => Ok(Inject::Type(rest.to_string())),
         "touch" => match args[..] {
             [verb @ ("down" | "move"), finger, x_arg, y_arg] => Ok(Inject::Finger {
-                finger: finger.parse().map_err(|_| format!("touch: {finger:?} is not a finger's number"))?,
+                finger: finger.parse().map_err(|_| format!("touch: invalid finger number {finger:?}"))?,
                 down: verb == "down",
                 position: Some((number(x_arg)?, number(y_arg)?)),
             }),
             ["up", finger] => Ok(Inject::Finger {
-                finger: finger.parse().map_err(|_| format!("touch: {finger:?} is not a finger's number"))?,
+                finger: finger.parse().map_err(|_| format!("touch: invalid finger number {finger:?}"))?,
                 down: false,
                 position: None,
             }),
@@ -130,8 +130,8 @@ pub fn parse(verb: &str, rest: &str) -> Result<Inject, String> {
                 from: (number(x_arg)?, number(y_arg)?),
                 target: (number(target_x_arg)?, number(target_y_arg)?),
             }),
-            _ => Err("touch takes x y, x y x2 y2 to drag, down or move with a finger's number, x and y, or up with \
-                      its number"
+            _ => Err("touch: use x y to tap, x y x2 y2 to drag, down <finger> <x> <y>, \
+                      move <finger> <x> <y> or up <finger>"
                 .into()),
         },
         "gesture" if args[..] == ["lift"] => Ok(Inject::GestureLift),
