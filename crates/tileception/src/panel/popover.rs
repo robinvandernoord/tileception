@@ -922,6 +922,7 @@ impl Tileception {
             .or_insert_with(|| field.as_ref().map(super::FieldState::starting).unwrap_or_default());
         let hidden = secret && !state.reveal;
         state.input.hidden = hidden;
+        state.input.secret = secret;
         let width = (rect.w - if secret { 70.0 } else { 20.0 }) as f32;
         let offset = (point.x - rect.x - 10.0).max(0.0) as f32;
         let mask = if hidden { "\u{2022}" } else { "" };

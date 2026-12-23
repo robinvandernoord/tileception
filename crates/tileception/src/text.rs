@@ -18,6 +18,12 @@ use crate::{generations::TwoGen, markdown::Span, theme::Colour};
 const CACHE_LIMIT: usize = 512;
 /// Maximum cached text measurements per generation (lightweight, so much larger than `CACHE_LIMIT`).
 const SIZES_LIMIT: usize = 8192;
+/// Maximum number of shaped lines [`Text::field_hit`] caches per generation.
+/// The pointer can be over only one field at a time.
+const HITS_LIMIT: usize = 16;
+/// Maximum line length in bytes for caching in [`Text::field_hit`].
+/// Shaped lines take much more memory than raw text, and config files can contain very long lines.
+const HIT_TEXT_LIMIT: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Field {
@@ -268,6 +274,67 @@ impl PartialEq<RowsKey<String>> for RowsKey<&str> {
     }
 }
 
+/// Cache key for [`Text::field_hit`]. Like [`Key`], it owns the strings in
+/// the cache and borrows them for lookups. Field width and caret position
+/// affect only scrolling, so the key omits both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct HitKey<Str> {
+    text: Str,
+    font: Str,
+    /// Bit representation of the exact font size. Rounding as [`Key`] does
+    /// would shift glyph midpoints and change caret placement.
+    size: u32,
+    /// The bits of [`Text::scale`].
+    scale: u32,
+}
+
+impl HitKey<&str> {
+    fn owned(&self) -> HitKey<String> {
+        let HitKey { text, font, size, scale } = *self;
+        HitKey { text: text.to_owned(), font: font.to_owned(), size, scale }
+    }
+}
+
+impl PartialEq<HitKey<String>> for HitKey<&str> {
+    fn eq(&self, other: &HitKey<String>) -> bool {
+        let HitKey { ref text, ref font, size, scale } = *other;
+        *self == HitKey { text: text.as_str(), font: font.as_str(), size, scale }
+    }
+}
+
+/// Line shaped to match [`Text::field`] for finding the character under the pointer.
+struct HitLine {
+    buffer: Buffer,
+    /// Font size in physical pixels.
+    size: f32,
+    scale: f32,
+}
+
+impl HitLine {
+    fn shape(fonts: &mut FontSystem, key: &HitKey<&str>) -> HitLine {
+        let scale = f32::from_bits(key.scale);
+        // In physical pixels, as the field was drawn.
+        let size = f32::from_bits(key.size) * scale;
+        let mut buffer = Buffer::new(fonts, Metrics::new(size, (size * 1.3).ceil()));
+        buffer.set_wrap(Wrap::None);
+        let family = if key.font == "monospace" { Family::Monospace } else { Family::Name(key.font) };
+        buffer.set_text(key.text, &Attrs::new().family(family), Shaping::Advanced, None);
+        buffer.shape_until_scroll(fonts, false);
+        HitLine { buffer, size, scale }
+    }
+
+    /// Returns the byte offset at `x_pos` within a field of the given `width`.
+    /// Accounts for scrolling to show the caret at `cursor`.
+    /// Returns `None` where there is no text.
+    fn hit(&self, width: f32, cursor: usize, x_pos: f32) -> Option<usize> {
+        let (width, x_pos) = (width * self.scale, x_pos * self.scale);
+        let cursor_x =
+            self.buffer.cursor_position(&cosmic_text::Cursor::new(0, cursor)).map(|position| position.0).unwrap_or(0.0);
+        let scroll = (cursor_x - width + 8.0 * self.scale).max(0.0).ceil();
+        self.buffer.hit(x_pos + scroll, self.size * 0.6).map(|hit| hit.index)
+    }
+}
+
 pub struct Text {
     fonts: Option<FontSystem>,
     swash: SwashCache,
@@ -275,6 +342,8 @@ pub struct Text {
     rich: TwoGen<OwnedRichKey, RichImage>,
     /// Wrapped rows of multi-line fields, see [`Text::rows`].
     rows: TwoGen<RowsKey<String>, Vec<Range<usize>>>,
+    /// Cache of shaped lines for single-line fields. See [`Text::field_hit`].
+    hits: TwoGen<HitKey<String>, Arc<HitLine>>,
     /// Sizes measured without drawing, see [`Text::styled_size`].
     sizes: TwoGen<Key<String>, (f64, f64)>,
     rich_sizes: TwoGen<OwnedRichKey, (f64, f64)>,
@@ -291,6 +360,7 @@ impl Default for Text {
             cache: TwoGen::new(CACHE_LIMIT),
             rich: TwoGen::new(CACHE_LIMIT),
             rows: TwoGen::new(CACHE_LIMIT),
+            hits: TwoGen::new(HITS_LIMIT),
             sizes: TwoGen::new(SIZES_LIMIT),
             rich_sizes: TwoGen::new(SIZES_LIMIT),
             scale: 1.0,
@@ -526,6 +596,7 @@ impl Text {
         self.cache.clear();
         self.rich.clear();
         self.rows.clear();
+        self.hits.clear();
         self.sizes.clear();
         self.rich_sizes.clear();
     }
@@ -849,23 +920,40 @@ impl Text {
         rows
     }
 
+    /// Returns the byte offset in `text` at `x_pos` from the left edge of a
+    /// field drawn by [`Text::field`]. Caches shaped lines up to [`HIT_TEXT_LIMIT`]
+    /// for reuse on each pointer move during a drag.
+    /// Use [`Text::field_hit_once`] for secrets shown in plain text.
     pub fn field_hit(&mut self, text: &str, font: &str, size: f32, width: f32, cursor: usize, x_pos: f32) -> usize {
-        let fonts = self.fonts.get_or_insert_with(FontSystem::new);
-        // In physical pixels, as the field was drawn.
-        let (size, width, x_pos) = (size * self.scale, width * self.scale, x_pos * self.scale);
-        let mut buffer = Buffer::new(fonts, Metrics::new(size, (size * 1.3).ceil()));
-        buffer.set_wrap(Wrap::None);
-        buffer.set_text(
-            text,
-            &Attrs::new().family(if font == "monospace" { Family::Monospace } else { Family::Name(font) }),
-            Shaping::Advanced,
-            None,
-        );
-        buffer.shape_until_scroll(fonts, false);
-        let cursor_x =
-            buffer.cursor_position(&cosmic_text::Cursor::new(0, cursor)).map(|position| position.0).unwrap_or(0.0);
-        let scroll = (cursor_x - width + 8.0 * self.scale).max(0.0).ceil();
-        buffer.hit(x_pos + scroll, size * 0.6).map(|hit| hit.index).unwrap_or(text.len())
+        if text.len() > HIT_TEXT_LIMIT {
+            return self.field_hit_once(text, font, size, width, cursor, x_pos);
+        }
+        let key = HitKey { text, font, size: size.to_bits(), scale: self.scale.to_bits() };
+        let line = match self.hits.get(&key) {
+            Some(line) => Arc::clone(line),
+            None => {
+                let line = Arc::new(HitLine::shape(self.fonts.get_or_insert_with(FontSystem::new), &key));
+                self.hits.insert(key.owned(), Arc::clone(&line));
+                line
+            }
+        };
+        line.hit(width, cursor, x_pos).unwrap_or(text.len())
+    }
+
+    /// Returns the same offset as [`Text::field_hit`] without caching the text
+    /// or its shaped line. Use this for visible secrets such as revealed passwords.
+    pub fn field_hit_once(
+        &mut self,
+        text: &str,
+        font: &str,
+        size: f32,
+        width: f32,
+        cursor: usize,
+        x_pos: f32,
+    ) -> usize {
+        let key = HitKey { text, font, size: size.to_bits(), scale: self.scale.to_bits() };
+        let line = HitLine::shape(self.fonts.get_or_insert_with(FontSystem::new), &key);
+        line.hit(width, cursor, x_pos).unwrap_or(text.len())
     }
 
     fn render(&mut self, key: &Key<&str>, detail: Detail) -> Option<TextImage> {
@@ -1081,6 +1169,101 @@ mod tests {
             .insert(RowsKey { text: rows.text.to_owned(), font: rows.font.to_owned(), size_tenths: 110, width: 80 }, 3);
         assert_eq!(rows_cache.get(&rows), Some(&3));
         assert_eq!(rows_cache.get(&RowsKey { width: 81, ..rows }), None);
+
+        let hit = HitKey { text: "Files", font: "monospace", size: 11.0f32.to_bits(), scale: 1.0f32.to_bits() };
+        let mut hits_cache = TwoGen::new(4);
+        hits_cache.insert(hit.owned(), 4);
+        assert_eq!(hits_cache.get(&hit), Some(&4));
+        assert_eq!(hits_cache.get(&HitKey { text: "File", ..hit }), None);
+        assert_eq!(hits_cache.get(&HitKey { size: 11.04f32.to_bits(), ..hit }), None);
+        assert_eq!(hits_cache.get(&HitKey { scale: 2.0f32.to_bits(), ..hit }), None);
+    }
+
+    /// Shapes the line for one lookup and returns the offset as [`Text::field_hit`] would.
+    fn uncached_hit(
+        fonts: &mut FontSystem,
+        scale: f32,
+        text: &str,
+        size: f32,
+        width: f32,
+        cursor: usize,
+        x_pos: f32,
+    ) -> usize {
+        let (size, width, x_pos) = (size * scale, width * scale, x_pos * scale);
+        let mut buffer = Buffer::new(fonts, Metrics::new(size, (size * 1.3).ceil()));
+        buffer.set_wrap(Wrap::None);
+        buffer.set_text(text, &Attrs::new().family(Family::Name("sans-serif")), Shaping::Advanced, None);
+        buffer.shape_until_scroll(fonts, false);
+        let cursor_x = buffer.cursor_position(&cosmic_text::Cursor::new(0, cursor)).map_or(0.0, |position| position.0);
+        let scroll = (cursor_x - width + 8.0 * scale).max(0.0).ceil();
+        buffer.hit(x_pos + scroll, size * 0.6).map_or(text.len(), |hit| hit.index)
+    }
+
+    #[test]
+    fn cached_field_hits_equal_uncached_ones() {
+        const WIDTH: f32 = 120.0;
+        let long = "A line much longer than its field, with accents: één café, and then some more";
+        let mut fonts = FontSystem::new();
+        let mut text = Text::default();
+        for scale in [1.0, 1.5, 2.0] {
+            text.set_scale(scale);
+            assert_eq!(text.hits.iter().count(), 0, "a new scale drops the shaped lines");
+            // The last two sizes fall between tenths, as in themes and the Wizard's scaling.
+            for size in [12.5, 13.04, 13.0 * 1.08] {
+                for sample in ["", "Files", long] {
+                    // Test the caret at both ends. At the end, a long line scrolls.
+                    for cursor in [0, sample.len()] {
+                        // Sweep the whole line in small steps to catch slight shifts. Include points past both ends.
+                        for x_pos in (-10..700).map(|step| step as f32).chain([17.5, 5000.0]) {
+                            let expected = uncached_hit(&mut fonts, scale, sample, size, WIDTH, cursor, x_pos);
+                            // The first lookup for a line shapes it. Later lookups use the cache.
+                            for _ in 0..2 {
+                                let found = text.field_hit(sample, "sans-serif", size, WIDTH, cursor, x_pos);
+                                assert_eq!(
+                                    found, expected,
+                                    "{sample:?} at {x_pos}, caret {cursor}, size {size}, scale {scale}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(text.hits.iter().count(), 9, "one shaped line for each text and size");
+        }
+        // After scrolling to the end, the same pointer position hits a later character.
+        let start = text.field_hit(long, "sans-serif", 12.5, WIDTH, 0, 60.0);
+        assert!(text.field_hit(long, "sans-serif", 12.5, WIDTH, long.len(), 60.0) > start);
+        assert_eq!(text.field_hit(long, "sans-serif", 12.5, WIDTH, long.len(), 5000.0), long.len());
+        text.clear();
+        assert_eq!(text.hits.iter().count(), 0);
+    }
+
+    #[test]
+    fn long_lines_are_not_kept() {
+        let mut text = Text::default();
+        let kept = "a".repeat(HIT_TEXT_LIMIT);
+        assert_eq!(text.field_hit(&kept, "monospace", 12.0, 120.0, 0, f32::MAX), kept.len());
+        assert_eq!(text.hits.iter().count(), 1);
+        let long = "a".repeat(HIT_TEXT_LIMIT + 1);
+        assert_eq!(text.field_hit(&long, "monospace", 12.0, 120.0, 0, f32::MAX), long.len());
+        assert_eq!(text.hits.iter().count(), 1);
+    }
+
+    #[test]
+    fn revealed_secrets_are_not_kept() {
+        let mut text = Text::default();
+        let mut input = crate::text_input::TextInput::new("hunter2");
+        input.secret = true;
+        input.click_masked(&mut text, "*", "monospace", 12.0, 120.0, 0.0, false);
+        assert_eq!(input.cursor, 0);
+        input.click_masked(&mut text, "*", "monospace", 12.0, 120.0, 100.0, true);
+        assert_eq!(input.selection(), 0..7);
+        assert_eq!(text.hits.iter().count(), 0);
+        // With the password hidden, the cache stores only the mask.
+        input.hidden = true;
+        input.click_masked(&mut text, "*", "monospace", 12.0, 120.0, 100.0, false);
+        assert_eq!(input.cursor, 7);
+        assert!(text.hits.iter().map(|(key, _)| key.text.as_str()).eq(["*******"]));
     }
 
     #[test]

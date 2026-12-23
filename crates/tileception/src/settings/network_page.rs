@@ -449,6 +449,7 @@ impl Tileception {
         let page = &mut self.settings.network;
         // A hidden password stays on the page.
         page.password.hidden = !page.reveal;
+        page.password.secret = true;
         let input = if field == 0 { &mut page.name } else { &mut page.password };
         input.click_masked(
             &mut self.text.borrow_mut(),
