@@ -7,9 +7,24 @@
 #
 # Expects the source at /src and DEB_ARCH, DEB_VERSION_BASE, HOST_UID,
 # HOST_GID and RUST_TOOLCHAIN in the environment. DEB_SUITE overrides the
-# image's VERSION_CODENAME (needed for sid).
+# image's VERSION_CODENAME (needed for sid). DEB_CARGO_CACHE_MOUNTED=1 says
+# that /root/.cargo/registry and /root/.cargo/git are the host's.
 set -eu
 cd /src
+
+# Runs on every exit, so a failed build leaves no root-owned files in the
+# host's cache either. The build's own exit status is kept.
+hand_over_cargo_cache() {
+    status=$?
+    if ! chown -R "$HOST_UID:$HOST_GID" /root/.cargo/registry /root/.cargo/git && [ "$status" = 0 ]; then
+        status=1
+    fi
+    exit "$status"
+}
+if [ "${DEB_CARGO_CACHE_MOUNTED:-}" = 1 ]; then
+    trap hand_over_cargo_cache EXIT
+fi
+
 export DEBIAN_FRONTEND=noninteractive
 # shellcheck disable=SC1091 # the container's, not ours
 . /etc/os-release
