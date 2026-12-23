@@ -85,6 +85,14 @@ enum Mode {
     Done,
 }
 
+impl Touch {
+    /// Whether a finger holds the left mouse button down, on Tileception's
+    /// own interface.
+    pub(crate) fn presses(&self) -> bool {
+        matches!(self.mode, Some(Mode::Pointer(_)))
+    }
+}
+
 /// The middle of the fingers and their mean distance from it.
 fn shape<'a>(points: impl Iterator<Item = &'a Point<f64, Logical>> + Clone) -> (Point<f64, Logical>, f64) {
     let count = points.clone().count().max(1) as f64;

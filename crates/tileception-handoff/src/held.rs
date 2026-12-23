@@ -19,6 +19,9 @@ pub enum Source {
 pub struct Held {
     keys: BTreeMap<u32, BTreeSet<Source>>,
     buttons: BTreeMap<u32, BTreeSet<Source>>,
+    /// The window each button went down in; none for one that went down
+    /// elsewhere, as on a panel.
+    windows: BTreeMap<u32, u64>,
 }
 
 /// What to let go of after a source left.
@@ -36,7 +39,24 @@ impl Held {
 
     /// Whether programs should see this button change.
     pub fn button(&mut self, source: Source, button: u32, pressed: bool) -> bool {
-        change(&mut self.buttons, source, button, pressed)
+        let visible = change(&mut self.buttons, source, button, pressed);
+        if visible {
+            self.windows.remove(&button);
+        }
+        visible
+    }
+
+    /// A held button went down in `window`, or in none.
+    pub fn went_down_in(&mut self, button: u32, window: Option<u64>) {
+        match window.filter(|_| self.buttons.contains_key(&button)) {
+            Some(window) => self.windows.insert(button, window),
+            None => self.windows.remove(&button),
+        };
+    }
+
+    /// The window each held button went down in, if any.
+    pub fn button_windows(&self) -> impl Iterator<Item = Option<u64>> + '_ {
+        self.buttons.keys().map(|button| self.windows.get(button).copied())
     }
 
     /// The buttons a source holds.
@@ -51,11 +71,6 @@ impl Held {
     /// Whether a source holds a button: it is dragging something.
     pub fn holds_button(&self, source: Source) -> bool {
         self.buttons.values().any(|holders| holders.contains(&source))
-    }
-
-    /// Whether any source holds a button.
-    pub fn any_button(&self) -> bool {
-        !self.buttons.is_empty()
     }
 
     pub fn holds(&self, source: Source) -> bool {
@@ -135,17 +150,26 @@ mod tests {
     }
 
     #[test]
-    fn a_button_is_held_until_its_last_holder_lets_go() {
+    fn a_button_keeps_the_window_it_went_down_in_until_its_last_holder_lets_go() {
+        let windows = |held: &Held| held.button_windows().collect::<Vec<_>>();
         let mut held = Held::default();
-        assert!(!held.any_button());
         held.key(Source::Local, KEY_A, true);
-        assert!(!held.any_button());
+        held.went_down_in(272, Some(7));
+        assert!(windows(&held).is_empty());
         held.button(Source::Local, 272, true);
+        assert_eq!(windows(&held), vec![None]);
+        held.went_down_in(272, Some(7));
         held.button(Source::Peer(1), 272, true);
         held.button(Source::Local, 272, false);
-        assert!(held.any_button());
+        assert_eq!(windows(&held), vec![Some(7)]);
         held.button(Source::Peer(1), 272, false);
-        assert!(!held.any_button());
+        assert!(windows(&held).is_empty());
+        // The next press starts afresh, also after a source just left.
+        held.button(Source::Peer(1), 272, true);
+        held.went_down_in(272, Some(7));
+        held.release(Source::Peer(1));
+        held.button(Source::Local, 272, true);
+        assert_eq!(windows(&held), vec![None]);
     }
 
     #[test]

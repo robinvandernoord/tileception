@@ -275,8 +275,8 @@ fn with_dialogs(window: WindowId, parents: &BTreeMap<WindowId, WindowId>) -> Vec
     group
 }
 
-/// The pointer grab there is: the button that started it, 0 for an open menu,
-/// and the window it began in, if any.
+/// The pointer grab a press started: its button and the window it began in,
+/// if any.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Grab {
     button: u32,
@@ -284,15 +284,18 @@ struct Grab {
 }
 
 /// Whether a button held outside the mirrored window and its dialogs
-/// (`group`) keeps the pointer from a page. `by_page` are the buttons pages
-/// hold, and `here` says whether this machine or another one holds any. Such
-/// a press may have no grab, as on a panel, or be inside the grab of a menu.
-fn held_elsewhere(grab: Option<Grab>, here: bool, by_page: &BTreeSet<u32>, group: &[WindowId]) -> bool {
-    let started = grab.filter(|grab| grab.button != 0);
-    if started.is_some_and(|grab| by_page.contains(&grab.button)) || (started.is_none() && !here) {
-        return false;
-    }
-    grab.and_then(|grab| grab.owner).is_none_or(|owner| !group.contains(&owner))
+/// (`group`) keeps the pointer from a page. `presses` are the windows where
+/// the buttons held by this machine or another one went down: they may have
+/// no grab, as on a panel, or be inside the grab of a menu, whose owner says
+/// nothing about them. `by_page` are the buttons pages hold.
+fn held_elsewhere(
+    grab: Option<Grab>,
+    presses: &[Option<WindowId>],
+    by_page: &BTreeSet<u32>,
+    group: &[WindowId],
+) -> bool {
+    let grabbed = grab.filter(|grab| !by_page.contains(&grab.button)).map(|grab| grab.owner);
+    grabbed.iter().chain(presses).any(|owner| owner.is_none_or(|owner| !group.contains(&owner)))
 }
 
 /// The window and mirror a message from a page is about.
@@ -653,16 +656,20 @@ impl Tileception {
     /// until it is let go, whatever focus `away_pointer` gives.
     fn pointer_held_elsewhere(&self, window: WindowId) -> bool {
         let start = self.seat.get_pointer().and_then(|pointer| pointer.grab_start_data());
-        let here = self.handoff.held.any_button();
-        if start.is_none() && !here {
-            return false;
+        let mut presses: Vec<_> = self.handoff.held.button_windows().map(|window| window.map(WindowId)).collect();
+        if self.touch.presses() {
+            presses.push(None);
         }
-        let grab = start.map(|start| Grab {
+        // An open menu has a grab without a button.
+        let grab = start.filter(|start| start.button != 0).map(|start| Grab {
             button: start.button,
             owner: start.focus.and_then(|(surface, _)| self.window_of(&surface)),
         });
+        if grab.is_none() && presses.is_empty() {
+            return false;
+        }
         let by_page = self.handoff.window_watches.watches.values().flat_map(|watch| &watch.held).copied().collect();
-        held_elsewhere(grab, here, &by_page, &self.mirrored_group(window))
+        held_elsewhere(grab, &presses, &by_page, &self.mirrored_group(window))
     }
 
     /// The page's pointer, a button or its wheel, in the window. Dropped
@@ -964,32 +971,31 @@ mod tests {
         let (none, left) = (BTreeSet::new(), BTreeSet::from([272]));
         // The mirrored window and its dialog.
         let group = [win(1), win(2)];
-        let grab = |button, owner: Option<u64>| Some(Grab { button, owner: owner.map(WindowId) });
-        assert!(!held_elsewhere(None, false, &none, &group));
-        assert!(!held_elsewhere(grab(272, Some(1)), true, &none, &group));
-        assert!(!held_elsewhere(grab(272, Some(2)), true, &none, &group));
-        assert!(held_elsewhere(grab(272, Some(3)), true, &none, &group));
+        let grab = |owner: Option<u64>| Some(Grab { button: 272, owner: owner.map(WindowId) });
+        assert!(!held_elsewhere(None, &[], &none, &group));
+        assert!(!held_elsewhere(grab(Some(1)), &[Some(win(1))], &none, &group));
+        assert!(!held_elsewhere(grab(Some(2)), &[Some(win(2))], &none, &group));
+        assert!(held_elsewhere(grab(Some(3)), &[Some(win(3))], &none, &group));
         // On empty desktop, or a drag carried in from another machine.
-        assert!(held_elsewhere(grab(272, None), true, &none, &group));
+        assert!(held_elsewhere(grab(None), &[None], &none, &group));
         // In a window shown on another machine, whose buttons are not counted
         // as held here.
-        assert!(held_elsewhere(grab(272, Some(3)), false, &none, &group));
-        // On a panel, which takes the press without a grab.
-        assert!(held_elsewhere(None, true, &none, &group));
+        assert!(held_elsewhere(grab(Some(3)), &[], &none, &group));
         // A page's own press, also in another mirrored window.
-        assert!(!held_elsewhere(grab(272, Some(1)), false, &left, &group));
-        assert!(!held_elsewhere(grab(272, Some(3)), false, &left, &group));
+        assert!(!held_elsewhere(grab(Some(1)), &[], &left, &group));
+        assert!(!held_elsewhere(grab(Some(3)), &[], &left, &group));
     }
 
     #[test]
-    fn a_menu_left_open_elsewhere_does_not_keep_the_pointer_from_a_page() {
-        let group = [WindowId(1)];
-        let menu = |owner| Some(Grab { button: 0, owner: Some(WindowId(owner)) });
-        let none = BTreeSet::new();
-        assert!(!held_elsewhere(menu(3), false, &none, &group));
-        // A button held in the menu does.
-        assert!(held_elsewhere(menu(3), true, &none, &group));
-        assert!(!held_elsewhere(menu(1), true, &none, &group));
+    fn a_press_without_a_grab_of_its_own_counts_where_it_went_down() {
+        // No grab, or that of a menu, whoever opened it: on a panel, in
+        // another window, and in the mirrored window or its menu.
+        let (none, group) = (BTreeSet::new(), [WindowId(1)]);
+        assert!(held_elsewhere(None, &[None], &none, &group));
+        assert!(held_elsewhere(None, &[Some(WindowId(3))], &none, &group));
+        assert!(!held_elsewhere(None, &[Some(WindowId(1))], &none, &group));
+        // One button in the window does not make up for one on a panel.
+        assert!(held_elsewhere(None, &[Some(WindowId(1)), None], &none, &group));
     }
 
     #[test]
