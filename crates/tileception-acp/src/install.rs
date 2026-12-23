@@ -59,7 +59,7 @@ pub fn program(agent: &Agent, report: &dyn Fn(&str)) -> Result<Program, String> 
                 .join(safe(&agent.version));
             let command = inside(&dir, cmd)?;
             if !command.is_file() {
-                report(&format!("Downloading {} {}\u{2026}", agent.name, agent.version));
+                report(&format!("Downloading {} {}...", agent.name, agent.version));
                 download(archive, sha256, cmd, &dir)?;
                 remove_other_versions(&dir);
             }

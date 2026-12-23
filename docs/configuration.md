@@ -97,6 +97,13 @@ Set `theme.colour_scheme` to `"dark"` or `"light"` to tell applications which
 appearance you prefer, or `"default"` for no preference. The compositor's own
 colours are controlled by the other theme settings.
 
+In a Tileception session, GTK3 apps such as Thunar follow `theme.colour_scheme`
+through the GTK theme name. `"dark"` switches `Adwaita` to `Adwaita-dark` (from
+`gnome-themes-extra`) and themes such as `Yaru-blue` to `Yaru-blue-dark`, if
+the dark variant is installed. Themes without one stay as they are. Because the
+GTK theme is an account setting, Tileception restores the previous theme when
+you choose `"default"` or log out.
+
 Set `theme.frost = true` for frosted panels: the bar, launcher, notifications,
 power menu, cards and lock screen turn translucent and blur what is behind
 them. Windows stay solid. The login screen has its own `[theme]` in
@@ -156,6 +163,10 @@ scale = 2
 Scales from 0.5 to 4 are accepted. Larger values make text and interface elements
 bigger. Use `scale = "auto"` to return to automatic selection.
 
+For a browser used as an extra screen, find its `browser-` output name with
+`tileception msg outputs`. Use that name in an `[outputs]` entry to set a fixed
+scale.
+
 Some applications may lag at non-integer scales such as 1.25 or 1.5. Try 1 or 2
 if that happens. X11 applications running through Xwayland are enlarged from
 scale 1 and may look less sharp.
@@ -170,7 +181,8 @@ This overrides the output settings for that instance.
 
 ## Display modes, rotation and arrangement
 
-Configure each monitor by its connector name from `tileception msg outputs`:
+Configure each monitor by its connector name or monitor identity from
+`tileception msg outputs` (see [Per-monitor settings](#per-monitor-settings)):
 
 ```toml
 [outputs."DP-2"]
@@ -203,6 +215,57 @@ restores the previous runtime state. Reloading configuration or changing the
 connected monitor set invalidates a pending preview. Nested mode explicitly
 rejects mode, rotation and enable/disable changes it cannot support.
 
+### Per-monitor settings
+
+A connector entry such as `[outputs."DP-1"]` applies to whatever is plugged
+into that port. To match a specific monitor on any port, use the quoted
+identity from `tileception msg outputs`:
+
+```text
+DP-1 active 3840x2160 at 0,0 scale 2 monitor "DEL DELL U2720Q 8XYZ123"
+eDP-1 1920x1200 at 1920,0 scale 1.25 monitor "BOE 0x0BCA"
+```
+
+```toml
+# Matches this monitor on any port.
+[outputs."DEL DELL U2720Q 8XYZ123"]
+scale = 2
+position = [0, 0]
+
+# Fallback for any other display plugged into DP-1 (e.g. a projector).
+[outputs."DP-1"]
+scale = 1
+```
+
+An identity is `<make> <model>[ <serial>]`, parsed from the monitor's EDID.
+The make is the three-letter PNP manufacturer ID (`DEL`, `GSM`, `SAM`), not
+the full vendor name used by sway or niri; copy the identity from
+`tileception msg outputs`. The model is the EDID display name, or the hex
+product code (such as `0x0BCA`) if absent. The serial is the EDID serial
+string, or the hex numeric serial (such as `0x0000ABCD`), and is omitted if
+the monitor reports neither.
+
+Tileception picks the first matching entry in order: monitor identity,
+connector name, then `[outputs."*"]`. Entries do not merge, so a monitor entry
+without `scale` uses automatic scaling even if the connector entry or `"*"`
+sets one.
+
+If two connected monitors share an identity (such as identical models without
+serial numbers), Tileception ignores it and both fall back to connector
+entries until one is unplugged.
+
+In **Settings > Displays**, a connected monitor with a unique identity has a
+**Settings apply to** selector to switch between **This monitor: `<identity>`**
+and **Any monitor on `<port>`**. The selector is hidden while the monitor
+already has both an identity entry and a connector entry. When a port's active monitor has its own entry,
+the port row is labelled **For other monitors**.
+
+`mirror` and `[touchscreens.*].output` also accept monitor identities. If a
+monitor disconnects while another stays active, its windows return to it when
+it reconnects on any port, rather than to a different monitor on the old port.
+Identical monitors without serial numbers only restore their windows when
+reconnected to the same port; on a different port they cannot be distinguished.
+
 ### Full-edge pointer crossing
 
 To map the whole edge proportionally when the pointer crosses to an adjacent
@@ -224,8 +287,8 @@ when you save and does not require a special build.
 
 ### Touchscreen mapping
 
-Map an exact touchscreen device name from **Settings > Displays** to an output
-connector from `tileception msg outputs`:
+Map an exact touchscreen device name from **Settings > Displays** to a connector
+name or monitor identity from `tileception msg outputs`:
 
 ```toml
 [touchscreens."Example touchscreen"]
@@ -250,8 +313,8 @@ split = 2
 ```
 
 `split` takes a number of equal areas, from 1 to 8, or their relative widths,
-such as `split = [0.6, 0.4]` or `split = [2, 1]`. Use the connector name from
-`tileception msg outputs`; `"*"` cannot be split. Areas are named from the
+such as `split = [0.6, 0.4]` or `split = [2, 1]`. Use the connector name or
+monitor identity from `tileception msg outputs`; `"*"` cannot be split. Areas are named from the
 left, such as `DP-2.1` and `DP-2.2`, in `tileception msg outputs`,
 `focus-output` and `move-output`.
 
@@ -297,6 +360,18 @@ touch lands on the same spot of the source, and one on the black bars lands
 on the nearest edge of the picture.
 In **Settings > Displays**, choose **Mirror** for the screen that shows the
 other one.
+
+## Handoff
+
+If your config has no `[handoff] web` setting, **Allow browsers** is on by
+default. Browser connections require handoff and a shared passphrase.
+To disable browser access, clear **Allow browsers** in **Settings > Sharing**
+and click **Apply changes**, or set `web = false` under `[handoff]`.
+
+Handoff uses TCP for other Tileception computers and UDP for browsers, both
+on port 24850 by default. If you change `port` under `[handoff]`, include it
+when typing the computer's address in the browser, for example
+`192.168.1.20:24870` or `[fd00::20]:24870`.
 
 ## Desktop components
 
@@ -371,9 +446,9 @@ commands under `[binds]`.
 ### Plugins
 
 Plugins are executables that speak MCP over stdio. They add launcher sources,
-cards under the launcher, panel blocks, bar chips, dashboard items and readings
-on the lock screen. The smart home, Bluetooth, `z` folders and timers are
-bundled plugins. Each plugin has a `[plugins.<id>]` table:
+cards under the launcher, panel blocks, bar chips, dashboard items, readings
+on the lock screen and pages in Settings. The smart home, Bluetooth,
+`z` folders and timers are bundled plugins. Each plugin has a `[plugins.<id>]` table:
 
 ```toml
 [plugins.bluetooth]
@@ -398,6 +473,12 @@ Type `plugins add owner/repo` in the launcher to install a plugin from GitHub.
 [Plugins](plugins.md) covers installing, manifests, every `[plugins.<id>]`
 field and writing your own. Only install plugins you trust, as with autostart
 commands.
+
+Plugin pages appear after Tileception's pages in the Settings sidebar.
+Click **Apply changes** to send your edits to the plugin. The plugin stores
+them outside `config.toml`. Click **Discard** to drop unapplied edits to
+plugin pages and Tileception's settings. Other buttons on a plugin's page,
+such as Test, run their actions immediately.
 
 ### System tray
 
@@ -436,8 +517,9 @@ evening = "18:00"
 
 `sounds` selects Vibes (`"vibes"`, the default), Knock (`"knock"`) or
 Breath (`"breath"`). Each family has a sound for low, normal and critical
-urgency, plus a looping alarm for Timers. `volume` runs from 0 to 100 percent.
-Set `alarms_in_silent = true` to let Timers alarms ring in Silent mode.
+urgency, plus a looping [alarm](plugins.md#alarms) sound. Timers uses the
+alarm sound. Set `volume` from 0 to 100 percent.
+Set `alarms_in_silent = true` to let alarms ring in Silent mode.
 `morning` and `evening` set the times used by the panel's morning and evening
 presets.
 
@@ -699,6 +781,21 @@ Shake the mouse to make the pointer grow. Off by default.
 shake_to_find = true
 ```
 
+Move the mouse quickly back and forth to grow the pointer. It keeps growing
+while you shake and bursts if it outgrows the screen. Set `shake_max_size`
+to a multiple of the pointer's normal size to cap its growth. The default
+of `0` leaves it uncapped.
+
+Moving the mouse in circles leaves the pointer at its normal size by
+default. Set `circle_max_size` above `1` to let circles enlarge it too.
+
+```toml
+[pointer]
+shake_to_find = true
+shake_max_size = 5
+circle_max_size = 2
+```
+
 ## Power and battery
 
 ### Idle timers and locking
@@ -932,6 +1029,44 @@ sensors as they are polled) and kept in
 both temperature and humidity, **History** on the Smart home page in Settings
 chooses which of them the trend shows; the choice is kept with the device in
 the device file and survives imports and refreshes.
+
+## Computer use
+
+Agents can see your screen and use your windows: Wizard's agent, or any agent
+you give `tileception computer-mcp` as an MCP server (see
+[Development](development.md#computer-use) for the details). The first time an
+agent wants to look or act in a session, a notification asks you. **Allow**
+lets agents in until you log out or click **Stop agent** in the bar, which
+also stops what is running. **Don't allow**, or closing the notification,
+turns them away for five minutes. Locking the screen also stops what is
+running, and an agent gets no picture from then until you unlock it.
+
+An agent can click and type anywhere. In your windows it uses a pointer and
+keyboard of its own, next to yours: its pointer is the arrow with a small
+accent square, shown while it may use the screen. It types into the window it
+clicked last, or one that opened while it was acting, such as an app it
+started; that window shows as active, while your pointer, keyboard focus and
+layout stay as they are.
+
+Tileception's own panels, the bar and key bindings only know one pointer and
+keyboard, so there the agent uses yours, as if you did it: tapping Super opens
+the launcher for it, and its typing goes into the launcher. The same applies
+to programs that only listen to one mouse and keyboard, such as X11 programs
+and Chromium-based apps (Chrome, Electron). Clicking them moves your keyboard
+focus there, and back there before it types if you clicked elsewhere meanwhile;
+your pointer goes back where it was after each click. The agent cannot
+log out, restart Tileception, switch consoles or type on the lock screen.
+
+`computer-mcp` also switches accessibility on, as a screen reader does, so
+that programs list their buttons, fields and links for the agent.
+
+A program only takes the agent's pointer and keyboard if it starts after they
+exist. They are made when an agent first acts; to have them from login, set:
+
+```toml
+[computer]
+seat = true
+```
 
 ## Wizard
 

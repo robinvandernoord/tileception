@@ -301,11 +301,13 @@ impl Tileception {
                 channel::Event::Msg(Event::Finished(result)) => state.finish_settings_connect(result),
                 channel::Event::Closed => state.finish_settings_connect(Err("Connection worker stopped.".into())),
             }
+            state.invalidate_settings_client();
             state.schedule_render();
         }) {
             Ok(token) => token,
             Err(error) => {
                 form.error = format!("Could not start connection: {error}");
+                self.invalidate_settings_client();
                 self.schedule_render();
                 return;
             }
@@ -403,7 +405,7 @@ impl Tileception {
             self.settings.document_draft = new_draft;
             self.settings.home_cloud_labels =
                 [self.settings_home_cloud_label(true), self.settings_home_cloud_label(false)];
-            self.settings.message = format!("Imported {count} devices.");
+            self.settings.message = format!("Imported {count} {}.", if count == 1 { "device" } else { "devices" });
             self.settings.error = false;
             Ok(())
         });
@@ -415,7 +417,8 @@ impl Tileception {
                 let lower = error.to_lowercase();
                 if known.iter().any(|clue| lower.contains(clue)) {
                     self.settings.home_trouble = true;
-                    form.error = format!("{error}. See Something went wrong? for how to fix this.");
+                    form.error =
+                        format!("{}. See \"Something went wrong?\" for how to fix this.", error.trim_end_matches('.'));
                 } else {
                     form.error = error;
                 }

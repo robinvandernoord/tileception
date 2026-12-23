@@ -1,11 +1,24 @@
 //! Save topology and match reopened windows by app id and occurrence, without launching apps.
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
+use smithay::reexports::calloop::{
+    RegistrationToken,
+    timer::{TimeoutAction, Timer},
+};
 use tileception_core::{Placement, WindowId, world::LayoutSnapshot};
 
 use crate::Tileception;
+
+/// Coalesce rapid layout changes before serializing and writing on the worker thread.
+const SAVE_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Serialize, Deserialize)]
 struct WindowRecord {
@@ -21,10 +34,71 @@ struct SessionLayout {
     windows: Vec<WindowRecord>,
 }
 
+struct WriterState {
+    pending: Option<(PathBuf, SessionLayout)>,
+    closed: bool,
+}
+
+struct Writer {
+    shared: Arc<(Mutex<WriterState>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Writer {
+    fn start() -> std::io::Result<Self> {
+        let shared = Arc::new((Mutex::new(WriterState { pending: None, closed: false }), Condvar::new()));
+        let worker = shared.clone();
+        let thread = thread::Builder::new().name("tileception-layout-writer".into()).spawn(move || {
+            loop {
+                let next = {
+                    let mut guard = worker.0.lock().expect("layout writer mutex");
+                    while guard.pending.is_none() && !guard.closed {
+                        guard = worker.1.wait(guard).expect("layout writer mutex");
+                    }
+                    match guard.pending.take() {
+                        Some(item) => item,
+                        None => break,
+                    }
+                };
+                if let Err(error) = write_layout(&next.0, &next.1) {
+                    tracing::warn!("could not save layout: {error}");
+                }
+            }
+        })?;
+        Ok(Self { shared, thread: Some(thread) })
+    }
+
+    fn send(&self, path: PathBuf, snapshot: SessionLayout) {
+        let mut guard = self.shared.0.lock().expect("layout writer mutex");
+        guard.pending = Some((path, snapshot));
+        self.shared.1.notify_one();
+    }
+
+    fn finish(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            {
+                let mut guard = self.shared.0.lock().expect("layout writer mutex");
+                guard.closed = true;
+                self.shared.1.notify_one();
+            }
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 #[derive(Default)]
 pub struct Persistence {
     saved: Option<SessionLayout>,
     matched: HashMap<WindowId, WindowId>,
+    pending: Option<(PathBuf, SessionLayout)>,
+    timer: Option<RegistrationToken>,
+    writer: Option<Writer>,
 }
 
 impl Persistence {
@@ -34,7 +108,7 @@ impl Persistence {
             .filter(|text| text.len() <= 1024 * 1024)
             .and_then(|text| toml::from_str::<SessionLayout>(&text).ok())
             .filter(|layout| layout.version == 1);
-        Self { saved, matched: HashMap::new() }
+        Self { saved, matched: HashMap::new(), pending: None, timer: None, writer: None }
     }
 }
 
@@ -109,21 +183,70 @@ impl Tileception {
             })
             .collect();
         let snapshot = SessionLayout { version: 1, layout: self.world.snapshot(), windows };
-        let result = (|| {
-            let data = toml::to_string(&snapshot).map_err(std::io::Error::other)?;
-            let path = layout_path();
-            std::fs::create_dir_all(path.parent().expect("state directory"))?;
-            let temporary = path.with_extension("toml.tmp");
-            std::fs::write(&temporary, data)?;
-            std::fs::rename(temporary, path)
-        })();
-        if let Err(error) = result {
-            tracing::warn!("could not save layout: {error}");
-        } else {
-            self.persistence.saved = None;
-            self.persistence.matched.clear();
+        self.persistence.saved = None;
+        self.persistence.matched.clear();
+        self.persistence.pending = Some((layout_path(), snapshot));
+        if self.persistence.timer.is_none() {
+            match self.loop_handle.insert_source(Timer::from_duration(SAVE_DELAY), |_, _, state| {
+                state.persistence.timer = None;
+                state.dispatch_layout_write();
+                TimeoutAction::Drop
+            }) {
+                Ok(token) => self.persistence.timer = Some(token),
+                Err(error) => {
+                    tracing::warn!("could not schedule layout save: {error}");
+                    self.dispatch_layout_write();
+                }
+            }
         }
     }
+
+    fn dispatch_layout_write(&mut self) {
+        let Some((path, snapshot)) = self.persistence.pending.take() else { return };
+        if self.persistence.writer.is_none() {
+            match Writer::start() {
+                Ok(writer) => self.persistence.writer = Some(writer),
+                Err(error) => {
+                    tracing::warn!("could not start layout writer: {error}");
+                    if let Err(write_error) = write_layout(&path, &snapshot) {
+                        tracing::warn!("could not save layout: {write_error}");
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(writer) = &self.persistence.writer {
+            writer.send(path, snapshot);
+        }
+    }
+
+    /// Writes any debounced layout snapshot synchronously and waits for the
+    /// background writer to finish before exit or restart.
+    pub fn flush_layout(&mut self) {
+        if let Some(token) = self.persistence.timer.take() {
+            self.loop_handle.remove(token);
+        }
+        if let Some((path, snapshot)) = self.persistence.pending.take() {
+            if let Some(writer) = &self.persistence.writer {
+                writer.send(path, snapshot);
+            } else if let Err(error) = write_layout(&path, &snapshot) {
+                tracing::warn!("could not save layout: {error}");
+            }
+        }
+        if let Some(mut writer) = self.persistence.writer.take() {
+            writer.finish();
+        }
+    }
+}
+
+fn write_layout(path: &Path, snapshot: &SessionLayout) -> std::io::Result<()> {
+    let data = toml::to_string(snapshot).map_err(std::io::Error::other)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("toml.tmp");
+    std::fs::write(&temporary, data)?;
+    std::fs::rename(temporary, path)
 }
 
 fn layout_path() -> PathBuf {

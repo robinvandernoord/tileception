@@ -3,15 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
+use futures_lite::StreamExt;
 use zbus::MatchRule;
 use zbus::blocking::Connection;
 use zbus::message::Type;
 use zbus::zvariant::{OwnedValue, Value};
 
-use crate::{Event, Media, Notifier, Player, PlayerCommand, Shared, Status, lock};
+use crate::{Event, Media, Player, PlayerCommand, Reporter, Status, bus};
 
 const PREFIX: &str = "org.mpris.MediaPlayer2.";
 const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -37,38 +38,42 @@ enum Msg {
 
 pub struct Worker {
     messages: mpsc::Sender<Msg>,
-    thread: Option<JoinHandle<()>>,
+    reporter: Reporter,
 }
 
 impl Worker {
-    pub fn start(shared: Shared, notifier: Notifier, bus_address: Option<String>) -> Self {
+    pub fn start(reporter: Reporter, bus_address: Option<String>) -> Self {
         let (messages, incoming) = mpsc::channel();
         let sender = messages.clone();
-        let thread = thread::Builder::new()
-            .name("tileception-mpris".into())
-            .spawn(move || {
-                let connect = || match bus_address.as_deref() {
-                    Some(address) => zbus::blocking::connection::Builder::address(address)?
-                        .method_timeout(Duration::from_secs(2))
-                        .build(),
-                    None => {
-                        zbus::blocking::connection::Builder::session()?.method_timeout(Duration::from_secs(2)).build()
-                    }
-                };
-                let art = {
-                    let sender = sender.clone();
-                    crate::art::Fetcher::start(crate::art::cache_dir(), move |_| {
-                        let _ = sender.send(Msg::ArtReady);
-                    })
-                };
-                match connect() {
-                    Ok(connection) => Players::new(connection, shared, notifier, art).run(&sender, &incoming),
-                    Err(error) => tracing::warn!("media players unavailable, no session bus: {error}"),
-                }
-            })
-            .map_err(|error| tracing::error!("could not start the media worker: {error}"))
-            .ok();
-        Self { messages, thread }
+        let worker = reporter.clone();
+        let started = thread::Builder::new().name("tileception-mpris".into()).spawn(move || {
+            let connect = || {
+                bus::connect(match bus_address.as_deref() {
+                    Some(address) => address.parse()?,
+                    None => zbus::Address::session()?,
+                })
+            };
+            let art = {
+                let sender = sender.clone();
+                crate::art::Fetcher::start(crate::art::cache_dir(), move |_| {
+                    let _ = sender.send(Msg::ArtReady);
+                })
+            };
+            let mut connection = connect();
+            // A bus that is only slow, as while logging in, gets another chance.
+            while !worker.stopped() && connection.as_ref().is_err_and(bus::timed_out) {
+                connection = connect();
+            }
+            match connection {
+                _ if worker.stopped() => {}
+                Ok(connection) => Players::new(connection, worker, art).run(&sender, &incoming),
+                Err(error) => tracing::warn!("media players unavailable, no session bus: {error}"),
+            }
+        });
+        if let Err(error) = started {
+            tracing::error!("could not start the media worker: {error}");
+        }
+        Self { messages, reporter }
     }
 
     pub fn send(&self, command: PlayerCommand) {
@@ -78,17 +83,14 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.reporter.stop();
         let _ = self.messages.send(Msg::Stop);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
 struct Players {
     connection: Connection,
-    shared: Shared,
-    notifier: Notifier,
+    reporter: Reporter,
     /// Players by well-known name.
     players: BTreeMap<String, Player>,
     /// Unique name to well-known name.
@@ -102,11 +104,10 @@ struct Players {
 }
 
 impl Players {
-    fn new(connection: Connection, shared: Shared, notifier: Notifier, art: crate::art::Fetcher) -> Self {
+    fn new(connection: Connection, reporter: Reporter, art: crate::art::Fetcher) -> Self {
         Self {
             connection,
-            shared,
-            notifier,
+            reporter,
             players: BTreeMap::new(),
             owners: HashMap::new(),
             started: HashMap::new(),
@@ -117,8 +118,18 @@ impl Players {
     }
 
     fn run(mut self, sender: &mpsc::Sender<Msg>, incoming: &mpsc::Receiver<Msg>) {
+        self.follow(sender, incoming);
+        // Ends the signal listeners, which hold the connection too.
+        let _ = self.connection.close();
+    }
+
+    /// Handles messages until a stop.
+    fn follow(&mut self, sender: &mpsc::Sender<Msg>, incoming: &mpsc::Receiver<Msg>) {
         if let Err(error) = self.listen(sender.clone()) {
             tracing::warn!("cannot follow media players: {error}");
+            return;
+        }
+        if self.reporter.stopped() {
             return;
         }
         let names = self
@@ -131,6 +142,9 @@ impl Players {
             )
             .unwrap_or_default();
         for name in names.into_iter().filter(|name| is_player(name)) {
+            if self.reporter.stopped() {
+                return;
+            }
             self.add(&name);
         }
         self.publish();
@@ -139,12 +153,11 @@ impl Players {
             let Ok(first) = incoming.recv() else { return };
             let mut dirty = BTreeSet::new();
             for msg in std::iter::once(first).chain(std::iter::from_fn(|| incoming.try_recv().ok())) {
+                if self.reporter.stopped() {
+                    return;
+                }
                 match msg {
-                    Msg::Stop => {
-                        // Ends the signal listeners, which hold the connection too.
-                        let _ = self.connection.clone().close();
-                        return;
-                    }
+                    Msg::Stop => return,
                     Msg::Command(command) => self.command(command),
                     Msg::Owner { name, owner: None } => {
                         self.players.remove(&name);
@@ -164,6 +177,9 @@ impl Players {
                 }
             }
             for name in dirty {
+                if self.reporter.stopped() {
+                    return;
+                }
                 self.add(&name);
             }
             self.publish();
@@ -188,16 +204,17 @@ impl Players {
                 .build(),
             MatchRule::builder().msg_type(Type::Signal).path(PATH)?.interface(PLAYER)?.member("Seeked")?.build(),
         ];
-        let iterators = rules
-            .into_iter()
-            .map(|rule| zbus::blocking::MessageIterator::for_match_rule(rule, &self.connection, Some(64)));
-        for iterator in iterators {
-            let iterator = iterator?;
+        for rule in rules {
+            if self.reporter.stopped() {
+                return Ok(());
+            }
+            let mut signals = bus::signals(&self.connection, rule)?;
             let sender = sender.clone();
             thread::Builder::new()
                 .name("tileception-mpris-signals".into())
                 .spawn(move || {
-                    for message in iterator.flatten() {
+                    while let Some(message) = zbus::block_on(signals.next()) {
+                        let Ok(message) = message else { continue };
                         let header = message.header();
                         let msg = if header.member().is_some_and(|member| member.as_str() == "NameOwnerChanged") {
                             let Ok((name, _, owner)) = message.body().deserialize::<(String, String, String)>() else {
@@ -227,7 +244,7 @@ impl Players {
         B: serde::Serialize + zbus::zvariant::DynamicType,
         R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
     {
-        let reply = self.connection.call_method(Some(destination), path, Some(interface), method, body)?;
+        let reply = bus::call(&self.connection, destination, path, interface, method, body)?;
         reply.body().deserialize::<R>()
     }
 
@@ -279,7 +296,7 @@ impl Players {
     fn command(&mut self, command: PlayerCommand) {
         let Some(name) = self.active().map(str::to_string) else {
             // Nothing to control; the compositor still hears back.
-            self.notifier.send(Event::Media);
+            self.reporter.notify(Event::Media);
             return;
         };
         let method = match command {
@@ -290,7 +307,7 @@ impl Players {
             PlayerCommand::Previous => "Previous",
             PlayerCommand::Stop => "Stop",
         };
-        if let Err(error) = self.connection.call_method(Some(name.as_str()), PATH, Some(PLAYER), method, &()) {
+        if let Err(error) = bus::call(&self.connection, &name, PATH, PLAYER, method, &()) {
             tracing::warn!("{name} refused {method}: {error}");
         }
         self.used = Some(name);
@@ -303,12 +320,7 @@ impl Players {
             active: active.and_then(|active_name| self.players.keys().position(|name| name == active_name)),
             players: self.players.values().cloned().collect(),
         };
-        let mut snapshot = lock(&self.shared);
-        if snapshot.media != media {
-            snapshot.media = media;
-            drop(snapshot);
-            self.notifier.send(Event::Media);
-        }
+        self.reporter.update(Event::Media, media, |snapshot| &mut snapshot.media);
     }
 }
 

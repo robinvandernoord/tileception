@@ -103,7 +103,7 @@ fn show(file: &Path, offer: bool) -> Result<(), String> {
             println!("Handoff is on; others see this computer as {name} (TCP port {port}).");
             println!("Passphrase: {phrase}");
             println!();
-            println!("On each other computer, run:");
+            println!("On every other computer, run:");
             println!("  tileception pair {phrase}");
         }
         (true, None) => println!("Handoff is on but has no passphrase, so nothing connects: tileception pair --new"),
@@ -135,20 +135,19 @@ fn show(file: &Path, offer: bool) -> Result<(), String> {
         println!();
         if offer && ask(&format!("The pairing card for {names} was dismissed. Show it again?"))? {
             command(&["handoff", "retry"])?;
-            println!("Drag the card to the screen edge where {names} stands.");
+            println!("Drag the card to the screen edge nearest {names}.");
         } else {
-            println!("To show the pairing card for {names} again: tileception msg handoff retry");
+            println!("To show the pairing card for {names} again, run `tileception pair` and answer yes.");
         }
     }
     for (machine, count) in waiting(&machines) {
-        let windows = if count == 1 { "1 window".to_string() } else { format!("{count} windows") };
+        let (windows, them) =
+            if count == 1 { ("1 window is".to_string(), "it") } else { (format!("{count} windows are"), "them") };
         println!();
-        if offer && ask(&format!("{windows} still on {machine} (disconnected). Bring them back here?"))? {
+        if offer && ask(&format!("{windows} still on {machine} (disconnected). Bring {them} back here?"))? {
             command(&["handoff", "reclaim", machine])?;
         } else {
-            println!(
-                "{windows} still on {machine}; to bring them back, run: tileception msg handoff reclaim {machine}"
-            );
+            println!("{windows} still on {machine}; to bring {them} back, choose Bring back in Settings > Sharing.");
         }
     }
     Ok(())

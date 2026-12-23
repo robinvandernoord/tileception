@@ -113,7 +113,7 @@ impl Tileception {
             return;
         }
         let Some(name) = self.output.as_ref().map(Output::name) else { return };
-        let pointer = self.capture_pointer(renderer);
+        let pointer = self.drawn_pointer(renderer);
         let elements: Vec<&OutputElement> = pointer.iter().chain(scene).collect();
         let (width, height) = self.output_pixels();
         let size: Size<i32, Physical> = (width, height).into();
@@ -221,15 +221,20 @@ impl Tileception {
         let region = Rectangle::from_size(size.into());
         let mut texture = None;
         for capture in captures {
-            let written = crate::capture::pixels(renderer, &mut texture, &scene, region).and_then(|rgba| {
-                crate::capture::write_png(&capture.path, size.0 as u32, size.1 as u32, &rgba)
-                    .map_err(|error| format!("could not write {}: {error}", capture.path.display()))
-            });
-            match &written {
-                Ok(()) => tracing::info!("screenshot of {name} saved to {}", capture.path.display()),
-                Err(error) => tracing::warn!("screenshot of {name} failed: {error}"),
+            match crate::capture::pixels(renderer, &mut texture, &scene, region) {
+                Ok(rgba) => self.write_screenshot_async(
+                    Some(name.clone()),
+                    capture.path,
+                    capture.request,
+                    size.0 as u32,
+                    size.1 as u32,
+                    rgba,
+                ),
+                Err(error) => {
+                    tracing::warn!("screenshot of {name} failed: {error}");
+                    self.reply_later(capture.request, Err(error));
+                }
             }
-            self.reply_later(capture.request, written.map(|()| "ok\n".to_string()));
         }
     }
 

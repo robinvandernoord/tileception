@@ -128,6 +128,8 @@ pub struct Tileception {
     /// Where X11 menus really are, by X window, when smithay does not know
     /// (see `Tileception::overlay_geometry`).
     pub x11_overlay_geometry: std::collections::HashMap<u32, smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
+    /// Moves of X11 menus asked of Xwayland and not reported back yet.
+    pub x11_overlay_moves: crate::xwayland::OverlayMoves,
     /// A connection of our own to Xwayland, for asking where windows are.
     pub x11_query: Option<x11rb::rust_connection::RustConnection>,
     /// Where X11 windows asked to be before smithay would place them, by X
@@ -169,6 +171,8 @@ pub struct Tileception {
     pub fade_in: crate::render::FadeIn,
     /// XDG entries waiting for Xwayland startup to finish.
     pub pending_autostart: Vec<tileception_apps::AutostartEntry>,
+    /// The export of DISPLAY to D-Bus, stopped before a restart.
+    pub display_export: Option<crate::xwayland::DisplayExport>,
     /// Private buses for the notification service and media players (tests),
     /// which also allow starting them nested or headless.
     pub notification_bus: Option<String>,
@@ -220,8 +224,8 @@ pub struct Tileception {
     /// Set in `--greeter` mode.
     pub greeter: Option<Box<crate::greeter::Greeter>>,
     pub pending_captures: Vec<crate::capture::PendingCapture>,
-    /// The pointer image for captures that ask for it, loaded on first use.
-    pub capture_cursor: Option<crate::cursor::Cursor>,
+    /// Lazily loaded cursor cache per output scale, shared by rendering, mirrors, and captures.
+    pub cursors: crate::cursor::Cursors,
     pub theme: crate::theme::Theme,
     pub text: std::cell::RefCell<crate::text::Text>,
     pub shapes: std::cell::OnceCell<crate::shapes::Shapes>,
@@ -269,6 +273,7 @@ pub struct Tileception {
     pub doctor: crate::doctor::Doctor,
     /// The rubber duck on the bottom of the screen.
     pub duck: crate::duck::Duck,
+    pub computer: crate::computer::Computer,
     /// Light or dark for applications, through the desktop portal.
     pub appearance: Option<crate::appearance::AppearanceService>,
     pub screensaver: Option<crate::screensaver::ScreenSaverService>,
@@ -307,11 +312,13 @@ pub struct Tileception {
 }
 
 impl Tileception {
+    /// A compositor without a backend yet, whose launcher offers `apps`.
     pub fn new(
         event_loop: &mut EventLoop<'static, Tileception>,
         display: Display<Tileception>,
         config: Config,
         nested: bool,
+        apps: tileception_apps::AppIndex,
     ) -> Self {
         let display_handle = display.handle();
 
@@ -354,7 +361,7 @@ impl Tileception {
 
         let socket_name = Self::listen(display, event_loop);
 
-        let launcher = crate::launcher::Launcher::default();
+        let launcher = crate::launcher::Launcher::new(apps);
         let terminal = std::env::var("TILECEPTION_TERMINAL")
             .ok()
             .or_else(|| config.file.general.terminal.clone())
@@ -405,6 +412,7 @@ impl Tileception {
             xdisplay: None,
             x11_overlays: Vec::new(),
             x11_overlay_geometry: std::collections::HashMap::new(),
+            x11_overlay_moves: crate::xwayland::OverlayMoves::default(),
             x11_query: None,
             x11_refused_configure: std::collections::HashMap::new(),
             popups: PopupManager::default(),
@@ -465,7 +473,7 @@ impl Tileception {
             pending_captures: Vec::new(),
             image_copy: Default::default(),
             sharing: Default::default(),
-            capture_cursor: None,
+            cursors: Default::default(),
             theme,
             text: Default::default(),
             shapes: Default::default(),
@@ -493,10 +501,12 @@ impl Tileception {
             ipc: Default::default(),
             doctor: Default::default(),
             duck: Default::default(),
+            computer: Default::default(),
             session_services: false,
             app_launcher: None,
             fade_in: Default::default(),
             pending_autostart: Vec::new(),
+            display_export: None,
             notification_bus: None,
             media_bus: None,
             appearance: None,
@@ -618,7 +628,16 @@ impl Tileception {
 
     /// Spawns a program in its own systemd scope when available, or directly otherwise.
     pub fn spawn(&self, cmd: &str, args: &[String]) {
-        let mut launch = self.launch(cmd, args);
+        self.spawn_app(None, cmd, args);
+    }
+
+    /// Like [`Self::spawn`], for a command from the desktop entry with ID
+    /// `app_id` (such as `org.keepassxc.KeePassXC.desktop`). Its scope is
+    /// named after the entry, which is the app ID xdg-desktop-portal gives
+    /// the program.
+    pub fn spawn_app(&self, app_id: Option<&str>, cmd: &str, args: &[String]) {
+        let app_id = app_id.map(|app_id| app_id.strip_suffix(".desktop").unwrap_or(app_id));
+        let mut launch = self.launch_app(app_id, cmd, args);
         launch.configure(|command| {
             command
                 .stdin(std::process::Stdio::null())
@@ -663,11 +682,18 @@ impl Tileception {
 
     /// Prepares a [`crate::app_scope::Launch`] from [`Self::command`], scoped when `app_launcher` is active.
     pub fn launch(&self, cmd: &str, args: &[String]) -> crate::app_scope::Launch {
+        self.launch_app(None, cmd, args)
+    }
+
+    /// [`Self::launch`] with the app ID to name the scope after.
+    fn launch_app(&self, app_id: Option<&str>, cmd: &str, args: &[String]) -> crate::app_scope::Launch {
         let direct = self.command(cmd, args);
         match &self.app_launcher {
-            Some(launcher) => crate::app_scope::Launch::scoped(cmd, args, direct, launcher, |wrapper, wrapped| {
-                self.command(wrapper, wrapped)
-            }),
+            Some(launcher) => {
+                crate::app_scope::Launch::scoped(cmd, args, app_id, direct, launcher, |wrapper, wrapped| {
+                    self.command(wrapper, wrapped)
+                })
+            }
             None => crate::app_scope::Launch::direct(direct),
         }
     }
@@ -949,6 +975,7 @@ impl Tileception {
         if self.windows.remove(&window_id).is_none() {
             return;
         }
+        self.computer_window_gone(window_id);
         self.mark_toplevels_dirty();
         self.window_forgotten(window_id);
         if self.move_drag.is_some_and(|drag| drag.window == window_id) {
@@ -1027,7 +1054,9 @@ impl Tileception {
             if !self.world.contains_window(*window_id) && !self.world.is_minimized(*window_id) {
                 continue;
             }
-            window.set_activated(self.is_active_output() && Some(*window_id) == focus);
+            // The window the agent's keyboard is in counts as active too.
+            let agent = self.computer_focus() == Some(*window_id);
+            window.set_activated((self.is_active_output() && Some(*window_id) == focus) || agent);
             // Minimized windows are told they are hidden, so they can stop drawing.
             let hidden = self.world.is_minimized(*window_id);
             if let Some(x11) = window.x11_surface().filter(|x11| x11.is_minimized() != hidden) {
@@ -1088,7 +1117,7 @@ impl Tileception {
         } else if self.launcher.open
             || (self.doctor.open && self.doctor.focused)
             || self.duck.typing()
-            || self.network.zoom.open
+            || self.popover_typing()
             || self.notifications_keyboard()
         {
             None

@@ -124,6 +124,7 @@ impl Tileception {
         self.close_calendar();
         self.close_tray();
         self.close_network();
+        self.close_chip_popover();
         self.zoom_minimap(true, self.world.settings.animation);
         self.bar.minimap.pinned = true;
     }

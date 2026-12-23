@@ -111,6 +111,78 @@ without a login (`loginctl show-user "$USER" -p Linger`). If it still says so
 after a start in a running session, compare `systemctl --user
 show-environment` with the `WAYLAND_DISPLAY` in a terminal of the session.
 
+## Video in a window on another machine stutters
+
+Handoff can use H.264 for video when both Tileception computers have OpenH264.
+For browser handoff, the Tileception computer needs OpenH264 and the browser
+needs a compatible H.264 decoder in WebCodecs. If H.264 is unavailable,
+handoff uses lossless tiles, which can use more bandwidth. Check the [startup log](#find-the-logs)
+on each Tileception computer for the library version or a load error.
+Install the library where it is missing:
+
+```sh
+sudo apt install libopenh264-8 || sudo apt install libopenh264-7
+```
+
+The name depends on the release: `libopenh264-8` on Debian 13, `libopenh264-7`
+on Ubuntu 24.04 and Debian 12; on Ubuntu it is in `universe`. Then restart
+sharing on that machine by logging out and in. A version Tileception does not
+know (older than 2.3 or newer than 2.7) is refused, with a line in the log that
+names it: please [report](#report-a-problem) that.
+
+Tileception uses lossless tiles for areas smaller than 256 by 144 pixels
+and usually for infrequent changes. On a slow link, a large change may go
+as H.264 first. Once the picture is still, lossless tiles may arrive in pieces.
+
+## A browser cannot connect
+
+A browser reaches your machine over UDP, on the handoff port (24850 unless
+you changed `port`). On the Tileception computer, check **Allow browsers**
+in **Settings > Sharing**. If you turn it on, click **Apply changes**.
+The firewall must allow that UDP port. For the default
+port with ufw, run:
+
+```sh
+sudo ufw allow 24850/udp
+```
+
+The page says what went wrong:
+
+- **No answer**. Check the address, the UDP port in your firewall and whether
+  both devices are on the same network. Allow local network access in the
+  browser's site settings and try again.
+- **No longer recognises this browser**.
+  Check **Allow browsers** in **Settings > Sharing** on the Tileception computer,
+  then reconnect. If the message returns, open **Settings > Machines** in the
+  browser, choose **Forget** next to the computer, and reconnect for a new code.
+
+Use a Chromium-based browser (Chrome, Edge or Vivaldi, for example).
+Unfortunately, Firefox and Safari aren't supported.
+
+No code shows up on the machine when another pairing is still waiting:
+only one browser pairs at a time, and a code expires after two minutes.
+
+### The page hangs or drops its connection
+
+Choose **Settings > Connection > Copy connection report** in the page, soon after
+it happened. The report lists when the connection changed and why, when the last
+message came and the last picture was drawn, and whether the video decoder failed
+or hung. It has no addresses, names or typed text, and it survives reloading the
+page.
+
+On the machine, `tileception msg handoff` shows the same from its side: how many
+pictures it sent, when the page last showed one, whether one is unanswered and how
+fast the link is. It logs these numbers when a page goes away (see
+[Find the logs](#find-the-logs)), along with why it closed the connection. When
+you report a problem, send the log lines from around that time too:
+
+```sh
+grep handoff ~/.local/state/tileception/tileception.log
+```
+
+After a new login the previous session's log is `tileception.log.old`. Log lines
+can contain the names of your machines and programs, so read them before sharing.
+
 ## Recover from a stuck session
 
 ### Switch to a text console

@@ -13,7 +13,7 @@ Machine settings live in the ignored `.cargo/plane.toml`.
 ## Common commands
 
 | Task                          | Command                         |
-|-------------------------------|---------------------------------|
+| ----------------------------- | ------------------------------- |
 | Development build in a window | `make nested`                   |
 | Release build                 | `make build`                    |
 | Workspace compilation check   | `cargo plane check --workspace` |
@@ -24,7 +24,8 @@ Machine settings live in the ignored `.cargo/plane.toml`.
 Formatting runs locally, including when the build uses a remote machine.
 `make deps` installs rustfmt and Clippy through rustup, along with the local
 system dependencies. For a Rust installation without rustup, it checks that
-both tools are already available.
+both tools are already available. `make deps` prompts before installing
+system packages. Run `make deps YES=1` to skip the prompt.
 
 For a focused layout-engine test run:
 
@@ -34,9 +35,9 @@ cargo plane test -p tileception-core
 
 ### Independent crates
 
-`tileception-apps`, `tileception-auth` and `tileception-notify` have independent
-workspaces. Root `--workspace` commands do not test or lint them; `make fmt`,
-`make test` and `make lint` include them explicitly.
+`tileception-apps`, `tileception-auth`, `tileception-notify` and
+`tileception-handoff-web` have independent workspaces. Run `make fmt`,
+`make test` and `make lint` from the root to include them.
 
 For an independent crate, run from that crate's directory. For example:
 
@@ -139,7 +140,8 @@ See [website/README.md](../website/README.md) for the website workflow.
 
 ## Debugging without a desktop session
 
-The headless backend needs access to a GPU render node. Start it with:
+The headless backend uses a GPU render node, or Mesa's software renderer when
+there is none, as in containers and CI. Start it with:
 
 ```sh
 TILECEPTION_HEADLESS_SIZE=1280x800 cargo plane run -p tileception -- --headless
@@ -147,6 +149,19 @@ TILECEPTION_HEADLESS_SIZE=1280x800 cargo plane run -p tileception -- --headless
 
 Use the `TILECEPTION_SOCKET` path printed at startup to target that instance
 with `tileception msg`, especially if your desktop is also running Tileception.
+
+`TILECEPTION_HEADLESS_OUTPUTS=1280x800,1920x1080` starts multiple headless
+outputs (`headless`, `headless-2` and so on). Headless outputs have no EDID. To
+test per-monitor `[outputs]` rules, set `TILECEPTION_HEADLESS_MONITORS` to
+`;`-separated `MAKE/MODEL/SERIAL` entries in the same order. The serial or an
+entire entry may be empty:
+
+```sh
+TILECEPTION_HEADLESS_OUTPUTS=1280x800,1920x1080 \
+TILECEPTION_HEADLESS_MONITORS='DEL/DELL U2720Q/8XYZ123;GSM/LG HDR 4K/' \
+cargo plane run -p tileception -- --headless
+```
+
 The command interface supports screenshots and input injection in headless and
 nested instances. `tileception msg --help` lists the commands.
 
@@ -190,7 +205,94 @@ check the result with `screenshot <file.png>`. A screenshot is taken from the
 next frame drawn after the command, and `screenshot` answers once the file is
 written, so it shows the effect of the commands before it and none after. A
 program that reacts to input still needs time to draw its answer before the
-screenshot.
+screenshot. So does an app icon drawn for the first time: another thread
+decodes it, and its space stays empty until then.
+
+### Computer use
+
+`tileception computer-mcp` gives any agent computer use over MCP on stdio:
+`observe` (a screenshot, the windows with their titles and places, and the
+buttons, fields and links on screen by id), `act` (a list of actions run in
+order, answered with a screenshot), `zoom` (part of the screen at full
+resolution) and `stop` (ending computer use, as `tileception msg computer
+stop` does). Point it at an instance with
+`TILECEPTION_SOCKET`, for example in an agent's MCP configuration:
+
+```json
+{
+  "command": "tileception",
+  "args": ["computer-mcp"],
+  "env": { "TILECEPTION_SOCKET": "/run/user/1000/tileception-wayland-1.sock" }
+}
+```
+
+Actions go to the agent's own seat, or the person's for Tileception's own
+panels, key bindings and programs that bind one seat only
+([Configuration](configuration.md#computer-use)); `shared` in the reply
+counts those. In a headless or nested instance nobody is asked first. Start
+the instance with `TILECEPTION_COMPUTER_ASK=1` to try a real session's
+behaviour, with the notification asking first. The server asks
+the compositor through
+`tileception msg computer observe [JSON]` and `computer act JSON`, which can be
+tried directly:
+
+```sh
+tileception msg computer observe '{"image": false}'
+tileception msg computer act '{"actions": [{"click": {"x": 300, "y": 400}},
+  {"type": "hello"}, {"key": "ctrl+a"}], "look": {"image": false}}'
+tileception msg computer stop
+```
+
+`computer check` only answers whether an agent may act now, asking the person
+first when needed. `computer-mcp` calls it before each `press` and `fill`,
+which go to the program through accessibility and not through the compositor:
+so **Stop agent** and the lock screen hold for those too.
+
+The elements come from the accessibility bus (AT-SPI), which the server
+switches on as a screen reader does (`org.a11y.Status` `IsEnabled`): GTK, Qt
+and Chromium-based programs list their controls then. Their places are
+relative to their own window, so the server matches each window's frame by
+process id and title and places it where the compositor draws the window.
+With `computer-mcp`, you can pass an `element` instead of `x` and `y` to
+`click`, `double_click`, `triple_click`, `move`, `scroll`, `mouse_down` and
+`mouse_up`. Use `press` to invoke an element's first action or `fill` to replace
+a field's text without using the pointer. Both actions run a `settle` step
+afterward to wait for the window. Chromium-based programs don't accept input
+from the agent's seat. You can still use `press` through accessibility.
+`fill` is unavailable because those programs expose no editable text.
+GTK 4.14 reports control positions 17 pixels to the right and 5 pixels down
+in a tiled window, so clicking a small control by ID can miss.
+
+You can use the following actions.
+
+- `click`, `double_click` and `triple_click` take `x`, `y` and `button`.
+- `move` moves the pointer. `drag` takes `from`, `to` and `button`.
+- `mouse_down` takes `x`, `y` and `button`. `mouse_up` releases that `button`.
+  Pass `x` and `y` to move before releasing.
+- `scroll` takes `x`, `y` and `notches`. Set `horizontal` to scroll sideways.
+- `type` enters text. `key` presses a key or shortcut such as `Return` or
+  `ctrl+shift+t`. `hold_key` holds `key` for `ms` milliseconds.
+- `wait` pauses for the given number of milliseconds. `wait_for` takes a
+  `window` (part of a title or app ID) and a `timeout` (10 seconds by default).
+
+All pointer actions except `move` and `mouse_up` accept `modifiers`, such as
+`["shift"]` for Shift+click. Tileception moves the pointer before pressing
+the modifiers so they reach the program receiving the pointer action. When
+a modifier is Super, the action uses the user's seat so Tileception can
+handle its Super+pointer bindings. A button and its modifiers stay held
+from `mouse_down` to the matching `mouse_up`. Tileception releases anything
+still held when the sequence finishes, stops early or times out.
+
+`msg computer` uses screen coordinates. `computer-mcp` converts them from the
+last full screenshot's pixels. After each action the compositor waits until
+no window has drawn more than 32x32 pixels for 150 ms, at most 3 seconds;
+`waited_ms` in the reply says how long each took and `unsettled` how many hit
+the limit. A program that redraws itself for a while after an action holds
+it up: GTK 4 windows redraw for about 600 ms after focus moves between them.
+A window that opens or closes stops the list early, unless the next action is
+a `wait_for` (so you can open a program, wait for its window and type into it
+in one call). A refused or failed action also stops the list early; `stopped`
+says why and `ran` how many actions were done.
 
 ### Screen sharing
 
@@ -275,17 +377,17 @@ To see what happened:
   `on process` lines.
 - **The browser:** run a second Vivaldi or Chromium with
   `--user-data-dir=<tmp> --ozone-platform=wayland --enable-logging=stderr
-  --vmodule='*pipewire*=4,*screencast*=4,*portal*=4,*desktop_media*=4'`.
+--vmodule='*pipewire*=4,*screencast*=4,*portal*=4,*desktop_media*=4'`.
   `desktop_capture_device ... Create(source=...)` marks the real capture.
 - **Another release's portal without a test machine:** run a container from
   that release with `xdg-desktop-portal-wlr pipewire wireplumber dbus
-  gstreamer1.0-pipewire gstreamer1.0-tools`, as your uid, with
+gstreamer1.0-pipewire gstreamer1.0-tools`, as your uid, with
   `--device /dev/dri` and the headless instance's Wayland socket
   bind-mounted. Call `org.freedesktop.impl.portal.desktop.wlr` directly
   (CreateSession, SelectSources, Start), then count frames with
   `gst-launch-1.0 pipewiresrc target-object=<serial>
-  stream-properties="props,media.type=Video,media.category=Capture,media.role=Screen"
-  ! video/x-raw,format=BGRx ! fakesink silent=false -v`. WirePlumber
+stream-properties="props,media.type=Video,media.category=Capture,media.role=Screen"
+! video/x-raw,format=BGRx ! fakesink silent=false -v`. WirePlumber
   links the stream only with those properties, and negotiation fails
   without the caps.
 
@@ -319,6 +421,25 @@ menus can be tried between the two with injected input, taking screenshots of
 both. The handoff scene of the promo video (`scripts/promo/scenes/5-handoff.sh`,
 with helpers in `scripts/promo/lib.sh`) does all of this, including private
 session buses that keep the instances away from your own desktop.
+
+A part of a window that plays video is sent as H.264 when both instances
+loaded `libopenh264` (see [Architecture](architecture.md#handoff)).
+`TILECEPTION_OPENH264=<path>` makes an instance load that file instead of the
+system's library: a path that does not exist leaves it without video, which is
+how to try the fallback to tiles and a mix of machines with and without the
+library, and a library unpacked from another release's package tries that
+version (`dpkg -x libopenh264-8_*.deb dir`). The codec's tests load the same
+way, so they can be run against each version too. If the codec tests cannot
+load OpenH264, they fail with `TILECEPTION_REQUIRE_OPENH264=1`. Otherwise,
+they print `skipped` and give the reason.
+`make test` checks for OpenH264 on the builder and sets that variable.
+`make deps` and `make codespace` install the library. Run
+`make test REQUIRE_OPENH264=0` to let the codec tests skip when OpenH264
+is unavailable. `tileception msg handoff` shows whether
+video is on and, per window shown elsewhere, how many bytes went as tiles and
+as video.
+
+For browser handoff, see the [browser client's headless test setup](../crates/tileception-handoff-web/README.md#try-it-headless).
 
 See [Troubleshooting](troubleshooting.md) for logs and runtime diagnostics.
 
@@ -385,11 +506,12 @@ installing a package, since both use the same session files.
 - [Release](../.github/workflows/release.yml) runs when a `v*` tag is pushed.
   It validates the version, builds packages and publishes them as described
   [below](#releases).
-- [Website](../.github/workflows/website.yml) checks changes to `website/` or
-  its workflow on pull requests and pushes to `master`. It can also run
-  manually. Passing runs on pushes to `master` deploy the site and installer,
-  then check the live endpoints. See the
-  [website guide](../website/README.md) for deployment settings.
+- [Website](../.github/workflows/website.yml) checks the site and builds its
+  Docker image. Changes to website files, deployment files or the workflow
+  trigger it on pull requests and pushes to `master`. It can also run manually.
+  To deploy, update the VPS checkout and run `docker compose up -d`. The Caddy
+  image build refreshes the download page from the published ISO manifest.
+  See the [website guide](../website/README.md#deployment) for deployment settings.
 
 The release workflow does not rerun the CI lint and test jobs; run the checks
 before releasing.
@@ -462,17 +584,17 @@ moves to `1.2.0` on the next upgrade, with no switch back needed.
 ### Internal crate versions
 
 The root `[workspace.package].version` is inherited by `tileception`,
-`tileception-core`, `tileception-media` and `tileception-acp`. Vommit updates
-that shared version and refreshes the workspace lockfile automatically.
+`tileception-core`, `tileception-media`, `tileception-acp`, `tileception-handoff`,
+`tileception-home` and `tileception-updates`. Vommit updates that shared
+version and refreshes the workspace lockfile automatically.
 
 Internal dependencies currently use `path` without a `version` requirement,
 so major and minor releases do not need separate dependency-range updates.
 If version requirements are added later, they must also accept the new crate
 versions.
 
-The independent `tileception-apps`, `tileception-auth` and `tileception-notify`
-crates have their own versions. They do not inherit the compositor's release
-version.
+The independent `tileception-apps`, `tileception-auth`, `tileception-notify`
+and `tileception-handoff-web` crates each set their own version.
 
 ## Documentation
 

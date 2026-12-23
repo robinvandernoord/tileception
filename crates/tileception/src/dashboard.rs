@@ -59,6 +59,11 @@ const TITLE: f64 = 28.0;
 /// The largest picture file read, and the largest side decoded.
 const PICTURE_BYTES: u64 = 8 * 1024 * 1024;
 const PICTURE_SIDE: u32 = 4096;
+/// Maximum decoded image dimension for cards. Downscaling saves memory because cards display small
+/// images.
+pub(crate) const CARD_PICTURE_SIDE: u32 = 128;
+/// Owner portion of the card image cache key. The key also includes the image source.
+const CARD_PICTURES: &str = "\0card";
 
 /// A plugin's `tileception://dashboard` resource.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -275,7 +280,7 @@ fn cells_within(length: f64) -> u32 {
 }
 
 /// A decoded picture and its size in pixels.
-type Decoded = (MemoryRenderBuffer, (f64, f64));
+pub(crate) type Decoded = (MemoryRenderBuffer, (f64, f64));
 /// Premultiplied RGBA pixels, their width and height.
 type Pixels = (Vec<u8>, u32, u32);
 /// A picture by plugin and digest of its source.
@@ -766,22 +771,29 @@ impl Tileception {
         (self.launcher.open && self.launcher.home) || self.desk.peeking
     }
 
+    /// Prepares to schedule a frame when a dashboard, panel or launcher card image finishes
+    /// decoding.
+    pub(crate) fn picture_ping(&mut self) {
+        if self.dashboard.ping.is_some() {
+            return;
+        }
+        match smithay::reexports::calloop::ping::make_ping() {
+            Ok((ping, source)) => {
+                let inserted = self.loop_handle.insert_source(source, |_, _, state| state.schedule_render());
+                match inserted {
+                    Ok(_) => self.dashboard.ping = Some(ping),
+                    Err(error) => tracing::warn!("could not register dashboard image wakeup: {error}"),
+                }
+            }
+            Err(error) => tracing::warn!("could not create dashboard image wakeup: {error}"),
+        }
+    }
+
     /// A plugin's items were read again, or all plugins' (`None`). Its
     /// pictures from files are read anew; a `data:` URI names its picture
     /// by its content, so one that stays the same is kept.
     pub(crate) fn dashboard_changed(&mut self, plugin: Option<&str>) {
-        if self.dashboard.ping.is_none() {
-            match smithay::reexports::calloop::ping::make_ping() {
-                Ok((ping, source)) => {
-                    let inserted = self.loop_handle.insert_source(source, |_, _, state| state.schedule_render());
-                    match inserted {
-                        Ok(_) => self.dashboard.ping = Some(ping),
-                        Err(error) => tracing::warn!("dashboard pictures: {error}"),
-                    }
-                }
-                Err(error) => tracing::warn!("dashboard pictures: {error}"),
-            }
-        }
+        self.picture_ping();
         let offered = self.plugins.as_ref().map(crate::plugins::Host::dashboard_items).unwrap_or_default();
         let keep: std::collections::HashSet<(String, u64)> = offered
             .iter()
@@ -795,7 +807,7 @@ impl Tileception {
                 _ => None,
             })
             .collect();
-        self.dashboard.pictures.borrow_mut().retain(|key, _| keep.contains(key));
+        self.dashboard.pictures.borrow_mut().retain(|key, _| key.0 == CARD_PICTURES || keep.contains(key));
         if self.dashboard_shown() {
             self.schedule_render();
         }
@@ -904,11 +916,34 @@ impl Tileception {
         self.schedule_render();
     }
 
-    /// Every item offered now, removed or not, in the plugins' order: its
-    /// key, its title in the list of what can be added, and what it shows.
-    /// Tileception's own come first: the notifications, then what is
-    /// playing. A plugin's cards for the launcher come after its items.
+    /// Lists each available item with its key, title for the add list and content, including items
+    /// the user removed. Notifications come first. Media comes before plugins until the user
+    /// reorders the bar chips. After that, media and plugins follow the chip order. Each plugin's
+    /// launcher cards follow its other items.
     fn dashboard_offered_items(&self, width: f64) -> Vec<(String, String, Shown)> {
+        let mut offered = self.dashboard_offered_unordered(width);
+        let owners: Vec<String> = offered.iter().map(|(key, _, _)| owner_of(key)).collect();
+        let mut unique: Vec<&str> = Vec::new();
+        for owner in &owners {
+            if !unique.contains(&owner.as_str()) {
+                unique.push(owner);
+            }
+        }
+        let saved = self.panel.chip_order.as_deref().unwrap_or_default();
+        let arranged = crate::panel::order::arrange(&unique, saved);
+        let place = |owner: &str| match owner {
+            NOTIFICATIONS_KEY => 0,
+            _ => 1 + arranged.iter().position(|known| *known == owner).unwrap_or(usize::MAX - 1),
+        };
+        let mut placed: Vec<(usize, (String, String, Shown))> =
+            owners.iter().map(|owner| place(owner)).zip(offered.drain(..)).collect();
+        placed.sort_by_key(|(place, _)| *place);
+        placed.into_iter().map(|(_, item)| item).collect()
+    }
+
+    /// Returns [`Self::dashboard_offered_items`] with built-in items first and plugin items in
+    /// priority order.
+    fn dashboard_offered_unordered(&self, width: f64) -> Vec<(String, String, Shown)> {
         let mut offered = Vec::new();
         let mut ring = KeyRing::default();
         // There until removed, also with none: an item that comes and goes
@@ -991,7 +1026,7 @@ impl Tileception {
             .filter(|key| counted || key.as_str() != NOTIFICATIONS_KEY)
             .map(|key| Offer {
                 title: titles.get(key).cloned().unwrap_or_else(|| title_of(key)),
-                detail: "Hidden \u{2014} click to restore",
+                detail: "Hidden. Click to restore.",
                 click: Click::Restore(key.clone()),
             })
             .collect();
@@ -1379,7 +1414,7 @@ impl Tileception {
                     let inner = self.draw_frame(painter, slot.rect, &surface.title, plugin);
                     if !self.dashboard_surface_drawn(plugin, &surface.key) {
                         let style = Style::new(theme.font_size * 0.9, theme.muted).align(Align::Centre);
-                        painter.text("Starting…", inner, style);
+                        painter.text("Starting...", inner, style);
                     }
                 }
             }
@@ -1465,6 +1500,36 @@ impl Tileception {
     /// A plugin's picture once decoded; until then `None`, and decoding
     /// starts on a thread of its own.
     fn dashboard_picture(&self, plugin: &str, picture: &Picture) -> Option<Decoded> {
+        let key = (plugin.to_string(), picture.digest);
+        self.decoded_picture(key, false, || {
+            // The source itself stays with the plugin's items, not the layout.
+            let offered = self.plugins.as_ref().map(crate::plugins::Host::dashboard_items).unwrap_or_default();
+            offered.iter().find_map(|(owner, item)| match item {
+                Item::Image(found) if *owner == plugin && found.digest == picture.digest => Some(found.src.clone()),
+                _ => None,
+            })
+        })
+    }
+
+    /// Returns the decoded card `image` or `None` while decoding. Applies dashboard image limits
+    /// and scales each side to at most [`CARD_PICTURE_SIDE`].
+    pub(crate) fn card_picture(&self, src: &str) -> Option<Decoded> {
+        if src.is_empty() {
+            return None;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        src.hash(&mut hasher);
+        self.decoded_picture((CARD_PICTURES.to_string(), hasher.finish()), true, || Some(src.to_string()))
+    }
+
+    /// Returns a cached image or `None` while decoding on a separate thread. Scales down `small`
+    /// images for cards.
+    fn decoded_picture(
+        &self,
+        key: PictureKey,
+        small: bool,
+        source: impl FnOnce() -> Option<String>,
+    ) -> Option<Decoded> {
         let mut pictures = self.dashboard.pictures.borrow_mut();
         // Take in what the threads finished.
         let finished =
@@ -1484,18 +1549,12 @@ impl Tileception {
             }
             pictures.insert(key, loaded.map_or(Loading::Failed, Loading::Ready));
         }
-        let key = (plugin.to_string(), picture.digest);
         match pictures.get(&key) {
             Some(Loading::Ready(decoded)) => return Some(decoded.clone()),
             Some(_) => return None,
             None => {}
         }
-        // The source itself stays with the plugin's items, not the layout.
-        let offered = self.plugins.as_ref().map(crate::plugins::Host::dashboard_items).unwrap_or_default();
-        let src = offered.iter().find_map(|(owner, item)| match item {
-            Item::Image(found) if *owner == plugin && found.digest == picture.digest => Some(found.src.clone()),
-            _ => None,
-        })?;
+        let src = source()?;
         if pictures.len() >= 64 {
             pictures.clear();
         }
@@ -1503,7 +1562,8 @@ impl Tileception {
         let decoded = self.dashboard.decoded.clone();
         let ping = self.dashboard.ping.clone();
         let spawned = std::thread::Builder::new().name("dashboard picture".into()).spawn(move || {
-            let pixels = load_picture(&src);
+            let pixels =
+                load_picture(&src).map(|pixels| if small { shrunk(pixels, CARD_PICTURE_SIDE) } else { pixels });
             decoded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, pixels));
             if let Some(ping) = ping {
                 ping.ping();
@@ -1550,6 +1610,15 @@ fn draw_grid(painter: &mut Painter, room: &Room, colour: Colour) {
     }
 }
 
+/// Returns the owner ID for an item key. The saved bar order uses `media` and `plugin:<id>`. The
+/// `notifications` owner has no chip.
+fn owner_of(key: &str) -> String {
+    match key.split_once('/') {
+        Some((plugin, _)) => format!("plugin:{plugin}"),
+        None => key.to_string(),
+    }
+}
+
 /// Whether the pointer is on one of the media card's buttons, which take
 /// a press themselves instead of holding the item.
 fn media_button(card: &crate::controls::MediaCard, point: Point) -> bool {
@@ -1569,6 +1638,20 @@ pub(crate) fn fit((width, height): (f64, f64), room: Rect) -> Rect {
     let scale = (room.w / width).min(room.h / height);
     let (shown_w, shown_h) = (width * scale, height * scale);
     Rect::new(room.x + (room.w - shown_w) / 2.0, room.y + (room.h - shown_h) / 2.0, shown_w, shown_h)
+}
+
+/// Scales pixels to at most `side` in each dimension and preserves the aspect ratio.
+fn shrunk((pixels, width, height): Pixels, side: u32) -> Pixels {
+    if width <= side && height <= side {
+        return (pixels, width, height);
+    }
+    // The pixel data matches the input dimensions.
+    let Some(image) = image::RgbaImage::from_raw(width, height, pixels) else { return (vec![0; 4], 1, 1) };
+    let scale = f64::from(side) / f64::from(width.max(height));
+    let (new_width, new_height) =
+        (((f64::from(width) * scale).round() as u32).max(1), ((f64::from(height) * scale).round() as u32).max(1));
+    let small = image::imageops::resize(&image, new_width, new_height, image::imageops::FilterType::Triangle);
+    (small.into_raw(), new_width, new_height)
 }
 
 /// Reads and decodes a picture: an absolute path to a regular file, or a
@@ -1954,6 +2037,33 @@ mod tests {
         assert_eq!(base64("aGVsbG8=").unwrap(), b"hello");
         assert_eq!(base64("aGVs\nbG8").unwrap(), b"hello");
         assert!(base64("not*base64").is_none());
+    }
+
+    #[test]
+    fn items_belong_to_the_bar_s_chip_owners() {
+        assert_eq!(owner_of("media"), "media");
+        assert_eq!(owner_of("notifications"), "notifications");
+        assert_eq!(owner_of("home/lamp"), "plugin:home");
+        assert_eq!(owner_of("home/lamp+"), "plugin:home");
+        // The saved bar order puts plugin items before media.
+        let saved = vec!["plugin:home".to_string(), "media".to_string()];
+        assert_eq!(
+            crate::panel::order::arrange(&["media", "plugin:home", "plugin:odoo"], &saved),
+            ["plugin:home", "media", "plugin:odoo"]
+        );
+    }
+
+    #[test]
+    fn card_pictures_are_kept_small() {
+        let big = (vec![255u8; 400 * 200 * 4], 400, 200);
+        let (pixels, width, height) = shrunk(big, CARD_PICTURE_SIDE);
+        assert_eq!((width, height), (CARD_PICTURE_SIDE, CARD_PICTURE_SIDE / 2));
+        assert_eq!(pixels.len(), (width * height * 4) as usize);
+        let small = (vec![9u8; 10 * 20 * 4], 10, 20);
+        assert_eq!(shrunk(small.clone(), CARD_PICTURE_SIDE), small);
+        let card: crate::panel::block::Card =
+            serde_json::from_str(r#"{"id":"song","title":"Song","image":"/tmp/cover.png"}"#).unwrap();
+        assert_eq!(card.image.as_deref(), Some("/tmp/cover.png"));
     }
 
     #[test]

@@ -106,7 +106,16 @@ impl IncomingPaste {
 }
 
 impl Clipboard {
-    pub(crate) fn data(&mut self, request: u64, bytes: Vec<u8>) {
+    /// Whether `request` is a paste that `peer` was asked for.
+    fn asked(&self, peer: PeerId, request: u64) -> bool {
+        self.incoming.get(&request).is_some_and(|paste| paste.peer == peer)
+    }
+
+    /// Part of a paste. Only the machine asked for it can answer.
+    pub(crate) fn data(&mut self, peer: PeerId, request: u64, bytes: Vec<u8>) {
+        if !self.asked(peer, request) {
+            return;
+        }
         let delivered = self.incoming.get_mut(&request).is_some_and(|paste| paste.data(&bytes));
         if !delivered {
             self.incoming.remove(&request);
@@ -114,7 +123,10 @@ impl Clipboard {
     }
 
     /// Dropping the sender closes the paste, complete or not.
-    pub(crate) fn end(&mut self, request: u64, failed: bool) {
+    pub(crate) fn end(&mut self, peer: PeerId, request: u64, failed: bool) {
+        if !self.asked(peer, request) {
+            return;
+        }
         if failed {
             tracing::debug!("handoff: paste {request} failed on the other machine");
         }
@@ -190,7 +202,7 @@ impl Tileception {
     /// Something here copied or cleared a selection.
     pub fn selection_offered(&mut self, selection: SelectionTarget, mime_types: Option<Vec<String>>) {
         if selection == SelectionTarget::Clipboard {
-            self.clipboard_replaced();
+            self.clipboard_replaced(mime_types.is_none());
         }
         let clipboard = &mut self.handoff.clipboard;
         clipboard.version += 1;
@@ -199,8 +211,10 @@ impl Tileception {
             Owner::Here { version: clipboard.version, mime_types: mime_types.unwrap_or_default() },
         );
         if !self.is_locked() {
-            for peer in self.handoff.windows.shown_on() {
-                if self.handoff.active_edge(peer).is_some() {
+            let mut peers = self.handoff.windows.shown_on();
+            peers.extend(self.handoff.watches.by_peer.keys().copied());
+            for peer in peers {
+                if self.handoff.shares_clipboard(peer) {
                     self.share_selections(peer);
                 }
             }
@@ -224,7 +238,7 @@ impl Tileception {
     }
 
     pub(crate) fn remote_selection(&mut self, peer: PeerId, target: Target, version: u64, mime_types: Vec<String>) {
-        if self.handoff.active_edge(peer).is_none() {
+        if !self.handoff.shares_clipboard(peer) {
             return;
         }
         let selection = selection_target(target);
@@ -240,7 +254,7 @@ impl Tileception {
             SelectionTarget::Clipboard => {
                 set_data_device_selection(&self.display_handle, &self.seat, mime_types.clone(), clip);
                 // Copied there: the clipboard is no longer lent.
-                self.clipboard_replaced();
+                self.clipboard_replaced(false);
             }
             SelectionTarget::Primary => {
                 set_primary_selection(&self.display_handle, &self.seat, mime_types.clone(), clip)
@@ -290,7 +304,7 @@ impl Tileception {
 
     /// A program here pastes what another machine offered.
     pub fn handoff_fetch(&mut self, clip: &RemoteClip, mime_type: String, pipe: OwnedFd) {
-        if self.handoff.active_edge(clip.peer).is_none() || self.is_locked() {
+        if !self.handoff.shares_clipboard(clip.peer) || self.is_locked() {
             return;
         }
         let (target, version) = (clip.target, clip.version);
@@ -354,7 +368,7 @@ impl Tileception {
             Some(Owner::Here { version: current, mime_types }) if *current == version && mime_types.contains(&mime_type)
         );
         let messenger = self.handoff.messenger();
-        let reader = if offered && self.handoff.active_edge(peer).is_some() && !self.is_locked() {
+        let reader = if offered && self.handoff.shares_clipboard(peer) && !self.is_locked() {
             self.read_selection(selection_target(target), mime_type)
         } else {
             None
@@ -375,7 +389,7 @@ impl Tileception {
             Some(Owner::Here { version: current, mime_types })
                 if *current == version && mime_types.iter().any(|mime| mime == "text/uri-list")
         );
-        let list = if offered && self.handoff.active_edge(peer).is_some() && !self.is_locked() {
+        let list = if offered && self.handoff.shares_clipboard(peer) && !self.is_locked() {
             self.read_selection(selection_target(target), "text/uri-list".into())
         } else {
             None
@@ -410,5 +424,23 @@ impl Tileception {
             self.send_x11_selection(selection, mime_type, writer.into()).then_some(())?;
         }
         Some(reader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_machine_asked_answers_a_paste() {
+        let mut clipboard = Clipboard::default();
+        let (sender, receiver) = mpsc::channel();
+        let received = Arc::new(AtomicUsize::new(0));
+        clipboard.incoming.insert(4, IncomingPaste { peer: 1, sender, received, pending: Vec::new() });
+        clipboard.data(2, 4, b"not this".to_vec());
+        clipboard.end(2, 4, true);
+        clipboard.data(1, 4, b"hello".to_vec());
+        clipboard.end(1, 4, false);
+        assert_eq!(receiver.iter().flatten().collect::<Vec<u8>>(), b"hello");
     }
 }

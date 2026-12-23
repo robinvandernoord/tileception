@@ -24,11 +24,16 @@ use tileception_core::{Node, NodeId, Point, Rect, WindowId};
 use crate::{
     Tileception,
     input::Action,
+    panel::{
+        BlockKey, Builtin,
+        block::{Banner, Block, Group, Item, Month, Row, Space, Text, TextLook, Tint, View},
+    },
+    plugins::ActionKind,
     render::OutputElement,
     shapes::Shape,
     shell::{BarPosition, Part},
     theme::Colour,
-    ui::{Align, LocalTime, Painter, Style, ease_out, glyph},
+    ui::{Align, IconState, LocalTime, Painter, Style, ease_out, glyph},
 };
 
 /// The bar's height while it reserves its edge.
@@ -46,15 +51,8 @@ const CRUMB_MIN: f64 = 220.0;
 const CRUMB_MAX: f64 = 420.0;
 const SLOT_W: f64 = 20.0;
 pub(crate) const ICON: u32 = 16;
-const CALENDAR_W: f64 = 392.0;
 /// The notification count's badge on the bell.
 const BADGE_H: f64 = 14.0;
-const CALENDAR_H: f64 = 380.0;
-/// A day's row in the month.
-const CALENDAR_CELL_H: f64 = 34.0;
-/// Below the month: the events heading, then a row per event.
-const AGENDA_HEAD: f64 = 34.0;
-const AGENDA_ROW: f64 = 40.0;
 /// The most events the calendar lists.
 const AGENDA_MAX: usize = 6;
 
@@ -64,7 +62,6 @@ const FORWARD: &str = r#"<path d="M9 6l6 6-6 6"/>"#;
 const WIZARD_HAT: &str = r#"<path d="M2.5 18.5c4 2.5 15 2.5 19 0"/><path d="M6 19.6L10.5 8.5C12 5 15 3.5 18.5 3.5C16 5.5 15 8 15.2 11L17.5 19.8"/><path d="M11 14.5h.01"/>"#;
 const LAYERS: &str = r#"<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>"#;
 const SCREEN: &str = r#"<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>"#;
-const UPDATES: &str = r#"<path d="M12 19V5M5 12l7-7 7 7"/>"#;
 const BOLT: &str = r#"<path d="M13 3L6 13h5l-1 8 7-10h-5z"/>"#;
 
 /// The last error in the log, for the health light. Filled from any thread
@@ -244,7 +241,6 @@ impl Zoom {
 /// The clock zoomed into a month.
 #[derive(Default)]
 struct Calendar {
-    zoom: Zoom,
     /// Months away from the current one.
     offset: i32,
     /// The day clicked in the month (days since 1970), whose events show
@@ -276,6 +272,7 @@ enum Hit {
     Slot(usize),
     Media,
     Plugin(usize),
+    Watched,
     Updates,
     Network,
     /// The calendar event's chip: the one on now, or the next today.
@@ -285,36 +282,13 @@ enum Hit {
     Notifications,
     Tray(crate::tray::Slot),
     Bar,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum CalendarHit {
-    Previous,
-    Next,
-    Today,
-    /// A day in the month, in days since 1970.
-    Day(i64),
-    Card,
+    /// Stops the agent using the screen.
+    Computer,
 }
 
 impl crate::ui::PointerAction for Hit {
     fn activate(&self, state: &mut Tileception, _rect: Rect, _point: Point) {
         state.bar_activate_hit(*self);
-    }
-}
-
-impl crate::ui::PointerAction for CalendarHit {
-    fn activate(&self, state: &mut Tileception, _rect: Rect, _point: Point) {
-        match self {
-            Self::Previous => state.bar.calendar.offset -= 1,
-            Self::Next => state.bar.calendar.offset += 1,
-            Self::Today => {
-                state.bar.calendar.offset = 0;
-                state.bar.calendar.selected = None;
-            }
-            Self::Day(day) => state.select_calendar_day(*day),
-            Self::Card => {}
-        }
     }
 }
 
@@ -340,17 +314,21 @@ struct Crumb {
     rect: Rect,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum ChipKind {
     /// Pending updates: opens the updates card.
     Updates,
     Media,
     Capture,
+    /// Machines or browsers see this machine's screen: offers to stop them.
+    Watched,
     /// A plugin's chip, by its place in [`Tileception::plugin_chips`].
     Plugin(usize),
     Network,
     /// The event on now, or else the next today, from `[calendar]`.
     Event,
+    /// An agent may use the screen: stops it.
+    Computer,
 }
 
 #[derive(Debug, Clone)]
@@ -358,6 +336,43 @@ struct Chip {
     kind: ChipKind,
     label: String,
     rect: Rect,
+}
+
+/// How a chip looks, whoever offers it; see [`Tileception::draw_chip`].
+struct ChipLook {
+    icon: ChipIcon,
+    tint: Colour,
+    label: String,
+    icon_only: bool,
+    /// The badge's text, such as a count.
+    badge: Option<String>,
+    /// Hovered, or its card is open.
+    lit: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ChipIcon {
+    Glyph(&'static str),
+    /// The network chip's signal, drawn by the network card's code.
+    Network,
+}
+
+/// A plugin chip's badge text: its count, none at zero, 99+ past 99.
+fn badge_label(chip: &crate::panel::block::BarChip) -> Option<String> {
+    match chip.badge? {
+        0 => None,
+        count if count > 99 => Some("99+".into()),
+        count => Some(count.to_string()),
+    }
+}
+
+/// A plugin chip's tooltip: its own, or an icon-only chip's label.
+fn chip_tooltip(chip: &crate::panel::block::BarChip) -> Option<(String, String)> {
+    match &chip.tooltip {
+        Some(tooltip) => Some((tooltip.title.clone(), tooltip.text.clone())),
+        None if chip.icon_only && !chip.label.is_empty() => Some((chip.label.clone(), String::new())),
+        None => None,
+    }
 }
 
 pub(crate) struct Layout {
@@ -451,6 +466,7 @@ impl Tileception {
     /// framed window, and slides a hairline bar open while the pointer is at
     /// its edge. Called after each frame and on pointer motion.
     pub fn update_bar(&mut self) {
+        self.load_chip_order();
         let mode = self.bar_mode();
         // A fullscreen window keeps the layout as it was underneath.
         let reserved = match mode {
@@ -473,17 +489,12 @@ impl Tileception {
                 || (self.bar.revealed && distance <= BAR_H + SLACK)
                 || self.bar.pressed
                 || self.tray.open
-                || self.bar.calendar.zoom.open
-                || self.updates.popover.zoom.open
+                || self.chip_popover_open()
                 || self.bar.minimap.zoom.open
-                || self.network.zoom.open
                 || (self.notifications.open && self.notifications_here()));
         self.bar.set_revealed(reveal);
-        if (!matches!(mode, Mode::Full | Mode::Hairline) || self.is_locked()) && self.updates.popover.zoom.open {
-            self.close_updates_popover();
-        }
-        if mode != Mode::Full && mode != Mode::Hairline && self.bar.calendar.zoom.open {
-            self.close_calendar();
+        if (!matches!(mode, Mode::Full | Mode::Hairline) || self.is_locked()) && self.chip_popover_open() {
+            self.close_chip_popover();
         }
         if (!matches!(mode, Mode::Full | Mode::Hairline) || !self.shell().bar_minimap || self.is_locked())
             && self.bar.minimap.zoom.open
@@ -499,13 +510,11 @@ impl Tileception {
             || (self.launcher.open && !self.launcher.home)
             || self.power_menu.is_some()
             || !self.shell().bar_network;
-        if network_unwanted && self.network.zoom.open {
+        if network_unwanted && self.network_open() {
             self.close_network();
         }
         let blocked = self.tray.open
-            || self.bar.calendar.zoom.open
-            || self.updates.popover.zoom.open
-            || self.network.zoom.open
+            || self.chip_popover_open()
             || self.is_locked()
             || !self.is_active_output()
             || self.launcher.open
@@ -539,7 +548,7 @@ impl Tileception {
     }
 
     /// Text width without drawing it.
-    fn bar_measure(&self, text: &str, style: Style, max: f64) -> f64 {
+    pub(crate) fn bar_measure(&self, text: &str, style: Style, max: f64) -> f64 {
         let theme = &self.theme;
         self.text
             .borrow_mut()
@@ -677,10 +686,18 @@ impl Tileception {
         });
         let tray = self.tray_slots(&mut right, top, height);
         let mut chips = Vec::new();
+        let plugin_chips = self.plugin_chips();
         for (kind, label) in self.chip_list() {
-            // The network chip is only its icon; hovering it says the rest.
-            let width = if matches!(kind, ChipKind::Network) {
-                30.0
+            let plugin = match kind {
+                ChipKind::Plugin(index) => plugin_chips.get(index).map(|(_, chip)| *chip),
+                _ => None,
+            };
+            // An icon-only chip is its icon, widened for a badge like the
+            // bell's; hovering it says the rest.
+            let icon_only = matches!(kind, ChipKind::Network) || plugin.is_some_and(|chip| chip.icon_only);
+            let width = if icon_only {
+                let badge = plugin.and_then(badge_label).map_or(0.0, |label| self.badge_width(&label));
+                30.0 + (badge - 16.0).max(0.0)
             } else {
                 (24.0 + self.bar_measure(&label, style, 200.0) + 10.0).min(230.0)
             };
@@ -764,10 +781,19 @@ impl Tileception {
     /// Chips that only show when there is something to say, nearest the
     /// clock first.
     fn chip_list(&self) -> Vec<(ChipKind, String)> {
+        self.ordered_chips(self.chip_list_unordered())
+    }
+
+    /// The chips in their built-in order.
+    fn chip_list_unordered(&self) -> Vec<(ChipKind, String)> {
         let mut chips = Vec::new();
         // Always there, so it stays in one place.
         if let Some((label, ..)) = self.network_chip() {
             chips.push((ChipKind::Network, label));
+        }
+        // First, so it is never pushed out of sight.
+        if self.computer_in_control() {
+            chips.insert(0, (ChipKind::Computer, "Stop agent".to_string()));
         }
         if let Some((label, _)) = self.updates.chip().filter(|_| self.updates_available()) {
             chips.push((ChipKind::Updates, label));
@@ -784,6 +810,9 @@ impl Tileception {
             let label = if sharing { "Sharing screen" } else { "Screen captured" };
             chips.push((ChipKind::Capture, label.to_string()));
         }
+        if let Some(label) = self.watchers_label() {
+            chips.push((ChipKind::Watched, label));
+        }
         if let Some(player) = self.media.snapshot.media.active() {
             let label = match (player.title.trim(), player.artist.trim()) {
                 ("", _) => player.identity.clone(),
@@ -798,21 +827,157 @@ impl Tileception {
         chips
     }
 
+    /// A chip's name in the saved order: what it is, or whose it is.
+    fn chip_id(&self, kind: ChipKind) -> String {
+        match kind {
+            ChipKind::Network => "network".into(),
+            ChipKind::Updates => "updates".into(),
+            ChipKind::Event => "event".into(),
+            ChipKind::Capture => "capture".into(),
+            ChipKind::Watched => "watched".into(),
+            ChipKind::Computer => "computer".into(),
+            ChipKind::Media => "media".into(),
+            ChipKind::Plugin(index) => {
+                format!("plugin:{}", self.plugin_chips().get(index).map_or("", |(plugin, _)| *plugin))
+            }
+        }
+    }
+
+    /// The chips in the order the user dragged them to; those the saved
+    /// order does not name keep their built-in place among the rest.
+    fn ordered_chips(&self, chips: Vec<(ChipKind, String)>) -> Vec<(ChipKind, String)> {
+        let saved = self.chip_order();
+        if saved.is_empty() {
+            return chips;
+        }
+        let ids: Vec<String> = chips.iter().map(|(kind, _)| self.chip_id(*kind)).collect();
+        let mut unique: Vec<&str> = Vec::new();
+        for chip_id in &ids {
+            if !unique.contains(&chip_id.as_str()) {
+                unique.push(chip_id);
+            }
+        }
+        let arranged = crate::panel::order::arrange(&unique, saved);
+        let mut placed: Vec<(usize, (ChipKind, String))> = chips
+            .into_iter()
+            .zip(&ids)
+            .map(|(chip, chip_id)| (arranged.iter().position(|known| *known == chip_id).unwrap_or(usize::MAX), chip))
+            .collect();
+        // Keep Stop agent first so it is never pushed out of sight.
+        placed.sort_by_key(|(place, (kind, _))| (*kind != ChipKind::Computer, *place));
+        placed.into_iter().map(|(_, chip)| chip).collect()
+    }
+
+    /// The chips' saved order, read once.
+    fn chip_order(&self) -> &[String] {
+        self.panel.chip_order.as_deref().unwrap_or_default()
+    }
+
+    /// Loads the chips' saved order the first time it is needed.
+    pub(crate) fn load_chip_order(&mut self) {
+        if self.panel.chip_order.is_none() {
+            self.panel.chip_order = Some(crate::panel::order::load_chips());
+        }
+    }
+
+    /// Whether a chip is being dragged elsewhere in the bar.
+    pub(crate) fn chip_dragging(&self) -> bool {
+        self.panel.chip_drag.as_ref().is_some_and(|drag| drag.dragging)
+    }
+
+    /// Where a dragged chip would go: its owner's place among the owners
+    /// shown, and the gap nearest the pointer, nearest the clock first.
+    fn chip_drop(&self, layout: &Layout, dragged: &str, pointer_x: f64) -> Option<(Vec<String>, usize, usize)> {
+        let mut shown: Vec<(String, Rect)> = Vec::new();
+        for chip in layout.chips.iter().filter(|chip| chip.kind != ChipKind::Computer) {
+            let chip_id = self.chip_id(chip.kind);
+            if !shown.iter().any(|(known, _)| *known == chip_id) {
+                shown.push((chip_id, chip.rect));
+            }
+        }
+        let from = shown.iter().position(|(known, _)| known == dragged)?;
+        // The chips run right to left from the clock.
+        let middles: Vec<f64> = shown.iter().map(|(_, rect)| -rect.center().x).collect();
+        let slot = crate::panel::order::slot(&middles, -pointer_x);
+        Some((shown.into_iter().map(|(chip_id, _)| chip_id).collect(), from, slot))
+    }
+
+    /// A held chip let go: a click when it stayed put and the pointer is
+    /// still on it, else a drop where it was dragged to.
+    fn chip_released(&mut self, drag: &crate::panel::ChipDrag, point: Point) {
+        if drag.dragging {
+            self.drop_chip(drag);
+            self.schedule_render();
+            return;
+        }
+        let Some(layout) = self.bar_layout() else { return };
+        let Some(chip) = layout.chips.get(drag.index).filter(|chip| chip.rect.contains(point)) else { return };
+        let hit = match chip.kind {
+            ChipKind::Updates => Hit::Updates,
+            ChipKind::Media => Hit::Media,
+            ChipKind::Plugin(index) => Hit::Plugin(index),
+            ChipKind::Network => Hit::Network,
+            ChipKind::Event => Hit::Event,
+            ChipKind::Capture | ChipKind::Watched | ChipKind::Computer => return,
+        };
+        self.bar_activate_hit(hit);
+    }
+
+    /// Lets go of a dragged chip: its owner's chips move to where it was
+    /// dropped, and the order is saved.
+    fn drop_chip(&mut self, drag: &crate::panel::ChipDrag) {
+        let Some(layout) = self.bar_layout() else { return };
+        let Some((shown, from, slot)) = self.chip_drop(&layout, &drag.owner, self.pointer.x) else { return };
+        let shown_refs: Vec<&str> = shown.iter().map(String::as_str).collect();
+        let arranged = crate::panel::order::moved(&shown_refs, from, slot);
+        if arranged == shown_refs {
+            return;
+        }
+        let defaults: Vec<String> = self
+            .chip_list_unordered()
+            .into_iter()
+            .filter(|(kind, _)| *kind != ChipKind::Computer)
+            .map(|(kind, _)| self.chip_id(kind))
+            .collect();
+        let mut priority: Vec<&str> = Vec::new();
+        for chip_id in &defaults {
+            if !priority.contains(&chip_id.as_str()) {
+                priority.push(chip_id);
+            }
+        }
+        let order = crate::panel::order::rearrange(&priority, self.chip_order(), &arranged);
+        crate::panel::order::save_chips(&order);
+        self.panel.chip_order = Some(order);
+    }
+
     /// Plugins' chips, after the built-in ones.
-    fn plugin_chips(&self) -> Vec<(&str, &crate::panel::block::BarChip)> {
+    pub(crate) fn plugin_chips(&self) -> Vec<(&str, &crate::panel::block::BarChip)> {
         self.plugins.as_ref().map(crate::plugins::Host::bar_chips).unwrap_or_default()
     }
 
-    /// A plugin's chip was clicked: its action, else the panel with the
-    /// plugin's block unfolded.
+    /// Where a plugin's chip is in the bar, by its place among the plugin
+    /// chips; none when it did not fit or the bar is hidden.
+    pub(crate) fn plugin_chip_rect(&self, index: usize) -> Option<Rect> {
+        let layout = self.bar_layout()?;
+        layout.chips.iter().find(|chip| chip.kind == ChipKind::Plugin(index)).map(|chip| chip.rect)
+    }
+
+    /// A plugin's chip was clicked: its action, else its popover, else the
+    /// panel with the plugin's block unfolded.
     fn plugin_chip_clicked(&mut self, index: usize) {
-        let Some((plugin, action)) =
-            self.plugin_chips().get(index).map(|(plugin, chip)| ((*plugin).to_string(), chip.action.clone()))
+        let Some((plugin, action, popover)) = self
+            .plugin_chips()
+            .get(index)
+            .map(|(plugin, chip)| ((*plugin).to_string(), chip.action.clone(), chip.popover.is_some()))
         else {
             return;
         };
         if let Some(action) = action {
             self.panel_chip_action(&plugin, action);
+            return;
+        }
+        if popover {
+            self.toggle_chip_popover(&plugin, index);
             return;
         }
         if !self.notifications.open {
@@ -857,6 +1022,8 @@ impl Tileception {
                     ChipKind::Network => Hit::Network,
                     ChipKind::Event => Hit::Event,
                     ChipKind::Capture => Hit::Bar,
+                    ChipKind::Watched => Hit::Watched,
+                    ChipKind::Computer => Hit::Computer,
                 },
             )
         }));
@@ -865,17 +1032,8 @@ impl Tileception {
 
     pub(crate) fn bar_pointer_target(&self, point: Point) -> Option<crate::ui::PointerTarget> {
         use crate::ui::PointerTarget;
-        if self.network.zoom.open {
-            return self.network_pointer_target(point);
-        }
-        if self.bar.calendar.zoom.open {
-            return self
-                .calendar_controls()
-                .into_iter()
-                .find_map(|(rect, hit)| rect.contains(point).then(|| PointerTarget::button(rect, hit)));
-        }
-        if self.updates.popover.zoom.open {
-            return self.updates_popover_target(point);
+        if self.chip_popover_open() {
+            return self.chip_popover_target(point);
         }
         if self.bar.minimap.zoom.open {
             return None;
@@ -888,6 +1046,10 @@ impl Tileception {
                 }
                 match hit {
                     Hit::Tray(slot) => self.tray_slot_target(slot, rect),
+                    // Held on press, so a chip can be dragged; a click acts on release.
+                    Hit::Updates | Hit::Network | Hit::Event | Hit::Media | Hit::Plugin(_) => {
+                        Some(PointerTarget::new(rect, hit, smithay::input::pointer::CursorIcon::Pointer))
+                    }
                     _ => Some(PointerTarget::button(rect, hit)),
                 }
             },
@@ -898,10 +1060,8 @@ impl Tileception {
     /// Whether `point` is on one of the bar's open cards, which lie over the
     /// Wizard and the notifications and so take the pointer first.
     pub(crate) fn bar_card_at(&self, point: Point) -> bool {
-        (self.bar.calendar.zoom.open && self.calendar_card().contains(point))
-            || (self.bar.minimap.zoom.open && self.minimap_card().contains(point))
-            || (self.updates.popover.zoom.open && self.updates_popover_contains(point))
-            || (self.network.zoom.open && self.network_card().contains(point))
+        (self.bar.minimap.zoom.open && self.minimap_card().contains(point))
+            || (self.chip_popover_open() && self.chip_popover_contains(point))
     }
 
     pub fn bar_takes(&self, point: Point) -> bool {
@@ -909,10 +1069,8 @@ impl Tileception {
             return false;
         }
         self.tray.open
-            || self.bar.calendar.zoom.open
             || self.bar.minimap.zoom.open
-            || self.updates.popover.zoom.open
-            || self.network.zoom.open
+            || self.chip_popover_open()
             || self.bar_rect().is_some_and(|rect| rect.contains(point))
     }
 
@@ -920,6 +1078,14 @@ impl Tileception {
     pub fn bar_motion(&mut self, pos: SPoint<f64, Logical>, time: u32) -> bool {
         self.update_bar();
         let point = Point::new(pos.x, pos.y);
+        if let Some(drag) = &mut self.panel.chip_drag {
+            // A held chip is dragged once the pointer goes past the threshold.
+            if drag.dragging || (point.x - drag.origin.x).hypot(point.y - drag.origin.y) > crate::input::DRAG_THRESHOLD
+            {
+                drag.dragging = true;
+                self.schedule_render();
+            }
+        }
         let busy = self.gap_drag.is_some()
             || self.resize_drag.is_some()
             || self.move_drag.is_some()
@@ -940,6 +1106,10 @@ impl Tileception {
         if !pressed {
             if button == crate::input::BTN_LEFT {
                 self.minimap_release(point);
+                self.popover_field_release();
+                if let Some(drag) = self.panel.chip_drag.take() {
+                    self.chip_released(&drag, point);
+                }
             }
             return std::mem::take(&mut self.bar.pressed);
         }
@@ -966,29 +1136,17 @@ impl Tileception {
             }
             return true;
         }
-        if self.updates.popover.zoom.open {
+        if self.chip_popover_open() {
             self.bar.pressed = true;
-            // Its buttons are pointer targets; a press beside the card closes it.
-            if !self.updates_popover_contains(point) {
-                self.close_updates_popover();
-            }
-            return true;
-        }
-        if self.network.zoom.open {
-            self.bar.pressed = true;
-            self.network_press(point);
-            return true;
-        }
-        if self.bar.calendar.zoom.open {
-            self.bar.pressed = true;
-            if button == crate::input::BTN_LEFT {
-                match self.calendar_hit(point) {
-                    Some(hit) => crate::ui::PointerAction::activate(&hit, self, self.calendar_card(), point),
-                    // The clock itself, or anywhere outside: zoom back.
-                    None => {
-                        self.close_calendar();
-                    }
-                }
+            // Its controls are pointer targets, as in the panel, and those
+            // that act when let go had the press before; a press beside the
+            // card, its chip included, closes it.
+            if !self.chip_popover_contains(point) {
+                self.close_chip_popover();
+            } else if button == crate::input::BTN_LEFT
+                && let Some(target) = self.chip_popover_target(point).filter(crate::ui::PointerTarget::on_press)
+            {
+                target.activate(self, point);
             }
             return true;
         }
@@ -1001,6 +1159,19 @@ impl Tileception {
         }
         let Some(layout) = self.bar_layout() else { return true };
         let Some(hit) = self.bar_hit(&layout, point) else { return true };
+        if matches!(hit, Hit::Updates | Hit::Network | Hit::Event | Hit::Media | Hit::Plugin(_))
+            && let Some((index, chip)) = layout.chips.iter().enumerate().find(|(_, chip)| chip.rect.contains(point))
+        {
+            // Held: a click on release where it was, else a drag.
+            self.panel.chip_drag = Some(crate::panel::ChipDrag {
+                owner: self.chip_id(chip.kind),
+                index,
+                origin: point,
+                grab: point.x - chip.rect.x,
+                dragging: false,
+            });
+            return true;
+        }
         self.bar_activate_hit(hit);
         true
     }
@@ -1008,11 +1179,14 @@ impl Tileception {
     fn bar_activate_hit(&mut self, hit: Hit) {
         match hit {
             Hit::Launcher => self.shell_launcher(),
+            Hit::Computer => {
+                let _ = self.computer(crate::computer::ComputerCommand::Stop);
+            }
             Hit::Doctor => match unseen_error(self.bar.seen_error) {
                 Some((seq, message)) => {
                     self.bar.seen_error = seq;
                     self.ask_doctor(&format!(
-                        "Tileception logged this error: \u{201c}{message}\u{201d}. What does it mean, and how do I fix it?"
+                        "Tileception logged this error: \"{message}\". What does it mean, and how do I fix it?"
                     ));
                 }
                 None => self.toggle_doctor(),
@@ -1037,6 +1211,7 @@ impl Tileception {
                 }
             }
             Hit::Plugin(index) => self.plugin_chip_clicked(index),
+            Hit::Watched => self.offer_stop_watching(),
             Hit::Updates => self.toggle_updates_popover(),
             Hit::Network => self.toggle_network(),
             Hit::Clock | Hit::Event => self.open_calendar(),
@@ -1054,10 +1229,6 @@ impl Tileception {
         if !self.bar_takes(point) {
             return false;
         }
-        if self.network.zoom.open {
-            self.network_scroll(amount);
-            return true;
-        }
         if let Some(layout) = self.bar_layout() {
             let anchor = layout.tray.last().map(|(_, rect)| *rect).unwrap_or(layout.clock);
             if self.tray_scroll(&layout.tray, anchor, amount) {
@@ -1068,10 +1239,9 @@ impl Tileception {
         while self.bar.scroll.abs() >= 1.0 {
             let down = self.bar.scroll > 0.0;
             self.bar.scroll -= self.bar.scroll.signum();
-            if self.bar.calendar.zoom.open {
-                self.bar.calendar.offset += if down { 1 } else { -1 };
-            } else if self.updates.popover.zoom.open {
-                // The card does not scroll, and the tree stays put under it.
+            if self.chip_popover_open() {
+                // A month in it turns; the tree stays put under it.
+                self.chip_popover_scroll(down);
             } else {
                 self.run(if down { Action::StepOut } else { Action::StepIn });
             }
@@ -1079,15 +1249,15 @@ impl Tileception {
         true
     }
 
+    /// Opens the clock's calendar on the current month.
     pub fn open_calendar(&mut self) {
-        self.close_updates_popover();
-        self.close_tray();
-        self.close_minimap();
-        self.close_network();
-        if self.bar.calendar.zoom.set(true, self.card_zoom()) {
-            self.bar.calendar.offset = 0;
-            self.bar.calendar.selected = None;
+        let key = BlockKey::builtin(Builtin::Calendar);
+        if self.popover_shows(&key) {
+            return;
         }
+        self.bar.calendar.offset = 0;
+        self.bar.calendar.selected = None;
+        self.toggle_popover(key);
     }
 
     /// Shows a clicked day's events below the month, turning to its month
@@ -1108,7 +1278,16 @@ impl Tileception {
 
     /// Zooms the calendar back into the clock. Returns whether it was open.
     pub fn close_calendar(&mut self) -> bool {
-        self.bar.calendar.zoom.set(false, self.card_zoom())
+        self.close_popover_of(&BlockKey::builtin(Builtin::Calendar))
+    }
+
+    pub(crate) fn calendar_open(&self) -> bool {
+        self.popover_shows(&BlockKey::builtin(Builtin::Calendar))
+    }
+
+    /// Where the clock is, or would be while the bar is hidden.
+    pub(crate) fn clock_rect(&self) -> Rect {
+        self.calendar_clock(self.bar_layout().as_ref())
     }
 
     /// Seconds a bar card takes to zoom open or closed.
@@ -1150,12 +1329,6 @@ impl Tileception {
             .unwrap_or_else(|| self.calendar_clock(layout))
     }
 
-    /// The calendar card at its full size, below the clock (above it for a
-    /// bottom bar).
-    fn calendar_card(&self) -> Rect {
-        self.calendar_card_for(self.calendar_clock(self.bar_layout().as_ref()))
-    }
-
     /// Where the clock is, or would be while the bar is hidden.
     fn calendar_clock(&self, layout: Option<&Layout>) -> Rect {
         layout.map(|placed| placed.clock).unwrap_or_else(|| {
@@ -1163,17 +1336,6 @@ impl Tileception {
             let top = if self.bar_at_bottom() { out.bottom() - BAR_H } else { out.y };
             Rect::new(out.right() - 120.0, top, 110.0, BAR_H)
         })
-    }
-
-    /// `calendar_card` for a clock already placed: centred on it, and kept
-    /// on the screen.
-    fn calendar_card_for(&self, clock: Rect) -> Rect {
-        let out = self.output_rect();
-        let width = CALENDAR_W.min(out.w - 16.0).max(1.0);
-        let height = (CALENDAR_H + self.agenda_height()).min(out.h - BAR_H - 16.0).max(1.0);
-        let left = (clock.center().x - width / 2.0).min(out.right() - width - 8.0).max(out.x + 8.0);
-        let edge = if self.bar_at_bottom() { out.bottom() - BAR_H } else { out.y };
-        Rect::new(left, self.bar_popup_y(Rect::new(out.x, edge, out.w, BAR_H), height), width, height)
     }
 
     /// The events the calendar lists, while `[calendar]` has sources: the
@@ -1205,78 +1367,10 @@ impl Tileception {
         busy
     }
 
-    /// Room for the events below the month: a row for each, or for saying
-    /// there are none, and one per source that could not be read.
-    fn agenda_height(&self) -> f64 {
-        if self.config.file.calendar.sources.is_empty() {
-            return 0.0;
-        }
-        let rows = self.agenda().len().max(1) + self.calendar.errors.len().min(2);
-        AGENDA_HEAD + rows as f64 * AGENDA_ROW
-    }
-
-    fn calendar_parts(&self, card: Rect) -> (Rect, Rect, Rect) {
-        let month = Rect::new(card.x + 16.0, card.y + 92.0, card.w - 32.0, 32.0);
-        let previous = Rect::new(month.right() - 64.0, month.y, 30.0, month.h);
-        let next = Rect::new(month.right() - 30.0, month.y, 30.0, month.h);
-        (month, previous, next)
-    }
-
-    fn calendar_hit(&self, point: Point) -> Option<CalendarHit> {
-        let card = self.calendar_card();
-        if !card.contains(point) {
-            return None;
-        }
-        self.calendar_controls()
-            .into_iter()
-            .find(|(rect, _)| rect.contains(point))
-            .map(|(_, hit)| hit)
-            .or(Some(CalendarHit::Card))
-    }
-
-    fn calendar_controls(&self) -> Vec<(Rect, CalendarHit)> {
-        let card = self.calendar_card();
-        let (month, previous, next) = self.calendar_parts(card);
-        let mut controls = vec![
-            (previous, CalendarHit::Previous),
-            (next, CalendarHit::Next),
-            (Rect::new(month.x, month.y, (previous.x - month.x).max(0.), month.h), CalendarHit::Today),
-        ];
-        // Days only have something to show while there are calendars.
-        if !self.config.file.calendar.sources.is_empty() {
-            controls.extend(self.calendar_days(card).into_iter().map(|(cell, day)| (cell, CalendarHit::Day(day))));
-        }
-        controls
-    }
-
     /// The month the calendar shows: its year, and its month from 1 to 12.
     fn calendar_month(&self) -> Option<(i32, i32)> {
         let now = LocalTime::now()?;
         Some(add_months(now.year, now.month as i32 + 1, self.bar.calendar.offset))
-    }
-
-    /// The month's grid: six weeks from the Monday on or before its first,
-    /// each day's cell with the day, in days since 1970.
-    fn calendar_days(&self, card: Rect) -> Vec<(Rect, i64)> {
-        let Some((year, month)) = self.calendar_month() else { return Vec::new() };
-        let (header, _, _) = self.calendar_parts(card);
-        let grid_x = card.x + 16.0;
-        let cell_w = (card.w - 32.0) / 8.0;
-        let days_y = header.bottom() + 8.0;
-        let first = days_from_civil(year, month, 1);
-        let start = first - monday_index(first);
-        (0..42)
-            .map(|index| {
-                let (week, weekday) = (index / 7, index % 7);
-                let cell = Rect::new(
-                    grid_x + (weekday + 1) as f64 * cell_w,
-                    days_y + 24.0 + week as f64 * CALENDAR_CELL_H,
-                    cell_w,
-                    CALENDAR_CELL_H,
-                );
-                (cell, start + index)
-            })
-            .collect()
     }
 
     /// The bar with its popovers, the tray popover (when `include_tray`), and
@@ -1305,14 +1399,9 @@ impl Tileception {
         let duration = self.card_zoom();
         // The cards go with the tooltips, over the Wizard and the
         // notifications: each opens from the bar, beside them.
-        let level = ease_out(self.bar.calendar.zoom.level(duration));
+        let level = ease_out(self.panel.popover.zoom.level(duration));
         if level > 0.001 {
-            let clock = self.calendar_clock(layout.as_ref());
-            painter.tooltip(|painter| self.draw_calendar(painter, clock, level));
-        }
-        let level = ease_out(self.updates.popover.zoom.level(duration));
-        if level > 0.001 {
-            painter.tooltip(|painter| self.draw_updates_popover(painter, level));
+            painter.tooltip(|painter| self.draw_chip_popover(painter, level));
         }
         let level = ease_out(self.minimap_level());
         if level > 0.001 {
@@ -1322,11 +1411,6 @@ impl Tileception {
                 Rect::new(out.x + 100.0, top, 40.0, BAR_H)
             });
             painter.tooltip(|painter| self.draw_minimap_card(painter, chip, level));
-        }
-        let level = ease_out(self.network.zoom.level(duration));
-        if level > 0.001 {
-            let chip = self.network_anchor_in(layout.as_ref());
-            painter.tooltip(|painter| self.draw_network_card(painter, chip, level));
         }
         let (bar, mut tooltips) = painter.finish_with_tooltips();
         let tray = if include_tray
@@ -1453,60 +1537,23 @@ impl Tileception {
             }
         }
 
-        let plugin_chips = self.plugin_chips();
+        let dragged = self.panel.chip_drag.as_ref().filter(|drag| drag.dragging);
         for chip in &layout.chips {
-            if matches!(chip.kind, ChipKind::Network) {
-                // A plain icon like the bell's, not a pill.
-                hover_fill(painter, chip.rect, self.network.zoom.open || hit == Some(Hit::Network));
-                self.draw_network_icon(painter, chip.rect);
-                continue;
+            let look = self.chip_look(chip, hit);
+            // A dragged chip's owner stays faded where it was.
+            let moving = dragged.is_some_and(|drag| self.chip_id(chip.kind) == drag.owner);
+            let alpha = painter.alpha;
+            if moving {
+                painter.alpha = alpha * 0.35;
             }
-            let lit = match (chip.kind, hit) {
-                (ChipKind::Updates, hit) => hit == Some(Hit::Updates) || self.updates.popover.zoom.open,
-                (ChipKind::Media, Some(Hit::Media)) => true,
-                (ChipKind::Network, _) if self.network.zoom.open => true,
-                (ChipKind::Network, Some(Hit::Network)) => true,
-                (ChipKind::Event, Some(Hit::Event)) => true,
-                (ChipKind::Plugin(index), Some(Hit::Plugin(hovered))) => index == hovered,
-                _ => false,
-            };
-            let (icon, tint) = match chip.kind {
-                ChipKind::Updates => match self.updates.chip().map(|(_, tone)| tone) {
-                    Some(crate::updates::Tone::Warning) => (glyph::ALERT, theme.warning),
-                    Some(crate::updates::Tone::Busy) => (glyph::RESTART, theme.accent),
-                    _ => (UPDATES, theme.accent),
-                },
-                ChipKind::Plugin(index) => {
-                    let chip = plugin_chips.get(index).map(|(_, chip)| *chip);
-                    let icon = chip.and_then(|chip| chip.icon.as_deref()).and_then(glyph::named).unwrap_or(glyph::PLUG);
-                    let tint = chip.map_or(crate::panel::block::Tint::Accent, |chip| chip.tint);
-                    (icon, crate::panel::tint(theme, tint).1)
-                }
-                ChipKind::Media => (
-                    match self.media.snapshot.media.active().map(|player| player.status) {
-                        Some(tileception_media::Status::Playing) => glyph::MUSIC,
-                        _ => glyph::PAUSE,
-                    },
-                    theme.accent,
-                ),
-                ChipKind::Network => (glyph::WIFI_DISABLED, theme.muted),
-                ChipKind::Capture => (SCREEN, theme.danger),
-                ChipKind::Event => (glyph::CALENDAR, theme.accent),
-            };
-            painter.shape(
-                chip.rect,
-                Shape {
-                    border_width: 1.0,
-                    border: tint.alpha(if lit { 0.7 } else { 0.35 }),
-                    ..Shape::filled(if lit { tint.alpha(0.22) } else { tint.alpha(0.1) }, chip.rect.h as f32 / 2.0)
-                },
-            );
-            painter.glyph(icon, Rect::new(chip.rect.x + 4.0, chip.rect.y, 18.0, chip.rect.h), 13, tint);
-            let text = Rect::new(chip.rect.x + 24.0, chip.rect.y, chip.rect.w - 30.0, chip.rect.h);
-            painter.text(&chip.label, text, Style::new(theme.font_size * 0.8, theme.text.alpha(0.9)));
+            self.draw_chip(painter, chip.rect, &look);
+            painter.alpha = alpha;
+        }
+        if let Some(drag) = dragged {
+            self.draw_chip_drag(painter, layout, drag);
         }
 
-        let calendar = self.bar.calendar.zoom.open;
+        let calendar = self.calendar_open();
         hover_fill(painter, layout.clock, calendar || hit == Some(Hit::Clock));
         painter.text(&layout.clock_text, layout.clock, style.bold().colour(theme.text).align(Align::Centre));
 
@@ -1524,21 +1571,7 @@ impl Tileception {
             if self.notifications.service.is_some() { self.notification_mode().mode.glyph() } else { glyph::BELL };
         painter.glyph(sign, bell, ICON, if dnd { theme.muted } else { theme.text.alpha(0.86) });
         if let Some((count, _)) = self.notification_status().filter(|(unread, _)| *unread > 0) {
-            let label = count.to_string();
-            let width = self.badge_width(&label);
-            // Over the bell's top right corner, pulled back in for wide counts.
-            let left = (bell.x + 13.0).min(layout.notifications.right() + 2.0 - width);
-            let badge = Rect::new(left, bell.y + 1.0, width, BADGE_H);
-            // A ring in the bar's colour keeps the badge apart from the bell.
-            // Frosted, the bar is see-through and a solid ring would show.
-            if !theme.frost {
-                let behind = if bell_lit { theme.surface_raised } else { theme.surface };
-                painter.fill(badge.inset(-1.5), behind, (BADGE_H / 2.0 + 1.5) as f32);
-            }
-            let fill = if dnd { (theme.muted, theme.muted) } else { theme.accent_fill() };
-            painter.shape(badge, Shape { fill, ..Shape::filled(Colour::TRANSPARENT, (BADGE_H / 2.0) as f32) });
-            let ink = if dnd { theme.surface } else { theme.on_accent };
-            painter.text_on_ink(&label, badge, badge_style(theme, ink));
+            self.draw_badge(painter, bell, layout.notifications.right(), &count.to_string(), bell_lit, dnd);
         }
 
         // Tooltips and previews open towards the layout.
@@ -1562,16 +1595,172 @@ impl Tileception {
             painter.tooltip(|painter| self.draw_slot_preview(painter, layout, slot, feedback));
         }
         if hit == Some(Hit::Network)
-            && !self.network.zoom.open
+            && !self.network_open()
             && let Some(chip) = layout.chips.iter().find(|chip| matches!(chip.kind, ChipKind::Network))
         {
             let (title, body) = self.network_tooltip();
+            self.bar_tooltip(painter, (chip.rect.x - 120.0).max(bar.x + 6.0), bar, &title, &body);
+        }
+        if let Some(Hit::Plugin(index)) = hit
+            && !self.chip_popover_shows(index)
+            && let Some(chip) = layout.chips.iter().find(|chip| chip.kind == ChipKind::Plugin(index))
+            && let Some((title, body)) = self.plugin_chips().get(index).and_then(|(_, plugin)| chip_tooltip(plugin))
+        {
             self.bar_tooltip(painter, (chip.rect.x - 120.0).max(bar.x + 6.0), bar, &title, &body);
         }
         if let (Some(Hit::Battery), Some((rect, _)), Some(reading)) = (hit, &layout.battery, &self.battery.reading) {
             let left = (rect.x - 80.0).max(bar.x + 6.0);
             self.bar_tooltip(painter, left, bar, "Battery", &reading.describe());
         }
+    }
+
+    /// A chip being dragged: a line where it would go, and the chip itself
+    /// following the pointer along the bar.
+    fn draw_chip_drag(&self, painter: &mut Painter, layout: &Layout, drag: &crate::panel::ChipDrag) {
+        let theme = &self.theme;
+        let Some(chip) = layout.chips.get(drag.index) else { return };
+        if let Some((shown, from, slot)) = self.chip_drop(layout, &drag.owner, self.pointer.x)
+            && slot != from
+            && slot != from + 1
+        {
+            let rect_of =
+                |wanted: &str| layout.chips.iter().find(|chip| self.chip_id(chip.kind) == wanted).map(|chip| chip.rect);
+            // Before the chip at `slot`, which is to its right; after the last, to its left.
+            let line_x = match shown.get(slot).and_then(|chip_id| rect_of(chip_id)) {
+                Some(rect) => rect.right() + 2.0,
+                None => shown.last().and_then(|chip_id| rect_of(chip_id)).map_or(chip.rect.x, |rect| rect.x - 2.0),
+            };
+            painter.fill(Rect::new(line_x - 1.5, chip.rect.y + 2.0, 3.0, chip.rect.h - 4.0), theme.accent, 1.5);
+        }
+        let mut rect = chip.rect;
+        rect.x = self.pointer.x - drag.grab;
+        let mut look = self.chip_look(chip, None);
+        look.lit = true;
+        self.draw_chip(painter, rect, &look);
+    }
+
+    /// How a chip looks, built-in or a plugin's: both are drawn from this.
+    fn chip_look(&self, chip: &Chip, hit: Option<Hit>) -> ChipLook {
+        let theme = &self.theme;
+        let mut look = ChipLook {
+            icon: ChipIcon::Glyph(glyph::PLUG),
+            tint: theme.accent,
+            label: chip.label.clone(),
+            icon_only: false,
+            badge: None,
+            lit: false,
+        };
+        match chip.kind {
+            ChipKind::Network => {
+                look.icon = ChipIcon::Network;
+                look.tint = theme.muted;
+                look.icon_only = true;
+                look.lit = self.network_open() || hit == Some(Hit::Network);
+            }
+            ChipKind::Updates => {
+                (look.icon, look.tint) = match self.updates.chip().map(|(_, tone)| tone) {
+                    Some(crate::updates::Tone::Warning) => (ChipIcon::Glyph(glyph::ALERT), theme.warning),
+                    Some(crate::updates::Tone::Busy) => (ChipIcon::Glyph(glyph::RESTART), theme.accent),
+                    _ => (ChipIcon::Glyph(glyph::UPDATE), theme.accent),
+                };
+                look.lit = hit == Some(Hit::Updates) || self.updates_popover_open();
+            }
+            ChipKind::Media => {
+                look.icon = ChipIcon::Glyph(match self.media.snapshot.media.active().map(|player| player.status) {
+                    Some(tileception_media::Status::Playing) => glyph::MUSIC,
+                    _ => glyph::PAUSE,
+                });
+                look.lit = hit == Some(Hit::Media);
+            }
+            ChipKind::Capture => (look.icon, look.tint) = (ChipIcon::Glyph(SCREEN), theme.danger),
+            ChipKind::Watched => {
+                (look.icon, look.tint) = (ChipIcon::Glyph(SCREEN), theme.danger);
+                look.lit = hit == Some(Hit::Watched);
+            }
+            ChipKind::Computer => {
+                (look.icon, look.tint) = (ChipIcon::Glyph(glyph::MOUSE), theme.danger);
+                look.lit = hit == Some(Hit::Computer);
+            }
+            ChipKind::Event => {
+                look.icon = ChipIcon::Glyph(glyph::CALENDAR);
+                look.lit = hit == Some(Hit::Event);
+            }
+            ChipKind::Plugin(index) => {
+                if let Some((_, plugin)) = self.plugin_chips().get(index) {
+                    look.icon = ChipIcon::Glyph(plugin.icon.as_deref().and_then(glyph::named).unwrap_or(glyph::PLUG));
+                    look.tint = crate::panel::tint(theme, plugin.tint).1;
+                    look.icon_only = plugin.icon_only;
+                    look.badge = badge_label(plugin);
+                }
+                look.lit = hit == Some(Hit::Plugin(index)) || self.chip_popover_shows(index);
+            }
+        }
+        look
+    }
+
+    /// One chip: a pill with its icon and label, or only its icon like the
+    /// bell's, with a badge over the icon's corner.
+    fn draw_chip(&self, painter: &mut Painter, rect: Rect, look: &ChipLook) {
+        let theme = &self.theme;
+        if look.icon_only {
+            if look.lit {
+                painter.fill(rect, theme.surface_raised, (theme.radius - 1.0).max(2.0));
+            }
+            let icon = Rect::new(rect.x + 3.0, rect.y, 24.0, rect.h);
+            match look.icon {
+                ChipIcon::Network => self.draw_network_icon(painter, rect),
+                ChipIcon::Glyph(name) => painter.glyph(name, icon, ICON, look.tint),
+            }
+            if let Some(label) = &look.badge {
+                self.draw_badge(painter, icon, rect.right(), label, look.lit, false);
+            }
+            return;
+        }
+        let tint = look.tint;
+        painter.shape(
+            rect,
+            Shape {
+                border_width: 1.0,
+                border: tint.alpha(if look.lit { 0.7 } else { 0.35 }),
+                ..Shape::filled(if look.lit { tint.alpha(0.22) } else { tint.alpha(0.1) }, rect.h as f32 / 2.0)
+            },
+        );
+        let icon = Rect::new(rect.x + 4.0, rect.y, 18.0, rect.h);
+        match look.icon {
+            ChipIcon::Network => self.draw_network_icon(painter, icon),
+            ChipIcon::Glyph(name) => painter.glyph(name, icon, 13, tint),
+        }
+        let text = Rect::new(rect.x + 24.0, rect.y, rect.w - 30.0, rect.h);
+        painter.text(&look.label, text, Style::new(theme.font_size * 0.8, theme.text.alpha(0.9)));
+        if let Some(label) = &look.badge {
+            self.draw_badge(
+                painter,
+                Rect::new(icon.x - 2.0, icon.y, 24.0, icon.h),
+                rect.right(),
+                label,
+                look.lit,
+                false,
+            );
+        }
+    }
+
+    /// A count over an icon's top right corner, pulled back in for wide
+    /// counts so it stays before `right`; the bell's and the chips'.
+    fn draw_badge(&self, painter: &mut Painter, icon: Rect, right: f64, label: &str, lit: bool, muted: bool) {
+        let theme = &self.theme;
+        let width = self.badge_width(label);
+        let left = (icon.x + 13.0).min(right + 2.0 - width);
+        let badge = Rect::new(left, icon.y + 1.0, width, BADGE_H);
+        // A ring in the bar's colour keeps the badge apart from the icon.
+        // Frosted, the bar is see-through and a solid ring would show.
+        if !theme.frost {
+            let behind = if lit { theme.surface_raised } else { theme.surface };
+            painter.fill(badge.inset(-1.5), behind, (BADGE_H / 2.0 + 1.5) as f32);
+        }
+        let fill = if muted { (theme.muted, theme.muted) } else { theme.accent_fill() };
+        painter.shape(badge, Shape { fill, ..Shape::filled(Colour::TRANSPARENT, (BADGE_H / 2.0) as f32) });
+        let ink = if muted { theme.surface } else { theme.on_accent };
+        painter.text_on_ink(label, badge, badge_style(theme, ink));
     }
 
     /// A small battery filled to the charge, in the border's colour when the
@@ -1665,9 +1854,10 @@ impl Tileception {
     /// An app's icon, or its initial in an accent square.
     pub(crate) fn app_mark(&self, painter: &mut Painter, app: &str, origin: (f64, f64)) {
         let theme = &self.theme;
-        if let Some(icon) = self.launcher.app_icon(app, ICON) {
-            painter.image(&icon, origin);
-            return;
+        match self.launcher.app_icon(app, ICON) {
+            IconState::Ready(icon) => return painter.image(&icon, origin),
+            IconState::Loading => return,
+            IconState::Missing => {}
         }
         let rect = Rect::new(origin.0, origin.1, ICON as f64, ICON as f64);
         // Without an icon, apps still tell apart by colour.
@@ -1806,155 +1996,69 @@ impl Tileception {
         ))
     }
 
-    /// The clock grown into a month, along the same curve the camera uses.
-    fn draw_calendar(&self, painter: &mut Painter, clock: Rect, level: f64) {
-        let theme = &self.theme;
-        let card = self.calendar_card_for(clock);
-        let rect = clock.zoom_lerp(&card, level);
-        let (alpha, offset) = (painter.alpha, painter.offset);
-        painter.popup(rect);
-        // The month fades in once the card is nearly there, and moves with it.
-        painter.alpha = alpha * card_contents(level);
-        let (from, target) = (card.center(), rect.center());
-        painter.offset = (offset.0 + target.x - from.x, offset.1 + target.y - from.y);
-        if painter.alpha <= 0.0 {
-            (painter.alpha, painter.offset) = (alpha, offset);
-            return;
-        }
-        let Some(now) = LocalTime::now() else { return };
-        let pointer = Point::new(self.pointer.x, self.pointer.y);
-        let over = self.calendar_hit(pointer);
-
-        painter.text(
-            &now.clock_seconds(),
-            Rect::new(card.x + 20.0, card.y + 14.0, card.w - 40.0, 46.0),
-            Style::new(theme.font_size * 2.6, theme.text).weight(300),
-        );
-        painter.text(
-            &now.date(),
-            Rect::new(card.x + 22.0, card.y + 58.0, card.w - 40.0, 24.0),
-            Style::new(theme.font_size, theme.muted),
-        );
-
-        let Some((year, month)) = self.calendar_month() else { return };
-        let (header, previous, next) = self.calendar_parts(card);
-        let title = format!("{} {year}", MONTHS[(month - 1) as usize]);
-        let title_style = Style::new(theme.font_size * 1.05, theme.text).bold();
-        painter.text(&title, Rect::new(header.x + 4.0, header.y, header.w - 80.0, header.h), title_style);
-        for (rect, icon, which) in [(previous, BACK, CalendarHit::Previous), (next, FORWARD, CalendarHit::Next)] {
-            if over == Some(which) {
-                painter.fill(rect, theme.surface_raised, theme.radius);
-            }
-            painter.glyph(icon, rect, ICON, theme.text.alpha(0.86));
-        }
-
-        // Week numbers, then Monday to Sunday.
-        let grid_x = card.x + 16.0;
-        let cell_w = (card.w - 32.0) / 8.0;
-        let days_y = header.bottom() + 8.0;
-        let small = Style::new(theme.font_size * 0.74, theme.muted).align(Align::Centre);
-        for (index, name) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].iter().enumerate() {
-            let cell = Rect::new(grid_x + (index + 1) as f64 * cell_w, days_y, cell_w, 22.0);
-            painter.text(name, cell, small.bold());
-        }
+    /// The clock's calendar as a block: the time over the date, the month,
+    /// and the coming week's events or the clicked day's. The popover that
+    /// a plugin chip opens draws it.
+    pub(crate) fn calendar_block(&self) -> Option<Block> {
+        let now = LocalTime::now()?;
+        let (year, month) = self.calendar_month()?;
         let today = days_from_civil(now.year, now.month as i32 + 1, now.day);
-        let days = self.calendar_days(card);
-        let busy = self.busy_days(days.first().map_or(0, |(_, day)| *day), days.len());
-        for (index, (cell, day)) in days.into_iter().enumerate() {
-            let weekday = index % 7;
-            if weekday == 0 {
-                let number = Rect::new(grid_x, cell.y, cell_w, cell.h);
-                painter.text(&iso_week(day).to_string(), number, small.colour(theme.muted.alpha(0.6)));
-            }
-            let (_, cell_month, dom) = civil_from_days(day);
-            let inside = cell_month == month;
-            let style = Style::new(theme.font_size * 0.92, if inside { theme.text } else { theme.muted.alpha(0.5) })
-                .align(Align::Centre);
-            let mark = Rect::new(cell.x + (cell.w - 30.0) / 2.0, cell.y + 2.0, 30.0, 30.0);
-            // Hovering is shown by the pointer feedback every button gets.
-            if self.bar.calendar.selected == Some(day) {
-                let ring = Rect::new(mark.x - 2.0, mark.y - 2.0, mark.w + 4.0, mark.h + 4.0);
-                painter.shape(
-                    ring,
-                    Shape {
-                        border_width: 1.5,
-                        border: theme.accent.alpha(0.9),
-                        ..Shape::filled(Colour::TRANSPARENT, 17.0)
-                    },
-                );
-            }
-            if day == today {
-                painter.shape(
-                    mark,
-                    Shape {
-                        radius: 15.0,
-                        fill: theme.accent_fill(),
-                        glow_radius: theme.glow * 0.5,
-                        glow: theme.accent.alpha(0.3),
-                        ..Default::default()
-                    },
-                );
-                painter.text(&dom.to_string(), cell, style.colour(theme.on_accent).bold());
-            } else {
-                painter.text(
-                    &dom.to_string(),
-                    cell,
-                    if weekday >= 5 && inside { style.colour(theme.text.alpha(0.7)) } else { style },
-                );
-            }
-            // A dot below the number for a day with events.
-            if busy[index] {
-                let colour =
-                    if day == today { theme.on_accent } else { theme.accent.alpha(if inside { 0.9 } else { 0.4 }) };
-                painter.fill(Rect::new(cell.center().x - 2.0, cell.y + 25.0, 4.0, 4.0), colour, 2.0);
-            }
+        let first = days_from_civil(year, month, 1);
+        let start = first - monday_index(first);
+        let busy = self.busy_days(start, 42);
+        let tool = |name: &str| Some(ActionKind::Tool { name: name.into(), arguments: serde_json::json!({}) });
+        let mut items = vec![
+            Item::Banner(Banner { title: now.clock_seconds(), detail: now.date() }),
+            Item::Month(Box::new(Month {
+                key: "month".into(),
+                year,
+                month: u32::try_from(month).unwrap_or(1),
+                today: Some(crate::panel::date_string(today)),
+                selected: self.bar.calendar.selected.map(crate::panel::date_string),
+                marked: (0..42)
+                    .filter(|index| busy[*index as usize])
+                    .map(|index| crate::panel::date_string(start + index))
+                    .collect(),
+                previous: tool("previous"),
+                next: tool("next"),
+                title_action: tool("today"),
+                // Days only have something to show while there are calendars.
+                day: (!self.config.file.calendar.sources.is_empty()).then(|| tool("day")).flatten(),
+            })),
+        ];
+        if !self.config.file.calendar.sources.is_empty() {
+            items.push(Item::Group(self.agenda_group(today)));
         }
-        if self.agenda_height() > 0.0 {
-            self.draw_agenda(painter, card, today);
-        }
-        (painter.alpha, painter.offset) = (alpha, offset);
+        Some(Block {
+            views: vec![View { title: "Calendar".into(), items }],
+            width: Some(392.0),
+            inset: Some(16.0),
+            ..Block::default()
+        })
     }
 
-    /// Today's events and the coming week's below the month, or the
-    /// clicked day's.
-    fn draw_agenda(&self, painter: &mut Painter, card: Rect, today: i64) {
-        let theme = &self.theme;
-        let left = card.x + 20.0;
-        let width = card.w - 40.0;
-        let top = card.y + CALENDAR_H - 8.0;
+    /// Today's events and the coming week's, or the clicked day's.
+    fn agenda_group(&self, today: i64) -> Group {
         let selected = self.bar.calendar.selected;
-        let heading = match selected {
-            None => "COMING UP".to_string(),
-            Some(day) => day_heading(day, today).to_uppercase(),
+        let title = match selected {
+            None => "Coming up".to_string(),
+            Some(day) => day_heading(day, today),
         };
-        painter.fill(Rect::new(left, top, width, 1.0), theme.text.alpha(0.08), 0.0);
-        painter.text(
-            &heading,
-            Rect::new(left, top + 8.0, width, 20.0),
-            Style::new(theme.font_size * 0.7, theme.muted).bold(),
-        );
         let now = crate::calendar::now();
-        let mut row_y = top + AGENDA_HEAD;
-        let title = Style::new(theme.font_size * 0.9, theme.text);
-        let detail = Style::new(theme.font_size * 0.74, theme.muted);
+        let mut rows = Vec::new();
         let events = self.agenda();
         if events.is_empty() {
             let none = if selected.is_some() { "Nothing on this day" } else { "Nothing in the coming week" };
-            painter.text(none, Rect::new(left, row_y, width, 22.0), detail);
-            row_y += AGENDA_ROW;
+            rows.push(Item::Text(Text { text: none.into(), alert: false, look: TextLook::Note }));
+            rows.push(Item::Space(Space { height: 14.0 }));
         }
-        for event in events {
+        for (index, event) in events.into_iter().enumerate() {
             let Some(start) = LocalTime::at(event.start) else { continue };
             let day = days_from_civil(start.year, start.month as i32 + 1, start.day);
             let ongoing = event.start <= now && now < event.end.max(event.start + 1);
             let lit = ongoing || (!event.all_day && day == today);
-            // A mark in the accent colour, faint for later days.
-            let mark = Rect::new(left, row_y + 3.0, 3.0, AGENDA_ROW - 12.0);
-            painter.fill(mark, theme.accent.alpha(if lit { 0.9 } else { 0.35 }), 1.5);
             let summary = event.summary.split_whitespace().collect::<Vec<_>>().join(" ");
             let summary = if summary.is_empty() { "Event".to_string() } else { summary };
-            let text_left = left + 12.0;
-            painter.text(&summary, Rect::new(text_left, row_y, width - 12.0, 20.0), title);
             // The heading names a clicked day, so its own events need only their times.
             let mut when = if selected == Some(day) {
                 String::new()
@@ -1976,7 +2080,7 @@ impl Tileception {
             } else {
                 let end = LocalTime::at(event.end).filter(|_| event.end > event.start);
                 let times = match end {
-                    Some(end) => format!("{} \u{2013} {}", start.clock(), end.clock()),
+                    Some(end) => format!("{} - {}", start.clock(), end.clock()),
                     None => start.clock(),
                 };
                 when = if when.is_empty() { times } else { format!("{when}, {times}") };
@@ -1985,13 +2089,38 @@ impl Tileception {
                 let place = event.location.split_whitespace().collect::<Vec<_>>().join(" ");
                 when = format!("{when} \u{b7} {place}");
             }
-            painter.text(&when, Rect::new(text_left, row_y + 18.0, width - 12.0, 18.0), detail);
-            row_y += AGENDA_ROW;
+            rows.push(Item::Row(Row {
+                key: format!("event-{index}"),
+                title: summary,
+                detail: when,
+                stripe: true,
+                tint: if lit { Tint::Accent } else { Tint::Muted },
+                ..Row::default()
+            }));
         }
         for error in self.calendar.errors.iter().take(2) {
-            let rect = Rect::new(left, row_y, width, 34.0);
-            painter.text(error, rect, detail.colour(theme.danger).lines(2));
-            row_y += AGENDA_ROW;
+            rows.push(Item::Text(Text { text: error.clone(), alert: true, look: TextLook::Note }));
+            rows.push(Item::Space(Space { height: 14.0 }));
+        }
+        Group { title, items: rows, ..Group::default() }
+    }
+
+    /// The calendar's tools: the month's arrows, back to today, and a
+    /// clicked day.
+    pub(crate) fn calendar_tool(&mut self, name: &str, arguments: &serde_json::Value) {
+        match name {
+            "previous" => self.bar.calendar.offset -= 1,
+            "next" => self.bar.calendar.offset += 1,
+            "today" => {
+                self.bar.calendar.offset = 0;
+                self.bar.calendar.selected = None;
+            }
+            "day" => {
+                if let Some(day) = arguments["date"].as_str().and_then(crate::panel::parse_date) {
+                    self.select_calendar_day(day);
+                }
+            }
+            _ => tracing::warn!("the calendar has no tool {name}"),
         }
     }
 
@@ -2022,7 +2151,7 @@ impl Tileception {
     }
 }
 
-const MONTHS: [&str; 12] = [
+pub(crate) const MONTHS: [&str; 12] = [
     "January",
     "February",
     "March",
@@ -2128,7 +2257,7 @@ pub(crate) fn monday_index(days: i64) -> i64 {
 }
 
 /// The ISO 8601 week number of a day.
-fn iso_week(days: i64) -> i64 {
+pub(crate) fn iso_week(days: i64) -> i64 {
     let thursday = days - monday_index(days) + 3;
     let (year, _, _) = civil_from_days(thursday);
     (thursday - days_from_civil(year, 1, 1)) / 7 + 1
@@ -2137,6 +2266,26 @@ fn iso_week(days: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chip_badges_show_counts() {
+        let chip = |badge| crate::panel::block::BarChip { badge, ..Default::default() };
+        assert_eq!(badge_label(&chip(None)), None);
+        assert_eq!(badge_label(&chip(Some(0))), None);
+        assert_eq!(badge_label(&chip(Some(7))).as_deref(), Some("7"));
+        assert_eq!(badge_label(&chip(Some(120))).as_deref(), Some("99+"));
+    }
+
+    #[test]
+    fn an_icon_only_chip_is_named_by_its_tooltip() {
+        use crate::panel::block::{BarChip, Tooltip};
+        let pill = BarChip { label: "Lamp".into(), ..BarChip::default() };
+        assert_eq!(chip_tooltip(&pill), None);
+        let icon = BarChip { label: "Odoo".into(), icon_only: true, ..BarChip::default() };
+        assert_eq!(chip_tooltip(&icon), Some(("Odoo".into(), String::new())));
+        let told = BarChip { tooltip: Some(Tooltip { title: "Odoo".into(), text: "2 unread".into() }), ..icon };
+        assert_eq!(chip_tooltip(&told), Some(("Odoo".into(), "2 unread".into())));
+    }
 
     #[test]
     fn gl_driver_errors_stay_off_the_bar() {

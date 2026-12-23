@@ -23,6 +23,10 @@ mod capture;
 mod clipboard;
 mod colour_pick;
 mod commands;
+mod computer;
+mod computer_atspi;
+mod computer_mcp;
+mod computer_seat;
 mod config;
 mod config_edit;
 mod confine;
@@ -37,6 +41,7 @@ mod doctor_mcp;
 mod doctor_policy;
 mod drag;
 mod duck;
+mod edid;
 mod feedback;
 mod file_chooser;
 mod focus;
@@ -47,6 +52,7 @@ mod generations;
 mod gestures;
 mod global_shortcuts;
 mod greeter;
+mod gtk_theme;
 mod handlers;
 mod handoff;
 mod headless;
@@ -83,6 +89,7 @@ mod plugins;
 mod pointer_lock;
 mod polkit;
 mod power;
+mod read_slots;
 mod remote_desktop;
 mod render;
 mod rounded;
@@ -138,6 +145,7 @@ Usage:
   tileception pair [<passphrase words...> | --new | --off | --show]
   tileception plugin <id>
   tileception doctor-mcp <plugin id>
+  tileception computer-mcp
 
 Starts the Tileception compositor, or with `msg` controls a running one.
 `config` reads or changes one setting in config.toml, keeping its comments
@@ -149,7 +157,8 @@ that lets other computers share this mouse and keyboard
 (`tileception pair --help`). `plugin` serves a bundled plugin over MCP;
 Tileception starts these itself. `doctor-mcp` exposes a plugin's tools to
 Doctor's agent over MCP, confirming each call with the compositor
-(started automatically).
+(started automatically). `computer-mcp` offers computer use to any agent
+over MCP: screenshots, windows and batched actions.
 A command after `--` is started once the compositor is up.
 
 Modes:
@@ -247,6 +256,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if argv.first().map(String::as_str) == Some("computer-mcp") {
+        if let Err(err) = computer_mcp::run(&argv[1..]) {
+            eprintln!("tileception computer-mcp: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if argv.first().map(String::as_str) == Some("doctor-mcp") {
         if let Err(err) = doctor_mcp::run(&argv[1..]) {
             eprintln!("tileception doctor-mcp: {err}");
@@ -334,8 +350,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut event_loop: EventLoop<Tileception> = EventLoop::try_new()?;
     let display: Display<Tileception> = Display::new()?;
-    let mut state = Tileception::new(&mut event_loop, display, config, nested);
+    let mut state =
+        Tileception::new(&mut event_loop, display, config, nested, tileception_apps::AppIndex::scan_default());
     state.init_idle();
+    state.computer_startup();
     crate::frame_timing::init(&mut state);
 
     if headless {
@@ -368,6 +386,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.fade_in = render::FadeIn::Waiting;
         state.publish_greeter_card();
         state.start_portal();
+        gtk_theme::follow(state.theme.colour_scheme);
         state.start_sleep_watch();
         state.start_screensaver();
         export_session_environment(&state);
@@ -431,6 +450,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     state.start_xwayland();
     state.init_launcher();
+    state.init_icons();
     state.init_plugins();
     state.init_installer();
     state.apply_calendar();
@@ -448,13 +468,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     // Restart replaces this process without running its destructors.
     drop(state.recording.take());
+    drop(state.display_export.take());
     let _ = std::fs::remove_file(&socket);
     state.clipboard.stop();
     // Logging out, quitting and restarting close no windows.
     state.remember_doctor_window();
+    state.flush_layout();
     state.stop_plugins();
     if state.restart {
         return Err(restart_in_place().into());
+    }
+    if state.session_services {
+        gtk_theme::end_session();
     }
     Ok(())
 }
@@ -496,7 +521,9 @@ fn run_greeter(nested: bool, headless: bool) -> Result<(), Box<dyn std::error::E
     config.file.keyboard = file.keymap();
     let mut event_loop: EventLoop<Tileception> = EventLoop::try_new()?;
     let display: Display<Tileception> = Display::new()?;
-    let mut state = Tileception::new(&mut event_loop, display, config, nested);
+    // The login screen starts sessions, not applications.
+    let no_apps = tileception_apps::AppIndex::scan(&[], "");
+    let mut state = Tileception::new(&mut event_loop, display, config, nested, no_apps);
     state.init_idle();
     if headless {
         headless::init(&mut event_loop, &mut state)?;

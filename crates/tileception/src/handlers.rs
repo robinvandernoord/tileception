@@ -9,9 +9,21 @@ use smithay::{
     input::{Seat, SeatHandler, SeatState, pointer::CursorImageStatus},
     reexports::{
         calloop::Interest,
-        wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+        wayland_protocols::{
+            ext::data_control::v1::server::{
+                ext_data_control_device_v1::ExtDataControlDeviceV1,
+                ext_data_control_manager_v1::ExtDataControlManagerV1,
+                ext_data_control_source_v1::ExtDataControlSourceV1,
+            },
+            xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+        },
+        wayland_protocols_wlr::data_control::v1::server::{
+            zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
+            zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
+            zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
+        },
         wayland_server::{
-            Client, Resource, delegate_dispatch, delegate_global_dispatch,
+            Client, DataInit, Dispatch, DisplayHandle, Resource, delegate_dispatch, delegate_global_dispatch,
             protocol::{
                 wl_buffer, wl_callback, wl_compositor, wl_seat, wl_subcompositor, wl_subsurface, wl_surface::WlSurface,
             },
@@ -33,7 +45,9 @@ use smithay::{
             data_device::{
                 ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler, set_data_device_focus,
             },
+            ext_data_control,
             primary_selection::{PrimarySelectionHandler, PrimarySelectionState, set_primary_focus},
+            wlr_data_control,
         },
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
@@ -123,6 +137,8 @@ impl CompositorHandler for Tileception {
             self.with_area(&area, |state| CompositorHandler::commit(state, surface));
             return;
         }
+        // Read before the buffer handler takes the damage of a new buffer.
+        self.computer_commit(surface, crate::computer::damage_of(surface));
         on_commit_buffer_handler::<Self>(surface);
         if self.dashboard_commit(surface) {
             return;
@@ -229,8 +245,9 @@ impl SeatHandler for Tileception {
     }
 
     fn cursor_image(&mut self, seat: &Seat<Self>, image: CursorImageStatus) {
-        // Dashboard plugins draw inside their frames, not the pointer.
-        if self.is_dashboard_seat(seat) {
+        // Dashboard plugins draw inside their frames, not the pointer; the
+        // agent's pointer is drawn as its own.
+        if self.is_dashboard_seat(seat) || self.is_computer_seat(seat) {
             return;
         }
         self.cursor_status = image;
@@ -341,21 +358,66 @@ impl ServerDndGrabHandler for Tileception {
 
 delegate_data_device!(Tileception);
 
-impl smithay::wayland::selection::wlr_data_control::DataControlHandler for Tileception {
-    fn data_control_state(&self) -> &smithay::wayland::selection::wlr_data_control::DataControlState {
+impl wlr_data_control::DataControlHandler for Tileception {
+    fn data_control_state(&self) -> &wlr_data_control::DataControlState {
         &self.wlr_data_control_state
     }
 }
 
-smithay::delegate_data_control!(Tileception);
+// `delegate_data_control!` without the device, which is dispatched below.
+delegate_global_dispatch!(Tileception: [ZwlrDataControlManagerV1: wlr_data_control::DataControlManagerGlobalData] => wlr_data_control::DataControlState);
+delegate_dispatch!(Tileception: [ZwlrDataControlManagerV1: wlr_data_control::DataControlManagerUserData] => wlr_data_control::DataControlState);
+delegate_dispatch!(Tileception: [ZwlrDataControlSourceV1: wlr_data_control::DataControlSourceUserData] => wlr_data_control::DataControlState);
 
-impl smithay::wayland::selection::ext_data_control::DataControlHandler for Tileception {
-    fn data_control_state(&self) -> &smithay::wayland::selection::ext_data_control::DataControlState {
+/// Whether persistence's helper is the one offering the clipboard again is
+/// only known here: a `SelectionSource` does not say whose it is.
+impl Dispatch<ZwlrDataControlDeviceV1, wlr_data_control::DataControlDeviceUserData> for Tileception {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        device: &ZwlrDataControlDeviceV1,
+        request: <ZwlrDataControlDeviceV1 as Resource>::Request,
+        data: &wlr_data_control::DataControlDeviceUserData,
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        state.clipboard_requested(client, |state| {
+            <wlr_data_control::DataControlState as Dispatch<_, _, Self>>::request(
+                state, client, device, request, data, display, data_init,
+            );
+        });
+    }
+}
+
+impl ext_data_control::DataControlHandler for Tileception {
+    fn data_control_state(&self) -> &ext_data_control::DataControlState {
         &self.ext_data_control_state
     }
 }
 
-smithay::delegate_ext_data_control!(Tileception);
+// `delegate_ext_data_control!` without the device, which is dispatched below.
+delegate_global_dispatch!(Tileception: [ExtDataControlManagerV1: ext_data_control::ExtDataControlManagerGlobalData] => ext_data_control::DataControlState);
+delegate_dispatch!(Tileception: [ExtDataControlManagerV1: ext_data_control::ExtDataControlManagerUserData] => ext_data_control::DataControlState);
+delegate_dispatch!(Tileception: [ExtDataControlSourceV1: ext_data_control::ExtDataControlSourceUserData] => ext_data_control::DataControlState);
+
+/// As for [`ZwlrDataControlDeviceV1`].
+impl Dispatch<ExtDataControlDeviceV1, ext_data_control::ExtDataControlDeviceUserData> for Tileception {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        device: &ExtDataControlDeviceV1,
+        request: <ExtDataControlDeviceV1 as Resource>::Request,
+        data: &ext_data_control::ExtDataControlDeviceUserData,
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        state.clipboard_requested(client, |state| {
+            <ext_data_control::DataControlState as Dispatch<_, _, Self>>::request(
+                state, client, device, request, data, display, data_init,
+            );
+        });
+    }
+}
 
 impl OutputHandler for Tileception {}
 
@@ -456,7 +518,11 @@ impl XdgShellHandler for Tileception {
     }
 
     /// Dragging a title bar picks the window up, like Alt+drag.
-    fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, _serial: Serial) {
+        // A drag of the agent's would move the person's pointer.
+        if Seat::<Self>::from_resource(&seat).is_some_and(|seat| self.is_computer_seat(&seat)) {
+            return;
+        }
         if let Some(window_id) = self.window_id(surface.wl_surface()) {
             self.begin_title_drag(window_id);
         }

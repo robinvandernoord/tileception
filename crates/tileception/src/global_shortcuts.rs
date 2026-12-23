@@ -188,7 +188,7 @@ impl GlobalShortcuts {
         #[zbus(object_server)] server: &ObjectServer,
     ) -> (u32, Results) {
         let path = session_handle.to_string();
-        let program = Program { app_id, path: crate::remote_desktop::program_path(connection, &path).await };
+        let program = crate::remote_desktop::program(connection, &path, app_id).await;
         self.shared.programs().insert(path.clone(), program);
         let served = ShortcutSession { path: path.clone(), shared: self.shared.clone() };
         if !server.at(path.as_str(), served).await.unwrap_or(false) {
@@ -280,6 +280,7 @@ fn kept_path() -> PathBuf {
 }
 
 struct Session {
+    /// What its keys are kept under: [`Program::key`].
     program: Option<String>,
     /// What to call the program, and its desktop entry for an icon.
     name: String,
@@ -322,6 +323,7 @@ impl Shortcuts {
         &mut self.kept
     }
 
+    /// Returns the saved trigger for `program` ([`Program::key`]) and `shortcut_id`, if any.
     fn kept_trigger(&mut self, program: Option<&str>, shortcut_id: &str) -> Option<Trigger> {
         let program = program?;
         self.kept()
@@ -335,7 +337,11 @@ impl Shortcuts {
             return;
         };
         let kept = self.kept();
-        kept.retain(|kept| !(kept.program == program && kept.shortcut_id == shortcut_id));
+        let same = |kept: &Kept| kept.program == program && kept.shortcut_id == shortcut_id;
+        if kept.iter().any(|kept| same(kept) && kept.trigger == trigger) {
+            return;
+        }
+        kept.retain(|kept| !same(kept));
         kept.push(Kept { program: program.to_owned(), shortcut_id: shortcut_id.to_owned(), trigger });
         let file = KeptFile { shortcut: kept.clone() };
         let path = kept_path();
@@ -653,6 +659,32 @@ mod tests {
         let list = shortcut_list(&shortcuts);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].1["trigger_description"], Value::from("Ctrl+Alt+A"));
+    }
+
+    #[test]
+    fn kept_keys_stay_with_the_program_under_a_shared_interpreter() {
+        use crate::remote_desktop::Runs;
+        let trigger = Trigger::new(Mods { ctrl: true, alt: true, ..Default::default() }, 'a' as u32);
+        // Two apps with their own desktop IDs, both run by Python.
+        let python = |app_id: &str, runs| Program {
+            app_id: app_id.into(),
+            path: Some("/usr/bin/python3.12".into()),
+            runs,
+            sandboxed: false,
+        };
+        let first = python("org.example.First", Runs::Script("/usr/bin/first".into()));
+        let second = python("org.example.Second", Runs::Script("/usr/bin/second".into()));
+        let mut shortcuts = Shortcuts { loaded: true, ..Default::default() };
+        shortcuts.kept = vec![Kept { program: first.key().unwrap(), shortcut_id: "autotype".into(), trigger }];
+        assert_eq!(shortcuts.kept_trigger(first.key().as_deref(), "autotype"), Some(trigger));
+        assert_eq!(shortcuts.kept_trigger(second.key().as_deref(), "autotype"), None);
+        // Same app ID, but unknown script.
+        let unknown = python("org.example.First", Runs::Unknown);
+        assert_eq!(shortcuts.kept_trigger(unknown.key().as_deref(), "autotype"), None);
+        // Legacy entry keyed by bare interpreter matches neither.
+        shortcuts.kept[0].program = "/usr/bin/python3.12".into();
+        assert_eq!(shortcuts.kept_trigger(first.key().as_deref(), "autotype"), None);
+        assert_eq!(shortcuts.kept_trigger(second.key().as_deref(), "autotype"), None);
     }
 
     #[test]

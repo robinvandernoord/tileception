@@ -1,11 +1,24 @@
 //! Xwayland: X11 programs run as clients of an X server that is itself a
 //! Wayland client of Tileception. Their windows are arranged like any other.
 
-use std::{os::unix::io::OwnedFd, process::Stdio};
+use std::{
+    cell::Cell,
+    collections::{HashMap, VecDeque},
+    os::unix::io::OwnedFd,
+    process::{Command, ExitStatus, Stdio},
+    rc::Rc,
+    sync::mpsc,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
 use smithay::{
     delegate_xwayland_shell,
-    utils::{Logical, Rectangle},
+    reexports::calloop::{
+        LoopHandle, RegistrationToken, channel,
+        timer::{TimeoutAction, Timer},
+    },
+    utils::{Logical, Point, Rectangle},
     wayland::{
         selection::{
             SelectionTarget,
@@ -27,6 +40,169 @@ use smithay::{
 };
 
 use crate::{Tileception, focus::KeyboardFocus};
+
+/// How long a move asked of Xwayland counts as on its way. The X server
+/// answers within milliseconds; one it never reports (it changed nothing, or
+/// the window went) must not stand in for where the window is for ever.
+const MOVE_WAIT: Duration = Duration::from_secs(1);
+
+/// A place a menu was asked to move to, and when.
+type Asked = (Point<i32, Logical>, Instant);
+
+/// Where X11 menus were asked to go, by X window, until the X server reports
+/// each move. Several can be on their way at once, and the reports come one
+/// by one: where a menu is going is the last place asked, whichever earlier
+/// move was just reported, so the next move starts from there.
+#[derive(Default)]
+pub struct OverlayMoves {
+    asked: HashMap<u32, VecDeque<Asked>>,
+}
+
+impl OverlayMoves {
+    /// A move of `window` to `place` was sent.
+    pub(crate) fn asked(&mut self, window: u32, place: Point<i32, Logical>, now: Instant) {
+        self.asked.entry(window).or_default().push_back((place, now));
+    }
+
+    /// The X server reported `window` at `place`: the move there arrived,
+    /// and so did those asked before it. A place that was not asked for (its
+    /// program moved it) leaves the moves still on their way as they are.
+    pub(crate) fn reported(&mut self, window: u32, place: Point<i32, Logical>) {
+        let Some(moves) = self.asked.get_mut(&window) else { return };
+        if let Some(arrived) = moves.iter().position(|(asked, _)| *asked == place) {
+            moves.drain(..=arrived);
+        }
+        if moves.is_empty() {
+            self.asked.remove(&window);
+        }
+    }
+
+    /// Where `window` is going: the last place asked that is still on its
+    /// way.
+    pub(crate) fn heading(&self, window: u32, now: Instant) -> Option<Point<i32, Logical>> {
+        let (place, since) = self.asked.get(&window)?.back()?;
+        (now.saturating_duration_since(*since) < MOVE_WAIT).then_some(*place)
+    }
+
+    pub(crate) fn forget(&mut self, window: u32) {
+        self.asked.remove(&window);
+    }
+}
+
+/// How long autostart waits for the export of DISPLAY.
+const EXPORT_WAIT: Duration = Duration::from_secs(5);
+
+/// How often the export's thread checks whether the command has ended.
+const EXPORT_POLL: Duration = Duration::from_millis(20);
+
+/// The export of DISPLAY, which may still be running. Stopping or dropping
+/// it kills and reaps the command. A restart replaces the process without
+/// running destructors, so it has to stop it first: the command would live
+/// on, with nothing to reap it, and could name the old display after the new
+/// compositor named its own.
+pub struct DisplayExport {
+    /// Never sent to: closing it tells the thread to end the command.
+    keep: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DisplayExport {
+    /// Returns once the command is gone.
+    pub fn stop(&mut self) {
+        self.keep.take();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::warn!("the export of DISPLAY panicked");
+        }
+    }
+}
+
+impl Drop for DisplayExport {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Runs `command` until it ends, or kills it once `keep` closes, and reaps
+/// it. `None` when it was killed.
+fn run_while_kept(mut command: Command, keep: &mpsc::Receiver<()>) -> std::io::Result<Option<ExitStatus>> {
+    let mut child = command.spawn()?;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if keep.recv_timeout(EXPORT_POLL) == Err(mpsc::RecvTimeoutError::Disconnected) {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+    }
+}
+
+/// Runs `command`, the export of DISPLAY, on a thread of its own, which also
+/// reaps it. Calls `done` on the event loop once: when the command ends, or
+/// after `limit` if it has not by then. Never calls it when this fails. The
+/// command may outlast `limit`, but not the returned `DisplayExport`.
+fn export_off_loop<State: 'static>(
+    loop_handle: &LoopHandle<'static, State>,
+    mut command: Command,
+    limit: Duration,
+    done: fn(&mut State),
+) -> Result<DisplayExport, Box<dyn std::error::Error>> {
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let (sender, receiver) = channel::channel::<()>();
+    let timer = Rc::new(Cell::new(None::<RegistrationToken>));
+    let ended = loop_handle
+        .insert_source(receiver, {
+            let (loop_handle, timer) = (loop_handle.clone(), timer.clone());
+            // A message and a closed channel both mean the thread is done;
+            // whichever comes first takes the timer.
+            move |_, (), state| {
+                if let Some(timer) = timer.take() {
+                    loop_handle.remove(timer);
+                    done(state);
+                }
+            }
+        })
+        .map_err(|err| err.error)?;
+    let limited = loop_handle.insert_source(Timer::from_duration(limit), {
+        let (loop_handle, timer) = (loop_handle.clone(), timer.clone());
+        move |_, (), state| {
+            tracing::warn!("exporting DISPLAY to D-Bus takes longer than {limit:?}, starting autostart without it");
+            timer.take();
+            loop_handle.remove(ended);
+            done(state);
+            TimeoutAction::Drop
+        }
+    });
+    let limited = match limited {
+        Ok(limited) => limited,
+        Err(err) => {
+            loop_handle.remove(ended);
+            return Err(err.error.into());
+        }
+    };
+    timer.set(Some(limited));
+    let (keep, kept) = mpsc::channel();
+    let started = std::thread::Builder::new().name("xwayland-env".into()).spawn(move || {
+        match run_while_kept(command, &kept) {
+            Ok(Some(status)) if status.success() => {}
+            Ok(None) => tracing::info!("stopped the export of DISPLAY to D-Bus, which was still running"),
+            Ok(Some(status)) => tracing::warn!("could not export DISPLAY to D-Bus ({status})"),
+            Err(err) => tracing::warn!("could not export DISPLAY to D-Bus: {err}"),
+        }
+        let _ = sender.send(());
+    });
+    match started {
+        Ok(thread) => Ok(DisplayExport { keep: Some(keep), thread: Some(thread) }),
+        Err(err) => {
+            loop_handle.remove(ended);
+            loop_handle.remove(limited);
+            Err(err.into())
+        }
+    }
+}
 
 impl Tileception {
     /// Starts Xwayland; X11 programs can run once it reports ready.
@@ -56,18 +232,13 @@ impl Tileception {
                         state.xdisplay = Some(display_number);
                         state.plugins_display_ready(display_number);
                         tracing::info!("Xwayland ready on DISPLAY=:{display_number}");
-                        // Only a real session speaks for the user's D-Bus and
-                        // systemd; nested and headless ones would take it over.
-                        if state.session_services {
-                            let _ = std::process::Command::new("dbus-update-activation-environment")
-                                .env("DISPLAY", format!(":{display_number}"))
-                                .args(["--systemd", "DISPLAY"])
-                                .status();
-                        }
+                        state.export_display(display_number);
                     }
-                    Err(err) => tracing::error!("could not start the X11 window manager: {err}"),
+                    Err(err) => {
+                        tracing::error!("could not start the X11 window manager: {err}");
+                        state.start_pending_autostart();
+                    }
                 }
-                state.start_pending_autostart();
             }
             XWaylandEvent::Error => {
                 tracing::warn!("Xwayland failed to start");
@@ -80,12 +251,34 @@ impl Tileception {
         }
     }
 
-    /// Drain once readiness or failure is known, so Wayland apps also start
-    /// when Xwayland is unavailable.
+    /// Tells D-Bus and systemd which X display their programs should use,
+    /// then starts the XDG autostart entries, whose D-Bus services may need
+    /// it. An export that hangs holds them up for `EXPORT_WAIT` at most.
+    fn export_display(&mut self, display_number: u32) {
+        // Only a real session speaks for the user's D-Bus and systemd;
+        // nested and headless ones would take it over.
+        if !self.session_services {
+            self.start_pending_autostart();
+            return;
+        }
+        let mut command = Command::new("dbus-update-activation-environment");
+        command.env("DISPLAY", format!(":{display_number}")).args(["--systemd", "DISPLAY"]);
+        match export_off_loop(&self.loop_handle, command, EXPORT_WAIT, Self::start_pending_autostart) {
+            Ok(export) => self.display_export = Some(export),
+            Err(err) => {
+                tracing::warn!("could not export DISPLAY to D-Bus in the background: {err}");
+                self.start_pending_autostart();
+            }
+        }
+    }
+
+    /// Drain once DISPLAY is exported or Xwayland's failure is known, so
+    /// Wayland apps also start when Xwayland is unavailable.
     fn start_pending_autostart(&mut self) {
         for entry in std::mem::take(&mut self.pending_autostart) {
             tracing::info!(file = %entry.file.display(), "starting XDG autostart entry");
-            self.spawn("sh", &["-c".to_string(), entry.command_line(&self.terminal_prefix())]);
+            let line = entry.command_line(&self.terminal_prefix());
+            self.spawn_app(Some(&entry.app.id), "sh", &["-c".to_string(), line]);
         }
     }
 
@@ -94,7 +287,12 @@ impl Tileception {
     /// with in smithay, missing any move or resize before the map. What X
     /// said at the map stands in until X reports a change.
     pub(crate) fn overlay_geometry(&self, overlay: &X11Surface) -> Rectangle<i32, Logical> {
-        self.x11_overlay_geometry.get(&overlay.window_id()).copied().unwrap_or_else(|| overlay.geometry())
+        let known = self.x11_overlay_geometry.get(&overlay.window_id()).copied().unwrap_or_else(|| overlay.geometry());
+        // On its way somewhere else, as this machine asked.
+        match self.x11_overlay_moves.heading(overlay.window_id(), Instant::now()) {
+            Some(place) => Rectangle::new(place, known.size),
+            None => known,
+        }
     }
 
     /// Place an X11 menu in the same scaled coordinates as its owning window.
@@ -171,6 +369,27 @@ impl Tileception {
             Ok(Err(_)) => {}
             Err(error) => {
                 tracing::warn!("lost the connection asking Xwayland where its menus are: {error}");
+                self.x11_query = None;
+            }
+        }
+    }
+
+    /// Moves an X11 menu or tooltip to `place` on the X screen. The window
+    /// manager's connection (smithay's) refuses to place windows that place
+    /// themselves, so this goes through our own, as any client's may. What
+    /// was asked stands in until X reports that move (`OverlayMoves`).
+    pub(crate) fn move_overlay(&mut self, overlay: &X11Surface, place: Rectangle<i32, Logical>) {
+        use x11rb::{
+            connection::Connection as _,
+            protocol::xproto::{ConfigureWindowAux, ConnectionExt as _},
+        };
+        let Some(connection) = self.x11_query() else { return };
+        let aux = ConfigureWindowAux::new().x(place.loc.x).y(place.loc.y);
+        let sent = connection.configure_window(overlay.window_id(), &aux).map(drop).and_then(|()| connection.flush());
+        match sent {
+            Ok(()) => self.x11_overlay_moves.asked(overlay.window_id(), place.loc, Instant::now()),
+            Err(error) => {
+                tracing::warn!("lost the connection moving a menu in Xwayland: {error}");
                 self.x11_query = None;
             }
         }
@@ -272,6 +491,7 @@ impl XwmHandler for Tileception {
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
         self.x11_overlays.retain(|overlay| overlay != &window);
         self.x11_overlay_geometry.remove(&window.window_id());
+        self.x11_overlay_moves.forget(window.window_id());
         self.handoff.windows.overlay_gone(&window);
         if let Some(window_id) = self.x11_window_id(&window) {
             self.forget_window(window_id);
@@ -284,6 +504,7 @@ impl XwmHandler for Tileception {
     fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
         self.x11_overlays.retain(|overlay| overlay != &window);
         self.x11_overlay_geometry.remove(&window.window_id());
+        self.x11_overlay_moves.forget(window.window_id());
         self.x11_refused_configure.remove(&window.window_id());
         self.handoff.windows.overlay_gone(&window);
         if let Some(window_id) = self.x11_window_id(&window) {
@@ -349,11 +570,12 @@ impl XwmHandler for Tileception {
         &mut self,
         _xwm: XwmId,
         window: X11Surface,
-        _geometry: Rectangle<i32, Logical>,
+        geometry: Rectangle<i32, Logical>,
         _above: Option<u32>,
     ) {
         if window.is_override_redirect() {
             self.x11_overlay_geometry.remove(&window.window_id());
+            self.x11_overlay_moves.reported(window.window_id(), geometry.loc);
         }
     }
 
@@ -469,5 +691,142 @@ impl XwmHandler for Tileception {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use smithay::reexports::calloop::EventLoop;
+
+    use super::*;
+
+    const MENU: u32 = 0x40_0100;
+
+    fn place(left: i32, top: i32) -> Point<i32, Logical> {
+        (left, top).into()
+    }
+
+    /// How often `done` was called, and when first, for an export that runs
+    /// `script` with `limit`, after watching the loop for `watch`.
+    fn export(script: &str, limit: Duration, watch: Duration) -> (usize, Option<Duration>) {
+        struct Seen {
+            started: Instant,
+            calls: usize,
+            first: Option<Duration>,
+        }
+        let mut event_loop = EventLoop::<Seen>::try_new().expect("an event loop");
+        let mut seen = Seen { started: Instant::now(), calls: 0, first: None };
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let _export = export_off_loop(&event_loop.handle(), command, limit, |seen: &mut Seen| {
+            seen.calls += 1;
+            seen.first.get_or_insert(seen.started.elapsed());
+        })
+        .expect("start the export");
+        assert!(seen.started.elapsed() < Duration::from_millis(500), "starting the export waited for it");
+        while seen.started.elapsed() < watch {
+            event_loop.dispatch(Duration::from_millis(20), &mut seen).expect("dispatch");
+        }
+        (seen.calls, seen.first)
+    }
+
+    #[test]
+    fn autostart_follows_the_export_once() {
+        let limit = Duration::from_millis(1500);
+        for script in ["sleep 0.2", "sleep 0.2; exit 1"] {
+            let (calls, first) = export(script, limit, Duration::from_secs(2));
+            assert_eq!(calls, 1, "{script}");
+            let first = first.expect("autostart ran");
+            assert!(first >= Duration::from_millis(200) && first < limit, "{script}: {first:?}");
+        }
+    }
+
+    #[test]
+    fn a_hung_export_holds_autostart_up_to_the_limit() {
+        let limit = Duration::from_millis(200);
+        // It ends after the limit, which must not start autostart again.
+        let (calls, first) = export("sleep 0.8", limit, Duration::from_millis(1300));
+        assert_eq!(calls, 1);
+        let first = first.expect("autostart ran");
+        assert!(first >= limit && first < Duration::from_millis(800), "{first:?}");
+    }
+
+    #[test]
+    fn stopping_a_hung_export_kills_and_reaps_it() {
+        let event_loop = EventLoop::<()>::try_new().expect("an event loop");
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let (keep, kept) = mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(keep);
+        });
+        // `None` comes only after the command was killed and waited for.
+        assert_eq!(run_while_kept(command, &kept).expect("run the export"), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let limit = Duration::from_millis(1);
+        let mut export = export_off_loop(&event_loop.handle(), command, limit, |()| {}).expect("start the export");
+        let started = Instant::now();
+        export.stop();
+        assert!(started.elapsed() < Duration::from_secs(5), "stopping waited for the command to end by itself");
+    }
+
+    #[test]
+    fn a_late_report_of_an_earlier_move_does_not_lose_a_later_one() {
+        let mut moves = OverlayMoves::default();
+        let now = Instant::now();
+        assert_eq!(moves.heading(MENU, now), None);
+        // Its window moves twice before the X server reports anything.
+        moves.asked(MENU, place(700, 300), now);
+        moves.asked(MENU, place(700, 500), now);
+        // The first move is reported: the menu is still going to the second
+        // place, and a third move starts from there, not from the first.
+        moves.reported(MENU, place(700, 300));
+        assert_eq!(moves.heading(MENU, now), Some(place(700, 500)));
+        moves.asked(MENU, place(100, 500), now);
+        moves.reported(MENU, place(700, 500));
+        assert_eq!(moves.heading(MENU, now), Some(place(100, 500)));
+        // With the last report, the X server's word is the menu's place.
+        moves.reported(MENU, place(100, 500));
+        assert_eq!(moves.heading(MENU, now), None);
+    }
+
+    #[test]
+    fn a_report_of_a_later_move_covers_the_ones_before_it() {
+        let mut moves = OverlayMoves::default();
+        let now = Instant::now();
+        moves.asked(MENU, place(10, 10), now);
+        moves.asked(MENU, place(20, 10), now);
+        moves.asked(MENU, place(30, 10), now);
+        moves.reported(MENU, place(20, 10));
+        assert_eq!(moves.heading(MENU, now), Some(place(30, 10)));
+    }
+
+    #[test]
+    fn a_place_nobody_asked_for_leaves_moves_on_their_way() {
+        let mut moves = OverlayMoves::default();
+        let now = Instant::now();
+        moves.asked(MENU, place(10, 10), now);
+        // The program moved its own menu meanwhile, or another menu moved.
+        moves.reported(MENU, place(55, 66));
+        moves.reported(MENU + 1, place(10, 10));
+        assert_eq!(moves.heading(MENU, now), Some(place(10, 10)));
+        assert_eq!(moves.heading(MENU + 1, now), None);
+    }
+
+    #[test]
+    fn a_move_never_reported_is_given_up_and_a_closed_menu_forgotten() {
+        let mut moves = OverlayMoves::default();
+        let now = Instant::now();
+        moves.asked(MENU, place(10, 10), now);
+        assert_eq!(moves.heading(MENU, now + MOVE_WAIT - Duration::from_millis(1)), Some(place(10, 10)));
+        assert_eq!(moves.heading(MENU, now + MOVE_WAIT), None);
+        moves.asked(MENU, place(20, 10), now);
+        moves.forget(MENU);
+        assert_eq!(moves.heading(MENU, now), None);
     }
 }

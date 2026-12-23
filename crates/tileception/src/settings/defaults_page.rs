@@ -41,7 +41,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
         "Video files",
         &["video/mp4", "video/x-matroska", "video/webm", "video/quicktime", "video/x-msvideo", "video/mpeg"],
     ),
-    ("PDF documents", "Portable documents", &["application/pdf"]),
+    ("PDF documents", "PDF files", &["application/pdf"]),
     (
         "Archives",
         "Zip, tar and other archives",
@@ -214,7 +214,7 @@ impl Tileception {
         let types = data.types.clone();
         self.settings.apps_pending.retain(|pending| pending.types != types);
         if applied {
-            self.settings.message = format!("{label} stays with {}.", app.1);
+            self.settings.message = format!("Keeping {} for {label}.", app.1);
         } else {
             self.settings.message = format!("{label} will open in {} once you apply.", app.1);
             self.settings.apps_pending.push(Pending { types, label, app });
@@ -344,14 +344,17 @@ impl Tileception {
                 painter.fill(Rect::new(row.x + 1., row.y + 10., 3., row.h - 20.), theme.accent, 1.);
             }
             let mut text_x = control.x + 10.;
-            if let Some((app_id, _)) = &shown
-                && let Some(icon) = self.launcher.app_icon(app_id, 20)
-            {
-                painter.image(&icon, (control.x + 8., control.y + (control.h - 20.) / 2.));
-                text_x = control.x + 34.;
+            if let Some((app_id, _)) = &shown {
+                let icon = self.launcher.app_icon(app_id, 20);
+                if let IconState::Ready(icon) = &icon {
+                    painter.image(icon, (control.x + 8., control.y + (control.h - 20.) / 2.));
+                }
+                if !icon.is_missing() {
+                    text_x = control.x + 34.;
+                }
             }
             let (label, colour) = match &shown {
-                Some((_, name)) if entry.mixed && !pending => (format!("{name}, mostly"), theme.text),
+                Some((_, name)) if entry.mixed && !pending => (format!("{name} (mixed)"), theme.text),
                 Some((_, name)) => (name.clone(), theme.text),
                 None if usable => ("Not set".into(), theme.muted),
                 None => ("No app opens these".into(), theme.muted),
@@ -422,7 +425,7 @@ impl Tileception {
                 painter.fill(rect, theme.surface_raised, 5.);
             }
             let chosen = shown.as_ref().is_some_and(|(current, _)| current == app_id);
-            if let Some(icon) = self.launcher.app_icon(app_id, 20) {
+            if let IconState::Ready(icon) = self.launcher.app_icon(app_id, 20) {
                 painter.image(&icon, (rect.x + 8., rect.y + (rect.h - 20.) / 2.));
             }
             painter.text(

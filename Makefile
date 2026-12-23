@@ -1,6 +1,10 @@
 # Tileception: common tasks. `make` on its own lists them.
 
+<<<<<<< HEAD
 .PHONY: help tools codespace container deps check-deps build clean test fmt lint install uninstall setup install-greeter uninstall-greeter try-greeter nested video deb deb-docker release changelog deslop
+=======
+.PHONY: help tools codespace container deps check-deps build clean test fmt lint install uninstall setup install-greeter uninstall-greeter try-greeter nested web video deb deb-docker release changelog lockfiles
+>>>>>>> 012cf4f7ebaf191bdc7933aefa1dbc7a12d4216c
 
 # The binary bootstrap installs here, including when CARGO_HOME is customised.
 export PATH := $(if $(CARGO_HOME),$(CARGO_HOME),$(HOME)/.cargo)/bin:$(PATH)
@@ -26,12 +30,15 @@ help:
 	@echo "make uninstall-greeter  switch back to the previous login screen and remove it"
 	@echo "make try-greeter        run the greeter on a spare console, login screen untouched"
 	@echo "make nested      run a development build in a window"
+	@echo "make web         build the browser client into crates/tileception-handoff-web/public"
+	@echo "                 (needs the wasm32 target and wasm-bindgen-cli 0.2.100)"
 	@echo "make video       record and edit the promo video (target/promo;"
 	@echo "                 MUSIC=track.mp3 adds music, SCENES='2 4' re-records some)"
 	@echo "make deb         build optimised .deb packages for this system"
 	@echo "make deb-docker  build .deb packages per release in containers"
 	@echo "make release     release a new version with vommit, then write its changelog entry"
 	@echo "                 (VOMMIT_ARGS='--patch' passes options to vommit, such as --noop)"
+	@echo "make lockfiles   relock the independent crates on the workspace version"
 	@echo "make changelog   write the changelog page's entry for the latest release"
 	@echo "                 with Claude Code (VERSION=0.19.0 picks one, FORCE=1 rewrites),"
 	@echo "                 then use the deslop skill to revise the wording (set DESLOP=0 to skip)"
@@ -52,7 +59,7 @@ CODESPACE_ARGS ?= --ram 16 --idle-timeout 30
 
 codespace: tools
 	cargo plane --remote codespace setup codespace -y $(CODESPACE_ARGS)
-	cargo plane --remote codespace exec sh -c 'set -eu; sudo apt-get update; sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y $$(scripts/deps.sh list build) dbus-daemon fonts-dejavu-core; scripts/deps.sh check build'
+	cargo plane --remote codespace exec sh -c 'set -eu; sudo apt-get update; sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y $$(scripts/deps.sh list build recommended) dbus-daemon fonts-dejavu-core; scripts/deps.sh check build recommended'
 	@echo "Codespace server is fully prepared and ready to build Tileception."
 
 # A Docker or Podman build container on your own SSH host. The build
@@ -80,7 +87,7 @@ deps: tools
 		echo "rustfmt and Clippy are required; install them with your Rust distribution or use rustup." >&2; \
 		exit 1; \
 	fi
-	@scripts/deps.sh install
+	@YES="$(YES)" scripts/deps.sh install
 
 check-deps:
 	@scripts/deps.sh check
@@ -95,12 +102,18 @@ clean:
 
 # Support libraries keep independent workspaces. Cargo does not run dependency
 # tests, so run their tests and checks explicitly too.
-CRATES := $(wildcard crates/tileception-apps crates/tileception-notify crates/tileception-auth)
+CRATES := $(wildcard crates/tileception-apps crates/tileception-notify crates/tileception-auth crates/tileception-handoff-web)
+
+# Fail the video codec tests if they cannot load OpenH264.
+# Set REQUIRE_OPENH264=0 to allow those tests to skip when the library is unavailable.
+REQUIRE_OPENH264 ?= 1
 
 test: tools
-	cargo plane exec scripts/deps.sh check build
-	cargo plane test --workspace
+	cargo plane exec scripts/deps.sh check build $(if $(filter 1,$(REQUIRE_OPENH264)),recommended)
+	cargo plane exec env TILECEPTION_REQUIRE_OPENH264=$(REQUIRE_OPENH264) cargo test --workspace
 	@for c in $(CRATES); do echo "== $$c"; (cd $$c && cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test) || exit 1; done
+	@command -v node >/dev/null || { echo "Node.js is needed for the browser client's tests in $(WEB)/tests." >&2; exit 1; }
+	node --test $(WEB)/tests/*.test.mjs
 
 fmt: tools
 	cargo plane fmt --all
@@ -138,6 +151,14 @@ nested: tools
 	scripts/build-clipboard-helper.sh target/dev-install
 	cargo plane run --profile dev-install -p tileception -- --nested
 
+# The browser client: the handoff protocol compiled to wasm, with its
+# JavaScript glue in public/pkg beside the page.
+WEB := crates/tileception-handoff-web
+web: tools
+	cd $(WEB) && cargo plane build --release --target wasm32-unknown-unknown
+	wasm-bindgen --target web --no-typescript --out-dir $(WEB)/public/pkg \
+		$(WEB)/target/wasm32-unknown-unknown/release/tileception_handoff_web.wasm
+
 # The promo video: headless demo sessions recorded scene by scene, then cut
 # together. The duck scene asks a real agent (PROMO_AGENT, codex-acp by
 # default), so that agent must be signed in on this machine.
@@ -168,8 +189,16 @@ release: tools
 	vommit release $(VOMMIT_ARGS) || exit $$?; \
 	after=$$(git describe --tags --abbrev=0 2>/dev/null); \
 	if [ "$$after" = "$$before" ]; then echo "No new tag, so no changelog entry."; exit 0; fi; \
+	scripts/relock.sh || \
+		echo "$$after is released, but crate lockfiles are stale: run make lockfiles to try again." >&2; \
 	scripts/changelog/entry.sh "$$after" || \
 		echo "$$after is released, but its changelog entry is not: run make changelog VERSION=$$after to try again." >&2
+
+# tileception-handoff-web is its own workspace but depends on
+# tileception-handoff, whose version is the workspace version. Its lockfile
+# records that version, so a release leaves it stale until it is relocked.
+lockfiles:
+	scripts/relock.sh
 
 changelog: tools
 	scripts/changelog/entry.sh $(VERSION)

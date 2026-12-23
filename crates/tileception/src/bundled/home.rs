@@ -358,6 +358,7 @@ impl HomePlugin {
                     .into_iter()
                     .map(|device| Item::Row(device_row(device, self.shown_readings(device))))
                     .collect(),
+                visible: None,
             }));
         }
         // All at once: what is on first, what does not answer last.
@@ -385,6 +386,7 @@ impl HomePlugin {
                 title: "All off".into(),
                 enabled: lit > 0,
                 action: Some(tool_action("all_off", json!({}))),
+                ..FooterAction::default()
             }],
         });
         block
@@ -423,7 +425,7 @@ impl HomePlugin {
             }
             _ => (Some("glyph:bulb".into()), Tint::Warm),
         };
-        Bar { chips: vec![BarChip { label: parts.join(" \u{b7} "), icon, tint, action: None }] }
+        Bar { chips: vec![BarChip { label: parts.join(" \u{b7} "), icon, tint, ..BarChip::default() }] }
     }
 
     /// The lock screen's reading: the indoor temperature, from the climate
@@ -536,9 +538,18 @@ impl HomePlugin {
                     continue;
                 }
                 let any_on = switchable.iter().any(|device| is_on(device));
+                let detail = if switchable.len() == 1 {
+                    match switchable[0].kind {
+                        Kind::Light => "1 light".to_string(),
+                        Kind::Plug => "1 plug".to_string(),
+                        _ => "1 device".to_string(),
+                    }
+                } else {
+                    format!("{} lights and plugs", switchable.len())
+                };
                 rows.push(json!({
                     "title": format!("{room}: {}", if any_on { "switch off" } else { "switch on" }),
-                    "detail": format!("{} lights and plugs", switchable.len()),
+                    "detail": detail,
                     "icon": "glyph:home",
                     "actions": [{ "title": if any_on { "Switch off" } else { "Switch on" }, "type": "tool", "name": "room",
                                   "arguments": { "room": room, "on": !any_on } }],
@@ -607,9 +618,7 @@ impl HomePlugin {
                 self.send(device.device_id, change)?;
                 Ok(String::new())
             }
-            HomeCommand::Select(_) | HomeCommand::Fold(_) | HomeCommand::View(_) | HomeCommand::Enable(_) => {
-                Err("Tileception handles this command itself".into())
-            }
+            HomeCommand::Enable(_) => Err("Tileception handles this command".into()),
         }
     }
 
@@ -654,7 +663,7 @@ impl HomePlugin {
             Reach::Unreachable { since, why } => format!(
                 "{} has been unreachable for {} ({why}). Make sure it's powered on and on this network (its \
                  address updates automatically from network broadcasts). A checksum or handshake error means \
-                 the stored local key is outdated \u{2014} run `tileception home import` to refresh keys.",
+                 the stored local key is outdated; run `tileception home import` to refresh keys.",
                 device.name,
                 ago(*since)
             ),
@@ -929,6 +938,7 @@ fn device_row(device: &Device, shown: Reports) -> Row {
         }),
         levels,
         trend: (device.kind == Kind::Sensor).then(|| trend(device, shown)).flatten(),
+        ..Row::default()
     }
 }
 
@@ -1004,6 +1014,7 @@ fn climate_card(device: &Device, devices: &[Device], shown: Reports) -> Card {
         detail: humidity.map(|humidity| format!("{humidity:.0}% humidity")),
         value: device.state.temperature.map(degrees).unwrap_or_else(|| "-".into()),
         icon: Some(icon.into()),
+        image: None,
         tint,
         lit,
         enabled: device.reach == Reach::Online,

@@ -79,9 +79,11 @@ impl Tileception {
                 } else {
                     self.settings_editor_apply();
                 }
-                // Stay open when something still needs the person: an error,
-                // a screen to finish, or displays waiting to be kept.
-                if !self.settings_unsaved() && self.settings.display_preview.is_none() {
+                // Wait for pending plugin responses before closing. Keep Settings open if the
+                // user still needs to address an error, finish a screen or confirm display changes.
+                if self.settings.plugin_page.applying_any() {
+                    self.settings.plugin_page.close_when_applied = true;
+                } else if !self.settings_unsaved() && self.settings.display_preview.is_none() {
                     self.close_settings();
                 }
             }

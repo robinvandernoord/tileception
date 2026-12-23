@@ -1472,8 +1472,20 @@ mod tests {
         let (inputs, incoming) = mpsc::channel();
         let (sender, events) = mpsc::channel();
         let watched = bus.connect();
-        let watcher_inputs = inputs.clone();
+        // Wait for the watcher's first update to confirm it has subscribed. On a busy machine, a
+        // late subscription can miss the NetworkManager failure signal (#172).
+        let (watcher_inputs, watched_inputs) = mpsc::channel();
         std::thread::spawn(move || watch(&watched, &watcher_inputs));
+        let listening = watched_inputs.recv_timeout(Duration::from_secs(10)).expect("the watcher listening");
+        inputs.send(listening).unwrap();
+        let forwarded = inputs.clone();
+        std::thread::spawn(move || {
+            for input in watched_inputs {
+                if forwarded.send(input).is_err() {
+                    break;
+                }
+            }
+        });
         let worker_bus = bus.connect();
         let worker = std::thread::spawn(move || run(&worker_bus, &incoming, &|event| sender.send(event).is_ok()));
         let first = until(&events, "the networks", |event| network(event, "Cafe").is_some());

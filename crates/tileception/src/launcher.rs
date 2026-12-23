@@ -5,7 +5,9 @@
 //! visited folders, from the bundled folders plugin), and `>` to run a
 //! command and see its output.
 
+mod paths;
 mod prompt;
+mod rows;
 
 use std::{
     collections::HashMap,
@@ -34,12 +36,13 @@ use smithay::wayland::selection::{
 
 use crate::{
     Tileception,
-    answers::{self, Answer, Look, Place},
+    answers::{self, Answer, PathQuery, Place},
     power::PowerAction,
+    read_slots::{ReadSlot, ReadSlots},
     render::OutputElement,
     shapes::Shape,
     theme::Colour,
-    ui::{Align, Icons, LocalTime, Painter, Style, ease_out, glyph},
+    ui::{Align, IconState, Icons, LocalTime, Painter, Style, ease_out, glyph},
 };
 
 /// Clipboard contents the compositor owns itself: launcher text, a
@@ -175,8 +178,9 @@ pub enum Paste {
     /// A field of a launcher prompt: the prompt step's serial and the
     /// field, so a late paste never lands anywhere else.
     Prompt(u64, usize),
-    /// The network card's password field.
-    Network,
+    /// The field of a bar chip's popover, such as the network's password,
+    /// by its serial, so a late paste never lands in another one.
+    Popover(u64),
     /// Text being typed onto an area screenshot.
     Shot,
     /// The time typed in the notification mode menu.
@@ -206,6 +210,8 @@ enum Entry {
     Answer(Answer),
     /// A file, folder or link Enter opens.
     Place(Place),
+    /// The folder of a typed path, as typed, is slow to read.
+    ReadingFolder(String),
     /// `>`: the command line to run.
     Run(String),
     /// "Ask the Wizard", with the question.
@@ -462,6 +468,8 @@ pub struct Launcher {
     selecting: bool,
     clipboard: Option<smithay::reexports::calloop::channel::Sender<(Paste, Clip)>>,
     finished: Option<smithay::reexports::calloop::channel::Sender<(u64, String, RunOutput)>>,
+    images: Option<smithay::reexports::calloop::channel::Sender<ImageRead>>,
+    image_slots: ReadSlots,
     epoch: u64,
     selected: usize,
     first: usize,
@@ -486,6 +494,8 @@ pub struct Launcher {
     plugin_pending: bool,
     plugin_rows: Vec<Entry>,
     plugin_actions: Option<(String, crate::plugins::Row)>,
+    /// The folder of a typed path and what is in it.
+    paths: paths::Paths,
     /// A plugin's prompt, shown instead of the results.
     prompt: Option<prompt::PromptView>,
     /// Counts prompt steps entered, to tell pastes for them apart.
@@ -495,12 +505,15 @@ pub struct Launcher {
     routes_changed: bool,
     /// A program asks what to share: the launcher lists only that.
     pick: Option<crate::share_pick::Pick>,
+    /// Plugin responses to queries without a prefix.
+    answers: rows::Answers,
+    /// Selection frequency and recency for ranked sources, by plugin and row ID.
+    row_usage: HashMap<String, Usage>,
 }
 
-impl Default for Launcher {
-    fn default() -> Self {
-        let usage: HashMap<String, StoredUsage> =
-            std::fs::read_to_string(usage_path()).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default();
+impl Launcher {
+    /// A closed launcher that offers the applications in `index`.
+    pub(crate) fn new(index: AppIndex) -> Self {
         Self {
             open: false,
             home: false,
@@ -512,6 +525,8 @@ impl Default for Launcher {
             selecting: false,
             clipboard: None,
             finished: None,
+            images: None,
+            image_slots: ReadSlots::new(MAX_IMAGE_READS),
             epoch: 0,
             selected: 0,
             first: 0,
@@ -520,7 +535,7 @@ impl Default for Launcher {
             copied_row: None,
             run: None,
             output_scroll: 0,
-            index: AppIndex::scan_default(),
+            index,
             lookup: IconLookup::new("hicolor", &IconLookup::default_dirs()),
             icons: Icons::default(),
             compose: crate::ui::compose_state(),
@@ -529,16 +544,14 @@ impl Default for Launcher {
             plugin_pending: false,
             plugin_rows: Vec::new(),
             plugin_actions: None,
+            paths: Default::default(),
             prompt: None,
             prompt_serial: 0,
             routes_changed: false,
             pick: None,
-            usage: usage
-                .into_iter()
-                .map(|(app_id, value)| {
-                    (app_id, Usage { count: value.count, last_used: UNIX_EPOCH + Duration::from_secs(value.last_used) })
-                })
-                .collect(),
+            usage: rows::load_usage(&usage_path()),
+            answers: rows::Answers::default(),
+            row_usage: rows::load_usage(&rows::row_usage_path()),
         }
     }
 }
@@ -549,11 +562,7 @@ impl Launcher {
         &self.index
     }
 
-    pub fn app_icon(
-        &self,
-        app_id: &str,
-        size: u32,
-    ) -> Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer> {
+    pub fn app_icon(&self, app_id: &str, size: u32) -> IconState {
         let desktop_id = if app_id.ends_with(".desktop") { app_id.to_owned() } else { format!("{app_id}.desktop") };
         let icon = self.index.get(&desktop_id).and_then(|app| app.icon.as_deref()).unwrap_or(app_id);
         self.icon(icon, size)
@@ -569,9 +578,11 @@ impl Launcher {
         self.index.by_program(program).map(|app| (app.name.clone(), app.id.clone()))
     }
 
-    fn icon(&self, name: &str, size: u32) -> Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer> {
-        let path = self.lookup.find(name, self.icons.pixels(size), 1)?;
-        self.icons.image(&path, size)
+    fn icon(&self, name: &str, size: u32) -> IconState {
+        match self.lookup.find(name, self.icons.pixels(size), 1) {
+            Some(path) => self.icons.image(&path, size),
+            None => IconState::Missing,
+        }
     }
 
     /// The command output to show: that of the command typed now.
@@ -592,18 +603,48 @@ impl Tileception {
     }
 
     /// Puts a PNG file on the clipboard, owned by the compositor, so copying a
-    /// screenshot needs no helper window.
-    pub fn copy_image(&mut self, path: &std::path::Path) -> Result<(), String> {
-        use std::io::Read;
-        let mut png = Vec::new();
-        std::fs::File::open(path)
-            .and_then(|file| file.take(MAX_IMAGE + 1).read_to_end(&mut png))
-            .map_err(|err| format!("{}: {err}", path.display()))?;
-        if png.len() as u64 > MAX_IMAGE || !png.starts_with(b"\x89PNG") {
-            return Err(format!("{} is not a PNG of at most 64 MB", path.display()));
+    /// screenshot needs no helper window. Another thread reads the file, and
+    /// `tileception msg` is answered once it is on the clipboard. Something
+    /// copied after this but there before it stays.
+    pub fn copy_image(&mut self, path: std::path::PathBuf) -> Result<(), String> {
+        let sender = self.launcher.images.clone().ok_or("the clipboard is not ready")?;
+        let slot = self.launcher.image_slots.take()?;
+        let copy = self.clipboard.copies.begin();
+        // A key binding or a launcher row has nobody waiting for an answer.
+        let request = self.ipc.is_serving().then(|| self.ipc.next_request());
+        std::thread::Builder::new()
+            .name("copy image".into())
+            .spawn(move || {
+                let png = read_png(&path);
+                let _ = sender.send(ImageRead { request, copy, png, slot });
+            })
+            .map_err(|error| format!("could not start reading: {error}"))?;
+        if let Some(request) = request {
+            self.defer_reply_for(request, IMAGE_WAIT, "reading the image took too long");
         }
-        self.copy_png(png.into());
         Ok(())
+    }
+
+    /// The file [`Tileception::copy_image`] asked for has been read.
+    fn image_read(&mut self, ImageRead { request, copy, png, slot }: ImageRead) {
+        // A command that gave up was told the image is not on the clipboard.
+        if request.is_some_and(|request| !self.reply_awaited(request)) {
+            return;
+        }
+        let reply = png.and_then(|png| {
+            if self.clipboard.copies.superseded(copy) {
+                return Err("the image was not copied: something else was copied while it was read".into());
+            }
+            self.offer_clipboard_as(copy, vec!["image/png".to_string()], Clip::Png(png));
+            Ok(String::new())
+        });
+        // Free before the answer, so whoever waited for it can go on.
+        drop(slot);
+        match (request, reply) {
+            (Some(request), reply) => self.reply_later(request, reply),
+            (None, Err(error)) => tracing::warn!("{error}"),
+            (None, Ok(_)) => {}
+        }
     }
 
     /// Puts PNG data on the clipboard, owned by the compositor, for Wayland and X11.
@@ -683,10 +724,21 @@ impl Tileception {
                 }
             })
             .expect("command output event source");
+        let (sender, receiver) = channel::channel::<ImageRead>();
+        self.launcher.images = Some(sender);
+        self.loop_handle
+            .insert_source(receiver, |event, _, state| {
+                if let channel::Event::Msg(read) = event {
+                    state.image_read(read);
+                }
+            })
+            .expect("copied image event source");
+        self.init_launcher_paths();
     }
 
     /// Plugins came, went or changed their prefixes.
     pub(crate) fn launcher_routes_changed(&mut self) {
+        self.answers_forgiven();
         // An open prompt stays: refreshing would close it, and a setup prompt
         // opens just as the plugins it belongs to are being discovered.
         // Leaving it searches again.
@@ -701,11 +753,24 @@ impl Tileception {
     pub(crate) fn launcher_plugin_event(&mut self, event: crate::plugins::Event) {
         use crate::plugins::Event;
         match event {
+            Event::Answers { generation, plugin, result } => self.plugin_answered(generation, plugin, result),
             Event::Rows { generation, plugin, result } => {
                 if !self.launcher.open || self.launcher.plugin_query.as_ref() != Some(&(generation, plugin.clone())) {
                     return;
                 }
                 self.launcher.plugin_pending = false;
+                let result = result.map(|rows| {
+                    if !self.ranked_source(&plugin) {
+                        return rows;
+                    }
+                    let text = self.launcher.input.text.trim_start();
+                    let query = self
+                        .plugins
+                        .as_ref()
+                        .and_then(|plugins| plugins.matches(text))
+                        .map_or("", |(_, prefix)| text[prefix.len()..].trim());
+                    rows::ranked(rows, query, &plugin, &self.launcher.row_usage)
+                });
                 self.launcher.plugin_rows = match result {
                     Ok(rows) if rows.is_empty() => vec![Entry::PluginStatus("No plugin results".into())],
                     Ok(rows) => rows.into_iter().map(|row| Entry::Plugin { plugin: plugin.clone(), row }).collect(),
@@ -783,6 +848,12 @@ impl Tileception {
                 self.schedule_render();
                 return;
             }
+            (Paste::Popover(serial), Clip::Text(mut text)) => {
+                self.popover_insert_paste(serial, &text);
+                zeroize::Zeroize::zeroize(&mut text);
+                self.schedule_render();
+                return;
+            }
             (Paste::Greeter(name), Clip::Text(mut text)) => {
                 self.greeter_insert_paste(name, &text);
                 zeroize::Zeroize::zeroize(&mut text);
@@ -802,7 +873,6 @@ impl Tileception {
             (Paste::Doctor, Clip::Png(png)) if self.doctor.open => self.doctor_attach(png),
             (Paste::Duck, Clip::Text(text)) if self.duck.typing() => self.duck_insert_paste(&text),
             (Paste::Shot, Clip::Text(text)) if self.shot_typing() => self.shot_insert_paste(&text),
-            (Paste::Network, Clip::Text(text)) if self.network_typing() => self.network_insert_paste(&text),
             (Paste::NotificationMode, Clip::Text(text)) if self.mode_field_typing() => {
                 self.mode_field_insert_paste(&text)
             }
@@ -952,7 +1022,10 @@ impl Tileception {
         self.launcher.prompt = None;
         self.launcher.plugin_query = None;
         self.launcher.plugin_pending = false;
+        self.launcher.paths.clear();
         self.launcher.open = false;
+        // Clear earlier answers when the launcher closes and stop requesting new ones.
+        self.ask_for_answers();
         self.launcher.home = false;
         self.launcher.selecting = false;
         self.force_keyboard_focus_sync();
@@ -986,6 +1059,8 @@ impl Tileception {
                 self.launcher.plugin_rows.push(Entry::PluginStatus("Searching plugin".into()));
             }
         }
+        self.ask_for_answers();
+        self.request_paths();
         self.launcher.entries = self.launcher_entries();
         self.launcher.selected = 0;
         self.launcher.first = 0;
@@ -1005,6 +1080,8 @@ impl Tileception {
         (!route.info.name.is_empty()).then(|| route.info.name.to_uppercase())
     }
 
+    /// The rows for what is typed, from what is known already: this runs on
+    /// the main thread, so it never reads folders.
     fn launcher_entries(&self) -> Vec<Entry> {
         let text = self.launcher.input.text.trim();
         let launcher = &self.launcher;
@@ -1049,7 +1126,7 @@ impl Tileception {
                 .installer
                 .busy
                 .as_ref()
-                .map(|busy| Entry::Manage(Manage::Note(format!("{busy}\u{2026}"), FINISH_NOTIFICATION.into())));
+                .map(|busy| Entry::Manage(Manage::Note(format!("{busy}..."), FINISH_NOTIFICATION.into())));
             let manage = std::iter::once(Manage::Add)
                 .chain(installed.keys().map(|plugin_id| Manage::Configure(plugin_id.clone())))
                 .chain((!installed.is_empty()).then_some(Manage::Update(None)));
@@ -1095,14 +1172,15 @@ impl Tileception {
         if let Some(line) = answers::command(text) {
             return if line.is_empty() { Vec::new() } else { vec![Entry::Run(line.to_string())] };
         }
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let found = answers::answers(text, unix_now());
         if text.starts_with(':') {
             return found.into_iter().map(Entry::Answer).collect();
         }
-        let places = answers::places(text, &home);
-        if !places.is_empty() || text.starts_with(['/', '~']) {
-            return places.into_iter().map(Entry::Place).collect();
+        match answers::path_query(text, &paths::home()) {
+            Some(PathQuery::Link(place)) => return vec![Entry::Place(place)],
+            Some(PathQuery::Dir(query)) => return launcher.paths.rows(&query),
+            None if text.starts_with('~') => return Vec::new(),
+            None => {}
         }
 
         // Apps, windows, actions and commands, best matches first, with apps
@@ -1163,15 +1241,10 @@ impl Tileception {
         // A stable sort keeps each kind's own order among equals.
         ranked.sort_by_key(|(quality, kind, _)| (*quality, *kind));
 
-        // A sentence such as "set a timer for 10 minutes" is the timers
-        // plugin's to carry out; plugins themselves only get their prefix.
-        let timer = self
-            .plugins
-            .as_ref()
-            .filter(|plugins| plugins.running(TIMERS))
-            .and_then(|_| crate::bundled::timers::understood(text, unix_now()))
-            .map(|row| Entry::Plugin { plugin: TIMERS.into(), row });
-        let mut entries: Vec<Entry> = timer.into_iter().chain(found.into_iter().map(Entry::Answer)).collect();
+        // Insert plugin answers above launcher results, such as a Timers row for "set a timer for
+        // 10 minutes".
+        let answered = launcher.answers.rows.iter().cloned();
+        let mut entries: Vec<Entry> = answered.chain(found.into_iter().map(Entry::Answer)).collect();
         let room = MAX_ROWS.saturating_sub(entries.len()).max(2);
         entries.extend(ranked.into_iter().take(room).map(|(_, _, entry)| entry));
         // Sums and conversions are answers, not questions for the doctor.
@@ -1302,7 +1375,7 @@ impl Tileception {
             | Paste::Feedback(..)
             | Paste::Duck
             | Paste::Prompt(..)
-            | Paste::Network
+            | Paste::Popover(_)
             | Paste::NotificationMode
             | Paste::Greeter(_)
             | Paste::Shot => false,
@@ -1516,7 +1589,9 @@ impl Tileception {
             }
             Entry::Detail { app, row } => self.launch_detail(&app, row),
             Entry::Plugin { plugin, row } => {
-                if self.launcher.plugin_pending {
+                if self.launcher.plugin_pending
+                    || self.stale_answer(&Entry::Plugin { plugin: plugin.clone(), row: row.clone() })
+                {
                     return;
                 }
                 let kind = if mods.ctrl
@@ -1534,6 +1609,7 @@ impl Tileception {
                 } else {
                     return;
                 };
+                self.count_row_use(&plugin, &row);
                 if let crate::plugins::ActionKind::Prompt { prompt } = kind {
                     // In a result's actions, the row stands for one action.
                     let origin = self.launcher.plugin_actions.as_ref().map_or(row, |(_, listed)| listed.clone());
@@ -1542,7 +1618,7 @@ impl Tileception {
                     self.launcher_action(Some(plugin), kind);
                 }
             }
-            Entry::PluginStatus(_) => {}
+            Entry::PluginStatus(_) | Entry::ReadingFolder(_) => {}
             Entry::Manage(manage) => self.run_manage(manage),
             Entry::Update(row) => {
                 self.close_launcher();
@@ -1607,7 +1683,7 @@ impl Tileception {
     /// Why there is nothing to configure, update or remove.
     fn nothing_installed(&self) -> Entry {
         let (title, detail) = match &self.installer.busy {
-            Some(busy) => (format!("{busy}\u{2026}"), FINISH_NOTIFICATION.into()),
+            Some(busy) => (format!("{busy}..."), FINISH_NOTIFICATION.into()),
             None => ("No plugins installed from GitHub".into(), "Type plugins add owner/repo to install one".into()),
         };
         Entry::Manage(Manage::Note(title, detail))
@@ -1690,11 +1766,11 @@ impl Tileception {
                 Err(error) => (glyph::ALERT, "Not a GitHub repository".into(), error),
                 Ok(_) if installer.busy.is_some() => (
                     glyph::CLOCK,
-                    format!("{}\u{2026}", installer.busy.as_deref().unwrap_or_default()),
+                    format!("{}...", installer.busy.as_deref().unwrap_or_default()),
                     FINISH_NOTIFICATION.into(),
                 ),
                 Ok(source) if installer.looking.as_ref() == Some(&source) => {
-                    (glyph::GLOBE, format!("Reading {source}\u{2026}"), "Getting plugin details from GitHub".into())
+                    (glyph::GLOBE, format!("Reading {source}..."), "Getting plugin details from GitHub".into())
                 }
                 Ok(source) => match &installer.looked {
                     Some((looked, Ok(lookup))) if *looked == source => {
@@ -1906,7 +1982,15 @@ impl Tileception {
             UpdateRow::Restart => {
                 (glyph::RESTART, "Restart to finish updates".into(), "Opens the power menu to confirm".into())
             }
-            UpdateRow::Check => (glyph::RESTART, "Check for updates now".into(), format!("Last {}", updates.checked())),
+            UpdateRow::Check => (
+                glyph::RESTART,
+                "Check for updates now".into(),
+                if updates.snapshot.checked.is_some() {
+                    format!("Last {}", updates.checked())
+                } else {
+                    "Not checked yet".into()
+                },
+            ),
         }
     }
 
@@ -2034,32 +2118,11 @@ impl Tileception {
             self.launcher.quiet_until = Some(Instant::now() + HOME_QUIET);
         }
         self.close_launcher();
-        self.spawn("sh", &["-c".into(), command]);
+        self.spawn_app(Some(app_id), "sh", &["-c".into(), command]);
         let entry = self.launcher.usage.entry(app_id.to_string()).or_insert(Usage { count: 0, last_used: UNIX_EPOCH });
         entry.count = entry.count.saturating_add(1);
         entry.last_used = SystemTime::now();
-        let stored: HashMap<_, _> = self
-            .launcher
-            .usage
-            .iter()
-            .map(|(app_id, usage)| {
-                (
-                    app_id.clone(),
-                    StoredUsage {
-                        count: usage.count,
-                        last_used: usage.last_used.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
-                    },
-                )
-            })
-            .collect();
-        if let Ok(data) = toml::to_string(&stored) {
-            let path = usage_path();
-            if let Some(parent) = path.parent()
-                && let Err(error) = std::fs::create_dir_all(parent).and_then(|_| std::fs::write(&path, data))
-            {
-                tracing::warn!("could not save launcher usage: {error}");
-            }
-        }
+        rows::save_usage(&self.launcher.usage, &usage_path(), "launcher usage");
     }
 
     /// Brings a window into view: restored when minimized, else focused,
@@ -2571,7 +2634,7 @@ impl Tileception {
 
         if let Some(area) = layout.prompt {
             painter.clipped(area, |painter| self.draw_prompt(painter, area));
-        } else if entries.is_empty() {
+        } else if entries.is_empty() && !self.launcher.paths.pending() {
             let area = Rect::new(
                 layout.panel.x,
                 layout.caption.bottom(),
@@ -2583,7 +2646,7 @@ impl Tileception {
             } else if trimmed.starts_with(':') && trimmed.len() == 1 {
                 (glyph::SEARCH, "Type a name, such as :thumbs or :arrow".to_string())
             } else {
-                (glyph::SEARCH, format!("Nothing matches \u{201c}{}\u{201d}", input.text.trim()))
+                (glyph::SEARCH, format!("Nothing matches \"{}\"", input.text.trim()))
             };
             painter.glyph(icon, Rect::new(area.x + 12.0, area.y, 36.0, area.h), 24, theme.muted.alpha(0.7));
             painter.text(
@@ -2782,46 +2845,19 @@ impl Tileception {
             Entry::Command(index) => {
                 let command = &COMMANDS[*index];
                 glyph_box(painter, command.glyph, theme.accent);
-                right = self.shortcut(command.does);
-                let detail = match command.does {
-                    Does::Line("terminal") => format!("Opens {}", self.terminal),
-                    Does::Line("do-not-disturb") => {
-                        let enabled = self.do_not_disturb();
-                        format!("Tileception \u{b7} now {}", if enabled { "on" } else { "off" })
-                    }
-                    Does::Power(_) => "Tileception \u{b7} opens the power menu to confirm".into(),
-                    Does::Line("feedback") => "Preview and confirm a new GitHub issue".into(),
-                    _ => "Tileception".into(),
-                };
-                (command.name.to_string(), Some(detail))
+                let row = self.command_row(command);
+                right = row.shortcut;
+                (row.title, Some(row.detail))
             }
             Entry::Answer(answer) => {
-                match answer.look {
-                    Look::Sum => glyph_box(painter, glyph::CALCULATOR, theme.accent),
-                    Look::Clock => glyph_box(painter, glyph::CLOCK, theme.accent),
-                    Look::Calendar => glyph_box(painter, glyph::CALENDAR, theme.accent),
-                    Look::Colour([red, green, blue]) => {
-                        let colour =
-                            Colour([f32::from(red) / 255.0, f32::from(green) / 255.0, f32::from(blue) / 255.0, 1.0]);
-                        painter.shape(
-                            icon,
-                            Shape { border_width: 1.0, border: theme.border, ..Shape::filled(colour, theme.radius) },
-                        );
-                    }
-                    Look::Character => {
-                        painter.fill(icon, theme.surface_raised, theme.radius);
-                        painter.text(
-                            &answer.title,
-                            icon,
-                            Style::new(theme.font_size * 1.3, theme.text).align(Align::Centre),
-                        );
-                    }
+                let row = rows::answer_row(answer);
+                self.draw_row_icon(painter, icon, &row, None, false);
+                copied = self.row_copied(&row);
+                if row.large {
+                    title_style = Style::new(theme.font_size * 1.15, theme.text).bold();
                 }
-                copied = self.launcher.just_copied(&answer.copy);
-                title_style = Style::new(theme.font_size * 1.15, theme.text).bold();
-                let title = if answer.look == Look::Character { answer.detail.clone() } else { answer.title.clone() };
-                let detail = if answer.look == Look::Character { None } else { Some(answer.detail.clone()) };
-                (title, detail)
+                right = row.shortcut;
+                (row.title, Some(row.detail))
             }
             Entry::Place(place) => {
                 let glyph = if place.link {
@@ -2834,39 +2870,31 @@ impl Tileception {
                 glyph_box(painter, glyph, theme.accent);
                 (place.title.clone(), Some(place.detail.clone()))
             }
+            Entry::ReadingFolder(dir) => {
+                glyph_box(painter, glyph::FOLDER, theme.muted);
+                ("Reading folder\u{2026}".into(), Some(dir.clone()))
+            }
             Entry::Run(line) => {
                 glyph_box(painter, glyph::TERMINAL, theme.accent);
                 (format!("Run {line}"), Some("Shows output here; Ctrl+Enter to run in a terminal".into()))
             }
-            Entry::Plugin { row, .. } => {
+            Entry::Plugin { plugin, row } => {
                 let fallback = self
-                    .launcher
-                    .plugin_query
+                    .plugins
                     .as_ref()
-                    .and_then(|(_, plugin_id)| {
-                        self.plugins.as_ref()?.routes.iter().find(|route| &route.plugin_id == plugin_id)
-                    })
+                    .and_then(|plugins| plugins.routes.iter().find(|route| &route.plugin_id == plugin))
                     .and_then(|route| route.info.icon.as_deref());
-                // A result's actions show what each one does; results show
-                // their own icon, else the plugin's.
-                let action = row.actions.first().filter(|_| self.launcher.plugin_actions.is_some());
-                let named = row.icon.as_deref().or(fallback);
-                if let Some(action) = action {
-                    glyph_box(painter, plugin_action_glyph(&action.kind), theme.accent);
-                } else if let Some(glyph) = named.and_then(glyph::named) {
-                    glyph_box(painter, glyph, theme.accent);
-                } else if let Some(buffer) = named.and_then(|name| self.launcher.icon(name, 32)) {
-                    painter.image(&buffer, (icon.x, icon.y));
-                } else {
-                    glyph_box(painter, glyph::PLUG, theme.accent);
+                self.draw_row_icon(painter, icon, row, fallback, self.launcher.plugin_actions.is_some());
+                copied = self.row_copied(row);
+                if row.large {
+                    title_style = Style::new(theme.font_size * 1.15, theme.text).bold();
                 }
-                copied = row.actions.iter().any(|action| matches!(&action.kind, crate::plugins::ActionKind::Copy { text, .. } if self.launcher.just_copied(text)))
-                    || self.launcher.copied_row.as_ref().is_some_and(|(copied, when)| copied == row && when.elapsed() < COPIED_FOR);
+                right = row.shortcut.clone();
                 (row.title.clone(), Some(row.detail.clone()))
             }
             Entry::PluginStatus(message) => {
                 glyph_box(painter, glyph::PLUG, theme.muted);
-                (message.clone(), Some("Launcher plugins; type plugins to see discovery diagnostics".into()))
+                (message.clone(), Some("Launcher plugins; type plugins to see status".into()))
             }
             Entry::Ask(question) => {
                 glyph_box(painter, glyph::CHAT, theme.accent);
@@ -2936,13 +2964,87 @@ impl Tileception {
         }
     }
 
+    /// Draws a swatch, character tile or action icon in the action picker. Otherwise, uses the row
+    /// icon, source icon or plug icon in that order.
+    fn draw_row_icon(
+        &self,
+        painter: &mut Painter,
+        icon: Rect,
+        row: &crate::plugins::Row,
+        fallback: Option<&str>,
+        listing_actions: bool,
+    ) {
+        let theme = &self.theme;
+        let glyph_box = |painter: &mut Painter, glyph: &'static str| {
+            painter.fill(icon, theme.surface_raised, theme.radius);
+            painter.glyph(glyph, icon, 18, theme.accent);
+        };
+        if let Some([red, green, blue]) = row.swatch.as_deref().and_then(rows::swatch) {
+            let colour = Colour([f32::from(red) / 255.0, f32::from(green) / 255.0, f32::from(blue) / 255.0, 1.0]);
+            painter
+                .shape(icon, Shape { border_width: 1.0, border: theme.border, ..Shape::filled(colour, theme.radius) });
+            return;
+        }
+        if let Some(character) = row.character.as_deref().map(rows::tile).filter(|tile| !tile.is_empty()) {
+            painter.fill(icon, theme.surface_raised, theme.radius);
+            painter.text(&character, icon, Style::new(theme.font_size * 1.3, theme.text).align(Align::Centre));
+            return;
+        }
+        let named = row.icon.as_deref().or(fallback);
+        if let Some(action) = row.actions.first().filter(|_| listing_actions) {
+            glyph_box(painter, plugin_action_glyph(&action.kind));
+        } else if let Some(glyph) = named.and_then(glyph::named) {
+            glyph_box(painter, glyph);
+        } else {
+            match named.map_or(IconState::Missing, |name| self.launcher.icon(name, 32)) {
+                IconState::Ready(buffer) => painter.image(&buffer, (icon.x, icon.y)),
+                IconState::Loading => {}
+                IconState::Missing => glyph_box(painter, glyph::PLUG),
+            }
+        }
+    }
+
+    /// Checks whether Enter copied from the row directly or a prompt opened from the row completed
+    /// the copy.
+    fn row_copied(&self, row: &crate::plugins::Row) -> bool {
+        row.actions.iter().any(|action| {
+            matches!(&action.kind, crate::plugins::ActionKind::Copy { text, .. } if self.launcher.just_copied(text))
+        }) || self
+            .launcher
+            .copied_row
+            .as_ref()
+            .is_some_and(|(copied, when)| copied == row && when.elapsed() < COPIED_FOR)
+    }
+
+    /// Builds a command row from its name, description and bound shortcut.
+    fn command_row(&self, command: &Builtin) -> crate::plugins::Row {
+        let detail = match command.does {
+            Does::Line("terminal") => format!("Open {}", self.terminal),
+            Does::Line("do-not-disturb") => {
+                let enabled = self.do_not_disturb();
+                format!("Tileception \u{b7} currently {}", if enabled { "on" } else { "off" })
+            }
+            Does::Power(_) => "Tileception \u{b7} confirm in the power menu".into(),
+            Does::Line("feedback") => "Preview and confirm a new GitHub issue".into(),
+            _ => "Tileception".into(),
+        };
+        crate::plugins::Row {
+            title: command.name.to_string(),
+            detail,
+            shortcut: self.shortcut(command.does),
+            ..crate::plugins::Row::default()
+        }
+    }
+
     /// An app's icon, or its initial on the accent when it has none.
     fn draw_app_icon(&self, painter: &mut Painter, bounds: Rect, app_id: &str, icon: Option<&str>, name: &str) {
         let theme = &self.theme;
-        let image = icon.and_then(|icon| self.launcher.icon(icon, 32)).or_else(|| self.launcher.app_icon(app_id, 32));
-        if let Some(image) = image {
-            painter.image(&image, (bounds.x, bounds.y));
-        } else {
+        let image = icon
+            .map_or(IconState::Missing, |icon| self.launcher.icon(icon, 32))
+            .or_else(|| self.launcher.app_icon(app_id, 32));
+        if let IconState::Ready(image) = &image {
+            painter.image(image, (bounds.x, bounds.y));
+        } else if image.is_missing() {
             painter.shape(
                 bounds,
                 Shape { radius: theme.radius, fill: (theme.accent, theme.accent_end), ..Default::default() },
@@ -2992,11 +3094,7 @@ impl Tileception {
             painter.text(line, line_rect, line_style);
         }
         let status = if lines.len() > room {
-            format!(
-                "{status} \u{b7} lines {}\u{2013}{end} of {} \u{b7} \u{2191}\u{2193} scroll",
-                start + 1,
-                lines.len()
-            )
+            format!("{status} \u{b7} lines {}-{end} of {} \u{b7} \u{2191}\u{2193} scroll", start + 1, lines.len())
         } else {
             status
         };
@@ -3025,9 +3123,10 @@ impl Tileception {
             painter.fill(tile, theme.surface_raised, theme.radius);
         }
         let icon = Rect::new(tile.x + (tile.w - 48.0) / 2.0, tile.y + 12.0, 48.0, 48.0);
-        if let Some(image) = self.launcher.app_icon(&app.id, 48) {
-            painter.image(&image, (icon.x, icon.y));
-        } else {
+        let image = self.launcher.app_icon(&app.id, 48);
+        if let IconState::Ready(image) = &image {
+            painter.image(image, (icon.x, icon.y));
+        } else if image.is_missing() {
             painter.shape(
                 icon,
                 Shape { radius: theme.radius * 1.5, fill: (theme.accent, theme.accent_end), ..Default::default() },
@@ -3301,6 +3400,37 @@ fn subtitle(app: &tileception_apps::App) -> Option<&str> {
 
 /// The largest image `copy-image` takes.
 const MAX_IMAGE: u64 = 64 * 1024 * 1024;
+/// How long `copy-image` waits for the file to be read.
+const IMAGE_WAIT: Duration = Duration::from_secs(30);
+
+/// The most images `copy-image` has under way at a time: being read, stalled
+/// ones included, or read and waiting for the event loop.
+const MAX_IMAGE_READS: usize = 4;
+
+/// An image read for `copy-image`.
+struct ImageRead {
+    /// The command to answer, if one waits.
+    request: Option<u64>,
+    /// Its place among the copies.
+    copy: u64,
+    png: Result<std::sync::Arc<[u8]>, String>,
+    /// Kept until the image is taken off the queue, which holds it in memory.
+    slot: ReadSlot,
+}
+
+/// A PNG file of at most [`MAX_IMAGE`], as it is.
+fn read_png(path: &std::path::Path) -> Result<std::sync::Arc<[u8]>, String> {
+    use std::io::Read;
+    let mut png = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_IMAGE + 1).read_to_end(&mut png))
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    if png.len() as u64 > MAX_IMAGE || !png.starts_with(b"\x89PNG") {
+        return Err(format!("{} is not a PNG of at most 64 MB", path.display()));
+    }
+    Ok(png.into())
+}
+
 /// Fifteen cells of the dashboard's grid, so the items around the welcome
 /// screen's panel line up with its sides.
 pub(crate) const PANEL_W: f64 = 648.0;
@@ -3310,7 +3440,6 @@ const CAPTION_H: f64 = 32.0;
 const ROW_H: f64 = 54.0;
 const FOOTER_H: f64 = 44.0;
 /// The bundled plugin that plain sentences about timers go to.
-const TIMERS: &str = "timers";
 /// Between the cards under the launcher.
 const CARD_GAP: f64 = 8.0;
 /// Rows of results at most, besides "Ask the Wizard".
@@ -3425,7 +3554,7 @@ fn plugin_action_glyph(kind: &crate::plugins::ActionKind) -> &'static str {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
-    use super::{Clip, RunStatus, capture, clean_output, combo_label, completion, quality, question_in};
+    use super::{Clip, RunStatus, capture, clean_output, combo_label, completion, quality, question_in, read_png};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -3503,5 +3632,19 @@ mod tests {
     #[test]
     fn output_is_plain_text() {
         assert_eq!(clean_output("\u{1b}[1;31mred\u{1b}[0m\r\n\tx"), "red\n    x");
+    }
+
+    #[test]
+    fn reads_only_png_files() {
+        let path = std::env::temp_dir().join(format!("tileception-read-png-{}", std::process::id()));
+        assert!(read_png(&path).unwrap_err().contains("No such file"));
+        std::fs::write(&path, b"GIF89a").unwrap();
+        assert!(read_png(&path).unwrap_err().ends_with("is not a PNG of at most 64 MB"));
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        assert_eq!(&read_png(&path).unwrap()[..], b"\x89PNG\r\n\x1a\nrest");
+        // One byte too many, without writing them.
+        std::fs::File::options().write(true).open(&path).unwrap().set_len(super::MAX_IMAGE + 1).unwrap();
+        assert!(read_png(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 }

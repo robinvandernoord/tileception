@@ -193,6 +193,12 @@ follow_fingers = true
 [pointer]
 # Shake the mouse to make the pointer grow.
 shake_to_find = false
+# Limit pointer growth while shaking to a multiple of its normal size. Set 0 for no limit.
+# The pointer bursts if it outgrows the screen.
+shake_max_size = 0
+# Limit pointer growth while moving the mouse in circles to a multiple of its normal size.
+# Set a value above 1 to enable growth.
+circle_max_size = 1
 
 [greeter]
 # Show your accent colours and wallpaper on the Tileception login screen
@@ -202,6 +208,13 @@ share = true
 [duck]
 # How big the rubber duck is: 1 is normal, 2 twice as big (0.5 to 4).
 size = 1
+
+[computer]
+# Agents (the Wizard's, or any using `tileception computer-mcp`) get their own
+# pointer and keyboard alongside yours. Programs only use them if started
+# after they exist: true creates them at login, false (the default) when an
+# agent first acts. Agents still ask before using your screen.
+seat = false
 
 [capture]
 # Area screenshots (Shift+Print). Enter and Copy give a PNG at full size; the
@@ -219,7 +232,8 @@ brightness_step = 5
 # How far volume may be boosted past 100% (up to 200). Boosted volume shows
 # in the warning colour; loud boosts can distort.
 max_volume = 150
-# A small card at the bottom of the screen when a level or playback changes.
+# Show cards at the bottom of the screen when levels or playback change or a plugin sends a
+# message.
 osd = true
 osd_timeout_ms = 1500
 
@@ -386,6 +400,13 @@ tray_max_icons = 3
 # position = [1280, 0]          # right of a 1920-wide panel at scale 1.5
 # Without positions, screens form a row in connector-name order.
 #
+# To apply settings to a specific monitor regardless of port, use its identity
+# from `tileception msg outputs` (make code, model, serial). This overrides
+# connector settings for that monitor only.
+#
+# [outputs."DEL DELL U2720Q 8XYZ123"]
+# scale = 2
+#
 # A wide screen can be split into side-by-side areas, each with its own
 # windows, camera and Overview, as if they were screens of their own
 # (DP-2.1, DP-2.2 from the left in `tileception msg outputs`). Clicking into
@@ -431,7 +452,7 @@ tray_max_icons = 3
 # another machine. Locking pauses sharing until you resume it on the card.
 # Pick several random words for the passphrase: guesses are slowed down, but
 # a short phrase can still be guessed. Nothing listens until this is enabled
-# with a passphrase. `tileception msg handoff` shows what is connected.
+# with a passphrase. Settings > Sharing shows what is connected.
 # Defaults: enabled = false, no passphrase, the host name, port 24850,
 # discovery = true and peers = []. The following is an opt-in example.
 #
@@ -439,9 +460,10 @@ tray_max_icons = 3
 # enabled = true
 # passphrase = "several random words go here"
 # name = "laptop"               # what others see; the host name by default
-# port = 24850                  # TCP, on every machine
+# port = 24850                  # TCP for machines, UDP for browsers
 # discovery = true              # find machines with mDNS
 # peers = ["192.168.1.20"]      # or fixed addresses (host or host:port)
+# web = true                    # browsers (web.tileception.space) may pair
 
 # Extra arguments for programs started from the launcher and the welcome
 # screen, by desktop file name (without .desktop; Snap and Flatpak entries
@@ -575,7 +597,10 @@ repeat_rate = 30
 "Super+G" = "group"
 "Super+Caps_Lock" = "game-mode"
 "Super+Shift+E" = "quit"
-"Super+Escape" = ["reload", "spawn notify-send 'Tileception' 'Configuration reloaded'"]
+"Super+Escape" = [
+  "reload",
+  "spawn notify-send 'Tileception' 'Configuration reloaded'",
+]
 
 "Super+O" = "overview"
 "Super+equal" = "step-in"

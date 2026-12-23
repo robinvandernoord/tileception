@@ -35,6 +35,7 @@ use wayland_client::{
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+        wl_touch,
     },
 };
 use wayland_protocols::{
@@ -203,11 +204,7 @@ impl Client {
             return false;
         }
         let dirty = self.dirty.replace(false);
-        if dirty
-            || self.last_draw.get().is_none_or(|(time, previous_scale)| {
-                previous_scale != scale || time.elapsed() >= Duration::from_secs(1)
-            })
-        {
+        if dirty || self.last_draw.get().is_none_or(|(_, previous_scale)| previous_scale != scale) {
             self.last_draw.set(Some((Instant::now(), scale)));
             self.last_size.set(Some(size));
             return true;
@@ -337,6 +334,8 @@ struct App {
     cursor: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     cursor_shape: wp_cursor_shape_device_v1::Shape,
     pointer_serial: Option<u32>,
+    /// ID of the touch contact tracked for pointer events from press to release.
+    finger: Option<i32>,
     keyboard: Option<xkb::State>,
     serial: u32,
     size: (i32, i32),
@@ -402,6 +401,7 @@ fn run(
         cursor: None,
         cursor_shape: wp_cursor_shape_device_v1::Shape::Default,
         pointer_serial: None,
+        finger: None,
         keyboard: None,
         serial: 0,
         size: (size.0 as i32, size.1 as i32),
@@ -617,6 +617,11 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
             if capabilities.contains(wl_seat::Capability::Keyboard) {
                 seat.get_keyboard(queue_handle, ());
             }
+            // A touchscreen, or a browser that shows a screen of this machine,
+            // touches windows instead of clicking them.
+            if capabilities.contains(wl_seat::Capability::Touch) {
+                seat.get_touch(queue_handle, ());
+            }
         }
     }
 }
@@ -656,6 +661,41 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             _ => return,
         };
         let _ = app.events.send(event);
+    }
+}
+
+/// Converts one finger's touches into pointer presses, drags, and releases
+/// at the touch location. Ignores additional fingers while that touch is active.
+impl Dispatch<wl_touch::WlTouch, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let events = match event {
+            wl_touch::Event::Down { serial, id: finger, x: across, y: down, .. } if app.finger.is_none() => {
+                app.finger = Some(finger);
+                app.serial = serial;
+                vec![Event::Motion(Point::new(across, down)), Event::Button(true)]
+            }
+            wl_touch::Event::Motion { id: finger, x: across, y: down, .. } if app.finger == Some(finger) => {
+                vec![Event::Motion(Point::new(across, down))]
+            }
+            // Nothing stays hovered under a finger that is gone.
+            wl_touch::Event::Up { id: finger, .. } if app.finger == Some(finger) => {
+                app.finger = None;
+                vec![Event::Button(false), Event::Leave]
+            }
+            // The press is not a click: it ends away from everything.
+            wl_touch::Event::Cancel if app.finger.take().is_some() => vec![Event::Leave, Event::Button(false)],
+            _ => return,
+        };
+        for event in events {
+            let _ = app.events.send(event);
+        }
     }
 }
 

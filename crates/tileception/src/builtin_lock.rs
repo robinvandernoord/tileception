@@ -108,6 +108,7 @@ impl Tileception {
         self.greeter = Some(Box::new(screen));
         self.lock = LockState::BuiltIn;
         self.handoff_lock_changed();
+        self.computer_lock_changed();
         // Locking can start from a key binding, while the keyboard is busy.
         self.loop_handle.insert_idle(|state| state.greeter_keyboard_layouts());
         self.power_menu = None;
@@ -163,7 +164,9 @@ impl Tileception {
                 self.end_greeter_keymap();
                 self.greeter = None;
                 self.lock = LockState::Unlocked;
+                self.notifications_unlocked();
                 self.force_keyboard_focus_sync();
+                self.handoff_lock_changed();
             }
             Some((summary, body)) => self.notify_locally(summary, &body, Urgency::Critical),
         }

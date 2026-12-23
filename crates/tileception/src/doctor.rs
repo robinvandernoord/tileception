@@ -32,6 +32,7 @@ use crate::{
     doctor_policy::{self, DiffLine, Mode, Scope, Sign},
     launcher::Paste,
     markdown::{self, Kind, Piece, Span},
+    read_slots::{ReadSlot, ReadSlots},
     render::OutputElement,
     settings::client::{self, Client},
     shapes::Shape,
@@ -69,6 +70,9 @@ const DIFF_LINES: usize = 24;
 const DIFF_LINE_H: f64 = 17.0;
 /// Pictures waiting to go with the next message, at most.
 const MAX_ATTACHMENTS: usize = 6;
+/// Files read for the agent at a time, at most: stalled ones included, and
+/// those read but not answered yet.
+const MAX_AGENT_READS: usize = 16;
 /// A waiting or sent picture's square thumbnail.
 const THUMB: i32 = 56;
 /// Pictures in answers are scaled to fit this high.
@@ -128,6 +132,16 @@ enum Loaded {
     Picture(String, Option<Pixels>),
     /// A pasted picture: as PNG to send, and its thumbnail.
     Attachment(Result<(Vec<u8>, Pixels), String>),
+    /// A file the agent asked for, to answer its request in the session
+    /// with this generation.
+    Read {
+        generation: u64,
+        request_id: serde_json::Value,
+        result: Result<serde_json::Value, String>,
+        /// Kept until the answer is taken off the queue, which holds it in
+        /// memory.
+        slot: ReadSlot,
+    },
 }
 
 /// One entry in the conversation.
@@ -535,6 +549,8 @@ pub struct Doctor {
     /// Pictures in answers, by address.
     pictures: std::collections::HashMap<String, Picture>,
     loads: Option<(channel::Sender<Loaded>, RegistrationToken)>,
+    /// Kept over sessions, as a stalled read outlives its own.
+    read_slots: ReadSlots,
     /// The code last copied from an answer, and when.
     copied: Option<(String, Instant)>,
     /// Text selected in the conversation with the pointer.
@@ -643,6 +659,7 @@ impl Default for Doctor {
             stopping: None,
             pictures: Default::default(),
             loads: None,
+            read_slots: ReadSlots::new(MAX_AGENT_READS),
             copied: None,
             selected: None,
             focus: None,
@@ -1856,7 +1873,7 @@ impl Tileception {
                 Session::start_program("Test agent".into(), program, cwd, context, env, servers, emit)
             }
             (None, Some(agent)) => {
-                self.doctor.status = Status::Starting(format!("Starting {}\u{2026}", agent.name));
+                self.doctor.status = Status::Starting(format!("Starting {}...", agent.name));
                 self.doctor.running.outside = if configured.is_some() {
                     Some(Outside::Configured)
                 } else {
@@ -2060,7 +2077,7 @@ impl Tileception {
         session.send(Request::Prompt { text, images });
     }
 
-    /// Where pictures loaded on other threads come in.
+    /// Where work done on other threads comes in.
     fn doctor_loads(&mut self) -> Option<channel::Sender<Loaded>> {
         if self.doctor.loads.is_none() {
             let (sender, receiver) = channel::channel::<Loaded>();
@@ -2071,7 +2088,7 @@ impl Tileception {
                         state.doctor_loaded(loaded);
                     }
                 })
-                .map_err(|err| tracing::warn!("doctor pictures: {err}"))
+                .map_err(|err| tracing::warn!("doctor loads: {err}"))
                 .ok()?;
             self.doctor.loads = Some((sender, token));
         }
@@ -2095,8 +2112,41 @@ impl Tileception {
                 }
             }
             Loaded::Attachment(Err(error)) => self.doctor.messages.push(Message::Note(error)),
+            Loaded::Read { generation, request_id, result, slot } => {
+                // Free before the answer, so the agent can go on at once.
+                drop(slot);
+                // Another session would take it for the answer to its own request.
+                if generation == self.doctor.session_generation {
+                    self.doctor_reply(request_id, result);
+                }
+                return;
+            }
         }
         self.doctor_changed();
+    }
+
+    /// Reads a file for the agent on another thread, which answers `request_id`.
+    fn doctor_read(&mut self, request_id: serde_json::Value, path: PathBuf, line: Option<u64>, limit: Option<u64>) {
+        let Some(sender) = self.doctor_loads() else {
+            self.doctor_reply(request_id, Err(format!("{}: could not start reading", path.display())));
+            return;
+        };
+        let slot = match self.doctor.read_slots.take() {
+            Ok(slot) => slot,
+            Err(error) => {
+                self.doctor_reply(request_id, Err(format!("{}: {error}", path.display())));
+                return;
+            }
+        };
+        let generation = self.doctor.session_generation;
+        let answered = request_id.clone();
+        let started = std::thread::Builder::new().name("doctor read".into()).spawn(move || {
+            let result = read_for_agent(&path, line, limit);
+            let _ = sender.send(Loaded::Read { generation, request_id: answered, result, slot });
+        });
+        if let Err(error) = started {
+            self.doctor_reply(request_id, Err(format!("could not start reading: {error}")));
+        }
     }
 
     /// Starts loading the pictures in the newest answer that are not loaded yet.
@@ -2403,22 +2453,32 @@ impl Tileception {
         self.focus_new_question();
     }
 
-    /// The plugins' tool servers for an agent session, with this session's
-    /// token: one per plugin offering Doctor tools.
+    /// The tool servers for an agent session: computer use, and one per
+    /// plugin offering Doctor tools, with this session's token.
     fn doctor_mcp_servers(&self) -> Vec<tileception_acp::McpServer> {
-        let (Some(plugins), Some(token)) = (&self.plugins, &self.doctor.tool_token) else { return Vec::new() };
         let exe = match crate::bundled::exe() {
             Ok(exe) => PathBuf::from(exe),
             Err(error) => {
-                tracing::warn!("Doctor gets no plugin tools: {error}");
+                tracing::warn!("Doctor gets no tools: {error}");
                 return Vec::new();
             }
         };
-        let mut env: tileception_acp::Env = [(crate::doctor_mcp::TOKEN.to_string(), token.clone())].into();
+        let mut env = tileception_acp::Env::new();
         if let Some(socket) = &self.ipc_socket {
             env.insert("TILECEPTION_SOCKET".into(), socket.to_string_lossy().into_owned());
         }
-        crate::doctor_mcp::servers(&exe, &plugins.doctor_plugins(), &env)
+        // Seeing the screen and using windows: the person is asked first.
+        let mut servers = vec![tileception_acp::McpServer {
+            name: "tileception-computer".into(),
+            command: exe.clone(),
+            args: vec!["computer-mcp".into()],
+            env: env.clone(),
+        }];
+        if let (Some(plugins), Some(token)) = (&self.plugins, &self.doctor.tool_token) {
+            env.insert(crate::doctor_mcp::TOKEN.to_string(), token.clone());
+            servers.extend(crate::doctor_mcp::servers(&exe, &plugins.doctor_plugins(), &env));
+        }
+        servers
     }
 
     /// Whether a plugin tool server's token is this agent session's.
@@ -2527,7 +2587,7 @@ impl Tileception {
         match file_op {
             tileception_acp::FileOp::Read { path, line, limit } => {
                 if doctor_policy::may_read(mode, &path, &scope) {
-                    self.doctor_reply(request_id, read_for_agent(&path, line, limit));
+                    self.doctor_read(request_id, path, line, limit);
                 } else {
                     let title = format!("Read {}", path.display());
                     let reply = AskReply::Read { request_id, path, line, limit };
@@ -2847,9 +2907,7 @@ impl Tileception {
         }
         line += "; echo; echo 'Done: go back to the Wizard.'; read -r _";
         self.open_terminal(&line);
-        self.doctor
-            .messages
-            .push(Message::Note("Log in in the terminal, then choose \u{201c}I've logged in\u{201d}.".into()));
+        self.doctor.messages.push(Message::Note("Log in using the terminal, then choose \"I've logged in\".".into()));
         self.doctor.scroll = 0.0;
     }
 
@@ -3713,9 +3771,11 @@ impl Tileception {
                         }
                     }
                     AskReply::Read { request_id, path, line, limit } => {
-                        let result =
-                            if allowed { read_for_agent(&path, line, limit) } else { Err("The user declined.".into()) };
-                        self.doctor_reply(request_id, result);
+                        if allowed {
+                            self.doctor_read(request_id, path, line, limit);
+                        } else {
+                            self.doctor_reply(request_id, Err("The user declined.".into()));
+                        }
                     }
                     AskReply::Write { request_id, path, content } => {
                         if allowed {
@@ -4275,7 +4335,7 @@ impl Tileception {
         };
         if self.doctor.view == View::Picker {
             match &self.doctor.registry {
-                None => push_note(&mut blocks, &mut top, "Loading the ACP Registry\u{2026}"),
+                None => push_note(&mut blocks, &mut top, "Loading the ACP Registry..."),
                 Some(Err(error)) => {
                     push_note(&mut blocks, &mut top, error);
                     blocks.push(Block::Button {
@@ -4294,7 +4354,7 @@ impl Tileception {
                         |agent| agent.installed.is_some() || self.doctor.kept.contains_key(&agent.agent_id),
                     );
                     if groups.iter().all(|(_, agents)| agents.is_empty()) {
-                        push_note(&mut blocks, &mut top, &format!("No agent matches \u{201c}{search}\u{201d}."));
+                        push_note(&mut blocks, &mut top, &format!("No agent matches \"{search}\"."));
                     }
                     for (group, agents) in groups.into_iter().filter(|(_, agents)| !agents.is_empty()) {
                         blocks
@@ -4470,7 +4530,7 @@ impl Tileception {
             blocks.push(Block::Heading { rect: Rect::new(left + 4.0, top, width, 24.0), text: "LOGGING IN".into() });
             top += 28.0;
             let text = if terminal {
-                "Finish logging in in the terminal that opened, then choose \"I've logged in\"."
+                "Finish logging in using the terminal that opened, then choose \"I've logged in\"."
             } else {
                 "Finish logging in where the agent sent you, usually your browser."
             };
@@ -5358,7 +5418,9 @@ impl Tileception {
                     );
                 }
                 if lines.len() > DIFF_LINES {
-                    let more = format!("and {} more lines", lines.len() - DIFF_LINES);
+                    let hidden = lines.len() - DIFF_LINES;
+                    let noun = if hidden == 1 { "line" } else { "lines" };
+                    let more = format!("and {hidden} more {noun}");
                     let row = Rect::new(
                         rect.x + 24.0,
                         rect.y + 6.0 + DIFF_LINES as f64 * DIFF_LINE_H,
@@ -5595,8 +5657,13 @@ fn backups_dir() -> PathBuf {
 }
 
 fn read_for_agent(path: &std::path::Path, line: Option<u64>, limit: Option<u64>) -> Result<serde_json::Value, String> {
-    let text = std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
-    Ok(serde_json::json!({ "content": doctor_policy::read_lines(&text, line, limit) }))
+    let text = std::fs::File::open(path)
+        .and_then(|file| {
+            let reader = std::io::BufReader::new(file);
+            doctor_policy::read_lines_from(reader, line, limit, doctor_policy::MAX_AGENT_READ)
+        })
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(serde_json::json!({ "content": text }))
 }
 
 /// OpenCode, under any of its registry ids (`opencode`, `opencode-v2`): the
@@ -5743,10 +5810,10 @@ fn doctor_context(mode: &str) -> String {
          - Plugins may also give you tools as MCP servers named after them, such as `home` for the smart \
          home. Prefer those tools to the matching commands. Tileception asks the user before each call as the \
          permission mode says; a declined call did nothing.\n\
-         - Bluetooth: `tileception msg bluetooth` lists adapters and paired devices with their state, and says \
-         what is wrong when Bluetooth cannot be used (bluetooth.service not running, no adapter, blocked by \
-         rfkill, switched off). `bluetooth on|off`, `connect|disconnect|forget <name>`, `search` and \
-         `pair <name>` act on it. Failed connections show a notification with the reason; sound output follows \
+         - Bluetooth: `tileception msg plugin bluetooth status` lists adapters and paired devices with their \
+         state, and says what is wrong when Bluetooth cannot be used (bluetooth.service not running, no adapter, \
+         blocked by rfkill or turned off). `tileception msg plugin bluetooth command '{{\"text\": \"<words>\"}}'` acts \
+         on it, with `on`, `off`, `connect|disconnect|forget <name>`, `search` or `pair <name>` as the words. Failed connections show a notification with the reason; sound output follows \
          the sound server (PipeWire/WirePlumber).\n\
          - When an app's dialog never opens (Save as, Open file, a permission prompt), one possible cause is \
          the desktop portal's GTK backend not running, if the app asks the portal for it. Check `systemctl --user \
@@ -5893,6 +5960,13 @@ mod tests {
     const PLAIN: Mods = Mods { logo: false, alt: false, ctrl: false, shift: false };
     const SHIFT: Mods = Mods { logo: false, alt: false, ctrl: false, shift: true };
     const CTRL: Mods = Mods { logo: false, alt: false, ctrl: true, shift: false };
+
+    #[test]
+    fn a_file_that_cannot_be_read_names_its_path() {
+        let path = std::env::temp_dir().join(format!("tileception-no-such-file-{}", std::process::id()));
+        let error = read_for_agent(&path, None, None).unwrap_err();
+        assert!(error.starts_with(&format!("{}: No such file", path.display())), "{error}");
+    }
 
     #[test]
     fn keys_move_between_and_press_a_questions_answers() {

@@ -17,10 +17,13 @@ between views.
 
 ## Settings
 
-Settings keeps unapplied drafts while you move between categories. Back returns
-to the category and keeps the screen's draft, including unfinished input. Apply
-changes saves and applies it in one step; Discard screen explicitly removes that
-screen's edits since opening it.
+Choose **Back** to return to the category and keep the draft, including
+unfinished input. Choose **Continue editing** to reopen the draft. Click
+**Apply changes** to save and apply the edits, or **Discard changes** to undo
+the edits on that screen.
+
+On a touchscreen, use one finger to tap Settings controls or drag a control
+such as a screen in the display arrangement preview.
 
 If you close Settings with unapplied changes, you'll be asked to **Apply**
 (save and close, or press **Enter**), **Discard** (close without saving), or
@@ -59,7 +62,7 @@ error appears in Settings.
 ## Moving around
 
 | Shortcut                | Action                                               |
-|-------------------------|------------------------------------------------------|
+| ----------------------- | ---------------------------------------------------- |
 | Super+Arrow keys        | Focus a neighbouring window or group                 |
 | Alt+Tab / Alt+Shift+Tab | Cycle through windows forward / backward             |
 | Super+= / Super+I       | Zoom one level in towards the focused window         |
@@ -149,7 +152,7 @@ group where the first selected window was. Use **Super+U** to zoom back out, or
 ### Shortcuts
 
 | Shortcut                    | Action                                                         |
-|-----------------------------|----------------------------------------------------------------|
+| --------------------------- | -------------------------------------------------------------- |
 | Super+Shift+Arrow keys      | Move windows in the chosen direction                           |
 | Super+Alt+Arrow keys        | Resize the focused window in 40-pixel steps                    |
 | Super+J                     | Switch the selection or current split between rows and columns |
@@ -348,7 +351,7 @@ why a window counts as a game). Switching consoles with **Ctrl+Alt+F1** to
 ## Desktop controls
 
 | Shortcut        | Action                                   |
-|-----------------|------------------------------------------|
+| --------------- | ---------------------------------------- |
 | Super           | Open the launcher                        |
 | Super+T         | Open a terminal                          |
 | Super+B         | Open the default browser                 |
@@ -478,7 +481,7 @@ notifications arrive.
 
 - **Sound** shows banners and plays notification sounds.
 - **Silent** (the default) shows banners with sound off. Turn on **Alarms still
-  ring** in the Silent menu to hear alarms from Timers.
+  ring** in the Silent menu to hear alarms, such as those from Timers.
 - **Do not disturb** silences notifications and hides ordinary banners.
   Critical notifications, including Timers alarms, still show a banner.
 
@@ -499,19 +502,19 @@ The panel takes the keyboard when it opens, and again when you click in it; a
 click elsewhere gives the keyboard back to your windows. While it has the
 keyboard:
 
-| Key                         | Does                                           |
-| --------------------------- | ---------------------------------------------- |
-| **Delete** or **C**         | Clear all                                      |
-| **Up** / **Down**           | Scroll the history by one                      |
-| **Page Up** / **Page Down** | Scroll by five                                 |
-| **Home** / **End**          | Jump to the newest or the oldest               |
+| Key                         | Does                                                                                                          |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| **Delete** or **C**         | Clear all                                                                                                     |
+| **Up** / **Down**           | Scroll the history by one                                                                                     |
+| **Page Up** / **Page Down** | Scroll by five                                                                                                |
+| **Home** / **End**          | Jump to the newest or the oldest                                                                              |
 | **Tab** / **Shift+Tab**     | Choose the next or previous button or notification: the media card's and the plugin cards' buttons come first |
-| **Enter** or **Space**      | Press the chosen button, or open the chosen notification, as a click would |
-| **Backspace**               | Dismiss the chosen notification                |
-| **D**                       | Switch to the next notification mode           |
-| **T**                       | Open the duration menu for the current mode    |
-| **M**                       | Mute or unmute the sound                       |
-| **Escape**                  | Close the panel                                |
+| **Enter** or **Space**      | Press the chosen button, or open the chosen notification, as a click would                                    |
+| **Backspace**               | Dismiss the chosen notification                                                                               |
+| **D**                       | Switch to the next notification mode                                                                          |
+| **T**                       | Open the duration menu for the current mode                                                                   |
+| **M**                       | Mute or unmute the sound                                                                                      |
+| **Escape**                  | Close the panel                                                                                               |
 
 Super shortcuts, and keys that do not type such as volume and media keys, keep
 working while the panel has the keyboard.
@@ -519,8 +522,9 @@ working while the panel has the keyboard.
 The bell button on each card sets the sound for that app. Choose **Like other
 apps** for the default family, pick Vibes, Knock or Breath, or choose **Off**.
 The panel saves the choice in [`[notifications.app_sounds]`](configuration.md#notifications).
-Apps that send the `suppress-sound` hint stay quiet. When a Timers alarm
-sounds, it repeats until you dismiss the notification, for up to two minutes.
+Apps that send the `suppress-sound` hint stay quiet. Alarms from Timers or
+[plugins](plugins.md#alarms) repeat for up to two minutes. Dismiss the
+notification to stop the sound.
 
 The eye button on a card in the panel decides whether that app's
 notifications show in full on Tileception's own lock screen: open when they
@@ -583,17 +587,17 @@ button holds the colours and line widths (also **1** to **6**, **[** and
 
 Use the toolbar below the selection (or these shortcuts) to finish:
 
-| Key               | Action                                           |
-|-------------------|--------------------------------------------------|
-| Enter or Ctrl+C   | Copy the area as a PNG                           |
-| Ctrl+S            | Save it as a PNG                                 |
-| Shift+Enter       | Copy it as another format or size                |
-| Ctrl+Shift+S      | Save it as another format or size                |
-| D                 | Send it to Wizard                                |
-| Ctrl+R            | Record the area                                  |
-| O                 | Record with system sound, or without             |
-| M                 | Record with the microphone, or without           |
-| Z                 | Present the area full-screen                     |
+| Key             | Action                                 |
+| --------------- | -------------------------------------- |
+| Enter or Ctrl+C | Copy the area as a PNG                 |
+| Ctrl+S          | Save it as a PNG                       |
+| Shift+Enter     | Copy it as another format or size      |
+| Ctrl+Shift+S    | Save it as another format or size      |
+| D               | Send it to Wizard                      |
+| Ctrl+R          | Record the area                        |
+| O               | Record with system sound, or without   |
+| M               | Record with the microphone, or without |
+| Z               | Present the area full-screen           |
 
 The arrows beside **Copy** and **Save** open the same menus as Shift+Enter
 and Ctrl+Shift+S: choose a size (full, half or a thumbnail) at the top, then
@@ -657,14 +661,156 @@ The pick follows the pointer onto your other screens and, with handoff, onto
 other machines: the colour is picked and copied on the machine the pointer is
 on, and handoff shares that clipboard as usual.
 
+### Video in a window on another machine
+
+Alt-drag a window across a shared edge to move it to another Tileception
+computer. The window keeps running on the computer that opened it.
+If a disconnected computer still has your windows, choose **Bring back**
+on its row in **Settings > Sharing** to return them to your screen.
+
+Tileception uses lossless tiles for small changes and usually for infrequent
+changes. It uses H.264 for areas with steady motion, such as a film or video
+call, to save bandwidth. On a slow link, it may also send a single large change
+as H.264. Once motion stops, Tileception sends lossless tiles to make the
+picture sharp again. Those tiles may arrive in pieces. H.264 areas must be
+opaque. Tiles preserve transparency and keep the rest of the window sharp.
+
+H.264 handoff between Tileception computers needs OpenH264 (`libopenh264`)
+on both computers. For browser handoff, the Tileception computer needs
+OpenH264 and the browser needs a compatible H.264 decoder in WebCodecs.
+The package recommends OpenH264, so apt installs it by default. When H.264
+is unavailable, handoff uses lossless tiles.
+[Troubleshooting](troubleshooting.md#video-in-a-window-on-another-machine-stutters)
+has more.
+
+### A phone or tablet as an extra screen
+
+A tablet, phone or another computer can be an extra screen in a browser.
+Browser pairing needs Tileception 0.32 or later. In **Settings > Sharing**,
+turn on **Share mouse, keyboard and clipboard**, enter a **Shared passphrase**,
+and click **Apply changes**. If your config has no `[handoff] web` setting,
+**Allow browsers** is on by default. The browser pairs with a code and never
+needs the passphrase.
+
+On the same network, open [web.tileception.space](https://web.tileception.space)
+in a Chromium-based browser (Chrome, Edge or Vivaldi, for example).
+Unfortunately, Firefox and Safari aren't supported. Type your machine's
+address and choose **Connect**. The first time, your machine shows a
+six-digit code. Type it in the page to pair. The browser and the machine
+remember each other for next time.
+
+On your machine, drag the browser's card to the edge of your screen nearest
+the device. The page shows an extra screen with its own bar and layout.
+The pointer crosses onto it at that edge,
+and you can drag windows there, put them side by side, resize and maximize them
+as on any screen. A mouse and keyboard on the device work too. To set a fixed
+scale for that screen, see [Display scaling](configuration.md#display-scaling).
+
+In the page's **Settings > Input**, choose **Direct touch** to tap where you
+want to click, or **Trackpad** to move the pointer by dragging a finger.
+Choose **Full screen** in the page's panel to hide the browser controls.
+
+On a phone or tablet, a row of keys at the bottom has what an on-screen keyboard
+lacks. Tap **Super**, **Ctrl**, **Alt** or **Shift** to hold it for the next key
+or touch: **Alt** and then a drag moves a window, for example. **Right-click**
+makes the next tap a right click. The keyboard button opens the on-screen
+keyboard, and the screen gets smaller so that nothing is hidden behind it.
+
+The mouse never stays on a page that stopped showing your desktop. When the page
+freezes, goes to the background or loses its connection, the pointer returns to
+your own screen the next time you move the mouse. **Ctrl+Super+Escape** brings it back at
+any time. A page that stays away for 15 seconds loses its screen: its windows
+move to your machine, and return when the page connects again. Locking your
+machine darkens the page.
+
+The page has two clipboard switches, in **Settings > Clipboard**. **Send copied
+items to the machine**, on by default, gives your machine this device's copied
+text when you paste in the page. **Receive copied items from the machine**, off
+by default, puts text you copy on your machine on this device's clipboard.
+**Send clipboard** in the panel works with either setting.
+
+The page's files come from web.tileception.space, but the connection goes
+straight to your machine over your network: windows, typing and the
+clipboard never pass through Tileception's servers. Allow local network
+access when the browser prompts you. Your machine's firewall must allow UDP
+on the handoff port (24850 by default). If you changed the port,
+[include it in the address](configuration.md#handoff).
+
+**Settings > Sharing** lists the paired browsers. To unpair a browser, click
+**Forget**, then **Confirm**. To disable browser access, turn off **Allow browsers**
+and click **Apply changes**, or set `web = false` under `[handoff]`.
+
+### Showing a whole screen elsewhere
+
+Instead of adding a screen or showing separate windows, a browser or another
+machine can mirror your whole screen, live, and control it with its own pointer, touch and
+keyboard.
+
+- **A browser**: check the pairing notification to see whether the browser
+  will extend or mirror your screen. Choose **Mirror instead** or **Extend
+  instead** before typing the code to change the mode. Change it later with the
+  **Extend** and **Mirror** switch in the page's Settings panel, or with the
+  **Mirror instead** or **Extend instead** button on the browser's row in
+  **Settings > Sharing** on your machine.
+
+  A paired browser can reconnect at any time. To approve a mirroring request,
+  choose **Allow** in the notification. Pairing or choosing **Mirror instead**
+  in **Settings > Sharing** also grants approval. An approved browser can
+  reconnect and mirror without prompting you for up to 15 minutes after it
+  disconnects, such as when a phone wakes from sleep.
+
+  On a phone or tablet, pinch to zoom and drag with two fingers to move around.
+  With a mouse, hold Ctrl and scroll to zoom. The machine then sends a
+  sharper picture of the visible area. Swipe or pinch with three or four fingers
+  to use the machine's [touchscreen gestures](#touchscreen). If a gesture has
+  no touchscreen binding, Tileception uses its touchpad binding. For example,
+  swipe up with four fingers for the overview.
+- **Another Tileception machine** opens your screen as a window: choose **Show
+  its screen** for your machine there, in **Settings > Sharing**. Close the
+  window or choose **Hide its screen** to stop.
+
+While your screen is watched, a red indicator in the bar names who is watching,
+and a thin red line runs around the screen. Click the red indicator, then choose
+**Stop** in the notification. A browser stopped this way shares nothing until
+you allow it again, even after you log in again. Choose **Allow** in the
+notification when it connects, or **Allow again** in **Settings > Sharing**
+even while it's disconnected.
+Another machine stopped this way can show your screen again. Nothing is sent
+and no input is taken while the screen is locked. The screen mirrored is the
+one in use when the mirror started.
+
+### Handoff commands
+
+Run these commands on your Tileception computer. Get browser names and IDs
+from `tileception msg handoff browsers` and local output names from
+`tileception msg outputs`. For `handoff edge`, use the ID of a connected
+browser in Extend mode. `handoff mode` and `handoff forget` accept names with
+spaces.
+
+| Command                                                                      | What it does                                                                                                            |
+| ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `tileception msg handoff browsers`                                           | List paired browsers and their modes.                                                                                   |
+| `tileception msg handoff edge <browser> <output> <left\|right\|top\|bottom>` | Place the browser at an edge of a local output.                                                                         |
+| `tileception msg handoff mode <browser> mirror\|extend`                      | Switch a paired browser between mirroring and extending.                                                                |
+| `tileception msg handoff pairing mirror\|extend`                             | Set the mode for the browser waiting for a pairing code.                                                                |
+| `tileception msg handoff forget <browser>`                                   | Unpair a browser.                                                                                                       |
+| `tileception msg handoff mirror [machine]`                                   | Show another Tileception computer's screen in a window. Omit the name if exactly one Tileception computer is connected. |
+| `tileception msg handoff unmirror [machine]`                                 | Close a mirror window. Give the computer's name to choose which one.                                                    |
+| `tileception msg handoff unwatch [name]`                                     | Stop all mirror viewers or a named computer or browser. Name an extending browser to stop it too.                       |
+| `tileception msg handoff retry [name]`                                       | Let previously stopped or declined browsers and computers share again. Give a name to allow just one.                   |
+
 ### Password manager auto-type
 
 KeePassXC 2.8 and newer can type usernames and passwords into other windows
 through the desktop portal. The first time a program wants to type, a
 notification asks whether to allow it: **Deny**, **Allow once** or **Always**.
 **Always** is remembered in `~/.local/state/tileception/typing.toml`; remove the
-program's line there to be asked again. Keys go to the
-window you are using, and nothing is typed while the screen is locked.
+program's line there to be asked again. Programs are keyed by Flatpak or Snap
+app ID, or by executable path (plus script path for interpreted programs like
+Python, so other scripts using the same interpreter still prompt; invocations
+without an identifiable script always prompt). Unsandboxed approvals saved by
+Tileception 0.30 or earlier are not migrated and will prompt once again. Keys
+go to the window you are using, and nothing is typed while the screen is locked.
 
 For KeePassXC's global auto-type shortcut, open its settings, go to
 **Auto-Type** and click **Configure** next to the global shortcut. Tileception
@@ -683,7 +829,7 @@ The standard volume, microphone mute, brightness and media keys work with the
 built-in controls. These alternatives are available without dedicated keys:
 
 | Shortcut                       | Action                   |
-|--------------------------------|--------------------------|
+| ------------------------------ | ------------------------ |
 | Super+Ctrl+Up / Down           | Raise / lower volume     |
 | Super+Ctrl+M                   | Mute or unmute sound     |
 | Super+Ctrl+Space               | Play or pause media      |
@@ -737,6 +883,11 @@ the others; a line shows where it will go. Tileception remembers the order and
 shows the bar's chips in the same order. See [the plugin guide](plugins.md#panel-block)
 for where it is kept.
 
+The bar's chips can be moved too, Tileception's own among the plugins': drag a
+chip along the bar and a line shows where it will go. A plugin's chips move
+together. A click without moving opens the chip as before. See [the plugin
+guide](plugins.md#bar-chips) for where the order is kept.
+
 ### Updates
 
 On systems that use APT (Ubuntu, Debian, Mint), a chip appears in the bar
@@ -746,13 +897,15 @@ security updates and nine others. While updates install it shows progress,
 shows **Restart** when a reboot is needed, or displays an available Ubuntu
 release upgrade. When your system is up to date, the chip is hidden.
 
-Click the chip for a card with the updates by kind and three buttons:
-**Review**, **Install all** and **Security only**. **Enter** opens the
-Updates window to review them;
-**Tab**, **Shift+Tab** and the arrow keys move between the buttons, and
-**Escape** closes the card. Installing needs an
-administrator: polkit asks for the password in Tileception's prompt and
-remembers it for a few minutes. See [Administrator rights](#administrator-rights).
+Click the chip for a card with the updates by kind. When updates are waiting,
+choose **Review** or **Install all**. **Security only** also appears when
+both security and other updates are waiting. While an update task is running
+or when no updates are waiting, choose **Open Updates** to open the Updates window.
+**Tab**, **Shift+Tab** and the arrow keys move between the buttons.
+Press **Enter** to activate the selected button or **Escape** to close the card.
+The same keys work in the network card and the calendar. Enter your
+administrator password in Tileception's polkit prompt to install updates.
+Polkit remembers it for a few minutes. See [Administrator rights](#administrator-rights).
 
 Tileception refreshes the package lists by itself every few hours, which
 needs no password. Automatic checks are skipped on metered connections or below
@@ -765,13 +918,13 @@ list, **Space** ticks a row and **Enter** runs the page's main button.
 **Left** and **Right** move between the buttons at the bottom; **Enter** or
 **Space** then presses the one with the ring.
 
-| Page      | What it does                                                                                                                                                                                                                                                                                                                                 |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Available | Lists every update with its versions and download size: one row per source package, with its description and the packages built from it, then the apps and the firmware. Uncheck any updates you want to skip, then click **Install**. Click **Preview** to see what `apt-get` will do for the selected APT updates. **Check** refreshes the package lists. |
-| Kernels   | Does what [kerntop](https://github.com/robinvandernoord/kerntop) does. See below.                                                                                                                                                                                                                                                            |
+| Page      | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Available | Lists every update with its versions and download size: one row per source package, with its description and the packages built from it, then the apps and the firmware. Uncheck any updates you want to skip, then click **Install**. Click **Preview** to see what `apt-get` will do for the selected APT updates. **Check** refreshes the package lists.                                                                                     |
+| Kernels   | Does what [kerntop](https://github.com/robinvandernoord/kerntop) does. See below.                                                                                                                                                                                                                                                                                                                                                               |
 | Release   | Checks if a newer Ubuntu release is available and lists pre-upgrade checks: disk space, pending updates, third-party sources that will be disabled, AC power, and a system snapshot. **Upgrade** runs `do-release-upgrade` in a terminal to complete the upgrade interactively. Afterwards it lists disabled sources, shows whether each supports the new release yet, and **Switch on** updates a source to the new release and re-enables it. |
-| History   | Past APT activity from the log. **Ask the Wizard** sends the packages of one entry to the Wizard; **Copy list** copies them. **Last task log** opens everything the last task printed.                                                                                                                                                            |
-| Settings  | Notifications, automatic updates, firmware updates, which releases are offered, and the Ubuntu mirror. See below.                                                                                                                                                                                                                                                                                  |
+| History   | Past APT activity from the log. **Ask the Wizard** sends the packages of one entry to the Wizard; **Copy list** copies them. **Last task log** opens everything the last task printed.                                                                                                                                                                                                                                                          |
+| Settings  | Notifications, automatic updates, firmware updates, which releases are offered, and the Ubuntu mirror. See below.                                                                                                                                                                                                                                                                                                                               |
 
 Flatpaks of the system and of your own installation, and snaps, are listed
 under **Apps**. Asking for them uses the network, so they are listed when the
@@ -892,26 +1045,26 @@ clean up old kernels, upgrade to the next release and check now.
 
 From scripts and key bindings:
 
-| Command                                              | Action                                                         |
-| ---------------------------------------------------- | -------------------------------------------------------------- |
-| `tileception msg updates`                            | List what is waiting                                           |
-| `tileception msg updates check`                      | Refresh the package lists                                      |
-| `tileception msg updates install`                    | Install every update                                           |
-| `tileception msg updates install security`           | Install the security updates                                   |
-| `tileception msg updates install <package>...`       | Install the named updates                                      |
-| `tileception msg updates kernels`                    | List kernels: running, fallback, old, available                |
-| `tileception msg updates clean`                      | Remove old kernels and leftover kernel packages                |
-| `tileception msg updates autoremove`                 | Remove packages that are no longer needed                      |
-| `tileception msg updates repair`                     | Repair the package system, when apt asks for it                |
-| `tileception msg updates log`                        | Print what the last task printed                               |
-| `tileception msg updates upgrade`                    | Start the release upgrade in a terminal                        |
-| `tileception msg updates changelog <name>`           | Show what changed in an update                                 |
-| `tileception msg updates hold <package>...`          | Hold APT packages at their version; `unhold` releases them     |
-| `tileception msg updates skip <name>`                | Skip the waiting version of an update; `unskip` brings it back |
+| Command                                              | Action                                                            |
+| ---------------------------------------------------- | ----------------------------------------------------------------- |
+| `tileception msg updates`                            | List what is waiting                                              |
+| `tileception msg updates check`                      | Refresh the package lists                                         |
+| `tileception msg updates install`                    | Install every update                                              |
+| `tileception msg updates install security`           | Install the security updates                                      |
+| `tileception msg updates install <package>...`       | Install the named updates                                         |
+| `tileception msg updates kernels`                    | List kernels: running, fallback, old, available                   |
+| `tileception msg updates clean`                      | Remove old kernels and leftover kernel packages                   |
+| `tileception msg updates autoremove`                 | Remove packages that are no longer needed                         |
+| `tileception msg updates repair`                     | Repair the package system, when apt asks for it                   |
+| `tileception msg updates log`                        | Print what the last task printed                                  |
+| `tileception msg updates upgrade`                    | Start the release upgrade in a terminal                           |
+| `tileception msg updates changelog <name>`           | Show what changed in an update                                    |
+| `tileception msg updates hold <package>...`          | Hold APT packages at their version; `unhold` releases them        |
+| `tileception msg updates skip <name>`                | Skip the waiting version of an update; `unskip` brings it back    |
 | `tileception msg updates automatic [on\|off]`        | Show automatic update status, or turn automatic updates on or off |
-| `tileception msg updates mirrors`                    | Test the mirrors; ask again for the results                    |
-| `tileception msg updates mirror <url>`               | Use this mirror                                                |
-| `tileception msg updates history [since YYYY-MM-DD]` | What apt changed, with versions, newest first                  |
+| `tileception msg updates mirrors`                    | Test the mirrors; ask again for the results                       |
+| `tileception msg updates mirror <url>`               | Use this mirror                                                   |
+| `tileception msg updates history [since YYYY-MM-DD]` | What apt changed, with versions, newest first                     |
 
 Where two sources have an update by the same name, such as a Flatpak in both
 the system and your own installation, or a package and a snap, name it with
@@ -958,12 +1111,14 @@ Click it, or type **Network** in the launcher, to open the network card:
   typed; copying works only while it shows.
 - **Disconnect** leaves the network you are on.
 
-While the card is open it has the keyboard: **Up** and **Down** choose a
-network, **Enter** joins it (or leaves the one you are on), and **Escape** goes
-back from the password or closes the card. **Tab** and **Shift+Tab** move to
-**Disconnect** and **Network settings** and back to the list; **Enter** presses
-the chosen button. If a password turns out wrong, the
-card asks for it again. **Network settings** at the bottom of the card opens
+**Tab**, **Shift+Tab** and the arrow keys move through the networks and the
+buttons. **Page Up** and **Page Down** move a page at a time in the list.
+**Home** and **End** jump to the first and last networks. If a scan changes
+the order, the same network stays selected. Press **Enter** to join the chosen
+network. On a button, press **Enter** or **Space**. Scroll long lists with the
+wheel. In the password field, press **Enter** to join or **Escape** to go
+back. Elsewhere, press **Escape** to close the card. If the password was wrong,
+enter it again. Choose **Network settings** at the bottom of the card to open
 the Network page in Settings.
 
 The Network page lists the same networks with a **Join** button next to each,
@@ -988,7 +1143,7 @@ rather than as part of the Settings draft:
 ### Touchpad
 
 | Gesture                         | Action                                         |
-|---------------------------------|------------------------------------------------|
+| ------------------------------- | ---------------------------------------------- |
 | Three-finger swipe left / right | Focus the window or group to the right / left  |
 | Three-finger swipe up / down    | Focus the window or group below / above        |
 | Three-finger pinch in / out     | Zoom one level out / in                        |

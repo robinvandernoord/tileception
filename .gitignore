@@ -1,5 +1,8 @@
-/target
+target
 *.dmg
 uv.lock
 .idea/
 __pycache__/
+# Per-machine settings for docker-compose.yml, such as HOSTINGDOMAIN.
+.env
+.toml

@@ -109,6 +109,7 @@ impl Tileception {
         // The button turns back from stop to play when the sound ends.
         let length = crate::sound::length(family, clip) + Duration::from_millis(50);
         let timer = self.loop_handle.insert_source(Timer::from_duration(length), |_, _, state| {
+            state.invalidate_settings_client();
             state.schedule_render();
             TimeoutAction::Drop
         });
@@ -134,7 +135,7 @@ impl Tileception {
             if *family == chosen {
                 let tag = Rect::new(card.x + 16. + name_w + 10., card.y + 15., 56., 18.);
                 painter.shape(tag, Shape::filled(theme.accent.alpha(0.18), 9.));
-                painter.text("In Use", tag, Style::new(10.5, theme.accent).align(Align::Centre));
+                painter.text("In use", tag, Style::new(10.5, theme.accent).align(Align::Centre));
             }
         }
     }

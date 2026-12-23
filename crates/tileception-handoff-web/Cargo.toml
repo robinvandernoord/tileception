@@ -1,0 +1,43 @@
+# The browser handoff client's protocol half, built to wasm: the page in
+# public/ runs the same handshake and messages as Tileception itself, from
+# tileception-handoff without its I/O. Its own workspace, like the other
+# crates that are not part of the compositor build, because it only builds
+# for wasm32-unknown-unknown. See README.md.
+[package]
+name = "tileception-handoff-web"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_unsafe = "deny"
+
+[lints.clippy]
+min_ident_chars = "deny"
+unwrap_used = "deny"
+allow_attributes_without_reason = "deny"
+
+[dependencies]
+js-sys = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde-wasm-bindgen = "0.6"
+tileception-handoff = { path = "../tileception-handoff", default-features = false, features = ["cert"] }
+wasm-bindgen = "=0.2.100"
+
+# Randomness for the handshake comes from the browser's crypto.getRandomValues.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

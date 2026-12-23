@@ -30,7 +30,7 @@ use smithay::{
 use tileception_core::{Node, NodeId, Rect, WindowId, WindowRole};
 
 use crate::{
-    cursor::Cursor,
+    cursor::Cursors,
     shapes::{Shape, Shapes},
     state::Tileception,
     theme::Colour,
@@ -310,6 +310,7 @@ impl Tileception {
         // The area picker covers everything, on its own screen.
         elements.extend(self.shot_elements(renderer));
         elements.extend(self.recording_elements(renderer));
+        elements.extend(self.watched_elements(renderer));
         elements.extend(self.settings_identify_elements(renderer));
         if active {
             // Hover highlights belong to the dialog, so its screenshot leaves them out too.
@@ -733,9 +734,9 @@ impl Tileception {
                 .or_else(|| self.handoff.windows.remote_app(*win))
                 .unwrap_or_default();
             let icon = self.launcher.app_icon(&app, 16);
-            if let Some(icon) = icon {
-                push_image(&mut out, renderer, &icon, (mark_rect.x, mark_rect.y), self.scale);
-            } else {
+            if let crate::ui::IconState::Ready(icon) = &icon {
+                push_image(&mut out, renderer, icon, (mark_rect.x, mark_rect.y), self.scale);
+            } else if icon.is_missing() {
                 push_shape(&mut out, shapes, &mark_rect, mark_shape);
             }
             if active {
@@ -753,26 +754,69 @@ impl Tileception {
 
     /// The pointer and what it drags, drawn by us when Tileception owns the
     /// screen.
-    pub fn cursor_elements(&mut self, renderer: &mut GlesRenderer, cursor: &mut Cursor) -> Vec<OutputElement> {
+    pub fn cursor_elements(&mut self, renderer: &mut GlesRenderer, cursors: &mut Cursors) -> Vec<OutputElement> {
         // The pointer is on another machine.
-        if self.handoff.forwarding.is_some() || self.handoff.away {
+        if self.handoff.forwarding.is_some() || self.handoff.away || self.pointer_hidden_by_page() {
             return Vec::new();
         }
-        let mut elements = self.pointer_elements(renderer, cursor);
+        let mut elements = self.computer_pointer_elements(renderer, cursors);
+        elements.extend(self.pointer_elements(renderer, cursors));
         elements.extend(self.drag_elements(renderer));
+        elements
+    }
+
+    /// The agent's pointer, while it has one: the theme's arrow with a
+    /// square of the accent beside it, so the person sees which is whose.
+    fn computer_pointer_elements(&mut self, renderer: &mut GlesRenderer, cursors: &mut Cursors) -> Vec<OutputElement> {
+        // Only while an agent may use the screen, as stopping it takes its
+        // pointer away, and on the screen it works on.
+        if !self.computer_in_control() || !self.is_active_output() {
+            return Vec::new();
+        }
+        let scale = self.scale;
+        let screens = self.screen_scales();
+        let Some(agent) = self.computer.seat.as_mut() else { return Vec::new() };
+        if agent.arrow.as_ref().map(|(made_for, _, _)| *made_for) != Some(scale.to_bits()) {
+            let (frame, _) = cursors.for_scale(scale, &screens).shape(smithay::input::pointer::CursorIcon::Default);
+            let buffer = smithay::backend::renderer::element::memory::MemoryRenderBuffer::from_slice(
+                &frame.pixels,
+                smithay::backend::allocator::Fourcc::Abgr8888,
+                (frame.width as i32, frame.height as i32),
+                1,
+                smithay::utils::Transform::Normal,
+                None,
+            );
+            agent.arrow = Some((scale.to_bits(), buffer, frame.hotspot));
+        }
+        let (pos, badge) = (agent.pointer, agent.badge.clone());
+        let Some((_, buffer, hotspot)) = agent.arrow.clone() else { return Vec::new() };
+        let position = ((pos.x * scale).round() - f64::from(hotspot.x), (pos.y * scale).round() - f64::from(hotspot.y));
+        let square = physical(&Rect::new(pos.x + 11.0, pos.y + 15.0, 9.0, 9.0), scale);
+        let mut elements = vec![OutputElement::Solid(SolidColorRenderElement::new(
+            badge,
+            square,
+            0usize,
+            self.theme.accent.0,
+            Kind::Cursor,
+        ))];
+        let arrow =
+            MemoryRenderBufferRenderElement::from_buffer(renderer, position, &buffer, None, None, None, Kind::Cursor);
+        elements.extend(arrow.map(OutputElement::Memory));
         elements
     }
 
     /// The pointer: the client's own cursor surface when it set one,
     /// otherwise the theme's arrow.
-    fn pointer_elements(&mut self, renderer: &mut GlesRenderer, cursor: &mut Cursor) -> Vec<OutputElement> {
+    fn pointer_elements(&mut self, renderer: &mut GlesRenderer, cursors: &mut Cursors) -> Vec<OutputElement> {
         use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
         if self.draws_lock_screen() {
             self.cursor_status = CursorImageStatus::default_named();
         }
+        // Finding it lays out what is under the pointer: once a frame.
+        let shell_cursor = self.shell_pointer_cursor();
         // Over another machine's window: the pointer its program chose.
         if !self.draws_lock_screen()
-            && self.shell_pointer_cursor().is_none()
+            && shell_cursor.is_none()
             && let Some(elements) = self.remote_cursor_elements(renderer)
         {
             return elements;
@@ -785,16 +829,13 @@ impl Tileception {
         // Enlarged with the area while one is presented.
         let pos = self.zoom_pointer();
         let scale = self.scale;
-        if cursor.scale != scale {
-            *cursor = Cursor::load(scale);
-        }
+        let cursor = cursors.for_scale(scale, &self.screen_scales());
         // Grown by shaking the mouse, or bursting.
         if let Some(elements) = self.shaken_pointer(renderer, cursor, pos) {
             return elements;
         }
         let mut next_frame = None;
-        let status =
-            self.shell_pointer_cursor().map(CursorImageStatus::Named).unwrap_or_else(|| self.cursor_status.clone());
+        let status = shell_cursor.map(CursorImageStatus::Named).unwrap_or_else(|| self.cursor_status.clone());
         let elements = match &status {
             CursorImageStatus::Hidden => Vec::new(),
             CursorImageStatus::Surface(surface) => {

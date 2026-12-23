@@ -151,8 +151,8 @@ impl Tileception {
             }
             Message::DragFetch { request, drag, mime_type } => self.serve_drag(peer, request, drag, &mime_type),
             Message::DragFiles { request, drag } => self.serve_drag_files(peer, request, drag),
-            Message::DragFile { request, path, directory } => self.handoff.files.entry(request, path, directory),
-            Message::DragLink { request, uri } => self.handoff.files.link(request, uri),
+            Message::DragFile { request, path, directory } => self.handoff.files.entry(peer, request, path, directory),
+            Message::DragLink { request, uri } => self.handoff.files.link(peer, request, uri),
             Message::DragEnd { drag } => {
                 let drags = &mut self.handoff.drags;
                 if drags.pending.as_ref().is_some_and(|pending| pending.peer == peer && pending.drag == drag) {

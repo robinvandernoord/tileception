@@ -64,6 +64,8 @@ pub(in crate::settings) struct Screen {
     pub selected: Option<usize>,
     pub scroll: f64,
     pub list_scroll: f64,
+    /// The browser whose Forget was clicked once: the next click forgets.
+    pub forgetting: Option<tileception_handoff::PeerId>,
     pub search: TextInput,
     pub searching: bool,
     pub error: String,
@@ -227,6 +229,7 @@ impl Screen {
             selected,
             scroll: 0.,
             list_scroll: 0.,
+            forgetting: None,
             search: TextInput::default(),
             searching: false,
             error: String::new(),
@@ -269,7 +272,8 @@ impl Screen {
         if self.changed() {
             self.original = excerpt;
             self.notice =
-                "config.toml changed on disk. Your edits here are kept; applying them replaces the file's.".into();
+                "config.toml changed on disk. Your edits here are kept and will overwrite the file's values when applied."
+                    .into();
             return Ok(Refresh::Kept);
         }
         Ok(Refresh::New(Box::new(Self::new(self.field, source)?)))
@@ -393,7 +397,7 @@ impl Screen {
                     let Path::Key(key) = path else { return String::new() };
                     match key.as_str() {
                         "enabled" => "false",
-                        "discovery" => "true",
+                        "discovery" | "web" => "true",
                         "port" => return tileception_handoff::DEFAULT_PORT.to_string(),
                         _ => "",
                     }
@@ -727,7 +731,7 @@ impl Screen {
                 fields.push(Spec::key(
                     "passphrase",
                     "Shared passphrase",
-                    "Use the same passphrase on both computers. Sharing stays off without one.",
+                    "Sharing needs a passphrase. Use the same one on both computers.",
                     Form::Secret,
                 ));
                 fields.push(Spec::key(
@@ -736,11 +740,19 @@ impl Screen {
                     "Look for other Tileception computers on the local network.",
                     Form::Toggle,
                 ));
+                fields.push(Spec::key(
+                    "web",
+                    "Allow browsers",
+                    "Tablets and other computers can connect from web.tileception.space after pairing with a code \
+                     shown here.",
+                    Form::Toggle,
+                ));
                 if self.advanced {
                     fields.push(Spec::key(
                         "port",
                         "Network port",
-                        "Normally leave this unchanged. Manual peers may use host:port.",
+                        "TCP for Tileception computers and UDP for browsers. A manual computer can specify its own \
+                         port as host:port.",
                         Form::Number,
                     ));
                 }
@@ -751,10 +763,29 @@ impl Screen {
                 }
             }
             Kind::Displays => {
-                if !self.monitors.iter().any(|monitor| monitor.name == row.name) {
+                let monitor = self.selected.and_then(|index| self.row_monitor(index));
+                if let Some(monitor) = monitor
+                    && let Some(identity) = &monitor.identity
+                {
+                    // Only offer switching scope if the target key is not already used by another row.
+                    let other = if row.name == *identity { &monitor.name } else { identity };
+                    if !self.rows.iter().any(|candidate| candidate.name == *other) {
+                        fields.push(Spec::field(
+                            Path::Name,
+                            "Settings apply to",
+                            "Monitor settings follow this display across ports. Port settings apply to any \
+                             other display plugged into this port.",
+                            Form::Choice(vec![
+                                (format!("Any monitor on {}", monitor.name), monitor.name.clone()),
+                                (format!("This monitor: {identity}"), identity.clone()),
+                            ]),
+                        ));
+                    }
+                } else if monitor.is_none() {
                     name(
-                        "Connector",
-                        "Connected screens appear automatically; saved disconnected screens remain available.",
+                        "Connector or monitor",
+                        "Connector name (e.g. DP-1) or monitor identity (make code, model and serial). Connected \
+                         screens appear automatically; disconnected ones stay saved.",
                     );
                 }
                 if row.name != "*" {
@@ -784,14 +815,14 @@ impl Screen {
                     fields.push(Spec::key(
                         "mirror",
                         "Mirror",
-                        "Show another screen here, scaled to fit, as for a projector. Mirror the smaller screen \
+                        "Show another screen here, scaled to fit, for example on a projector. Mirror the smaller screen \
                          from the larger one.",
                         Form::Choice(sources),
                     ));
                 }
                 let mirroring = row.name != "*" && row.value.get("mirror").is_some();
                 let mut modes = vec![("Preferred resolution and refresh".into(), "preferred".into())];
-                if let Some(monitor) = self.monitors.iter().find(|monitor| monitor.name == row.name) {
+                if let Some(monitor) = monitor {
                     for mode in &monitor.modes {
                         let value = displays::mode_string(*mode);
                         modes.push((
@@ -808,7 +839,7 @@ impl Screen {
                 fields.push(Spec::key(
                     "mode",
                     "Resolution and refresh",
-                    "Choose an advertised mode. Apply previews it for 15 seconds.",
+                    "Choose a supported resolution and refresh rate. Apply previews it for 15 seconds.",
                     Form::Choice(modes),
                 ));
                 fields.push(Spec::key(
@@ -820,10 +851,10 @@ impl Screen {
                         ("90° counterclockwise", "90"),
                         ("180°", "180"),
                         ("90° clockwise", "270"),
-                        ("Mirrored", "flipped"),
-                        ("Mirrored, 90° counterclockwise", "flipped-90"),
-                        ("Mirrored, 180°", "flipped-180"),
-                        ("Mirrored, 90° clockwise", "flipped-270"),
+                        ("Flipped", "flipped"),
+                        ("Flipped, 90° counterclockwise", "flipped-90"),
+                        ("Flipped, 180°", "flipped-180"),
+                        ("Flipped, 90° clockwise", "flipped-270"),
                     ]),
                 ));
                 if mirroring {
@@ -907,8 +938,7 @@ impl Screen {
     }
     pub fn remove(&mut self) {
         if let Some(index) = self.selected {
-            if self.kind == Kind::Displays && self.monitors.iter().any(|monitor| monitor.name == self.rows[index].name)
-            {
+            if self.kind == Kind::Displays && self.row_monitor(index).is_some() {
                 let scale = self
                     .rows
                     .iter()
@@ -1017,7 +1047,7 @@ impl Screen {
             }
             if self.kind == Kind::Shortcuts {
                 for command in row.value.as_array().map_or_else(|| vec![&row.value], |array| array.iter().collect()) {
-                    let command = command.as_str().ok_or("A shortcut action must be text")?;
+                    let command = command.as_str().ok_or("A shortcut action must be text.")?;
                     if command != "none" {
                         crate::commands::parse(command)?;
                     }
@@ -1227,23 +1257,82 @@ fn describe_key(key: &str) -> String {
     key.into()
 }
 
+/// Names and tool descriptions from running plugins, used to label plugin commands.
+pub(crate) trait PluginLabels {
+    /// The plugin's name, when it is running.
+    fn plugin_name(&self, plugin: &str) -> Option<String>;
+    /// Returns the tool description from its `tools/list` entry.
+    fn tool_description(&self, plugin: &str, tool: &str) -> Option<String>;
+}
+
+/// Uses the command text as the label when plugin metadata is unavailable.
+impl PluginLabels for () {
+    fn plugin_name(&self, _plugin: &str) -> Option<String> {
+        None
+    }
+
+    fn tool_description(&self, _plugin: &str, _tool: &str) -> Option<String> {
+        None
+    }
+}
+
+impl PluginLabels for crate::plugins::Host {
+    fn plugin_name(&self, plugin: &str) -> Option<String> {
+        self.display_name(plugin)
+    }
+
+    fn tool_description(&self, plugin: &str, tool: &str) -> Option<String> {
+        crate::plugins::Host::tool_description(self, plugin, tool).map(String::from)
+    }
+}
+
 /// What a binding's command or commands do, in a few words.
-pub(super) fn describe_action(value: &Value) -> String {
+pub(super) fn describe_action(value: &Value, plugins: &dyn PluginLabels) -> String {
     match value {
-        Value::String(command) => describe_command(command),
+        Value::String(command) => describe_command(command, plugins),
         Value::Array(commands) => {
-            let parts: Vec<_> = commands.iter().filter_map(Value::as_str).map(describe_command).collect();
+            let parts: Vec<_> =
+                commands.iter().filter_map(Value::as_str).map(|command| describe_command(command, plugins)).collect();
             if parts.is_empty() { "No action".into() } else { parts.join(", then ") }
         }
         _ => "No action".into(),
     }
 }
 
-fn describe_command(command: &str) -> String {
+/// Labels `plugin <id> <tool> [json]` with the tool description and argument values, for example
+/// "Switch a device on or off (Desk lamp)".
+fn describe_tool_call(rest: &str, plugins: &dyn PluginLabels) -> Option<String> {
+    let (plugin, tool, arguments) = crate::commands::tool_call(rest).ok()?;
+    let description = plugins.tool_description(&plugin, &tool)?;
+    let description = description.trim().trim_end_matches('.');
+    let mut description = description.lines().next().unwrap_or(description).to_string();
+    let values: Vec<String> = arguments
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, value)| match value {
+            serde_json::Value::String(text) if !text.is_empty() => Some(text.clone()),
+            serde_json::Value::Number(number) => Some(number.to_string()),
+            serde_json::Value::Bool(flag) => Some(if *flag { "on" } else { "off" }.into()),
+            _ => None,
+        })
+        .collect();
+    if !values.is_empty() {
+        description = format!("{description} ({})", values.join(", "));
+    }
+    Some(description)
+}
+
+fn describe_command(command: &str, plugins: &dyn PluginLabels) -> String {
     let command = command.trim();
     let (name, rest) =
         command.split_once(char::is_whitespace).map_or((command, ""), |(name, rest)| (name, rest.trim()));
     let first = rest.split_whitespace().next().unwrap_or("");
+    if name == "plugin"
+        && let Some(described) = describe_tool_call(rest, plugins)
+    {
+        return described;
+    }
     let text = match (name, first) {
         ("", _) => "No action",
         ("none", _) => "Disabled",
@@ -1325,9 +1414,13 @@ fn describe_command(command: &str) -> String {
         ("media", "next") => "Next track",
         ("media", "previous") => "Previous track",
         ("media", "stop") => "Stop playback",
-        ("home", _) => "Smart home",
         ("colour-scheme" | "color-scheme", _) => "Colour scheme",
         _ => {
+            // Label a plugin command such as `bluetooth status` with the plugin name and remaining
+            // command text.
+            if let Some(plugin) = plugins.plugin_name(name) {
+                return if rest.is_empty() { plugin } else { format!("{plugin}: {rest}") };
+            }
             let mut text = command.replace('-', " ");
             if let Some(first) = text.get_mut(0..1) {
                 first.make_ascii_uppercase();
@@ -1342,6 +1435,43 @@ fn describe_command(command: &str) -> String {
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
     use super::*;
+
+    /// Supplies Timers and lamp plugin metadata to the shortcuts editor.
+    struct Running;
+
+    impl PluginLabels for Running {
+        fn plugin_name(&self, plugin: &str) -> Option<String> {
+            match plugin {
+                "home" => Some("Lamps".into()),
+                "timers" => Some("Timers".into()),
+                _ => None,
+            }
+        }
+
+        fn tool_description(&self, plugin: &str, tool: &str) -> Option<String> {
+            match (plugin, tool) {
+                ("home", "toggle") => Some("Switch a device on or off.".into()),
+                ("timers", "start") => Some("Start a timer\nwith more said here".into()),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_commands_are_labelled_by_their_tools() {
+        let label = |command: &str| describe_action(&Value::String(command.into()), &Running);
+        assert_eq!(label(r#"plugin home toggle {"device": "Desk lamp"}"#), "Switch a device on or off (Desk lamp)");
+        assert_eq!(label(r#"plugin timers start {"minutes": 10, "loud": true}"#), "Start a timer (on, 10)");
+        assert_eq!(label("plugin timers start"), "Start a timer");
+        // Match a plugin command such as `home` by its plugin ID.
+        assert_eq!(label("home toggle Desk lamp"), "Lamps: toggle Desk lamp");
+        assert_eq!(label("home"), "Lamps");
+        // Fall back to the command text when its plugin is stopped.
+        assert_eq!(describe_action(&Value::String("home toggle Desk lamp".into()), &()), "Home toggle Desk lamp");
+        assert_eq!(describe_action(&Value::String("plugin home toggle".into()), &()), "Plugin home toggle");
+        // Tileception's own commands keep their labels.
+        assert_eq!(label("lock"), "Lock the screen");
+    }
 
     fn displays(source: &str) -> Screen {
         let field = FIELDS.iter().position(|field| field.key == "outputs").unwrap();
@@ -1395,6 +1525,80 @@ mod tests {
         let Ok(Refresh::New(mut fresh)) = screen.refreshed(AUTO) else { panic!("an untouched screen is read again") };
         fresh.keep_view(&screen);
         assert_eq!(fresh.edit.as_ref().map(|(_, input)| input.text.as_str()), Some("auto"));
+    }
+
+    fn monitor(connector: &str, identity: Option<&str>) -> displays::Monitor {
+        displays::Monitor {
+            name: connector.into(),
+            identity: identity.map(Into::into),
+            width: 1920.,
+            height: 1080.,
+            scale: None,
+            auto_scale: 1.,
+            modes: Vec::new(),
+        }
+    }
+
+    fn row_named(screen: &Screen, name: &str) -> usize {
+        screen.rows.iter().position(|row| row.name == name).unwrap()
+    }
+
+    #[test]
+    fn a_monitor_uses_its_own_row_over_its_connector() {
+        let mut screen = displays("[outputs.DP-1]\nscale = 1.5\n[outputs.\"DEL DELL U2720Q 8XYZ123\"]\nscale = 2\n");
+        screen.monitors.push(monitor("DP-1", Some("DEL DELL U2720Q 8XYZ123")));
+        let own = row_named(&screen, "DEL DELL U2720Q 8XYZ123");
+        let port = row_named(&screen, "DP-1");
+        assert_eq!(screen.row_monitor(own).map(|found| found.name.as_str()), Some("DP-1"));
+        assert!(screen.row_monitor(port).is_none());
+        assert!(screen.row_for_other_monitors(port));
+        // Another monitor on the port uses the port's row.
+        screen.monitors[0] = monitor("DP-1", Some("GSM LG HDR 4K"));
+        assert!(screen.row_monitor(own).is_none());
+        assert!(screen.row_monitor(port).is_some());
+    }
+
+    #[test]
+    fn settings_move_from_the_port_to_the_monitor() {
+        let mut screen = displays("[outputs.DP-1]\nscale = 1.5\n");
+        screen.monitors.push(monitor("DP-1", Some("DEL DELL U2720Q 8XYZ123")));
+        screen.selected = Some(row_named(&screen, "DP-1"));
+        let fields = screen.fields(&[], &[]);
+        let applies = fields.iter().find(|field| field.label == "Settings apply to").unwrap().clone();
+        screen.set_text(&applies, "DEL DELL U2720Q 8XYZ123").unwrap();
+        let source = screen.source().unwrap();
+        assert!(source.contains("[outputs.\"DEL DELL U2720Q 8XYZ123\"]"), "{source}");
+        assert!(!source.contains("DP-1"), "{source}");
+        assert!(screen.row_monitor(screen.selected.unwrap()).is_some());
+        // Without an identity, or with both rows saved, there is no choice.
+        let mut plain = displays("[outputs.DP-1]\nscale = 1.5\n");
+        plain.monitors.push(monitor("DP-1", None));
+        plain.selected = Some(0);
+        assert!(plain.fields(&[], &[]).iter().all(|field| field.label != "Settings apply to"));
+        let mut both = displays("[outputs.DP-1]\nscale = 1.5\n[outputs.\"DEL DELL U2720Q 8XYZ123\"]\nscale = 2\n");
+        both.monitors.push(monitor("DP-1", Some("DEL DELL U2720Q 8XYZ123")));
+        both.selected = Some(row_named(&both, "DEL DELL U2720Q 8XYZ123"));
+        assert!(both.fields(&[], &[]).iter().all(|field| field.label != "Settings apply to"));
+    }
+
+    #[test]
+    fn the_map_orders_screens_as_the_desktop_does() {
+        // Monitor names sort opposite to connector names (DEL < SAM vs DP-1 < DP-2).
+        let mut screen =
+            displays("[outputs.\"SAM Odyssey G5\"]\nscale = 1\n[outputs.\"DEL DELL U2720Q 8XYZ123\"]\nscale = 1\n");
+        screen.monitors.push(monitor("DP-1", Some("SAM Odyssey G5")));
+        screen.monitors.push(monitor("DP-2", Some("DEL DELL U2720Q 8XYZ123")));
+        let samsung = row_named(&screen, "SAM Odyssey G5");
+        let dell = row_named(&screen, "DEL DELL U2720Q 8XYZ123");
+        let rects = screen.display_rects();
+        let place =
+            |row: usize| rects.iter().find(|(index, _)| *index == row).map(|(_, rect)| (rect.x, rect.y)).unwrap();
+        // DP-1 is placed left of DP-2, matching desktop arrangement.
+        assert_eq!(place(samsung), (0., 0.));
+        assert_eq!(place(dell), (1920., 0.));
+        let mut desktop = ["DP-2".to_string(), "DP-1".into()];
+        desktop.sort_by(|first, second| crate::outputs::arrangement_order(first, second));
+        assert_eq!(desktop, ["DP-1", "DP-2"]);
     }
 
     #[test]

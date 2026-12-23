@@ -81,7 +81,8 @@ impl Tileception {
         if let Some(problem) = resource["problem"].as_str() {
             problem.into()
         } else if resource["connected"] == true {
-            format!("Connected: {} devices", resource["devices"].as_array().map_or(0, Vec::len))
+            let count = resource["devices"].as_array().map_or(0, Vec::len);
+            format!("Connected: {count} {}", if count == 1 { "device" } else { "devices" })
         } else {
             "Disconnected".into()
         }
@@ -126,9 +127,9 @@ impl Tileception {
             .collect()
     }
 
-    /// `tileception msg home ...`: folding, the view and the selection are
-    /// the panel's; what reaches devices goes to the plugin, which answers
-    /// later.
+    /// Sends device commands from `tileception msg home ...` to the plugin for an asynchronous
+    /// reply. Run `tileception msg plugin home panel ...` to fold the block, switch views or select
+    /// a row.
     pub fn home_command(&mut self, command: HomeCommand, text: &str) -> Result<String, String> {
         if let HomeCommand::Enable(wanted) = command {
             let value = if wanted { "true" } else { "false" };
@@ -139,18 +140,9 @@ impl Tileception {
             return Ok(format!("home.enabled = {value} in {}", path.display()));
         }
         if !self.config.file.home.enabled {
-            return Err("the smart home is switched off: set enabled = true under [home], \
-                 or run `tileception msg home enable`"
-                .into());
+            return Err("the smart home is switched off: turn it on in Settings > Smart home".into());
         }
-        match command {
-            HomeCommand::Fold(folded) => self.panel_fold(PLUGIN, folded).map(|()| String::new()),
-            HomeCommand::View(all) => {
-                self.panel_view(PLUGIN, if all { "All" } else { "Rooms" }).map(|()| String::new())
-            }
-            HomeCommand::Select(name) => self.panel_select(PLUGIN, &name).map(|()| String::new()),
-            _ => self.plugin_command(PLUGIN, "command", json!({ "text": text })),
-        }
+        self.plugin_command(PLUGIN, "command", json!({ "text": text }))
     }
 }
 
@@ -168,10 +160,6 @@ pub enum HomeCommand {
     /// Why a device is unreachable, and what to check.
     Why(String),
     Set(String, Wanted),
-    Select(String),
-    Fold(bool),
-    /// `true` for one list, `false` for rooms.
-    View(bool),
     AllOff,
     /// Writes `enabled` under `[home]` in config.toml.
     Enable(bool),
@@ -204,7 +192,6 @@ pub fn parse(rest: &str) -> Result<HomeCommand, String> {
         "toggle" => HomeCommand::Set(named()?, Wanted::Toggle),
         "on" => HomeCommand::Set(named()?, Wanted::Change(Change::Switch(true))),
         "off" => HomeCommand::Set(named()?, Wanted::Change(Change::Switch(false))),
-        "select" => HomeCommand::Select(named()?),
         "brightness" => {
             let (name, value) = valued()?;
             HomeCommand::Set(name, Wanted::Change(Change::Brightness(percent(&value)?.max(1))))
@@ -242,10 +229,9 @@ pub fn parse(rest: &str) -> Result<HomeCommand, String> {
             HomeCommand::Set(name, Wanted::Change(Change::Fan(speed)))
         }
         "all-off" => HomeCommand::AllOff,
-        "fold" => HomeCommand::Fold(true),
-        "unfold" => HomeCommand::Fold(false),
-        "rooms" => HomeCommand::View(false),
-        "all" => HomeCommand::View(true),
+        "select" | "fold" | "unfold" | "rooms" | "all" => {
+            return Err(format!("`home {sub}` has moved. Use `tileception msg plugin home panel ...`."));
+        }
         "enable" => HomeCommand::Enable(true),
         "disable" => HomeCommand::Enable(false),
         other => return Err(format!("unknown home command {other:?}")),
@@ -257,7 +243,7 @@ Usage: tileception home <command>
 
   import      fetch your Tuya devices (names, rooms, local keys) from the
               Tuya IoT Platform once; afterwards they are controlled on the
-              LAN only. Asks for the project's Access ID, data center and
+              LAN only. Asks for the project's Access ID, data centre and
               Access Secret. Options: --client-id ID, --region eu|we|us|ue|in|cn|sg,
               --secret-file PATH, --cloud-sensors / --no-cloud-sensors,
               --startup-refresh / --no-startup-refresh,
@@ -432,12 +418,12 @@ fn import(
     let region = match region {
         Some(region) => region,
         None => {
-            println!("Data centers: {}", tileception_home::cloud::REGIONS);
-            ask("Data center (shown on the project's overview): ")?
+            println!("Data centres: {}", tileception_home::cloud::REGIONS);
+            ask("Data centre (shown on the project's overview): ")?
         }
     };
     if tileception_home::cloud::host(&region).is_none() {
-        return Err(format!("unknown data center {region:?}; use {}", tileception_home::cloud::REGIONS));
+        return Err(format!("unknown data centre {region:?}; use {}", tileception_home::cloud::REGIONS));
     }
     let credentials = tileception_home::cloud::Credentials {
         client_id: client_id.clone(),
@@ -489,7 +475,8 @@ fn import(
     }
     store::save(file, &imported)?;
 
-    println!("\nSaved {} devices to {}:", imported.devices.len(), file.display());
+    let count = imported.devices.len();
+    println!("\nSaved {count} {} to {}:", if count == 1 { "device" } else { "devices" }, file.display());
     for device in &imported.devices {
         let place = [device.home.clone(), device.room.clone()].into_iter().flatten().collect::<Vec<_>>().join(", ");
         let found = match (&device.host, &device.version) {
@@ -533,7 +520,8 @@ fn status(file: &std::path::Path) -> Result<(), String> {
 fn simulate(file: &std::path::Path) -> Result<(), String> {
     let household = tileception_home::sim::household().map_err(|err| err.to_string())?;
     store::save(file, &household.file)?;
-    println!("Simulating {} devices; device file: {}", household.file.devices.len(), file.display());
+    let count = household.file.devices.len();
+    println!("Simulating {count} {}; device file: {}", if count == 1 { "device" } else { "devices" }, file.display());
     println!("Point [home] devices to this file in a test config. Press Ctrl+C to stop.");
     loop {
         std::thread::sleep(Duration::from_secs(3600));
@@ -639,6 +627,10 @@ mod tests {
             Ok(HomeCommand::Set("Airco".into(), Wanted::Change(Change::Target(21.5))))
         );
         assert!(parse("brightness Couch 200").is_err());
+        // The panel command handles folding, view changes and row selection.
+        for moved in ["fold", "unfold", "rooms", "all", "select Couch"] {
+            assert!(parse(moved).is_err_and(|error| error.contains("plugin home panel")), "{moved}");
+        }
         assert!(parse("toggle").is_err());
     }
 }

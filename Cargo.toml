@@ -1,10 +1,23 @@
 [workspace]
 resolver = "2"
-members = ["crates/tileception-core", "crates/tileception-updates", "crates/tileception-handoff", "crates/tileception-media", "crates/tileception-acp", "crates/tileception-home", "crates/tileception"]
-exclude = ["crates/tileception-apps", "crates/tileception-auth", "crates/tileception-notify"]
+members = [
+  "crates/tileception-core",
+  "crates/tileception-updates",
+  "crates/tileception-handoff",
+  "crates/tileception-media",
+  "crates/tileception-acp",
+  "crates/tileception-home",
+  "crates/tileception",
+]
+exclude = [
+  "crates/tileception-apps",
+  "crates/tileception-auth",
+  "crates/tileception-notify",
+  "crates/tileception-handoff-web",
+]
 
 [workspace.package]
-version = "0.30.0"
+version = "0.32.0"
 edition = "2024"
 license = "MIT"
 

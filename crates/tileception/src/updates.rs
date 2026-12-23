@@ -242,7 +242,6 @@ pub struct Updates {
     firmware: Arc<AtomicBool>,
     /// This instance may run the update manager at all.
     allowed: bool,
-    pub(crate) popover: popover::Popover,
     pub(crate) window: window::Window,
 }
 
@@ -733,7 +732,7 @@ impl Tileception {
 
     /// Something the chip, the popover or the window shows has changed.
     pub(crate) fn updates_changed(&mut self) {
-        self.settle_updates_popover_focus();
+        self.chip_popover_changed();
         self.updates.window.invalidate();
         if self.launcher.open {
             self.refresh_updates_rows();
@@ -1229,7 +1228,7 @@ impl Tileception {
             }
             UpdatesCommand::Repair => {
                 if !self.updates.repairable() {
-                    return Err("No package repair is needed".into());
+                    return Err("no package repair is needed".into());
                 }
                 self.updates_start(Task::Repair)?;
             }
@@ -1358,7 +1357,11 @@ impl Tileception {
         let mut text = match (totals.count, totals.security) {
             (0, _) if updates.snapshot.error.is_some() => "updates could not be listed".to_string(),
             (0, _) => "up to date".to_string(),
+            (1, 0) => format!("1 update, {}", backend::human_size(totals.bytes)),
             (count, 0) => format!("{count} updates, {}", backend::human_size(totals.bytes)),
+            (1, security) => {
+                format!("1 update, {security} for security, {}", backend::human_size(totals.bytes))
+            }
             (count, security) => {
                 format!("{count} updates, {security} for security, {}", backend::human_size(totals.bytes))
             }
@@ -1415,6 +1418,7 @@ impl Tileception {
             };
             let along = match update.dependencies.len() {
                 0 => String::new(),
+                1 => " +1 dependency".to_string(),
                 count => format!(" +{count} dependencies"),
             };
             if update.only_dependencies() {
@@ -1457,7 +1461,9 @@ impl Tileception {
         }
         let leftovers = kernels::leftovers(&self.updates.snapshot.packages);
         if !leftovers.is_empty() {
-            text.push_str(&format!("{} leftover packages\n", leftovers.len()));
+            let count = leftovers.len();
+            let noun = if count == 1 { "package" } else { "packages" };
+            text.push_str(&format!("{count} leftover {noun}\n"));
         }
         text
     }

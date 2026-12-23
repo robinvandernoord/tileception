@@ -39,8 +39,10 @@ taking the version from the crates.io index. Source compilation is disabled to
 keep installation usable on small machines. If no binary is available, report
 the failure and wait for the release to become available.
 `make deps` also runs this tool installation before checking system packages.
-It installs rustfmt and Clippy through rustup too; for a Rust installation
-without rustup, both tools must already be available.
+`make deps` uses rustup to install rustfmt and Clippy. If you have Rust without
+rustup, install both tools beforehand. `make deps` prompts before installing
+system packages. Run `make deps YES=1` to skip the prompt, for example in CI or
+a container without a terminal.
 
 On a machine with more than 4 GB of RAM, the simplest setup is local execution:
 
@@ -64,7 +66,8 @@ uses cargo-plane 0.2's unattended setup to reuse the configured `codespace`
 remote or create one when needed. New machines request at least 16 GB of RAM
 (normally 4 CPUs) and a 30-minute idle timeout. Setup installs the basic remote
 Rust build tools. The target then runs `apt-get update` on that machine and
-installs only this project's build dependencies and `dbus-daemon` for tests.
+installs only this project's build and test dependencies. Tests need OpenH264
+for handoff video and `dbus-daemon` for a private session bus.
 It always selects the named `codespace` remote, even if another builder is
 currently selected. Repeating the target refreshes dependencies on the same
 machine. Creation options do not resize an existing Codespace.
@@ -109,12 +112,19 @@ Replace `cargo build`, `check`, `test`, `clippy`, `run` and `fmt` with
 preserving arguments and the `--` separator. Formatting still runs locally;
 `make deps` prepares the local rustfmt and Clippy components.
 
-`tileception-apps`, `tileception-auth` and `tileception-notify` have independent
-workspaces. Root `--workspace` commands do not check or test them. Run commands
+`make test` checks for OpenH264 on the builder and runs the workspace tests
+with `TILECEPTION_REQUIRE_OPENH264=1`. The handoff video tests fail if they
+cannot load the library. Run `make test REQUIRE_OPENH264=0` to let them skip
+when OpenH264 is unavailable.
+
+`tileception-apps`, `tileception-auth`, `tileception-notify` and
+`tileception-handoff-web` have independent workspaces. Root `--workspace` commands do not check or test them. Run commands
 from each crate's directory, as Make does. Their tests run on the builder;
 Make uses `cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test` to
 clear the builder's session bus variable for tests that start a private bus.
 The plain Cargo invocation inside `exec` runs on the selected builder.
+`make test` also runs the browser client's tests in
+`crates/tileception-handoff-web/tests` locally with Node.js (`node --test`).
 
 `cargo plane build` copies binaries back to `target/`; `cargo plane run` builds
 on the builder and runs locally. For locally runnable artifacts, match the
@@ -146,12 +156,24 @@ what was tried.
 
 ## Roadmap
 
-Track future work in [GitHub Issues](https://github.com/robinvandernoord/tileception/issues?q=is%3Aissue+is%3Aopen+label%3Aroadmap).
-Use the `roadmap` label with a `horizon:`, `area:` and `status:` label.
-When you start working on a GitHub issue, add the `claimed` label and link
-your work in the issue. If it is already claimed, check who is working on
-it and coordinate before starting. Remove the label when you finish or
-release the issue for someone else to pick up.
+Track work in [GitHub Issues](https://github.com/robinvandernoord/tileception/issues?q=is%3Aissue+is%3Aopen+label%3Ahorizon%3Anext%2Chorizon%3Alater%2Chorizon%3Asomeday)
+and the [work queue board](https://github.com/users/robinvandernoord/projects/2).
+Use these labels to track issues and PRs.
+
+- `type:` marks an issue as a `bug` or `feature`. `area:` identifies the affected
+  part of the project.
+- `horizon:` (`next`, `later` or `someday`) puts the issue on the roadmap.
+- Every open issue has one `stage:` label. Robin handles `new`, `decide` and
+  `test`. Agents handle `triage`, `build`, `review`, `fix` and `copy`. Issues
+  labeled `idea`, `investigate` or `planned` are in the backlog. A `blocked`
+  issue needs someone else to act.
+- `from:user` marks a user report. `requires:hardware` means testing requires
+  specific hardware.
+- Split the commits again before merging a PR labeled `merge:split`.
+
+Keep the stage label on the issue, including while its PR is open. When you
+start work, set the stage and link your work in the issue. If the issue already
+has an agent stage, check who is working on it and coordinate before starting.
 Keep lasting design decisions in [Architecture and design decisions](docs/architecture.md).
 
 ## Buttons

@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::frame_timing::FrameDone;
-use crate::{Tileception, cursor::Cursor, mirror::Mirror};
+use crate::{Tileception, mirror::Mirror};
 use smithay::{
     backend::{
         allocator::{
@@ -98,7 +98,6 @@ const STILL_POLL: Duration = Duration::from_millis(100);
 pub struct Udev {
     pub session: LibSeatSession,
     pub renderer: GlesRenderer,
-    pub cursor: Cursor,
     gpus: Vec<Gpu>,
     render_pending: bool,
     /// The timer that looks again for changes while frames come out empty.
@@ -475,7 +474,6 @@ pub fn init(
     state.udev = Some(Box::new(Udev {
         session: session.clone(),
         renderer,
-        cursor: Cursor::load(state.scale),
         gpus,
         render_pending: false,
         poll: None,
@@ -762,15 +760,20 @@ impl Tileception {
         };
         let wl_mode = WlMode::from(mode);
         let (width_mm, height_mm) = connector.size().unwrap_or((0, 0));
+        let identity = crate::edid::for_connector(manager.device(), connector.handle());
         let output = Output::new(
             name.clone(),
             PhysicalProperties {
                 size: (width_mm as i32, height_mm as i32).into(),
                 subpixel: connector.subpixel().into(),
-                make: "Unknown".into(),
-                model: "Unknown".into(),
+                make: identity.as_ref().map_or_else(|| "Unknown".into(), |identity| identity.make.clone()),
+                model: identity.as_ref().map_or_else(|| "Unknown".into(), |identity| identity.model.clone()),
             },
         );
+        if let Some(identity) = &identity {
+            tracing::info!("{name}: monitor {:?}", identity.key());
+        }
+        crate::edid::remember(&output, identity.as_ref());
         output.set_preferred(wl_mode);
         for mode in connector.modes() {
             output.add_mode(WlMode::from(*mode));
@@ -863,7 +866,7 @@ impl Tileception {
                 .iter()
                 .find(|candidate| WlMode::from(**candidate) == mode)
                 .copied()
-                .ok_or_else(|| format!("{} does not advertise the requested mode", output.name()))?;
+                .ok_or_else(|| format!("{} does not support the requested mode", output.name()))?;
             let mode_changed = lit.mode != mode;
             if mode_changed {
                 let renderer = gpu.renderer.as_mut().unwrap_or(&mut udev.renderer);
@@ -1146,11 +1149,8 @@ impl Tileception {
                         state.process_captures(&mut udev.renderer, Some(&scene));
                         state.draw_for_mirrors(&mut udev.renderer, &scene);
                         let renderer = gpu.renderer.as_mut().unwrap_or(&mut udev.renderer);
-                        let mut elements = if state.is_active_output() {
-                            state.cursor_elements(renderer, &mut udev.cursor)
-                        } else {
-                            Vec::new()
-                        };
+                        let mut elements =
+                            if state.is_active_output() { state.drawn_pointer(renderer) } else { Vec::new() };
                         let elements = if let Some(secondary) = gpu.renderer.as_mut() {
                             let size = state.output_pixels();
                             // The pointer is drawn by the secondary GPU itself, so

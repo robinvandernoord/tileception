@@ -1,5 +1,5 @@
 //! The `bluetooth` plugin: paired devices through BlueZ in the panel block,
-//! `bt` in the launcher and `tileception msg bluetooth`.
+//! `bt` in the launcher and `tileception msg plugin bluetooth <tool>`.
 //!
 //! It also reconnects devices that were connected before the computer slept
 //! or the adapter was switched off, and says why when that fails. BlueZ
@@ -493,7 +493,7 @@ impl BluetoothPlugin {
         items.extend(paired.iter().map(|device| Item::Row(row(device, shared.connecting.contains(&device.path)))));
         if shared.searching {
             let nearby = state.nearby();
-            let detail = if nearby.is_empty() { "Searching\u{2026}" } else { "Click a switch to pair" };
+            let detail = if nearby.is_empty() { "Searching..." } else { "Click a switch to pair" };
             items.push(Item::Group(Group {
                 title: "Nearby".into(),
                 detail: Some(detail.into()),
@@ -501,6 +501,7 @@ impl BluetoothPlugin {
                     .into_iter()
                     .map(|device| Item::Row(nearby_row(device, shared.pairing.contains(&device.path))))
                     .collect(),
+                visible: None,
             }));
         } else if paired.is_empty() {
             block.notice = Some(Notice {
@@ -519,11 +520,13 @@ impl BluetoothPlugin {
                     title: search.into(),
                     enabled: true,
                     action: Some(tool_action("search", json!({ "on": searching }))),
+                    ..FooterAction::default()
                 },
                 FooterAction {
                     title: "Switch off".into(),
                     enabled: true,
                     action: Some(tool_action("power", json!({ "on": false }))),
+                    ..FooterAction::default()
                 },
             ],
         });
@@ -588,7 +591,7 @@ impl BluetoothPlugin {
         json!({ "rows": rows })
     }
 
-    /// `tileception msg bluetooth ...`.
+    /// Runs a one-line Bluetooth command such as `connect Headphones` through the `command` tool.
     fn command(&self, text: &str) -> Result<String, String> {
         let text = text.trim();
         let (verb, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
@@ -669,7 +672,13 @@ impl Plugin for BluetoothPlugin {
             answer,
             tool("forget", "Unpair a device", &["device"]),
             tool("reconnect", "Reconnect devices that were connected before sleep or the adapter going off", &[]),
-            tool("command", "Run a `tileception msg bluetooth` command, such as `status`", &["text"]),
+            tool("status", "List Bluetooth adapters and paired devices, including status and errors", &[]),
+            tool(
+                "command",
+                "Run a command in words: status, on, off, reconnect, connect <device>, disconnect <device>, search, \
+                 stop, pair <device>, confirm, reject or forget <device>",
+                &["text"],
+            ),
         ])
     }
 
@@ -693,6 +702,7 @@ impl Plugin for BluetoothPlugin {
             "forget" => self.forget(&text("device")),
             "reconnect" => self.reconnect_now().map(|names| json!({ "reconnecting": names })),
             "command" => self.command(&text("text")).map(|text| json!({ "text": text })),
+            "status" => Ok(json!({ "text": self.status() })),
             _ => Err(format!("Unknown tool {name}")),
         }
     }
@@ -847,7 +857,7 @@ fn prompt_card(prompt: &Prompt, state: &State) -> Card {
 
 fn nearby_detail(device: &Device, pairing: bool) -> &'static str {
     match device.rssi {
-        _ if pairing => "Pairing\u{2026}",
+        _ if pairing => "Pairing...",
         Some(rssi) if rssi >= -60 => "Close by",
         Some(rssi) if rssi >= -80 => "In range",
         Some(_) => "Far away",
@@ -1060,7 +1070,7 @@ fn watch_answers(
 fn detail(device: &Device, connecting: bool) -> String {
     let status = match (device.connected, connecting) {
         (true, _) => "Connected",
-        (false, true) => "Connecting\u{2026}",
+        (false, true) => "Connecting...",
         (false, false) => "Not connected",
     };
     match device.battery.filter(|_| device.connected) {
@@ -1090,7 +1100,7 @@ fn chips(state: &State) -> Bar {
         Some(percent) if percent <= 30 => Tint::Warm,
         _ => Tint::Accent,
     };
-    Bar { chips: vec![BarChip { label, icon: Some(icon.into()), tint, action: None }] }
+    Bar { chips: vec![BarChip { label, icon: Some(icon.into()), tint, ..BarChip::default() }] }
 }
 
 /// A paired device's row: the switch connects it.
@@ -1897,7 +1907,7 @@ mod tests {
         let mouse = row(state.device(MOUSE).unwrap(), true);
         let switch = mouse.switch.unwrap();
         assert!(!switch.checked && switch.pending);
-        assert_eq!(mouse.detail, "Connecting\u{2026}");
+        assert_eq!(mouse.detail, "Connecting...");
         assert_eq!(switch.action, Some(tool_action("toggle", json!({ "device": MOUSE }))));
     }
 
@@ -2366,8 +2376,7 @@ mod tests {
         let (sender, _changes) = mpsc::channel();
         let client = bus.connect();
         plugin.run(client.clone(), Some(client), false, Notifier { sender });
-        let status =
-            |plugin: &mut BluetoothPlugin| plugin.call("command", &json!({ "text": "" })).unwrap()["text"].to_string();
+        let status = |plugin: &mut BluetoothPlugin| plugin.call("status", &json!({})).unwrap()["text"].to_string();
         wait_for("both connected", || {
             let text = status(&mut plugin);
             text.contains("Headphones [00:11:22:33:44:55] connected")

@@ -24,7 +24,7 @@ use crate::{
     lock::{LockState, Shown},
     render::OutputElement,
     shapes::Shape,
-    ui::{Align, Button, Look, Painter, Style, ago, ease_out, glyph},
+    ui::{Align, Button, IconState, Look, Painter, Style, ago, ease_out, glyph},
 };
 
 #[derive(Default)]
@@ -90,7 +90,8 @@ const LOCAL_CATEGORY: &str = "x-tileception.local";
 /// The category of questions waiting for an answer, which stay off a lock screen.
 const PROMPT_CATEGORY: &str = "x-tileception.prompt";
 
-/// The category of the built-in alarms (Timers), which ring until dismissed.
+/// Notification category for alarms that ring until dismissed. Timers and other programs can use
+/// it, as described in `docs/plugins.md`.
 pub const ALARM_CATEGORY: &str = "x-tileception.alarm";
 
 /// How many notifications Page Up and Page Down scroll the panel by.
@@ -134,7 +135,8 @@ impl crate::ui::PointerAction for PointerAction {
                 state.toggle_lock_screen_app(desktop_entry.as_deref(), app_name)
             }
             Self::Close { identifier, kind: NotificationKind::Local, .. } => {
-                state.close_local_notification(*identifier)
+                state.close_local_notification(*identifier);
+                state.computer_prompt_closed(*identifier);
             }
             Self::Invoke { identifier, kind: NotificationKind::Local, key } => state.local_action(*identifier, key),
             Self::Close { identifier, kind: NotificationKind::Question, .. } => {
@@ -486,8 +488,18 @@ impl Tileception {
         }
     }
 
+    /// Whether the notification is still active. The history keeps closed
+    /// notifications, whose apps no longer listen for actions under the
+    /// freedesktop notification spec.
+    fn notification_live(&self, notification: &Notification) -> bool {
+        self.notifications.active.contains_key(&notification.id)
+    }
+
     /// What a click on the card does: its default action, if it has one.
     fn open_notification(&mut self, notification: &Notification) {
+        if !self.notification_live(notification) {
+            return;
+        }
         if notification.default_action {
             self.press_notification_button(notification, "default");
         } else if let Some((key, _)) = notification.actions.first() {
@@ -592,6 +604,11 @@ impl Tileception {
         }
     }
 
+    /// Whether one of Tileception's own notifications is still up.
+    pub fn local_notification_shows(&self, notification_id: u32) -> bool {
+        self.notifications.active.contains_key(&notification_id)
+    }
+
     pub fn close_local_notification(&mut self, notification_id: u32) {
         self.notifications.local_actions.remove(&notification_id);
         if self.notifications.active.remove(&notification_id).is_some() {
@@ -679,6 +696,11 @@ impl Tileception {
     /// Tileception's own lock screen has just come up: what it shows of
     /// notifications starts from nothing.
     pub fn notifications_locked(&mut self) {
+        self.notifications.while_locked.clear();
+    }
+
+    /// The session unlocked: drop notifications retained for the lock screen.
+    pub fn notifications_unlocked(&mut self) {
         self.notifications.while_locked.clear();
     }
 
@@ -845,10 +867,16 @@ impl Tileception {
     /// The cards on screen: popups in the bottom right corner, newest
     /// lowest, or the history in the panel, newest first.
     fn notification_cards(&self) -> Vec<Card> {
+        let cards_top = self.notifications.open.then(|| self.panel_controls().cards_top);
+        self.notification_cards_from(cards_top)
+    }
+
+    /// [`Self::notification_cards`] with the open panel's
+    /// [`PanelControls::cards_top`], for callers that laid the panel out.
+    fn notification_cards_from(&self, cards_top: Option<f64>) -> Vec<Card> {
         let screen = self.usable_rect();
-        if self.notifications.open {
+        if let Some(mut next_top) = cards_top {
             let panel = self.notification_panel();
-            let mut next_top = self.panel_controls().cards_top;
             let width = panel.w - 24.0;
             let mut cards = Vec::new();
             for notification in self.notifications.history.iter().rev().skip(self.notifications.offset) {
@@ -934,7 +962,7 @@ impl Tileception {
             cursor = placed.bottom() + 12.0;
             placed
         });
-        let icon = (preview.is_none() && self.notification_icon(&notification, ICON).is_some())
+        let icon = (preview.is_none() && !self.notification_icon(&notification, ICON).is_missing())
             .then(|| Rect::new(left + 16.0, cursor + 2.0, ICON as f64, ICON as f64));
         let text_x = icon.map_or(left + 16.0, |icon_rect| icon_rect.right() + 12.0);
         let text_w = left + width - 16.0 - text_x;
@@ -959,7 +987,8 @@ impl Tileception {
         };
         let body = Rect::new(text_x, summary.bottom() + 2.0, text_w, body_h);
         cursor = body.bottom().max(icon.map_or(0.0, |icon_rect| icon_rect.bottom()));
-        let count = if locked.is_some() { 0 } else { notification.actions.len() };
+        let count =
+            if locked.is_some() || !self.notification_live(&notification) { 0 } else { notification.actions.len() };
         let actions = if count > 0 {
             let top = cursor + 12.0;
             let gap = 8.0;
@@ -996,10 +1025,14 @@ impl Tileception {
         self.notification_cards().into_iter().find(|card| card.notification.id == notification_id)?.bell
     }
 
+    /// Whether the panel is open and has the mode switch.
+    fn shows_mode_switch(&self) -> bool {
+        self.notifications.open && self.builtin_notifications() && self.notifications.service.is_some()
+    }
+
     /// Where the mode switch is, while the panel shows it.
     pub(crate) fn mode_switch_area(&self) -> Option<Rect> {
-        (self.notifications.open && self.builtin_notifications() && self.notifications.service.is_some())
-            .then(|| self.panel_controls().dnd)
+        self.shows_mode_switch().then(|| self.panel_controls().dnd)
     }
 
     pub fn notifications_contain(&self, point: Point) -> bool {
@@ -1020,14 +1053,16 @@ impl Tileception {
 
     pub(crate) fn notification_pointer_target(&self, point: Point) -> Option<crate::ui::PointerTarget> {
         use crate::ui::PointerTarget;
+        let mut cards_top = None;
         if self.notifications.open {
             // The menus go over everything else in the panel.
             if let Some(target) = self.sound_menu_pointer_target(point) {
                 return target;
             }
             let controls = self.panel_controls();
-            if let Some(area) = self.mode_switch_area()
-                && let Some(target) = self.switch_pointer_target(area, point)
+            cards_top = Some(controls.cards_top);
+            if self.shows_mode_switch()
+                && let Some(target) = self.switch_pointer_target(controls.dnd, point)
             {
                 return target;
             }
@@ -1041,7 +1076,7 @@ impl Tileception {
                 return Some(target);
             }
         }
-        for card in self.notification_cards() {
+        for card in self.notification_cards_from(cards_top) {
             let notification = &card.notification;
             let kind = self.notification_kind(notification);
             if let Some(close) = card.close.filter(|close| close.contains(point)) {
@@ -1072,6 +1107,7 @@ impl Tileception {
                 }
             }
             if notification.default_action
+                && self.notification_live(notification)
                 && card.rect.contains(point)
                 && kind == NotificationKind::Service
                 && card.close.is_some()
@@ -1201,9 +1237,10 @@ impl Tileception {
         let theme = &self.theme;
         let pointer = Point::new(self.pointer.x, self.pointer.y);
         let mut painter = Painter::new(self, renderer);
-        if self.notifications.open {
+        let laid_out = self.notifications.open.then(|| self.panel_controls());
+        let mode_switch = laid_out.as_ref().filter(|_| self.shows_mode_switch()).map(|controls| controls.dnd);
+        if let Some(controls) = &laid_out {
             let panel = self.notification_panel();
-            let controls = self.panel_controls();
             painter.edge_panel(panel, false);
             let title = Style::new(theme.font_size * 1.3, theme.text).bold();
             let (title_w, _) = painter.text(
@@ -1242,7 +1279,7 @@ impl Tileception {
             self.draw_controls(&mut painter, &controls.controls, pointer);
             self.draw_panel_blocks(&mut painter, &controls.plugins, pointer);
 
-            if let Some(area) = self.mode_switch_area() {
+            if let Some(area) = mode_switch {
                 self.draw_mode_switch(&mut painter, area, pointer);
             }
             painter.fill(Rect::new(panel.x + 12.0, controls.cards_top - 10.0, panel.w - 24.0, 1.0), theme.border, 0.0);
@@ -1307,7 +1344,7 @@ impl Tileception {
             painter.key_hints(&hints, panel.x + 18.0, panel.bottom() - 26.0, false);
         }
 
-        for card in self.notification_cards() {
+        for card in self.notification_cards_from(laid_out.as_ref().map(|controls| controls.cards_top)) {
             if card.popup {
                 // Slides in from the right edge.
                 let age = card.notification.created.elapsed().map(|elapsed| elapsed.as_secs_f64()).unwrap_or(1.0);
@@ -1319,7 +1356,7 @@ impl Tileception {
             painter.offset = (0.0, 0.0);
             painter.alpha = 1.0;
         }
-        if let Some(area) = self.mode_switch_area() {
+        if let Some(area) = mode_switch {
             self.draw_mode_menu(&mut painter, area, pointer);
             self.draw_sound_menu(&mut painter, pointer);
         }
@@ -1348,8 +1385,11 @@ impl Tileception {
 
         // Header: app icon, app name and how long ago.
         let mut cursor_x = card.header.x;
-        if let Some(icon) = self.notification_icon(notification, 16) {
-            painter.image(&icon, (cursor_x, card.header.y + 2.0));
+        let icon = self.notification_icon(notification, 16);
+        if let IconState::Ready(icon) = &icon {
+            painter.image(icon, (cursor_x, card.header.y + 2.0));
+        }
+        if !icon.is_missing() {
             cursor_x += 22.0;
         }
         // The popup Super+Enter would answer says so; while it has the
@@ -1415,7 +1455,7 @@ impl Tileception {
                 Shape { radius: theme.radius, border_width: 1.0, border: theme.border, ..Default::default() },
             );
         }
-        if let (Some(icon_rect), Some(icon)) = (card.icon, self.notification_icon(notification, ICON)) {
+        if let (Some(icon_rect), IconState::Ready(icon)) = (card.icon, self.notification_icon(notification, ICON)) {
             painter.image(&icon, (icon_rect.x, icon_rect.y));
         }
         painter.text(&card.summary_text, card.summary, Style::new(theme.font_size * 1.02, theme.text).bold());
@@ -1427,56 +1467,11 @@ impl Tileception {
             );
         }
         for (index, (action, (_, label))) in card.actions.iter().zip(&notification.actions).enumerate() {
-            let hover = action.contains(pointer);
-            let primary = index == 0;
-            if primary {
-                let alpha = if hover { 0.32 } else { 0.2 };
-                painter.shape(
-                    *action,
-                    Shape {
-                        radius: theme.radius,
-                        fill: (theme.accent.alpha(alpha), theme.accent.alpha(alpha * 0.6)),
-                        border_width: 1.0,
-                        border: theme.accent.alpha(0.5),
-                        ..Default::default()
-                    },
-                );
-            } else {
-                let fill = if hover { theme.surface_raised.mix(theme.border, 0.5) } else { theme.surface_raised };
-                painter.shape(
-                    *action,
-                    Shape { border_width: 1.0, border: theme.border, ..Shape::filled(fill, theme.radius) },
-                );
-            }
-            let colour = if primary {
-                theme.accent
-            } else if hover {
-                theme.text
-            } else {
-                theme.text.alpha(0.85)
-            };
             // With the keyboard: a ring on the chosen button, and numbers.
-            let label = if answering {
-                if self.notifications.answering.is_some_and(|(_, chosen)| chosen == index) {
-                    let ring = Rect::new(action.x - 3.0, action.y - 3.0, action.w + 6.0, action.h + 6.0);
-                    painter.shape(
-                        ring,
-                        Shape {
-                            border_width: 2.0,
-                            border: theme.accent,
-                            ..Shape::filled(crate::theme::Colour::TRANSPARENT, theme.radius + 3.0)
-                        },
-                    );
-                }
-                if index < 9 { format!("{}  {label}", index + 1) } else { label.clone() }
-            } else {
-                label.clone()
-            };
-            painter.text(
-                &label,
-                action.inset(6.0),
-                Style::new(theme.font_size * 0.92, colour).bold().align(Align::Centre),
-            );
+            let chosen = answering && self.notifications.answering.is_some_and(|(_, chosen)| chosen == index);
+            let label = if answering && index < 9 { format!("{}  {label}", index + 1) } else { label.clone() };
+            let look = if index == 0 { Look::Primary } else { Look::Plain };
+            painter.button(*action, Button::new(&label, look).focused(chosen), action.contains(pointer));
         }
 
         // How long the popup has left, as a thin bar along the bottom.
@@ -1493,7 +1488,7 @@ impl Tileception {
     }
 
     /// An app icon for the notification, from its hints or the sending app.
-    pub(crate) fn notification_icon(&self, notification: &Notification, size: u32) -> Option<MemoryRenderBuffer> {
+    pub(crate) fn notification_icon(&self, notification: &Notification, size: u32) -> IconState {
         let named = |name: &str| {
             let path = name.strip_prefix("file://").unwrap_or(name);
             if path.starts_with('/') {
@@ -1504,17 +1499,22 @@ impl Tileception {
         };
         if let Some(Image::Path(path)) = &notification.image
             && !is_file(path)
-            && let Some(icon) = named(path)
         {
-            return Some(icon);
+            let icon = named(path);
+            if !icon.is_missing() {
+                return icon;
+            }
         }
         // A picture file given as the icon is shown as the preview instead.
         notification
             .app_icon
             .as_deref()
             .filter(|icon| !icon.is_empty() && (!is_file(icon) || icon.ends_with(".svg")))
-            .and_then(named)
-            .or_else(|| notification.desktop_entry.as_deref().and_then(|entry| self.launcher.app_icon(entry, size)))
+            .map_or(IconState::Missing, named)
+            .or_else(|| {
+                let entry = notification.desktop_entry.as_deref();
+                entry.map_or(IconState::Missing, |entry| self.launcher.app_icon(entry, size))
+            })
     }
 
     /// A picture the notification carries (a screenshot, an album cover), scaled to fit a card.
@@ -1608,10 +1608,11 @@ fn is_file(name: &str) -> bool {
     name.starts_with('/') || name.starts_with("file://")
 }
 
-/// Pixel data or an image file, scaled to fit a card and premultiplied.
+/// Pixel data or an image file, scaled to fit a card and premultiplied. Pixel
+/// data from D-Bus arrives at most twice the card's size; files can be any size.
 fn load_preview(notification: &Notification) -> Option<Preview> {
     let image = match &notification.image {
-        Some(Image::Rgba { width, height, data }) => image::RgbaImage::from_raw(*width, *height, data.clone())?,
+        Some(Image::Rgba { width, height, data }) => image::RgbaImage::from_raw(*width, *height, data.to_vec())?,
         Some(Image::Path(path)) if is_file(path) => read_picture(path)?,
         Some(_) => return None,
         None => {
