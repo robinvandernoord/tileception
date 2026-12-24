@@ -61,9 +61,10 @@ pub fn pack(header: &Header, pixels: &[u8], changed: &[Area]) -> Vec<Picture> {
     let mut messages = Vec::new();
     let mut tiles = Vec::new();
     let mut size = 0;
+    let mut scratch = Scratch::default();
     for area in changed {
         for tile in cut(*area, header.width, header.height) {
-            let compressed = compress(pixels, header.width, tile);
+            let compressed = scratch.compress(pixels, header.width, tile);
             let cost = compressed.len() + TILE_OVERHEAD;
             if size + cost > PICTURE_BUDGET && !tiles.is_empty() {
                 messages.push(message(std::mem::take(&mut tiles), false));
@@ -203,15 +204,38 @@ pub fn cut(area: Area, width: u32, height: u32) -> Vec<Area> {
     tiles
 }
 
-fn compress(pixels: &[u8], width: u32, tile: Area) -> Vec<u8> {
-    let stride = width as usize * 4;
-    let row = tile.width as usize * 4;
-    let mut rows = Vec::with_capacity(row * tile.height as usize);
-    for line in tile.top..tile.top + tile.height {
-        let start = line as usize * stride + tile.left as usize * 4;
-        rows.extend_from_slice(pixels.get(start..start + row).unwrap_or(&[]));
+/// Buffers for compressing tiles, kept from one tile to the next.
+#[derive(Default)]
+struct Scratch {
+    /// A tile's rows, one after another.
+    rows: Vec<u8>,
+    /// Its block, in as much room as LZ4 may need.
+    block: Vec<u8>,
+}
+
+impl Scratch {
+    /// A tile's pixels as `lz4_flex::compress_prepend_size` packs them.
+    fn compress(&mut self, pixels: &[u8], width: u32, tile: Area) -> Vec<u8> {
+        let stride = width as usize * 4;
+        let row = tile.width as usize * 4;
+        self.rows.clear();
+        for line in tile.top..tile.top + tile.height {
+            let start = line as usize * stride + tile.left as usize * 4;
+            self.rows.extend_from_slice(pixels.get(start..start + row).unwrap_or(&[]));
+        }
+        let most = lz4_flex::block::get_maximum_output_size(self.rows.len());
+        if self.block.len() < most {
+            self.block.resize(most, 0);
+        }
+        let Ok(length) = lz4_flex::block::compress_into(&self.rows, &mut self.block) else {
+            // Not reached: the block has room for the most it may need.
+            return lz4_flex::compress_prepend_size(&self.rows);
+        };
+        let mut packed = Vec::with_capacity(4 + length);
+        packed.extend_from_slice(&(self.rows.len() as u32).to_le_bytes());
+        packed.extend_from_slice(&self.block[..length]);
+        packed
     }
-    lz4_flex::compress_prepend_size(&rows)
 }
 
 /// The largest small picture (a pointer or a thumbnail), in pixels on a side.
@@ -227,15 +251,14 @@ pub fn pack_rgba(width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
     Some(lz4_flex::compress_prepend_size(pixels)).filter(|packed| packed.len() <= PICTURE_BUDGET)
 }
 
-/// Decompresses exactly `length` bytes. The size the sender claims is only
-/// compared: the memory taken is what the picture's checked size needs.
-fn decompress(packed: &[u8], length: usize) -> Option<Vec<u8>> {
-    let (claimed, block) = lz4_flex::block::uncompressed_size(packed).ok()?;
-    if claimed != length {
-        return None;
-    }
-    let mut pixels = vec![0; length];
-    (lz4_flex::block::decompress_into(block, &mut pixels).ok()? == length).then_some(pixels)
+/// Decompresses exactly as many bytes as `pixels` holds; false when `packed`
+/// holds more or less. The size the sender claims is only compared: the
+/// memory taken is what the picture's checked size needs.
+fn decompress(packed: &[u8], pixels: &mut [u8]) -> bool {
+    lz4_flex::block::uncompressed_size(packed).is_ok_and(|(claimed, block)| {
+        claimed == pixels.len()
+            && lz4_flex::block::decompress_into(block, pixels).is_ok_and(|length| length == pixels.len())
+    })
 }
 
 /// A received small picture's RGBA rows, when they make sense.
@@ -244,7 +267,8 @@ pub fn unpack_rgba(width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
     if !fits || pixels.len() > PICTURE_BUDGET {
         return None;
     }
-    decompress(pixels, width as usize * height as usize * 4)
+    let mut unpacked = vec![0; width as usize * height as usize * 4];
+    decompress(pixels, &mut unpacked).then_some(unpacked)
 }
 
 /// A pointer picture of RGBA rows, ready to send: the usual arrow instead
@@ -269,6 +293,11 @@ pub fn pack_thumbnail(width: u32, height: u32, pixels: &[u8]) -> Option<Thumbnai
     pack_rgba(width, height, pixels).map(|pixels| Thumbnail { width, height, pixels })
 }
 
+/// The most memory a canvas keeps for decompressing, in bytes: room for 32
+/// whole tiles. A message of flat tiles can need many times that, which every
+/// open window would otherwise hold on to.
+const KEPT: usize = 32 * (TILE_WIDTH * TILE_HEIGHT * 4) as usize;
+
 /// A picture put back together from its messages.
 #[derive(Debug, Default)]
 pub struct Canvas {
@@ -276,6 +305,9 @@ pub struct Canvas {
     pub height: u32,
     /// RGBA rows, top to bottom.
     pub pixels: Vec<u8>,
+    /// Where `paint` decompresses a message's tiles, one after another. At
+    /// most `KEPT` bytes of it stay between messages.
+    unpacked: Vec<u8>,
 }
 
 impl Canvas {
@@ -296,6 +328,13 @@ impl Canvas {
     /// Paints one message's tiles, starting afresh when the size changed.
     /// False when the message does not make sense; nothing is painted then.
     pub fn paint(&mut self, picture: &Picture) -> bool {
+        let painted = self.paint_tiles(picture);
+        self.unpacked.truncate(KEPT);
+        self.unpacked.shrink_to(KEPT);
+        painted
+    }
+
+    fn paint_tiles(&mut self, picture: &Picture) -> bool {
         if !self.fit(picture.width, picture.height) {
             return false;
         }
@@ -305,20 +344,27 @@ impl Canvas {
                 && tile.left.checked_add(tile.width).is_some_and(|right| right <= self.width)
                 && tile.top.checked_add(tile.height).is_some_and(|bottom| bottom <= self.height)
         };
-        let mut rows = Vec::with_capacity(picture.tiles.len());
+        let mut end = 0;
         for tile in &picture.tiles {
             // Each tile's place and size before its pixels.
             if !fits(tile) {
                 return false;
             }
-            let Some(decompressed) = decompress(&tile.pixels, tile.width as usize * tile.height as usize * 4) else {
+            let start = end;
+            end += tile.width as usize * tile.height as usize * 4;
+            if self.unpacked.len() < end {
+                self.unpacked.resize(end, 0);
+            }
+            if !decompress(&tile.pixels, &mut self.unpacked[start..end]) {
                 return false;
-            };
-            rows.push(decompressed);
+            }
         }
         let stride = self.width as usize * 4;
-        for (tile, decompressed) in picture.tiles.iter().zip(rows) {
+        let mut rest = self.unpacked.as_slice();
+        for tile in &picture.tiles {
             let row = tile.width as usize * 4;
+            let (decompressed, after) = rest.split_at(row * tile.height as usize);
+            rest = after;
             for (line, source) in decompressed.chunks_exact(row).enumerate() {
                 let start = (tile.top as usize + line) * stride + tile.left as usize * 4;
                 self.pixels[start..start + row].copy_from_slice(source);
@@ -507,5 +553,69 @@ mod tests {
         huge[..4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(unpack_rgba(2, 2, &huge), None);
         assert!(!canvas.paint(&with_tile(0, 0, 2, 2, huge)));
+    }
+
+    #[test]
+    fn a_message_that_is_refused_paints_nothing_and_leaves_no_trace() {
+        let mut canvas = Canvas::default();
+        let mut good = with_tile(0, 0, 4, 4, packed(64));
+        good.tiles.push(Tile { left: 8, top: 8, width: 2, height: 2, pixels: packed(16) });
+        let mut bad = good.clone();
+        bad.tiles[1].pixels = packed(12);
+        assert!(!canvas.paint(&bad));
+        assert!(canvas.pixels.iter().all(|byte| *byte == 0));
+        assert!(canvas.paint(&good));
+        // Fewer and smaller tiles than the message before.
+        let other = lz4_flex::compress_prepend_size(&[9; 16]);
+        assert!(canvas.paint(&with_tile(20, 20, 2, 2, other)));
+        for (index, pixel) in canvas.pixels.as_chunks::<4>().0.iter().enumerate() {
+            let (column, line) = (index % 256, index / 256);
+            let expected = match (column, line) {
+                (0..4, 0..4) | (8..10, 8..10) => 7,
+                (20..22, 20..22) => 9,
+                _ => 0,
+            };
+            assert_eq!(*pixel, [expected; 4], "at {column},{line}");
+        }
+    }
+
+    #[test]
+    fn a_large_message_leaves_little_memory_behind() {
+        let (width, height) = (3840, 2160);
+        let pixels = vec![7; width as usize * height as usize * 4];
+        let mut messages = pack(&header(width, height), &pixels, &[Area { left: 0, top: 0, width, height }]);
+        let area: u32 = messages[0].tiles.iter().map(|tile| tile.width * tile.height).sum();
+        assert!(area as usize * 4 > 2 * KEPT, "the message needs more than is kept");
+        let mut canvas = Canvas::default();
+        for message in &messages {
+            assert!(canvas.paint(message));
+            assert!(canvas.unpacked.capacity() <= KEPT);
+        }
+        assert_eq!(canvas.pixels, pixels);
+        // Refused at its last tile, after decompressing the others.
+        messages[0].tiles.last_mut().expect("has tiles").pixels = packed(12);
+        assert!(!canvas.paint(&messages[0]));
+        assert!(canvas.unpacked.capacity() <= KEPT);
+        // A small message keeps its buffer for the next.
+        assert!(canvas.paint(&with_tile(0, 0, 4, 4, packed(64))));
+        assert!(canvas.unpacked.capacity() >= 64);
+    }
+
+    #[test]
+    fn tiles_of_different_sizes_are_compressed_as_on_their_own() {
+        let (width, height) = (200, 100);
+        let mut pixels = noise(width, height, 11);
+        pixels[..40_000].fill(5);
+        let whole = Area { left: 0, top: 0, width, height };
+        let messages = pack(&header(width, height), &pixels, &[whole, Area { left: 3, top: 3, width: 5, height: 1 }]);
+        for tile in messages.iter().flat_map(|message| &message.tiles) {
+            let rows: Vec<u8> = (tile.top..tile.top + tile.height)
+                .flat_map(|line| {
+                    let start = ((line * width + tile.left) * 4) as usize;
+                    pixels[start..start + tile.width as usize * 4].to_vec()
+                })
+                .collect();
+            assert_eq!(tile.pixels, lz4_flex::compress_prepend_size(&rows));
+        }
     }
 }

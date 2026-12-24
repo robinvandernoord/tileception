@@ -13,8 +13,78 @@ pub struct Planes {
     pub red: Vec<u8>,
 }
 
-fn luma(red: i32, green: i32, blue: i32) -> u8 {
-    (((66 * red + 129 * green + 25 * blue + 128) >> 8) + 16) as u8
+/// Pixels of a row converted at a time. Every step over a block is a loop of
+/// a fixed length without branches, in numbers as narrow as the sums allow,
+/// which the compiler turns into vector instructions. What is left of a row
+/// is converted as a block too, padded.
+const BLOCK: usize = 16;
+/// The colour values a block has in a plane.
+const HALF: usize = BLOCK / 2;
+
+/// The brightness of a row of RGBA pixels.
+// Inlined into `to_planes`, this and `chroma_row` lose half their speed.
+#[inline(never)]
+fn luma_row(pixels: &[u8], luma: &mut [u8]) {
+    for (pixel, value) in pixels.as_chunks::<4>().0.iter().zip(luma) {
+        let pixel = u32::from_le_bytes(*pixel);
+        let (red, green, blue) = (pixel & 0xff, (pixel >> 8) & 0xff, (pixel >> 16) & 0xff);
+        *value = (((66 * red + 129 * green + 25 * blue + 128) >> 8) + 16) as u8;
+    }
+}
+
+/// The colour of each two by two pixels of two RGBA rows.
+#[inline(never)]
+fn chroma_row(upper: &[u8], lower: &[u8], blue_row: &mut [u8], red_row: &mut [u8]) {
+    let (upper, upper_rest) = upper.as_chunks::<4>().0.as_chunks::<BLOCK>();
+    let (lower, lower_rest) = lower.as_chunks::<4>().0.as_chunks::<BLOCK>();
+    let (blue_blocks, blue_rest) = blue_row.as_chunks_mut::<HALF>();
+    let (red_blocks, red_rest) = red_row.as_chunks_mut::<HALF>();
+    for (((above, below), blue), red) in upper.iter().zip(lower).zip(blue_blocks).zip(red_blocks) {
+        (*blue, *red) = chroma_block(above, below);
+    }
+    if !upper_rest.is_empty() {
+        let (blue, red) = chroma_block(&padded(upper_rest), &padded(lower_rest));
+        blue_rest.copy_from_slice(&blue[..blue_rest.len()]);
+        red_rest.copy_from_slice(&red[..red_rest.len()]);
+    }
+}
+
+fn chroma_block(above: &[[u8; 4]; BLOCK], below: &[[u8; 4]; BLOCK]) -> ([u8; HALF], [u8; HALF]) {
+    // Two channels at once, in the halves of a number.
+    const CHANNELS: u32 = 0x00ff_00ff;
+    let (mut red_blue, mut green) = ([0u32; BLOCK], [0u32; BLOCK]);
+    for index in 0..BLOCK {
+        let (above, below) = (u32::from_le_bytes(above[index]), u32::from_le_bytes(below[index]));
+        red_blue[index] = (above & CHANNELS) + (below & CHANNELS);
+        green[index] = ((above >> 8) & CHANNELS) + ((below >> 8) & CHANNELS);
+    }
+    // The four pixels' mean colour, rounded.
+    let (mut reds, mut greens, mut blues) = ([0i16; HALF], [0i16; HALF], [0i16; HALF]);
+    for index in 0..HALF {
+        let sum = red_blue[index * 2] + red_blue[index * 2 + 1];
+        reds[index] = (sum as i16 + 2) >> 2;
+        blues[index] = ((sum >> 16) as i16 + 2) >> 2;
+        greens[index] = ((green[index * 2] + green[index * 2 + 1]) as i16 + 2) >> 2;
+    }
+    let (mut blue_values, mut red_values) = ([0u8; HALF], [0u8; HALF]);
+    for index in 0..HALF {
+        let (red, green, blue) = (reds[index], greens[index], blues[index]);
+        blue_values[index] = (((-38 * red - 74 * green + 112 * blue + 128) >> 8) + 128) as u8;
+    }
+    for index in 0..HALF {
+        let (red, green, blue) = (reds[index], greens[index], blues[index]);
+        red_values[index] = (((112 * red - 94 * green - 18 * blue + 128) >> 8) + 128) as u8;
+    }
+    (blue_values, red_values)
+}
+
+/// The first of `values`, and zeros after them.
+fn padded<T: Copy + Default, const LENGTH: usize>(values: &[T]) -> [T; LENGTH] {
+    let mut block = [T::default(); LENGTH];
+    for (place, value) in block.iter_mut().zip(values) {
+        *place = *value;
+    }
+    block
 }
 
 /// Fills `planes` from `area` of a picture `width` pixels wide. The area's
@@ -42,29 +112,15 @@ pub fn to_planes(pixels: &[u8], width: u32, area: Area, planes: &mut Planes) -> 
         let (luma_upper, luma_lower) = planes.luma[pair * 2 * wide..(pair * 2 + 2) * wide].split_at_mut(wide);
         let blue_row = &mut planes.blue[pair * (wide / 2)..(pair + 1) * (wide / 2)];
         let red_row = &mut planes.red[pair * (wide / 2)..(pair + 1) * (wide / 2)];
-        for (column, (above, below)) in upper.as_chunks::<8>().0.iter().zip(lower.as_chunks::<8>().0).enumerate() {
-            let mut sum = [0i32; 3];
-            for (index, pixel) in [&above[..4], &above[4..], &below[..4], &below[4..]].into_iter().enumerate() {
-                let (red, green, blue) = (i32::from(pixel[0]), i32::from(pixel[1]), i32::from(pixel[2]));
-                let value = luma(red, green, blue);
-                match index {
-                    0 => luma_upper[column * 2] = value,
-                    1 => luma_upper[column * 2 + 1] = value,
-                    2 => luma_lower[column * 2] = value,
-                    _ => luma_lower[column * 2 + 1] = value,
-                }
-                sum[0] += red;
-                sum[1] += green;
-                sum[2] += blue;
-            }
-            // The four pixels' mean colour, rounded.
-            let [red, green, blue] = sum.map(|channel| (channel + 2) >> 2);
-            blue_row[column] = (((-38 * red - 74 * green + 112 * blue + 128) >> 8) + 128) as u8;
-            red_row[column] = (((112 * red - 94 * green - 18 * blue + 128) >> 8) + 128) as u8;
-        }
+        luma_row(upper, luma_upper);
+        luma_row(lower, luma_lower);
+        chroma_row(upper, lower, blue_row, red_row);
     }
     true
 }
+
+/// The alpha of two RGBA pixels read as one number.
+const ALPHA: u64 = u64::from_ne_bytes([0, 0, 0, 255, 0, 0, 0, 255]);
 
 /// Whether every pixel of `area` is fully opaque: video carries no alpha, so
 /// only such an area can be sent as video. False for an area that does not
@@ -78,8 +134,67 @@ pub fn opaque(pixels: &[u8], width: u32, area: Area) -> bool {
     }
     (area.top..area.top + area.height).all(|line| {
         let start = line as usize * stride + area.left as usize * 4;
-        pixels[start..start + area.width as usize * 4].as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255)
+        // Two pixels at a time, and a whole row before looking at the result.
+        let (pairs, last) = pixels[start..start + area.width as usize * 4].as_chunks::<8>();
+        let all = pairs.iter().fold(u64::MAX, |all, pair| all & u64::from_ne_bytes(*pair));
+        all & ALPHA == ALPHA && last.last().is_none_or(|alpha| *alpha == 255)
     })
+}
+
+/// Writes a row's colours over its RGBA pixels, leaving their alpha.
+fn paint_row(luma: &[u8], blue: &[u8], red: &[u8], pixels: &mut [u8]) {
+    let (blocks, rest) = pixels.as_chunks_mut::<4>().0.as_chunks_mut::<BLOCK>();
+    let (luma, luma_rest) = luma.as_chunks::<BLOCK>();
+    // Split where the pixels are: with an odd width, the colours of the last
+    // few pixels can fill a block of their own.
+    let (blue, blue_rest) = blue.split_at(blocks.len() * HALF);
+    let (red, red_rest) = red.split_at(blocks.len() * HALF);
+    let colours = blue.as_chunks::<HALF>().0.iter().zip(red.as_chunks::<HALF>().0);
+    for ((block, luma), (blue, red)) in blocks.iter_mut().zip(luma).zip(colours) {
+        paint_block(luma, blue, red, block);
+    }
+    if !rest.is_empty() {
+        let mut block = padded(rest);
+        paint_block(&padded(luma_rest), &padded(blue_rest), &padded(red_rest), &mut block);
+        rest.copy_from_slice(&block[..rest.len()]);
+    }
+}
+
+/// With `light` as brightness less 16 and colours less 128, a pixel is
+///
+/// - red: `(298 * light + 409 * red + 128) >> 8`
+/// - green: `(298 * light - 100 * blue - 208 * red + 128) >> 8`
+/// - blue: `(298 * light + 516 * blue + 128) >> 8`
+///
+/// Those sums need more than 16 bits. The multiples of 256 in the factors
+/// (298 is 256 + 42, 409 is 256 + 153, 208 is 256 - 48, 516 is 512 + 4) are
+/// whole steps after the shift, so they are added there; the outcome is the
+/// same and the rest fits in 16 bits.
+fn paint_block(luma: &[u8; BLOCK], blue: &[u8; HALF], red: &[u8; HALF], pixels: &mut [[u8; 4]; BLOCK]) {
+    let clip = |value: i16| value.clamp(0, 255) as u16;
+    let (mut blues, mut reds) = ([0i16; BLOCK], [0i16; BLOCK]);
+    for index in 0..HALF {
+        let value = i16::from(blue[index]) - 128;
+        blues[index * 2] = value;
+        blues[index * 2 + 1] = value;
+        let value = i16::from(red[index]) - 128;
+        reds[index * 2] = value;
+        reds[index * 2 + 1] = value;
+    }
+    let lights = luma.map(|value| i16::from(value) - 16);
+    // Each pixel in two halves: red with green, and blue.
+    let (mut low, mut high) = ([0u16; BLOCK], [0u16; BLOCK]);
+    for index in 0..BLOCK {
+        let (light, blue, red) = (lights[index], blues[index], reds[index]);
+        let part = 42 * light + 128;
+        let green = clip(light - red + ((part - 100 * blue + 48 * red) >> 8));
+        low[index] = clip(light + red + ((part + 153 * red) >> 8)) | green << 8;
+        high[index] = clip(light + 2 * blue + ((part + 4 * blue) >> 8));
+    }
+    for index in 0..BLOCK {
+        let alpha = u32::from_le_bytes(pixels[index]) & 0xff00_0000;
+        pixels[index] = (alpha | u32::from(high[index]) << 16 | u32::from(low[index])).to_le_bytes();
+    }
 }
 
 /// Writes a decoded picture's colours over `area` of a picture `width`
@@ -101,7 +216,6 @@ pub fn paint(decoded: &Decoded<'_>, pixels: &mut [u8], width: u32, area: Area) -
     if !fits {
         return false;
     }
-    let clip = |value: i32| (value >> 8).clamp(0, 255) as u8;
     for line in 0..tall {
         let luma_row = &decoded.luma[line * decoded.luma_stride..line * decoded.luma_stride + wide];
         let chroma = (line / 2) * decoded.chroma_stride;
@@ -109,14 +223,7 @@ pub fn paint(decoded: &Decoded<'_>, pixels: &mut [u8], width: u32, area: Area) -
         let red_row = &decoded.red[chroma..chroma + wide.div_ceil(2)];
         let start = (area.top as usize + line) * stride + area.left as usize * 4;
         let row = &mut pixels[start..start + wide * 4];
-        for (column, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let light = 298 * (i32::from(luma_row[column]) - 16) + 128;
-            let blue = i32::from(blue_row[column / 2]) - 128;
-            let red = i32::from(red_row[column / 2]) - 128;
-            pixel[0] = clip(light + 409 * red);
-            pixel[1] = clip(light - 100 * blue - 208 * red);
-            pixel[2] = clip(light + 516 * blue);
-        }
+        paint_row(luma_row, blue_row, red_row, row);
     }
     true
 }
@@ -174,5 +281,130 @@ mod tests {
         // A picture of another size than the area.
         assert!(!paint(&decoded(&planes, 4, 4), &mut back, 8, Area { left: 0, top: 0, width: 6, height: 4 }));
         assert!(!paint(&decoded(&planes, 4, 4), &mut back, 8, Area { left: 6, top: 0, width: 4, height: 4 }));
+    }
+
+    fn noise(length: usize) -> Vec<u8> {
+        let mut state = 7u32;
+        std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .take(length)
+        .collect()
+    }
+
+    /// Every width up to a few blocks, so both the blocks and what is left
+    /// after them are compared with the formulas written out for one pixel.
+    #[test]
+    fn rows_of_any_width_match_the_formulas() {
+        let stride = 50u32;
+        let pixels = noise(stride as usize * 4 * 4);
+        let colour_at = |column: usize, line: usize| {
+            let start = (line * stride as usize + column) * 4;
+            [0, 1, 2].map(|channel| i32::from(pixels[start + channel]))
+        };
+        for width in (2..=40).step_by(2) {
+            let area = Area { left: 3, top: 1, width, height: 2 };
+            let wide = width as usize;
+            let mut planes = Planes::default();
+            assert!(to_planes(&pixels, stride, area, &mut planes));
+            for (index, value) in planes.luma.iter().enumerate() {
+                let [red, green, blue] = colour_at(3 + index % wide, 1 + index / wide);
+                assert_eq!(i32::from(*value), ((66 * red + 129 * green + 25 * blue + 128) >> 8) + 16);
+            }
+            for column in 0..wide / 2 {
+                let four =
+                    [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(right, down)| colour_at(3 + column * 2 + right, 1 + down));
+                let [red, green, blue] =
+                    [0, 1, 2].map(|channel| (four.iter().map(|pixel| pixel[channel]).sum::<i32>() + 2) >> 2);
+                let expected_blue = ((-38 * red - 74 * green + 112 * blue + 128) >> 8) + 128;
+                let expected_red = ((112 * red - 94 * green - 18 * blue + 128) >> 8) + 128;
+                assert_eq!(i32::from(planes.blue[column]), expected_blue);
+                assert_eq!(i32::from(planes.red[column]), expected_red);
+            }
+        }
+        for width in 1..=40u32 {
+            let (wide, half) = (width as usize, width.div_ceil(2) as usize);
+            let values = noise(wide * 2 + half * 2);
+            let (luma, chroma) = values.split_at(wide * 2);
+            let (blue, red) = chroma.split_at(half);
+            let picture = Decoded { width, height: 2, luma, luma_stride: wide, blue, red, chroma_stride: half };
+            let mut painted = pixels.clone();
+            assert!(paint(&picture, &mut painted, stride, Area { left: 3, top: 1, width, height: 2 }));
+            for (index, pixel) in painted.as_chunks::<4>().0.iter().enumerate() {
+                let (column, line) = (index % stride as usize, index / stride as usize);
+                let before = &pixels[index * 4..index * 4 + 4];
+                if !(3..3 + wide).contains(&column) || !(1..3).contains(&line) {
+                    assert_eq!(pixel, before);
+                    continue;
+                }
+                let light = 298 * (i32::from(luma[(line - 1) * wide + column - 3]) - 16) + 128;
+                let blue = i32::from(blue[(column - 3) / 2]) - 128;
+                let red = i32::from(red[(column - 3) / 2]) - 128;
+                let clip = |value: i32| (value >> 8).clamp(0, 255) as u8;
+                let expected = [
+                    clip(light + 409 * red),
+                    clip(light - 100 * blue - 208 * red),
+                    clip(light + 516 * blue),
+                    before[3],
+                ];
+                assert_eq!(*pixel, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn the_extremes_of_every_channel_do_not_overflow() {
+        for corner in 0..8 {
+            let [red, green, blue] = [1, 2, 4].map(|bit| if corner & bit == 0 { 0 } else { 255 });
+            let pixels = [red as u8, green as u8, blue as u8, 255].repeat(64);
+            let mut planes = Planes::default();
+            assert!(to_planes(&pixels, 32, Area { left: 0, top: 0, width: 32, height: 2 }, &mut planes));
+            let luma = (((66 * red + 129 * green + 25 * blue + 128) >> 8) + 16) as u8;
+            let blue_value = (((-38 * red - 74 * green + 112 * blue + 128) >> 8) + 128) as u8;
+            let red_value = (((112 * red - 94 * green - 18 * blue + 128) >> 8) + 128) as u8;
+            assert!(planes.luma.iter().all(|value| *value == luma));
+            assert!(planes.blue.iter().all(|value| *value == blue_value));
+            assert!(planes.red.iter().all(|value| *value == red_value));
+        }
+    }
+
+    /// Brightness and colours no encoder makes from RGB too: a decoder may
+    /// give any.
+    #[test]
+    fn any_brightness_and_colours_paint_as_the_formulas_say() {
+        let clip = |value: i32| (value >> 8).clamp(0, 255) as u8;
+        let luma: Vec<u8> = (0..=255).collect();
+        let mut painted = vec![9u8; 256 * 4];
+        for blue in (0..=255u8).step_by(5) {
+            for red in (0..=255u8).step_by(5) {
+                let (blues, reds) = ([blue; 128], [red; 128]);
+                paint_row(&luma, &blues, &reds, &mut painted);
+                let (blue, red) = (i32::from(blue) - 128, i32::from(red) - 128);
+                for (light, pixel) in painted.as_chunks::<4>().0.iter().enumerate() {
+                    let light = 298 * (light as i32 - 16) + 128;
+                    let green = clip(light - 100 * blue - 208 * red);
+                    assert_eq!(*pixel, [clip(light + 409 * red), green, clip(light + 516 * blue), 9]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_see_through_pixel_anywhere_is_found() {
+        let (width, height) = (24u32, 3u32);
+        let solid = [1, 2, 3, 255].repeat((width * height) as usize);
+        for wide in 1..=19 {
+            let area = Area { left: 2, top: 1, width: wide, height: 1 };
+            assert!(opaque(&solid, width, area));
+            for column in 0..width {
+                let mut pixels = solid.clone();
+                pixels[((width + column) * 4 + 3) as usize] = 254;
+                let inside = (2..2 + wide).contains(&column);
+                assert_eq!(opaque(&pixels, width, area), !inside, "pixel {column}, area {wide} wide");
+            }
+        }
     }
 }
