@@ -6,15 +6,17 @@
 //! active), and keys from another machine are typed here with that layout,
 //! its shortcuts included. Programs see one keyboard, so its keymap changes
 //! when a key comes from another keyboard than the last; each keyboard's
-//! Caps Lock and Num Lock are kept for when it types again.
+//! Caps Lock and Num Lock states are restored when it types again. Peers also
+//! send their Num Lock state, including the state set at startup and changes
+//! made while forwarding keys.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use smithay::{
-    input::keyboard::{KeyboardTarget, Layout, XkbConfig},
+    input::keyboard::{KeyboardTarget, Layout, ModifiersState, XkbConfig},
     utils::SERIAL_COUNTER,
 };
-use tileception_handoff::{Keymap, Message, PeerId, Source};
+use tileception_handoff::{Features, Keymap, Message, PeerId, Source};
 
 use crate::Tileception;
 
@@ -27,6 +29,8 @@ pub(crate) struct Layouts {
     theirs: BTreeMap<PeerId, Keymap>,
     /// What each machine was last told this one types with.
     told: BTreeMap<PeerId, Keymap>,
+    /// Last Num Lock state sent to each peer. Cleared when a key changes it locally.
+    told_num_lock: BTreeMap<PeerId, bool>,
     /// Each keyboard's locks, kept while another types.
     locks: BTreeMap<Option<PeerId>, Locks>,
     /// This machine's own active layout, kept while another keyboard types.
@@ -37,9 +41,15 @@ pub(crate) struct Layouts {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Locks {
+pub(crate) struct Locks {
     caps_lock: bool,
     num_lock: bool,
+}
+
+impl Locks {
+    pub(crate) fn from_state(state: &ModifiersState) -> Locks {
+        Locks { caps_lock: state.caps_lock, num_lock: state.num_lock }
+    }
 }
 
 /// What changes when another keyboard starts typing.
@@ -59,6 +69,7 @@ impl Layouts {
     pub(crate) fn forget(&mut self, peer: PeerId) {
         self.theirs.remove(&peer);
         self.told.remove(&peer);
+        self.told_num_lock.remove(&peer);
         self.locks.remove(&Some(peer));
         self.broken.remove(&peer);
     }
@@ -94,6 +105,38 @@ impl Tileception {
     /// Tells a machine about to get keys from here what they are typed with,
     /// when that changed since it was last told.
     pub(crate) fn tell_keymap(&mut self, peer: PeerId) {
+        self.tell_layout(peer);
+        self.tell_num_lock(peer);
+    }
+
+    fn tell_num_lock(&mut self, peer: PeerId) {
+        if !self.handoff.peers.get(&peer).is_some_and(|entry| entry.features.has(Features::NUM_LOCK)) {
+            return;
+        }
+        let Some(enabled) = self.seat.get_keyboard().map(|keyboard| keyboard.modifier_state().num_lock) else { return };
+        if self.handoff.layouts.told_num_lock.get(&peer) != Some(&enabled)
+            && self.handoff.send(peer, Message::NumLock { enabled })
+        {
+            self.handoff.layouts.told_num_lock.insert(peer, enabled);
+        }
+    }
+
+    /// Clears the last sent state so each peer gets Num Lock before its next key.
+    /// Forwarding a key can change Num Lock both locally and on the destination.
+    pub(crate) fn num_lock_told_again(&mut self) {
+        self.handoff.layouts.told_num_lock.clear();
+    }
+
+    /// Updates the active keyboard or saves the peer's Num Lock state for later.
+    pub(crate) fn peer_num_lock(&mut self, peer: PeerId, enabled: bool) {
+        if self.handoff.layouts.typing == Some(peer) {
+            self.set_num_lock(enabled);
+        } else {
+            self.handoff.layouts.locks.entry(Some(peer)).or_default().num_lock = enabled;
+        }
+    }
+
+    fn tell_layout(&mut self, peer: PeerId) {
         let keymap = self.keymap_here();
         if self.handoff.layouts.told.get(&peer) == Some(&keymap) {
             return;
@@ -118,7 +161,7 @@ impl Tileception {
             if !self.load_keymap_for(Some(peer)) {
                 return;
             }
-            self.set_locks(Locks { caps_lock: before.caps_lock, num_lock: before.num_lock });
+            self.set_locks(Locks::from_state(&before));
         }
         self.set_active_layout(keymap.active);
     }
@@ -132,7 +175,19 @@ impl Tileception {
         };
         // The lock screen and the greeter keep their own keymap; sharing is
         // paused while locked anyway.
-        if self.handoff.layouts.typing == typing || self.is_locked() {
+        if !self.is_locked() {
+            self.switch_keyboard(typing);
+        }
+    }
+
+    /// Restores the local layout and locks for the lock screen even if a remote
+    /// keyboard was active when the session locked.
+    pub(crate) fn lock_screen_types_here(&mut self) {
+        self.switch_keyboard(None);
+    }
+
+    fn switch_keyboard(&mut self, typing: Option<PeerId>) {
+        if self.handoff.layouts.typing == typing {
             return;
         }
         let Some(keyboard) = self.seat.get_keyboard() else { return };
@@ -140,7 +195,7 @@ impl Tileception {
         let from = self.keymap_of(self.handoff.layouts.typing);
         let next = self.keymap_of(typing);
         let layouts = &mut self.handoff.layouts;
-        layouts.locks.insert(layouts.typing, Locks { caps_lock: before.caps_lock, num_lock: before.num_lock });
+        layouts.locks.insert(layouts.typing, Locks::from_state(&before));
         if layouts.typing.is_none() {
             layouts.own_active = before.serialized.layout_effective;
         }
@@ -192,9 +247,9 @@ impl Tileception {
         }
     }
 
-    /// Puts back a keyboard's Caps Lock and Num Lock, telling the program
-    /// with the keyboard.
-    fn set_locks(&mut self, locks: Locks) {
+    /// Restores Caps Lock and Num Lock, updates keyboard LEDs and notifies the
+    /// focused client.
+    pub(crate) fn set_locks(&mut self, locks: Locks) {
         let Some(keyboard) = self.seat.get_keyboard() else { return };
         let mut state = keyboard.modifier_state();
         if state.caps_lock == locks.caps_lock && state.num_lock == locks.num_lock {
@@ -202,13 +257,23 @@ impl Tileception {
         }
         state.caps_lock = locks.caps_lock;
         state.num_lock = locks.num_lock;
+        let layout = Layout(state.serialized.layout_effective);
         if keyboard.set_modifier_state(state) == 0 {
             return;
         }
+        // Smithay switches to the first layout without reporting the change.
+        keyboard.with_xkb_state(self, |mut context| context.set_layout(layout));
+        // Smithay reports LED changes only for key events and keymap changes.
+        self.update_lock_lights(keyboard.led_state());
         if let Some(focus) = keyboard.current_focus() {
             let seat = self.seat.clone();
             focus.modifiers(&seat, self, keyboard.modifier_state(), SERIAL_COUNTER.next_serial());
         }
+    }
+
+    pub(crate) fn set_num_lock(&mut self, num_lock: bool) {
+        let Some(keyboard) = self.seat.get_keyboard() else { return };
+        self.set_locks(Locks { num_lock, ..Locks::from_state(&keyboard.modifier_state()) });
     }
 
     /// A machine went away or a new connection to it began.

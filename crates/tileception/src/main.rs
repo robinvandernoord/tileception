@@ -81,6 +81,7 @@ mod network;
 mod notification_mode;
 mod notification_switch;
 mod notifications;
+mod num_lock;
 mod osd;
 mod outputs;
 mod panel;
@@ -364,6 +365,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let display: Display<Tileception> = Display::new()?;
     let mut state =
         Tileception::new(&mut event_loop, display, config, nested, tileception_apps::AppIndex::scan_default());
+    state.start_num_lock(num_lock::load);
     state.init_idle();
     state.computer_startup();
     crate::frame_timing::init(&mut state);
@@ -540,6 +542,7 @@ fn run_greeter(nested: bool, headless: bool) -> Result<(), Box<dyn std::error::E
     // The login screen starts sessions, not applications.
     let no_apps = tileception_apps::AppIndex::scan(&[], "");
     let mut state = Tileception::new(&mut event_loop, display, config, nested, no_apps);
+    state.start_num_lock(|| greeter::remembered_num_lock(&file));
     state.init_idle();
     if headless {
         headless::init(&mut event_loop, &mut state)?;

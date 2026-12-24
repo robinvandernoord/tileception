@@ -221,7 +221,17 @@ impl GreeterFile {
         }
         let system =
             std::fs::read_to_string("/etc/default/keyboard").map(|text| system_keyboard(&text)).unwrap_or_default();
-        Keyboard { repeat_delay: self.keyboard.repeat_delay, repeat_rate: self.keyboard.repeat_rate, ..system }
+        self.with_system(system)
+    }
+
+    /// Combines the system keymap with this file's other keyboard settings.
+    fn with_system(&self, system: Keyboard) -> Keyboard {
+        Keyboard {
+            repeat_delay: self.keyboard.repeat_delay,
+            repeat_rate: self.keyboard.repeat_rate,
+            num_lock: self.keyboard.num_lock,
+            ..system
+        }
     }
 
     pub fn state_path(&self) -> PathBuf {
@@ -266,6 +276,8 @@ pub struct Memory {
     pub larger_text: bool,
     /// The login screen in high contrast, until switched off again.
     pub high_contrast: bool,
+    /// Last Num Lock state saved by a toggle on the login screen.
+    pub num_lock: Option<bool>,
 }
 
 impl Memory {
@@ -375,12 +387,23 @@ wallpaper = "/usr/share/backgrounds/tide.jpg"
     }
 
     #[test]
+    fn num_lock_does_not_need_a_layout() {
+        use crate::num_lock::NumLock;
+        let file = GreeterFile::parse("[keyboard]\nnum_lock = \"on\"").expect("parses");
+        let keyboard = file.with_system(system_keyboard("XKBLAYOUT=\"nl\""));
+        assert_eq!((keyboard.layout.as_deref(), keyboard.num_lock), (Some("nl"), NumLock::On));
+        let file = GreeterFile::parse("[keyboard]\nlayout = \"de\"\nnum_lock = \"off\"").expect("parses");
+        assert_eq!(file.keymap().num_lock, NumLock::Off);
+    }
+
+    #[test]
     fn memory_round_trips() {
         let path = std::env::temp_dir().join(format!("tileception-greeter-state-{}.toml", std::process::id()));
         let mut memory = Memory { last_user: Some("sam".into()), ..Default::default() };
         memory.sessions.insert("sam".into(), "gnome".into());
         memory.logins.insert("sam".into(), 1_790_000_000);
         memory.larger_text = true;
+        memory.num_lock = Some(true);
         memory.save(&path).expect("saves");
         assert_eq!(Memory::load(&path), memory);
         let _ = std::fs::remove_file(&path);

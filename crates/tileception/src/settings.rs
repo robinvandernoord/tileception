@@ -358,6 +358,13 @@ const FIELDS: &[Field] = &[
         "Characters per second when holding a key.",
         Control::Number(10., 60., 1., "/s"),
     ),
+    field(
+        3,
+        "keyboard.num_lock",
+        "Num Lock at startup",
+        "Restore the last state or force Num Lock on or off at startup.",
+        Control::Choice(&["remember", "on", "off"]),
+    ),
     field(3, "touchpad.tap", "Tap to click", "One finger for left click, two for right click.", Control::Toggle),
     field(3, "touchpad.natural_scroll", "Natural scrolling", "Content follows your fingers.", Control::Toggle),
     field(
@@ -877,6 +884,7 @@ fn choice_label(key: &str, value: &str) -> String {
         ("theme.wallpaper_interval", "1h") => "Every hour".into(),
         ("theme.wallpaper_interval", "3h") => "Every 3 hours".into(),
         ("theme.wallpaper_interval", "1d") => "Every day".into(),
+        ("keyboard.num_lock", "remember") => "Remember last state".into(),
         (_, "center") => "Centre".into(),
         (_, "areas") => "Click areas".into(),
         (_, "clickfinger") => "Finger count".into(),

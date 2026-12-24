@@ -153,6 +153,8 @@ pub struct Keyboard {
     pub model: Option<String>,
     pub repeat_delay: Option<i32>,
     pub repeat_rate: Option<i32>,
+    /// Num Lock at startup.
+    pub num_lock: crate::num_lock::NumLock,
 }
 
 impl Keyboard {
@@ -792,6 +794,18 @@ mod tests {
         assert_eq!(Keyboard::default().layouts(), [pair("us", "altgr-intl")]);
         let two = Keyboard { layout: Some("us, nl".into()), variant: Some("intl,".into()), ..Default::default() };
         assert_eq!(two.layouts(), [pair("us", "intl"), pair("nl", "")]);
+    }
+
+    #[test]
+    fn num_lock_is_remembered_unless_set() {
+        use crate::num_lock::NumLock;
+        let parse = |text: &str| toml::from_str::<Keyboard>(text).map(|keyboard| keyboard.num_lock);
+        assert_eq!(parse(""), Ok(NumLock::Remember));
+        assert_eq!(parse("num_lock = \"remember\""), Ok(NumLock::Remember));
+        assert_eq!(parse("num_lock = \"on\""), Ok(NumLock::On));
+        assert_eq!(parse("num_lock = \"off\""), Ok(NumLock::Off));
+        assert!(parse("num_lock = \"sometimes\"").is_err());
+        assert!(parse("num_lock = true").is_err());
     }
 
     #[test]

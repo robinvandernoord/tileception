@@ -28,11 +28,12 @@ use std::{collections::BTreeMap, sync::Mutex};
 use serde::{Deserialize, Serialize};
 use smithay::reexports::calloop::{RegistrationToken, channel};
 use tileception_handoff::{
-    DEFAULT_PORT, Event, Features, Held, Message, PeerId, Service, Settings, Source, WebSettings, video::codec::Codec,
+    DEFAULT_PORT, Event, Features, Held, Message, PeerId, Service, Settings, WebSettings, video::codec::Codec,
 };
 use zeroize::Zeroizing;
 
 pub use clipboard::RemoteClip;
+pub(crate) use keymap::Locks;
 pub(crate) use screens::PEER_SCREEN;
 
 use tileception_notify::Urgency;
@@ -491,7 +492,7 @@ impl Tileception {
                 None
             }
         };
-        let features = Features::MIRROR.with(Features::SCREEN);
+        let features = Features::MIRROR.with(Features::SCREEN).with(Features::NUM_LOCK);
         let features = if self.handoff.codec.is_some() { features.with(Features::VIDEO) } else { features };
         let web = config.web.then(|| WebSettings { port: config.port, clients: state_path(config.port, "browsers") });
         let settings = Settings {
@@ -814,6 +815,7 @@ impl Tileception {
             | Message::DragUpdate { .. }) => self.drag_message(peer, message),
             Message::Span { length } => self.peer_span(peer, length),
             Message::Keymap(keymap) => self.peer_keymap(peer, keymap),
+            Message::NumLock { enabled } => self.peer_num_lock(peer, enabled),
             // Its screen here is a real one.
             Message::ScreenSize { .. } if entry.browser && entry.features.has(Features::SCREEN) => {}
             Message::ScreenSize { width, height } => {
@@ -904,8 +906,6 @@ impl Tileception {
         if self.handoff.forwarding.is_some() {
             self.stop_forwarding(forward::Back::Home);
         }
-        // The lock screen types with this machine's layout.
-        self.type_with(Source::Local);
         let peers: Vec<PeerId> = self.handoff.peers.keys().copied().collect();
         for peer in peers {
             self.drags_peer_gone(peer);
@@ -919,6 +919,9 @@ impl Tileception {
                 self.handoff.send(peer, Message::Paused);
             }
         }
+        // Restore the local keyboard after releasing remote keys with their own
+        // layout and locks.
+        self.lock_screen_types_here();
         self.handoff.clipboard.fail_all();
         self.pause_streams(None);
         self.pause_watches();

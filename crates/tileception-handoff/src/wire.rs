@@ -96,6 +96,8 @@ impl Features {
     /// it: what the page sends can stop arriving while what the machine
     /// sends still does.
     pub const ANSWERS: Features = Features(8);
+    /// Accepts `NumLock` so the receiver uses the sender's Num Lock state for keypad input.
+    pub const NUM_LOCK: Features = Features(16);
 
     pub fn has(self, feature: Features) -> bool {
         self.0 & feature.0 == feature.0
@@ -405,6 +407,11 @@ pub enum Message {
         across: f64,
         down: f64,
     },
+    /// Sets the Num Lock state for the sender's next key (`Key`, `WindowKey`).
+    /// Send only to peers with `Features::NUM_LOCK`.
+    NumLock {
+        enabled: bool,
+    },
 }
 
 /// What a finger on a touchscreen did.
@@ -665,6 +672,8 @@ mod tests {
         let gesture =
             encode(&Frame::App(Message::ScreenGesture { fingers: 3, gesture: Gesture::PinchIn })).expect("encodes");
         assert_eq!(gesture, [2, 49, 3, 4]);
+        let num_lock = encode(&Frame::App(Message::NumLock { enabled: true })).expect("encodes");
+        assert_eq!(num_lock, [2, 51, 1]);
     }
 
     #[test]
