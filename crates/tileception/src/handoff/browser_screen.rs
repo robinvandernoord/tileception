@@ -116,12 +116,12 @@ impl BrowserScreens {
         self.by_peer.keys().copied().collect()
     }
 
-    /// What the browser whose screen this is was called when it got it.
+    /// Returns the browser name recorded when its screen was created.
     pub(super) fn name_of(&self, peer: PeerId) -> Option<String> {
         self.by_peer.get(&peer).map(|screen| screen.output.physical_properties().model)
     }
 
-    /// The edge the screen of `peer` stands at.
+    /// Returns the placement edge for the screen of `peer`.
     pub(super) fn edge_at(&self, peer: PeerId) -> Option<&Edge> {
         self.by_peer.get(&peer).map(|screen| &screen.edge)
     }
@@ -589,7 +589,7 @@ mod tests {
         use crate::handoff::{Handoff, Link, Peer};
         let size = PageSize { pixels: (1280, 720), scale: 1.0 };
         let mut handoff = Handoff::default();
-        // Disconnected, so its screen is all that is left of it.
+        // A disconnected browser with a retained screen.
         let mut lost = screen(size);
         let physical = PhysicalProperties { model: "Chrome on Android".into(), ..lost.output.physical_properties() };
         lost.output = Output::new(format!("{PREFIX}lost"), physical);
@@ -598,8 +598,8 @@ mod tests {
         assert_eq!(handoff.find_viewer("chrome on android"), Ok(1));
         assert_eq!(handoff.find_viewer("0000000000000001"), Ok(1));
         assert!(handoff.find_viewer("Edge").is_err());
-        // Another browser that is called like its id does not take its place,
-        // whether it lost its connection or not.
+        // An ID match wins over another browser's name, even if the
+        // browser with that ID is disconnected.
         let link = Link::Asking { ours: None, theirs: false };
         let peer =
             |name: &str| Peer { name: name.into(), link: link.clone(), features: Features::SCREEN, browser: true };
@@ -609,7 +609,7 @@ mod tests {
         assert_eq!(handoff.find_viewer("0000000000000001"), Ok(1));
         assert_eq!(handoff.find(Some("0000000000000001")), Ok(1));
         handoff.peers.clear();
-        // Back to mirror: it no longer extends.
+        // The browser stops extending when it switches to mirroring.
         let peer = Peer { name: "Chrome".into(), link: Link::Mirror, features: Features::SCREEN, browser: true };
         handoff.peers.insert(1, peer);
         assert!(handoff.extending().is_empty());

@@ -66,7 +66,7 @@ pub(in crate::settings) struct Screen {
     pub list_scroll: f64,
     /// The browser whose Forget was clicked once: the next click forgets.
     pub forgetting: Option<tileception_handoff::PeerId>,
-    /// The computers and browsers the Sharing page last drew.
+    /// Peer rows last drawn on the Sharing page.
     pub(super) peers: Vec<PeerRow>,
     pub search: TextInput,
     pub searching: bool,

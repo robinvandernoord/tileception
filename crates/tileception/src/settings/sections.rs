@@ -49,7 +49,7 @@ enum PeerAction {
     /// The browser mirrors this screen instead of extending it.
     Mirror,
     Extend,
-    /// The browser shares nothing until it is allowed again.
+    /// Blocks browser sharing until the user allows it again.
     Stop,
     /// Shares again with a browser stopped from here.
     Allow,
@@ -68,7 +68,7 @@ struct PeerRow {
     actions: Vec<PeerAction>,
 }
 
-/// How many buttons each row has, which decides how tall it is.
+/// Returns the button counts used to size each row.
 fn button_counts(rows: &[PeerRow]) -> Vec<usize> {
     rows.iter().map(|row| row.actions.len()).collect()
 }
@@ -667,8 +667,8 @@ impl Tileception {
                 let (status, actions) = if client.stopped {
                     ("Stopped, not connected", vec![PeerAction::Allow, PeerAction::Forget])
                 } else if self.handoff.extends(client.peer) {
-                    // Its screen stays for a while, in case it comes back.
-                    ("Extends this desktop, not connected", vec![PeerAction::Stop, PeerAction::Forget])
+                    // The browser keeps its screen briefly after disconnecting.
+                    ("Extends this desktop, disconnected", vec![PeerAction::Stop, PeerAction::Forget])
                 } else {
                     ("Not connected", vec![PeerAction::Forget])
                 };
@@ -691,9 +691,8 @@ impl Tileception {
         rows
     }
 
-    /// Draws the Sharing page again once its computers and browsers changed,
-    /// so its buttons are those a click finds. That happens apart from
-    /// Settings, such as when a browser loses its connection.
+    /// Redraws Sharing when peer rows change so clicks match the visible buttons.
+    /// Peer changes can happen outside Settings, such as a browser disconnect.
     pub(super) fn section_connected_peers(&self, screen: &mut Screen) {
         if screen.kind != Kind::Sharing {
             return;
@@ -800,7 +799,7 @@ impl Tileception {
         }
     }
 
-    /// Scrolls the Sharing page's list to a button of a computer or browser.
+    /// Scrolls the Sharing list to reveal the requested peer button.
     fn sharing_reveal(&mut self, peer: PeerId, action: PeerAction) {
         let rows = self.sharing_rows();
         let Some(index) = rows.iter().position(|row| row.peer == peer) else { return };

@@ -770,13 +770,14 @@ access when the browser prompts you. Your machine's firewall must allow UDP
 on the handoff port (24850 by default). If you changed the port,
 [include it in the address](configuration.md#handoff).
 
-While a browser extends your desktop, an indicator in the bar names it, or
-counts them if there are several. Click it, then choose **Stop** in the
-browser's notification. You can also click **Stop** on the browser's row in
-**Settings > Sharing**. Its windows move back to your own screens, and the
-browser shares nothing, even after it reconnects or you log in again, until you
-choose **Allow again** in **Settings > Sharing** or **Allow** in the
-notification when it connects.
+The bar names a single browser extending your desktop or shows a count for
+several. Click the indicator and choose **Stop** in the notification for that
+browser. You can also click **Stop** on its row in **Settings > Sharing**.
+
+Stopping a browser moves its windows back to your screens and keeps sharing
+blocked across reconnects and logins. To resume sharing, choose **Allow again**
+in **Settings > Sharing** or **Allow** in the notification when the browser
+connects.
 
 **Settings > Sharing** lists the paired browsers. To unpair a browser, click
 **Forget**, then **Confirm**. To disable browser access, turn off **Allow browsers**
@@ -813,8 +814,8 @@ keyboard.
 
 While your screen is watched, a red indicator in the bar names who is watching,
 and a thin red line runs around the screen. Click the red indicator, then choose
-**Stop** in the notification. For a browser, you can also click **Stop** on its
-row in **Settings > Sharing**. A browser stopped this way shares nothing until
+**Stop** in the notification. You can also stop a browser by clicking **Stop**
+on its row in **Settings > Sharing**. Sharing with that browser stays blocked until
 you allow it again, even after you log in again. Choose **Allow** in the
 notification when it connects, or **Allow again** in **Settings > Sharing**
 even while it's disconnected.

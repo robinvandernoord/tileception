@@ -993,14 +993,12 @@ impl Tileception {
     }
 }
 
-/// How tall a computer's or browser's row is on the Sharing page, with one
-/// line of buttons.
+/// Height of a Sharing row with one line of buttons.
 const PEER_ROW: f64 = 80.;
-/// From one line of a row's buttons to the next.
+/// Vertical distance between button lines.
 const BUTTON_LINE: f64 = 34.;
 
-/// How many lines a row's buttons take. The list is narrow, so at most two
-/// are side by side.
+/// Returns the number of button lines, with at most two buttons per line in the narrow list.
 fn button_lines(buttons: usize) -> usize {
     buttons.div_ceil(2).max(1)
 }
@@ -1009,15 +1007,13 @@ fn peer_row_height(buttons: usize) -> f64 {
     PEER_ROW + (button_lines(buttons) - 1) as f64 * BUTTON_LINE
 }
 
-/// How tall the Sharing page's list is, with the number of buttons each
-/// computer or browser in it has.
+/// Returns the Sharing list height given the button count for each peer.
 pub(super) fn sharing_height(buttons: &[usize]) -> f64 {
     430. + buttons.iter().map(|count| peer_row_height(*count)).sum::<f64>()
 }
 
-/// Where the button at `place` is for the computer or browser at `index` in
-/// the Sharing page's list, with the number of buttons each has. Of an odd
-/// number the first has a line to itself.
+/// Returns the rectangle for button `place` in Sharing row `index`, using
+/// each row's button count. With an odd count, the first button spans its line.
 fn sharing_peer_button(list: Rect, scroll: f64, index: usize, place: usize, buttons: &[usize]) -> Rect {
     // As drawn: the steps, the heading, then a row each.
     let top = list.y - 20. - scroll + 36. + 3. * 96. + 32.;
@@ -1030,13 +1026,13 @@ fn sharing_peer_button(list: Rect, scroll: f64, index: usize, place: usize, butt
     Rect::new(left, top + 46. + line as f64 * BUTTON_LINE, width, 28.)
 }
 
-/// How far the Sharing page's list is scrolled to have the button at `place`
-/// of the computer or browser at `index` in view, as little as it takes.
+/// Returns the scroll offset that brings button `place` in Sharing row
+/// `index` into view with minimal movement.
 pub(super) fn sharing_scroll_to(list: Rect, scroll: f64, index: usize, place: usize, buttons: &[usize]) -> f64 {
     let first = sharing_peer_button(list, 0., index, 0, buttons);
     let button = sharing_peer_button(list, 0., index, place, buttons);
     // Its name is above its buttons, and the list is shown from 34 above.
-    // Where both do not fit, the button counts.
+    // Prioritise the button when the name and button cannot both fit.
     let (top, bottom) = (first.y - 46. - (list.y - 34.), button.bottom() + 6. - list.bottom());
     scroll.min(top).max(bottom).clamp(0., (sharing_height(buttons) - list.h).max(0.))
 }
@@ -1102,17 +1098,17 @@ mod tests {
             button.y >= list.y - 34. && button.bottom() <= list.bottom()
         };
         assert!(!in_view(list, 0., 0, 0));
-        // Also in a list too low for a whole row.
+        // Include a list too short to show a full row.
         for list in [list, Rect { h: 30., ..list }] {
             for (index, place) in [(0, 0), (3, 0), (3, 2), (5, 1)] {
-                // From the top, from the end and from where it is already.
+                // Check from the top, the bottom and an offset where the button is already visible.
                 let scrolled = |scroll| sharing_scroll_to(list, scroll, index, place, &buttons);
                 let (down, back) = (scrolled(0.), scrolled(sharing_height(&buttons) - list.h));
                 assert!(in_view(list, down, index, place) && in_view(list, back, index, place), "{index} {place}");
                 assert!((scrolled(down) - down).abs() < 1e-9);
             }
         }
-        // With room for it, the name comes along.
+        // Reveal the peer name too when there is room.
         let shown = sharing_scroll_to(list, sharing_height(&buttons), 1, 2, &buttons);
         assert!(sharing_peer_button(list, shown, 1, 0, &buttons).y - 46. >= list.y - 34.);
     }
@@ -1126,7 +1122,7 @@ mod tests {
         assert_eq!(mode.w, list.w - 28.);
         assert!(stop.y >= mode.bottom() && stop.y == forget.y && stop.right() < forget.x);
         assert!(stop.w == forget.w && forget.right() == mode.right());
-        // The next row starts below both lines, and has one.
+        // The next row has one line of buttons and starts below both lines.
         assert!(button(1, 0).y - 46. > forget.bottom());
         assert_eq!(button(1, 0).y, button(1, 1).y);
     }

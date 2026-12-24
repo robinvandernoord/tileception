@@ -14,9 +14,9 @@
 //! would, outside the edges and windows shared otherwise.
 //!
 //! While a screen is watched, the bar names who watches it (clicking that
-//! offers to stop) and a thin line runs around the screen. A browser that
-//! extends the desktop instead sees only its own screen: the bar names it
-//! apart, without the line, and offers to stop it the same way.
+//! offers to stop) and a thin line runs around the screen. Browsers that extend
+//! the desktop see only their own output. The bar lists them separately,
+//! without drawing a line. Click their indicator to stop sharing.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -100,7 +100,7 @@ pub(crate) struct Watches {
     pub(crate) by_peer: BTreeMap<PeerId, Watch>,
     /// The notification that offers to stop them, while it shows.
     notice: Option<u32>,
-    /// The notifications that offer to stop browsers extending the desktop.
+    /// Stop notification IDs for browsers extending the desktop.
     stop_extending: BTreeMap<PeerId, u32>,
     /// Notifications for resuming sharing or approving mirroring.
     pub(crate) retries: BTreeMap<PeerId, u32>,
@@ -721,24 +721,24 @@ impl Tileception {
         self.handoff.watches.notice = Some(notice);
     }
 
-    /// Bar label for browsers extending the desktop: one name, or a count.
+    /// Returns a bar label with the browser name or the number of extending browsers.
     pub(crate) fn extending_label(&self) -> Option<String> {
         extending_label(&self.handoff.extending())
     }
 
-    /// The bar's mark for extending browsers was clicked: offers to stop
-    /// each of them.
+    /// Opens a Stop notification for each extending browser when its bar indicator is clicked.
     pub(crate) fn offer_stop_extending(&mut self) {
         for (peer, name) in self.handoff.extending() {
             self.withdraw_stop_extending(peer);
-            // Browsers often share a name, so this says which one it is.
+            // Include the screen edge to distinguish browsers with the same name.
             let place = self.handoff.extending_edge(peer);
             let place = place.map_or_else(String::new, |edge| {
-                format!("It is at the {} edge of {}. ", edge.side.name(), edge.output)
+                format!("Browser screen at the {} edge of {}. ", edge.side.name(), edge.output)
             });
-            let body =
-                format!("{place}Stop brings its windows back here, and it shares nothing until you allow it again.");
-            // By id: without a name, this stops those who mirror a screen.
+            let body = format!(
+                "{place}Choose Stop to move the windows back to your screens and block sharing until you allow it again."
+            );
+            // Target the browser by ID. With no argument, Unwatch stops screen mirroring only.
             let stop = crate::commands::Command::Handoff(HandoffCommand::Unwatch(Some(format!("{peer:016x}"))));
             let buttons = vec![("Stop", Some(stop)), ("Keep", None)];
             let summary = format!("{name} extends this desktop");
@@ -747,7 +747,7 @@ impl Tileception {
         }
     }
 
-    /// The offer to stop a browser extending the desktop no longer applies.
+    /// Closes the browser's Stop notification when it no longer applies.
     pub(super) fn withdraw_stop_extending(&mut self, peer: PeerId) {
         if let Some(notice) = self.handoff.watches.stop_extending.remove(&peer) {
             self.close_local_notification(notice);
@@ -778,8 +778,8 @@ impl Tileception {
         self.handoff.watches.retries.insert(peer, notice);
     }
 
-    /// Ends the watching of this machine's screen by one or all. A browser
-    /// that extends the desktop stops only when it is the one named.
+    /// Stops sharing with the specified peer. With no peer, stops all screen
+    /// mirroring. Stopping an extending browser requires its peer ID.
     pub(crate) fn unwatch(&mut self, peer: Option<PeerId>) -> Result<(), String> {
         let peers: Vec<PeerId> = match peer {
             Some(peer) => vec![peer],

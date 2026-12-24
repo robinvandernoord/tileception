@@ -287,8 +287,8 @@ impl Handoff {
         }
     }
 
-    /// A peer by hex id or name (any case); the only one when none is given.
-    /// An id wins from a peer that is called like it.
+    /// Finds a peer by hex ID first, then by case-insensitive name.
+    /// With no argument, returns the sole connected peer if there is one.
     fn find(&self, name: Option<&str>) -> Result<PeerId, String> {
         let Some(name) = name else {
             let mut peers = self.peers.keys();
@@ -308,9 +308,9 @@ impl Handoff {
             .ok_or_else(|| format!("no connected machine called {name:?}"))
     }
 
-    /// A peer that may see something of this machine, by hex id or name (any
-    /// case): also a browser that lost its connection and still has its
-    /// screen here. An id wins from any peer that is called like it.
+    /// Finds a peer for Unwatch by hex ID or case-insensitive name.
+    /// Includes disconnected browsers that still have a screen. ID matches
+    /// take priority over name matches.
     fn find_viewer(&self, name: &str) -> Result<PeerId, String> {
         let screens = self.screens.peers();
         if let Some(peer) = screens.iter().find(|peer| format!("{peer:016x}") == name) {
@@ -323,9 +323,9 @@ impl Handoff {
         })
     }
 
-    /// Whether `peer` is a browser that extends this machine's desktop: as a
-    /// screen of it, also while its lost connection may still come back, or
-    /// showing windows one by one, as older pages do.
+    /// Returns whether `peer` extends the desktop. This includes browsers
+    /// with a screen retained for reconnect and older pages that display
+    /// individual windows.
     pub(crate) fn extends(&self, peer: PeerId) -> bool {
         match self.peers.get(&peer) {
             Some(Peer { link: Link::Mirror, .. }) => false,
@@ -334,7 +334,7 @@ impl Handoff {
         }
     }
 
-    /// The edge an extending browser is at.
+    /// Returns the placement edge for an extending browser.
     pub(crate) fn extending_edge(&self, peer: PeerId) -> Option<&Edge> {
         match self.peers.get(&peer).map(|entry| &entry.link) {
             Some(Link::Linked { edge, .. }) => Some(edge),
@@ -342,7 +342,7 @@ impl Handoff {
         }
     }
 
-    /// The browsers that extend this machine's desktop, with their names.
+    /// Returns the IDs and names of browsers extending the desktop.
     pub(crate) fn extending(&self) -> Vec<(PeerId, String)> {
         let peers: BTreeSet<PeerId> = self.peers.keys().copied().chain(self.screens.peers()).collect();
         let extending = peers.into_iter().filter(|peer| self.extends(*peer));
@@ -1059,8 +1059,8 @@ impl Tileception {
         self.unlink(peer);
         self.windows_peer_gone(peer);
         // Showing screens is apart from the edges, except for a browser,
-        // whose only link is mirroring. One that lost its connection may be
-        // known by its screen alone.
+        // whose only link is mirroring. A retained screen also identifies
+        // a disconnected browser.
         if self.handoff.screens.has(peer) || self.handoff.peers.get(&peer).is_some_and(|entry| entry.browser) {
             self.stop_watch(peer, true);
             self.drop_browser_screen(peer);
@@ -1332,7 +1332,7 @@ mod tests {
             (3, Link::Mirror, true),
             (4, Link::Dismissed, true),
             (5, Link::Asking { ours: Some(edge.clone()), theirs: false }, true),
-            // Another machine at an edge is no browser.
+            // A linked machine also occupies an edge.
             (6, linked(None), false),
         ];
         for (peer, link, browser) in links {

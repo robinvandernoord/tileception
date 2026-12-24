@@ -323,7 +323,7 @@ enum ChipKind {
     Capture,
     /// Machines or browsers see this machine's screen: offers to stop them.
     Watched,
-    /// Browsers extend this machine's desktop: offers to stop them.
+    /// Lists browsers extending this desktop and opens notifications to stop them.
     Extending,
     /// A plugin's chip, by its place in [`Tileception::plugin_chips`].
     Plugin(usize),
