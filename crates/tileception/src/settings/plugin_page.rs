@@ -1,5 +1,6 @@
 //! Renders a plugin's `tileception://settings` panel block as a Settings page. The sidebar lists
-//! plugin pages after the built-in pages. Each group becomes a titled card in a single column.
+//! plugin pages after the built-in pages. Each group becomes a titled card in a single column. A
+//! group that starts folded has its title inside the card, which folds and unfolds it.
 //! The page supports text, secret and choice fields, switches, rows, buttons and notes. Fields use
 //! `text_input` and `text::field`. Buttons use `Painter::button`.
 //!
@@ -11,7 +12,7 @@
 //! The format has no validation rules.
 //!
 //! Buttons such as Test and Connect run their actions immediately and receive the current draft
-//! values.
+//! values. An answer with `applied` says that the plugin took them, which clears the draft.
 
 use std::collections::{HashMap, HashSet};
 
@@ -21,7 +22,7 @@ use super::*;
 use crate::{
     panel::{
         FieldState,
-        block::{Block, Field, FooterAction, Item, Row, Text, TextLook},
+        block::{Block, Field, Fold, FooterAction, Group, Item, Row, Text, TextLook},
     },
     plugins::ActionKind,
 };
@@ -33,6 +34,8 @@ const BOX: f64 = 36.;
 const ROW: f64 = 60.;
 const BUTTON_H: f64 = 32.;
 const OPTION_H: f64 = 32.;
+/// Height of a folding card's heading.
+const FOLD_H: f64 = 44.;
 /// Maximum field width.
 const BOX_W: f64 = 520.;
 
@@ -79,6 +82,8 @@ struct Draft {
     status: Option<(Status, Option<Status>)>,
     /// Submitted secret fields without validation errors. Show them as saved until Settings closes.
     saved: HashSet<String>,
+    /// Groups folded or unfolded by hand, by title.
+    folds: HashMap<String, Fold>,
 }
 
 /// A tool call from a plugin page.
@@ -174,6 +179,8 @@ pub(super) enum Control {
     Switch(String),
     /// Action for a button.
     Act(ActionKind),
+    /// Folds or unfolds the group with this title.
+    Fold(String, Fold),
 }
 
 /// Item in the page layout.
@@ -200,6 +207,12 @@ pub(super) enum Laid {
     },
     /// A line between items in a card.
     Line(Rect),
+    /// The heading of a card that folds.
+    Fold {
+        title: String,
+        folded: bool,
+        rect: Rect,
+    },
 }
 
 /// Layout below the page heading.
@@ -235,29 +248,38 @@ impl PluginFrame {
                     buttons.iter_mut().for_each(move_rect);
                 }
                 Laid::Buttons { buttons } => buttons.iter_mut().for_each(|(_, rect)| move_rect(rect)),
-                Laid::Text { rect, .. } | Laid::Line(rect) => move_rect(rect),
+                Laid::Text { rect, .. } | Laid::Line(rect) | Laid::Fold { rect, .. } => move_rect(rect),
             }
         }
     }
 }
 
+/// One card on the page and the items in it.
+struct Card<'a> {
+    title: &'a str,
+    /// The group, when it starts folded: its title then folds the card.
+    folds: Option<&'a Group>,
+    items: Vec<&'a Item>,
+}
+
 /// Builds a titled card per group. Items outside groups go in untitled cards. Each rule starts a
 /// new card. Skips unsupported items.
-fn cards(items: &[Item]) -> Vec<(String, Vec<&Item>)> {
-    let mut cards: Vec<(String, Vec<&Item>)> = Vec::new();
+fn cards(items: &[Item]) -> Vec<Card<'_>> {
+    let mut cards: Vec<Card<'_>> = Vec::new();
     let mut loose: Vec<&Item> = Vec::new();
-    fn flush<'a>(loose: &mut Vec<&'a Item>, cards: &mut Vec<(String, Vec<&'a Item>)>) {
+    fn flush<'a>(loose: &mut Vec<&'a Item>, cards: &mut Vec<Card<'a>>) {
         if !loose.is_empty() {
-            cards.push((String::new(), std::mem::take(loose)));
+            cards.push(Card { title: "", folds: None, items: std::mem::take(loose) });
         }
     }
     for item in items {
         match item {
             Item::Group(group) => {
                 flush(&mut loose, &mut cards);
-                let inside: Vec<&Item> = group.items.iter().filter(|item| shown(item)).collect();
-                if !inside.is_empty() {
-                    cards.push((group.title.clone(), inside));
+                let items: Vec<&Item> = group.items.iter().filter(|item| shown(item)).collect();
+                if !items.is_empty() {
+                    let folds = (group.folded && !group.title.is_empty()).then_some(group);
+                    cards.push(Card { title: &group.title, folds, items });
                 }
             }
             Item::Rule => flush(&mut loose, &mut cards),
@@ -267,6 +289,15 @@ fn cards(items: &[Item]) -> Vec<(String, Vec<&Item>)> {
     }
     flush(&mut loose, &mut cards);
     cards
+}
+
+/// Whether the card shows only its heading. A field with an error stays in view.
+fn is_folded(card: &Card<'_>, draft: Option<&Draft>) -> bool {
+    let Some(group) = card.folds else { return false };
+    let wrong = card.items.iter().any(
+        |item| matches!(item, Item::Field(field) if draft.is_some_and(|draft| draft.errors.contains_key(&field.key))),
+    );
+    !wrong && group.is_folded(draft.and_then(|draft| draft.folds.get(&group.title).copied()))
 }
 
 /// Checks whether Settings can display this item. Supports fields, rows, buttons, text and spacers.
@@ -312,9 +343,9 @@ fn switch_rows(block: &Block) -> Vec<&Row> {
 }
 
 /// Checks whether to mark an empty secret field as saved because the plugin marked it as saved or
-/// accepted it from this page.
+/// accepted it from this page without saying whether it kept it.
 fn reads_saved(field: &Field, saved: &HashSet<String>) -> bool {
-    field.secret && (field.saved || saved.contains(&field.key))
+    field.secret && field.saved.unwrap_or_else(|| saved.contains(&field.key))
 }
 
 /// Returns the footer text and whether it indicates success.
@@ -377,7 +408,7 @@ fn page_values(block: &Block, draft: Option<&Draft>) -> (Vec<(String, Value)>, b
 
 impl Tileception {
     /// Returns plugin pages in panel order.
-    pub(super) fn settings_plugin_pages(&self) -> Vec<(&str, &Block)> {
+    pub(crate) fn settings_plugin_pages(&self) -> Vec<(&str, &Block)> {
         self.plugins.as_ref().map(crate::plugins::Host::pages).unwrap_or_default()
     }
 
@@ -443,6 +474,18 @@ impl Tileception {
     pub(crate) fn settings_plugin_pages_changed(&mut self) {
         if !self.settings.open {
             return;
+        }
+        // A tool's status holds until the footer says something else, also when that returns to
+        // what it was.
+        let footers: HashMap<String, Option<Status>> = self
+            .settings_plugin_pages()
+            .iter()
+            .map(|(plugin, block)| ((*plugin).to_string(), page_status(block)))
+            .collect();
+        for (plugin, draft) in &mut self.settings.plugin_page.drafts {
+            if draft.status.as_ref().is_some_and(|(_, then)| footers.get(plugin) != Some(then)) {
+                draft.status = None;
+            }
         }
         // Forget drafts for plugins that no longer offer a page.
         let offered: HashSet<String> =
@@ -544,11 +587,24 @@ impl Tileception {
                 .map_or(96., |(width, _)| (width + 32.).max(96.))
         };
         let items = block.views.first().map(|view| view.items.as_slice()).unwrap_or_default();
-        for (heading, items) in cards(items) {
-            if !heading.is_empty() {
+        for card in cards(items) {
+            let folds = card.folds.is_some();
+            if !card.title.is_empty() && !folds {
                 cursor += HEADING;
             }
             let start = cursor;
+            let folded = is_folded(&card, draft);
+            if folds {
+                let rect = Rect::new(left, cursor, width, FOLD_H);
+                let fold = Fold { folded: !folded, started: true };
+                frame.controls.push((rect, Control::Fold(card.title.to_string(), fold)));
+                frame.items.push(Laid::Fold { title: card.title.to_string(), folded, rect });
+                cursor += FOLD_H;
+                if !folded {
+                    frame.items.push(Laid::Line(Rect::new(left + 16., cursor, width - 32., 1.)));
+                }
+            }
+            let items: &[&Item] = if folded { &[] } else { &card.items };
             for (position, item) in items.iter().enumerate() {
                 if position > 0 && !matches!(item, Item::Space(_)) {
                     frame.items.push(Laid::Line(Rect::new(left + 16., cursor, width - 32., 1.)));
@@ -649,6 +705,7 @@ impl Tileception {
                     _ => {}
                 }
             }
+            let heading = if folds { String::new() } else { card.title.to_string() };
             frame.cards.push((Rect::new(left, start, width, cursor - start), heading));
             cursor += GAP;
         }
@@ -731,6 +788,9 @@ impl Tileception {
             Control::Option(key, option) => self.settings_plugin_choose(&key, option),
             Control::Switch(key) => self.settings_plugin_toggle(&key),
             Control::Act(action) => self.settings_plugin_act(action),
+            Control::Fold(title, fold) => {
+                page.draft_mut().folds.insert(title, fold);
+            }
         }
     }
 
@@ -824,6 +884,11 @@ impl Tileception {
             Ok(answer) => {
                 let (errors, status) = read_answer(&answer);
                 accepted = errors.is_empty();
+                // Without a status of its own, the answer leaves the footer's.
+                draft.status = None;
+                if applied.is_none() && accepted && answer["applied"] == true {
+                    draft.drop_edits();
+                }
                 if let Some(filled) = &applied {
                     // Mark sent secrets as saved if they have no field error.
                     draft.saved.extend(filled.iter().filter(|key| !errors.contains_key(*key)).cloned());
@@ -1050,6 +1115,16 @@ impl Tileception {
         for item in &frame.items {
             match item {
                 Laid::Line(rect) => painter.fill(*rect, theme.border, 0.),
+                Laid::Fold { title, folded, rect } => {
+                    let focused = matches!(self.settings.focus, Some(Hit::Plugin(index)) if frame
+                        .controls
+                        .get(index)
+                        .is_some_and(|(_, control)| matches!(control, Control::Fold(name, _) if name == title)));
+                    // Inside the card's border, its label in line with the card's text.
+                    let inside = Rect::new(rect.x + 4., rect.y + 4., rect.w - 8., rect.h - 8.);
+                    let heading = Button::quiet(title).disclosure(!folded).focused(focused);
+                    painter.button(inside, heading, rect.contains(pointer));
+                }
                 Laid::Text { text, rect } => {
                     let colour = if text.alert { theme.danger } else { theme.muted };
                     let size = if text.look == TextLook::Caption { 10.5 } else { 11.5 };
@@ -1276,11 +1351,32 @@ mod tests {
                 {"type":"card","id":"left out"}]}]}"#,
         );
         let made = cards(&block.views[0].items);
-        let shape: Vec<(&str, usize)> = made.iter().map(|(title, items)| (title.as_str(), items.len())).collect();
+        let shape: Vec<(&str, usize)> = made.iter().map(|card| (card.title, card.items.len())).collect();
         // Skip the unsupported month item and the card after the rule. Keep the field in its group.
         assert_eq!(shape, [("", 2), ("Account", 1), ("", 1)]);
         let ids: Vec<&str> = fields(&block).iter().map(|field| field.key.as_str()).collect();
         assert_eq!(ids, ["host", "key"]);
+    }
+
+    #[test]
+    fn a_group_that_starts_folded_folds() {
+        let block = page(
+            r#"{"views":[{"items":[
+                {"type":"group","title":"Help","folded":true,"items":[{"type":"text","text":"Try again."}]},
+                {"type":"group","title":"Account","folded":true,"items":[{"type":"field","id":"key"}]},
+                {"type":"group","title":"Lamps","items":[{"type":"text","text":"None"}]}]}]}"#,
+        );
+        let made = cards(&block.views[0].items);
+        let folded = |draft: &Draft| made.iter().map(|card| is_folded(card, Some(draft))).collect::<Vec<_>>();
+        let mut draft = Draft::default();
+        assert_eq!(folded(&draft), [true, true, false]);
+        // Only a group that starts folded has a heading to click.
+        assert!(made[2].folds.is_none());
+        draft.folds.insert("Help".into(), Fold { folded: false, started: true });
+        assert_eq!(folded(&draft), [false, true, false]);
+        // An error is never hidden.
+        draft.errors.insert("key".into(), "Wrong".into());
+        assert_eq!(folded(&draft), [false, false, false]);
     }
 
     #[test]
@@ -1316,7 +1412,8 @@ mod tests {
             r#"{"views":[{"items":[
                 {"type":"field","id":"key","label":"Key","secret":true,"saved":true,"placeholder":"Not set"},
                 {"type":"field","id":"other","label":"Other","secret":true,"placeholder":"Not set"},
-                {"type":"field","id":"name","label":"Name","saved":true}]}]}"#,
+                {"type":"field","id":"name","label":"Name","saved":true},
+                {"type":"field","id":"dropped","label":"Dropped","secret":true,"saved":false}]}]}"#,
         );
         let found = fields(&block);
         let none = std::collections::HashSet::new();
@@ -1324,6 +1421,8 @@ mod tests {
         assert!(!reads_saved(found[1], &none));
         // Show Saved after a successful submission from this page.
         assert!(reads_saved(found[1], &["other".to_string()].into_iter().collect()));
+        // Unless the plugin says it did not keep it.
+        assert!(!reads_saved(found[3], &["dropped".to_string()].into_iter().collect()));
         // The saved marker applies only to secret fields.
         assert!(!reads_saved(found[2], &none));
         // A saved secret still starts empty.

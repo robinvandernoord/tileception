@@ -88,7 +88,6 @@ pub enum Command {
     /// Volume, brightness and media players; these also work while locked.
     Media(crate::media::Control),
     /// The smart home devices, with the command's text for the plugin.
-    Home(crate::home::HomeCommand, String),
     /// Calls a plugin's tool with JSON arguments.
     Plugin {
         plugin: String,
@@ -334,18 +333,6 @@ Sound, light and media:
   brightness up|down|set .. the screen's backlight
   media <what>              play-pause, play, pause, next, previous or stop
 
-Smart home ([home] in config.toml):
-  home                      list the devices with their state
-  home why <name>           why a device is unreachable, and what to check
-  home on|off|toggle <name> switch a light, plug or air conditioner
-  home brightness <name> <n>  dim a light to n percent
-  home colour <name> <n>    colour temperature, 0 (warm) to 100 (cool)
-  home target <name> <deg>  an air conditioner's target temperature
-  home mode <name> <mode>   auto, cool, heat, dry or fan
-  home fan <name> <speed>   auto, quiet, low, mid, high or strong
-  home all-off              switch off every light and plug
-  home enable|disable       switch the [home] block on or off in config.toml
-
 Plugins:
   plugins reload            rediscover manifests and restart plugins without changing config
   plugins add <owner/repo>  install a plugin from GitHub with uv, then set it up
@@ -387,6 +374,9 @@ Simulated input (headless or nested only):
   type <text>               type text
   gesture <name>            such as Swipe3Left, Super+Pinch2In or TouchEdgeTop
   touch <x> <y> [x2 y2]     tap, or drag to the second point
+  touch down|move <finger> <x> <y>
+                            press or move a numbered finger
+  touch up <finger>         lift a numbered finger
 
 While the screen is locked only tree, screenshot, reload, unlock, vt,
 battery and the sound, light and media commands work.
@@ -538,7 +528,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
             return Ok(Command::Select(ids));
         }
         "volume" | "mic" | "brightness" | "media" => return crate::media::parse(verb, &args).map(Command::Media),
-        "home" => return crate::home::parse(rest).map(|command| Command::Home(command, rest.trim().to_string())),
+        "home" => return Err(crate::smart_home::moved_command(rest.trim())),
         "settings" if rest.is_empty() => return Ok(Command::Settings),
         // The Wizard was called the Doctor; its old name still works.
         "wizard" | "doctor" => {
@@ -814,7 +804,6 @@ impl Tileception {
             Command::InstalledPlugins => return Ok(crate::plugin_install::listing()),
             Command::Unlock => self.force_unlock(),
             Command::Media(control) => return self.media_command(control),
-            Command::Home(command, text) => return self.home_command(command, &text),
             Command::Plugin { plugin, tool, arguments } => return self.plugin_command(&plugin, &tool, arguments),
             Command::PluginPanel { plugin, command } => return self.panel_command(&plugin, command),
             Command::PluginAdd(add) => return self.add_plugin(add),
@@ -1066,9 +1055,12 @@ mod tests {
         }
         // Only the exact name panel is reserved for panel commands.
         assert!(matches!(parse("plugin home panels"), Ok(Command::Plugin { .. })));
-        // Bluetooth now uses the standard plugin tool commands.
+        // Bluetooth and the smart home now use the standard plugin tool commands.
         for moved in ["bluetooth", "bluetooth on", "bluetooth connect Headphones"] {
             assert!(parse(moved).is_err_and(|error| error.contains("plugin bluetooth")), "{moved}");
+        }
+        for moved in ["home", "home toggle Desk lamp", "home why Lamp"] {
+            assert!(parse(moved).is_err_and(|error| error.contains("plugin home command")), "{moved}");
         }
     }
 }

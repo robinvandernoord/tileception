@@ -822,6 +822,19 @@ pub fn ago(when: std::time::SystemTime) -> String {
     }
 }
 
+/// When what [`ago`] says about `when` next changes, read at `now`.
+pub fn ago_due(when: std::time::SystemTime, now: std::time::Instant) -> crate::redraw::Due {
+    let elapsed = crate::redraw::wall_at(now).duration_since(when).unwrap_or_default();
+    let unit = match elapsed.as_secs() {
+        0..=3599 => 60,
+        3600..=86_399 => 3600,
+        _ => 86_400,
+    };
+    let unit = std::time::Duration::from_secs(unit);
+    let into = std::time::Duration::from_nanos((elapsed.as_nanos() % unit.as_nanos()) as u64);
+    crate::redraw::Due::Then(now + (unit - into))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
     Left,
@@ -889,6 +902,9 @@ pub struct Button<'a> {
     split: Option<Split>,
     /// A second, smaller line under the label, such as a file size.
     detail: Option<&'a str>,
+    /// The heading of something that folds, and whether that is open: the
+    /// label at the left and an arrow at the right.
+    disclosure: Option<bool>,
     look: Look,
     enabled: bool,
     focused: bool,
@@ -921,6 +937,7 @@ impl<'a> Button<'a> {
             swatch: None,
             split: None,
             detail: None,
+            disclosure: None,
             look,
             enabled: true,
             focused: false,
@@ -948,6 +965,11 @@ impl<'a> Button<'a> {
     /// A smaller second line under the label.
     pub fn detail(self, detail: &'a str) -> Button<'a> {
         Button { detail: Some(detail), ..self }
+    }
+    /// The heading of something that folds: the label at the left, and at the
+    /// right an arrow that points up while it is `open`.
+    pub fn disclosure(self, open: bool) -> Button<'a> {
+        Button { disclosure: Some(open), ..self }
     }
     /// A split button: see [`Split`].
     pub fn split(self, split: Split) -> Button<'a> {
@@ -1320,7 +1342,7 @@ impl<'a> Painter<'a> {
 
     pub fn button(&mut self, rect: Rect, button: Button<'_>, hover: bool) {
         let theme = self.theme();
-        let Button { label, glyph, swatch, split, detail, look, enabled, focused, round, raised } = button;
+        let Button { label, glyph, swatch, split, detail, disclosure, look, enabled, focused, round, raised } = button;
         let hover = hover && enabled;
         let radius = if round { rect.h as f32 / 2.0 } else { theme.radius };
         let outlined = |fill: Colour| Shape { border_width: 1.0, border: theme.border, ..Shape::filled(fill, radius) };
@@ -1372,6 +1394,15 @@ impl<'a> Painter<'a> {
         }
         let primary = look == Look::Primary;
         let ink = if look == Look::Chosen && enabled { theme.accent } else { colour };
+        if let Some(open) = disclosure {
+            let (margin, icon) = (14.0, 16.0);
+            let style = Style::new(theme.font_size * 0.88, colour).weight(if primary { 600 } else { 500 });
+            self.text(label, Rect::new(rect.x + margin, rect.y, rect.w - 2.0 * margin - icon - 8.0, rect.h), style);
+            let arrow = if open { glyph::CHEVRON_UP } else { glyph::CHEVRON_DOWN };
+            let ink = if hover || !enabled { colour } else { theme.muted };
+            self.glyph(arrow, Rect::new(rect.right() - margin - icon, rect.y, icon, rect.h), 13, ink);
+            return;
+        }
         match (glyph, swatch) {
             (_, Some(fill)) => {
                 let side = (rect.w.min(rect.h) * 0.5).round();

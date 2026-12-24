@@ -18,7 +18,10 @@ mod held;
 mod picture;
 mod secure;
 #[cfg(feature = "service")]
+#[cfg_attr(not(feature = "web"), allow(dead_code, reason = "only the bridge brings browsers in"))]
 mod service;
+#[cfg(all(test, feature = "service"))]
+mod timing;
 #[cfg(feature = "service")]
 pub mod video;
 pub mod web;
@@ -26,7 +29,7 @@ mod wire;
 
 pub use held::{Held, Released, Source};
 pub use picture::{
-    Area, Canvas, Header, Shown, changes, cut, pack, pack_pointer, pack_thumbnail, unpack_pointer, unpack_rgba,
+    Area, Canvas, Header, Patch, Shown, cut, pack, pack_pointer, pack_thumbnail, unpack_pointer, unpack_rgba,
 };
 pub use secure::{
     Channel, Error as HandshakeError, Frames, Handshake, Hello, Incoming, MAGIC, MAX_MESSAGE, Progress, frame,

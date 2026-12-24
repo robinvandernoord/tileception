@@ -237,15 +237,6 @@ max_volume = 150
 osd = true
 osd_timeout_ms = 1500
 
-[home]
-# Tuya lights, plugs and air conditioners in the notification panel (Super+N),
-# controlled on the local network. Set up in Settings > Smart home, or run
-# `tileception home import`, once to fetch your devices, rooms and local keys
-# from the Tuya IoT Platform; importing switches this on.
-enabled = false
-# Where the import saved them (this is the default).
-# devices = "~/.config/tileception/home-devices.json"
-
 [battery]
 # Only on computers with a battery; desktops are left alone. The bar shows
 # the charge either way (hover it for the time left).
@@ -493,7 +484,7 @@ tray_max_icons = 3
 # manifest in ~/.local/share/tileception/plugins/ enables its command.
 # Only install plugins you trust, as with autostart commands.
 # Build the opt-in example with:
-# cargo plane build -p tileception --bin tileception-launcher-example
+# cargo plane build -p tileception-launcher-example
 # [plugins.example]
 # command = "/absolute/path/to/tileception-launcher-example"
 # enabled = false
@@ -522,6 +513,9 @@ tray_max_icons = 3
 # model = ""
 repeat_delay = 400
 repeat_rate = 30
+# Set Num Lock at startup to "remember", "on" or "off".
+# With "remember", Tileception restores your last Num Lock state.
+num_lock = "remember"
 
 # Key bindings: "Modifiers+Key" = "command", or a list of commands run in
 # order: "Super+Escape" = ["reload", "spawn notify-send 'Reloaded'"].

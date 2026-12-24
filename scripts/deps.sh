@@ -6,7 +6,8 @@
 #                                        (set YES=1 in CI or containers to skip the prompt)
 #   scripts/deps.sh list [group...]      print the package names (for CI)
 #
-# Groups are build, runtime, recommended and optional; without any, all four.
+# Groups are build, test, runtime, recommended and optional; without any, all
+# five.
 # video (the promo video's tools) is only checked when asked for.
 set -eu
 cd "$(dirname "$0")/.."
@@ -14,19 +15,19 @@ cd "$(dirname "$0")/.."
 list=deps/debian.txt
 mode="${1:-check}"
 [ $# -gt 0 ] && shift
-groups="${*:-build runtime recommended optional}"
+groups="${*:-build test runtime recommended optional}"
 
 if ! command -v dpkg-query >/dev/null 2>&1; then
     echo "This checker knows Debian, Ubuntu and Mint (dpkg). On other systems, see $list for what to install." >&2
     exit 2
 fi
 
-# The packages of the requested groups, without comments.
+# The packages of the requested groups, each once, without comments.
 packages() {
     awk -v groups=" $groups " '
         /^\[/ { g = substr($0, 2, length($0) - 2); next }
         /^[[:space:]]*(#|$)/ { next }
-        index(groups, " " g " ") { print $1 }
+        index(groups, " " g " ") && !seen[$1]++ { print $1 }
     ' "$list"
 }
 
@@ -119,7 +120,7 @@ case "$mode" in
         esac
         ;;
     *)
-        echo "usage: scripts/deps.sh check|install|list [build|runtime|recommended|optional|video ...]" >&2
+        echo "usage: scripts/deps.sh check|install|list [build|test|runtime|recommended|optional|video ...]" >&2
         exit 2
         ;;
 esac

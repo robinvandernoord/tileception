@@ -23,14 +23,28 @@ case "${1:-}" in
         ;;
     *)
         destination="${1:?usage: build-clipboard-helper.sh <binary-directory>}"
+        helper="$destination/tileception-clip-persist"
+        stamp="$helper.revision"
+        if [ -x "$helper" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$revision" ]; then
+            echo "Clipboard helper is up to date ($helper)."
+            exit 0
+        fi
         cargo plane exec scripts/build-clipboard-helper.sh --builder
         # exec rewrites remote paths in stdout. Encode the executable so that
         # this text processing cannot alter binary bytes. Normal build artifact
         # transfer does not cover cargo install.
         staging=$(mktemp -d)
-        trap 'rm -rf "$staging"' EXIT
+        pending_stamp=
+        trap 'rm -rf "$staging" ${pending_stamp:+"$pending_stamp"}' EXIT
         cargo plane exec base64 target/clipboard-helper/bin/wl-clip-persist \
             | base64 --decode > "$staging/wl-clip-persist"
-        install -D -m 755 "$staging/wl-clip-persist" "$destination/tileception-clip-persist"
+        # Rebuild on the next run if an interrupted install left no stamp.
+        rm -f "$stamp"
+        install -D -m 755 "$staging/wl-clip-persist" "$helper"
+        # Rename the finished stamp into place so concurrent builds and failed
+        # writes cannot expose an incomplete stamp.
+        pending_stamp=$(mktemp "$stamp.XXXXXX")
+        printf '%s\n' "$revision" > "$pending_stamp"
+        mv -f "$pending_stamp" "$stamp"
         ;;
 esac

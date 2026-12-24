@@ -33,28 +33,51 @@ For a focused layout-engine test run:
 cargo plane test -p tileception-core
 ```
 
-### Independent crates
+### Cargo features
 
-`tileception-apps`, `tileception-auth`, `tileception-notify` and
-`tileception-handoff-web` have independent workspaces. Run `make fmt`,
-`make test` and `make lint` from the root to include them.
+The Make targets and packages build `tileception` with both default features.
 
-For an independent crate, run from that crate's directory. For example:
+| Feature       | Enables                                                |
+| ------------- | ------------------------------------------------------ |
+| `nested`      | `--nested`, running in a window inside another desktop |
+| `handoff-web` | Browsers connecting to handoff over WebTransport       |
+
+These features add about 75 dependencies. To skip them for headless work or
+a clean build on a small machine, run:
 
 ```sh
-cd crates/tileception-notify
-cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test
+cargo plane build -p tileception --no-default-features
 ```
 
-Clearing the builder's session-bus variable lets tests create a private D-Bus
-session. The plain Cargo command here runs inside the selected builder.
+Add `--features nested` or `--features handoff-web` to enable one feature.
+Without `nested`, the compositor exits with an error if you pass `--nested` or
+start it inside another desktop without specifying a mode. Pass `--headless`
+for headless work. `make lint` also checks the crate with both features disabled.
+
+### Notification tests
+
+The notification tests start a private D-Bus session. Clear the builder's
+session-bus variable for them, as `make test` does:
+
+```sh
+cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test -p tileception-notify
+```
+
+The plain Cargo command here runs inside the selected builder.
 For hardware-dependent tests, `cargo plane test --local-run` runs locally and
 skips doctests.
 
+### The browser client
+
+`tileception-handoff-web` targets WebAssembly and has its own workspace, so
+root `--workspace` commands skip it. Run `make fmt`, `make test` and
+`make lint` from the root to include it, or run Cargo commands from
+`crates/tileception-handoff-web`.
+
 ## Lint policy
 
-`make lint` checks formatting and all Clippy targets, including the independent
-crates. Warnings fail the check.
+`make lint` checks formatting and all Clippy targets, including the browser
+client. Warnings fail the check.
 
 All crates deny unsafe code by default. Allow it at the smallest practical
 scope with `#[allow(unsafe_code, reason = "why this native operation is needed")]`.
@@ -66,8 +89,8 @@ Production code denies `unwrap()` and `unwrap_err()`. Handle recoverable
 failures, and use `expect("why this must succeed")` for invariants. Test modules
 explicitly allow unwraps for setup and assertions.
 
-The root workspace defines these lints in [Cargo.toml](../Cargo.toml). The
-independent crates carry the same policy in their own manifests.
+The root workspace defines these lints in [Cargo.toml](../Cargo.toml).
+`tileception-handoff-web` carries the same policy in its own manifest.
 
 ## Repository structure
 
@@ -79,6 +102,9 @@ Development builds use the selected cargo-plane builder and copy the helper
 back; Debian builds compile it inside their distribution build environment.
 `make build`, `make nested` and session installation put it beside the compositor
 as `tileception-clip-persist`. Debian packages install both in `/usr/bin`.
+The build reuses the development copy while the revision recorded in
+`tileception-clip-persist.revision` matches the pinned revision. Delete either
+file to force a rebuild.
 
 When updating the revision, update the version and revision in
 `packaging/clipboard-helper-notices.hbs` too. Generate the committed notices
@@ -99,16 +125,18 @@ locked dependencies for all platforms, and ship with both installation paths.
 
 ### Crates and resources
 
-| Crate                 | Responsibility                                                                                          |
-| --------------------- | ------------------------------------------------------------------------------------------------------- |
-| `tileception-core`    | Layout tree, camera, focus, history and saved views                                                     |
-| `tileception`         | Smithay compositor, backends and built-in desktop                                                       |
-| `tileception-apps`    | Desktop entries, icons, application actions and autostart                                               |
-| `tileception-auth`    | PAM authentication                                                                                      |
-| `tileception-notify`  | D-Bus notification service                                                                              |
-| `tileception-media`   | Audio, media playback and backlight controls                                                            |
-| `tileception-acp`     | Agent registry, installation and ACP client                                                             |
-| `tileception-updates` | Pending APT updates, kernels, release checks, apt history, and the helper that changes packages as root |
+| Crate                          | Responsibility                                                                                          |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------- |
+| `tileception-core`             | Layout tree, camera, focus, history and saved views                                                     |
+| `tileception`                  | Smithay compositor, backends and built-in desktop                                                       |
+| `tileception-apps`             | Desktop entries, icons, application actions and autostart                                               |
+| `tileception-auth`             | PAM authentication                                                                                      |
+| `tileception-notify`           | D-Bus notification service                                                                              |
+| `tileception-media`            | Audio, media playback and backlight controls                                                            |
+| `tileception-acp`              | Agent registry, installation and ACP client                                                             |
+| `tileception-updates`          | Pending APT updates, kernels, release checks, apt history, and the helper that changes packages as root |
+| `tileception-launcher-example` | Example launcher plugin, an MCP server over stdio                                                       |
+| `tileception-home`             | Smart home plugin, a program and package of its own that only uses the plugin protocol                  |
 
 The layout engine has no Smithay dependency or I/O. The compositor drives it
 with window and input events, then renders the resulting layout. DRM/KMS runs
@@ -165,6 +193,14 @@ cargo plane run -p tileception -- --headless
 The command interface supports screenshots and input injection in headless and
 nested instances. `tileception msg --help` lists the commands.
 
+A screen on DRM is drawn only when something asks for a frame or something
+drawn is due to change ([Architecture](architecture.md), Redrawing). Set
+`TILECEPTION_REDRAW_CHECK=1` on a headless instance to find drawing that
+changes without either: it builds every screen's scene at each tick and logs a
+warning, with the screen and the changed area, for a change on a still screen
+that nothing asked for and that `next_due` did not expect. Try new animations,
+timeouts and clocks with it.
+
 A nested or headless instance leaves updates to the desktop it runs in. Set
 `TILECEPTION_UPDATES=1` to start the update manager there too. It runs
 `apt-get`, `dpkg`, `dpkg-query`, `apt-cache`, `apt-mark`, `apt-config`,
@@ -207,6 +243,12 @@ written, so it shows the effect of the commands before it and none after. A
 program that reacts to input still needs time to draw its answer before the
 screenshot. So does an app icon drawn for the first time: another thread
 decodes it, and its space stays empty until then.
+
+Use `gesture` and `touch` to simulate touchscreen input. `gesture TouchSwipe2Up`
+swipes with two fingers at once around the pointer. Use numbered fingers to
+send separate events at your own pace, as handoff pages do. For example, run
+`touch down 0 300 400`, `touch down 1 380 400`, `touch move 0 300 380` and
+`touch up 0`.
 
 ### Computer use
 
@@ -391,6 +433,30 @@ stream-properties="props,media.type=Video,media.category=Capture,media.role=Scre
   links the stream only with those properties, and negotiation fails
   without the caps.
 
+### Game mode
+
+Run `tileception msg game-mode status` to see how Tileception classifies the
+focused window, even while game mode is off. Each inspection of a window's
+process logs `game check`. For automatic game mode, make the window
+fullscreen with `tileception msg fullscreen` or let it grab the pointer. To
+test the pointer grab, first move the pointer over the window with
+`tileception msg pointer <x> <y>`.
+
+- To test library detection, preload a library with a recognised name. For
+  example, build an empty shared library with `gcc -shared` and run
+  `LD_PRELOAD=/tmp/libfmod.so.13 xterm`. For a weak signal, preload
+  `UnityPlayer.so` or use an SDL program. With only weak signals, `status`
+  reports `perhaps` and game mode requires fullscreen and a pointer lock.
+- To test an unresponsive `Xwayland`, open an X11 window fullscreen and pause
+  the process with `kill -STOP`. Check that `tileception msg game-mode status`
+  still returns immediately. Resume the process with `kill -CONT`.
+- To test Feral GameMode, give the instance its own session bus as shown above
+  and run `gamemoded` (package `gamemode`) on it. Start a program with
+  `gamemoderun <program>` or call `RegisterGameByPID` with `gdbus` to register
+  a running program. Tileception never starts the daemon.
+- To test the X11 hint, run `xprop -name <title> -f _NET_WM_BYPASS_COMPOSITOR 32c -set
+  _NET_WM_BYPASS_COMPOSITOR 1` on any X11 window. SDL sets the hint automatically.
+
 ### Handoff between two instances
 
 Two headless instances on one machine can stand in for two computers sharing
@@ -439,6 +505,13 @@ is unavailable. `tileception msg handoff` shows whether
 video is on and, per window shown elsewhere, how many bytes went as tiles and
 as video.
 
+To compare the speed of the picture and video code before and after a change,
+run its timing test on both. It prints times and checks nothing:
+
+```sh
+cargo plane test --release -p tileception-handoff --lib -- --ignored --nocapture timing
+```
+
 For browser handoff, see the [browser client's headless test setup](../crates/tileception-handoff-web/README.md#try-it-headless).
 
 See [Troubleshooting](troubleshooting.md) for logs and runtime diagnostics.
@@ -471,6 +544,10 @@ After building for your current system, install the package with:
 sudo apt install ./target/deb/tileception_*.deb
 ```
 
+The same build makes `tileception-home`, the
+[smart home plugin](configuration.md#smart-home). It depends on `tileception`,
+which only suggests it. Install its `.deb` in the same command to try both.
+
 Packages use the `dist` profile with fat LTO and one codegen unit. The shipped
 binary is stripped; a separate `tileception-dbgsym` package provides debug
 symbols for file and line information in backtraces and debuggers. Install the
@@ -493,6 +570,16 @@ than the host's are cross-compiled. For a direct cross-build, `make deb
 DEB_ARCH=arm64` also works, provided you have the cross compiler and arm64 build
 dependencies installed; the container workflow sets those up for you.
 
+Each container starts with an empty Cargo cache by default. To reuse downloaded
+crates across builds, set a cache directory:
+
+```sh
+DEB_CARGO_CACHE=~/.cache/tileception-deb-cargo make deb-docker
+```
+
+Run one build at a time per cache directory. Containers cannot see each other's
+Cargo locks.
+
 Packaging deliberately uses plain Cargo inside its build environment, so linked
 libraries and detected package dependencies match the target distribution.
 Use packages built for your distribution. Remove a source installation before
@@ -502,10 +589,15 @@ installing a package, since both use the same session files.
 
 - [CI](../.github/workflows/ci.yml) runs on pull requests and manual dispatch.
   Separate jobs run `make lint` and `make test` on Ubuntu with a local
-  cargo-plane builder, including the independent crates.
+  cargo-plane builder, including the browser client.
 - [Release](../.github/workflows/release.yml) runs when a `v*` tag is pushed.
   It validates the version, builds packages and publishes them as described
   [below](#releases).
+- [Deb Cargo cache](../.github/workflows/deb-cache.yml) downloads the crates for
+  the release's package builds and caches them. It runs on pushes to `master`
+  that change `Cargo.lock` or the clipboard helper's build script, and manually.
+  Releases only restore this cache, since one saved under a tag is not visible
+  to later tags.
 - [Website](../.github/workflows/website.yml) checks the site and builds its
   Docker image. Changes to website files, deployment files or the workflow
   trigger it on pull requests and pushes to `master`. It can also run manually.
@@ -550,7 +642,8 @@ Pushing the tag starts the [release workflow](../.github/workflows/release.yml):
 3. Publish the packages and a per-distribution archive-keyring package to
    `https://apt.tileception.space`, then check the repository metadata and
    package downloads.
-4. Attach the compositor and debug-symbol packages to a GitHub release.
+4. Attach the compositor, smart home and debug-symbol packages to a GitHub
+   release.
 
 APT publishing and GitHub release creation run as separate jobs after the
 builds. Check that both succeed.
@@ -584,17 +677,17 @@ moves to `1.2.0` on the next upgrade, with no switch back needed.
 ### Internal crate versions
 
 The root `[workspace.package].version` is inherited by `tileception`,
-`tileception-core`, `tileception-media`, `tileception-acp`, `tileception-handoff`,
-`tileception-home` and `tileception-updates`. Vommit updates that shared
-version and refreshes the workspace lockfile automatically.
+`tileception-core`, `tileception-apps`, `tileception-auth`, `tileception-notify`,
+`tileception-media`, `tileception-acp`, `tileception-handoff`,
+`tileception-home`, `tileception-updates` and `tileception-launcher-example`.
+Vommit updates that shared version and refreshes the workspace lockfile automatically.
 
 Internal dependencies currently use `path` without a `version` requirement,
 so major and minor releases do not need separate dependency-range updates.
 If version requirements are added later, they must also accept the new crate
 versions.
 
-The independent `tileception-apps`, `tileception-auth`, `tileception-notify`
-and `tileception-handoff-web` crates each set their own version.
+`tileception-handoff-web` has its own workspace and sets its own version.
 
 ## Documentation
 

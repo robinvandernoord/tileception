@@ -555,6 +555,8 @@ impl Tileception {
     /// This prevents stuck drags and modifiers that affect the user's typing.
     fn computer_end_run(&mut self) -> Option<Run> {
         let mut run = self.computer.run.take()?;
+        // Its chip in the bar and its pointer go.
+        self.schedule_render();
         for (button, modifiers) in std::mem::take(&mut run.held).into_iter().rev() {
             let release = Inject::Button { button: button.code(), pressed: false };
             for input in std::iter::once(release).chain(hold(&modifiers, false)) {

@@ -294,6 +294,18 @@ impl Tileception {
         self.ui_pressed = None;
         // This machine's own keys are typed with its own layout.
         self.type_with(Source::Local);
+        let num_lock =
+            |state: &Tileception| state.seat.get_keyboard().is_some_and(|keyboard| keyboard.modifier_state().num_lock);
+        let before = num_lock(self);
+        self.route_key(code, key_state, time);
+        let after = num_lock(self);
+        if after != before {
+            self.num_lock_toggled(after);
+        }
+    }
+
+    /// Routes local key events to the machine currently receiving keyboard input.
+    fn route_key(&mut self, code: smithay::input::keyboard::Keycode, key_state: KeyState, time: u32) {
         let visible =
             self.handoff.held.key(Source::Local, code.raw().saturating_sub(8), key_state == KeyState::Pressed);
         if let Some(peer) = self.handoff.forwarding {
@@ -319,6 +331,7 @@ impl Tileception {
     pub(crate) fn deliver_key(&mut self, code: smithay::input::keyboard::Keycode, key_state: KeyState, time: u32) {
         // Focus may have moved to a game in this same batch of events.
         self.game_mode_refresh();
+        self.refresh_x11_grab();
         // Super+Caps Lock for game mode, before the keyboard state sees it.
         if self.game_mode_chord(code, key_state == KeyState::Pressed) {
             return;
@@ -334,6 +347,7 @@ impl Tileception {
         let keycode = code.raw();
         let mut modifier = false;
         let inhibited = self.shortcuts_inhibited();
+        let grabbed = inhibited && self.x11_grab_has_keys();
         let game = self.game_has_keys() && !self.panel_has_keys();
         // The release of a key whose press Tileception kept: the program
         // never saw it go down.
@@ -433,7 +447,10 @@ impl Tileception {
                 {
                     state.show_game_toast();
                 }
-                if state.track_tap(pressed, raw_sym, held).is_some_and(|tap| tap.logo || (state.nested && tap.alt)) {
+                if state
+                    .track_tap(pressed, raw_sym, held, TapFor::Game)
+                    .is_some_and(|tap| tap.logo || (state.nested && tap.alt))
+                {
                     state.show_game_toast();
                 }
                 if kept_release {
@@ -444,7 +461,16 @@ impl Tileception {
             if inhibited {
                 // The focused window takes every key (a virtual machine or a
                 // remote desktop), except switching consoles and quitting.
-                state.tap_armed = None;
+                // An X11 game with a keyboard grab also receives Super. Tapping
+                // Super shows how to restore Tileception shortcuts.
+                let tapped =
+                    grabbed.then(|| state.track_tap(pressed, raw_sym, Mods::from_state(mods), TapFor::Grab)).flatten();
+                if tapped.is_some_and(|tap| tap.logo || (state.nested && tap.alt)) {
+                    state.show_grab_toast();
+                }
+                if !grabbed {
+                    state.tap_armed = None;
+                }
                 if let Some(command @ Command::Action(Action::Vt(_) | Action::Quit)) =
                     builtin(Mods::from_state(mods), sym, raw_sym, false)
                     && pressed
@@ -459,7 +485,7 @@ impl Tileception {
             if state.portal_shortcut_key(keycode, trigger, pressed) {
                 return FilterResult::Intercept(Vec::new());
             }
-            if let Some(tap) = state.track_tap(pressed, raw_sym, Mods::from_state(mods)) {
+            if let Some(tap) = state.track_tap(pressed, raw_sym, Mods::from_state(mods), TapFor::Desktop) {
                 // The release still goes to the client, so it does not
                 // think the modifier is stuck; the binding runs after.
                 state.tap_fired = state.config.lookup(tap, TAP).map(<[Command]>::to_vec).unwrap_or_default();
@@ -679,21 +705,10 @@ impl Tileception {
         !self.launcher.home || (self.home_contains(point) && !self.notifications_contain(point))
     }
 
-    /// Follows a modifier pressed on its own. Returns the modifier when it is
-    /// let go without anything else happening in between.
-    fn track_tap(&mut self, pressed: bool, sym: u32, held: Mods) -> Option<Mods> {
-        let this = crate::config::modifier_of(sym);
-        match (pressed, this) {
-            // Held now means held including this key: only it may be down.
-            (true, Some(modifier)) if held == modifier || held == Mods::default() => self.tap_armed = Some(modifier),
-            (true, _) => self.tap_armed = None,
-            (false, Some(modifier)) if self.tap_armed == Some(modifier) => {
-                self.tap_armed = None;
-                return Some(modifier);
-            }
-            (false, _) => {}
-        }
-        None
+    /// Returns a tapped modifier if it is released without intervening input
+    /// and still has the same recipient.
+    fn track_tap(&mut self, pressed: bool, sym: u32, held: Mods, whose: TapFor) -> Option<Mods> {
+        track_tap(&mut self.tap_armed, pressed, crate::config::modifier_of(sym), held, whose)
     }
 
     pub fn run(&mut self, action: Action) {
@@ -1106,6 +1121,10 @@ impl Tileception {
 
     pub(crate) fn on_button(&mut self, button: u32, state: ButtonState, time: u32) {
         self.tap_armed = None;
+        match state {
+            ButtonState::Pressed => self.buttons_held.insert(button),
+            ButtonState::Released => self.buttons_held.remove(&button),
+        };
         // A program that saw the press sees the release, even when something
         // of ours opened over it in between. The screen share picker opens
         // while a browser's "Entire Screen" tab is still held down; without
@@ -1879,6 +1898,42 @@ impl AxisInput {
     }
 }
 
+/// Where a modifier-only tap goes: the desktop, a window in game mode or
+/// an X11 game with a keyboard grab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapFor {
+    /// Tileception's own tap bindings, such as Super for the launcher.
+    Desktop,
+    /// A game in game mode received the press. The tap shows its notice.
+    Game,
+    /// An X11 game with an active keyboard grab received the press.
+    Grab,
+}
+
+/// Tracks a modifier-only press in `armed`. Returns the modifier if it is
+/// released with no intervening input and still has the same recipient.
+/// If a game releases the keyboard before Super comes up, ignore the tap
+/// instead of running the desktop binding.
+fn track_tap(
+    armed: &mut Option<(Mods, TapFor)>,
+    pressed: bool,
+    this: Option<Mods>,
+    held: Mods,
+    whose: TapFor,
+) -> Option<Mods> {
+    match (pressed, this) {
+        // The held count includes this key. It must be the only key down.
+        (true, Some(modifier)) if held == modifier || held == Mods::default() => *armed = Some((modifier, whose)),
+        (true, _) => *armed = None,
+        (false, Some(modifier)) if armed.is_some_and(|(tapped, _)| tapped == modifier) => {
+            let for_this = armed.take().is_some_and(|(_, pressed_for)| pressed_for == whose);
+            return for_this.then_some(modifier);
+        }
+        (false, _) => {}
+    }
+    None
+}
+
 /// Keys that work whatever the config says.
 pub(crate) fn builtin(held: Mods, sym: u32, raw: u32, in_overview: bool) -> Option<Command> {
     let plain = held == Mods::default();
@@ -1926,4 +1981,49 @@ fn types(sym: u32) -> bool {
     ];
     editing.contains(&sym)
         || smithay::input::keyboard::Keysym::new(sym).key_char().is_some_and(|character| !character.is_control())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TapFor, track_tap};
+    use crate::config::Mods;
+
+    const SUPER: Mods = Mods { logo: true, ctrl: false, alt: false, shift: false };
+
+    #[test]
+    fn a_modifier_pressed_and_let_go_on_its_own_is_a_tap() {
+        let mut armed = None;
+        assert_eq!(track_tap(&mut armed, true, Some(SUPER), SUPER, TapFor::Desktop), None);
+        assert_eq!(track_tap(&mut armed, false, Some(SUPER), SUPER, TapFor::Desktop), Some(SUPER));
+        assert_eq!(armed, None);
+    }
+
+    #[test]
+    fn another_key_in_between_is_no_tap() {
+        let mut armed = None;
+        track_tap(&mut armed, true, Some(SUPER), SUPER, TapFor::Desktop);
+        track_tap(&mut armed, true, None, SUPER, TapFor::Desktop);
+        assert_eq!(track_tap(&mut armed, false, Some(SUPER), SUPER, TapFor::Desktop), None);
+    }
+
+    #[test]
+    fn super_pressed_for_a_grabbing_game_is_no_tap_on_the_desktop() {
+        // The game got the press and let go of its grab before the release.
+        let mut armed = None;
+        track_tap(&mut armed, true, Some(SUPER), SUPER, TapFor::Grab);
+        assert_eq!(track_tap(&mut armed, false, Some(SUPER), SUPER, TapFor::Desktop), None);
+        assert_eq!(armed, None);
+        // The same for a game whose game mode ended, and the other way round.
+        track_tap(&mut armed, true, Some(SUPER), SUPER, TapFor::Game);
+        assert_eq!(track_tap(&mut armed, false, Some(SUPER), SUPER, TapFor::Desktop), None);
+        track_tap(&mut armed, true, Some(SUPER), SUPER, TapFor::Desktop);
+        assert_eq!(track_tap(&mut armed, false, Some(SUPER), SUPER, TapFor::Grab), None);
+    }
+
+    #[test]
+    fn a_tap_for_a_game_still_shows_its_notice() {
+        let mut armed = None;
+        track_tap(&mut armed, true, Some(SUPER), SUPER, TapFor::Grab);
+        assert_eq!(track_tap(&mut armed, false, Some(SUPER), SUPER, TapFor::Grab), Some(SUPER));
+    }
 }

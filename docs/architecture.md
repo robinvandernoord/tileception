@@ -16,7 +16,7 @@ reimplementation: it copies behaviour, not code or assets (icons, copy text).
 | Shell components      | Tide defaults for the launcher, top bar, notifications, power menu and lock screen. Each stays optional and swappable through `[shell]` for external tools such as fuzzel, waybar, swaync, wlogout and swaylock.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | Configuration         | One TOML file, `~/.config/tileception/config.toml`, reloaded on save; bindings are key combinations mapped to commands.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | Licensing             | Dropped. No trial or license code; updates use APT rather than an in-app updater.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| Distribution          | Native `.deb` packages through `apt.tileception.space`, with CI publishing to a separate APT host backed by object storage and a CDN. The website, `/install` script and browser client are served from a checkout on a VPS (`docker-compose.yml`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Distribution          | Native `.deb` packages through `apt.tileception.space`, with CI publishing to a separate APT host backed by object storage and a CDN. The website, `/install` script and browser client are served from a checkout on a VPS (`docker-compose.yml`). The smart home plugin is a second package, `tileception-home`, built and published with the main one, which only suggests it (decided 2026-12). It holds a program that uses nothing but the plugin protocol and a system manifest, so `tileception` does not depend on it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | File manager          | Thunar, recommended by `tileception-desktop`. On Ubuntu 26.04, Nautilus pulls in GNOME Shell and GDM, and GDM competes with greetd. The ISO removes Ubuntu's Nautilus along with GNOME Shell. Folders open in Thunar first, and in Nautilus where only Nautilus is installed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | App appearance        | Tileception signals light or dark mode through its portal backend (`color-scheme`). GTK3 ignores that, so the session also switches the GSettings `gtk-theme` key to its installed `-dark` variant and restores the previous value (`gtk_theme.rs`). `GTK_USE_PORTAL=1` is not used because it also moves GTK3 file dialogs to the portal and GTK3 waits on the portal at startup.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | Launcher rows         | Plugin results, built-in answers and commands use `plugins::Row`. Rows support keycaps, swatches, character tiles and larger titles. Plugins can opt into ranking by use with a row `id`. They can also opt into answering queries without a prefix. The launcher shows its own results immediately. It inserts plugin answers for the current query if they arrive within 100 ms of the keystroke (`ANSWER_BUDGET`, decided 2026-12-17). Timers answers through the same plugin interface.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -27,10 +27,14 @@ reimplementation: it copies behaviour, not code or assets (icons, copy text).
 | Computer use          | One MCP server, `tileception computer-mcp`, for any agent: the Wizard, Claude Code, Codex or others. Its `act` takes a list of actions and answers with one screenshot, so an agent does several things per turn. After each action the compositor waits until no window draws more than 32x32 pixels for 150 ms (a blinking caret does not count), at most 3 s, instead of a fixed sleep; a window opening or closing stops the list. Pictures fit 1280x800 by default and coordinates are the picture's pixels. Actions go to a second `wl_seat` of the agent's own, so it works in windows alongside the person without moving their pointer, focus or layout. Tileception's own panels, bar and key bindings, plus single-seat programs (X11, Chromium), use the person's seat instead, putting the person's pointer back after a click; logging out, restarting and switching consoles are refused. A notification asks the person before an agent first looks or acts in a session, and only the person's click on it allows it: nothing an agent asks for runs before. |
 | Plugin parity         | Built-in features use the plugin formats and views: a bar chip, its popover, a panel block or a card is described in the same format whoever offers it, and drawn by the same code. When a built-in feature needs something the format cannot say, the format gets it, so plugins can do it too. Bar chips share one view (`bar.rs` `draw_chip`), and every chip's popover, the Updates, Network and calendar cards included, is a block drawn and handled by `panel/popover.rs`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Plugin settings pages | Settings renders each `tileception://settings` panel block in `settings/plugin_page.rs` with shared field and button code. It lays out groups as cards in one column, with text, secret and choice fields, switches, buttons and notes. Settings tracks field, choice and switch edits in the same draft as built-in settings. Clicking Apply sends each changed page to the plugin's `settings_apply` tool. Discarding drops the edits. Pages use these shared controls, with their own buttons reserved for separate actions. The plugin validates inputs and can return field `errors` and a `status` line. Field errors preserve the draft. The format has no validation rules. Only the status line updates live (decided 2026-12).                                                                                                                                                                                                                                                                                                                                      |
+| Game recognition | `game.rs` uses **strong** and **weak** signals. A strong signal identifies a game. Game mode starts when that window is fullscreen or locks the pointer. Strong signals include a window rule, the Wayland game content type, Wine, and a `Game` desktop entry for the program or an ancestor. Examples include Steam, Lutris and its `lutris-wrapper`, Heroic, Bottles and a Flatpak launcher's app. FMOD, Steamworks, the GameMode client library and registration with Feral GameMode also count. Weak signals occur in ordinary programs. All Unity builds ship the Unity player, including walkthroughs and kiosks. Programs built on FFmpeg's libavdevice, such as mpv and VLC, map SDL and OpenAL, as does Blender. SDL sets `_NET_WM_BYPASS_COMPOSITOR` on every window, and players and browsers set it when fullscreen. With any number of weak signals, game mode requires fullscreen and a **locked** pointer (relative motion, as in mouse-look). The cursor may stay visible. A **confined** pointer is insufficient. FreeRDP's SDL client confines it in fullscreen, and a false positive would send local shortcuts to the remote session. Tileception ignores weak signals for known remote desktop and virtual machine app IDs. Any fullscreen window with a locked pointer and a hidden cursor still qualifies under the mouse-look rule. Tileception listens to `gamemoded` without starting it or claiming its bus name. It stores process start times (field 22 of `/proc/<pid>/stat`) with registrations and ancestry records to rule out reused process IDs. A worker reads `_NET_WM_BYPASS_COMPOSITOR` per X11 window. The compositor uses the latest result, with no hint until the first response. Tileception reads `/proc` (up to 8 MiB of `maps`) once per window and app ID and retries up to twice while the window has yet to be classified as a game. It never scans per frame. |
+| X11 key grabs | Tileception accepts keyboard grabs via `zwp_xwayland_keyboard_grab_v1`, which it advertises only to Xwayland. Only a window recognised as a game by a rule, content type or process identification can use a grab to receive Super shortcuts. Game mode can be off. Menus that grab the keyboard leave Super shortcuts available. Tileception records the game's grab without changing the seat's keyboard grab. Like keyboard shortcuts inhibition, it routes all keys to the game only while it has keyboard focus. Pointer and command focus changes still work. Press Super+Caps Lock to restore Tileception shortcuts until the game releases its grab (`x11_keyboard_grab.rs`). |
+| Redrawing | No idle polling. A screen is drawn when something asks (input, a program's commit, a Wayland or X11 request, a command, a change of state that calls `schedule_render`), for a few grace frames after a change, and when something drawn is due to change by itself: `Tileception::next_due` (`redraw.rs`) collects animations, timeouts, carets and the clock's next minute. A still desktop with nothing due wakes about once a minute, for the clock. Anything drawn that changes with time alone says so in `next_due`, or asks for a frame when it changes; `TILECEPTION_REDRAW_CHECK=1` on a headless instance, and a warning on DRM, report a change that does neither. Frame callbacks after a frame that changed nothing wait for the screen's next refresh, so a program that commits without damage runs at the refresh rate rather than in a busy loop. A frame that fails to render or queue is tried again after a frame, waiting twice as long after each failure in a row up to a second, so a change is not left unshown on an otherwise still screen. Smithay treats the failed frame as drawn. Tileception resets the output's buffer ages so the retry redraws the entire screen, even if the scene stays still. |
 
 ## Workspace
 
-The repository includes the root Cargo workspace and independent crates.
+All crates belong to the root Cargo workspace, except `tileception-handoff-web`,
+which targets WebAssembly and has a workspace of its own.
 
 ```
 crates/
@@ -44,6 +48,7 @@ crates/
   tileception-handoff/ # handoff protocol: discovery, handshake, wire format
   tileception-handoff-web/ # browser handoff client and WebAssembly bindings
   tileception-updates/ # pending APT updates, kernels, release checks, apt history
+  tileception-launcher-example/ # example launcher plugin, an MCP server over stdio
 resources/             # session launcher, login screen entry, power menu, portal config
 packaging/             # Debian packaging
 website/               # tileception.space and the /install script
@@ -74,6 +79,41 @@ form feed, which asks for a line with the length before the reply, and reports
 an error when the reply is shorter. Commands without the form feed get the
 reply alone.
 
+### Why the compositor stays one crate
+
+In December 2026, we moved about 4,800 lines out of `tileception` to measure
+the effect on rebuild times. The new crate held the plugin host, panel block
+format, plugin confinement and plugin dashboard items. It had no Smithay
+dependency. The compositor kept only the integration code.
+([#211](https://github.com/robinvandernoord/tileception/issues/211))
+
+We alternated builds with and without the extra crate on a local builder with
+32 threads and Rust 1.100. Each result is the median wall time of three
+incremental `cargo plane build -p tileception --timings` runs after changing
+one string inside a function.
+
+| Profile       | Edited file   | One crate | Plugins split off | Change |
+| ------------- | ------------- | --------- | ----------------- | ------ |
+| `dev-install` | plugin host   | 7.4 s     | 7.4 s             | 0%     |
+| `dev`         | plugin host   | 6.2 s     | 7.3 s             | +18%   |
+| `dev-install` | `settings.rs` | 24.7 s    | 25.1 s            | +2%    |
+| `dev`         | `settings.rs` | 23.7 s    | 23.4 s            | -1%    |
+
+The extra public interface is worth maintaining only if changes to the extracted
+code rebuild at least 20% faster and changes elsewhere in the compositor, such
+as in `settings.rs`, rebuild at least as fast.
+
+The plugin split fell short of the 20% target, so we kept it and the other
+compositor code in one crate. The `settings.rs` differences were smaller than
+the variation between runs.
+
+Cargo rebuilds the compositor after any dependency changes. After a plugin edit,
+rebuilding the compositor still took 5 to 7 seconds, about as long as the
+entire rebuild before the split. Building the plugin crate added to that time.
+
+`doctor.rs` embeds documentation. Editing `docs/usage.md` triggers a compositor
+rebuild that takes about 6 seconds with `dev-install`, similar to a small code edit.
+
 ## Handoff
 
 A window shown on another machine keeps running on its owner, which sends
@@ -86,6 +126,19 @@ with the wire format in `tileception-handoff`).
   pixels that differ. Damage alone is not enough: programs redraw a whole window
   without changing it, for example when the pointer enters a part of it, and on
   Wi-Fi each resend made the pointer stutter.
+- The sender reads only the damaged parts of a window back from the GPU, close
+  ones together (`capture::regions_to_read`), and its thread patches them into a
+  frame it keeps for as long as the stream lasts. A whole window is read back
+  only for the first picture, a new size, or after a picture was dropped. The
+  compositor still waits for the GPU before reading: reading a frame later would
+  not block, but shows everything a frame later too.
+- For each update, the receiver copies changed tiles and video regions into the
+  render buffer, then uploads and redraws the damaged regions (`Unshown` in
+  `windows.rs`). It allocates a buffer on first use or when the dimensions
+  differ. The receiver groups damage into up to four rectangles and uploads
+  each separately before drawing. Grouping all damage into a single upload
+  would make two changes in opposite corners span the whole window. Smithay
+  redraws the full buffer if it falls more than four commits behind.
 - Up to six pictures, or about 64 KiB, may wait for an answer at once
   (`InFlight` in `stream.rs`). With one at a time, nothing follows a lost packet
   to reveal it, so the picture stands still until a timeout.
@@ -133,9 +186,8 @@ with the wire format in `tileception-handoff`).
   once it is opaque and steady.
 - Nothing captured before a pause or lock is sent after it, video included:
   the thread checks the stream's round before every video part, as before
-  every message of tiles. It keeps the last capture only while video plays
-  (to send the area exactly once it stands still), and drops it when video
-  ends.
+  every message of tiles. The first picture after a pause is read back whole,
+  so the frame kept from before it is never sent.
 - The encoder's bitrate target stays fixed for a given area at 4 bits per
   second per pixel, between 1 and 16 Mbit/s (8.3 Mbit/s for 1920x1080).
   The encoder uses no B-frames and buffers no frames. Several pictures can
@@ -243,6 +295,21 @@ is the compositor's own, and the page only shows a picture and passes input on.
   scale.
 - Fingers arrive as `WindowTouch` and become touches of the machine's seat, so
   gestures and programs see a touchscreen.
+- `touch.rs` adds two-finger scrolling to applications in `TOUCH_SCROLL_APPS`
+  on both handoff pages and touchscreens. A `touch_scroll` window rule overrides
+  the list.
+  - Tileception cannot detect touch scrolling support at runtime. GTK takes touch
+    focus even if the widget under the finger ignores touch.
+  - We tried detecting two-finger pans in every window. Browsers interpreted
+    two touches as a right-click, and browsers and terminals needed different
+    scroll speeds.
+  - The scroll distance varies by terminal. VTE for GTK 3 scrolls a tenth of its
+    rows per 10 units, so the distance depends on window height. GTK 4's scrolled
+    window moves 2.5 pixels per unit.
+  - When scrolling starts, Tileception sends a release for the first finger.
+    VTE keeps the button pressed and continues selecting after `wl_touch.cancel`.
+    If a third finger starts a gesture first, Tileception cancels the touch
+    because a release could click a button such as Close.
 - **The pointer must never be lost.** It may be on a browser's output only while
   the page shows that output. The page answers a picture after it has drawn it,
   not when it arrives, so a page that is frozen or hidden, or a link that is down,
@@ -314,10 +381,6 @@ taking its windows (`crates/tileception/src/handoff/mirror.rs`).
   those needing compositor state (apps, windows, commands, app details, `>`,
   the colour picker) and the capture, Do not disturb and media chips stay
   built in.
-- Removing `tileception msg home` is out of scope. It remains a shorthand
-  for the home plugin's `command` tool, alongside
-  `tileception msg plugin home ...`. Use `tileception msg plugin home panel`
-  to fold the block, switch views or select a row, as with any plugin.
 - Plugins installed from GitHub release archives; `plugins add` installs
   Python packages with uv(env) only.
 - Putting a tiled Wizard window back in its old place in the layout when it

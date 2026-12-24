@@ -31,6 +31,8 @@ use crate::{
     Tileception,
     config::Mods,
     doctor::Message,
+    generations::TwoGen,
+    redraw::Due,
     render::OutputElement,
     shapes::Shape,
     text_input::TextInput,
@@ -257,7 +259,7 @@ pub struct Duck {
     grew: (usize, Instant),
     seed: u64,
     sprites: RefCell<HashMap<SpriteKey, Option<MemoryRenderBuffer>>>,
-    tails: RefCell<HashMap<TailKey, Option<MemoryRenderBuffer>>>,
+    tails: RefCell<TwoGen<TailKey, Option<MemoryRenderBuffer>>>,
     /// How the duck was last drawn, to tell its own steps from other changes.
     drawn: Cell<Option<Look>>,
     /// The duck looked different in the frame just drawn.
@@ -267,17 +269,6 @@ pub struct Duck {
 /// What the duck looks like on screen: pose, wizard hat, place in pixels,
 /// facing, and the step of its sleeping Zs.
 type Look = (Pose, bool, i64, i64, bool, u64);
-
-/// When the duck next changes on screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DuckDue {
-    /// Not out: it needs no frames.
-    Never,
-    /// Falling, held or talking: every frame.
-    Every,
-    /// Its next step, blink or change of mind.
-    Due(Instant),
-}
 
 impl Default for Duck {
     fn default() -> Self {
@@ -314,7 +305,7 @@ impl Default for Duck {
             grew: (0, now),
             seed,
             sprites: Default::default(),
-            tails: Default::default(),
+            tails: RefCell::new(TwoGen::new(16)),
             drawn: Cell::new(None),
             changed: Cell::new(false),
         }
@@ -503,13 +494,13 @@ impl Tileception {
 
     /// When the duck next looks different, so the screen is drawn then
     /// rather than looked at every frame in between.
-    pub fn duck_due(&self, now: Instant) -> DuckDue {
+    pub fn duck_due(&self, now: Instant) -> Due {
         let duck = &self.duck;
         if !duck.out || self.is_locked() || duck.hidden {
-            return DuckDue::Never;
+            return Due::Never;
         }
         if !duck.placed || duck.motion != Motion::Ground || duck.chat != Chat::Closed {
-            return DuckDue::Every;
+            return Due::Every;
         }
         let mut due = match duck.activity {
             Activity::Walk { .. } => next_step(duck.since, now),
@@ -524,7 +515,7 @@ impl Tileception {
                 due = due.min(squashed);
             }
         }
-        DuckDue::Due(due)
+        Due::Then(due)
     }
 
     fn duck_tick(&mut self, delta: f64, now: Instant) {
@@ -1380,8 +1371,8 @@ impl Tileception {
         let border = theme.border.straight_rgba8();
         let (width, height) = ((20.0 * self.scale).round() as u32, (12.0 * self.scale).round() as u32);
         let key = (below, fill, border, width);
-        if let Some(tail) = self.duck.tails.borrow().get(&key) {
-            return tail.clone();
+        if let Some(tail) = self.duck.tails.borrow_mut().get(&key).cloned() {
+            return tail;
         }
         let flip = if below { r#" transform="translate(0 12) scale(1 -1)""# } else { "" };
         let svg = format!(

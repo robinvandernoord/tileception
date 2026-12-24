@@ -19,12 +19,17 @@ libxkbcommon-dev  # keyboard layouts
 libpam0g-dev      # checking the password on the lock screen (tileception-auth)
 libasound2-dev    # playing notification sounds (rodio, through ALSA)
 
+# What `make test` needs besides the build packages, on the machine that builds.
+[test]
+dbus-daemon        # tests run a private session bus
+fonts-dejavu-core  # the text tests shape real text
+nodejs             # the browser client's tests (node --test)
+
 [runtime]
 xwayland                # X11 programs
 dbus-bin                # dbus-update-activation-environment at session start
 openssh-client          # session SSH agent, shared by graphical applications
-dbus-daemon             # the notification service's tests run a private bus
-fonts-dejavu-core       # a font for drawing text; the text tests shape real text
+fonts-dejavu-core       # a font for drawing text
 xdg-desktop-portal-wlr  # screen sharing and screenshots for apps (tileception-portals.conf)
 xdg-desktop-portal-gtk  # file pickers and other portals (the portal config's default)
 xdg-utils               # xdg-open and xdg-settings: default apps and screenshot actions

@@ -129,7 +129,9 @@ type Pixels = (Vec<u8>, u32, u32);
 
 /// Work done on other threads, coming back.
 enum Loaded {
-    Picture(String, Option<Pixels>),
+    /// Image in a reply, with the originating [`Doctor::conversation`], URL
+    /// and load result.
+    Picture(u64, String, Option<Pixels>),
     /// A pasted picture: as PNG to send, and its thumbnail.
     Attachment(Result<(Vec<u8>, Pixels), String>),
     /// A file the agent asked for, to answer its request in the session
@@ -548,6 +550,9 @@ pub struct Doctor {
     stopping: Option<Instant>,
     /// Pictures in answers, by address.
     pictures: std::collections::HashMap<String, Picture>,
+    /// Incremented on every `/clear` to distinguish pending image loads from
+    /// requests for the same URL in a new conversation.
+    conversation: u64,
     loads: Option<(channel::Sender<Loaded>, RegistrationToken)>,
     /// Kept over sessions, as a stalled read outlives its own.
     read_slots: ReadSlots,
@@ -573,7 +578,7 @@ pub struct Doctor {
     /// A new window takes the same place.
     pub float: Option<Rect>,
     /// The window's client while it is open, and its window once mapped.
-    client: Option<Client>,
+    pub(crate) client: Option<Client>,
     window: Option<WindowId>,
     /// The window's size, and the pointer in it.
     pub size: (f64, f64),
@@ -658,6 +663,7 @@ impl Default for Doctor {
             waiting: None,
             stopping: None,
             pictures: Default::default(),
+            conversation: 0,
             loads: None,
             read_slots: ReadSlots::new(MAX_AGENT_READS),
             copied: None,
@@ -673,6 +679,31 @@ impl Default for Doctor {
             size: (PANEL_W + 160.0, 720.0),
             pointer: (-1.0, -1.0),
         }
+    }
+}
+
+impl Doctor {
+    /// Clears conversation messages, reply images and approvals. Keeps images
+    /// pasted into the next message's draft.
+    fn forget_conversation(&mut self) {
+        self.messages.clear();
+        self.pictures.clear();
+        self.approved.clear();
+        self.conversation += 1;
+    }
+
+    /// Stores a loaded image. Returns `false` without storing it if `/clear`
+    /// removed the conversation that requested it.
+    fn finish_picture(&mut self, conversation: u64, url: String, pixels: Option<Pixels>) -> bool {
+        if conversation != self.conversation {
+            return false;
+        }
+        let picture = match pixels {
+            Some((rgba, width, height)) => Picture::Ready(Thumb::new(&rgba, (width, height))),
+            None => Picture::Failed,
+        };
+        self.pictures.insert(url, picture);
+        true
     }
 }
 
@@ -754,6 +785,19 @@ impl Doctor {
         }
     }
 
+    /// Closes the login prompt and clears the typed secret so it cannot appear
+    /// in the message field.
+    fn end_secret(&mut self) {
+        if self.secret.take().is_none() {
+            return;
+        }
+        if self.view == View::Conversation {
+            self.input.clear();
+        } else {
+            self.stashed.clear();
+        }
+    }
+
     fn retire_questions(&mut self) {
         if self.form.take().is_some() {
             self.input.clear();
@@ -771,6 +815,7 @@ impl Doctor {
     fn discard_session(&mut self) {
         self.session_generation += 1;
         self.session = None;
+        self.end_secret();
         self.retire_questions();
         self.follow_up = None;
         self.stopping = None;
@@ -1175,6 +1220,31 @@ const EXAMPLES: [&str; 3] =
     ["Make the gaps between windows smaller", "Use Ghostty as my terminal", "Why is my wallpaper not showing?"];
 
 impl Tileception {
+    /// When the Wizard next changes by itself: sliding in, its caret, its
+    /// waiting dots and a Copied mark going. Drawn in a window, it is drawn
+    /// only when it changes, but its client still looks for changes.
+    pub(crate) fn doctor_due(&self, now: Instant) -> crate::redraw::Due {
+        use crate::redraw::Due;
+        let doctor = &self.doctor;
+        if !doctor.open {
+            return Due::Never;
+        }
+        let mut due = Due::every(!doctor.windowed && doctor.opened.elapsed().as_secs_f64() < 0.2);
+        // The caret blinks only while typing goes to the field, as drawn:
+        // not after a click outside gave the keyboard back, nor while the
+        // keyboard is on a button or row.
+        if !doctor.windowed && self.doctor_has_keys() && self.doctor_focus().is_none() {
+            due = due.min(crate::redraw::caret(doctor.edited, now));
+        }
+        if doctor.busy {
+            due = due.min(crate::redraw::step(doctor.edited, now, std::time::Duration::from_millis(334)));
+        }
+        if let Some((_, since)) = &doctor.copied {
+            due = due.min(Due::ahead(*since + COPIED_FOR, now));
+        }
+        due
+    }
+
     /// The `doctor` command: opens the panel (taking the keyboard), or
     /// closes it when it already has the keyboard. Popped out, it focuses
     /// the window, or closes it when it is focused already.
@@ -2097,12 +2167,10 @@ impl Tileception {
 
     fn doctor_loaded(&mut self, loaded: Loaded) {
         match loaded {
-            Loaded::Picture(url, pixels) => {
-                let picture = match pixels {
-                    Some((rgba, width, height)) => Picture::Ready(Thumb::new(&rgba, (width, height))),
-                    None => Picture::Failed,
-                };
-                self.doctor.pictures.insert(url, picture);
+            Loaded::Picture(conversation, url, pixels) => {
+                if !self.doctor.finish_picture(conversation, url, pixels) {
+                    return;
+                }
             }
             Loaded::Attachment(Ok((png, (rgba, width, height)))) => {
                 if self.doctor.attachments.len() < MAX_ATTACHMENTS {
@@ -2158,12 +2226,13 @@ impl Tileception {
             return;
         }
         let Some(sender) = self.doctor_loads() else { return };
+        let conversation = self.doctor.conversation;
         for url in wanted {
             self.doctor.pictures.insert(url.clone(), Picture::Loading);
             let sender = sender.clone();
             std::thread::spawn(move || {
                 let pixels = load_picture(&url);
-                let _ = sender.send(Loaded::Picture(url, pixels));
+                let _ = sender.send(Loaded::Picture(conversation, url, pixels));
             });
         }
     }
@@ -2999,10 +3068,7 @@ impl Tileception {
         let searched = picker.then(|| self.doctor.input.text.clone());
         let input = &mut self.doctor.input;
         match sym {
-            keysyms::KEY_Escape if self.doctor.secret.is_some() => {
-                self.doctor.secret = None;
-                input.clear();
-            }
+            keysyms::KEY_Escape if self.doctor.secret.is_some() && !picker => self.doctor.end_secret(),
             keysyms::KEY_Escape if self.doctor.path_entry.is_some() && !picker => self.doctor_hit(Hit::CancelPath),
             keysyms::KEY_Escape if picker && self.doctor.uninstalling.is_some() => self.doctor.uninstalling = None,
             keysyms::KEY_Escape if picker && !input.text.is_empty() => input.clear(),
@@ -3691,6 +3757,8 @@ impl Tileception {
                     _ => None,
                 };
                 self.doctor.show(View::Conversation);
+                // Clear the login key before saving the message draft.
+                self.doctor.end_secret();
                 if self.doctor.path_entry.is_none() {
                     let draft = std::mem::take(&mut self.doctor.input);
                     self.doctor.path_entry = Some(PathEntry { error: None, draft });
@@ -3743,7 +3811,7 @@ impl Tileception {
                 }
             }
             Hit::BackToLogins => {
-                self.doctor.secret = None;
+                self.doctor.end_secret();
                 self.doctor.status = Status::NeedsLogin(self.doctor.logins.clone());
             }
             Hit::Answer(index, choice) => {
@@ -4005,8 +4073,7 @@ impl Tileception {
         if self.doctor.busy {
             self.doctor_hit(Hit::Stop);
         }
-        self.doctor.messages.clear();
-        self.doctor.approved.clear();
+        self.doctor.forget_conversation();
         self.doctor.waiting = None;
         self.doctor.follow_up = None;
         self.doctor.form = None;
@@ -5794,18 +5861,15 @@ fn doctor_context(mode: &str) -> String {
          The launcher query `plugins` shows discovery results and errors. To set up a plugin the user asks \
          for, run `tileception msg plugin add [--id <id>] [--bar] <command> [args...]`, which writes its \
          `[plugins.<id>]` entry to config.toml and so starts it; plugins.md explains the id and refusals.\n\
-         - Smart home devices (Tuya lights, plugs, air conditioners, sensors): `tileception msg home` lists them \
-         with their state, and `tileception msg home why <name>` explains why one is unreachable and what to check. \
-         `tileception msg home on|off|toggle <name>`, `home brightness <name> <percent>`, `home target <name> <degrees>`, \
-         `home mode <name> cool|heat|dry|fan|auto` control them; `tileception home status` connects for a few seconds \
-         and lists what answers. The panel's Home block is switched on with `[home] enabled = true` in the config, \
-         `tileception config set home.enabled true` or `tileception msg home enable`. To set up devices or fetch their \
-         local keys again, the user opens Settings > Smart home (`tileception msg settings` opens Settings), which \
-         walks through the Tuya project, imports and lists the devices, and has Refresh devices and switches for \
-         reading cloud sensors and refreshing at startup. In a terminal, `tileception home import` does the same \
-         import: it asks for the Tuya IoT Platform project's Access ID, data center and Access Secret (`--client-id`, `--region`, `--secret-file` make it \
-         unattended; `--cloud-sensors`/`--no-cloud-sensors` choose whether battery sensors are read from the cloud \
-         every 10 minutes). Devices behind a Zigbee or Bluetooth gateway are not \
+         - Smart home devices (Tuya lights, plugs, air conditioners, sensors) need the `home` plugin, a separate \
+         package: `sudo apt install tileception-home`, or `SMART_HOME=yes ./install-session.sh` from a source \
+         checkout. With it, `tileception msg plugin home status` lists the devices with their state, and \
+         `tileception msg plugin home command '{{\"text\": \"<words>\"}}'` takes `why <name>` (why one is unreachable \
+         and what to check), `on|off|toggle <name>`, `brightness <name> <percent>`, `target <name> <degrees>` and \
+         `mode <name> cool|heat|dry|fan|auto`. To set up devices or fetch their local keys again, the user opens \
+         Settings > Smart home, which walks through the Tuya project, imports and lists the devices, and has \
+         Refresh devices and switches for reading cloud sensors and refreshing at startup. In a terminal, \
+         `tileception-home import` does the same import. Devices behind a Zigbee or Bluetooth gateway are not \
          supported yet and show as unavailable.\n\
          - Plugins may also give you tools as MCP servers named after them, such as `home` for the smart \
          home. Prefer those tools to the matching commands. Tileception asks the user before each call as the \
@@ -5992,6 +6056,31 @@ mod tests {
         assert_eq!(key(keysyms::KEY_Shift_L, PLAIN, 0), FocusKey::Keep);
         assert_eq!(key(keysyms::KEY_c, CTRL, 0), FocusKey::Pass);
         assert_eq!(key(keysyms::KEY_Page_Up, PLAIN, 0), FocusKey::Scroll(-4.0));
+    }
+
+    #[test]
+    fn leaving_a_login_prompt_forgets_the_typed_key() {
+        let prompt = || {
+            let mut doctor = Doctor { view: View::Conversation, ..Doctor::default() };
+            doctor.secret = Some(SecretEntry { method: "key".into(), labels: vec!["API key".into()], values: vec![] });
+            doctor.input.insert("sk-secret");
+            doctor
+        };
+        let mut doctor = prompt();
+        doctor.end_secret();
+        assert!(doctor.secret.is_none() && doctor.input.text.is_empty());
+        // Clear the key from the stashed message draft and keep the picker search.
+        let mut doctor = prompt();
+        doctor.show(View::Picker);
+        doctor.input.insert("claude");
+        doctor.discard_session();
+        assert!(doctor.secret.is_none() && doctor.stashed.text.is_empty());
+        assert_eq!(doctor.input.text, "claude");
+        // Keep the message draft if no login prompt is active.
+        let mut doctor = prompt();
+        doctor.secret = None;
+        doctor.end_secret();
+        assert_eq!(doctor.input.text, "sk-secret");
     }
 
     #[test]
@@ -6218,6 +6307,37 @@ mod tests {
         assert_eq!(uninstall_offer(&on_path, false, false), None);
         // Run with npx or uvx: nothing of Wizard's to remove.
         assert_eq!(uninstall_offer(&packaged, true, false), None);
+    }
+
+    #[test]
+    fn clearing_drops_pictures_even_those_still_loading() {
+        let pixels = || Some((vec![0; 4], 1, 1));
+        let mut doctor = Doctor::default();
+        doctor.messages.push(Message::Agent("![a](a.png) ![b](b.png)".into()));
+        doctor.attachments.push(Attachment { png: Arc::from([0u8]), thumb: Thumb::new(&[0; 4], (1, 1)) });
+        let old = doctor.conversation;
+        for url in ["a.png", "b.png"] {
+            doctor.pictures.insert(url.into(), Picture::Loading);
+        }
+        assert!(doctor.finish_picture(old, "a.png".into(), pixels()));
+        assert!(matches!(doctor.pictures["a.png"], Picture::Ready(_)));
+
+        doctor.forget_conversation();
+        assert!(doctor.messages.is_empty() && doctor.pictures.is_empty());
+        assert_eq!(doctor.attachments.len(), 1, "a pasted picture is a draft and stays");
+        // A pending image load finishes after the conversation is cleared.
+        assert!(!doctor.finish_picture(old, "b.png".into(), pixels()));
+        assert!(doctor.pictures.is_empty());
+
+        // Only the new conversation's load counts for the same URL, regardless
+        // of which request finishes first.
+        let new = doctor.conversation;
+        doctor.pictures.insert("b.png".into(), Picture::Loading);
+        assert!(!doctor.finish_picture(old, "b.png".into(), pixels()));
+        assert!(matches!(doctor.pictures["b.png"], Picture::Loading));
+        assert!(doctor.finish_picture(new, "b.png".into(), pixels()));
+        assert!(!doctor.finish_picture(old, "b.png".into(), None));
+        assert!(matches!(doctor.pictures["b.png"], Picture::Ready(_)));
     }
 
     #[test]

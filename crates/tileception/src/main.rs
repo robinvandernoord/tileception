@@ -43,11 +43,13 @@ mod drag;
 mod duck;
 mod edid;
 mod feedback;
+mod feral_gamemode;
 mod file_chooser;
 mod focus;
 mod frame_timing;
 mod frost;
 mod game;
+mod game_engines;
 mod generations;
 mod gestures;
 mod global_shortcuts;
@@ -56,7 +58,6 @@ mod gtk_theme;
 mod handlers;
 mod handoff;
 mod headless;
-mod home;
 mod ics;
 mod idle;
 mod image_copy;
@@ -79,6 +80,7 @@ mod network;
 mod notification_mode;
 mod notification_switch;
 mod notifications;
+mod num_lock;
 mod osd;
 mod outputs;
 mod panel;
@@ -90,6 +92,7 @@ mod pointer_lock;
 mod polkit;
 mod power;
 mod read_slots;
+mod redraw;
 mod remote_desktop;
 mod render;
 mod rounded;
@@ -108,6 +111,7 @@ mod shortcuts_inhibit;
 mod shot;
 mod shrink;
 mod sleep;
+mod smart_home;
 mod sound;
 mod state;
 mod text;
@@ -123,7 +127,9 @@ mod ui;
 mod updates;
 mod wake;
 mod wallpaper;
+#[cfg(feature = "nested")]
 mod winit;
+mod x11_keyboard_grab;
 mod x11_paste;
 mod xwayland;
 mod zones;
@@ -163,7 +169,8 @@ A command after `--` is started once the compositor is up.
 
 Modes:
   (none)        nested when WAYLAND_DISPLAY or DISPLAY is set, else the session
-  --nested      run in a window inside another desktop
+  --nested      run in a window inside another desktop (needs a build with
+                the `nested` feature, on by default)
   --session     run on the hardware (from a TTY or login manager)
   --headless    no screen, for scripted tests; screenshots still work
   --greeter     the login screen, for greetd: on the hardware unless
@@ -194,6 +201,7 @@ Environment:
   TILECEPTION_RENDER_NODE    headless render node, such as /dev/dri/renderD128
   TILECEPTION_UPDATES        start the update manager nested or headless too
   TILECEPTION_POLKIT         be the polkit agent nested or headless too
+  TILECEPTION_MOVE_SMART_HOME move an old [home] section nested or headless too
   TILECEPTION_PORTAL         serve the portal backend nested or headless too
   RUST_LOG                   log filter (default: info,smithay=warn)
   GREETD_SOCK                greetd's socket, set by greetd (greeter)
@@ -271,11 +279,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if argv.first().map(String::as_str) == Some("home") {
-        if let Err(err) = home::run(&argv[1..]) {
-            eprintln!("tileception home: {err}");
-            std::process::exit(1);
-        }
-        return Ok(());
+        eprintln!("tileception home: {}", smart_home::moved_program(&argv[1..]));
+        std::process::exit(1);
     }
     if argv.first().map(String::as_str) == Some("greeter") {
         if let Err(err) = greeter::edit::run(&argv[1..]) {
@@ -342,6 +347,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             || std::env::var_os("WAYLAND_DISPLAY").is_some()
             || std::env::var_os("DISPLAY").is_some()
     };
+    if nested && !cfg!(feature = "nested") {
+        eprintln!(
+            "tileception: Nested mode requires the `nested` feature. \
+             Run with --headless or rebuild with default features."
+        );
+        std::process::exit(1);
+    }
     if greeter {
         return run_greeter(nested, headless);
     }
@@ -352,6 +364,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let display: Display<Tileception> = Display::new()?;
     let mut state =
         Tileception::new(&mut event_loop, display, config, nested, tileception_apps::AppIndex::scan_default());
+    state.start_num_lock(num_lock::load);
     state.init_idle();
     state.computer_startup();
     crate::frame_timing::init(&mut state);
@@ -359,6 +372,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if headless {
         headless::init(&mut event_loop, &mut state)?;
     } else if nested {
+        // Without the feature, main has already refused to nest.
+        #[cfg(feature = "nested")]
         winit::init(&mut event_loop, &mut state)?;
     } else {
         udev::init(&mut event_loop, &mut state)?;
@@ -366,6 +381,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     config::watch(&event_loop.handle(), config_path);
     memory::watch(&event_loop.handle());
     wallpaper::watch(&event_loop.handle());
+    bar::watch_errors(&event_loop.handle());
     let socket = ipc::socket_path(&state.socket_name.to_string_lossy());
     ipc::listen(&mut event_loop, &socket)?;
     state.ipc_socket = Some(socket.clone());
@@ -382,6 +398,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if state.session_services {
         state.app_launcher = Some(app_scope::Launcher::start());
     }
+    // Only listens, so a nested or headless instance follows it too.
+    state.start_gamemode_watch();
     if !nested && !headless {
         state.fade_in = render::FadeIn::Waiting;
         state.publish_greeter_card();
@@ -453,6 +471,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.init_icons();
     state.init_plugins();
     state.init_installer();
+    // A nested or headless instance shares the config with the desktop it
+    // runs in, which moves it: there, only on request.
+    if state.session_services || std::env::var_os(smart_home::VARIABLE).is_some() {
+        state.start_smart_home_move();
+    }
     state.apply_calendar();
     let args: Vec<String> = std::env::args().skip_while(|argument| argument != "--").skip(1).collect();
     if let Some((cmd, rest)) = args.split_first() {
@@ -524,10 +547,13 @@ fn run_greeter(nested: bool, headless: bool) -> Result<(), Box<dyn std::error::E
     // The login screen starts sessions, not applications.
     let no_apps = tileception_apps::AppIndex::scan(&[], "");
     let mut state = Tileception::new(&mut event_loop, display, config, nested, no_apps);
+    state.start_num_lock(|| greeter::remembered_num_lock(&file));
     state.init_idle();
     if headless {
         headless::init(&mut event_loop, &mut state)?;
     } else if nested {
+        // Without the feature, main has already refused to nest.
+        #[cfg(feature = "nested")]
         winit::init(&mut event_loop, &mut state)?;
     } else {
         udev::init(&mut event_loop, &mut state)?;

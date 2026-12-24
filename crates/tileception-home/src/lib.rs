@@ -1,18 +1,27 @@
-//! Local control of Tuya smart home devices, off the compositor thread.
+//! The smart home plugin for Tileception: local control of Tuya devices,
+//! and everything Tileception shows of them, over its plugin protocol
+//! ([`plugin`], [`server`]).
 //!
 //! Devices come from the file the cloud import writes ([`store`]): names,
 //! rooms, local keys and data point mappings. After that everything stays on
 //! the LAN. A worker thread per device keeps a connection open and updates
 //! its part of a shared [`Snapshot`]; a listener picks up the devices'
 //! announcements to follow address changes. Each change calls the `wake`
-//! callback, after which the compositor reads the snapshot.
+//! callback, after which the plugin says its resources changed.
 
+pub mod block;
+pub mod cli;
 pub mod cloud;
+pub mod command;
 mod device;
 pub mod discovery;
 pub mod history;
+pub mod import;
 pub mod model;
+pub mod page;
+pub mod plugin;
 pub mod protocol;
+pub mod server;
 pub mod sim;
 pub mod store;
 

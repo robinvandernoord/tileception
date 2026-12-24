@@ -112,7 +112,12 @@ impl Greeter {
         extend: bool,
     ) {
         let shown = self.shown(font_size);
-        let offset = text.field_hit(&shown.text, font, shown.size, width, shown.cursor, x_pos);
+        // Skip the hit-test cache for plain-text answers such as one-time codes.
+        let offset = if !self.naming() && self.shows_answer() {
+            text.field_hit_once(&shown.text, font, shown.size, width, shown.cursor, x_pos)
+        } else {
+            text.field_hit(&shown.text, font, shown.size, width, shown.cursor, x_pos)
+        };
         if self.naming() {
             self.name.press(offset, extend);
         } else if self.shows_answer() {

@@ -1,7 +1,8 @@
 # tileception-auth
 
 Standalone Linux-PAM password verification for the compositor's lock screen.
-This crate is deliberately outside the repository workspace.
+This crate is a member of the repository's root workspace, so `make test` and
+`make lint` cover it.
 
 `check_password(user: &str, password: SecretString) -> Result<Outcome, Error>`
 blocks through `pam_authenticate` and then `pam_acct_mgmt`. Only `Success`
@@ -69,19 +70,21 @@ Never automatically resubmit, particularly after `PAM_MAXTRIES`.
 
 ## Build and verification
 
-Install the distribution's `libpam0g-dev` development package through your normal
-system administration process. No dependencies are installed by this crate.
+The builder needs the PAM development package (`libpam0g-dev` on Debian and
+Ubuntu). Use `make deps` for a local builder or `make codespace` for a Codespace.
+Select the builder, then run these commands from the repository root:
 
 ```sh
-cd crates/tileception-auth
-cargo test
-cargo clippy -- -D warnings
-cargo fmt --check
-cargo run --example check -- "$USER"
+cargo plane test -p tileception-auth
+cargo plane clippy -p tileception-auth --all-targets -- -D warnings
+cargo plane fmt -p tileception-auth --check
+cargo plane run -p tileception-auth --example check -- "$USER"
 ```
 
-The manual example reads a password from stdin with terminal echo disabled;
-never pass it on the command line. Tests use only synthetic secrets. They cover
+`cargo plane run` builds the example on the builder and runs it locally using
+the local PAM configuration. It reads the password from stdin with terminal
+echo disabled. Never pass it on the command line. Tests use only synthetic
+secrets. They cover
 conversation response ownership, rejection and partial-response cleanup,
 outcome mapping, invalid inputs, worker busy rejection, result delivery, and
 wake ordering. The private-confdir test dynamically checks for the optional

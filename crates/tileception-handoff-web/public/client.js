@@ -1587,6 +1587,9 @@ class Desk {
       { Left: "right", Right: "left", Top: "bottom", Bottom: "top" }[side] ??
       "left";
     this.#told = "";
+    // The host ignores page size reports while mirroring to this page.
+    // Resend the size after mirroring stops.
+    this.#screenTold = "";
     this.#tellSize();
     this.#count();
   }

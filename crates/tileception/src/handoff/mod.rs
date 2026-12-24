@@ -28,11 +28,12 @@ use std::{collections::BTreeMap, sync::Mutex};
 use serde::{Deserialize, Serialize};
 use smithay::reexports::calloop::{RegistrationToken, channel};
 use tileception_handoff::{
-    DEFAULT_PORT, Event, Features, Held, Message, PeerId, Service, Settings, Source, WebSettings, video::codec::Codec,
+    DEFAULT_PORT, Event, Features, Held, Message, PeerId, Service, Settings, WebSettings, video::codec::Codec,
 };
 use zeroize::Zeroizing;
 
 pub use clipboard::RemoteClip;
+pub(crate) use keymap::Locks;
 pub(crate) use screens::PEER_SCREEN;
 
 use tileception_notify::Urgency;
@@ -491,7 +492,7 @@ impl Tileception {
                 None
             }
         };
-        let features = Features::MIRROR.with(Features::SCREEN);
+        let features = Features::MIRROR.with(Features::SCREEN).with(Features::NUM_LOCK);
         let features = if self.handoff.codec.is_some() { features.with(Features::VIDEO) } else { features };
         let web = config.web.then(|| WebSettings { port: config.port, clients: state_path(config.port, "browsers") });
         let settings = Settings {
@@ -543,6 +544,9 @@ impl Tileception {
         for peer in self.handoff.screens.peers() {
             self.drop_browser_screen(peer);
         }
+        // Still connected until the service ends below, which reports none
+        // of them as disconnected.
+        self.handoff.screens.forget_sizes();
         // Including windows still waiting for a machine that went away.
         self.reclaim_windows(None);
         for peer in self.handoff.windows.mirrored_peers() {
@@ -643,6 +647,9 @@ impl Tileception {
                 self.drags_peer_gone(peer);
                 self.windows_peer_lost(peer);
                 self.browser_screen_lost(peer);
+                if !self.handoff.screens.has(peer) {
+                    self.handoff.screens.forget_size(peer);
+                }
                 self.handoff.edges.forget(peer);
                 self.keymap_peer_gone(peer);
                 if !self.handoff.prompt.dismissed.contains(&peer) {
@@ -808,6 +815,7 @@ impl Tileception {
             | Message::DragUpdate { .. }) => self.drag_message(peer, message),
             Message::Span { length } => self.peer_span(peer, length),
             Message::Keymap(keymap) => self.peer_keymap(peer, keymap),
+            Message::NumLock { enabled } => self.peer_num_lock(peer, enabled),
             // Its screen here is a real one.
             Message::ScreenSize { .. } if entry.browser && entry.features.has(Features::SCREEN) => {}
             Message::ScreenSize { width, height } => {
@@ -898,8 +906,6 @@ impl Tileception {
         if self.handoff.forwarding.is_some() {
             self.stop_forwarding(forward::Back::Home);
         }
-        // The lock screen types with this machine's layout.
-        self.type_with(Source::Local);
         let peers: Vec<PeerId> = self.handoff.peers.keys().copied().collect();
         for peer in peers {
             self.drags_peer_gone(peer);
@@ -913,6 +919,9 @@ impl Tileception {
                 self.handoff.send(peer, Message::Paused);
             }
         }
+        // Restore the local keyboard after releasing remote keys with their own
+        // layout and locks.
+        self.lock_screen_types_here();
         self.handoff.clipboard.fail_all();
         self.pause_streams(None);
         self.pause_watches();
@@ -1053,6 +1062,7 @@ impl Tileception {
         self.handoff.prompt.dismissed.remove(&peer);
         self.withdraw_retry(peer);
         self.drop_browser_screen(peer);
+        self.handoff.screens.forget_size(peer);
         // Connected, it goes once its connection ends.
         if !self.handoff.send(peer, Message::Dismissed) {
             self.handoff.peers.remove(&peer);
@@ -1153,6 +1163,9 @@ impl Tileception {
 
     fn handoff_browsers(&self) -> String {
         let Some(service) = &self.handoff.service else { return "handoff is off\n".into() };
+        if !cfg!(feature = "handoff-web") {
+            return "Browser handoff requires a build with the `handoff-web` feature.\n".into();
+        }
         let Some(port) = service.web_port() else { return "browsers are disabled ([handoff] web = false)\n".into() };
         let mut list = format!("browsers connect on UDP port {port}\n");
         for client in service.web_clients() {

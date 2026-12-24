@@ -17,7 +17,7 @@ mod popover;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use block::{Banner, Block, Buttons, Card, Field, Item, Level, LevelLook, Meter, Month, Row, Text, TextLook, Tint};
@@ -240,8 +240,9 @@ struct BlockState {
     fold: Option<(bool, u32)>,
     view: usize,
     selected: Option<String>,
-    /// Groups folded by hand, as [`BlockLayout::group`] names them.
-    groups: HashSet<String>,
+    /// Groups folded or unfolded by hand, as [`BlockLayout::group`] names
+    /// them.
+    groups: HashMap<String, block::Fold>,
     /// The first row a scrolling group shows, by the same name.
     scrolled: HashMap<String, usize>,
 }
@@ -353,6 +354,8 @@ struct Heading {
     title: String,
     detail: Option<String>,
     folded: bool,
+    /// Whether the plugin has it start folded.
+    started: bool,
 }
 
 /// Where a field's parts go.
@@ -428,7 +431,8 @@ enum PointerAction {
     /// A block's header: folds it when clicked, moves it when dragged.
     Hold(String),
     View(BlockKey, usize),
-    Group(BlockKey, String),
+    /// Folds or unfolds a group.
+    Group(BlockKey, String, block::Fold),
     Select(BlockKey, String),
     Act(BlockKey, ActionKind),
     /// A field's text: a press places the caret.
@@ -473,11 +477,8 @@ impl crate::ui::PointerAction for PointerAction {
                 state.panel.reorder = Some(Reorder { plugin: plugin.clone(), origin: point, grab, dragging: false });
             }
             Self::View(key, view) => state.panel.blocks.entry(key.clone()).or_default().view = *view,
-            Self::Group(key, group) => {
-                let groups = &mut state.panel.blocks.entry(key.clone()).or_default().groups;
-                if !groups.remove(group) {
-                    groups.insert(group.clone());
-                }
+            Self::Group(key, group, fold) => {
+                state.panel.blocks.entry(key.clone()).or_default().groups.insert(group.clone(), *fold);
             }
             Self::Select(key, row) => {
                 let selected = &mut state.panel.blocks.entry(key.clone()).or_default().selected;
@@ -556,6 +557,14 @@ fn grown(rect: Rect, across: f64, down: f64) -> Rect {
 }
 
 impl Tileception {
+    /// When the panel next changes by itself: a level turned with the wheel
+    /// goes back to what its plugin says.
+    pub(crate) fn panel_due(&self, now: Instant) -> crate::redraw::Due {
+        self.panel.wheeled.as_ref().map_or(crate::redraw::Due::Never, |wheeled| {
+            crate::redraw::Due::ahead(wheeled.sent + Duration::from_secs_f64(WHEELED_FOR), now)
+        })
+    }
+
     /// The blocks plugins offer, highest priority first.
     fn panel_blocks(&self) -> Vec<(&str, &Block)> {
         self.plugins.as_ref().map(crate::plugins::Host::panels).unwrap_or_default()
@@ -986,13 +995,14 @@ impl Tileception {
         match item {
             Item::Group(group) => {
                 let name = laid.group(&group.title);
-                let folded = state.is_some_and(|state| state.groups.contains(&name));
+                let folded = group.is_folded(state.and_then(|state| state.groups.get(&name).copied()));
                 let heading = |rect| Heading {
                     rect,
                     group: name.clone(),
                     title: group.title.clone(),
                     detail: group.detail.clone(),
                     folded,
+                    started: group.folded,
                 };
                 if !key.popover() {
                     laid.headings.push(heading(Rect::new(inner.x + 2.0, *cursor, inner.w - 4.0, HEADING)));
@@ -1298,9 +1308,12 @@ impl Tileception {
                 return Some(PointerTarget::button(rect, PointerAction::Act(key, action)));
             }
         }
-        for Heading { rect, group, .. } in &laid.headings {
+        for Heading { rect, group, folded, started, .. } in &laid.headings {
             if rect.contains(point) {
-                return Some(PointerTarget::button(*rect, PointerAction::Group(key, group.clone())));
+                return Some(PointerTarget::button(
+                    *rect,
+                    PointerAction::Group(key, group.clone(), block::Fold { folded: !folded, started: *started }),
+                ));
             }
         }
         for level in &laid.levels {
@@ -1872,7 +1885,7 @@ impl Tileception {
         let input = state.map_or(&empty, |state| &state.input);
         if input.text.is_empty() {
             painter.text(
-                if field.secret && field.saved { "Saved" } else { &field.placeholder },
+                if field.secret && field.saved == Some(true) { "Saved" } else { &field.placeholder },
                 Rect::new(laid.field.x + 10.0, laid.field.y, f64::from(text_w), laid.field.h),
                 Style::new(size, theme.muted.alpha(0.7)),
             );

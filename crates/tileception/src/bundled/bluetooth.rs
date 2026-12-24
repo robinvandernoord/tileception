@@ -501,6 +501,7 @@ impl BluetoothPlugin {
                     .into_iter()
                     .map(|device| Item::Row(nearby_row(device, shared.pairing.contains(&device.path))))
                     .collect(),
+                folded: false,
                 visible: None,
             }));
         } else if paired.is_empty() {

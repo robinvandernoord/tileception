@@ -1,0 +1,44 @@
+name: Deb Cargo cache
+
+# Cache the crates needed for the .deb builds in release.yml.
+# Release tags can restore caches from master. A cache saved under one tag
+# is unavailable to later tags. One cache serves every suite and architecture.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - Cargo.lock
+      - scripts/build-clipboard-helper.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deb-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deb-cargo-cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # Keep the paths identical to release.yml so it can restore this cache.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/tileception-deb-cargo/registry/index
+            ~/.cache/tileception-deb-cargo/registry/cache
+            ~/.cache/tileception-deb-cargo/git/db
+          key: deb-cargo-${{ hashFiles('Cargo.lock', 'scripts/build-clipboard-helper.sh') }}
+          restore-keys: deb-cargo-
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch the workspace's crates
+        run: CARGO_HOME=~/.cache/tileception-deb-cargo cargo fetch --locked
+      - name: Fetch the clipboard helper and its crates
+        # Discard the build output. cargo install has no fetch-only mode.
+        run: |
+          export CARGO_HOME=~/.cache/tileception-deb-cargo
+          CARGO_TARGET_DIR="$RUNNER_TEMP/clipboard-helper" scripts/build-clipboard-helper.sh --package

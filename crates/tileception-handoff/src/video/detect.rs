@@ -55,6 +55,7 @@ pub struct Step {
     pub ended: bool,
 }
 
+#[derive(Default)]
 struct Seen {
     when: Duration,
     /// One bit per cell that changed.
@@ -82,6 +83,29 @@ pub struct Detector {
     /// The area the last pictures agreed on, and for how many in a row.
     proposed: Option<(Area, usize)>,
     playing: Option<Playing>,
+    /// The last picture that left the history, for its buffers.
+    spare: Option<Seen>,
+    patches: Patches,
+}
+
+/// What `busiest_patch` works with, kept between pictures.
+#[derive(Default)]
+struct Patches {
+    busy: Vec<bool>,
+    visited: Vec<bool>,
+    pending: Vec<usize>,
+}
+
+/// The places of the bits set in `cells`.
+fn set_bits(cells: &[u64]) -> impl Iterator<Item = usize> {
+    cells.iter().enumerate().flat_map(|(index, word)| {
+        let mut rest = *word;
+        std::iter::from_fn(move || {
+            let bit = (rest != 0).then(|| rest.trailing_zeros() as usize)?;
+            rest &= rest - 1;
+            Some(index * 64 + bit)
+        })
+    })
 }
 
 fn overlap(one: Area, other: Area) -> Option<Area> {
@@ -138,6 +162,8 @@ impl Detector {
             hits: vec![0; columns * rows],
             proposed: None,
             playing: None,
+            spare: None,
+            patches: Patches::default(),
         }
     }
 
@@ -195,40 +221,45 @@ impl Detector {
     fn record(&mut self, when: Duration, changed: &[Area]) {
         while self.history.front().is_some_and(|seen| seen.when + WINDOW <= when) {
             if let Some(old) = self.history.pop_front() {
-                for (index, hits) in self.hits.iter_mut().enumerate() {
-                    if old.cells[index / 64] & (1 << (index % 64)) != 0 {
-                        *hits -= 1;
-                    }
+                for index in set_bits(&old.cells) {
+                    self.hits[index] -= 1;
                 }
+                self.spare = Some(old);
             }
         }
-        let mut cells = vec![0u64; (self.columns * self.rows).div_ceil(64)];
+        let mut seen = self.spare.take().unwrap_or_default();
+        seen.when = when;
+        seen.cells.clear();
+        seen.cells.resize((self.columns * self.rows).div_ceil(64), 0);
+        seen.changed.clear();
+        seen.changed.extend_from_slice(changed);
         for area in changed {
             let (columns, rows) = self.cells_of(*area);
             for row in rows {
                 for column in columns.clone() {
                     let index = row * self.columns + column;
-                    cells[index / 64] |= 1 << (index % 64);
+                    seen.cells[index / 64] |= 1 << (index % 64);
                 }
             }
         }
-        for (index, hits) in self.hits.iter_mut().enumerate() {
-            if cells[index / 64] & (1 << (index % 64)) != 0 {
-                *hits += 1;
-            }
+        for index in set_bits(&seen.cells) {
+            self.hits[index] += 1;
         }
-        self.history.push_back(Seen { when, cells, changed: changed.to_vec() });
+        self.history.push_back(seen);
     }
 
     /// The largest patch of busy cells that touch each other, as the cells
     /// around it (columns and rows, the ends not included) and how many of
     /// them are busy.
-    fn busiest_patch(&self) -> Option<((usize, usize, usize, usize), usize)> {
+    fn busiest_patch(&mut self) -> Option<((usize, usize, usize, usize), usize)> {
         let needed = (self.history.len() as f64 * BUSY).ceil() as u32;
-        let busy: Vec<bool> = self.hits.iter().map(|hits| *hits >= needed.max(1)).collect();
-        let mut visited = vec![false; busy.len()];
+        let Patches { busy, visited, pending } = &mut self.patches;
+        busy.clear();
+        busy.extend(self.hits.iter().map(|hits| *hits >= needed.max(1)));
+        visited.clear();
+        visited.resize(busy.len(), false);
+        pending.clear();
         let mut best: Option<((usize, usize, usize, usize), usize)> = None;
-        let mut pending = Vec::new();
         for start in 0..busy.len() {
             if !busy[start] || visited[start] {
                 continue;
@@ -264,7 +295,7 @@ impl Detector {
     }
 
     /// The area that looks like video in the pictures of the last second.
-    fn candidate(&self) -> Option<Area> {
+    fn candidate(&mut self) -> Option<Area> {
         let (first, last) = (self.history.front()?, self.history.back()?);
         if self.history.len() < PICTURES || last.when.saturating_sub(first.when) < SPAN {
             return None;

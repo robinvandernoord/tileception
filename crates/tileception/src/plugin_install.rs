@@ -558,6 +558,16 @@ fn manifest_path(plugin_id: &str) -> PathBuf {
     data_dir().join("plugins").join(format!("{plugin_id}.toml"))
 }
 
+/// Why a plugin cannot be updated, removed or set up here.
+fn not_installed(plugin_id: &str) -> String {
+    let manifest = Path::new(crate::plugins::SYSTEM_MANIFESTS).join(format!("{plugin_id}.toml"));
+    if !plugin_id.contains('/') && manifest.exists() {
+        format!("{plugin_id} was installed as a system package; update or remove it with apt")
+    } else {
+        format!("{plugin_id} was not installed from a repository")
+    }
+}
+
 /// The manifest Tileception writes when a plugin's `install` wrote none.
 fn minimal_manifest(command: &Path) -> String {
     let quoted = toml::Value::String(command.display().to_string());
@@ -1196,8 +1206,7 @@ impl Runner {
     /// `status` offers, else in a terminal.
     fn configure(&self, plugin_id: &str) -> Result<Configure, String> {
         let record = Record::load();
-        let installed =
-            record.plugins.get(plugin_id).ok_or_else(|| format!("{plugin_id} was not installed from a repository"))?;
+        let installed = record.plugins.get(plugin_id).ok_or_else(|| not_installed(plugin_id))?;
         let setup = self.status(&installed.command).setup;
         Ok(Configure { plugin_id: plugin_id.to_string(), setup })
     }
@@ -1206,8 +1215,7 @@ impl Runner {
     /// that installs something other than what was installed before.
     fn update_one(&self, plugin_id: &str) -> Result<(Updated, Option<Configure>), String> {
         let record = Record::load();
-        let installed =
-            record.plugins.get(plugin_id).ok_or_else(|| format!("{plugin_id} was not installed from a repository"))?;
+        let installed = record.plugins.get(plugin_id).ok_or_else(|| not_installed(plugin_id))?;
         let source = Source::parse(&installed.source)?;
         self.step(format!("Checking {plugin_id} for updates"));
         let lookup = self.read(&source)?;
@@ -1244,11 +1252,7 @@ impl Runner {
 
     fn remove(&self, plugin_id: &str) -> Result<String, String> {
         let mut record = Record::load();
-        let installed = record
-            .plugins
-            .get(plugin_id)
-            .cloned()
-            .ok_or_else(|| format!("{plugin_id} was not installed from a repository"))?;
+        let installed = record.plugins.get(plugin_id).cloned().ok_or_else(|| not_installed(plugin_id))?;
         let program = self.find(installed.tool)?;
         let mut notes = Vec::new();
         let manifest = manifest_path(plugin_id);
@@ -1488,7 +1492,7 @@ impl Tileception {
         let record = Record::load();
         let ids: Vec<String> = match plugin_id {
             Some(plugin_id) if record.plugins.contains_key(plugin_id) => vec![plugin_id.to_string()],
-            Some(plugin_id) => return Err(format!("{plugin_id} was not installed from a repository")),
+            Some(plugin_id) => return Err(not_installed(plugin_id)),
             None if record.plugins.is_empty() => return Err("No plugins installed from GitHub".into()),
             None => record.plugins.keys().cloned().collect(),
         };
@@ -1499,7 +1503,7 @@ impl Tileception {
 
     pub(crate) fn plugin_remove(&mut self, plugin_id: &str) -> Result<String, String> {
         if !Record::load().plugins.contains_key(plugin_id) {
-            return Err(format!("{plugin_id} was not installed from a repository"));
+            return Err(not_installed(plugin_id));
         }
         let busy = format!("Removing {plugin_id}");
         self.start_job(busy.clone(), Job::Remove(plugin_id.to_string()))?;
@@ -1515,7 +1519,7 @@ impl Tileception {
             return Ok(format!("Opened {plugin_id}'s page in Settings\n"));
         }
         if !Record::load().plugins.contains_key(plugin_id) {
-            return Err(format!("{plugin_id} was not installed from a repository"));
+            return Err(not_installed(plugin_id));
         }
         self.start_job(String::new(), Job::Configure(plugin_id.to_string()))?;
         Ok(format!("Configuring {plugin_id}\n"))
@@ -1539,8 +1543,7 @@ impl Tileception {
     /// Runs a plugin's `configure` in a terminal, then reloads plugins.
     fn configure_in_terminal(&mut self, plugin_id: &str) -> Result<String, String> {
         let record = Record::load();
-        let installed =
-            record.plugins.get(plugin_id).ok_or_else(|| format!("{plugin_id} was not installed from a repository"))?;
+        let installed = record.plugins.get(plugin_id).ok_or_else(|| not_installed(plugin_id))?;
         let tileception =
             std::env::current_exe().map_or_else(|_| "tileception".into(), |path| path.display().to_string());
         let line = format!(

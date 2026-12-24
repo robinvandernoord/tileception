@@ -5,7 +5,8 @@
 //!
 //! Captures are queued and taken on the next frame. Shared memory buffers and
 //! PNG files are filled by rendering the scene into an off-screen texture and
-//! reading it back; GPU buffers (dmabufs, which screen sharing uses) are
+//! reading it back; a stream of them keeps its texture ([`Readback`]) and draws
+//! only what changed into it. GPU buffers (dmabufs, which screen sharing uses) are
 //! rendered into directly.
 
 use std::{
@@ -152,18 +153,25 @@ impl ClientBuffer {
     }
 
     /// Fills the buffer with the scene, or with the part of it in `region`
-    /// for shared memory; `texture` keeps the scene rendered for the next
-    /// shared memory copy of the same frame.
+    /// for shared memory. A stream's shared memory copies are read from
+    /// `kept`, its own; without one, `texture` keeps the scene rendered for
+    /// the next shared memory copy of the same frame.
     fn fill<E: RenderElement<GlesRenderer>>(
         &mut self,
         renderer: &mut GlesRenderer,
         texture: &mut Option<Result<GlesTexture, String>>,
+        kept: Option<&mut Readback>,
         scene: &Scene<E>,
         region: Rectangle<i32, Buffer>,
     ) -> Result<(), String> {
         match self {
-            Self::Shm(buffer) => pixels(renderer, texture, scene, region)
-                .and_then(|rgba| copy_into_shm(buffer, region.size.w, region.size.h, &rgba)),
+            Self::Shm(buffer) => {
+                let (width, height) = (region.size.w, region.size.h);
+                match kept {
+                    Some(kept) => copy_into_shm(buffer, width, height, kept.read(renderer, scene, region)?),
+                    None => copy_into_shm(buffer, width, height, &pixels(renderer, texture, scene, region)?),
+                }
+            }
             Self::Dmabuf(dmabuf) => render_scene(renderer, dmabuf, scene),
         }
     }
@@ -227,7 +235,16 @@ pub struct FrameData {
 
 // The protocol measures damage from the previous copy on this manager.
 #[derive(Clone, Default)]
-pub struct ManagerDamage(Arc<Mutex<VecDeque<DamageStream>>>);
+pub struct ManagerDamage(Arc<Mutex<History>>);
+
+#[derive(Default)]
+struct History {
+    streams: VecDeque<DamageStream>,
+    /// Each screen's scene as last read back, with and without the pointer.
+    /// Only for streams: a single screenshot would keep a whole screen's
+    /// memory for nothing.
+    kept: Vec<(smithay::output::WeakOutput, bool, Readback)>,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct DamageKey {
@@ -241,14 +258,65 @@ struct DamageStream {
     scene: OutputDamageTracker,
     pointer: Option<OutputDamageTracker>,
     clear: [f32; 4],
+    /// Copied more than once.
+    again: bool,
+}
+
+/// The scene a stream's shared memory copies are read from, kept between
+/// copies so that each draws only what changed since the one before.
+#[derive(Default)]
+pub(crate) struct Readback {
+    drawn: Option<(GlesTexture, Redraw)>,
+    rows: Vec<u8>,
+}
+
+impl Readback {
+    /// Brings its picture up to date with `scene` and reads a region of it.
+    fn read<E: RenderElement<GlesRenderer>>(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        scene: &Scene<E>,
+        region: Rectangle<i32, Buffer>,
+    ) -> Result<&[u8], String> {
+        let (texture, redraw) = match self.drawn.take().filter(|(_, redraw)| redraw.size() == scene.size) {
+            Some(drawn) => self.drawn.insert(drawn),
+            None => {
+                let texture =
+                    renderer.create_buffer(Fourcc::Abgr8888, scene.size.into()).map_err(|error| error.to_string())?;
+                self.drawn.insert((texture, Redraw::new(scene.size)))
+            }
+        };
+        redraw.draw(renderer, texture, &scene.elements, scene.clear)?;
+        read_region_into(renderer, texture, region, &mut self.rows)?;
+        Ok(&self.rows)
+    }
 }
 
 impl ManagerDamage {
+    /// Takes out what this stream's copies are read from; nothing for its
+    /// first copy, which may be the only one.
+    fn take_kept(&self, key: &DamageKey) -> Option<Readback> {
+        let mut history = self.0.lock().expect("screencopy damage history");
+        if !history.streams.iter().any(|stream| stream.key == *key && stream.again) {
+            return None;
+        }
+        let of_key = |(output, cursor, _): &(_, bool, _)| *output == key.output && *cursor == key.cursor;
+        let place = history.kept.iter().position(of_key);
+        Some(place.map(|index| history.kept.swap_remove(index).2).unwrap_or_default())
+    }
+
+    /// Puts it back for the next copy.
+    fn keep(&self, key: &DamageKey, readback: Readback) {
+        let mut history = self.0.lock().expect("screencopy damage history");
+        history.kept.retain(|(output, ..)| output.upgrade().is_some());
+        history.kept.push((key.output.clone(), key.cursor, readback));
+    }
+
     /// Whether this screen was copied for the program before: a stream
     /// rather than a single copy. Any region counts, so a stream whose
     /// size changed (a new resolution) is still one.
     fn streaming(&self, key: &DamageKey) -> bool {
-        self.0.lock().expect("screencopy damage history").iter().any(|stream| stream.key.output == key.output)
+        self.0.lock().expect("screencopy damage history").streams.iter().any(|stream| stream.key.output == key.output)
     }
 
     fn changes(
@@ -257,17 +325,20 @@ impl ManagerDamage {
         scene: &Scene<&OutputElement>,
         pointer: &[OutputElement],
     ) -> Vec<Rectangle<i32, Buffer>> {
-        let mut streams = self.0.lock().expect("screencopy damage history");
+        let mut history = self.0.lock().expect("screencopy damage history");
+        let streams = &mut history.streams;
         let tracker = || OutputDamageTracker::new((key.region.size.w, key.region.size.h), 1.0, Transform::Normal);
         let mut stream = streams
             .iter()
             .position(|stream| stream.key == *key)
             .and_then(|index| streams.remove(index))
+            .map(|stream| DamageStream { again: true, ..stream })
             .unwrap_or_else(|| DamageStream {
                 key: key.clone(),
                 scene: tracker(),
                 pointer: key.cursor.then(tracker),
                 clear: scene.clear,
+                again: false,
             });
         let age = usize::from(stream.clear == scene.clear);
         let mut damage = capture_damage(&mut stream.scene, age, key.region, scene.elements.iter().copied());
@@ -286,7 +357,7 @@ impl ManagerDamage {
     }
 
     fn forget(&self, key: &DamageKey) {
-        self.0.lock().expect("screencopy damage history").retain(|stream| stream.key != *key);
+        self.0.lock().expect("screencopy damage history").streams.retain(|stream| stream.key != *key);
     }
 }
 
@@ -544,11 +615,17 @@ impl Tileception {
                     }
                 }
                 CaptureTarget::Copy(mut copy) => {
+                    let stream = tracking.as_ref().filter(|_| matches!(copy.buffer, ClientBuffer::Shm(_)));
+                    let mut kept = stream.and_then(|(history, key)| history.take_kept(key));
                     let copied = if let Some(shown) = pointer_scene.as_ref().filter(|_| copy.cursor) {
-                        copy.buffer.fill(renderer, &mut pointer_texture, shown, region)
+                        copy.buffer.fill(renderer, &mut pointer_texture, kept.as_mut(), shown, region)
                     } else {
-                        copy.buffer.fill(renderer, &mut texture, &scene, region)
+                        copy.buffer.fill(renderer, &mut texture, kept.as_mut(), &scene, region)
                     };
+                    // One that failed starts afresh.
+                    if let (Some((history, key)), Some(kept), Ok(())) = (stream, kept, &copied) {
+                        history.keep(key, kept);
+                    }
                     finish_frame(&copy.frame, changed, copied, tracking, (region.size.w, region.size.h));
                 }
                 CaptureTarget::ColourPick => match pixels(renderer, &mut texture, &scene, region) {
@@ -635,11 +712,13 @@ fn finish_frame(
 /// Fills a program's buffer with `elements` (a window, for a window being
 /// shared), drawn from the top left, and says what changed since the last
 /// copy that `tracker` measured. Nothing happens, and nothing is returned,
-/// when nothing changed.
+/// when nothing changed. `kept` is what the window's copies to shared memory
+/// are read from.
 pub(crate) fn copy_elements(
     renderer: &mut GlesRenderer,
     buffer: &mut ClientBuffer,
     tracker: &mut OutputDamageTracker,
+    kept: &mut Readback,
     elements: Vec<OutputElement>,
     size: (i32, i32),
 ) -> Result<Option<Vec<Rectangle<i32, Buffer>>>, String> {
@@ -649,7 +728,7 @@ pub(crate) fn copy_elements(
         return Ok(None);
     }
     let scene = Scene { elements, size, clear: [0.0, 0.0, 0.0, 0.0] };
-    buffer.fill(renderer, &mut None, &scene, full)?;
+    buffer.fill(renderer, &mut None, Some(kept), &scene, full)?;
     Ok(Some(damage))
 }
 
@@ -659,13 +738,73 @@ pub fn read_region(
     texture: &GlesTexture,
     region: Rectangle<i32, Buffer>,
 ) -> Result<Vec<u8>, String> {
+    let mut rows = Vec::new();
+    read_region_into(renderer, texture, region, &mut rows)?;
+    Ok(rows)
+}
+
+/// [`read_region`] into `rows`, replacing what it held. Its memory is used
+/// again, unless it is far more than the region needs.
+pub fn read_region_into(
+    renderer: &mut GlesRenderer,
+    texture: &GlesTexture,
+    region: Rectangle<i32, Buffer>,
+    rows: &mut Vec<u8>,
+) -> Result<(), String> {
+    make_room(rows, region.size.w as usize * 4 * region.size.h as usize);
     let mapping = renderer.copy_texture(texture, region, Fourcc::Abgr8888).map_err(|err| err.to_string())?;
     // Smithay draws into a texture with its top row first, so the rows come
     // back top-down as they are. (Its mapping reports every texture as
     // flipped, which describes GL's convention rather than these rows.)
     let data = renderer.map_texture(&mapping).map_err(|err| err.to_string())?;
     let length = region.size.w as usize * 4 * region.size.h as usize;
-    data.get(..length).map(<[u8]>::to_vec).ok_or_else(|| "short read".into())
+    rows.extend_from_slice(data.get(..length).ok_or("short read")?);
+    Ok(())
+}
+
+/// Empties `rows` for `length` bytes. Memory from when the whole of a large
+/// picture changed (32 MiB at 4K) is not kept for a blinking caret.
+fn make_room(rows: &mut Vec<u8>, length: usize) {
+    const SMALL: usize = 1 << 20;
+    rows.clear();
+    if rows.capacity() > length.saturating_mul(4).max(SMALL) {
+        *rows = Vec::new();
+    }
+}
+
+/// Reading a region has a cost of its own, about that of this many pixels:
+/// two are read as one when their box adds no more than this.
+const READ_COST: i64 = 32 * 1024;
+/// The most regions read back for one picture.
+const MOST_READS: usize = 8;
+/// With more damage than this, it is not worth looking for what lies close.
+const MOST_DAMAGE: usize = 64;
+
+/// The few regions to read back that cover all of `damage`. Each damaged
+/// rectangle lies within one of them.
+pub fn regions_to_read(damage: &[Rectangle<i32, Buffer>]) -> Vec<Rectangle<i32, Buffer>> {
+    let pixels = |rect: &Rectangle<i32, Buffer>| i64::from(rect.size.w) * i64::from(rect.size.h);
+    let mut regions: Vec<_> = damage.iter().copied().filter(|rect| !rect.is_empty()).collect();
+    if regions.len() > MOST_DAMAGE {
+        return bounding(&regions).into_iter().collect();
+    }
+    loop {
+        let pairs = (0..regions.len()).flat_map(|one| (0..one).map(move |other| (one, other)));
+        let closest = pairs
+            .map(|(one, other)| {
+                let (first, second) = (&regions[one], &regions[other]);
+                (pixels(&first.merge(*second)) - pixels(first) - pixels(second), one, other)
+            })
+            .min();
+        match closest {
+            Some((extra, one, other)) if extra <= READ_COST || regions.len() > MOST_READS => {
+                // `one` comes after `other`, which keeps its place.
+                let merged = regions.swap_remove(one).merge(regions[other]);
+                regions[other] = merged;
+            }
+            _ => return regions,
+        }
+    }
 }
 
 /// A picture drawn again and again into the same buffer: each frame draws
@@ -1039,6 +1178,76 @@ impl Tileception {
 #[cfg(test)]
 mod damage_tests {
     use super::*;
+
+    #[test]
+    fn memory_is_used_again_unless_far_too_large() {
+        let mut rows = vec![1; 32 << 20];
+        make_room(&mut rows, 16 << 20);
+        assert!(rows.is_empty() && rows.capacity() >= 32 << 20);
+        make_room(&mut rows, 100);
+        assert_eq!(rows.capacity(), 0);
+        rows = vec![1; 1000];
+        make_room(&mut rows, 100);
+        assert!(rows.is_empty() && rows.capacity() >= 1000);
+    }
+
+    #[test]
+    fn only_a_stream_keeps_what_it_reads_from() {
+        let mode = smithay::output::PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: smithay::output::Subpixel::Unknown,
+            make: String::new(),
+            model: String::new(),
+        };
+        let output = smithay::output::Output::new("test".into(), mode);
+        let key = |cursor, region| DamageKey { output: output.downgrade(), cursor, region };
+        let scene = Scene { elements: Vec::new(), size: (100, 100), clear: [0.0; 4] };
+        let history = ManagerDamage::default();
+        let whole = key(false, rect(0, 0, 100, 100));
+        assert!(!history.changes(&whole, &scene, &[]).is_empty());
+        assert!(history.take_kept(&whole).is_none(), "a single screenshot");
+        history.changes(&whole, &scene, &[]);
+        let mut kept = history.take_kept(&whole).expect("a stream");
+        kept.rows = vec![1];
+        history.keep(&whole, kept);
+        // Another part of the same screen is read from the same picture, one
+        // with the pointer from its own.
+        for (cursor, rows) in [(false, vec![1]), (true, Vec::new())] {
+            let part = key(cursor, rect(10, 10, 20, 20));
+            history.changes(&part, &scene, &[]);
+            assert!(history.take_kept(&part).is_none());
+            history.changes(&part, &scene, &[]);
+            let kept = history.take_kept(&part).expect("a stream");
+            assert_eq!(kept.rows, rows);
+            history.keep(&part, kept);
+        }
+        // A failed copy starts over.
+        history.forget(&whole);
+        assert!(history.take_kept(&whole).is_none());
+    }
+
+    #[test]
+    fn close_damage_is_read_together() {
+        // A caret and the letter beside it, and a clock far away.
+        let damage = [rect(100, 100, 2, 20), rect(110, 100, 10, 20), rect(3700, 2000, 120, 30)];
+        let mut regions = regions_to_read(&damage);
+        regions.sort_by_key(|region| region.loc.x);
+        assert_eq!(regions, [rect(100, 100, 20, 20), rect(3700, 2000, 120, 30)]);
+        assert!(regions_to_read(&[]).is_empty());
+        assert!(regions_to_read(&[rect(5, 5, 0, 10)]).is_empty());
+    }
+
+    #[test]
+    fn scattered_damage_is_read_in_a_few_regions_that_cover_it() {
+        for count in [MOST_READS as i32 + 5, MOST_DAMAGE as i32 + 5] {
+            let damage: Vec<_> = (0..count).map(|index| rect(index * 977 % 3800, index * 631 % 2100, 30, 20)).collect();
+            let regions = regions_to_read(&damage);
+            assert!(regions.len() <= MOST_READS, "{}", regions.len());
+            for damaged in &damage {
+                assert!(regions.iter().any(|region| region.contains_rect(*damaged)), "{damaged:?}");
+            }
+        }
+    }
 
     fn rect(left: i32, top: i32, width: i32, height: i32) -> Rectangle<i32, Buffer> {
         Rectangle::new((left, top).into(), (width, height).into())

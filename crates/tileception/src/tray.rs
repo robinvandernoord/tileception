@@ -153,6 +153,7 @@ impl Tileception {
                         }
                     }
                 }
+                state.schedule_render();
             }
         });
         let source = match source {

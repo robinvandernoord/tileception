@@ -148,7 +148,8 @@ impl Tileception {
             };
             let width = rect.w - draw::field_extra(field, screen.kind) - 24.;
             // A secret stays masked until it is revealed.
-            input.hidden = matches!(field.form, Form::Secret) && !screen.reveal;
+            input.secret = matches!(field.form, Form::Secret);
+            input.hidden = input.secret && !screen.reveal;
             input.click_masked(
                 &mut text,
                 "*",
@@ -246,15 +247,12 @@ impl Tileception {
 
     pub(super) fn section_is_page(&self) -> bool {
         self.settings.section.as_ref().is_some_and(|screen| {
-            matches!((self.settings.page, screen.kind), (Some(8), Kind::Displays) | (Some(9), Kind::Sharing))
+            matches!((self.settings.page, screen.kind), (Some(7), Kind::Displays) | (Some(8), Kind::Sharing))
         })
     }
 
     pub(super) fn open_settings_page_section(&mut self) {
         self.settings_plugin_arrive();
-        if self.settings.page == Some(5) {
-            self.settings_home_arrive();
-        }
         if self.settings.page == Some(apps_page()) {
             self.settings_load_apps();
         }
@@ -265,8 +263,8 @@ impl Tileception {
             return;
         }
         let key = match self.settings.page {
-            Some(8) => "outputs",
-            Some(9) => "handoff",
+            Some(7) => "outputs",
+            Some(8) => "handoff",
             _ => return,
         };
         if let Some(index) = FIELDS.iter().position(|field| field.key == key) {
@@ -562,11 +560,11 @@ impl Tileception {
                         Kind::Startup => tileception_apps::command_line(app, &terminal),
                         Kind::Shortcuts => format!("spawn {}", tileception_apps::command_line(app, &terminal)),
                         Kind::Rules => {
-                            app.wm_class.clone().unwrap_or_else(|| app.id.trim_end_matches(".desktop").into())
+                            app.wm_class.clone().unwrap_or_else(|| app.desktop_id.trim_end_matches(".desktop").into())
                         }
-                        _ => app.id.clone(),
+                        _ => app.desktop_id.clone(),
                     };
-                    icons.insert(value.clone(), app.id.clone());
+                    icons.insert(value.clone(), app.desktop_id.clone());
                     options.push((app.name.clone(), value));
                 }
                 screen.menu = Some(Menu {
