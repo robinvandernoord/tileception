@@ -274,7 +274,7 @@ fn encode(text: &str) -> String {
 }
 
 impl Tileception {
-    /// The caret of the feedback form blinks.
+    /// Returns when the feedback form's caret next blinks.
     pub(crate) fn feedback_due(&self, now: Instant) -> crate::redraw::Due {
         self.feedback.as_ref().map_or(crate::redraw::Due::Never, |feedback| crate::redraw::caret(feedback.edited, now))
     }

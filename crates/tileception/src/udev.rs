@@ -89,18 +89,19 @@ pub struct Udev {
     pub renderer: GlesRenderer,
     gpus: Vec<Gpu>,
     render_pending: bool,
-    /// The timer that draws again without being asked: a grace frame after
-    /// a change, or something due ([`Tileception::next_due`]). A still
-    /// screen with nothing due has none: it is drawn when something asks.
+    /// Timer for unrequested redraws: a grace frame after a change, or a
+    /// scheduled update ([`Tileception::next_due`]). Unset when the screen is
+    /// idle and nothing is due; redraws then wait for a request.
     poll: Option<RegistrationToken>,
-    /// Whether the screen has been still, for the grace frames.
+    /// Tracks whether the screen has been idle, for scheduling grace frames.
     pacing: crate::redraw::Pacing,
     /// Something asked for the frame being made, rather than the poll.
     asked: bool,
-    /// The poll that fired was for something due ([`Tileception::next_due`]).
+    /// Whether the poll timer fired for a scheduled update
+    /// ([`Tileception::next_due`]).
     due: bool,
-    /// What was due after the last frame: a frame made once it is reached
-    /// (after a flip, say) is one for it too.
+    /// Deadline due after the last frame; a frame rendered once that deadline
+    /// is reached (for example, after a page flip) also counts as due.
     next: crate::redraw::Due,
 }
 
@@ -167,10 +168,10 @@ struct Lit<S = Surface> {
     /// each was made at, waiting for the queued frame's flip: what was
     /// committed for them showed if a refresh came before it.
     flipping: Vec<(OutputPresentationFeedback, u32)>,
-    /// The timer that sends frame callbacks at the next refresh, after a
-    /// frame that changed nothing.
+    /// Timer that sends frame callbacks at the next refresh after an unchanged
+    /// frame.
     callbacks: Option<RegistrationToken>,
-    /// When a frame that could not be drawn or queued is tried again.
+    /// Retry schedule after a frame fails to render or queue.
     retry: crate::redraw::Retry,
 }
 
@@ -215,9 +216,9 @@ fn unchanged_wait(output: &Output) -> Duration {
     period + Duration::from_millis(1)
 }
 
-/// How long until the screen's next refresh, given its `latest` vblank (its
-/// time on the monotonic clock), the time `now` on that clock and the
-/// screen's refresh `period`; a whole period when the kernel cannot say.
+/// Returns the time until the next refresh given the `latest` monotonic vblank,
+/// the monotonic time `now`, and the refresh `period`, or a full `period` if
+/// the kernel provides no vblank.
 fn until_refresh(latest: Option<(u32, Duration)>, now: Duration, period: Duration) -> Duration {
     let period_ns = period.as_nanos().max(1);
     let left = match latest {
@@ -253,9 +254,9 @@ fn refreshed_since(latest: Option<(u32, Duration)>, after: u32) -> Option<(u32, 
 }
 
 impl<S: Scanout> Lit<S> {
-    /// Counts a frame that could not be drawn or queued, for a retry. Only
-    /// the first failure in a row is a warning, so a screen that keeps
-    /// failing does not fill the log.
+    /// Records a render or queue failure and schedules a retry. Logs only the
+    /// first consecutive failure as a warning so repeated failures do not flood
+    /// the log.
     ///
     /// Smithay updates its scene and buffer state even if the frame never
     /// reaches the display. Without a buffer age reset, an unchanged scene
@@ -1003,7 +1004,7 @@ impl Tileception {
                     lit.drop_unchanged();
                 }
                 lit.mirror = None;
-                // A new mode may draw where the old one failed.
+                // The new mode may succeed where the old one failed.
                 lit.retry = Default::default();
             }
             lit.enabled = true;
@@ -1210,8 +1211,8 @@ impl Tileception {
             return;
         }
         let now = self.now();
-        // What comes due from here on is drawn next: also a change that
-        // comes while this frame is being made.
+        // Updates due from this point on, including changes arriving while this
+        // frame renders, are drawn on the next frame.
         let drawn_at = Instant::now();
         // The duck moves on before drawing, so a frame drawn for its next
         // step shows that step.
@@ -1236,8 +1237,8 @@ impl Tileception {
                     if !lit.enabled
                         || lit.frame_pending
                         || lit.render_timer.is_some()
-                        // A screen that failed is tried again when its
-                        // retry is due, not whenever another screen draws.
+                        // A failed screen is retried when its retry is due, not
+                        // whenever another screen draws.
                         || lit.retry.waiting(drawn_at)
                         || self.mirror_source(&lit.output).is_some() != mirrors
                     {
@@ -1367,9 +1368,9 @@ impl Tileception {
                             }
                         }
                         if unchanged {
-                            // Programs that committed without changing
-                            // anything draw again at the screen's pace
-                            // rather than at once, over and over.
+                            // Programs that committed without changes redraw at
+                            // the screen's refresh rate instead of immediately
+                            // in a loop.
                             if lit.callbacks.is_none() {
                                 let now = Duration::from(Clock::<Monotonic>::new().now());
                                 let period = match crate::frame_timing::refresh_of(&lit.output) {
@@ -1402,14 +1403,14 @@ impl Tileception {
         }
         udev.gpus = gpus;
         let asked = std::mem::take(&mut udev.asked);
-        // The duck's own steps come when duck_due says, not from looking
-        // every frame: like anything due, they start no grace frames.
+        // The duck's steps are scheduled by `duck_due` rather than polled every
+        // frame; like other due updates, they do not start grace frames.
         let due = std::mem::take(&mut udev.due) | self.take_duck_changed() | udev.next.reached(Instant::now());
         if queued && !asked && !due && udev.pacing.still() {
             tracing::warn!(
                 screens = changed.join(", "),
-                "a still screen changed while nothing asked to draw it: what changed must ask for a frame \
-                 (schedule_render) or say when it is due (next_due)"
+                "a still screen changed without a requested or due redraw: call schedule_render when it changes, \
+                 or report when it is due in next_due"
             );
         }
         udev.pacing.passed(queued, asked, due);
@@ -1423,12 +1424,13 @@ impl Tileception {
         }
         self.sleep_frame_queued(queued || !all_locked_shown);
         self.after_frame();
-        // After the housekeeping, which may have started something.
+        // Arm polling after post-frame housekeeping, which may have started an
+        // update.
         self.arm_poll(drawn_at);
     }
 
-    /// Sends a screen's frame callbacks at its refresh, after a frame that
-    /// changed nothing.
+    /// Sends a screen's frame callbacks at its refresh after an unchanged
+    /// frame.
     fn send_paced_callbacks(&mut self, node: DrmNode, crtc: crtc::Handle) {
         let Some(udev) = self.udev.as_mut() else { return };
         let showing = udev.session.is_active() && !self.idle.off;
@@ -1442,15 +1444,14 @@ impl Tileception {
         let _ = self.display_handle.flush_clients();
     }
 
-    /// Looks at the screens again without being asked: for a grace frame
-    /// after a change, and when something drawn is due to change after the
-    /// frame drawn at `drawn_at`. Screens waiting for a flip draw after it
-    /// anyway.
+    /// Schedules an unrequested render pass for a grace frame after a change,
+    /// or when drawn content is due to update after `drawn_at`. Screens waiting
+    /// for a page flip redraw after the flip anyway.
     fn arm_poll(&mut self, drawn_at: Instant) {
         let due = self.next_due(drawn_at);
         let now = Instant::now();
         let Some(udev) = self.udev.as_mut() else { return };
-        // A screen that failed is tried again however still it is.
+        // Retry a failed screen even when the display is idle.
         let due = udev
             .gpus
             .iter()
@@ -1480,11 +1481,10 @@ impl Tileception {
             .ok();
     }
 
-    /// Draws a mirroring screen: its source's last frame, scaled to fit.
-    /// Nothing waits on it: programs are paced by the source's frames, so
-    /// it reports no presentation and sends no frame callbacks. Returns
-    /// whether a frame was queued; one that could not be drawn or queued
-    /// is counted for a retry, as `now`.
+    /// Draws a mirroring screen with its source's last frame, scaled to fit.
+    /// Programs are paced by the source's frames, so it reports no presentation
+    /// feedback and sends no frame callbacks. Returns whether a frame was
+    /// queued; on a render or queue failure, records a retry at `now`.
     fn render_mirror(
         &mut self,
         lit: &mut Lit,
@@ -1655,7 +1655,7 @@ mod tests {
         /// Simulates `render_frame` and returns the output damage.
         fn render(&mut self, scene: &[SolidColorRenderElement]) -> Damage {
             let screen = &mut self.drm_output;
-            // Smithay keeps a frame that was not queued until the next pass.
+            // Smithay keeps an unqueued frame until the next pass.
             screen.next = None;
             let slot = screen.swapchain.acquire().unwrap().expect("a free buffer");
             let (damage, _) = screen.tracker.damage_output(slot.age().into(), scene).expect("an output mode");
@@ -1791,11 +1791,11 @@ mod tests {
         let period = millis(16);
         // 5 ms after a vblank, the next comes 11 ms later.
         assert_eq!(until_refresh(Some((7, millis(100))), millis(105), period), millis(11));
-        // Several refreshes later, still on the same beat.
+        // Several refreshes later, still aligned to the vblank schedule.
         assert_eq!(until_refresh(Some((7, millis(100))), millis(140), period), millis(8));
-        // Right on a vblank: the next one.
+        // On a vblank: wait for the next refresh.
         assert_eq!(until_refresh(Some((7, millis(100))), millis(100), period), period);
-        // The kernel could not say: a whole refresh.
+        // No vblank from the kernel: wait a full refresh.
         assert_eq!(until_refresh(None, millis(100), period), period);
     }
 }

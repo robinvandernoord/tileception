@@ -471,8 +471,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.init_icons();
     state.init_plugins();
     state.init_installer();
-    // A nested or headless instance shares the config with the desktop it
-    // runs in, which moves it: there, only on request.
+    // A nested or headless instance shares the config with the host desktop,
+    // which handles the migration; only migrate there on request.
     if state.session_services || std::env::var_os(smart_home::VARIABLE).is_some() {
         state.start_smart_home_move();
     }

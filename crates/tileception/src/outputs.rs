@@ -1612,8 +1612,7 @@ impl Tileception {
         true
     }
 
-    /// Ends the strip peeks that ran out on the screens not in use, which
-    /// would otherwise stay due.
+    /// Ends expired strip peeks on inactive screens so they do not stay due.
     pub(crate) fn retire_parked_peeks(&mut self) {
         let now = std::time::Instant::now();
         for desktop in self.outputs.parked.values_mut() {

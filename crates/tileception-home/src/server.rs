@@ -1,4 +1,4 @@
-//! A minimal MCP server over stdio, as Tileception's plugin protocol needs:
+//! Minimal MCP server over stdio for Tileception's plugin protocol:
 //! newline-delimited JSON-RPC, tools and subscribable resources.
 
 use std::{
@@ -10,13 +10,13 @@ use std::{
 
 use serde_json::{Value, json};
 
-/// What a plugin implements; [`serve`] does the MCP around it.
+/// Trait implemented by plugins; [`serve`] handles the MCP protocol.
 pub trait Plugin {
     /// The `tools/list` entries.
     fn tools(&self) -> Value;
-    /// Runs a tool: its structured result, or an error to show.
+    /// Runs a tool and returns its structured result, or an error message.
     fn call(&mut self, name: &str, arguments: &Value) -> Result<Value, String>;
-    /// The resources it offers, as (uri, name).
+    /// Returns the resources this plugin provides, as (uri, name) pairs.
     fn resources(&self) -> Vec<(&'static str, &'static str)> {
         Vec::new()
     }
@@ -24,12 +24,13 @@ pub trait Plugin {
     fn read(&mut self, uri: &str) -> Result<Value, String> {
         Err(format!("no resource {uri}"))
     }
-    /// Called once before serving, with the means to say a resource changed.
+    /// Called once before serving with a [`Notifier`] for reporting resource
+    /// changes.
     fn start(&mut self, _notifier: Notifier) {}
 }
 
-/// Tells Tileception that resources changed, when it subscribed to them.
-/// Changes close together are sent once.
+/// Notifies Tileception when subscribed resources change, coalescing rapid
+/// updates.
 #[derive(Clone)]
 pub struct Notifier {
     sender: mpsc::Sender<String>,
@@ -45,7 +46,7 @@ impl Notifier {
     }
 }
 
-/// What the request loop and the notifier share.
+/// State shared between the request loop and the notifier thread.
 struct Shared {
     output: Mutex<Box<dyn Write + Send>>,
     subscribed: Mutex<HashSet<String>>,
@@ -58,11 +59,12 @@ impl Shared {
     }
 }
 
-/// How long the notifier gathers changes before saying so.
+/// How long the notifier waits to coalesce changes before sending
+/// notifications.
 const SETTLE: Duration = Duration::from_millis(40);
 
-/// A minimal MCP server over stdio: newline-delimited JSON-RPC, tools and
-/// subscribable resources.
+/// Runs a minimal MCP server over stdio using newline-delimited JSON-RPC, tools
+/// and subscribable resources.
 pub fn serve(plugin: &mut dyn Plugin) -> Result<(), String> {
     let shared =
         Arc::new(Shared { output: Mutex::new(Box::new(std::io::stdout())), subscribed: Mutex::new(HashSet::new()) });
@@ -98,7 +100,8 @@ pub fn serve(plugin: &mut dyn Plugin) -> Result<(), String> {
     Ok(())
 }
 
-/// The answer to one message; none for notifications.
+/// Handles one JSON-RPC message and returns a response, or `None` for
+/// notifications.
 fn respond(plugin: &mut dyn Plugin, line: &str, subscribed: &Mutex<HashSet<String>>) -> Option<Value> {
     let request: Value = match serde_json::from_str(line) {
         Ok(request) => request,
@@ -166,7 +169,7 @@ fn respond(plugin: &mut dyn Plugin, line: &str, subscribed: &Mutex<HashSet<Strin
     Some(json!({ "jsonrpc": "2.0", "id": request_id, "result": result }))
 }
 
-/// A tool's `tools/list` entry taking string arguments.
+/// Builds a `tools/list` entry for a tool that takes string arguments.
 pub fn tool(name: &str, description: &str, arguments: &[&str]) -> Value {
     let properties: serde_json::Map<String, Value> =
         arguments.iter().map(|argument| ((*argument).to_string(), json!({ "type": "string" }))).collect();

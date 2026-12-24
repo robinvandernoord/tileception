@@ -11,17 +11,17 @@ pub const HELP: &str = "\
 Usage: tileception config [--file <path>] <command>
 
 Reads or changes one setting in config.toml, keeping comments and the rest of
-the file. A missing file is written with the defaults first. A change that
-would make the config invalid is refused.
+the file. If the file is missing, it is created with the defaults first.
+Changes that would make the config invalid are refused.
 
 Commands:
-  get <section.key>           print the value in effect: yours, else the default
+  get <section.key>           print the active value, or the default if unset
   set <section.key> <value>   set a value, checked against the config schema;
-                              `set idle.lock_after 300` writes a number
-                              a plugin's are plugins.<id>.<key>, such as
+                              `set idle.lock_after 300` writes a number;
+                              plugin settings use plugins.<id>.<key>, such as
                               `set plugins.home.enabled false`
   add <section.key> <value>   add a string to a list, such as general.autostart,
-                              unless it is there already
+                              unless it is already there
   path                        print the config file's path
   passphrase                  print three random words to use as the
                               [handoff] passphrase (nothing is written)
@@ -169,13 +169,14 @@ fn insert_plugin(
         entry["args"] = toml_edit::value(args.iter().map(String::as_str).collect::<toml_edit::Array>());
     }
     if bar {
-        // An empty `[bar]` block is what shows a plugin's chips.
+        // An empty `[bar]` block shows a plugin's chips.
         entry["bar"] = Item::Table(toml_edit::Table::new());
     }
     Ok(())
 }
 
-/// The plugin's table, made after everything else when the file has none.
+/// Returns the plugin's table, appending a new one at the end of the file if
+/// missing.
 pub(crate) fn plugin_table<'a>(doc: &'a mut DocumentMut, plugin_id: &str) -> Result<&'a mut toml_edit::Table, String> {
     let plugins = doc
         .entry("plugins")
@@ -188,8 +189,9 @@ pub(crate) fn plugin_table<'a>(doc: &'a mut DocumentMut, plugin_id: &str) -> Res
         .ok_or("[plugins] is not a table")?;
     if !plugins.contains_key(plugin_id) {
         let mut entry = toml_edit::Table::new();
-        // A table without a position is written straight after the last table
-        // read, which can be ahead of tables added before; pin it to the end.
+        // A table without a position is written right after the last parsed
+        // table, which can come ahead of previously added tables; pin it to the
+        // end.
         entry.set_position(Some(isize::MAX));
         plugins.insert(plugin_id, Item::Table(entry));
         // Comments after the last key, such as a commented-out setting of the
@@ -210,7 +212,8 @@ pub(crate) fn plugin_table<'a>(doc: &'a mut DocumentMut, plugin_id: &str) -> Res
         *item = Item::Table(inline.clone().into_table());
     }
     let entry = item.as_table_mut().ok_or_else(|| format!("[plugins.{plugin_id}] is not a table"))?;
-    // `[plugins.x.bar]` alone gives `[plugins.x]` no heading of its own.
+    // `[plugins.x.bar]` alone leaves `[plugins.x]` implicit, without its own
+    // heading.
     if entry.is_implicit() {
         entry.set_implicit(false);
     }
@@ -533,17 +536,18 @@ fn write(path: &Path, doc: &DocumentMut) -> Result<(), String> {
     replace(path, &text)
 }
 
-/// Puts `text` in place of the config at `path`, which keeps its permissions:
-/// it can hold passphrases and tokens. A new config is private.
+/// Replaces the config at `path` with `text`, preserving its permissions
+/// because it can hold passphrases and tokens. A new config is private.
 pub(crate) fn replace(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mode = std::fs::metadata(path).map_or(0o600, |metadata| metadata.permissions().mode() & 0o777);
-    // What a link points to can be read-only because something else manages
-    // it. The file that replaces the link is the user's own.
+    // A symlink's target can be read-only if something else manages it. The
+    // file replacing the symlink is the user's own.
     let mode = if path.is_symlink() { mode | 0o200 } else { mode };
     let tmp = path.with_extension("toml.new");
-    // One left by an interrupted write would keep its own permissions.
+    // A leftover temp file from an interrupted write would keep its old
+    // permissions.
     match std::fs::remove_file(&tmp) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             return Err(format!("{}: {error}", tmp.display()));
@@ -565,7 +569,7 @@ pub(crate) fn replace(path: &Path, text: &str) -> Result<(), String> {
         })
 }
 
-/// The plugin and setting in `plugins.<id>.<name>`.
+/// Parses the plugin ID and setting name from `plugins.<id>.<name>`.
 fn plugin_key(key: &str) -> Option<(&str, &str)> {
     let (plugin_id, name) = key.strip_prefix("plugins.")?.split_once('.')?;
     (!plugin_id.is_empty() && !name.is_empty() && !name.contains('.')).then_some((plugin_id, name))
@@ -602,9 +606,9 @@ pub(crate) fn show(value: &Value) -> String {
 fn get(doc: &DocumentMut, key: &str) -> Result<String, String> {
     if let Some((plugin_id, name)) = plugin_key(key) {
         let value = doc.get("plugins").and_then(|plugins| plugins.get(plugin_id)?.get(name)?.as_value());
-        return value.map(show).ok_or_else(|| format!("{key} is not set, so the plugin decides"));
+        return value.map(show).ok_or_else(|| format!("{key} is not set; the plugin decides the value"));
     }
-    // Only read, by install-session.sh: the smart home is a plugin now.
+    // Read only by install-session.sh: the smart home is now a plugin.
     if let Some(name) = key.strip_prefix("home.") {
         return lookup(doc, "home", name).map(show).ok_or_else(|| format!("{key} is not set"));
     }
@@ -1111,12 +1115,13 @@ mod tests {
         let chmod = |path: &Path, mode| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         };
-        // SAFETY: umask only sets a number of this process, and cannot fail.
+        // SAFETY: umask only changes this process's file creation mask and
+        // cannot fail.
         let umask = unsafe { libc::umask(0o022) };
         for (kept, radius) in [(0o600, "1"), (0o640, "2"), (0o664, "3"), (0o444, "4")] {
             std::fs::write(&path, "[theme]\nradius = 9\n").unwrap();
             chmod(&path, kept);
-            // Left by a write that was interrupted, readable by everyone.
+            // Leftover file from an interrupted write, readable by everyone.
             std::fs::write(&leftover, "[th").unwrap();
             chmod(&leftover, 0o666);
             set_value(&path, "theme.radius", radius).unwrap();
@@ -1128,7 +1133,7 @@ mod tests {
         // A new config is private.
         set_value(&path, "theme.radius", "5").unwrap();
         assert_eq!(mode(&path), 0o600);
-        // A file that replaces a link to a read-only one can be edited.
+        // A file replacing a symlink to a read-only file is writable.
         let managed = dir.join("managed.toml");
         std::fs::rename(&path, &managed).unwrap();
         chmod(&managed, 0o400);

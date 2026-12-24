@@ -1,7 +1,7 @@
-//! The plugin's page in Tileception's Settings: setting up the Tuya project
-//! step by step, the account, the devices found and which readings their
-//! history shows. Imports run on their own thread; the page's status line
-//! says how far they are, and Stop drops their result.
+//! The plugin's page in Tileception's Settings: step-by-step Tuya project
+//! setup, account settings, discovered devices and history reading choices.
+//! Imports run on a background thread; the status line shows progress, and Stop
+//! discards the result.
 
 use std::{
     net::IpAddr,
@@ -28,14 +28,14 @@ use crate::{
     store::{self, CloudAccess, DeviceFile, Readings},
 };
 
-/// The page's title, which `settings` actions open it by.
+/// Page title used by `settings` actions to open this page.
 pub const TITLE: &str = "Smart home";
 
-/// The steps of setting up a Tuya cloud project.
+/// Steps to set up a Tuya cloud project.
 const GUIDE: &[&str] = &[
     "Create a free account on the Tuya IoT Platform (a developer account, separate from your Smart Life login).",
-    "Open Cloud, Development and create a cloud project. Choose Smart Home as the industry and as the development \
-     method, and the data centre your Smart Life account uses (Central Europe for most of Europe).",
+    "Open Cloud, Development and create a cloud project. Choose Smart Home as the industry and development \
+     method, and select the data centre your Smart Life account uses (Central Europe for most of Europe).",
     "When asked for API services, keep IoT Core, Authorization Token Management and Smart Home Basic Service.",
     "Open Cloud, Cloud Services, IoT Core and start the free trial (approval can take a little while). Under \
      Authorized Projects, check that your project is listed.",
@@ -53,7 +53,7 @@ const TROUBLE: &[(&str, &str)] = &[
     ),
     (
         "Data centers inconsistency",
-        "Your app account lives in another data centre. Smart Life shows your country under Me, Settings, Account \
+        "Your app account is in another data centre. Smart Life shows your country under Me, Settings, Account \
          and Security. Add that data centre to the project and select it at the top right of the platform.",
     ),
     (
@@ -67,7 +67,7 @@ const TROUBLE: &[(&str, &str)] = &[
     ),
 ];
 const TROUBLE_TITLE: &str = "Something went wrong?";
-/// Words in errors that [`TROUBLE`] has a fix for.
+/// Error substrings with a fix in [`TROUBLE`].
 const KNOWN: [&str; 5] = ["28841107", "data center", "permission", "inconsisten", "no devices are linked"];
 
 const REGIONS: &[(&str, &str)] = &[
@@ -80,10 +80,10 @@ const REGIONS: &[(&str, &str)] = &[
     ("sg", "Singapore"),
 ];
 
-/// Before a device's id in the id of its readings choice.
+/// Prefix for a device's readings choice key.
 const READINGS: &str = "readings:";
 
-/// The Tuya project and what its secret is kept for.
+/// Tuya project credentials and which cloud features keep the secret.
 #[derive(Clone, Default)]
 struct Access {
     client_id: String,
@@ -104,8 +104,8 @@ impl Access {
         }
     }
 
-    /// What the page sent, over what it showed: an empty secret keeps the
-    /// one the page has.
+    /// Merges submitted `arguments` onto `self`, keeping `self.secret` when the
+    /// submitted secret is empty.
     fn sent(&self, arguments: &Value) -> Self {
         let text = |key: &str| arguments[key].as_str().map(str::trim);
         Access {
@@ -129,36 +129,36 @@ impl Access {
     }
 }
 
-/// The page's name for a data centre, which the device file may name
-/// otherwise; the first for one it does not know.
+/// Normalises a data centre name from the device file to its `REGIONS` key,
+/// falling back to the first entry if unrecognised.
 fn region(name: &str) -> &'static str {
     let host = cloud::host(name);
     REGIONS.iter().map(|(key, _)| *key).find(|key| host.is_some() && cloud::host(key) == host).unwrap_or(REGIONS[0].0)
 }
 
-/// An import, while it runs and after it failed.
+/// State of a running or failed import.
 #[derive(Default)]
 struct State {
-    /// Set to stop the running import.
+    /// Cancellation flag for the running import; set to `true` to stop it.
     running: Option<Arc<AtomicBool>>,
     progress: String,
     error: String,
-    /// What the import was started with, in memory only, so that a failed
-    /// one can be tried again without typing it all.
+    /// Credentials used to start the import (in memory only), so a failed
+    /// import can be retried without re-entering them.
     typed: Option<Access>,
 }
 
-/// What the plugin knows of the devices, for the page.
+/// Current device state provided by the plugin for rendering the page.
 #[derive(Default)]
 pub struct Shown<'a> {
     pub path: Option<&'a Path>,
-    /// The devices as the running connection sees them; `None` without one.
+    /// Devices from the active connection, or `None` if not connected.
     pub live: Option<Vec<Listed>>,
-    /// Why there is no connection, when not for a missing device file.
+    /// Reason there is no connection, other than a missing device file.
     pub problem: Option<&'a str>,
 }
 
-/// A device as the page lists it.
+/// Device entry shown on the page.
 pub struct Listed {
     pub name: String,
     pub place: String,
@@ -202,7 +202,7 @@ fn counted(count: usize) -> String {
 }
 
 impl Page {
-    /// The page as a block.
+    /// Builds the page as a [`Block`].
     pub fn block(&self, shown: &Shown<'_>) -> Block {
         let state = lock(&self.state);
         let file = shown.path.and_then(|path| store::load(path).ok());
@@ -232,8 +232,8 @@ impl Page {
                     false,
                     vec![
                         text(
-                            "Devices are controlled on your own network. A free Tuya project is needed once, for \
-                             their keys.",
+                            "Devices are controlled on your own network. You only need a free Tuya project once \
+                             to get their keys.",
                         ),
                         Item::Buttons(Buttons {
                             buttons: vec![link("Open Tuya IoT Platform", "https://iot.tuya.com")],
@@ -256,9 +256,9 @@ impl Page {
                 items.push(group("2. Connect your Tuya account", false, account));
             }
             Some(file) => {
-                // Apply took the page's edits when the import started, so
-                // another try needs a button. It goes first, under the
-                // status line that says what went wrong.
+                // Apply already submitted the page's edits when the import
+                // started, so retrying needs its own button, placed first below
+                // the error status line.
                 if failed {
                     items.push(text(
                         "Your saved devices and account were not changed. Try again with the account below, or change \
@@ -271,7 +271,8 @@ impl Page {
                 let fetch = if importing {
                     Some(button("Stop", "stop_import"))
                 } else {
-                    // Try again does the same.
+                    // Skipped on failure; "Try again" already triggers
+                    // `connect`.
                     (!failed).then(|| button("Refresh devices", "connect"))
                 };
                 items.push(group("Devices", false, device_items(shown, file, fetch)));
@@ -320,11 +321,11 @@ impl Page {
         }
     }
 
-    /// Takes the page's values: Apply changes and, with `connect`, the
-    /// button that fetches the devices. A changed account fetches them too.
-    /// Wrong fields come back as errors, and then nothing is changed.
-    /// `heard` holds the addresses the running connection found, `None`
-    /// without a connection. Returns whether an import started.
+    /// Applies submitted page values and starts an import when `connect` is
+    /// true or the account changed. Returns field errors without modifying
+    /// state if validation fails. `heard` contains addresses discovered by the
+    /// active connection, or `None` if disconnected. Returns the response and
+    /// whether an import started.
     pub fn submit(
         &self,
         path: Option<&Path>,
@@ -344,7 +345,8 @@ impl Page {
             .or_else(|| saved.clone())
             .unwrap_or_else(|| Access { region: REGIONS[0].0.into(), ..Access::default() });
         let mut wanted = base.sent(arguments);
-        // Back to the saved account after trying another: its secret too.
+        // Restore the saved secret when switching back to the saved account
+        // after trying another.
         if let Some(saved) = &saved
             && wanted.secret == base.secret
             && (&wanted.client_id, &wanted.region) == (&saved.client_id, &saved.region)
@@ -352,15 +354,17 @@ impl Page {
         {
             wanted.secret = saved.secret.clone();
         }
-        // What is in effect: the account of the running import, else the
-        // saved one. An attempt that failed or was stopped is still to do.
+        // Active account: the running import's account if one is in progress,
+        // otherwise the saved account. Failed or stopped attempts are not yet
+        // applied.
         let current = match &saved {
             _ if state.running.is_some() => base,
             Some(saved) => saved.clone(),
             None => Access { region: REGIONS[0].0.into(), ..Access::default() },
         };
         let new_account = !wanted.same_account(&current);
-        // A use of the cloud needs an account, which an import saves.
+        // Enabling a cloud feature requires a saved account, which an import
+        // writes.
         let start = connect || new_account || saved.is_none() && !wanted.same_uses(&current);
         if start {
             if state.running.is_some() {
@@ -381,7 +385,8 @@ impl Page {
         if let Some(before) = file {
             let mut file = before.clone();
             choose_readings(&mut file, arguments);
-            // With a new account, its import saves them.
+            // For a new account, the import saves `poll_sensors` and
+            // `startup_refresh`.
             if state.running.is_none()
                 && !new_account
                 && let Some(cloud) = &mut file.cloud
@@ -415,13 +420,14 @@ impl Page {
                 typed: Some(wanted),
             };
         } else if state.running.is_none() {
-            // The page is as saved: an earlier attempt is over.
+            // The page matches the saved state, so clear any earlier import
+            // attempt.
             *state = State::default();
         }
         Ok((json!({ "applied": true }), start))
     }
 
-    /// Stops the running import; what it still fetches is dropped.
+    /// Stops the running import and discards anything it still fetches.
     pub fn stop(&self) {
         let mut state = lock(&self.state);
         if let Some(running) = state.running.take() {
@@ -486,7 +492,7 @@ fn cloud_rows(access: &Access, enabled: bool) -> Vec<Item> {
             "Fetch devices, homes and rooms again when you log in.",
             access.refresh,
         ),
-        text("Either one keeps the Access Secret in the device file, readable only by you."),
+        text("Enabling either option stores the Access Secret in the device file, readable only by you."),
     ]
 }
 
@@ -529,7 +535,8 @@ fn device_items(shown: &Shown<'_>, file: &DeviceFile, fetch: Option<FooterAction
     items
 }
 
-/// A choice for each device whose history can show either reading or both.
+/// Builds a choice field for each device whose history can show either reading
+/// or both.
 fn readings_fields(file: &DeviceFile) -> Vec<Item> {
     file.devices
         .iter()
@@ -549,7 +556,8 @@ fn readings_fields(file: &DeviceFile) -> Vec<Item> {
         .collect()
 }
 
-/// Notes the readings chosen on the page. Both is what an unset one shows.
+/// Records the history readings selected on the page. Unset devices default to
+/// `Readings::Both`.
 fn choose_readings(file: &mut DeviceFile, arguments: &Value) {
     for device in &mut file.devices {
         let chosen = arguments[format!("{READINGS}{}", device.device_id)].as_str();
@@ -563,7 +571,7 @@ fn choose_readings(file: &mut DeviceFile, arguments: &Value) {
     }
 }
 
-/// The device file as it is on disk, secrets and all.
+/// Raw bytes of the device file on disk, including secrets.
 type Contents = Option<Zeroizing<Vec<u8>>>;
 
 fn contents(path: &Path) -> Result<Contents, String> {
@@ -574,8 +582,8 @@ fn contents(path: &Path) -> Result<Contents, String> {
     }
 }
 
-/// Whether two device files hold the same devices and account; the readings
-/// chosen on the page may differ.
+/// Returns whether two device files hold the same devices and account, ignoring
+/// differences in readings chosen on the page.
 fn same_devices(before: &Contents, now: &Contents) -> bool {
     let read = |contents: &Contents| {
         serde_json::from_slice::<DeviceFile>(contents.as_ref()?).ok().map(|file| file.without_choices())
@@ -588,7 +596,7 @@ struct Import {
     path: std::path::PathBuf,
     access: Access,
     heard: Option<Vec<(String, IpAddr, Option<Version>)>>,
-    /// The device file when it started.
+    /// Device file contents when the import started.
     before: Contents,
     cancelled: Arc<AtomicBool>,
     state: Arc<Mutex<State>>,
@@ -616,8 +624,8 @@ impl Import {
         self.finish(result);
     }
 
-    /// Saves what was fetched, unless the import was stopped or the device
-    /// file changed meanwhile.
+    /// Saves the fetched device file unless the import was stopped or the file
+    /// on disk changed in the meantime.
     fn finish(&self, result: Result<DeviceFile, String>) {
         let mut state = lock(&self.state);
         if self.cancelled.load(Ordering::Relaxed) {
@@ -753,10 +761,12 @@ mod tests {
                 ("2. Connect your Tuya account", false)
             ]
         );
-        // Both the Access ID and the secret are asked for, and nothing starts.
+        // Missing Access ID and secret return field errors without starting an
+        // import.
         let (answer, started) = page.submit(Some(&path), &json!({ "region": "us" }), true, None, None).unwrap();
         assert!(!started && answer["errors"]["client_id"].is_string() && answer["errors"]["secret"].is_string());
-        // So does a cloud switch without an account.
+        // Enabling a cloud switch without an account also returns a secret
+        // error.
         let (answer, _) = page.submit(Some(&path), &json!({ "cloud_sensors": true }), false, None, None).unwrap();
         assert!(answer["errors"]["secret"].is_string());
         assert!(!path.exists());
@@ -790,13 +800,14 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
-    /// Notes an import of `access` that was stopped, as `submit` leaves it.
+    /// Puts `page` into the state left by a stopped import of `access`,
+    /// matching `submit`.
     fn stopped(page: &Page, access: Access) {
         *lock(&page.state) = State { running: Some(Arc::default()), typed: Some(access), ..State::default() };
         page.stop();
     }
 
-    /// Whether the page has an import going.
+    /// Returns whether the page has an import in progress.
     fn running(page: &Page) -> bool {
         lock(&page.state).running.is_some()
     }
@@ -847,7 +858,8 @@ mod tests {
         let other = Access { client_id: "other".into(), ..Access::saved(device_file(true).cloud.as_ref().unwrap()) };
         stopped(&page, other);
         assert!(offered(&page));
-        // The button sends the page as it is shown, without edits.
+        // Clicking "Try again" submits the currently shown values without
+        // edits.
         let sent = json!({ "client_id": "other", "secret": "", "region": "eu" });
         let (_, started) = page.submit(Some(&path), &sent, true, None, None).unwrap();
         assert!(started && running(&page) && !offered(&page));
@@ -867,7 +879,7 @@ mod tests {
         let (answer, started) = page.submit(Some(&path), &sent, false, None, None).unwrap();
         assert!(!started && answer["applied"] == true && running(&page));
         assert_eq!(store::load(&path).unwrap(), device_file(true));
-        // Another account has to wait for it.
+        // Switching to another account is rejected while an import is running.
         let (answer, _) = page.submit(Some(&path), &json!({ "client_id": "third" }), false, None, None).unwrap();
         assert!(answer["errors"]["client_id"].is_string());
     }
@@ -883,7 +895,7 @@ mod tests {
         let device_id = field.key.strip_prefix(READINGS).unwrap();
         let device = file.devices.iter().find(|device| device.device_id == device_id).unwrap();
         assert_eq!(device.readings, Some(Readings::Humidity));
-        // What was not chosen stays unset, and unknown answers are ignored.
+        // Other devices stay unset, and unknown reading values are ignored.
         assert_eq!(file.devices.iter().filter(|device| device.readings.is_some()).count(), 1);
         choose_readings(&mut file, &json!({ field.key.clone(): "Wind" }));
         assert!(matches!(&readings_fields(&file)[0], Item::Field(field) if field.value == "Humidity"));
@@ -919,7 +931,8 @@ mod tests {
         assert_eq!(store::load(&path).unwrap(), other);
         assert!(lock(&page.state).error.contains("changed during the import"));
 
-        // Readings chosen meanwhile are no reason to refuse, and are kept.
+        // Readings changed during the import do not block saving and are
+        // preserved.
         let running = import(&page, &path, contents(&path).unwrap(), false);
         other.devices[0].readings = Some(Readings::Humidity);
         store::save(&path, &other).unwrap();

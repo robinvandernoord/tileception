@@ -153,8 +153,8 @@ pub struct Field {
     /// Shown as dots, with Show and Hide beside it.
     pub secret: bool,
     /// Whether the plugin has a saved secret. An empty field shows Saved in place of the
-    /// placeholder. Submitting an empty field keeps the saved value. When missing, a secret the
-    /// plugin accepted from the page counts as saved; `false` says that it was not kept.
+    /// placeholder. Submitting an empty field keeps the saved value. When omitted, a secret the
+    /// plugin accepted from the page counts as saved; `false` means it was not kept.
     pub saved: Option<bool>,
     /// Options for a Settings choice field. Its `value` matches one of these options.
     pub options: Vec<FieldOption>,
@@ -221,16 +221,16 @@ pub struct Month {
     pub day: Option<ActionKind>,
 }
 
-/// A heading over its items, such as a room; clicking it folds them. In
-/// Settings only a group that starts folded can be folded.
+/// A titled group of items, such as a room; clicking the heading folds its
+/// items. In Settings, only a group that starts folded can be folded.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Group {
     pub title: String,
     /// At the heading's right, such as the room's temperature.
     pub detail: Option<String>,
-    /// Starts folded, such as help that is seldom needed. Folding by hand
-    /// holds until this changes.
+    /// Whether the group starts folded, such as for seldom-needed help. Manual
+    /// folding persists until this field changes.
     pub folded: bool,
     pub items: Vec<Item>,
     /// Show this many rows at a time; the wheel and the keyboard scroll
@@ -238,7 +238,8 @@ pub struct Group {
     pub visible: Option<usize>,
 }
 
-/// A group folded or unfolded by hand, and what the plugin said then.
+/// Manual fold state for a group, paired with the plugin's initial state at
+/// that time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fold {
     pub folded: bool,
@@ -246,7 +247,8 @@ pub struct Fold {
 }
 
 impl Group {
-    /// Whether the group's items are hidden, given what was done by hand.
+    /// Returns whether the group's items are hidden, accounting for any manual
+    /// override in `by_hand`.
     pub fn is_folded(&self, by_hand: Option<Fold>) -> bool {
         by_hand.filter(|fold| fold.started == self.folded).map_or(self.folded, |fold| fold.folded)
     }
@@ -669,12 +671,12 @@ mod tests {
     fn a_hand_fold_holds_until_the_plugin_folds() {
         let help = |folded| Group { folded, ..Group::default() };
         assert!(help(true).is_folded(None) && !help(false).is_folded(None));
-        // Unfolded by hand while it started folded.
+        // Manually unfolded after starting folded.
         let unfolded = Fold { folded: false, started: true };
         assert!(!help(true).is_folded(Some(unfolded)));
         assert!(!help(false).is_folded(Some(unfolded)));
-        // Folded by hand while it started unfolded, then the plugin folds
-        // and unfolds it again.
+        // Manually folded after starting unfolded, then the plugin folds and
+        // unfolds it again.
         let folded = Fold { folded: true, started: false };
         assert!(help(false).is_folded(Some(folded)));
         assert!(help(true).is_folded(Some(folded)));

@@ -120,7 +120,7 @@ impl Tileception {
         }
     }
 
-    /// Every frame while windows fade to outlines or back.
+    /// Returns `Due::Every` while windows fade to outlines or back.
     pub(crate) fn desk_due(&self, now: Instant) -> crate::redraw::Due {
         let fading = self.desk.changed.is_some_and(|changed| now.duration_since(changed).as_secs_f64() < FADE);
         crate::redraw::Due::every(fading)

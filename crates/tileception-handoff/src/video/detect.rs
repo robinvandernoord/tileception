@@ -83,12 +83,12 @@ pub struct Detector {
     /// The area the last pictures agreed on, and for how many in a row.
     proposed: Option<(Area, usize)>,
     playing: Option<Playing>,
-    /// The last picture that left the history, for its buffers.
+    /// The last picture evicted from `history`, kept to reuse its buffers.
     spare: Option<Seen>,
     patches: Patches,
 }
 
-/// What `busiest_patch` works with, kept between pictures.
+/// Scratch buffers for `busiest_patch`, reused across pictures.
 #[derive(Default)]
 struct Patches {
     busy: Vec<bool>,
@@ -96,7 +96,7 @@ struct Patches {
     pending: Vec<usize>,
 }
 
-/// The places of the bits set in `cells`.
+/// Returns the indices of all set bits in `cells`.
 fn set_bits(cells: &[u64]) -> impl Iterator<Item = usize> {
     cells.iter().enumerate().flat_map(|(index, word)| {
         let mut rest = *word;

@@ -74,9 +74,9 @@ impl Strip {
         }
     }
 
-    /// Ends a peek that ran out on a screen the pointer has left, where
-    /// [`Tileception::update_strip`] does not run: the strip slides away
-    /// there too instead of waiting for the pointer to come back.
+    /// Ends an expired peek on a screen the pointer has left, where
+    /// [`Tileception::update_strip`] does not run, so the strip hides there
+    /// instead of waiting for the pointer to return.
     pub(crate) fn retire_peek(&mut self, now: Instant) {
         if self.peek_until.is_some_and(|until| until <= now) {
             self.peek_until = None;
@@ -125,8 +125,8 @@ struct Card {
 }
 
 impl Tileception {
-    /// When the strip of the screen in use next changes by itself: sliding,
-    /// or going away after a peek.
+    /// Returns when the active screen's strip next updates on its own: while
+    /// sliding, or when a peek expires.
     pub(crate) fn strip_due(&self, _now: Instant) -> crate::redraw::Due {
         let sliding = self.strip.changed.elapsed().as_secs_f64() < SLIDE;
         crate::redraw::Due::every(sliding).min(crate::redraw::Due::when(self.strip.peek_until))
@@ -475,11 +475,11 @@ mod tests {
         let now = Instant::now();
         let mut strip = Strip { peek_until: Some(now + PEEK), ..Strip::default() };
         strip.set_open(true);
-        // Still to come: kept.
+        // Peek not yet expired: keep it.
         strip.retire_peek(now);
         assert_eq!(strip.peek_until, Some(now + PEEK));
         assert!(strip.open);
-        // Run out: no longer due, and the strip slides away.
+        // Peek expired: no longer due, and the strip slides away.
         strip.retire_peek(now + PEEK);
         assert_eq!(strip.peek_until, None);
         assert!(!strip.open);

@@ -3,12 +3,13 @@
 //! session, without taking over any display.
 //!
 //! `TILECEPTION_HEADLESS_SIZE=1920x1080` sets the virtual output's size in
-//! pixels; `TILECEPTION_SCALE=1.5` (or `[outputs."headless"]`) its scale.
+//! pixels, and `TILECEPTION_SCALE=1.5` (or `[outputs."headless"]`) sets its
+//! scale.
 //! `TILECEPTION_HEADLESS_MONITORS="DEL/DELL U2720Q/8XYZ123;GSM/LG HDR 4K/"`
 //! assigns synthetic EDID identities to headless outputs.
-//! `TILECEPTION_REDRAW_CHECK=1` builds every screen's scene at each tick and
-//! logs a change that a screen on DRM would not draw: one on a still screen
-//! that nothing asked for and that was not due (see [`crate::redraw`]).
+//! `TILECEPTION_REDRAW_CHECK=1` builds every screen's scene on each tick and
+//! logs any change a DRM output would not draw: a change on a still screen when
+//! no redraw was requested or due (see [`crate::redraw`]).
 
 use std::{
     collections::HashMap,
@@ -37,20 +38,20 @@ use crate::Tileception;
 pub struct Headless {
     pub renderer: GlesRenderer,
     outputs: Vec<Output>,
-    /// With `TILECEPTION_REDRAW_CHECK`: what DRM would draw.
+    /// Enabled by `TILECEPTION_REDRAW_CHECK` to track what DRM would draw.
     check: Option<RedrawCheck>,
 }
 
-/// Looks at every tick for changes a screen on DRM would miss: those on a
-/// still screen that nothing asked to draw and that were not due.
+/// Checks each tick for changes a DRM output would miss: changes on a still
+/// screen when no redraw was requested or due.
 #[derive(Default)]
 struct RedrawCheck {
     trackers: HashMap<String, OutputDamageTracker>,
     pacing: crate::redraw::Pacing,
-    /// What was due after the last tick.
+    /// Redraw deadline computed after the previous tick.
     next: Option<crate::redraw::Due>,
-    /// What came due while this tick's scenes were built: it may show in
-    /// the next tick's instead, which counts as due as well.
+    /// Deadline that became due while building this tick's scenes; its change
+    /// may appear on the next tick instead and still counts as due.
     carried: Option<crate::redraw::Due>,
 }
 
@@ -155,7 +156,7 @@ pub fn init(
         outputs.push(output);
     }
     let check = std::env::var_os("TILECEPTION_REDRAW_CHECK").filter(|value| value != "0").map(|_| {
-        tracing::info!("headless: logging changes a still screen would not draw");
+        tracing::info!("headless: logging changes that would not be drawn on a still screen");
         RedrawCheck::default()
     });
     state.headless = Some(Box::new(Headless { renderer, outputs, check }));
@@ -204,7 +205,7 @@ impl Tileception {
         self.headless = Some(headless);
         self.release_all_fifo();
         self.after_frame();
-        // From when the scenes were built, as on DRM.
+        // Compute `next_due` from when scene building started, matching DRM.
         let next = started.map(|started| self.next_due(started));
         if let Some(check) = self.headless.as_mut().and_then(|headless| headless.check.as_mut()) {
             check.next = match (next, check.carried.take()) {
@@ -214,13 +215,13 @@ impl Tileception {
         }
     }
 
-    /// With the redraw check on: whether this tick changed a screen, and a
-    /// warning when DRM would not have drawn that change.
-    /// Returns when it started building the scenes.
+    /// When the redraw check is enabled, checks whether this tick changed any
+    /// screen and logs a warning if DRM would not have drawn it. Returns when
+    /// scene building started.
     fn check_redraw(&mut self, headless: &mut Headless) -> Option<Instant> {
         let check = headless.check.as_mut()?;
-        // On DRM a frame for something due is drawn once it is due, so it
-        // shows the change.
+        // On DRM, a due frame is rendered once its deadline arrives, so it
+        // includes the change.
         let started = Instant::now();
         let mut changed = Vec::new();
         for output in &headless.outputs {
@@ -251,8 +252,8 @@ impl Tileception {
             tracing::warn!(
                 changed = ?changed,
                 next = ?check.next.map(|next| next.wait(now)),
-                "a still screen changed while nothing asked to draw it: what changed must ask for a frame \
-                 (schedule_render) or say when it is due (next_due)"
+                "a still screen changed without a requested or due redraw: call schedule_render when it changes, \
+                 or report when it is due in next_due"
             );
         }
         check.pacing.passed(!changed.is_empty(), asked, due);

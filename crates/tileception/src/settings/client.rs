@@ -191,10 +191,9 @@ impl Client {
         self.dirty.set(true);
     }
 
-    /// When the window next looks for a frame to draw: soon when it has
-    /// changes (after a resize, once [`RESIZE_FRAME_EVERY`] is up), and a
-    /// second after its last frame otherwise, which shows what changes
-    /// with time alone.
+    /// Returns when the window next needs a frame drawn: soon when it has
+    /// pending changes (after a resize, once [`RESIZE_FRAME_EVERY`] elapses),
+    /// or one second after its last frame to catch time-based updates.
     pub fn due(&self) -> crate::redraw::Due {
         match self.last_draw.get() {
             None => crate::redraw::Due::Every,

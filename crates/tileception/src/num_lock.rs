@@ -98,7 +98,7 @@ impl Tileception {
         }
         let Some(path) = state_file() else { return };
         if let Err(error) = write(&path, num_lock) {
-            tracing::warn!("could not remember Num Lock: {error}");
+            tracing::warn!("could not save Num Lock state: {error}");
         }
     }
 }

@@ -558,7 +558,7 @@ fn manifest_path(plugin_id: &str) -> PathBuf {
     data_dir().join("plugins").join(format!("{plugin_id}.toml"))
 }
 
-/// Why a plugin cannot be updated, removed or set up here.
+/// Explains why a plugin cannot be updated, removed or set up here.
 fn not_installed(plugin_id: &str) -> String {
     let manifest = Path::new(crate::plugins::SYSTEM_MANIFESTS).join(format!("{plugin_id}.toml"));
     if !plugin_id.contains('/') && manifest.exists() {

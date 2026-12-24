@@ -598,9 +598,9 @@ impl Launcher {
 }
 
 impl Tileception {
-    /// When the launcher next changes by itself: opening, its caret, a
-    /// Copied mark going, a command's Running dots, the welcome screen's
-    /// clock, and the welcome screen coming back after a quiet spell.
+    /// Returns when the launcher next needs a redraw: opening animation, caret
+    /// blink, clearing a Copied mark, a command's Running dots, the welcome
+    /// screen clock, and the welcome screen reappearing after a quiet period.
     pub(crate) fn launcher_due(&self, now: Instant) -> crate::redraw::Due {
         use crate::redraw::Due;
         let launcher = &self.launcher;
@@ -1680,7 +1680,8 @@ impl Tileception {
             Verb::Add => vec![Entry::Manage(Manage::Source(argument.to_string()))],
             Verb::List => self.installed_rows(),
             Verb::Configure => {
-                // Also plugins from elsewhere that have a page in Settings.
+                // Also include plugins from other sources that have a page in
+                // Settings.
                 let record = &self.installer.record.plugins;
                 let pages = self.settings_plugin_pages().into_iter().map(|(plugin_id, _)| plugin_id.to_string());
                 let pages =

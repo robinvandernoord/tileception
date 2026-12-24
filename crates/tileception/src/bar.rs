@@ -68,14 +68,14 @@ const BOLT: &str = r#"<path d="M13 3L6 13h5l-1 8 7-10h-5z"/>"#;
 /// by [`ErrorWatch`].
 static LAST_ERROR: Mutex<Option<(u64, String)>> = Mutex::new(None);
 
-/// Wakes the event loop when an error is logged, to draw the health light.
-/// The loop draws for it at most once every [`ERROR_WAKE_EVERY`] (an error
-/// logged while drawing must not keep asking for frames), and an error that
-/// comes sooner is drawn when the interval ends. See [`error_logged`].
+/// Wakes the event loop to draw the health light when an error is logged.
+/// Redraws are rate-limited to once every [`ERROR_WAKE_EVERY`] (so an error
+/// logged while drawing cannot keep requesting frames); any error logged within
+/// the interval is drawn when it ends. See [`error_logged`].
 static ERROR_WAKE: Mutex<Option<smithay::reexports::calloop::ping::Ping>> = Mutex::new(None);
 const ERROR_WAKE_EVERY: Duration = Duration::from_secs(1);
 
-/// Draws the health light when an error is logged from now on.
+/// Starts redrawing the health light whenever an error is logged.
 pub fn watch_errors(handle: &smithay::reexports::calloop::LoopHandle<'static, Tileception>) {
     let Ok((ping, source)) = smithay::reexports::calloop::ping::make_ping() else { return };
     if handle.insert_source(source, |_, _, state| error_logged(state)).is_ok()
@@ -85,8 +85,8 @@ pub fn watch_errors(handle: &smithay::reexports::calloop::LoopHandle<'static, Ti
     }
 }
 
-/// When the loop last drew for an error, and whether a timer will draw for
-/// one that came too soon after it. Only the event loop's thread uses it.
+/// Tracks when the event loop last drew for an error and whether a timer is
+/// pending for a rate-limited error. Used only on the event loop thread.
 #[derive(Clone, Copy, Default)]
 struct ErrorDraw {
     drawn: Option<Instant>,
@@ -97,9 +97,9 @@ thread_local! {
     static ERROR_DRAW: std::cell::Cell<ErrorDraw> = const { std::cell::Cell::new(ErrorDraw { drawn: None, waiting: false }) };
 }
 
-/// What to do for an error logged `now`: draw at once, wait for the
-/// returned time (the end of the interval), or nothing, because a wait
-/// is already set.
+/// Decides how to handle an error logged at `now`: draw immediately, wait until
+/// the returned deadline (the end of the interval), or do nothing if a timer is
+/// already pending.
 fn error_wake(draw: &mut ErrorDraw, now: Instant) -> Option<Option<Instant>> {
     if draw.waiting {
         return None;
@@ -116,8 +116,8 @@ fn error_wake(draw: &mut ErrorDraw, now: Instant) -> Option<Option<Instant>> {
     }
 }
 
-/// Draws the health light for an error, or arranges to draw it when the
-/// rate limit allows, so no error goes unshown until an unrelated redraw.
+/// Schedules a redraw of the health light for an error, immediately or when the
+/// rate limit allows, so no error waits for an unrelated redraw.
 fn error_logged(state: &mut Tileception) {
     let now = Instant::now();
     let mut draw = ERROR_DRAW.get();
@@ -266,7 +266,7 @@ impl Bar {
         }
     }
 
-    /// Whether it is sliding in or out.
+    /// Returns whether the bar is sliding in or out.
     fn sliding(&self) -> bool {
         self.changed.elapsed().as_secs_f64() < SLIDE
     }
@@ -309,7 +309,8 @@ impl Zoom {
         }
     }
 
-    /// Whether it is opening or closing, in an animation of `duration` seconds.
+    /// Returns whether the open or close animation of `duration` seconds is in
+    /// progress.
     pub(crate) fn moving(&self, duration: f64) -> bool {
         self.changed.elapsed().as_secs_f64() < duration
     }
@@ -550,16 +551,13 @@ impl Tileception {
         }
     }
 
-    /// Follows the camera and the pointer: reserves the edge or gives it to a
-    /// framed window, and slides a hairline bar open while the pointer is at
-    /// its edge. Called after each frame and on pointer motion.
-    /// When the bar of the screen in use next changes by itself: sliding,
-    /// a card zooming, the clock's next minute (which also moves the
-    /// calendar's chip on) and the capture chip going.
+    /// Returns when the active screen's bar next needs a redraw: while it
+    /// slides or a card zooms, at the clock's next minute (which also updates
+    /// the calendar's chip) and when the capture chip expires.
     pub(crate) fn bar_due(&self, now: Instant) -> crate::redraw::Due {
         use crate::redraw::Due;
-        // Covered by a fullscreen window or off, the bar and its cards are
-        // not drawn, even with a card left open.
+        // When the bar is off or covered by a fullscreen window, neither it nor
+        // its cards are drawn, even if a card is open.
         if matches!(self.bar_mode(), Mode::Off | Mode::Covered) {
             return Due::Never;
         }
@@ -572,7 +570,7 @@ impl Tileception {
             // Its banner shows the seconds.
             due = due.min(crate::redraw::next_second(now));
         }
-        // The updates card says how long ago it checked.
+        // The updates card shows how long ago updates were checked.
         due = due.min(self.updates_popover_due(now));
         if self.bar_rect().is_some() {
             due = due.min(crate::redraw::next_minute(now));
@@ -583,6 +581,9 @@ impl Tileception {
         due
     }
 
+    /// Follows the camera and the pointer: reserves the edge or gives it to a
+    /// framed window, and slides a hairline bar open while the pointer is at
+    /// its edge. Called after each frame and on pointer motion.
     pub fn update_bar(&mut self) {
         self.load_chip_order();
         let mode = self.bar_mode();

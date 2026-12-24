@@ -66,8 +66,8 @@ pub struct ConfigFile {
     pub outputs: BTreeMap<String, crate::scale::OutputConfig>,
     /// Sharing the mouse, keyboard and clipboard with other machines.
     pub handoff: crate::handoff::HandoffConfig,
-    /// No longer used: the smart home is a plugin. Still read, to move its
-    /// settings there (see [`crate::smart_home`]).
+    /// No longer used now that smart home is a plugin, but still read to
+    /// migrate its settings (see [`crate::smart_home`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home: Option<crate::smart_home::HomeConfig>,
     /// Extra arguments for programs the launcher starts, by desktop file name.
@@ -83,11 +83,11 @@ pub enum BindValue {
     Many(Vec<String>),
 }
 
-/// The command on a line of a key binding.
+/// Parses the command from a key binding line.
 ///
-/// Old and renamed Tileception commands are taken here only, so older
-/// configs keep working. Never list an external program: someone may really
-/// want to run it.
+/// Old and renamed Tileception commands are accepted only here so older configs
+/// keep working. Never list an external program: someone may really want to run
+/// it.
 pub(crate) fn bound_command(line: &str) -> Result<Command, String> {
     match line.trim() {
         "spawn tileception-power" => commands::parse("power-menu"),
@@ -681,7 +681,8 @@ pub fn watch(handle: &LoopHandle<'static, Tileception>, path: PathBuf) {
             if let Err(err) = state.reload_config() {
                 tracing::error!("config: {err}");
             }
-            // Also when it failed partway, with some settings applied.
+            // Redraw even if reloading failed partway after applying some
+            // settings.
             state.schedule_render();
         }
         TimeoutAction::ToDuration(Duration::from_secs(1))

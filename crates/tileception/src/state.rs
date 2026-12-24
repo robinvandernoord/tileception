@@ -149,7 +149,7 @@ pub struct Tileception {
     pub cursor_status: CursorImageStatus,
     /// A frame is already asked for when the animated pointer's next picture is due.
     pub cursor_wake_pending: bool,
-    /// Something asked for a frame since the last one, on any backend.
+    /// Whether a redraw was requested since the last frame, on any backend.
     pub render_asked: bool,
     /// Shaking the mouse to make the pointer grow.
     pub shake: crate::shake::Shake,
@@ -576,9 +576,9 @@ impl Tileception {
                 unsafe {
                     display.get_mut().dispatch_clients(state).expect("dispatch clients");
                 }
-                // Not every request that changes the screen comes with a
-                // commit: a window or menu that goes, a lock, a pointer
-                // that changes shape, a new title.
+                // Not every request that changes the screen includes a commit,
+                // such as closing a window or menu, locking, changing the
+                // cursor shape, or updating a title.
                 state.schedule_render();
                 Ok(PostAction::Continue)
             })

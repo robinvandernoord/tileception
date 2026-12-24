@@ -1,5 +1,5 @@
-//! `tileception-home`: the smart home plugin for Tileception and the
-//! commands that set it up.
+//! `tileception-home`: the smart home plugin for Tileception and its setup
+//! commands.
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

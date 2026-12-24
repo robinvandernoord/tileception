@@ -699,8 +699,8 @@ fn thumbnail(rgba: &[u8], width: u32, height: u32) -> Option<Image> {
 }
 
 impl Tileception {
-    /// When the screenshot tool next changes by itself: the caret of text
-    /// being typed, and a recording's dot and time.
+    /// Returns when the screenshot tool next needs a redraw: the text caret,
+    /// and a recording's dot and timer.
     pub(crate) fn shot_due(&self, now: std::time::Instant) -> crate::redraw::Due {
         let typing = self.shot.as_ref().and_then(|shot| shot.typing.as_ref());
         let caret = typing.map_or(crate::redraw::Due::Never, |typing| crate::redraw::caret(typing.edited, now));

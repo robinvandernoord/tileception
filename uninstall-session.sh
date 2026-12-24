@@ -64,7 +64,8 @@ for f in "$bindir/tileception" "$bindir/tileception-clip-persist" "$bindir/tilec
         echo "Removed $f"
     fi
 done
-# The smart home plugin; a manifest that runs something else is not ours.
+# Remove the smart home plugin and its manifest, unless the manifest runs a
+# different command.
 home_manifest="${XDG_DATA_HOME:-$HOME/.local/share}/tileception/plugins/home.toml"
 if [ -e "$bindir/tileception-home" ]; then
     rm -f "$bindir/tileception-home"

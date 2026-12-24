@@ -152,8 +152,8 @@ ln -s ../../dbus-1/interfaces/org.tileception.Greeter.xml \
 install -D -m 644 README.md "$root/usr/share/doc/$package/README.md"
 gzip -9n "$root/usr/share/doc/$package/README.md"
 
-# The smart home plugin: its program, and the manifest that makes Tileception
-# find it. The session's package does not need it.
+# The smart home plugin binary and the manifest Tileception uses to find it. The
+# session package does not require it.
 install -D -m 755 "$built_home" "$home/usr/bin/tileception-home"
 "${binutils_prefix}strip" --strip-unneeded "$home/usr/bin/tileception-home"
 install -D -m 644 crates/tileception-home/home.toml "$home/usr/share/tileception/plugins/home.toml"
@@ -184,8 +184,8 @@ chmod 644 "$debug_file"
 mkdir -p "$dbg/usr/share/doc"
 ln -s "$package" "$dbg/usr/share/doc/$package-dbgsym"
 
-# Library dependencies from the binaries. dpkg-shlibdeps insists on running next
-# to a debian/control, so give it a scratch one.
+# Detect shared library dependencies from the binaries. dpkg-shlibdeps requires
+# a debian/control file, so create a temporary one.
 shlibs_dir=$(mktemp -d)
 trap 'rm -rf "$shlibs_dir"' EXIT
 mkdir "$shlibs_dir/debian"
@@ -300,8 +300,8 @@ Build-Ids: $build_id
 Description: debug symbols for $package
 EOF
 
-# It speaks the plugin protocol of the release it was built with, which later
-# releases keep supporting.
+# The smart home plugin uses the plugin protocol from the release it was built
+# with, which later releases continue to support.
 cat > "$home/DEBIAN/control" <<EOF
 Package: $home_package
 Source: $package

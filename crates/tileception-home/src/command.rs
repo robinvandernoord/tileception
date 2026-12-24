@@ -1,16 +1,16 @@
-//! The commands typed or bound to keys: the text of the plugin's `command`
-//! tool, such as `toggle Desk lamp`.
+//! Commands for the plugin's `command` tool, typed or bound to keys (such as
+//! `toggle Desk lamp`).
 
 use crate::Change;
 
-/// A change written as a command.
+/// A change requested by a command.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Wanted {
     Toggle,
     Change(Change),
 }
 
-/// `tileception msg plugin home command ...`.
+/// Command parsed from `tileception msg plugin home command ...`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Status,

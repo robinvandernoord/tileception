@@ -3,11 +3,11 @@
 //! ext-image-copy-capture ([`crate::image_copy`]), and
 //! `tileception msg screenshot <file.png>`.
 //!
-//! Captures are queued and taken on the next frame. Shared memory buffers and
-//! PNG files are filled by rendering the scene into an off-screen texture and
-//! reading it back; a stream of them keeps its texture ([`Readback`]) and draws
-//! only what changed into it. GPU buffers (dmabufs, which screen sharing uses) are
-//! rendered into directly.
+//! Captures are queued and taken on the next frame. Shared memory buffers and PNG
+//! files are filled by rendering the scene into an off-screen texture and reading
+//! it back; a shared memory stream keeps its texture ([`Readback`]) and redraws
+//! only what changed. GPU buffers (dmabufs, used for screen sharing) are rendered
+//! into directly.
 
 use std::{
     cell::Cell,
@@ -152,10 +152,10 @@ impl ClientBuffer {
         }
     }
 
-    /// Fills the buffer with the scene, or with the part of it in `region`
-    /// for shared memory. A stream's shared memory copies are read from
-    /// `kept`, its own; without one, `texture` keeps the scene rendered for
-    /// the next shared memory copy of the same frame.
+    /// Fills the buffer with the scene, or with `region` for shared memory.
+    /// Shared memory streams read from their own `kept` [`Readback`]; without
+    /// `kept`, `texture` caches the rendered scene for other shared memory
+    /// copies in the same frame.
     fn fill<E: RenderElement<GlesRenderer>>(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -240,9 +240,9 @@ pub struct ManagerDamage(Arc<Mutex<History>>);
 #[derive(Default)]
 struct History {
     streams: VecDeque<DamageStream>,
-    /// Each screen's scene as last read back, with and without the pointer.
-    /// Only for streams: a single screenshot would keep a whole screen's
-    /// memory for nothing.
+    /// Cached readback state per screen, with and without the pointer. Used
+    /// only for streams so a single screenshot does not hold a full screen's
+    /// memory unnecessarily.
     kept: Vec<(smithay::output::WeakOutput, bool, Readback)>,
 }
 
@@ -258,12 +258,12 @@ struct DamageStream {
     scene: OutputDamageTracker,
     pointer: Option<OutputDamageTracker>,
     clear: [f32; 4],
-    /// Copied more than once.
+    /// Whether this stream has been copied more than once.
     again: bool,
 }
 
-/// The scene a stream's shared memory copies are read from, kept between
-/// copies so that each draws only what changed since the one before.
+/// Cached rendered scene for a stream's shared memory copies, kept between
+/// frames so each copy redraws only what changed.
 #[derive(Default)]
 pub(crate) struct Readback {
     drawn: Option<(GlesTexture, Redraw)>,
@@ -271,7 +271,7 @@ pub(crate) struct Readback {
 }
 
 impl Readback {
-    /// Brings its picture up to date with `scene` and reads a region of it.
+    /// Updates the cached texture with `scene` and reads back `region`.
     fn read<E: RenderElement<GlesRenderer>>(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -293,8 +293,8 @@ impl Readback {
 }
 
 impl ManagerDamage {
-    /// Takes out what this stream's copies are read from; nothing for its
-    /// first copy, which may be the only one.
+    /// Takes this stream's [`Readback`] for reuse; returns `None` on its first
+    /// copy, which may be the only one.
     fn take_kept(&self, key: &DamageKey) -> Option<Readback> {
         let mut history = self.0.lock().expect("screencopy damage history");
         if !history.streams.iter().any(|stream| stream.key == *key && stream.again) {
@@ -305,7 +305,7 @@ impl ManagerDamage {
         Some(place.map(|index| history.kept.swap_remove(index).2).unwrap_or_default())
     }
 
-    /// Puts it back for the next copy.
+    /// Stores `readback` for the next copy.
     fn keep(&self, key: &DamageKey, readback: Readback) {
         let mut history = self.0.lock().expect("screencopy damage history");
         history.kept.retain(|(output, ..)| output.upgrade().is_some());
@@ -622,7 +622,8 @@ impl Tileception {
                     } else {
                         copy.buffer.fill(renderer, &mut texture, kept.as_mut(), &scene, region)
                     };
-                    // One that failed starts afresh.
+                    // Only keep the readback on success; a failed copy starts
+                    // fresh.
                     if let (Some((history, key)), Some(kept), Ok(())) = (stream, kept, &copied) {
                         history.keep(key, kept);
                     }
@@ -709,11 +710,10 @@ fn finish_frame(
     frame.ready(damage, size);
 }
 
-/// Fills a program's buffer with `elements` (a window, for a window being
-/// shared), drawn from the top left, and says what changed since the last
-/// copy that `tracker` measured. Nothing happens, and nothing is returned,
-/// when nothing changed. `kept` is what the window's copies to shared memory
-/// are read from.
+/// Fills a client buffer with `elements` (such as a shared window), drawn from
+/// the top left, and returns what changed since the last copy tracked by
+/// `tracker`. Returns `Ok(None)` without copying if nothing changed. `kept`
+/// caches the readback state for shared memory copies.
 pub(crate) fn copy_elements(
     renderer: &mut GlesRenderer,
     buffer: &mut ClientBuffer,
@@ -743,8 +743,9 @@ pub fn read_region(
     Ok(rows)
 }
 
-/// [`read_region`] into `rows`, replacing what it held. Its memory is used
-/// again, unless it is far more than the region needs.
+/// Like [`read_region`], but writes into `rows`, replacing its contents. Reuses
+/// `rows`'s allocation unless its capacity is much larger than the region
+/// needs.
 pub fn read_region_into(
     renderer: &mut GlesRenderer,
     texture: &GlesTexture,
@@ -762,8 +763,9 @@ pub fn read_region_into(
     Ok(())
 }
 
-/// Empties `rows` for `length` bytes. Memory from when the whole of a large
-/// picture changed (32 MiB at 4K) is not kept for a blinking caret.
+/// Clears `rows` to prepare for `length` bytes, freeing oversized allocations
+/// (such as a full 4K frame of 32 MiB) rather than keeping them for a blinking
+/// caret.
 fn make_room(rows: &mut Vec<u8>, length: usize) {
     const SMALL: usize = 1 << 20;
     rows.clear();
@@ -772,16 +774,17 @@ fn make_room(rows: &mut Vec<u8>, length: usize) {
     }
 }
 
-/// Reading a region has a cost of its own, about that of this many pixels:
-/// two are read as one when their box adds no more than this.
+/// Per-readback overhead expressed in pixels: two regions are merged into one
+/// when their bounding box adds no more than this many extra pixels.
 const READ_COST: i64 = 32 * 1024;
-/// The most regions read back for one picture.
+/// Maximum number of regions read back for one frame.
 const MOST_READS: usize = 8;
-/// With more damage than this, it is not worth looking for what lies close.
+/// Maximum damage rectangles before falling back to a single bounding box
+/// instead of merging nearby regions.
 const MOST_DAMAGE: usize = 64;
 
-/// The few regions to read back that cover all of `damage`. Each damaged
-/// rectangle lies within one of them.
+/// Returns a small set of regions to read back that covers all of `damage`,
+/// with each damaged rectangle contained in one.
 pub fn regions_to_read(damage: &[Rectangle<i32, Buffer>]) -> Vec<Rectangle<i32, Buffer>> {
     let pixels = |rect: &Rectangle<i32, Buffer>| i64::from(rect.size.w) * i64::from(rect.size.h);
     let mut regions: Vec<_> = damage.iter().copied().filter(|rect| !rect.is_empty()).collect();
@@ -798,7 +801,8 @@ pub fn regions_to_read(damage: &[Rectangle<i32, Buffer>]) -> Vec<Rectangle<i32, 
             .min();
         match closest {
             Some((extra, one, other)) if extra <= READ_COST || regions.len() > MOST_READS => {
-                // `one` comes after `other`, which keeps its place.
+                // `one` is greater than `other`, so `swap_remove` leaves
+                // `other`'s index valid.
                 let merged = regions.swap_remove(one).merge(regions[other]);
                 regions[other] = merged;
             }
@@ -1210,8 +1214,8 @@ mod damage_tests {
         let mut kept = history.take_kept(&whole).expect("a stream");
         kept.rows = vec![1];
         history.keep(&whole, kept);
-        // Another part of the same screen is read from the same picture, one
-        // with the pointer from its own.
+        // Another region of the same screen shares the cached readback;
+        // capturing with the pointer uses a separate one.
         for (cursor, rows) in [(false, vec![1]), (true, Vec::new())] {
             let part = key(cursor, rect(10, 10, 20, 20));
             history.changes(&part, &scene, &[]);

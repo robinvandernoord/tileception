@@ -128,9 +128,9 @@ pub fn auto_choice(mode: Mode, action: &Action, choices: &[Choice], scope: &Scop
 /// input, `screenshot` (writes anywhere), `quit` or `unlock`.
 const SAFE_VERBS: [&str; 7] = ["tree", "reload", "volume", "mic", "brightness", "media", "dashboard"];
 
-/// `tileception msg <safe verb> ...` and nothing chained onto it, the
-/// update manager's read-only `updates`, `updates history` and the like, and
-/// `tileception greeter show|get|path ...`, which only read.
+/// Returns whether `command` is an unchained `tileception msg <safe verb> ...`,
+/// a read-only update manager command (`updates`, `updates history`, etc.), or
+/// a read-only `tileception greeter show|get|path ...`.
 fn tileception_command(command: &str) -> bool {
     let command = command.trim();
     if command.contains(['|', ';', '&', '`', '$', '>', '<', '\n', '\r']) {
@@ -163,10 +163,10 @@ pub struct PluginCall<'name> {
     pub read_only: bool,
 }
 
-/// Whether a plugin tool goes ahead without asking: in yolo mode, and in
-/// tweak mode for the bundled plugins' tools that only read. A plugin's own
-/// `readOnlyHint` is only a hint, so another plugin's tools are asked about
-/// outside yolo mode. Ask mode asks every time.
+/// Returns whether a plugin tool may run without confirmation: always in yolo
+/// mode, and for read-only bundled plugin tools in tweak mode. Because a
+/// plugin's `readOnlyHint` is only a hint, non-bundled plugin tools require
+/// confirmation outside yolo mode; ask mode always requires confirmation.
 pub fn may_call(mode: Mode, call: PluginCall<'_>) -> bool {
     match mode {
         Mode::Yolo => true,
@@ -433,7 +433,7 @@ mod tests {
         ] {
             assert_eq!(auto_choice(Mode::Config, &action("execute", &[], Some(risky)), &choices(), &places), None);
         }
-        // Commands that only read go ahead too.
+        // Read-only commands are also allowed.
         for fine in [
             "tileception msg updates",
             "tileception msg updates history since 2026-11-10",
@@ -491,10 +491,10 @@ mod tests {
             assert!(!may_call(Mode::Ask, tool), "ask mode asks: {tool:?}");
             assert!(may_call(Mode::Yolo, tool), "yolo goes ahead: {tool:?}");
         }
-        // Tweak: only bundled tools that only read. The smart home is a
-        // plugin like any other.
+        // Tweak mode allows only read-only bundled tools. Smart home is a
+        // non-bundled plugin like any other.
         for tool in [switch_lamp, status, weather, vault, bluetooth] {
-            assert!(!may_call(Mode::Config, tool), "tweak mode asks: {tool:?}");
+            assert!(!may_call(Mode::Config, tool), "tweak mode requires confirmation: {tool:?}");
         }
         assert!(may_call(Mode::Config, adapters));
     }

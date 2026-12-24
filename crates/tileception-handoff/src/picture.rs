@@ -166,8 +166,9 @@ fn changes(before: &[u8], after: &[u8], width: u32, height: u32, areas: &[Area])
     tiles.filter_map(|tile| change(before, width, after, whole, tile)).collect()
 }
 
-/// The smallest part of `tile` around everything that differs between a
-/// picture `width` wide and `after`, the pixels of `place` in the next one.
+/// Returns the smallest area in `tile` covering pixels that differ between
+/// `before` (`width` pixels wide) and `after` (pixels of `place` in the next
+/// picture).
 fn change(before: &[u8], width: u32, after: &[u8], place: Area, tile: Area) -> Option<Area> {
     let stride = width as usize * 4;
     let row = tile.width as usize * 4;
@@ -207,17 +208,18 @@ pub fn cut(area: Area, width: u32, height: u32) -> Vec<Area> {
     tiles
 }
 
-/// Buffers for compressing tiles, kept from one tile to the next.
+/// Buffers for compressing tiles, reused across tiles.
 #[derive(Default)]
 struct Scratch {
-    /// A tile's rows, one after another.
+    /// Contiguous rows of a tile.
     rows: Vec<u8>,
-    /// Its block, in as much room as LZ4 may need.
+    /// Compressed block buffer, sized for the maximum LZ4 output.
     block: Vec<u8>,
 }
 
 impl Scratch {
-    /// A tile's pixels as `lz4_flex::compress_prepend_size` packs them.
+    /// Compresses `tile`'s pixels in the same format as
+    /// `lz4_flex::compress_prepend_size`.
     fn compress(&mut self, pixels: &[u8], width: u32, tile: Area) -> Vec<u8> {
         let stride = width as usize * 4;
         let row = tile.width as usize * 4;
@@ -231,7 +233,7 @@ impl Scratch {
             self.block.resize(most, 0);
         }
         let Ok(length) = lz4_flex::block::compress_into(&self.rows, &mut self.block) else {
-            // Not reached: the block has room for the most it may need.
+            // Unreachable: `self.block` is sized for the maximum LZ4 output.
             return lz4_flex::compress_prepend_size(&self.rows);
         };
         let mut packed = Vec::with_capacity(4 + length);
@@ -254,9 +256,9 @@ pub fn pack_rgba(width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
     Some(lz4_flex::compress_prepend_size(pixels)).filter(|packed| packed.len() <= PICTURE_BUDGET)
 }
 
-/// Decompresses exactly as many bytes as `pixels` holds; false when `packed`
-/// holds more or less. The size the sender claims is only compared: the
-/// memory taken is what the picture's checked size needs.
+/// Decompresses `packed` into `pixels`; returns `false` if the size does not
+/// match. The sender's claimed size is only compared, so memory is allocated
+/// only for the picture's validated size.
 fn decompress(packed: &[u8], pixels: &mut [u8]) -> bool {
     lz4_flex::block::uncompressed_size(packed).is_ok_and(|(claimed, block)| {
         claimed == pixels.len()
@@ -296,21 +298,21 @@ pub fn pack_thumbnail(width: u32, height: u32, pixels: &[u8]) -> Option<Thumbnai
     pack_rgba(width, height, pixels).map(|pixels| Thumbnail { width, height, pixels })
 }
 
-/// The most memory a canvas keeps for decompressing, in bytes: room for 32
-/// whole tiles. A message of flat tiles can need many times that, which every
-/// open window would otherwise hold on to.
+/// Maximum decompression buffer size retained per canvas, in bytes (32 full
+/// tiles). A message of flat tiles can need many times that, which every open
+/// window would otherwise retain.
 const KEPT: usize = 32 * (TILE_WIDTH * TILE_HEIGHT * 4) as usize;
 
-/// Part of a picture: the pixels that `area` has from now on.
+/// A partial picture update: the new pixels for `area`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Patch {
     pub area: Area,
-    /// RGBA rows of the area alone, top to bottom.
+    /// RGBA rows for `area` only, top to bottom.
     pub pixels: Vec<u8>,
 }
 
 impl Patch {
-    /// Whether `area` lies within this one.
+    /// Returns whether `area` lies within `self.area`.
     fn covers(&self, area: Area) -> bool {
         area.left >= self.area.left
             && area.top >= self.area.top
@@ -318,22 +320,23 @@ impl Patch {
             && area.top.saturating_add(area.height) <= self.area.top.saturating_add(self.area.height)
     }
 
-    /// Whether it lies within a picture of this size and has all its pixels.
+    /// Returns whether this patch lies within a `width` by `height` picture and
+    /// contains all its pixels.
     fn fits(&self, width: u32, height: u32) -> bool {
         let whole = Patch { area: Area { left: 0, top: 0, width, height }, pixels: Vec::new() };
         whole.covers(self.area) && self.pixels.len() == self.area.width as usize * self.area.height as usize * 4
     }
 }
 
-/// A picture put back together from its messages, or from what was read of it.
+/// A picture reassembled from its messages or partial reads.
 #[derive(Debug, Default)]
 pub struct Canvas {
     pub width: u32,
     pub height: u32,
     /// RGBA rows, top to bottom.
     pub pixels: Vec<u8>,
-    /// Where `paint` decompresses a message's tiles, one after another. At
-    /// most `KEPT` bytes of it stay between messages.
+    /// Buffer where `paint` decompresses a message's tiles sequentially; capped
+    /// at `KEPT` bytes between messages.
     unpacked: Vec<u8>,
 }
 
@@ -352,8 +355,8 @@ impl Canvas {
         true
     }
 
-    /// Puts a part of the picture in its place. False, changing nothing, when
-    /// it does not lie within the picture.
+    /// Applies `patch` to the picture; returns `false` without modifying it if
+    /// `patch` does not lie within the picture.
     pub fn patch(&mut self, patch: &Patch) -> bool {
         if !patch.fits(self.width, self.height) {
             return false;
@@ -369,8 +372,8 @@ impl Canvas {
         true
     }
 
-    /// The parts of `areas` that `patches` would change. An area that no
-    /// patch covers counts as changed.
+    /// Returns the parts of `areas` that `patches` would change. Any area not
+    /// covered by a patch counts as changed.
     pub fn changes(&self, patches: &[Patch], areas: &[Area]) -> Vec<Area> {
         let mut changed = Vec::new();
         for area in areas {
@@ -627,7 +630,7 @@ mod tests {
         assert!(!canvas.paint(&bad));
         assert!(canvas.pixels.iter().all(|byte| *byte == 0));
         assert!(canvas.paint(&good));
-        // Fewer and smaller tiles than the message before.
+        // Fewer and smaller tiles than the previous message.
         let other = lz4_flex::compress_prepend_size(&[9; 16]);
         assert!(canvas.paint(&with_tile(20, 20, 2, 2, other)));
         for (index, pixel) in canvas.pixels.as_chunks::<4>().0.iter().enumerate() {
@@ -654,11 +657,11 @@ mod tests {
             assert!(canvas.unpacked.capacity() <= KEPT);
         }
         assert_eq!(canvas.pixels, pixels);
-        // Refused at its last tile, after decompressing the others.
+        // Rejected at the last tile after decompressing the others.
         messages[0].tiles.last_mut().expect("has tiles").pixels = packed(12);
         assert!(!canvas.paint(&messages[0]));
         assert!(canvas.unpacked.capacity() <= KEPT);
-        // A small message keeps its buffer for the next.
+        // A small message retains its buffer for reuse.
         assert!(canvas.paint(&with_tile(0, 0, 4, 4, packed(64))));
         assert!(canvas.unpacked.capacity() >= 64);
     }

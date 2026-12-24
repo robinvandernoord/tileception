@@ -41,7 +41,7 @@ pub(super) struct PromptView {
 }
 
 impl PromptView {
-    /// While a step is in flight, its Waiting dots move on.
+    /// Returns when the Waiting dots next advance while a step is in flight.
     pub(super) fn due(&self, now: std::time::Instant) -> crate::redraw::Due {
         if self.pending.is_some() {
             crate::redraw::step(self.started, now, std::time::Duration::from_millis(400))
@@ -50,8 +50,8 @@ impl PromptView {
         }
     }
 
-    /// Whether a field of the step draws a blinking caret: a focused field
-    /// while nothing is in flight. A step that only waits has none.
+    /// Returns whether the current step draws a blinking caret (a focused field
+    /// while nothing is in flight; wait-only steps have none).
     pub(super) fn draws_caret(&self) -> bool {
         self.pending.is_none()
             && matches!(self.current().kind, StepKind::Fields { .. })

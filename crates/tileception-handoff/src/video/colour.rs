@@ -13,16 +13,16 @@ pub struct Planes {
     pub red: Vec<u8>,
 }
 
-/// Pixels of a row converted at a time. Every step over a block is a loop of
-/// a fixed length without branches, in numbers as narrow as the sums allow,
-/// which the compiler turns into vector instructions. What is left of a row
-/// is converted as a block too, padded.
+/// Pixels per row converted in one block. Each pass over a block is a
+/// fixed-length, branchless loop using the narrowest integers the sums allow,
+/// so the compiler emits vector instructions. Trailing pixels are padded and
+/// converted as a block too.
 const BLOCK: usize = 16;
-/// The colour values a block has in a plane.
+/// Number of colour values per block in each chroma plane.
 const HALF: usize = BLOCK / 2;
 
-/// The brightness of a row of RGBA pixels.
-// Inlined into `to_planes`, this and `chroma_row` lose half their speed.
+/// Computes the brightness for a row of RGBA pixels.
+// If inlined into `to_planes`, `luma_row` and `chroma_row` run at half speed.
 #[inline(never)]
 fn luma_row(pixels: &[u8], luma: &mut [u8]) {
     for (pixel, value) in pixels.as_chunks::<4>().0.iter().zip(luma) {
@@ -32,7 +32,7 @@ fn luma_row(pixels: &[u8], luma: &mut [u8]) {
     }
 }
 
-/// The colour of each two by two pixels of two RGBA rows.
+/// Computes the chroma values for each 2x2 pixel block across two RGBA rows.
 #[inline(never)]
 fn chroma_row(upper: &[u8], lower: &[u8], blue_row: &mut [u8], red_row: &mut [u8]) {
     let (upper, upper_rest) = upper.as_chunks::<4>().0.as_chunks::<BLOCK>();
@@ -50,7 +50,7 @@ fn chroma_row(upper: &[u8], lower: &[u8], blue_row: &mut [u8], red_row: &mut [u8
 }
 
 fn chroma_block(above: &[[u8; 4]; BLOCK], below: &[[u8; 4]; BLOCK]) -> ([u8; HALF], [u8; HALF]) {
-    // Two channels at once, in the halves of a number.
+    // Processes two channels at once in the 16-bit halves of a `u32`.
     const CHANNELS: u32 = 0x00ff_00ff;
     let (mut red_blue, mut green) = ([0u32; BLOCK], [0u32; BLOCK]);
     for index in 0..BLOCK {
@@ -78,7 +78,7 @@ fn chroma_block(above: &[[u8; 4]; BLOCK], below: &[[u8; 4]; BLOCK]) -> ([u8; HAL
     (blue_values, red_values)
 }
 
-/// The first of `values`, and zeros after them.
+/// Copies up to `LENGTH` elements from `values` into a zero-padded array.
 fn padded<T: Copy + Default, const LENGTH: usize>(values: &[T]) -> [T; LENGTH] {
     let mut block = [T::default(); LENGTH];
     for (place, value) in block.iter_mut().zip(values) {
@@ -119,7 +119,7 @@ pub fn to_planes(pixels: &[u8], width: u32, area: Area, planes: &mut Planes) -> 
     true
 }
 
-/// The alpha of two RGBA pixels read as one number.
+/// Alpha-channel mask for two RGBA pixels packed in a `u64`.
 const ALPHA: u64 = u64::from_ne_bytes([0, 0, 0, 255, 0, 0, 0, 255]);
 
 /// Whether every pixel of `area` is fully opaque: video carries no alpha, so
@@ -134,19 +134,20 @@ pub fn opaque(pixels: &[u8], width: u32, area: Area) -> bool {
     }
     (area.top..area.top + area.height).all(|line| {
         let start = line as usize * stride + area.left as usize * 4;
-        // Two pixels at a time, and a whole row before looking at the result.
+        // Checks two pixels at a time and combines the whole row before testing
+        // the alpha bits.
         let (pairs, last) = pixels[start..start + area.width as usize * 4].as_chunks::<8>();
         let all = pairs.iter().fold(u64::MAX, |all, pair| all & u64::from_ne_bytes(*pair));
         all & ALPHA == ALPHA && last.last().is_none_or(|alpha| *alpha == 255)
     })
 }
 
-/// Writes a row's colours over its RGBA pixels, leaving their alpha.
+/// Writes a row's colours into its RGBA pixels, preserving alpha.
 fn paint_row(luma: &[u8], blue: &[u8], red: &[u8], pixels: &mut [u8]) {
     let (blocks, rest) = pixels.as_chunks_mut::<4>().0.as_chunks_mut::<BLOCK>();
     let (luma, luma_rest) = luma.as_chunks::<BLOCK>();
-    // Split where the pixels are: with an odd width, the colours of the last
-    // few pixels can fill a block of their own.
+    // Split chroma at `blocks.len() * HALF` to match `blocks`: with an odd
+    // width, the trailing pixels' chroma can fill a block on its own.
     let (blue, blue_rest) = blue.split_at(blocks.len() * HALF);
     let (red, red_rest) = red.split_at(blocks.len() * HALF);
     let colours = blue.as_chunks::<HALF>().0.iter().zip(red.as_chunks::<HALF>().0);
@@ -160,16 +161,17 @@ fn paint_row(luma: &[u8], blue: &[u8], red: &[u8], pixels: &mut [u8]) {
     }
 }
 
-/// With `light` as brightness less 16 and colours less 128, a pixel is
+/// With `light` as `luma - 16` and chroma values minus 128, each pixel's
+/// channels are:
 ///
 /// - red: `(298 * light + 409 * red + 128) >> 8`
 /// - green: `(298 * light - 100 * blue - 208 * red + 128) >> 8`
 /// - blue: `(298 * light + 516 * blue + 128) >> 8`
 ///
-/// Those sums need more than 16 bits. The multiples of 256 in the factors
-/// (298 is 256 + 42, 409 is 256 + 153, 208 is 256 - 48, 516 is 512 + 4) are
-/// whole steps after the shift, so they are added there; the outcome is the
-/// same and the rest fits in 16 bits.
+/// Those sums overflow 16 bits. The multiples of 256 in the coefficients (298 =
+/// 256 + 42, 409 = 256 + 153, 208 = 256 - 48, 516 = 512 + 4) are whole integers
+/// after the right shift, so they are added afterwards. The result is identical
+/// and the remainder fits in 16 bits.
 fn paint_block(luma: &[u8; BLOCK], blue: &[u8; HALF], red: &[u8; HALF], pixels: &mut [[u8; 4]; BLOCK]) {
     let clip = |value: i16| value.clamp(0, 255) as u16;
     let (mut blues, mut reds) = ([0i16; BLOCK], [0i16; BLOCK]);
@@ -182,7 +184,8 @@ fn paint_block(luma: &[u8; BLOCK], blue: &[u8; HALF], red: &[u8; HALF], pixels: 
         reds[index * 2 + 1] = value;
     }
     let lights = luma.map(|value| i16::from(value) - 16);
-    // Each pixel in two halves: red with green, and blue.
+    // Store each pixel in two 16-bit halves: red and green in `low`, blue in
+    // `high`.
     let (mut low, mut high) = ([0u16; BLOCK], [0u16; BLOCK]);
     for index in 0..BLOCK {
         let (light, blue, red) = (lights[index], blues[index], reds[index]);
@@ -295,8 +298,8 @@ mod tests {
         .collect()
     }
 
-    /// Every width up to a few blocks, so both the blocks and what is left
-    /// after them are compared with the formulas written out for one pixel.
+    /// Tests every width across several blocks so both full blocks and trailing
+    /// pixels are checked against the per-pixel formulas.
     #[test]
     fn rows_of_any_width_match_the_formulas() {
         let stride = 50u32;
@@ -371,8 +374,8 @@ mod tests {
         }
     }
 
-    /// Brightness and colours no encoder makes from RGB too: a decoder may
-    /// give any.
+    /// Includes luma and chroma combinations that no RGB encoder produces,
+    /// since a decoder may output any values.
     #[test]
     fn any_brightness_and_colours_paint_as_the_formulas_say() {
         let clip = |value: i32| (value >> 8).clamp(0, 255) as u8;

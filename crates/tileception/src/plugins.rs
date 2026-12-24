@@ -212,7 +212,8 @@ pub struct Settings {
     warnings: Vec<String>,
     /// What the bundled plugins' manifests depend on.
     pub bundled: crate::bundled::Options,
-    /// `[home] enabled = false`, from when the smart home was built in.
+    /// Whether `[home] enabled = false` is set, from when the smart home was
+    /// built in.
     pub smart_home_off: bool,
 }
 
@@ -2153,7 +2154,7 @@ fn wait_for_bell_until(wake: &UnixDatagram, limit: Option<Duration>) {
     while wake.recv(&mut buffer).is_ok() {}
 }
 
-/// Where packages put their plugins' manifests.
+/// Directory where packages install plugin manifests.
 pub(crate) const SYSTEM_MANIFESTS: &str = "/usr/share/tileception/plugins";
 
 /// Highest-priority manifests are visited first so prefix collisions have a
@@ -3177,8 +3178,8 @@ mod tests {
         // Not with a launcher source or bar chips: only with a [lock] block.
         assert!(!settings.plugins["plain"].on_lock_screen());
         assert!(settings.plugins["shown"].on_lock_screen());
-        // The smart home's manifest has the block; the config switches it
-        // off and keeps the rest of the manifest.
+        // The smart home manifest includes the `[lock]` block; the config
+        // disables it while keeping the rest of the manifest.
         let mut home: PluginConfig = toml::from_str(include_str!("../../tileception-home/home.toml")).unwrap();
         assert!(home.on_lock_screen() && home.in_bar());
         overlay(&mut home, settings.plugins["home"].clone());

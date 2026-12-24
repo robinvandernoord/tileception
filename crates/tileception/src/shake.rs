@@ -201,7 +201,7 @@ impl Shake {
 }
 
 impl crate::state::Tileception {
-    /// Every frame while the pointer is enlarged or bursting.
+    /// Returns `Due` for every frame while the pointer is enlarged or bursting.
     pub(crate) fn shake_due(&self, now: Instant) -> crate::redraw::Due {
         crate::redraw::Due::every(self.config.file.pointer.shake_to_find && self.shake.active(now))
     }

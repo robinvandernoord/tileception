@@ -1,11 +1,9 @@
 //! Pictures of this machine's windows shown on another.
 //!
-//! Once a frame, each such window is drawn into a texture of its own. What
-//! changed since the last picture (the damage) is read back and handed to a
-//! thread that keeps the whole picture up to date with it, compresses it and queues it behind other traffic. Only a few
-//! small pictures may be on their way at once (see `InFlight`); after that the
-//! next one waits until the other machine says they arrived, so a slow network
-//! lowers the rate instead of piling pictures up.
+//! Once per frame, each such window is drawn into its own texture. Damaged regions since the last picture are read back
+//! and passed to a worker thread that updates the full picture, compresses it and queues it behind other traffic. Only
+//! a few small pictures may be in flight at once (see `InFlight`); further pictures wait for acknowledgement from the
+//! peer, so a slow network lowers the rate instead of building a backlog.
 //!
 //! Where both machines have the video codec, the thread also looks for a
 //! part of the window that plays video and sends that part as H.264 while
@@ -131,8 +129,8 @@ impl InFlight {
     }
 }
 
-/// What was read back of a picture, the areas of it that changed, and where
-/// the window and its popups are in it.
+/// Read-back pixels for a picture, its changed areas, and the bounds of the
+/// window and its popups.
 pub(crate) struct Captured {
     changes: Changes,
     body: Area,
@@ -177,11 +175,13 @@ impl CursorCapture {
     }
 }
 
-/// What changed in a picture since the one before.
+/// Changes in a picture since the previous one.
 struct Changes {
-    /// The new pixels. Every area in `changed` lies within one of them.
+    /// Updated pixel patches; every area in `changed` lies within one of these
+    /// patches.
     patches: Vec<Patch>,
-    /// The first patch is the whole picture, whatever came before it.
+    /// True if the first patch covers the whole picture, regardless of previous
+    /// state.
     whole: bool,
     changed: Vec<Area>,
 }
@@ -193,7 +193,8 @@ struct Job {
     changes: Changes,
 }
 
-/// The last picture sent, whose pixels are the worker's `frame`.
+/// Metadata for the last picture sent; its pixels are stored in the worker's
+/// `frame`.
 struct Last {
     round: u64,
     header: Header,
@@ -379,10 +380,10 @@ impl Mailbox {
 pub(crate) struct Stream {
     texture: Option<GlesTexture>,
     damage: Option<OutputDamageTracker>,
-    /// The thread has no picture that what changes next belongs to: it needs
-    /// a whole one.
+    /// True when the worker has no picture that the next changes apply to, so
+    /// it needs a full one.
     whole: bool,
-    /// Memory of patches the thread is done with, for the next ones.
+    /// Recycled patch buffers returned by the worker thread for reuse.
     spares: mpsc::Receiver<Vec<u8>>,
     /// The picture's size in pixels.
     size: (i32, i32),
@@ -441,7 +442,7 @@ struct Worker<O: Outlet> {
     shown_round: u64,
     /// The window as last captured, kept up to date with each job's patches.
     frame: Canvas,
-    /// Takes the patches' memory back to the capturing side.
+    /// Returns used patch buffers to the capturing side for reuse.
     spares: mpsc::Sender<Vec<u8>>,
     /// The last picture sent, for sending its video area as tiles once the
     /// video stands still.
@@ -504,13 +505,13 @@ impl<O: Outlet> Worker<O> {
         true
     }
 
-    /// Brings `frame` up to date with a picture. False when its patches do
-    /// not belong to the frame there is.
+    /// Updates `frame` with the incoming patches. Returns `false` if the
+    /// patches do not match the current frame.
     fn update(&mut self, header: &Header, patches: Vec<Patch>, whole: bool) -> bool {
         let mut patches = patches.into_iter();
         let mut fits = (self.frame.width, self.frame.height) == (header.width, header.height);
         if whole && let Some(patch) = patches.next() {
-            // It takes the frame's place, so nothing is copied.
+            // Replaces `frame.pixels` with the full patch without copying.
             fits = patch.pixels.len() == header.width as usize * header.height as usize * 4;
             self.frame.width = header.width;
             self.frame.height = header.height;
@@ -521,7 +522,7 @@ impl<O: Outlet> Worker<O> {
         }
         for patch in patches {
             fits = fits && self.frame.patch(&patch);
-            // The stream may be gone, and its spares with it.
+            // The stream and its spares receiver may already be dropped.
             let _ = self.spares.send(patch.pixels);
         }
         fits
@@ -544,11 +545,11 @@ impl<O: Outlet> Worker<O> {
         {
             self.pieces.clear();
         }
-        // Compared with the frame before, so before that is updated.
+        // Compare against the previous frame before updating `self.frame`.
         let since_last = self.since_last(&job);
         let Job { round, header, changes: Changes { patches, whole, changed: damaged } } = job;
         if !self.update(&header, patches, whole) {
-            tracing::warn!("handoff: a picture of window {} does not fit the one before", header.window);
+            tracing::warn!("handoff: picture for window {} does not match the previous frame", header.window);
             return true;
         }
         if self.video.is_none() {
@@ -605,7 +606,8 @@ impl<O: Outlet> Worker<O> {
         } else {
             self.send_tiles(round, &header, &tiles)
         };
-        // Only while video plays: its area is sent once it stands still.
+        // Keep `self.last` only while video plays so its area can be sent once
+        // it stands still.
         self.last = (playing.is_some() || !self.pieces.is_empty()).then_some(Last { round, header });
         sent
     }
@@ -620,8 +622,9 @@ impl<O: Outlet> Worker<O> {
         if pixels(&areas) * 2 >= pixels(&damaged) { damaged } else { areas }
     }
 
-    /// What of a new picture differs from the last one, while video plays:
-    /// what was sent as video is not known exactly; the picture is.
+    /// Returns which areas of `job` differ from the previous picture while
+    /// video plays, since the exact pixels sent as video are unknown whereas
+    /// the captured picture is known.
     fn since_last(&self, job: &Job) -> Option<Vec<Area>> {
         let last = self.last.as_ref()?;
         ((last.header.width, last.header.height) == (job.header.width, job.header.height))
@@ -668,7 +671,7 @@ impl<O: Outlet> Worker<O> {
             return true;
         };
         if !self.current(last.round) {
-            // The next picture is a whole one.
+            // The next picture will be captured in full.
             self.frame = Canvas::default();
             self.pieces.clear();
             return true;
@@ -707,8 +710,8 @@ impl<O: Outlet> Worker<O> {
     /// No picture came for a while: a video that stands still is sent as
     /// tiles, from the last picture. False when the connection is gone.
     fn still(&mut self) -> bool {
-        // A capture from before a pause is not sent, so not kept either.
-        // The next one is whole.
+        // A capture from before a pause is neither sent nor kept; the next
+        // picture will be captured in full.
         if self.last.as_ref().is_some_and(|last| !self.current(last.round)) {
             self.last = None;
             self.frame = Canvas::default();
@@ -874,7 +877,7 @@ impl Stream {
         self.unanswered = None;
     }
 
-    /// The next picture is a whole one.
+    /// Resets the stream so the next picture is full.
     fn start_over(&mut self) {
         self.texture = None;
         self.damage = None;
@@ -1220,8 +1223,9 @@ fn capture(
     Ok(changes.map(|changes| Captured { changes, body, popups }))
 }
 
-/// Draws `elements` into a stream's texture, `size` pixels large, and reads
-/// back what changed since the last time, or nothing when nothing did.
+/// Draws `elements` into `stream`'s texture at `size` pixels and reads back
+/// regions changed since the previous capture, returning `None` if nothing
+/// changed.
 fn draw_changes(
     renderer: &mut GlesRenderer,
     stream: &mut Stream,
@@ -1231,7 +1235,8 @@ fn draw_changes(
 ) -> Result<Option<Changes>, String> {
     let changes = try_draw_changes(renderer, stream, elements, size, clear);
     if changes.is_err() {
-        // The damage is counted as seen, and its pixels never came.
+        // Damage was already recorded as seen, but its pixels were not read
+        // back.
         stream.start_over();
     }
     changes
@@ -1283,7 +1288,7 @@ fn try_draw_changes(
     Ok(Some(Changes { patches, whole, changed: damaged.into_iter().map(area).collect() }))
 }
 
-/// A rectangle within a picture as an area of it.
+/// Converts a picture rectangle into an `Area`.
 fn area(rect: Rectangle<i32, Buffer>) -> Area {
     Area {
         left: rect.loc.x.max(0) as u32,
@@ -1466,12 +1471,13 @@ mod tests {
         Job { round, header, changes: whole_picture(moving(step), vec![changed]) }
     }
 
-    /// A picture read back in full, of which `changed` is new.
+    /// Builds a full-picture `Changes` value with `changed` marked as updated.
     fn whole_picture(pixels: Vec<u8>, changed: Vec<Area>) -> Changes {
         Changes { patches: vec![Patch { area: whole(), pixels }], whole: true, changed }
     }
 
-    /// The same job with only the parts around `changed` read back.
+    /// Converts `job` to a partial readback containing only patches around
+    /// `changed`.
     fn patched(job: Job) -> Job {
         let Job { round, header, changes } = job;
         let pixels = &changes.patches[0].pixels;
@@ -1577,16 +1583,17 @@ mod tests {
         assert!(worker.last.is_some());
         let exact = recorder.take();
         assert!(exact.iter().any(|message| matches!(message, Message::WindowPicture(_))), "{exact:?}");
-        // And later video ends: nothing is left to send of it.
+        // Once video ends, nothing remains to send.
         set_clock(&mut worker, when + video::detect::LEAVE + FRAME);
         assert!(worker.still());
         assert_eq!(worker.video.as_ref().and_then(video::Sender::playing), None);
         assert!(worker.last.is_none(), "kept for nothing");
     }
 
-    /// What a stream's thread sends for a run of pictures: typing in two
-    /// places, a redraw that changes nothing, a video that starts and stops,
-    /// a dropped picture and another size. `delta` reads back only damage.
+    /// Runs the stream worker through a sequence of pictures (typing in two
+    /// places, an unchanged redraw, video starting and stopping, a dropped
+    /// picture and a resize). When `delta` is true, only damaged regions are
+    /// read back.
     fn sent_for_a_run(codec: Option<Codec>, delta: bool) -> (Vec<Message>, Vec<u8>) {
         let recorder = Recorder::default();
         let mut worker = make_worker(recorder.clone(), Arc::new(AtomicU64::new(0)), codec);
@@ -1626,7 +1633,8 @@ mod tests {
             if step == 1 {
                 changed.push(clock);
             }
-            // One was dropped on its way: the next is read back whole.
+            // A picture was dropped in transit, so the next is read back in
+            // full.
             give(&mut worker, &pixels, changed, step == 30);
         }
         for wait in [video::detect::STILL, video::detect::LEAVE + FRAME] {
@@ -1665,7 +1673,7 @@ mod tests {
             job.changes = Changes { patches: vec![Patch { area, pixels }], whole, changed: vec![area] };
             job
         };
-        // A part of a picture the thread never had is not sent.
+        // A partial update for a picture the worker does not have is not sent.
         assert!(worker.picture(resized(false, Area { left: 1, top: 1, width: 4, height: 4 })));
         assert!(recorder.take().is_empty());
         assert!(worker.picture(resized(true, Area { left: 0, top: 0, width: 20, height: 10 })));
@@ -1689,7 +1697,8 @@ mod tests {
         while stream.busy.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        // The first whole picture became the frame; there was none before it.
+        // The first full picture became the frame; there was no prior frame to
+        // return.
         let spares: Vec<usize> = stream.spares.try_iter().map(|spare| spare.capacity()).collect();
         assert_eq!(spares, [length]);
     }

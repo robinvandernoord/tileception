@@ -1,7 +1,7 @@
 //! Renders a plugin's `tileception://settings` panel block as a Settings page. The sidebar lists
 //! plugin pages after the built-in pages. Each group becomes a titled card in a single column. A
-//! group that starts folded has its title inside the card, which folds and unfolds it.
-//! The page supports text, secret and choice fields, switches, rows, buttons and notes. Fields use
+//! group that starts folded places its title inside the card to fold and unfold it. The page
+//! supports text, secret and choice fields, switches, rows, buttons and notes. Fields use
 //! `text_input` and `text::field`. Buttons use `Painter::button`.
 //!
 //! Field, choice and switch edits enable Apply changes and Discard, just like built-in settings.
@@ -12,7 +12,7 @@
 //! The format has no validation rules.
 //!
 //! Buttons such as Test and Connect run their actions immediately and receive the current draft
-//! values. An answer with `applied` says that the plugin took them, which clears the draft.
+//! values. A response with `applied` indicates the plugin accepted them and clears the draft.
 
 use std::collections::{HashMap, HashSet};
 
@@ -82,7 +82,7 @@ struct Draft {
     status: Option<(Status, Option<Status>)>,
     /// Submitted secret fields without validation errors. Show them as saved until Settings closes.
     saved: HashSet<String>,
-    /// Groups folded or unfolded by hand, by title.
+    /// Manually folded or unfolded groups, keyed by title.
     folds: HashMap<String, Fold>,
 }
 
@@ -207,7 +207,7 @@ pub(super) enum Laid {
     },
     /// A line between items in a card.
     Line(Rect),
-    /// The heading of a card that folds.
+    /// Heading of a folding card.
     Fold {
         title: String,
         folded: bool,
@@ -257,7 +257,7 @@ impl PluginFrame {
 /// One card on the page and the items in it.
 struct Card<'a> {
     title: &'a str,
-    /// The group, when it starts folded: its title then folds the card.
+    /// Source group when it starts folded, making its title toggle the card.
     folds: Option<&'a Group>,
     items: Vec<&'a Item>,
 }
@@ -291,7 +291,8 @@ fn cards(items: &[Item]) -> Vec<Card<'_>> {
     cards
 }
 
-/// Whether the card shows only its heading. A field with an error stays in view.
+/// Returns whether the card shows only its heading. A field with an error stays
+/// visible.
 fn is_folded(card: &Card<'_>, draft: Option<&Draft>) -> bool {
     let Some(group) = card.folds else { return false };
     let wrong = card.items.iter().any(
@@ -342,8 +343,8 @@ fn switch_rows(block: &Block) -> Vec<&Row> {
     found
 }
 
-/// Checks whether to mark an empty secret field as saved because the plugin marked it as saved or
-/// accepted it from this page without saying whether it kept it.
+/// Returns whether to mark an empty secret field as saved: true if the plugin reported it as
+/// saved, or accepted it from this page without specifying whether it was kept.
 fn reads_saved(field: &Field, saved: &HashSet<String>) -> bool {
     field.secret && field.saved.unwrap_or_else(|| saved.contains(&field.key))
 }
@@ -475,8 +476,8 @@ impl Tileception {
         if !self.settings.open {
             return;
         }
-        // A tool's status holds until the footer says something else, also when that returns to
-        // what it was.
+        // Clear a tool's status once the footer changes, so it does not reappear if the footer
+        // later reverts to its previous value.
         let footers: HashMap<String, Option<Status>> = self
             .settings_plugin_pages()
             .iter()
@@ -884,7 +885,8 @@ impl Tileception {
             Ok(answer) => {
                 let (errors, status) = read_answer(&answer);
                 accepted = errors.is_empty();
-                // Without a status of its own, the answer leaves the footer's.
+                // Clear the previous status so a response without one shows the
+                // footer status.
                 draft.status = None;
                 if applied.is_none() && accepted && answer["applied"] == true {
                     draft.drop_edits();
@@ -1120,7 +1122,8 @@ impl Tileception {
                         .controls
                         .get(index)
                         .is_some_and(|(_, control)| matches!(control, Control::Fold(name, _) if name == title)));
-                    // Inside the card's border, its label in line with the card's text.
+                    // Inset inside the card border so the label aligns with the card
+                    // text.
                     let inside = Rect::new(rect.x + 4., rect.y + 4., rect.w - 8., rect.h - 8.);
                     let heading = Button::quiet(title).disclosure(!folded).focused(focused);
                     painter.button(inside, heading, rect.contains(pointer));
@@ -1421,7 +1424,7 @@ mod tests {
         assert!(!reads_saved(found[1], &none));
         // Show Saved after a successful submission from this page.
         assert!(reads_saved(found[1], &["other".to_string()].into_iter().collect()));
-        // Unless the plugin says it did not keep it.
+        // Do not show Saved when the plugin reports the secret was not kept.
         assert!(!reads_saved(found[3], &["dropped".to_string()].into_iter().collect()));
         // The saved marker applies only to secret fields.
         assert!(!reads_saved(found[2], &none));

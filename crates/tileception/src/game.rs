@@ -725,7 +725,7 @@ impl Tileception {
         bypass
     }
 
-    /// When the toast next changes by itself.
+    /// Returns when the toast next needs a redraw.
     pub fn game_toast_due(&self, now: Instant) -> crate::redraw::Due {
         self.game.toast.map_or(crate::redraw::Due::Never, |(shown, _)| {
             crate::osd::fading_due(shown, shown + TOAST, now, FADE_IN, FADE_OUT)

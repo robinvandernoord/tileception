@@ -1220,9 +1220,10 @@ const EXAMPLES: [&str; 3] =
     ["Make the gaps between windows smaller", "Use Ghostty as my terminal", "Why is my wallpaper not showing?"];
 
 impl Tileception {
-    /// When the Wizard next changes by itself: sliding in, its caret, its
-    /// waiting dots and a Copied mark going. Drawn in a window, it is drawn
-    /// only when it changes, but its client still looks for changes.
+    /// Returns when the Wizard next needs a redraw: sliding in, caret blink,
+    /// waiting dots, or clearing a Copied mark. When shown in a window, it only
+    /// redraws when its contents change, though its client still checks for
+    /// updates.
     pub(crate) fn doctor_due(&self, now: Instant) -> crate::redraw::Due {
         use crate::redraw::Due;
         let doctor = &self.doctor;
@@ -1230,9 +1231,9 @@ impl Tileception {
             return Due::Never;
         }
         let mut due = Due::every(!doctor.windowed && doctor.opened.elapsed().as_secs_f64() < 0.2);
-        // The caret blinks only while typing goes to the field, as drawn:
-        // not after a click outside gave the keyboard back, nor while the
-        // keyboard is on a button or row.
+        // The caret blinks only while the text field has keyboard focus,
+        // matching what is drawn: not after clicking outside or while focus is
+        // on a button or row.
         if !doctor.windowed && self.doctor_has_keys() && self.doctor_focus().is_none() {
             due = due.min(crate::redraw::caret(doctor.edited, now));
         }

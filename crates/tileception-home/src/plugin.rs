@@ -1,12 +1,12 @@
-//! The plugin itself: Tuya lights, plugs, sensors and air conditioners on
-//! the LAN. It owns the device connections, so everything that controls them
+//! The smart home plugin for Tuya lights, plugs, sensors and air conditioners
+//! on the LAN. It owns the device connections, so everything that controls them
 //! goes through it: the panel block, the bar chip, `home` in the launcher,
 //! `tileception msg plugin home ...` and key bindings. The lock screen gets
-//! only the indoor temperature, to read.
+//! only the indoor temperature, read-only.
 //!
-//! It follows the device file: when an import on its Settings page or
-//! `tileception-home import` writes it, the plugin connects again. Once at
-//! start it refreshes the inventory from the cloud, when the file allows.
+//! Watches the device file and reconnects when an import on the Settings page
+//! or `tileception-home import` updates it. On startup, it refreshes the
+//! inventory from the cloud once if the file allows.
 
 use std::{
     collections::HashMap,
@@ -33,7 +33,7 @@ use crate::{
     store::{self, DeviceFile, Readings},
 };
 
-/// Everything that shows the devices.
+/// Resources that display the devices.
 const SHOWN: [&str; 4] = [PANEL, BAR, LOCK, SETTINGS];
 /// How often the device file is checked for changes.
 const WATCH: Duration = Duration::from_secs(2);
@@ -78,7 +78,7 @@ pub struct HomePlugin {
 }
 
 impl HomePlugin {
-    /// A plugin for the device file at `devices`, or the usual one.
+    /// Creates a plugin for the device file at `devices`, or the default path.
     pub fn new(devices: Option<&str>) -> Self {
         let path = devices.map(expand_home).or_else(store::default_path);
         Self {
@@ -462,7 +462,7 @@ impl HomePlugin {
         self.page.block(&Shown { path: self.path.as_deref(), live, problem })
     }
 
-    /// Takes the Settings page's values; `connect` also fetches the devices.
+    /// Applies the Settings page values; `connect` also fetches the devices.
     fn submit(&mut self, arguments: &Value, connect: bool) -> Result<Value, String> {
         let heard = self.service.as_ref().map(HomeService::discovered);
         let (answer, started) =
@@ -584,7 +584,7 @@ impl HomePlugin {
         json!({ "rows": rows })
     }
 
-    /// A command as typed or bound to a key.
+    /// Parses and runs a command as typed or bound to a key.
     fn command(&mut self, text: &str) -> Result<String, String> {
         let command = command::parse(text)?;
         if self.service.is_none() {
@@ -697,15 +697,11 @@ impl Plugin for HomePlugin {
             room,
             tool("all_off", "Switch off every light and plug that is on, never climate devices", &[]),
             tool("next_climate", "Show the next climate device in the panel", &["device"]),
-            tool(
-                "command",
-                "Run a command written as text, such as `toggle Lamp`, `brightness Lamp 40` or `why Lamp`",
-                &["text"]
-            ),
+            tool("command", "Run a text command, such as `toggle Lamp`, `brightness Lamp 40` or `why Lamp`", &["text"]),
             status,
             why,
-            tool("settings_apply", "Save the Settings page's values", &[]),
-            tool("connect", "Fetch the devices from the Tuya cloud with the Settings page's values", &[]),
+            tool("settings_apply", "Save the Settings page values", &[]),
+            tool("connect", "Fetch devices from the Tuya cloud using the Settings page values", &[]),
             tool("stop_import", "Stop fetching the devices", &[]),
         ])
     }
@@ -853,7 +849,7 @@ impl Plugin for HomePlugin {
     }
 }
 
-/// `path` with a leading `~/` in the home folder.
+/// Expands a leading `~/` in `path` to the home directory.
 fn expand_home(path: &str) -> PathBuf {
     match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
         (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
@@ -861,7 +857,8 @@ fn expand_home(path: &str) -> PathBuf {
     }
 }
 
-/// "now", "4 min", "2 h", "3 d": how long ago something happened.
+/// Formats how long ago `when` occurred, such as "now", "4 min", "2 h" or "3
+/// d".
 fn ago(when: SystemTime) -> String {
     let secs = when.elapsed().map_or(0, |duration| duration.as_secs());
     match secs {
@@ -1216,7 +1213,7 @@ mod tests {
         }
         assert!(rows > 0);
         assert!(block.footer.is_some());
-        // As the protocol names things.
+        // Verify the JSON uses the protocol's field names.
         let value = plugin.read(PANEL).unwrap();
         let group =
             &value["views"][0]["items"].as_array().unwrap().iter().find(|item| item["type"] == "group").unwrap();
@@ -1247,7 +1244,7 @@ mod tests {
         assert!(plugin.block().active > 0);
         let rows = plugin.search("");
         assert_eq!(rows["rows"][0]["title"], "All lights off");
-        // The chip names what is on.
+        // The bar chip shows what is on.
         let chip = plugin.bar().chips.pop().expect("a chip while something is on");
         assert!(chip.label.contains(" on") || chip.label.contains(&light.name), "{}", chip.label);
         plugin.all_off().unwrap();

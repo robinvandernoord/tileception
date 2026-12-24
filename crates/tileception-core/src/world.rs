@@ -926,8 +926,8 @@ impl World {
         self.camera.progress(now) < 1.0
     }
 
-    /// Whether the camera moves by itself at `now`: a move under way that no
-    /// gesture holds. A held camera moves only when the fingers do.
+    /// Returns whether the camera is animating on its own at `now`, not held by
+    /// a gesture. A held camera moves only when the fingers move.
     pub fn moves_by_itself(&self, now: f64) -> bool {
         self.camera.held.is_none() && self.is_animating(now)
     }
@@ -2608,7 +2608,7 @@ mod tests {
         assert!(world.view(1.0).approx_eq(&world.view(5.0), 1e-9));
         assert!(world.view(5.0).approx_eq(&start.zoom_lerp(&target, 0.5), 1e-9));
         assert!(world.is_animating(5.0));
-        // Nor do they need a frame while the fingers rest.
+        // Held views do not need a frame while the fingers are still.
         assert!(!world.moves_by_itself(5.0));
 
         // Cancelled: framing and focus go back, the camera glides home.

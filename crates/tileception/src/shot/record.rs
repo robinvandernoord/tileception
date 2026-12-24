@@ -392,7 +392,8 @@ struct Controls {
 }
 
 impl Tileception {
-    /// While recording, its dot blinks and its time counts the seconds.
+    /// Returns the next redraw time while recording, for the blinking dot and
+    /// the time in seconds.
     pub(crate) fn recording_due(&self, now: Instant) -> crate::redraw::Due {
         self.recording.as_ref().map_or(crate::redraw::Due::Never, |recording| {
             let second = Duration::from_secs(1);

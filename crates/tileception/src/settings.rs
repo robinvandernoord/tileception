@@ -1442,8 +1442,8 @@ impl Tileception {
         self.schedule_render();
     }
 
-    /// Forgets unapplied changes and every screen, editor and picker that
-    /// holds some.
+    /// Discards unapplied changes and clears every screen, editor and picker
+    /// holding them.
     fn settings_drop_draft(&mut self) {
         let settings = &mut self.settings;
         settings.close_confirm = None;
@@ -3148,8 +3148,8 @@ impl Tileception {
         lines.into_iter().map(|(label, value)| (label.to_string(), value)).collect()
     }
 
-    /// When Settings next changes by itself on screen: the screens'
-    /// names going, and a sound sample ending.
+    /// Returns when Settings next updates on its own: when screen-name overlays
+    /// expire or a sound sample ends.
     pub(crate) fn settings_due(&self, now: std::time::Instant) -> crate::redraw::Due {
         use crate::redraw::Due;
         if !self.settings.open {
@@ -3162,8 +3162,8 @@ impl Tileception {
         identify.min(sound)
     }
 
-    /// When a built-in window (Settings, Updates, the Wizard in a window)
-    /// next looks for a frame to draw.
+    /// Returns when a built-in window (Settings, Updates, or the Wizard in a
+    /// window) next needs a frame drawn.
     pub(crate) fn client_windows_due(&self, _now: std::time::Instant) -> crate::redraw::Due {
         [self.settings.client.as_ref(), self.doctor.client.as_ref(), self.updates.window.client.as_ref()]
             .into_iter()

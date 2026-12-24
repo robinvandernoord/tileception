@@ -1,4 +1,4 @@
-//! Fetching the devices from the Tuya cloud into the device file, for the
+//! Imports devices from the Tuya cloud into the device file, used by the
 //! command line and the Settings page.
 
 use std::{path::Path, time::Duration};
@@ -18,7 +18,7 @@ pub fn import_devices(
         progress("Looking for devices on this network (15 seconds)...");
         crate::discovery::scan(Duration::from_secs(15))
     } else {
-        progress("Using discovery from the running connection...");
+        progress("Using addresses from the running connection...");
         Vec::new()
     };
     let previous = store::load(file).ok();

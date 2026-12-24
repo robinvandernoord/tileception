@@ -25,8 +25,8 @@ pub enum Task {
     Install(Vec<String>),
     /// Install named updates while keeping skipped packages at exact versions.
     InstallKeeping { names: Vec<String>, keep: Vec<String> },
-    /// Install these packages, which are not installed yet, from freshly
-    /// read package lists.
+    /// Refresh the package lists, then install these packages, which are not
+    /// installed yet.
     Add(Vec<String>),
     /// The kernel queue: packages to install and to remove in one
     /// transaction, purging the configuration of what goes or keeping it.
@@ -656,9 +656,9 @@ pub fn run(task: &Task, line: &mut dyn FnMut(&str)) -> Result<(), String> {
                 }
                 _ => {}
             }
-            // A repair goes on after dpkg fails: settling dependencies may fix it.
-            // Packages may be known already when the lists cannot be read;
-            // what decides is the install, which is last.
+            // Continue a repair even if dpkg fails, as resolving dependencies may
+            // fix it. For Add, packages may already be known when the lists cannot
+            // be read; the final install step decides.
             if result.is_err() && !matches!(task, Task::Repair | Task::Add(_)) {
                 break;
             }

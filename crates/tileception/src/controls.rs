@@ -127,10 +127,12 @@ fn slider_value(track: Rect, max: u32, pointer_x: f64) -> u32 {
 }
 
 impl Tileception {
-    /// A media card that is showing counts the seconds played.
+    /// Returns when a visible media card next needs a redraw to update the
+    /// seconds played.
     pub(crate) fn media_due(&self, now: Instant) -> crate::redraw::Due {
-        // Only a known length shows the time played and a progress bar; a
-        // live stream shows just the player's name, which stays put.
+        // Only tracks with a known length show the time played and a progress
+        // bar; a live stream shows just the player's name, which does not
+        // change.
         let playing = self
             .media
             .snapshot

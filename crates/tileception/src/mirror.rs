@@ -41,7 +41,7 @@ enum Handover {
     /// Drawn by the primary, sampled by the secondary GPU.
     Shared(Dmabuf),
     /// Drawn on the primary, read back into `pixels` and uploaded from there.
-    /// What changed passes through `staging`, whose memory is used again.
+    /// Changed regions pass through the reused `staging` buffer.
     Memory { texture: GlesTexture, pixels: Vec<u8>, staging: Vec<u8> },
 }
 

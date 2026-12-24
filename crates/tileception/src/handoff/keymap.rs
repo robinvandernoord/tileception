@@ -1,14 +1,12 @@
 //! Keyboard layouts across machines.
 //!
-//! Each machine's keyboard follows only that machine's own pointer, and its
-//! keys mean what its own layout says wherever they go: a machine tells the
-//! others the layout it types with (xkb's names and which of its layouts is
-//! active), and keys from another machine are typed here with that layout,
-//! its shortcuts included. Programs see one keyboard, so its keymap changes
-//! when a key comes from another keyboard than the last; each keyboard's
-//! Caps Lock and Num Lock states are restored when it types again. Peers also
-//! send their Num Lock state, including the state set at startup and changes
-//! made while forwarding keys.
+//! Each machine's keyboard follows only its own pointer and uses its own layout
+//! everywhere. Each machine sends peers its XKB layout names and active layout,
+//! and remote keys are applied locally with that layout, including shortcuts.
+//! Programs see a single keyboard, so its keymap switches whenever input
+//! arrives from a different keyboard, restoring that keyboard's Caps Lock and
+//! Num Lock states. Peers also send their Num Lock state, including the state
+//! set at startup and changes made while forwarding keys.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -121,8 +119,9 @@ impl Tileception {
         }
     }
 
-    /// Clears the last sent state so each peer gets Num Lock before its next key.
-    /// Forwarding a key can change Num Lock both locally and on the destination.
+    /// Clears the last sent state so each peer receives the Num Lock state before
+    /// its next key. Forwarding a key can change Num Lock both locally and on the
+    /// destination.
     pub(crate) fn num_lock_told_again(&mut self) {
         self.handoff.layouts.told_num_lock.clear();
     }

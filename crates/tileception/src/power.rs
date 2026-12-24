@@ -482,8 +482,8 @@ impl Tileception {
         }
     }
 
-    /// When the power menu next changes by itself: opening, and the time it
-    /// offers to wake at, which follows the clock.
+    /// Returns when the power menu next updates on its own, for its opening
+    /// animation and the wake time that follows the clock.
     pub(crate) fn power_menu_due(&self, now: std::time::Instant) -> crate::redraw::Due {
         self.power_menu.as_ref().map_or(crate::redraw::Due::Never, |menu| {
             crate::redraw::Due::until(menu.opened + std::time::Duration::from_millis(160), now)

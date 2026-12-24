@@ -136,17 +136,17 @@ fn body(rect: Rect) -> Rect {
 }
 
 impl Tileception {
-    /// When the login or lock screen next changes by itself: its rain,
-    /// fades, the shake after a wrong password, the waiting dots, its
-    /// carets, its clock and the machine's uptime.
+    /// Returns when the login or lock screen next needs a redraw: rain, fades,
+    /// the wrong-password shake, waiting dots, carets, the clock and machine
+    /// uptime.
     pub(crate) fn greeter_due(&self, greeter: &Greeter, now: std::time::Instant) -> Due {
         let within =
             |since: std::time::Instant, seconds: f64| now.saturating_duration_since(since).as_secs_f64() < seconds;
         let still = greeter.file.reduce_motion;
         let rain_drawn = wallpaper_fallback(greeter) == WallpaperFallback::Rain && !greeter.aid_on(Aid::HighContrast);
-        // After a wrong answer the field shakes (not with reduced motion)
-        // and the rain turns to the danger colour and back; the field's
-        // highlight then stays, still, until it goes.
+        // After a wrong answer, the field shakes (unless motion is reduced) and
+        // the rain turns to the danger colour and back; the field highlight
+        // then stays static until it clears.
         let (failed_moving, failed_ends) = greeter.failed_at.map_or((false, Due::Never), |failed_at| {
             let moves_for = if still { 0.0 } else { SHAKE }.max(if rain_drawn { RAIN_ALARM } else { 0.0 });
             let ends = failed_at + std::time::Duration::from_secs_f64(FAILED_FOR);
@@ -172,7 +172,7 @@ impl Tileception {
         } else {
             Due::Never
         };
-        // The ages of what came in while away ("now", "1 min").
+        // Relative ages of notifications received while away ("now", "1 min").
         let away = self
             .lock_screen_notifications()
             .1
@@ -1783,9 +1783,9 @@ fn format_tm(format: &str, datetime: &libc::tm) -> String {
     String::from_utf8_lossy(&buffer[..written.min(buffer.len())]).into_owned()
 }
 
-/// Whether a clock in strftime's `format` shows seconds, with any flag or
-/// modifier (`%S`, `%-S`, `%OS`, `%T`, `%c`...): asked of strftime itself, by
-/// formatting two times a second apart.
+/// Returns whether strftime `format` displays seconds, including any flag or
+/// modifier (`%S`, `%-S`, `%OS`, `%T`, `%c`...), by formatting two timestamps a
+/// second apart.
 fn shows_seconds(format: &str) -> bool {
     // SAFETY: libc::tm is plain data, and all zeroes is a valid value.
     #[allow(unsafe_code, reason = "a zeroed libc::tm to format")]
@@ -1833,7 +1833,7 @@ fn describe_login(days: i64, time: &str, date: &str, dated: &str) -> Option<Stri
     })
 }
 
-/// How long since the machine started, suspend included, in whole seconds.
+/// Returns the time since boot in whole seconds, including suspend time.
 fn uptime() -> Option<std::time::Duration> {
     Some(std::time::Duration::from_secs(boot_time()?.as_secs()))
 }
@@ -1849,7 +1849,7 @@ fn boot_time() -> Option<std::time::Duration> {
     Some(std::time::Duration::new(u64::try_from(now.tv_sec).ok()?, u32::try_from(now.tv_nsec).ok()?))
 }
 
-/// When the uptime shown next changes: at its next whole minute.
+/// Returns when the displayed uptime next changes, at the next whole minute.
 fn uptime_due(now: std::time::Instant) -> Due {
     let since = std::time::Instant::now().saturating_duration_since(now);
     boot_time().map(|booted| booted.saturating_sub(since)).map_or(Due::Never, |since_boot| {

@@ -29,8 +29,8 @@ fn problem(text: &str) -> block::Osd {
     block::Osd { icon: Some("glyph:alert".into()), text: Some(text.into()), alert: true, ..block::Osd::default() }
 }
 
-/// When a card shown at `shown` until `until` next changes by itself: it
-/// fades in, stays, then fades out.
+/// Returns when a card shown from `shown` until `until` next updates on its
+/// own: it fades in, stays visible, then fades out.
 pub fn fading_due(shown: Instant, until: Instant, now: Instant, fade_in: f64, fade_out: f64) -> Due {
     if now < shown + Duration::from_secs_f64(fade_in) {
         Due::Every
@@ -42,7 +42,7 @@ pub fn fading_due(shown: Instant, until: Instant, now: Instant, fade_in: f64, fa
 }
 
 impl Tileception {
-    /// When the card next changes by itself.
+    /// Returns when the OSD card next updates on its own.
     pub fn osd_due(&self, now: Instant) -> Due {
         self.media.osd.as_ref().map_or(Due::Never, |osd| fading_due(osd.shown, osd.until, now, FADE_IN, FADE_OUT))
     }

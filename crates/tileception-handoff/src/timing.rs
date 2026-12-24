@@ -37,7 +37,7 @@ fn noise(width: u32, height: u32) -> Vec<u8> {
 
 /// Prints the median time of `rounds` runs of `work`.
 fn time(name: &str, rounds: usize, mut work: impl FnMut()) {
-    // Fills the buffers that are kept.
+    // Warms up reused buffers.
     work();
     let mut took: Vec<Duration> = (0..rounds)
         .map(|_| {
@@ -51,7 +51,7 @@ fn time(name: &str, rounds: usize, mut work: impl FnMut()) {
 }
 
 #[test]
-#[ignore = "prints timings and checks nothing; run it by hand"]
+#[ignore = "prints timings without assertions; run manually"]
 fn timing() {
     for (width, height) in [(1920, 1080), (3840, 2160)] {
         println!("{width}x{height}");
@@ -95,7 +95,7 @@ fn timing() {
         let mut painted = pixels.clone();
         time("colour::paint", 100, || assert!(paint(black_box(&decoded), &mut painted, width, whole)));
 
-        // Their window of pictures full, as during a video.
+        // Pre-fill each detector's history window, as during a video.
         for (kind, changed) in [("whole", whole), ("part", Area { left: 300, top: 200, width: 400, height: 40 })] {
             let mut detector = Detector::new(width, height);
             let mut when = Duration::ZERO;

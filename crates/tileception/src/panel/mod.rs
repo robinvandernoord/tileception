@@ -240,8 +240,8 @@ struct BlockState {
     fold: Option<(bool, u32)>,
     view: usize,
     selected: Option<String>,
-    /// Groups folded or unfolded by hand, as [`BlockLayout::group`] names
-    /// them.
+    /// Manually folded or unfolded groups, keyed by the names from
+    /// [`BlockLayout::group`].
     groups: HashMap<String, block::Fold>,
     /// The first row a scrolling group shows, by the same name.
     scrolled: HashMap<String, usize>,
@@ -354,7 +354,7 @@ struct Heading {
     title: String,
     detail: Option<String>,
     folded: bool,
-    /// Whether the plugin has it start folded.
+    /// Whether the plugin starts this group folded.
     started: bool,
 }
 
@@ -557,8 +557,8 @@ fn grown(rect: Rect, across: f64, down: f64) -> Rect {
 }
 
 impl Tileception {
-    /// When the panel next changes by itself: a level turned with the wheel
-    /// goes back to what its plugin says.
+    /// Returns when the panel next updates on its own, when a scroll-adjusted
+    /// level reverts to the plugin's value.
     pub(crate) fn panel_due(&self, now: Instant) -> crate::redraw::Due {
         self.panel.wheeled.as_ref().map_or(crate::redraw::Due::Never, |wheeled| {
             crate::redraw::Due::ahead(wheeled.sent + Duration::from_secs_f64(WHEELED_FOR), now)

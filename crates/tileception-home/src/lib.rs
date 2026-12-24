@@ -1,13 +1,13 @@
-//! The smart home plugin for Tileception: local control of Tuya devices,
-//! and everything Tileception shows of them, over its plugin protocol
+//! Smart home plugin for Tileception: controls Tuya devices locally and
+//! provides what Tileception shows for them over the plugin protocol
 //! ([`plugin`], [`server`]).
 //!
-//! Devices come from the file the cloud import writes ([`store`]): names,
-//! rooms, local keys and data point mappings. After that everything stays on
-//! the LAN. A worker thread per device keeps a connection open and updates
-//! its part of a shared [`Snapshot`]; a listener picks up the devices'
-//! announcements to follow address changes. Each change calls the `wake`
-//! callback, after which the plugin says its resources changed.
+//! Devices come from the file written by the cloud import ([`store`]): names,
+//! rooms, local keys and data point mappings. After that, everything stays on
+//! the LAN. A worker thread per device keeps a connection open and updates its
+//! entry in a shared [`Snapshot`]; a listener tracks device announcements to
+//! follow address changes. Each change invokes the `wake` callback, causing the
+//! plugin to report that its resources changed.
 
 pub mod block;
 pub mod cli;

@@ -1,5 +1,5 @@
-//! The command line: serving the plugin, importing the devices, listing them
-//! and simulating some to test with.
+//! Command-line interface: serving the plugin, importing and listing devices,
+//! and simulating devices for testing.
 
 use std::{
     path::{Path, PathBuf},
@@ -36,7 +36,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let flag = |name: &str| args.iter().position(|arg| arg == name).and_then(|index| args.get(index + 1)).cloned();
     let has = |name: &str| args.iter().any(|arg| arg == name);
     let file = || {
-        flag("--file").map(PathBuf::from).or_else(store::default_path).ok_or_else(|| "no config directory".to_string())
+        flag("--file")
+            .map(PathBuf::from)
+            .or_else(store::default_path)
+            .ok_or_else(|| "could not find the config directory".to_string())
     };
     match args.first().map(String::as_str) {
         Some("serve") => server::serve(&mut HomePlugin::new(flag("--devices").as_deref())),
@@ -79,10 +82,10 @@ fn ask(question: &str) -> Result<String, String> {
     Ok(line.trim().to_string())
 }
 
-/// Reads a line showing `*` for each character typed: the terminal stops
-/// echoing and hands over every key at once; Backspace, Ctrl+U and Ctrl+C
-/// work, and the terminal is always put back.
-/// Without a terminal (input from a pipe) it reads a plain line.
+/// Reads a line while printing `*` for each character typed: disables terminal
+/// echo and reads keys immediately, supports Backspace, Ctrl+U and Ctrl+C, and
+/// always restores the terminal settings. Without a terminal (piped input),
+/// reads a plain line.
 fn ask_hidden(question: &str) -> Result<zeroize::Zeroizing<String>, String> {
     use std::io::{Read, Write};
     let stty = |arguments: &[&str]| {
@@ -112,7 +115,8 @@ fn ask_hidden(question: &str) -> Result<zeroize::Zeroizing<String>, String> {
             }
             match byte[0] {
                 b'\n' | b'\r' => break,
-                // Ctrl+C or Ctrl+D: the terminal is put back before leaving.
+                // Ctrl+C or Ctrl+D: terminal settings are restored before
+                // returning.
                 0x03 | 0x04 => return Err("cancelled".to_string()),
                 // Backspace or Delete.
                 0x08 | 0x7f => {
@@ -194,7 +198,8 @@ fn import(
                     _ => (cloud_only.join(", "), "are sensors that only report", "they were", "them"),
                 };
                 println!(
-                    "\n{names} {verb} to the cloud ({unheard} not found on this network). Reading {them} every 10 minutes needs the Access Secret stored in {} (readable by you only).",
+                    "\n{names} {verb} to the cloud ({unheard} not found on this network). Reading {them} every 10 \
+                     minutes requires storing the Access Secret in {} (readable only by you).",
                     file.display()
                 );
                 matches!(ask(&format!("Read {them} from the cloud? [y/N] "))?.to_lowercase().as_str(), "y" | "yes")
@@ -206,7 +211,8 @@ fn import(
         None => {
             if !poll_sensors {
                 println!(
-                    "\nRefreshing devices, homes and rooms at startup needs the Access Secret stored in {} (readable by you only).",
+                    "\nRefreshing devices, homes and rooms at startup requires storing the Access Secret in {} \
+                     (readable only by you).",
                     file.display()
                 );
             }
@@ -231,7 +237,7 @@ fn import(
         };
         println!("  {}  [{}]  {found}", device.name, if place.is_empty() { "-".into() } else { place });
     }
-    println!("\nThe notification panel (Super+N) shows them.");
+    println!("\nView them in the notification panel (Super+N).");
     Ok(())
 }
 

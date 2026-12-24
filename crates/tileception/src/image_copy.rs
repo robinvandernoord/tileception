@@ -133,7 +133,7 @@ struct SessionInner {
     frame: Option<ExtImageCopyCaptureFrameV1>,
     /// What was last sent of a window, at its size then.
     window: Option<((i32, i32), OutputDamageTracker)>,
-    /// What a window's copies to shared memory are read from.
+    /// Readback state used when copying a window to shared memory.
     kept: Readback,
 }
 

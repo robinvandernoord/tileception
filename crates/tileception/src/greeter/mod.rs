@@ -805,7 +805,7 @@ impl Tileception {
         if !greeter.demo
             && let Err(error) = greeter.memory.save(&greeter.memory_path)
         {
-            tracing::warn!("greeter: could not remember Num Lock: {error}");
+            tracing::warn!("greeter: could not save Num Lock state: {error}");
         }
         true
     }
@@ -1041,7 +1041,7 @@ impl Tileception {
 
     /// Compiles `picked` (layout, variant), or the configured keymap, with the
     /// configured model and options. Keeps the current Caps Lock and Num Lock states.
-    /// Not while the keyboard handles a key.
+    /// Must not be called while handling a key event.
     fn load_keymap(&mut self, picked: Option<&(String, String)>) -> bool {
         let Some(keyboard) = self.seat.get_keyboard() else { return false };
         let configured = &self.config.file.keyboard;

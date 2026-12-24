@@ -1,6 +1,6 @@
-//! What the plugin tells Tileception to show: the parts of its block format
-//! (`docs/plugins.md`) this plugin uses. They only describe; Tileception lays
-//! them out and draws them.
+//! Subset of Tileception's block format (`docs/plugins.md`) used by this
+//! plugin. These types describe UI content only; Tileception handles layout and
+//! rendering.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -28,17 +28,19 @@ pub enum ActionKind {
 pub struct Block {
     pub title: String,
     pub icon: Option<String>,
-    /// Beside the title while folded.
+    /// Text shown beside the title while folded.
     pub summary: String,
-    /// Beside the title while unfolded; the folded summary when missing.
+    /// Text shown beside the title while unfolded; falls back to `summary` when
+    /// omitted.
     pub summary_open: Option<String>,
-    /// How many things are on. The block starts folded while this is 0 and
-    /// unfolds when it changes; folding by hand holds until it does.
+    /// Number of items currently on. The block starts folded when 0 and unfolds
+    /// when the count changes; manual folding persists until it changes.
     pub active: u32,
-    /// Instead of items: setup needed, or why there is nothing to show.
+    /// Shown instead of items when setup is needed or there is nothing to
+    /// display.
     pub notice: Option<Notice>,
-    /// Ways to list the items, such as by room and all at once; a switch
-    /// in the header chooses between several.
+    /// Views for listing items (such as by room or all at once); when multiple
+    /// views exist, a switcher appears in the header.
     pub views: Vec<View>,
     pub footer: Option<Footer>,
 }
@@ -73,7 +75,7 @@ pub enum Item {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Text {
     pub text: String,
-    /// In the danger colour.
+    /// Draws the text in the danger colour.
     pub alert: bool,
     pub look: TextLook,
 }
@@ -92,22 +94,22 @@ pub struct Buttons {
     pub buttons: Vec<FooterAction>,
 }
 
-/// A line of text to type in, such as a password, edited as every field of
-/// Tileception is. Tileception keeps the text and sends it by its `id`.
+/// A single-line text input (such as a password) using Tileception's standard
+/// field editing. Tileception retains the text and submits it under `id`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Field {
-    /// `id`: the text is kept by it across updates.
+    /// `id`: preserves the field's text across updates.
     #[serde(rename = "id")]
     pub key: String,
-    /// Above the field.
+    /// Label shown above the field.
     pub label: String,
     /// Help text below the field label in Settings.
     pub detail: String,
-    /// In the empty field.
+    /// Placeholder text shown when the field is empty.
     pub placeholder: String,
     /// Initial text, such as the current setting. Secret fields always start empty.
     pub value: String,
-    /// Shown as dots, with Show and Hide beside it.
+    /// Masks the input as dots, with Show and Hide beside the field.
     pub secret: bool,
     /// Whether the plugin has a saved secret. An empty field shows Saved in place of the
     /// placeholder. Submitting an empty field keeps the saved value.
@@ -124,19 +126,20 @@ pub struct FieldOption {
     pub value: Option<String>,
 }
 
-/// A heading over its items, such as a room; clicking it folds them.
+/// A group of items under a heading, such as a room; clicking the heading folds
+/// the items.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Group {
     pub title: String,
-    /// At the heading's right, such as the room's temperature.
+    /// Detail text at the right of the heading, such as the room's temperature.
     pub detail: Option<String>,
-    /// Starts folded, until it is unfolded by hand.
+    /// Starts folded until manually unfolded.
     pub folded: bool,
     pub items: Vec<Item>,
 }
 
-/// One thing: an icon, a name over a detail line, an optional switch, and
-/// level bars that show while the row is selected.
+/// A single item row: an icon, a title over a detail line, an optional switch,
+/// and level bars shown while the row is selected.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Row {
     /// `id`: unique within the block; keeps the selection across updates.
@@ -148,14 +151,14 @@ pub struct Row {
     pub tint: Tint,
     /// The title is drawn dimmer, as for something switched off.
     pub dim: bool,
-    /// The detail is a problem, drawn in the danger colour.
+    /// Marks the detail line as a problem, drawn in the danger colour.
     pub alert: bool,
-    /// Whether it can be used now; a row that cannot is drawn faded.
+    /// Whether the row can be used; disabled rows are drawn faded.
     pub enabled: bool,
     pub switch: Option<Switch>,
     pub levels: Vec<Level>,
-    /// A small trend line at the right, for a row without a switch, such as
-    /// a sensor's last hours.
+    /// Small trend line on the right for rows without a switch, such as a
+    /// sensor's recent hours.
     pub trend: Option<Trend>,
     /// A short reading at the right, such as a count, for a row without a
     /// switch or trend.
@@ -178,10 +181,10 @@ pub struct Level {
     pub title: String,
     pub value: u32,
     pub look: LevelLook,
-    /// After the number, such as `%`.
+    /// Unit suffix shown after the value, such as `%`.
     pub unit: String,
-    /// Words instead of the number, spread evenly over the range, such as
-    /// Warm, Neutral and Cool.
+    /// Labels shown instead of numbers, spaced evenly across the range (such as
+    /// Warm, Neutral and Cool).
     pub steps: Vec<String>,
     /// Sent while dragging and on release, with `value` in its arguments.
     pub action: Option<ActionKind>,
@@ -210,10 +213,11 @@ pub struct Card {
     pub value: String,
     pub icon: Option<String>,
     pub tint: Tint,
-    /// Whether it is on: the stepper's value and chosen options stand out.
+    /// Whether the item is on: highlights the stepper's value and selected
+    /// options.
     pub lit: bool,
     pub enabled: bool,
-    /// Clicking the title, such as showing the next thermostat.
+    /// Action when clicking the title, such as showing the next thermostat.
     pub title_action: Option<ActionKind>,
     pub stepper: Option<Stepper>,
     pub switch: Option<Switch>,
@@ -250,7 +254,7 @@ pub struct Trend {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Line {
-    /// Thin and dashed, such as a target, instead of a solid reading.
+    /// Draws a thin dashed line (such as a target) instead of a solid line.
     pub dashed: bool,
     /// A second kind of reading, such as humidity beside temperature: drawn
     /// in a second colour, on its own scale.
@@ -271,16 +275,16 @@ pub struct Footer {
 pub struct FooterAction {
     pub title: String,
     pub enabled: bool,
-    /// The block's main action, filled with the accent; Enter runs it in a
-    /// popover before anything else is chosen.
+    /// Primary action for the block, filled with the accent colour; in a
+    /// popover, pressing Enter runs it when nothing else is selected.
     pub primary: bool,
-    /// Something to think twice about, drawn in the warning colour.
+    /// Marks an action that warrants caution, drawn in the warning colour.
     pub warning: bool,
     pub action: Option<ActionKind>,
 }
 
-/// What a plugin shows in the bar, read from its `tileception://bar`
-/// resource: chips that come and go, such as one while lights are on.
+/// Bar content read from a plugin's `tileception://bar` resource: transient
+/// chips, such as one shown while lights are on.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Bar {
     pub chips: Vec<BarChip>,
@@ -320,8 +324,8 @@ pub enum Tint {
     Danger,
     #[default]
     Muted,
-    /// Muted and see-through, for something that does not answer.
+    /// Muted and translucent, for an unresponsive item.
     Faded,
-    /// Something to look at soon, such as security updates.
+    /// Something that needs attention soon, such as security updates.
     Warning,
 }

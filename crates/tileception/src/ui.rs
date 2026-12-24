@@ -822,7 +822,7 @@ pub fn ago(when: std::time::SystemTime) -> String {
     }
 }
 
-/// When what [`ago`] says about `when` next changes, read at `now`.
+/// Returns when the [`ago`] text for `when` next changes, evaluated at `now`.
 pub fn ago_due(when: std::time::SystemTime, now: std::time::Instant) -> crate::redraw::Due {
     let elapsed = crate::redraw::wall_at(now).duration_since(when).unwrap_or_default();
     let unit = match elapsed.as_secs() {
@@ -902,8 +902,8 @@ pub struct Button<'a> {
     split: Option<Split>,
     /// A second, smaller line under the label, such as a file size.
     detail: Option<&'a str>,
-    /// The heading of something that folds, and whether that is open: the
-    /// label at the left and an arrow at the right.
+    /// Collapsible section header and its open state: label on the left and
+    /// arrow on the right.
     disclosure: Option<bool>,
     look: Look,
     enabled: bool,
@@ -966,8 +966,8 @@ impl<'a> Button<'a> {
     pub fn detail(self, detail: &'a str) -> Button<'a> {
         Button { detail: Some(detail), ..self }
     }
-    /// The heading of something that folds: the label at the left, and at the
-    /// right an arrow that points up while it is `open`.
+    /// Turns the button into a collapsible section header: label on the left,
+    /// arrow on the right pointing up when `open` is true.
     pub fn disclosure(self, open: bool) -> Button<'a> {
         Button { disclosure: Some(open), ..self }
     }
