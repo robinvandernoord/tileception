@@ -530,9 +530,39 @@ fn write(path: &Path, doc: &DocumentMut) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     }
+    replace(path, &text)
+}
+
+/// Puts `text` in place of the config at `path`, which keeps its permissions:
+/// it can hold passphrases and tokens. A new config is private.
+pub(crate) fn replace(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mode = std::fs::metadata(path).map_or(0o600, |metadata| metadata.permissions().mode() & 0o777);
+    // What a link points to can be read-only because something else manages
+    // it. The file that replaces the link is the user's own.
+    let mode = if path.is_symlink() { mode | 0o200 } else { mode };
     let tmp = path.with_extension("toml.new");
-    std::fs::write(&tmp, text).map_err(|error| format!("{}: {error}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|error| format!("{}: {error}", path.display()))
+    // One left by an interrupted write would keep its own permissions.
+    match std::fs::remove_file(&tmp) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("{}: {error}", tmp.display()));
+        }
+        _ => {}
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|error| format!("{}: {error}", tmp.display()))?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode)))
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("{}: {error}", path.display())
+        })
 }
 
 /// The plugin and setting in `plugins.<id>.<name>`.
@@ -1066,5 +1096,47 @@ mod tests {
         set(&mut file, "shell.doctor", "builtin").unwrap();
         assert_eq!(get(&file, "shell.wizard").unwrap(), "builtin");
         assert!(!file.to_string().contains("doctor"));
+    }
+
+    #[test]
+    #[allow(unsafe_code, reason = "umask has no safe wrapper in std")]
+    fn a_written_config_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tileception-config-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let leftover = path.with_extension("toml.new");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let chmod = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // SAFETY: umask only sets a number of this process, and cannot fail.
+        let umask = unsafe { libc::umask(0o022) };
+        for (kept, radius) in [(0o600, "1"), (0o640, "2"), (0o664, "3"), (0o444, "4")] {
+            std::fs::write(&path, "[theme]\nradius = 9\n").unwrap();
+            chmod(&path, kept);
+            // Left by a write that was interrupted, readable by everyone.
+            std::fs::write(&leftover, "[th").unwrap();
+            chmod(&leftover, 0o666);
+            set_value(&path, "theme.radius", radius).unwrap();
+            assert_eq!(mode(&path), kept, "{kept:o}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("[theme]\nradius = {radius}\n"));
+            assert!(!leftover.exists());
+            std::fs::remove_file(&path).unwrap();
+        }
+        // A new config is private.
+        set_value(&path, "theme.radius", "5").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        // A file that replaces a link to a read-only one can be edited.
+        let managed = dir.join("managed.toml");
+        std::fs::rename(&path, &managed).unwrap();
+        chmod(&managed, 0o400);
+        std::os::unix::fs::symlink(&managed, &path).unwrap();
+        set_value(&path, "theme.radius", "6").unwrap();
+        assert_eq!((mode(&path), mode(&managed)), (0o600, 0o400));
+        // SAFETY: as above.
+        unsafe { libc::umask(umask) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

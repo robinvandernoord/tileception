@@ -271,14 +271,7 @@ fn move_config(path: &Path, usual: &Path) -> Result<bool, String> {
     if problems(&result)? > problems(&text)? {
         return Err("the result would be invalid".into());
     }
-    let new = path.with_extension("toml.new");
-    std::fs::write(&new, result)
-        .and_then(|()| std::fs::set_permissions(&new, metadata.permissions()))
-        .and_then(|()| std::fs::rename(&new, path))
-        .map_err(|error| {
-            let _ = std::fs::remove_file(&new);
-            error.to_string()
-        })?;
+    crate::config_edit::replace(path, &result)?;
     Ok(true)
 }
 
