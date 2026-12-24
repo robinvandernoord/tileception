@@ -27,10 +27,13 @@ reimplementation: it copies behaviour, not code or assets (icons, copy text).
 | Computer use          | One MCP server, `tileception computer-mcp`, for any agent: the Wizard, Claude Code, Codex or others. Its `act` takes a list of actions and answers with one screenshot, so an agent does several things per turn. After each action the compositor waits until no window draws more than 32x32 pixels for 150 ms (a blinking caret does not count), at most 3 s, instead of a fixed sleep; a window opening or closing stops the list. Pictures fit 1280x800 by default and coordinates are the picture's pixels. Actions go to a second `wl_seat` of the agent's own, so it works in windows alongside the person without moving their pointer, focus or layout. Tileception's own panels, bar and key bindings, plus single-seat programs (X11, Chromium), use the person's seat instead, putting the person's pointer back after a click; logging out, restarting and switching consoles are refused. A notification asks the person before an agent first looks or acts in a session, and only the person's click on it allows it: nothing an agent asks for runs before. |
 | Plugin parity         | Built-in features use the plugin formats and views: a bar chip, its popover, a panel block or a card is described in the same format whoever offers it, and drawn by the same code. When a built-in feature needs something the format cannot say, the format gets it, so plugins can do it too. Bar chips share one view (`bar.rs` `draw_chip`), and every chip's popover, the Updates, Network and calendar cards included, is a block drawn and handled by `panel/popover.rs`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Plugin settings pages | Settings renders each `tileception://settings` panel block in `settings/plugin_page.rs` with shared field and button code. It lays out groups as cards in one column, with text, secret and choice fields, switches, buttons and notes. Settings tracks field, choice and switch edits in the same draft as built-in settings. Clicking Apply sends each changed page to the plugin's `settings_apply` tool. Discarding drops the edits. Pages use these shared controls, with their own buttons reserved for separate actions. The plugin validates inputs and can return field `errors` and a `status` line. Field errors preserve the draft. The format has no validation rules. Only the status line updates live (decided 2026-12).                                                                                                                                                                                                                                                                                                                                      |
+| Game recognition | `game.rs` uses **strong** and **weak** signals. A strong signal identifies a game. Game mode starts when that window is fullscreen or locks the pointer. Strong signals include a window rule, the Wayland game content type, Wine, and a `Game` desktop entry for the program or an ancestor. Examples include Steam, Lutris and its `lutris-wrapper`, Heroic, Bottles and a Flatpak launcher's app. FMOD, Steamworks, the GameMode client library and registration with Feral GameMode also count. Weak signals occur in ordinary programs. All Unity builds ship the Unity player, including walkthroughs and kiosks. Programs built on FFmpeg's libavdevice, such as mpv and VLC, map SDL and OpenAL, as does Blender. SDL sets `_NET_WM_BYPASS_COMPOSITOR` on every window, and players and browsers set it when fullscreen. With any number of weak signals, game mode requires fullscreen and a **locked** pointer (relative motion, as in mouse-look). The cursor may stay visible. A **confined** pointer is insufficient. FreeRDP's SDL client confines it in fullscreen, and a false positive would send local shortcuts to the remote session. Tileception ignores weak signals for known remote desktop and virtual machine app IDs. Any fullscreen window with a locked pointer and a hidden cursor still qualifies under the mouse-look rule. Tileception listens to `gamemoded` without starting it or claiming its bus name. It stores process start times (field 22 of `/proc/<pid>/stat`) with registrations and ancestry records to rule out reused process IDs. A worker reads `_NET_WM_BYPASS_COMPOSITOR` per X11 window. The compositor uses the latest result, with no hint until the first response. Tileception reads `/proc` (up to 8 MiB of `maps`) once per window and app ID and retries up to twice while the window has yet to be classified as a game. It never scans per frame. |
+| X11 key grabs | Tileception accepts keyboard grabs via `zwp_xwayland_keyboard_grab_v1`, which it advertises only to Xwayland. Only a window recognised as a game by a rule, content type or process identification can use a grab to receive Super shortcuts. Game mode can be off. Menus that grab the keyboard leave Super shortcuts available. Tileception records the game's grab without changing the seat's keyboard grab. Like keyboard shortcuts inhibition, it routes all keys to the game only while it has keyboard focus. Pointer and command focus changes still work. Press Super+Caps Lock to restore Tileception shortcuts until the game releases its grab (`x11_keyboard_grab.rs`). |
 
 ## Workspace
 
-The repository includes the root Cargo workspace and independent crates.
+All crates belong to the root Cargo workspace, except `tileception-handoff-web`,
+which targets WebAssembly and has a workspace of its own.
 
 ```
 crates/
@@ -44,6 +47,7 @@ crates/
   tileception-handoff/ # handoff protocol: discovery, handshake, wire format
   tileception-handoff-web/ # browser handoff client and WebAssembly bindings
   tileception-updates/ # pending APT updates, kernels, release checks, apt history
+  tileception-launcher-example/ # example launcher plugin, an MCP server over stdio
 resources/             # session launcher, login screen entry, power menu, portal config
 packaging/             # Debian packaging
 website/               # tileception.space and the /install script
@@ -68,11 +72,45 @@ gets 5 seconds to send its command and 5 to read the reply, and at most 64 are
 open at once. New connections are accepted a few at a time, so a flood of them
 does not hold up the loop either.
 
-A reply ends when the connection closes, which also happens when the client
-took too long to read it. `tileception msg` therefore ends its command with a
-form feed, which asks for a line with the length before the reply, and reports
-an error when the reply is shorter. Commands without the form feed get the
-reply alone.
+A reply ends when the connection closes, including on a read timeout.
+`tileception msg` appends a form feed to its command to request a length
+header line before the reply, and reports an error if the reply is truncated.
+Commands without the form feed receive only the reply.
+
+### Why the compositor stays one crate
+
+In December 2026, we moved about 4,800 lines out of `tileception` to measure
+the effect on rebuild times. The new crate held the plugin host, panel block
+format, plugin confinement and plugin dashboard items. It had no Smithay
+dependency. The compositor kept only the integration code.
+([#211](https://github.com/robinvandernoord/tileception/issues/211))
+
+We alternated builds with and without the extra crate on a local builder with
+32 threads and Rust 1.100. Each result is the median wall time of three
+incremental `cargo plane build -p tileception --timings` runs after changing
+one string inside a function.
+
+| Profile       | Edited file   | One crate | Plugins split off | Change |
+| ------------- | ------------- | --------- | ----------------- | ------ |
+| `dev-install` | plugin host   | 7.4 s     | 7.4 s             | 0%     |
+| `dev`         | plugin host   | 6.2 s     | 7.3 s             | +18%   |
+| `dev-install` | `settings.rs` | 24.7 s    | 25.1 s            | +2%    |
+| `dev`         | `settings.rs` | 23.7 s    | 23.4 s            | -1%    |
+
+The extra public interface is worth maintaining only if changes to the extracted
+code rebuild at least 20% faster and changes elsewhere in the compositor, such
+as in `settings.rs`, rebuild at least as fast.
+
+The plugin split fell short of the 20% target, so we kept it and the other
+compositor code in one crate. The `settings.rs` differences were smaller than
+the variation between runs.
+
+Cargo rebuilds the compositor after any dependency changes. After a plugin edit,
+rebuilding the compositor still took 5 to 7 seconds, about as long as the
+entire rebuild before the split. Building the plugin crate added to that time.
+
+`doctor.rs` embeds documentation. Editing `docs/usage.md` triggers a compositor
+rebuild that takes about 6 seconds with `dev-install`, similar to a small code edit.
 
 ## Handoff
 
@@ -144,23 +182,22 @@ with the wire format in `tileception-handoff`).
   rate on slow links. The sender starts with a key frame and sends
   another if the receiver reports a lost frame. After a pause or a new
   connection, the window starts over with tiles.
-- Machines say what they can do in their hello, after the part older versions
-  read (`Features` in `tileception-handoff/src/wire.rs`). Video is sent only
-  to a machine that said it takes it, so machines with and without the
-  library, and from before video, keep working together on the same protocol
-  number.
-- OpenH264 is loaded at run time through a small binding of our own
-  (`video/codec.rs`), the only foreign code in handoff. Its structures
-  changed in 2.6 (`libopenh264.so.8`); the version the library reports picks
-  the shape. Accepted are 2.3 to 2.7, anything else is refused. The
-  structures' sizes and offsets and the order of the methods were checked
-  with a C++ compiler against the headers of 2.3.0, 2.3.1, 2.4.0, 2.4.1,
-  2.5.0, 2.6.0 and 2.7.0 (all the same from 2.3.0 to 2.5.0, and from 2.6.0 to
-  2.7.0), and the codec tests were run against the libraries of 2.3.1
-  (Debian 12), 2.4.1 (Ubuntu 24.04) and 2.6.0 (Debian 13); 2.5 and 2.7 are
-  accepted on the strength of their headers alone. The key frame request
-  passes its layer argument (`ForceIntraFrame(bool, int iLayerId = -1)`: the
-  C++ default is not applied through a function pointer) as -1.
+- Machines advertise capabilities in their hello message after the legacy
+  fields (`Features` in `tileception-handoff/src/wire.rs`). Video is sent
+  only to peers that advertise video support, keeping machines with OpenH264,
+  without it, and on older builds compatible on the same protocol version.
+- OpenH264 is loaded at run time through a small custom binding
+  (`video/codec.rs`), the only FFI code in handoff. Its struct layouts
+  changed in 2.6 (`libopenh264.so.8`), so Tileception picks the layout from
+  the library's reported version. Versions 2.3 to 2.7 are accepted and others
+  are rejected. Struct sizes, offsets and vtable order were verified with a
+  C++ compiler against headers for 2.3.0, 2.3.1, 2.4.0, 2.4.1, 2.5.0, 2.6.0
+  and 2.7.0 (identical across 2.3.0-2.5.0 and across 2.6.0-2.7.0). Codec
+  tests ran against 2.3.1 (Debian 12), 2.4.1 (Ubuntu 24.04) and 2.6.0
+  (Debian 13); 2.5 and 2.7 are accepted based on their headers. Key frame
+  requests pass -1 explicitly for the layer argument
+  (`ForceIntraFrame(bool, int iLayerId = -1)`), since C++ default arguments
+  do not apply through function pointers.
 - Known limits: frames are decoded and converted on the receiving
   compositor's main thread, which a large area at a high frame rate will
   feel; and the rate is not adapted to the link.
@@ -195,12 +232,12 @@ static page at `web.tileception.space` (`crates/tileception-handoff-web`).
   without its default features has no I/O and builds for wasm. Pictures are
   put together in wasm; H.264 is decoded by WebCodecs, trying the hardware
   and the software decoder and keeping the quicker.
-- A browser has no edges of its own to choose. It says it is arranged as soon
-  as it connects, so only the machine's user places it, and the machine tells
-  it which edge with `Placed`, a message sent only to browsers (so machines
-  read nothing new and the protocol number stays). A browser that reconnects
-  in the same session, as it does whenever its tab was asleep, goes back to
-  its edge without asking.
+- A browser has no edges of its own to choose. It reports itself as arranged
+  immediately on connect so only the machine's user places it. The machine
+  then sends its assigned edge in a browser-only `Placed` message, keeping
+  the protocol version unchanged for machine peers. When a browser reconnects
+  in the same session (for example, after its tab slept), it returns to its
+  edge automatically.
 - The page pings every two seconds and the machine answers each ping at once
   (`Features::ANSWERS`), instead of pinging on its own as it does for
   machines. What the page sends can stop arriving while what the machine
@@ -233,22 +270,39 @@ are sent to. Windows one by one needed the page to have its own focus, layout,
 resizing and zooming, which never matched the desktop's. As an output, all of that
 is the compositor's own, and the page only shows a picture and passes input on.
 
-- A browser that says `Features::SCREEN` gets a virtual output named
-  `browser-` and the start of its id, centred beside the edge it was placed at.
-  It is drawn and sent like a mirrored screen, as the window `MIRROR`. Pages and
-  machines without that feature still share window by window.
-- The page decides the output's size and scale with `WindowSize`: its area in
-  pixels, and the same area in its own logical pixels. An on-screen keyboard makes
-  the area smaller, so the layout makes room. `[outputs."browser-…"]` can fix the
+- A browser advertising `Features::SCREEN` gets a virtual output named
+  `browser-` plus the start of its ID, centred beside its assigned edge.
+  Tileception renders and streams it like a mirrored screen using the
+  `MIRROR` window ID. Pages and machines without that feature continue
+  sharing individual windows.
+- The page sets the output's size and scale with `WindowSize` (its area in
+  physical pixels and in logical pixels). When an on-screen keyboard shrinks
+  the area, the layout adjusts. Use `[outputs."browser-..."]` to fix the
   scale.
 - Fingers arrive as `WindowTouch` and become touches of the machine's seat, so
   gestures and programs see a touchscreen.
-- **The pointer must never be lost.** It may be on a browser's output only while
-  the page shows that output. The page answers a picture after it has drawn it,
-  not when it arrives, so a page that is frozen or hidden, or a link that is down,
-  leaves pictures unanswered. After 1.5 seconds without an answer the pointer
-  cannot enter, and the next mouse event takes it home. Nothing else decides
-  this: the connection alone can look healthy while the page shows nothing.
+- `touch.rs` adds two-finger scrolling to applications in `TOUCH_SCROLL_APPS`
+  on both handoff pages and touchscreens. A `touch_scroll` window rule overrides
+  the list.
+  - Tileception cannot detect touch scrolling support at runtime. GTK takes touch
+    focus even if the widget under the finger ignores touch.
+  - We tried detecting two-finger pans in every window. Browsers interpreted
+    two touches as a right-click, and browsers and terminals needed different
+    scroll speeds.
+  - The scroll distance varies by terminal. VTE for GTK 3 scrolls a tenth of its
+    rows per 10 units, so the distance depends on window height. GTK 4's scrolled
+    window moves 2.5 pixels per unit.
+  - When scrolling starts, Tileception sends a release for the first finger.
+    VTE keeps the button pressed and continues selecting after `wl_touch.cancel`.
+    If a third finger starts a gesture first, Tileception cancels the touch
+    because a release could click a button such as Close.
+- **The pointer must never be lost.** It may enter a browser's output only
+  while the page is actively rendering that output. The page acknowledges
+  each frame after drawing it, not on arrival, so a frozen or hidden tab or
+  a dead link leaves frames unacknowledged. After 1.5 seconds without an
+  acknowledgement, the pointer is blocked from entering and the next mouse
+  event returns it to the local screen. Connection state alone is not
+  trusted, because it can appear healthy while the page shows nothing.
 - A touch on the page makes its output the active one without taking the mouse
   along: the next mouse event continues where the mouse was.
 - A browser that loses its connection keeps its output for 15 seconds, so a
@@ -274,10 +328,10 @@ taking its windows (`crates/tileception/src/handoff/mirror.rs`).
   thresholds of `touch.rs`, which the watched machine runs as the same
   gesture on its own touchscreen (`TouchSwipe3Left` and the others), or
   on its touchpad (`Swipe4Up`) when the touchscreen has no binding for it.
-- The watched machine draws its screen, with the pointer, into an offscreen
-  buffer and scales it to the size the viewer asked for: the viewer's area,
-  in its own pixels, keeping the screen's shape and never larger than the
-  screen. A browser that zooms in asks for a larger picture.
+- The watched machine renders its screen with the pointer into an offscreen
+  buffer and scales it to the viewer's requested size (matching the viewer's
+  area in physical pixels, preserving aspect ratio and capped at native
+  resolution). Zooming in on a browser requests a larger frame.
 - Whether a browser extends or mirrors is chosen in the pairing prompt and
   kept with the browser (`handoff-browsers-<port>`). Pairing stays valid
   indefinitely. The local user can approve mirroring by pairing, choosing
@@ -287,16 +341,16 @@ taking its windows (`crates/tileception/src/handoff/mirror.rs`).
   (`ALLOWED_AFTER` in `mirror.rs`). Extending requires no mirroring approval
   and shows only the windows the user drags to the browser. A machine mirrors on
   request and shows the picture letterboxed in an ordinary window.
-- Mirroring does not need an edge: watchers get input and the clipboard while
-  they watch, even with the edge card dismissed. The watched machine always
-  says so, with a bar mark naming the watchers and a red line around the
-  screen, and either side can stop it.
+- Mirroring does not need an edge: watchers receive input and clipboard
+  access while connected, even if the edge card is dismissed. The watched
+  machine always indicates active mirroring with a bar indicator naming the
+  watchers and a red border around the screen. Either side can stop it.
 - Nothing is captured for watchers while the session is locked, and pictures
   not sent yet are dropped as it locks.
-- A browser stopped from the machine stays stopped, through reconnects and its
-  own Extend and Mirror switch, until the machine's user takes that back: a
-  browser says it is arranged on every connection, so that cannot count as
-  asking again, as it does from another machine.
+- A browser stopped from the machine stays stopped across reconnects and its
+  own Extend/Mirror toggle until the machine's user re-enables it. Because a
+  browser reports itself as arranged on every connection, reconnecting does
+  not count as a new request, unlike another machine.
 
 ## Out of scope
 

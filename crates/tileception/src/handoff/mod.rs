@@ -543,6 +543,9 @@ impl Tileception {
         for peer in self.handoff.screens.peers() {
             self.drop_browser_screen(peer);
         }
+        // Still connected until the service ends below, which reports none
+        // of them as disconnected.
+        self.handoff.screens.forget_sizes();
         // Including windows still waiting for a machine that went away.
         self.reclaim_windows(None);
         for peer in self.handoff.windows.mirrored_peers() {
@@ -643,6 +646,9 @@ impl Tileception {
                 self.drags_peer_gone(peer);
                 self.windows_peer_lost(peer);
                 self.browser_screen_lost(peer);
+                if !self.handoff.screens.has(peer) {
+                    self.handoff.screens.forget_size(peer);
+                }
                 self.handoff.edges.forget(peer);
                 self.keymap_peer_gone(peer);
                 if !self.handoff.prompt.dismissed.contains(&peer) {
@@ -1053,6 +1059,7 @@ impl Tileception {
         self.handoff.prompt.dismissed.remove(&peer);
         self.withdraw_retry(peer);
         self.drop_browser_screen(peer);
+        self.handoff.screens.forget_size(peer);
         // Connected, it goes once its connection ends.
         if !self.handoff.send(peer, Message::Dismissed) {
             self.handoff.peers.remove(&peer);
@@ -1153,6 +1160,9 @@ impl Tileception {
 
     fn handoff_browsers(&self) -> String {
         let Some(service) = &self.handoff.service else { return "handoff is off\n".into() };
+        if !cfg!(feature = "handoff-web") {
+            return "Browser handoff requires a build with the `handoff-web` feature.\n".into();
+        }
         let Some(port) = service.web_port() else { return "browsers are disabled ([handoff] web = false)\n".into() };
         let mut list = format!("browsers connect on UDP port {port}\n");
         for client in service.web_clients() {

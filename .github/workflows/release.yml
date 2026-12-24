@@ -77,11 +77,23 @@ jobs:
     name: build (${{ matrix.release.suite }}, ${{ matrix.arch }})
     steps:
       - uses: actions/checkout@v4
+      # Restore the cache saved by deb-cache.yml on master. Later tags cannot see caches saved under this tag.
+      - name: Restore the Cargo registry
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/tileception-deb-cargo/registry/index
+            ~/.cache/tileception-deb-cargo/registry/cache
+            ~/.cache/tileception-deb-cargo/git/db
+          key: deb-cargo-${{ hashFiles('Cargo.lock', 'scripts/build-clipboard-helper.sh') }}
+          restore-keys: deb-cargo-
       - name: Build packages
         env:
           DEB_ARCHS: ${{ matrix.arch }}
           DEB_SUITE: ${{ matrix.release.suite }}
-        run: scripts/build-deb-docker.sh "${{ matrix.release.image }}"
+        run: |
+          export DEB_CARGO_CACHE="$HOME/.cache/tileception-deb-cargo"
+          scripts/build-deb-docker.sh "${{ matrix.release.image }}"
       - name: Check the suite
         run: |
           ls target/deb/${{ matrix.release.suite }}/*_${{ matrix.arch }}.deb

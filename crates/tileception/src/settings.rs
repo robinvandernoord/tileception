@@ -633,6 +633,8 @@ const FIELDS: &[Field] = &[
 enum Hit {
     Page(Option<usize>),
     Card(usize),
+    /// A category's heading among search results, which opens its page.
+    Heading(usize),
     Search,
     Field(usize),
     /// The swatch of a colour field, which opens the colour picker.
@@ -961,6 +963,11 @@ struct Frame {
     /// The battery colour thresholds, under their row on Power & battery.
     levels: Vec<(Rect, usize)>,
     max_scroll: f64,
+}
+
+/// Where the heading above a group of settings goes.
+fn heading_rect(group: Rect) -> Rect {
+    Rect::new(group.x + 2., group.y - 24., group.w - 2., 20.)
 }
 
 fn viewport(frame: &Frame) -> Rect {
@@ -1826,6 +1833,15 @@ impl Tileception {
                 plugin.shift(shift);
             }
             let area = viewport(&frame);
+            if !self.settings.query.is_empty() {
+                for (name, rect) in &frame.groups {
+                    if let Some(category) = CATEGORIES.iter().position(|category| category.title == *name)
+                        && let Some(heading) = intersect(area, heading_rect(*rect))
+                    {
+                        frame.hits.push((heading, Hit::Heading(category)));
+                    }
+                }
+            }
             if let Some(top) = advanced_at {
                 let rect = Rect::new(content.x, top + shift, row_width, 34.);
                 frame.advanced = Some(rect);
@@ -2246,12 +2262,18 @@ impl Tileception {
                 self.settings.dropdown = None;
                 self.settings.focus = Some(Hit::Field(index));
             }
-            Hit::Page(_) | Hit::Card(_) => {
+            Hit::Page(_) | Hit::Card(_) | Hit::Heading(_) => {
                 self.settings.page = match hit {
                     Hit::Page(page) => page,
-                    Hit::Card(index) => Some(index),
+                    Hit::Card(index) | Hit::Heading(index) => Some(index),
                     _ => None,
                 };
+                if let Hit::Heading(page) = hit {
+                    // The heading goes away with the results: its page in the
+                    // sidebar takes the focus, scrolled into view.
+                    self.settings.focus = Some(Hit::Page(Some(page)));
+                    self.settings.nav_scroll = (page as f64 * 40. - (self.settings_frame().body.h - 206.)).max(0.);
+                }
                 self.settings.query.clear();
                 self.settings.search_input.clear();
                 self.settings.scroll = 0.;
@@ -2983,6 +3005,7 @@ impl Tileception {
                     hit,
                     Hit::Search
                         | Hit::Card(_)
+                        | Hit::Heading(_)
                         | Hit::Field(_)
                         | Hit::Reset(_)
                         | Hit::AdvancedAppearance
@@ -3003,11 +3026,29 @@ impl Tileception {
             }
             for (name, rect) in &frame.groups {
                 if !name.is_empty() && *name != "Advanced" {
-                    painter.text(
-                        &name.to_uppercase(),
-                        Rect::new(rect.x + 2., rect.y - 24., rect.w, 20.),
-                        Style::new(10., theme.muted).weight(600),
-                    );
+                    let label = name.to_uppercase();
+                    let heading = heading_rect(*rect);
+                    let link = frame.hits.iter().find(|(hit_rect, hit)| {
+                        matches!(hit, Hit::Heading(category) if CATEGORIES[*category].title == *name)
+                            && (state.focus == Some(*hit) || hit_rect.contains(pointer))
+                    });
+                    let colour = match link {
+                        Some((_, hit)) if state.focus == Some(*hit) => theme.accent,
+                        Some(_) => theme.text,
+                        None => theme.muted,
+                    };
+                    let style = Style::new(10., colour).weight(600);
+                    painter.text(&label, heading, style);
+                    // Among search results the heading opens its page.
+                    if !state.query.is_empty() {
+                        let (width, _) = painter.measure(&label, heading.w - 20., style);
+                        painter.glyph(
+                            glyph::CHEVRON_RIGHT,
+                            Rect::new(heading.x + width + 4., heading.y, 12., heading.h),
+                            12,
+                            colour,
+                        );
+                    }
                 }
                 painter
                     .shape(*rect, Shape { border_width: 1., border: theme.border, ..Shape::filled(theme.surface, 8.) });

@@ -258,7 +258,7 @@ Wizard can run this command for you once you approve it.
 The Rust example plugin needs no credentials, services or interpreter:
 
 ```sh
-cargo plane build -p tileception --bin tileception-launcher-example
+cargo plane build -p tileception-launcher-example
 mkdir -p ~/.local/bin ~/.local/share/tileception/plugins
 install -m755 target/debug/tileception-launcher-example ~/.local/bin/
 cp resources/plugins/example.toml ~/.local/share/tileception/plugins/
@@ -281,7 +281,7 @@ Leave the greeting empty or enter `wrong` as the token, then click
 **Apply changes** to see an error below the corresponding field.
 
 Its source,
-[`tileception-launcher-example.rs`](../crates/tileception/src/bin/tileception-launcher-example.rs),
+[`tileception-launcher-example`](../crates/tileception-launcher-example/src/main.rs),
 is a complete server in one file.
 
 ## Writing a plugin
@@ -855,28 +855,28 @@ chip, and the bell's count is drawn as a chip's badge is. The Updates,
 Network and calendar cards are popovers too, blocks in this format: anything
 they show, a plugin's popover can show.
 
-A popover's block can also say its `width` (360 by default), its `inset`
-from the edge (14), a `min_height`, and `rule`: a line under the header,
-which then is a list's heading with a smaller title and the switch beside it.
+A popover's block can also set `width` (360 by default), `inset` from the edge
+(14), `min_height`, and `rule`. Setting `rule` draws a line under the header,
+styling it as a list heading with a smaller title and the switch beside it.
 A popover draws its header, rows and footer as the built-in cards do: a
 larger title, rows with `tint: "accent"` highlighted (bold title, accent
 detail), plain buttons, and the footer at the bottom under a line.
 
-In a popover, **Tab**, **Shift+Tab** and the arrow keys move between its
-controls: header buttons, rows that act, row switches, row and card buttons,
-month arrows and footer actions. **Enter** runs
-the chosen one, or the `primary` one before any is chosen; **Space** runs the
-chosen one. A group with `visible` is one stop: its first row is chosen
-when the popover opens and stays lit; the arrows, **Page Up**, **Page Down**,
-**Home** and **End** move through the whole list, scrolling it, and **Enter**
-runs the row's action (or its first button's). With more than one such group,
-the first has the keyboard and **Tab** goes to the next. Give its rows an `id`,
-so the chosen row stays chosen when their order changes. When the block changes,
-the chosen control stays chosen while it has the same `action`; a month's
-arrows, and a row with an `id` and its switch, stay chosen when their `action`
-changes too. Without a `primary` control,
-**Enter** runs the first of a row of `buttons`. While a field is shown, it has
-the keyboard.
+In a popover, press **Tab**, **Shift+Tab** or the arrow keys to move between
+controls (header buttons, interactive rows, row switches, row and card buttons,
+month arrows and footer actions). Press **Enter** to run the selected control
+(or the `primary` control before anything is selected), and press **Space** to
+run the selected control. A group with `visible` acts as a single tab stop,
+with its first row selected and highlighted when the popover opens. Use the
+arrow keys, **Page Up**, **Page Down**, **Home** and **End** to scroll through
+the list, and press **Enter** to run the selected row's action (or its first
+button). With multiple scrollable groups, the first receives keyboard focus and
+**Tab** moves to the next. Give rows an `id` so the selection persists if their
+order changes. When the block updates, focus stays on the selected control
+while its `action` matches; month arrows and rows with an `id` (and their
+switches) keep focus even when their `action` changes. Without a `primary`
+control, press **Enter** to run the first button in a `buttons` row. While a
+field is visible, it holds keyboard focus.
 
 ### Settings page
 

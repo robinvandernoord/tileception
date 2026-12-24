@@ -1,10 +1,9 @@
-//! The popover a bar chip opens, a plugin's chip or one of Tileception's
-//! own. Its content is a block in the panel's format
-//! ([`super::block::BarChip::popover`]), laid out, drawn and handled by the
-//! panel's own code; only the frame differs: a card that zooms out of the
-//! chip. Tab, Shift+Tab and the arrows choose among its controls, Enter
-//! runs the chosen one (or the main one before any is chosen), Space runs
-//! the chosen one and Escape closes it.
+//! Bar chip popovers for both built-in and plugin chips. Content uses the
+//! panel block format ([`super::block::BarChip::popover`]) and shares panel
+//! layout, rendering and interaction code; only the outer frame differs,
+//! animating out from the chip. Press Tab, Shift+Tab or the arrow keys to
+//! move between controls, Enter to activate the selected (or primary)
+//! control, Space to activate the selected control, and Escape to close.
 
 use std::collections::BTreeMap;
 
@@ -727,11 +726,10 @@ impl Tileception {
         true
     }
 
-    /// Keys for the popover's lists, while a row of one is chosen or when
-    /// one comes back to it: the arrows, Page Up and Down, Home and End
-    /// move through the whole list, Enter runs the row (or its first
-    /// button), and Tab goes to the next list, then the other controls, and
-    /// comes back after the last. Returns whether the key was a list's.
+    /// Handles keyboard navigation for scrollable popover lists. Use arrows,
+    /// Page Up/Down, Home or End to move through the list, Enter to activate
+    /// the selected row (or its first button), and Tab to cycle to the next
+    /// list and then other controls. Returns `true` if the key was handled.
     fn popover_list_key(&mut self, key: &BlockKey, sym: u32, mods: Mods) -> bool {
         let lists = self.popover_lists();
         if lists.is_empty() {
@@ -922,6 +920,7 @@ impl Tileception {
             .or_insert_with(|| field.as_ref().map(super::FieldState::starting).unwrap_or_default());
         let hidden = secret && !state.reveal;
         state.input.hidden = hidden;
+        state.input.secret = secret;
         let width = (rect.w - if secret { 70.0 } else { 20.0 }) as f32;
         let offset = (point.x - rect.x - 10.0).max(0.0) as f32;
         let mask = if hidden { "\u{2022}" } else { "" };

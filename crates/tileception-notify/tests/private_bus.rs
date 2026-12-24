@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use tileception_notify::{CloseReason, Config, Event, Image, Notification, NotifyService, Request, Urgency};
-use zbus::blocking::{connection::Builder, Connection, Proxy};
+use zbus::blocking::{Connection, Proxy, connection::Builder};
 use zbus::zvariant::{OwnedValue, Value};
 
 const NAME: &str = "org.freedesktop.Notifications";
@@ -75,10 +75,10 @@ fn shown(events: &mpsc::Receiver<Event>) -> Notification {
     }
 }
 
-fn closed(events: &mpsc::Receiver<Event>, id: u32, reason: CloseReason) {
+fn closed(events: &mpsc::Receiver<Event>, notification_id: u32, reason: CloseReason) {
     match events.recv_timeout(Duration::from_secs(3)).unwrap() {
-        Event::Closed { id: actual_id, reason: actual_reason } => {
-            assert_eq!(actual_id, id);
+        Event::Closed { notification_id: actual_id, reason: actual_reason } => {
+            assert_eq!(actual_id, notification_id);
             assert_eq!(actual_reason, reason);
         }
         event => panic!("expected close, got {event:?}"),
@@ -138,23 +138,26 @@ fn protocol_replacement_close_and_shutdown() {
     for name in ["NotificationClosed", "ActionInvoked", "ActivationToken"] {
         assert!(xml.contains(&format!("signal name=\"{name}\"")));
     }
-    let id = notify(&proxy, 0, "first", &[], HashMap::new(), 0);
-    assert_ne!(id, 0);
+    let notification_id = notify(&proxy, 0, "first", &[], HashMap::new(), 0);
+    assert_ne!(notification_id, 0);
     let first = shown(&events);
     assert_eq!(first.app_name, "test-app");
     assert_eq!(first.app_icon.as_deref(), Some("test-icon"));
-    assert_eq!(notify(&proxy, id, "replacement", &[], HashMap::new(), 0), id);
+    assert_eq!(notify(&proxy, notification_id, "replacement", &[], HashMap::new(), 0), notification_id);
     assert!(
         matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(), Event::Replaced(item) if item.body == "replacement")
     );
     assert_eq!(service.history().len(), 1);
     assert_eq!(service.history()[0].body, "replacement");
-    proxy.call::<_, _, ()>("CloseNotification", &(id,)).unwrap();
-    closed(&events, id, CloseReason::ClosedByCall);
-    assert_eq!(signal(&signals, "NotificationClosed").body().deserialize::<(u32, u32)>().unwrap(), (id, 3));
-    assert!(proxy.call::<_, _, ()>("CloseNotification", &(id,)).is_err());
+    proxy.call::<_, _, ()>("CloseNotification", &(notification_id,)).unwrap();
+    closed(&events, notification_id, CloseReason::ClosedByCall);
+    assert_eq!(
+        signal(&signals, "NotificationClosed").body().deserialize::<(u32, u32)>().unwrap(),
+        (notification_id, 3)
+    );
+    assert!(proxy.call::<_, _, ()>("CloseNotification", &(notification_id,)).is_err());
     let next = notify(&proxy, 0, "next", &[], HashMap::new(), 0);
-    assert!(next > id);
+    assert!(next > notification_id);
     shown(&events);
     service.send(Request::Dismiss(next));
     closed(&events, next, CloseReason::Dismissed);
@@ -175,7 +178,7 @@ fn a_fixed_replaces_id_is_kept() {
     let connection = bus.connect();
     let proxy = proxy(&connection);
     assert_eq!(notify(&proxy, 4242, "10%", &[], HashMap::new(), 0), 4242);
-    assert_eq!(shown(&events).id, 4242);
+    assert_eq!(shown(&events).notification_id, 4242);
     assert_eq!(notify(&proxy, 4242, "20%", &[], HashMap::new(), 0), 4242);
     assert!(
         matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(), Event::Replaced(item) if item.body == "20%")
@@ -197,28 +200,36 @@ fn actions_tokens_resident_and_default_action() {
     let connection = bus.connect();
     let proxy = proxy(&connection);
     let signals = signals(&bus);
-    let id = notify(&proxy, 0, "actions", &["default", "Open", "reply", "Reply", "dangling"], HashMap::new(), 0);
+    let notification_id =
+        notify(&proxy, 0, "actions", &["default", "Open", "reply", "Reply", "dangling"], HashMap::new(), 0);
     let item = shown(&events);
     assert!(item.default_action);
     assert_eq!(item.actions, [("reply".into(), "Reply".into())]);
-    service.send(Request::Invoke { id, action: "reply".into(), token: Some("activation-token".into()) });
+    service.send(Request::Invoke { notification_id, action: "reply".into(), token: Some("activation-token".into()) });
     assert_eq!(
         signal(&signals, "ActivationToken").body().deserialize::<(u32, String)>().unwrap(),
-        (id, "activation-token".into())
+        (notification_id, "activation-token".into())
     );
-    assert_eq!(signal(&signals, "ActionInvoked").body().deserialize::<(u32, String)>().unwrap(), (id, "reply".into()));
-    assert_eq!(signal(&signals, "NotificationClosed").body().deserialize::<(u32, u32)>().unwrap(), (id, 2));
-    closed(&events, id, CloseReason::Dismissed);
-    let id = notify(&proxy, 0, "resident", &["default", "Open"], HashMap::from([("resident", true.into())]), 0);
-    assert!(shown(&events).resident);
-    service.send(Request::Invoke { id, action: "default".into(), token: None });
     assert_eq!(
         signal(&signals, "ActionInvoked").body().deserialize::<(u32, String)>().unwrap(),
-        (id, "default".into())
+        (notification_id, "reply".into())
+    );
+    assert_eq!(
+        signal(&signals, "NotificationClosed").body().deserialize::<(u32, u32)>().unwrap(),
+        (notification_id, 2)
+    );
+    closed(&events, notification_id, CloseReason::Dismissed);
+    let notification_id =
+        notify(&proxy, 0, "resident", &["default", "Open"], HashMap::from([("resident", true.into())]), 0);
+    assert!(shown(&events).resident);
+    service.send(Request::Invoke { notification_id, action: "default".into(), token: None });
+    assert_eq!(
+        signal(&signals, "ActionInvoked").body().deserialize::<(u32, String)>().unwrap(),
+        (notification_id, "default".into())
     );
     assert!(events.recv_timeout(Duration::from_millis(80)).is_err());
     service.send(Request::DismissAll);
-    closed(&events, id, CloseReason::Dismissed);
+    closed(&events, notification_id, CloseReason::Dismissed);
 }
 
 #[test]
@@ -228,23 +239,26 @@ fn timeouts_defaults_critical_and_replacement_reset() {
     let connection = bus.connect();
     let proxy = proxy(&connection);
     let signals = signals(&bus);
-    let id = notify(&proxy, 0, "default timeout", &[], HashMap::new(), -1);
+    let notification_id = notify(&proxy, 0, "default timeout", &[], HashMap::new(), -1);
     assert!(shown(&events).expires.is_some());
-    closed(&events, id, CloseReason::Expired);
-    assert_eq!(signal(&signals, "NotificationClosed").body().deserialize::<(u32, u32)>().unwrap(), (id, 1));
+    closed(&events, notification_id, CloseReason::Expired);
+    assert_eq!(
+        signal(&signals, "NotificationClosed").body().deserialize::<(u32, u32)>().unwrap(),
+        (notification_id, 1)
+    );
     let critical = notify(&proxy, 0, "critical", &[], HashMap::from([("urgency", 2_u8.into())]), -1);
     let item = shown(&events);
     assert_eq!(item.urgency, Urgency::Critical);
     assert!(item.expires.is_none());
-    let id = notify(&proxy, 0, "explicit", &[], HashMap::new(), 50);
+    let notification_id = notify(&proxy, 0, "explicit", &[], HashMap::new(), 50);
     shown(&events);
-    notify(&proxy, id, "reset to forever", &[], HashMap::new(), 0);
+    notify(&proxy, notification_id, "reset to forever", &[], HashMap::new(), 0);
     assert!(shown(&events).expires.is_none());
     assert!(events.recv_timeout(Duration::from_millis(150)).is_err());
     service.send(Request::Dismiss(critical));
     closed(&events, critical, CloseReason::Dismissed);
-    service.send(Request::Dismiss(id));
-    closed(&events, id, CloseReason::Dismissed);
+    service.send(Request::Dismiss(notification_id));
+    closed(&events, notification_id, CloseReason::Dismissed);
 }
 
 #[test]
@@ -261,7 +275,7 @@ fn dnd_history_limits_transient_and_mutation() {
     assert!(shown(&events).show_popup);
     let third = notify(&proxy, 0, "third", &[], HashMap::new(), 0);
     shown(&events);
-    assert_eq!(service.history().iter().map(|item| item.id).collect::<Vec<_>>(), [second, third]);
+    assert_eq!(service.history().iter().map(|item| item.notification_id).collect::<Vec<_>>(), [second, third]);
     let transient = notify(&proxy, 0, "transient", &[], HashMap::from([("transient", true.into())]), 0);
     assert!(shown(&events).transient);
     assert_eq!(service.history().len(), 2);
@@ -278,8 +292,8 @@ fn dnd_history_limits_transient_and_mutation() {
     wait_until(|| !service.do_not_disturb());
     notify(&proxy, 0, "visible", &[], HashMap::new(), 0);
     assert!(shown(&events).show_popup);
-    for id in [first, second, third, transient] {
-        service.send(Request::Dismiss(id));
+    for notification_id in [first, second, third, transient] {
+        service.send(Request::Dismiss(notification_id));
     }
 }
 
@@ -296,10 +310,10 @@ fn configurable_critical_policy_and_zero_history() {
     let proxy = proxy(&connection);
     service.send(Request::SetDoNotDisturb(true));
     wait_until(|| service.do_not_disturb());
-    let id = notify(&proxy, 0, "critical policy", &[], HashMap::from([("urgency", 2_u8.into())]), -1);
+    let notification_id = notify(&proxy, 0, "critical policy", &[], HashMap::from([("urgency", 2_u8.into())]), -1);
     assert!(!shown(&events).show_popup);
     assert!(service.history().is_empty());
-    closed(&events, id, CloseReason::Expired);
+    closed(&events, notification_id, CloseReason::Expired);
 }
 
 fn image_value(raw: (i32, i32, i32, bool, i32, i32, Vec<u8>)) -> OwnedValue {
@@ -363,7 +377,7 @@ fn image_data_aliases_stride_validation_and_hints() {
         assert_eq!(item.desktop_entry.as_deref(), Some("org.test.App"));
         assert_eq!(item.category.as_deref(), Some("email.arrived"));
         assert!(item.suppress_sound);
-        assert_eq!((item.x, item.y), (Some(12), Some(-5)));
+        assert_eq!((item.x_pos, item.y_pos), (Some(12), Some(-5)));
         assert_eq!(item.sound_file.as_deref(), Some("/tmp/sound.ogg"));
     }
     notify(
@@ -423,7 +437,14 @@ fn markup_is_restricted_and_safe() {
     let (_service, events) = bus.start(persistent());
     let connection = bus.connect();
     let proxy = proxy(&connection);
-    notify(&proxy, 0, "<b class='bad'>bold</b><i>italic</i><u>underline</u><a href='https://example.org' onclick='bad()'>link</a><img src='file:///tmp/icon.png' alt='icon' onerror='bad()'><script>alert(1)</script><span>plain</span><a href='javascript:bad()'>unsafe</a>", &[], HashMap::new(), 0);
+    notify(
+        &proxy,
+        0,
+        "<b class='bad'>bold</b><i>italic</i><u>underline</u><a href='https://example.org' onclick='bad()'>link</a><img src='file:///tmp/icon.png' alt='icon' onerror='bad()'><script>alert(1)</script><span>plain</span><a href='javascript:bad()'>unsafe</a>",
+        &[],
+        HashMap::new(),
+        0,
+    );
     let body = shown(&events).body;
     assert!(body.contains("<b>bold</b><i>italic</i><u>underline</u>"));
     assert!(body.contains("href=\"https://example.org\""));

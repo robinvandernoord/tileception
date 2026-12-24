@@ -4,6 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Maximum cached lookups, including misses, before clearing the cache.
+const CACHE_LIMIT: usize = 1024;
+
 type Cache = HashMap<(String, u32, u32), Option<PathBuf>>;
 
 pub struct IconLookup {
@@ -29,11 +32,7 @@ impl Directory {
         let target = u64::from(size) * u64::from(scale);
         let min = u64::from(self.min) * u64::from(self.scale);
         let max = u64::from(self.max) * u64::from(self.scale);
-        if target < min {
-            min - target
-        } else {
-            target.saturating_sub(max)
-        }
+        if target < min { min - target } else { target.saturating_sub(max) }
     }
 
     fn matches(&self, size: u32, scale: u32) -> bool {
@@ -42,7 +41,8 @@ impl Directory {
 }
 
 impl IconLookup {
-    /// Search roots contain theme directories. Recreate this value to invalidate caches.
+    /// Search roots contain theme directories. Recreate this value to clear the
+    /// caches. Entries otherwise persist until the cache reaches `CACHE_LIMIT`.
     pub fn new(theme: &str, search_dirs: &[PathBuf]) -> Self {
         let mut themes = Vec::new();
         let mut visited = HashSet::new();
@@ -61,7 +61,11 @@ impl IconLookup {
             return cached.clone();
         }
         let result = self.lookup(icon, size, scale.max(1));
-        self.cache.borrow_mut().insert(key, result.clone());
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() >= CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key, result.clone());
         result
     }
 
@@ -154,5 +158,22 @@ fn load_theme(name: &str, roots: &[PathBuf], visited: &mut HashSet<String>, them
         if parent != "hicolor" {
             load_theme(parent, roots, visited, themes);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cache_never_holds_more_than_its_limit() {
+        let icons = IconLookup::new("hicolor", &[]);
+        for index in 0..CACHE_LIMIT * 2 + 1 {
+            icons.find(&format!("missing-tileception-icon-{index}"), 32, 1);
+            assert!(icons.cache.borrow().len() <= CACHE_LIMIT);
+        }
+        // The cache cleared twice and kept the newest lookup.
+        assert_eq!(icons.cache.borrow().len(), 1);
+        assert!(icons.cache.borrow().contains_key(&(format!("missing-tileception-icon-{}", CACHE_LIMIT * 2), 32, 1)));
     }
 }

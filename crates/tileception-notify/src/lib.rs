@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 use zbus::zvariant::OwnedValue;
@@ -52,7 +52,7 @@ pub enum Image {
 
 #[derive(Clone, Debug)]
 pub struct Notification {
-    pub id: u32,
+    pub notification_id: u32,
     pub app_name: String,
     pub app_icon: Option<String>,
     pub summary: String,
@@ -66,8 +66,8 @@ pub struct Notification {
     pub resident: bool,
     pub transient: bool,
     pub suppress_sound: bool,
-    pub x: Option<i32>,
-    pub y: Option<i32>,
+    pub x_pos: Option<i32>,
+    pub y_pos: Option<i32>,
     pub sound_file: Option<String>,
     pub created: SystemTime,
     pub expires: Option<Instant>,
@@ -87,14 +87,14 @@ pub enum CloseReason {
 pub enum Event {
     Shown(Notification),
     Replaced(Notification),
-    Closed { id: u32, reason: CloseReason },
+    Closed { notification_id: u32, reason: CloseReason },
 }
 
 #[derive(Clone, Debug)]
 pub enum Request {
     Dismiss(u32),
     DismissAll,
-    Invoke { id: u32, action: String, token: Option<String> },
+    Invoke { notification_id: u32, action: String, token: Option<String> },
     SetDoNotDisturb(bool),
     ClearHistory,
     RemoveFromHistory(u32),
@@ -128,16 +128,16 @@ impl State {
         }
     }
 
-    fn close(&mut self, id: u32, reason: CloseReason) -> bool {
-        if self.active.remove(&id).is_none() {
+    fn close(&mut self, notification_id: u32, reason: CloseReason) -> bool {
+        if self.active.remove(&notification_id).is_none() {
             return false;
         }
-        self.publish(Event::Closed { id, reason });
+        self.publish(Event::Closed { notification_id, reason });
         true
     }
 
     fn record(&mut self, notification: &Notification) {
-        self.history.retain(|item| item.id != notification.id);
+        self.history.retain(|item| item.notification_id != notification.notification_id);
         if !notification.transient && self.config.history_limit > 0 {
             self.history.push_back(notification.clone());
             while self.history.len() > self.config.history_limit {
@@ -259,9 +259,9 @@ fn emit(
     let _ = connection.emit_signal(None::<&str>, PATH, NAME, signal, body);
 }
 
-fn close(connection: &zbus::blocking::Connection, state: &Shared, id: u32, reason: CloseReason) {
-    if state.lock().expect("notification state mutex must not be poisoned").close(id, reason) {
-        emit(connection, "NotificationClosed", &(id, reason as u32));
+fn close(connection: &zbus::blocking::Connection, state: &Shared, notification_id: u32, reason: CloseReason) {
+    if state.lock().expect("notification state mutex must not be poisoned").close(notification_id, reason) {
+        emit(connection, "NotificationClosed", &(notification_id, reason as u32));
     }
 }
 
@@ -275,26 +275,28 @@ fn run(connection: zbus::blocking::Connection, state: Shared, incoming: mpsc::Re
             for item in state.active.values() {
                 if let Some(time) = item.expires {
                     if time <= now {
-                        expired.push(item.id);
+                        expired.push(item.notification_id);
                     } else {
                         earliest = Some(earliest.map_or(time, |current| current.min(time)));
                     }
                 }
             }
-            for id in &expired {
-                state.close(*id, CloseReason::Expired);
+            for notification_id in &expired {
+                state.close(*notification_id, CloseReason::Expired);
             }
             (expired, earliest.map(|time| time.saturating_duration_since(now)))
         };
-        for id in expired {
-            emit(&connection, "NotificationClosed", &(id, CloseReason::Expired as u32));
+        for notification_id in expired {
+            emit(&connection, "NotificationClosed", &(notification_id, CloseReason::Expired as u32));
         }
         let next = match wait {
             Some(duration) => incoming.recv_timeout(duration),
             None => incoming.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
         };
         match next {
-            Ok(Command::Request(Request::Dismiss(id))) => close(&connection, &state, id, CloseReason::Dismissed),
+            Ok(Command::Request(Request::Dismiss(notification_id))) => {
+                close(&connection, &state, notification_id, CloseReason::Dismissed)
+            }
             Ok(Command::Request(Request::DismissAll)) => {
                 let ids: Vec<_> = state
                     .lock()
@@ -303,26 +305,28 @@ fn run(connection: zbus::blocking::Connection, state: Shared, incoming: mpsc::Re
                     .keys()
                     .copied()
                     .collect();
-                for id in ids {
-                    close(&connection, &state, id, CloseReason::Dismissed);
+                for notification_id in ids {
+                    close(&connection, &state, notification_id, CloseReason::Dismissed);
                 }
             }
-            Ok(Command::Request(Request::Invoke { id, action, token })) => {
-                let resident =
-                    state.lock().expect("notification state mutex must not be poisoned").active.get(&id).and_then(
-                        |item| {
-                            let valid = (action == "default" && item.default_action)
-                                || item.actions.iter().any(|(key, _)| *key == action);
-                            valid.then_some(item.resident)
-                        },
-                    );
+            Ok(Command::Request(Request::Invoke { notification_id, action, token })) => {
+                let resident = state
+                    .lock()
+                    .expect("notification state mutex must not be poisoned")
+                    .active
+                    .get(&notification_id)
+                    .and_then(|item| {
+                        let valid = (action == "default" && item.default_action)
+                            || item.actions.iter().any(|(key, _)| *key == action);
+                        valid.then_some(item.resident)
+                    });
                 if let Some(resident) = resident {
                     if let Some(token) = token {
-                        emit(&connection, "ActivationToken", &(id, token));
+                        emit(&connection, "ActivationToken", &(notification_id, token));
                     }
-                    emit(&connection, "ActionInvoked", &(id, action));
+                    emit(&connection, "ActionInvoked", &(notification_id, action));
                     if !resident {
-                        close(&connection, &state, id, CloseReason::Dismissed);
+                        close(&connection, &state, notification_id, CloseReason::Dismissed);
                     }
                 }
             }
@@ -332,11 +336,11 @@ fn run(connection: zbus::blocking::Connection, state: Shared, incoming: mpsc::Re
             Ok(Command::Request(Request::ClearHistory)) => {
                 state.lock().expect("notification state mutex must not be poisoned").history.clear()
             }
-            Ok(Command::Request(Request::RemoveFromHistory(id))) => state
+            Ok(Command::Request(Request::RemoveFromHistory(notification_id))) => state
                 .lock()
                 .expect("notification state mutex must not be poisoned")
                 .history
-                .retain(|item| item.id != id),
+                .retain(|item| item.notification_id != notification_id),
             Ok(Command::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -366,16 +370,17 @@ impl Interface {
         let replaced = replaces_id != 0 && state.active.contains_key(&replaces_id);
         // The id asked for is kept, also when nothing with it is shown now,
         // as the specification says; senders reuse one id of their own.
-        let id = if replaces_id != 0 {
+        let notification_id = if replaces_id != 0 {
             replaces_id
         } else {
-            while state.active.contains_key(&state.next_id) || state.history.iter().any(|item| item.id == state.next_id)
+            while state.active.contains_key(&state.next_id)
+                || state.history.iter().any(|item| item.notification_id == state.next_id)
             {
                 state.next_id = state.next_id.wrapping_add(1).max(1);
             }
-            let id = state.next_id;
+            let notification_id = state.next_id;
             state.next_id = state.next_id.wrapping_add(1).max(1);
-            id
+            notification_id
         };
         let urgency = match hints.get("urgency").and_then(|value| u8::try_from(value).ok()) {
             Some(0) => Urgency::Low,
@@ -391,7 +396,7 @@ impl Interface {
         let action_pairs: Vec<_> =
             actions.as_chunks::<2>().0.iter().map(|pair| (pair[0].clone(), pair[1].clone())).collect();
         let notification = Notification {
-            id,
+            notification_id,
             app_name,
             app_icon: (!app_icon.is_empty()).then_some(app_icon),
             summary,
@@ -405,8 +410,8 @@ impl Interface {
             resident: bool_hint(&hints, "resident"),
             transient: bool_hint(&hints, "transient"),
             suppress_sound: bool_hint(&hints, "suppress-sound"),
-            x: hints.get("x").and_then(|value| i32::try_from(value).ok()),
-            y: hints.get("y").and_then(|value| i32::try_from(value).ok()),
+            x_pos: hints.get("x").and_then(|value| i32::try_from(value).ok()),
+            y_pos: hints.get("y").and_then(|value| i32::try_from(value).ok()),
             sound_file: string_hint(&hints, "sound-file"),
             created: SystemTime::now(),
             expires: timeout.and_then(|timeout| Instant::now().checked_add(timeout)),
@@ -414,25 +419,34 @@ impl Interface {
         };
         let has_expiry = notification.expires.is_some();
         state.record(&notification);
-        state.active.insert(id, notification.clone());
+        state.active.insert(notification_id, notification.clone());
         state.publish(if replaced { Event::Replaced(notification) } else { Event::Shown(notification) });
         drop(state);
         if has_expiry {
             let _ = self.1.send(Command::Refresh);
         }
-        id
+        notification_id
     }
 
     async fn close_notification(
         &self,
-        id: u32,
+        notification_id: u32,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> zbus::fdo::Result<()> {
-        let closed =
-            self.0.lock().expect("notification state mutex must not be poisoned").close(id, CloseReason::ClosedByCall);
+        let closed = self
+            .0
+            .lock()
+            .expect("notification state mutex must not be poisoned")
+            .close(notification_id, CloseReason::ClosedByCall);
         if closed {
             connection
-                .emit_signal(None::<&str>, PATH, NAME, "NotificationClosed", &(id, CloseReason::ClosedByCall as u32))
+                .emit_signal(
+                    None::<&str>,
+                    PATH,
+                    NAME,
+                    "NotificationClosed",
+                    &(notification_id, CloseReason::ClosedByCall as u32),
+                )
                 .await
                 .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
         } else {
@@ -452,21 +466,21 @@ impl Interface {
     #[zbus(signal)]
     async fn notification_closed(
         emitter: &zbus::object_server::SignalEmitter<'_>,
-        id: u32,
+        notification_id: u32,
         reason: u32,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
     async fn action_invoked(
         emitter: &zbus::object_server::SignalEmitter<'_>,
-        id: u32,
+        notification_id: u32,
         action_key: &str,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
     async fn activation_token(
         emitter: &zbus::object_server::SignalEmitter<'_>,
-        id: u32,
+        notification_id: u32,
         activation_token: &str,
     ) -> zbus::Result<()>;
 }
@@ -533,8 +547,8 @@ fn decode_image(value: &OwnedValue) -> Option<Image> {
         return None;
     }
     let mut data = Vec::with_capacity(size);
-    for y in 0..height {
-        for pixel in raw.6[y * stride..y * stride + row].chunks_exact(channels) {
+    for line in 0..height {
+        for pixel in raw.6[line * stride..line * stride + row].chunks_exact(channels) {
             data.extend_from_slice(&pixel[..3]);
             data.push(if alpha { pixel[3] } else { 255 });
         }

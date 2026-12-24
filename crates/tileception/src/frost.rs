@@ -241,6 +241,22 @@ impl Frost {
         self.scratch = Default::default();
     }
 
+    /// Releases scratch textures much larger than any output needs, for
+    /// example after a mode shrinks or a large blurred window closes.
+    /// The textures only grow within a frame so outputs of different sizes
+    /// can share them.
+    fn shrink_scratch(&mut self) {
+        let sizes = self.outputs.values().flat_map(HashMap::values).map(|cache| cache.size);
+        // The maximum width and height may come from different outputs.
+        let needed = sizes.reduce(|most, size| (most.w.max(size.w), most.h.max(size.h)).into());
+        let needed = needed.map_or([Size::default(); 2], |size| [size, level_size(size, 1)]);
+        for (slot, needed) in self.scratch.iter_mut().zip(needed) {
+            if slot.as_ref().is_some_and(|texture| oversized(texture.size(), needed)) {
+                *slot = None;
+            }
+        }
+    }
+
     fn init_programs(&mut self, renderer: &mut GlesRenderer) -> bool {
         if self.programs.is_none() && !self.failed {
             match compile(renderer) {
@@ -447,9 +463,7 @@ impl Tileception {
         if let Some(pictures) = frost.outputs.get_mut(&name) {
             pictures.retain(|picture, _| !matches!(picture, Picture::Surface(..)) || used.contains(picture));
         }
-        if frost.outputs.values().all(HashMap::is_empty) {
-            frost.scratch = Default::default();
-        }
+        frost.shrink_scratch();
     }
 }
 
@@ -984,6 +998,12 @@ fn new_cache(renderer: &mut GlesRenderer, size: Size<i32, Physical>) -> Result<C
     })
 }
 
+/// Checks whether a scratch texture has more than twice the area `needed`.
+fn oversized(allocated: Size<i32, BufferCoords>, needed: Size<i32, Physical>) -> bool {
+    let area = |width: i32, height: i32| i64::from(width) * i64::from(height);
+    area(allocated.w, allocated.h) > 2 * area(needed.w, needed.h)
+}
+
 fn scratch_buffer<'a>(
     renderer: &mut GlesRenderer,
     slot: &'a mut Option<GlesTexture>,
@@ -1034,4 +1054,22 @@ fn pass(
         )
         .map_err(|error| error.to_string())?;
     frame.finish().map(|_| ()).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_is_oversized_beyond_twice_the_needed_area() {
+        let check = |allocated: (i32, i32), needed: (i32, i32)| oversized(allocated.into(), needed.into());
+        // A 4K output that now shows 1080p.
+        assert!(check((3840, 2160), (1920, 1080)));
+        assert!(!check((3840, 2160), (3840, 2160)));
+        assert!(!check((2560, 1440), (1920, 1080)), "less than twice is kept");
+        assert!(!check((200, 100), (100, 100)), "exactly twice is kept");
+        assert!(check((1, 1), (0, 0)), "nothing needs it");
+        // Areas beyond 32 bits.
+        assert!(check((65536, 65536), (32768, 32768)));
+    }
 }

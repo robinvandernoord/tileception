@@ -5,8 +5,8 @@ mod defaults;
 mod desktop;
 mod icons;
 
-pub use autostart::{autostart_entries, scan_autostart, AutostartEntry};
-pub use defaults::{set_default, Associations};
+pub use autostart::{AutostartEntry, autostart_entries, scan_autostart};
+pub use defaults::{Associations, set_default};
 pub use icons::IconLookup;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -14,11 +14,11 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 #[derive(Clone, Debug)]
 pub struct App {
-    pub id: String,
+    pub desktop_id: String,
     pub name: String,
     pub generic_name: Option<String>,
     pub comment: Option<String>,
@@ -83,7 +83,7 @@ impl TerminalArgs {
 /// One desktop action, such as Firefox's "New Private Window".
 #[derive(Clone, Debug)]
 pub struct AppAction {
-    pub id: String,
+    pub action_id: String,
     pub name: String,
     pub icon: Option<String>,
     /// Shell-quoted like [`App::exec`].
@@ -147,8 +147,8 @@ impl AppIndex {
         Self::scan(&dirs, &desktop)
     }
 
-    pub fn get(&self, id: &str) -> Option<&App> {
-        self.apps.get(id)
+    pub fn get(&self, desktop_id: &str) -> Option<&App> {
+        self.apps.get(desktop_id)
     }
 
     /// The application whose entry runs `program`, compared by file name so
@@ -181,19 +181,19 @@ impl AppIndex {
                 let Some(relative) = file.strip_prefix(dir).ok() else {
                     continue;
                 };
-                let id = relative.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "-");
-                if !seen.insert(id.clone()) {
+                let desktop_id = relative.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "-");
+                if !seen.insert(desktop_id.clone()) {
                     continue;
                 }
                 let Some(mut app) = fs::read_to_string(&file)
                     .ok()
-                    .and_then(|text| desktop::parse(&text, &id, &self.desktop, &self.locale, &self.path))
+                    .and_then(|text| desktop::parse(&text, &desktop_id, &self.desktop, &self.locale, &self.path))
                 else {
                     continue;
                 };
                 app.source = file.clone();
                 self.normalized.insert(
-                    id.clone(),
+                    desktop_id.clone(),
                     Searchable {
                         name: normalize(&app.name),
                         secondary: app
@@ -206,7 +206,7 @@ impl AppIndex {
                         actions: app.actions.iter().map(|action| normalize(&action.name)).collect(),
                     },
                 );
-                self.apps.insert(id, app);
+                self.apps.insert(desktop_id, app);
             }
         }
         self.snapshot = snapshot;
@@ -223,12 +223,16 @@ impl AppIndex {
             .values()
             .filter(|app| !app.hidden)
             .filter_map(|app| {
-                let normalized = &self.normalized[&app.id];
+                let normalized = &self.normalized[&app.desktop_id];
                 let rank = if query.is_empty() || normalized.name == query {
                     0
                 } else if normalized.name.starts_with(&query) {
                     1
-                } else if normalized.name.split(|c: char| !c.is_alphanumeric()).any(|word| word.starts_with(&query)) {
+                } else if normalized
+                    .name
+                    .split(|character: char| !character.is_alphanumeric())
+                    .any(|word| word.starts_with(&query))
+                {
                     2
                 } else if normalized.name.contains(&query) {
                     3
@@ -243,14 +247,16 @@ impl AppIndex {
             })
             .collect::<Vec<_>>();
         matches.sort_by(|(left_rank, left), (right_rank, right)| {
-            let left_usage = usage.get(&left.id);
-            let right_usage = usage.get(&right.id);
+            let left_usage = usage.get(&left.desktop_id);
+            let right_usage = usage.get(&right.desktop_id);
             left_rank
                 .cmp(right_rank)
-                .then_with(|| right_usage.map_or(0, |u| u.count).cmp(&left_usage.map_or(0, |u| u.count)))
-                .then_with(|| right_usage.map(|u| u.last_used).cmp(&left_usage.map(|u| u.last_used)))
-                .then_with(|| self.normalized[&left.id].name.cmp(&self.normalized[&right.id].name))
-                .then_with(|| left.id.cmp(&right.id))
+                .then_with(|| {
+                    right_usage.map_or(0, |entry| entry.count).cmp(&left_usage.map_or(0, |entry| entry.count))
+                })
+                .then_with(|| right_usage.map(|entry| entry.last_used).cmp(&left_usage.map(|entry| entry.last_used)))
+                .then_with(|| self.normalized[&left.desktop_id].name.cmp(&self.normalized[&right.desktop_id].name))
+                .then_with(|| left.desktop_id.cmp(&right.desktop_id))
         });
         matches.into_iter().take(limit).map(|(_, app)| app).collect()
     }
@@ -266,14 +272,15 @@ impl AppIndex {
         if words.is_empty() {
             return Vec::new();
         }
-        let starts_word =
-            |text: &str, word: &str| text.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(word));
+        let starts_word = |text: &str, word: &str| {
+            text.split(|character: char| !character.is_alphanumeric()).any(|part| part.starts_with(word))
+        };
         let mut matches = self
             .apps
             .values()
             .filter(|app| !app.hidden)
             .flat_map(|app| {
-                let normalized = &self.normalized[&app.id];
+                let normalized = &self.normalized[&app.desktop_id];
                 let words = &words;
                 let query = &query;
                 app.actions.iter().zip(&normalized.actions).filter_map(move |(action, name)| {
@@ -293,7 +300,9 @@ impl AppIndex {
             })
             .collect::<Vec<_>>();
         matches.sort_by(|(left_rank, left, _), (right_rank, right, _)| {
-            left_rank.cmp(right_rank).then_with(|| self.normalized[&left.id].name.cmp(&self.normalized[&right.id].name))
+            left_rank
+                .cmp(right_rank)
+                .then_with(|| self.normalized[&left.desktop_id].name.cmp(&self.normalized[&right.desktop_id].name))
         });
         matches.into_iter().take(limit).map(|(_, app, action)| (app, action)).collect()
     }
@@ -340,24 +349,20 @@ pub fn command_line_with(app: &App, terminal: &str, extra: &[String]) -> String 
     let exec = if extra.is_empty() {
         app.exec.clone()
     } else {
-        let at = app.extra_args_at.min(app.args.len());
+        let position = app.extra_args_at.min(app.args.len());
         let quoted = app.args.iter().map(|arg| desktop::shell_quote(arg)).collect::<Vec<_>>();
-        quoted[..at].iter().chain(&extra).chain(&quoted[at..]).cloned().collect::<Vec<_>>().join(" ")
+        quoted[..position].iter().chain(&extra).chain(&quoted[position..]).cloned().collect::<Vec<_>>().join(" ")
     };
-    if app.terminal && !terminal.trim().is_empty() {
-        format!("{} {}", terminal.trim(), exec)
-    } else {
-        exec
-    }
+    if app.terminal && !terminal.trim().is_empty() { format!("{} {}", terminal.trim(), exec) } else { exec }
 }
 
 fn normalize(text: &str) -> String {
-    text.nfkd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
+    text.nfkd().filter(|character| !is_combining_mark(*character)).flat_map(char::to_lowercase).collect()
 }
 
 fn subsequence(query: &str, text: &str) -> bool {
     let mut chars = text.chars();
-    query.chars().all(|needle| chars.by_ref().any(|c| c == needle))
+    query.chars().all(|needle| chars.by_ref().any(|character| character == needle))
 }
 
 /// Where the user's own desktop entries go (`~/.local/share/applications`);
@@ -374,7 +379,7 @@ fn data_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+        .filter(|path| path.is_absolute())
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
     {
         dirs.push(home);

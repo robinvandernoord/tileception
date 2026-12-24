@@ -18,6 +18,7 @@ mod held;
 mod picture;
 mod secure;
 #[cfg(feature = "service")]
+#[cfg_attr(not(feature = "web"), allow(dead_code, reason = "only the bridge brings browsers in"))]
 mod service;
 #[cfg(feature = "service")]
 pub mod video;

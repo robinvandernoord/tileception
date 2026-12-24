@@ -49,6 +49,9 @@ pub enum Inject {
     GestureLift,
     /// One finger on the touchscreen: a tap, or a drag to a second point.
     Touch { from: (f64, f64), target: (f64, f64) },
+    /// One touch event per frame for a numbered finger. A press or move
+    /// carries a position. A release only needs the finger number.
+    Finger { finger: u32, down: bool, position: Option<(f64, f64)> },
 }
 
 pub fn parse(verb: &str, rest: &str) -> Result<Inject, String> {
@@ -110,6 +113,16 @@ pub fn parse(verb: &str, rest: &str) -> Result<Inject, String> {
         },
         "type" => Ok(Inject::Type(rest.to_string())),
         "touch" => match args[..] {
+            [verb @ ("down" | "move"), finger, x_arg, y_arg] => Ok(Inject::Finger {
+                finger: finger.parse().map_err(|_| format!("touch: invalid finger number {finger:?}"))?,
+                down: verb == "down",
+                position: Some((number(x_arg)?, number(y_arg)?)),
+            }),
+            ["up", finger] => Ok(Inject::Finger {
+                finger: finger.parse().map_err(|_| format!("touch: invalid finger number {finger:?}"))?,
+                down: false,
+                position: None,
+            }),
             [x_arg, y_arg] => {
                 Ok(Inject::Touch { from: (number(x_arg)?, number(y_arg)?), target: (number(x_arg)?, number(y_arg)?) })
             }
@@ -117,7 +130,9 @@ pub fn parse(verb: &str, rest: &str) -> Result<Inject, String> {
                 from: (number(x_arg)?, number(y_arg)?),
                 target: (number(target_x_arg)?, number(target_y_arg)?),
             }),
-            _ => Err("touch takes x y, or x y x2 y2 to drag".into()),
+            _ => Err("touch: use x y to tap, x y x2 y2 to drag, down <finger> <x> <y>, \
+                      move <finger> <x> <y> or up <finger>"
+                .into()),
         },
         "gesture" if args[..] == ["lift"] => Ok(Inject::GestureLift),
         "gesture" => {
@@ -184,8 +199,8 @@ impl Keys {
         self.locate(sym, 0, 2).map(|(code, level)| (code, level == 1))
     }
 
-    /// The keys a combination such as `ctrl+s` or `Return` holds, and the
-    /// key it then presses; Shift is held for a key that needs it.
+    /// Resolves a key combination such as `ctrl+s` or `Return` into held
+    /// modifier keycodes and the final keycode, adding Shift when required.
     pub(crate) fn combo(&self, combo: &str) -> Result<(Vec<Keycode>, Keycode), String> {
         let mut parts: Vec<&str> = combo.split('+').map(str::trim).collect();
         let key = parts.pop().ok_or("empty key")?;
@@ -326,6 +341,7 @@ impl Tileception {
             Inject::Gesture { gesture, .. } => self.inject_touch_gesture(gesture, time),
             Inject::GestureLift => self.gesture_end(false, time),
             Inject::Touch { from, target } => self.inject_touch(from, target, time),
+            Inject::Finger { finger, down, position } => self.inject_finger(finger, down, position, time),
             // As a wheel reports it: 120ths of a notch, and 15 pixels a notch.
             Inject::Scroll { notches, horizontal } => {
                 let (pixels, v120) = (Some(notches * 15.0), Some(notches * 120.0));
@@ -446,6 +462,11 @@ mod tests {
         assert!(parse("gesture", "Swipe3Left 1 2").is_err());
         assert_eq!(parse("touch", "1 2"), Ok(Inject::Touch { from: (1.0, 2.0), target: (1.0, 2.0) }));
         assert!(parse("touch", "1 2 3").is_err());
+        let finger = |down, position| Ok(Inject::Finger { finger: 1, down, position });
+        assert_eq!(parse("touch", "down 1 2 3"), finger(true, Some((2.0, 3.0))));
+        assert_eq!(parse("touch", "move 1 2 3"), finger(false, Some((2.0, 3.0))));
+        assert_eq!(parse("touch", "up 1"), finger(false, None));
+        assert!(parse("touch", "down 1").is_err());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
-use tileception_apps::{action_command_line, command_line, command_line_with, AppIndex, IconLookup, Usage};
+use tileception_apps::{AppIndex, IconLookup, Usage, action_command_line, command_line, command_line_with};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -59,8 +59,8 @@ fn discovery_locales_visibility_and_override() {
     assert_eq!(app.categories, ["Utility", "TextEditor"]);
     assert_eq!(app.wm_class.as_deref(), Some("CafeEditor"));
     assert!(!app.hidden);
-    for id in ["hidden.desktop", "nodisplay.desktop", "excluded.desktop", "other.desktop"] {
-        assert!(index.get(id).unwrap().hidden, "{id}");
+    for desktop_id in ["hidden.desktop", "nodisplay.desktop", "excluded.desktop", "other.desktop"] {
+        assert!(index.get(desktop_id).unwrap().hidden, "{desktop_id}");
     }
     assert_eq!(index.search("", &HashMap::new(), 100).len(), 1);
     assert!(index.get("missing.desktop").is_none());
@@ -103,7 +103,7 @@ fn looks_through_wrappers_for_the_program() {
         .write("apps/script.desktop", "[Desktop Entry]\nType=Application\nName=Script\nExec=/bin/sh /opt/start.sh\n");
     fixture.write("apps/shell.desktop", "[Desktop Entry]\nType=Application\nName=Shell\nExec=bash\n");
     let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
-    let program = |id: &str| index.get(id).unwrap().program();
+    let program = |desktop_id: &str| index.get(desktop_id).unwrap().program();
     assert_eq!(program("steam.desktop").as_deref(), Some("steam"));
     assert_eq!(index.get("steam.desktop").unwrap().exec, "sh -c 'STEAM_FRAME_FORCE_CLOSE=1 steam '");
     assert_eq!(program("env.desktop").as_deref(), Some("/opt/env-app"));
@@ -158,7 +158,7 @@ fn desktop_actions() {
     );
     let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
     let app = index.get("browser.desktop").unwrap();
-    let names = app.actions.iter().map(|a| a.name.as_str()).collect::<Vec<_>>();
+    let names = app.actions.iter().map(|action| action.name.as_str()).collect::<Vec<_>>();
     assert_eq!(names, ["New Window", "New Private Window"], "listed, named and runnable only");
     assert_eq!(app.actions[0].exec, "browser --new-window");
     assert_eq!(app.actions[1].icon.as_deref(), Some("browser-private"));
@@ -197,8 +197,14 @@ fn extra_arguments_go_where_files_would() {
     let fixture = Fixture::new();
     let entries = [
         ("native", "spotify %U"),
-        ("snap", "env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/spotify_spotify.desktop /snap/bin/spotify %U"),
-        ("flatpak", "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=spotify --file-forwarding com.spotify.Client @@u %U @@"),
+        (
+            "snap",
+            "env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/spotify_spotify.desktop /snap/bin/spotify %U",
+        ),
+        (
+            "flatpak",
+            "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=spotify --file-forwarding com.spotify.Client @@u %U @@",
+        ),
         ("plain", "spotify --minimized"),
         ("chosen", "spotify --ozone-platform=x11 %U"),
         ("bare", "spotify --ozone-platform x11"),
@@ -222,15 +228,15 @@ fn extra_arguments_go_where_files_would() {
         ("data", "viewer /tmp/sh %F --quiet"),
         ("wrapped", "/usr/bin/env A=1 bash -c 'app %U'"),
     ];
-    for (id, exec) in entries {
+    for (desktop_id, exec) in entries {
         fixture.write(
-            &format!("apps/{id}.desktop"),
-            &format!("[Desktop Entry]\nType=Application\nName={id}\nExec={exec}\n"),
+            &format!("apps/{desktop_id}.desktop"),
+            &format!("[Desktop Entry]\nType=Application\nName={desktop_id}\nExec={exec}\n"),
         );
     }
     let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
     let extra = ["--ozone-platform=wayland".to_owned(), "two words".to_owned()];
-    let line = |id: &str| command_line_with(index.get(&format!("{id}.desktop")).unwrap(), "", &extra);
+    let line = |desktop_id: &str| command_line_with(index.get(&format!("{desktop_id}.desktop")).unwrap(), "", &extra);
     assert_eq!(line("native"), "spotify --ozone-platform=wayland 'two words'");
     assert_eq!(
         line("snap"),
@@ -310,8 +316,8 @@ fn executable_checks_and_nested_ids() {
 fn ranked_search_usage_accents_and_limits() {
     let fixture = Fixture::new();
     let names = ["Cafe", "Cafe Plus", "The Cafe", "Decafeinated", "C-a-f-e", "Unrelated"];
-    for (id, name) in names.iter().enumerate() {
-        fixture.write(&format!("apps/{id}.desktop"), &format!("[Desktop Entry]\nType=Application\nName={name}\nExec=/usr/bin/runner\nGenericName=Coffee\nKeywords=caf\u{e9};\n"));
+    for (desktop_id, name) in names.iter().enumerate() {
+        fixture.write(&format!("apps/{desktop_id}.desktop"), &format!("[Desktop Entry]\nType=Application\nName={name}\nExec=/usr/bin/runner\nGenericName=Coffee\nKeywords=caf\u{e9};\n"));
     }
     let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
     let usage = HashMap::from([("5.desktop".to_owned(), Usage { count: 100, last_used: SystemTime::UNIX_EPOCH })]);
@@ -327,7 +333,7 @@ fn ranked_search_usage_accents_and_limits() {
         ("1.desktop".to_owned(), Usage { count: 10, last_used: SystemTime::UNIX_EPOCH + Duration::from_secs(1) }),
     ]);
     assert_eq!(
-        index.search("", &usage, 2).iter().map(|app| app.id.as_str()).collect::<Vec<_>>(),
+        index.search("", &usage, 2).iter().map(|app| app.desktop_id.as_str()).collect::<Vec<_>>(),
         ["1.desktop", "0.desktop"]
     );
     assert_eq!(index.search("", &HashMap::new(), 1)[0].name, "C-a-f-e");
@@ -397,13 +403,13 @@ fn icon_indexes_and_misses_are_cached() {
 #[test]
 fn malformed_exec_and_non_application_groups_are_ignored() {
     let fixture = Fixture::new();
-    for (id, entry) in [
+    for (desktop_id, entry) in [
         ("unknown", "[Desktop Entry]\nType=Application\nName=Invalid\nExec=program %z\n"),
         ("unclosed", "[Desktop Entry]\nType=Application\nName=Invalid\nExec=program \"unclosed\n"),
         ("link", "[Desktop Entry]\nType=Link\nName=Link\nExec=program\n"),
         ("wrong-group", "[Desktop Action test]\nType=Application\nName=Wrong\nExec=program\n"),
     ] {
-        fixture.write(&format!("apps/{id}.desktop"), entry);
+        fixture.write(&format!("apps/{desktop_id}.desktop"), entry);
     }
     let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
     assert!(index.search("", &HashMap::new(), 100).is_empty());

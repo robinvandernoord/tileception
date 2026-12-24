@@ -140,7 +140,7 @@ impl Tileception {
             return Ok(format!("home.enabled = {value} in {}", path.display()));
         }
         if !self.config.file.home.enabled {
-            return Err("the smart home is switched off: turn it on in Settings > Smart home".into());
+            return Err("Smart home is disabled. Enable it in Settings > Smart home.".into());
         }
         self.plugin_command(PLUGIN, "command", json!({ "text": text }))
     }

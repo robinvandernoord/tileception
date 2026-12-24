@@ -331,8 +331,8 @@ struct BlockLayout {
 }
 
 impl BlockLayout {
-    /// A name for the next group laid out, which tells it from the others of
-    /// its block: its title, numbered when a group before it has the same.
+    /// Returns a unique key for the next group in the block, using its title
+    /// and appending a numeric suffix on duplicates.
     fn group(&mut self, title: &str) -> String {
         let name = group_name(title, self.groups.iter().map(String::as_str));
         self.groups.push(name.clone());

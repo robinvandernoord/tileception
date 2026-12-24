@@ -34,7 +34,7 @@ impl crate::ui::PointerAction for PageAction {
                     return;
                 }
                 if state.settings.section.is_some() {
-                    if matches!(hit, Hit::Page(_) | Hit::Card(_)) {
+                    if matches!(hit, Hit::Page(_) | Hit::Card(_) | Hit::Heading(_)) {
                         state.settings_leave_section();
                     } else if !state.section_stage(false) {
                         return;

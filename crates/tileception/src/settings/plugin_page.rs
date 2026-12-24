@@ -1169,7 +1169,7 @@ impl Tileception {
                     }
                     for (button, place) in row.buttons.iter().zip(buttons) {
                         let control = button.action.clone().map(Control::Act);
-                        let live = control.as_ref().is_some_and(&usable);
+                        let live = control.as_ref().is_some_and(usable);
                         let look = if button.primary {
                             Look::Primary
                         } else if button.warning {
@@ -1179,15 +1179,15 @@ impl Tileception {
                         };
                         let drawn = Button::new(&button.title, look)
                             .enabled(live)
-                            .focused(live && control.as_ref().is_some_and(&focused));
+                            .focused(live && control.as_ref().is_some_and(focused));
                         painter.button(*place, drawn, live && place.contains(pointer));
                     }
                     if let (Some(place), Some(switch)) = (switch, &row.switch) {
                         let control = (!row.key.is_empty()).then(|| Control::Switch(row.key.clone()));
-                        let live = control.as_ref().is_some_and(&usable);
+                        let live = control.as_ref().is_some_and(usable);
                         let checked = self.settings_plugin_switch(row);
                         crate::panel::draw_switch(painter, *place, checked, switch.pending, live);
-                        if live && control.as_ref().is_some_and(&focused) {
+                        if live && control.as_ref().is_some_and(focused) {
                             painter.shape(
                                 place.inset(-3.),
                                 Shape { border_width: 1., border: theme.accent, radius: 14., ..Default::default() },
@@ -1198,7 +1198,7 @@ impl Tileception {
                 Laid::Buttons { buttons } => {
                     for (button, place) in buttons {
                         let control = button.action.clone().map(Control::Act);
-                        let live = control.as_ref().is_some_and(&usable);
+                        let live = control.as_ref().is_some_and(usable);
                         let look = if button.primary {
                             Look::Primary
                         } else if button.warning {
@@ -1208,7 +1208,7 @@ impl Tileception {
                         };
                         let drawn = Button::new(&button.title, look)
                             .enabled(live)
-                            .focused(live && control.as_ref().is_some_and(&focused));
+                            .focused(live && control.as_ref().is_some_and(focused));
                         painter.button(*place, drawn, live && place.contains(pointer));
                     }
                 }

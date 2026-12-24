@@ -66,8 +66,9 @@ uses cargo-plane 0.2's unattended setup to reuse the configured `codespace`
 remote or create one when needed. New machines request at least 16 GB of RAM
 (normally 4 CPUs) and a 30-minute idle timeout. Setup installs the basic remote
 Rust build tools. The target then runs `apt-get update` on that machine and
-installs only this project's build and test dependencies. Tests need OpenH264
-for handoff video and `dbus-daemon` for a private session bus.
+installs only this project's build and test dependencies: the `build`, `test`
+and `recommended` groups of `deps/debian.txt`. A package that only the tests
+need goes in `test`, which `make deps`, CI and the builders all install.
 It always selects the named `codespace` remote, even if another builder is
 currently selected. Repeating the target refreshes dependencies on the same
 machine. Creation options do not resize an existing Codespace.
@@ -88,7 +89,7 @@ to provision the remote builder instead.
 
 Setup stores personal machine settings in `.cargo/plane.toml` and ignores that
 file via `.cargo/.gitignore`. Keep machine settings untracked. Configuration is
-also found from the independent crates below the root. To select among existing
+also found from the crates below the root. To select among existing
 builders, use `CARGO_PLANE_REMOTE=local` or `CARGO_PLANE_REMOTE=codespace`, or
 `cargo plane --remote <name> <command>`. Check with `cargo plane status`; stop a
 remote builder with `cargo plane land` when finished. Codespaces consume GitHub
@@ -101,8 +102,8 @@ Prefer the Make targets, which use the selected cargo-plane builder:
 | Task                                                | Make target   | Cargo equivalent                                                                                                                 |
 | --------------------------------------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | Release compositor                                  | `make build`  | `cargo plane build --release -p tileception`                                                                                     |
-| All tests, including independent crates             | `make test`   | `cargo plane test --workspace`, plus independent crate tests                                                                     |
-| Formatting and Clippy, including independent crates | `make lint`   | `cargo plane fmt --all --check` and `cargo plane clippy --workspace --all-targets -- -D warnings`, plus independent crate checks |
+| All tests, including the browser client             | `make test`   | `cargo plane test --workspace`, plus the browser client's tests                                                                  |
+| Formatting and Clippy, including the browser client | `make lint`   | `cargo plane fmt --all --check` and `cargo plane clippy --workspace --all-targets -- -D warnings`, plus the browser client's     |
 | Nested compositor                                   | `make nested` | `cargo plane run --profile dev-install -p tileception -- --nested`                                                               |
 | Quick check                                         |               | `cargo plane check --workspace`                                                                                                  |
 | One crate's tests                                   |               | `cargo plane test -p tileception-core`                                                                                           |
@@ -117,14 +118,19 @@ with `TILECEPTION_REQUIRE_OPENH264=1`. The handoff video tests fail if they
 cannot load the library. Run `make test REQUIRE_OPENH264=0` to let them skip
 when OpenH264 is unavailable.
 
-`tileception-apps`, `tileception-auth`, `tileception-notify` and
-`tileception-handoff-web` have independent workspaces. Root `--workspace` commands do not check or test them. Run commands
-from each crate's directory, as Make does. Their tests run on the builder;
-Make uses `cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test` to
-clear the builder's session bus variable for tests that start a private bus.
-The plain Cargo invocation inside `exec` runs on the selected builder.
+`tileception-handoff-web` targets WebAssembly and has an independent workspace.
+Root `--workspace` commands do not check or test it. Run commands from its
+directory, as Make does.
+
+The `tileception-notify` tests start a private session bus. `make test` runs
+the workspace tests through `cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS
+cargo test` to clear the builder's session bus variable. Do the same when
+testing that crate alone. The plain Cargo invocation inside `exec` runs on the
+selected builder.
+
 `make test` also runs the browser client's tests in
-`crates/tileception-handoff-web/tests` locally with Node.js (`node --test`).
+`crates/tileception-handoff-web/tests` on the builder with Node.js
+(`node --test`). They must pass on Node 18, which Ubuntu 24.04 ships.
 
 `cargo plane build` copies binaries back to `target/`; `cargo plane run` builds
 on the builder and runs locally. For locally runnable artifacts, match the
@@ -169,7 +175,9 @@ Use these labels to track issues and PRs.
   issue needs someone else to act.
 - `from:user` marks a user report. `requires:hardware` means testing requires
   specific hardware.
-- Split the commits again before merging a PR labeled `merge:split`.
+- At `test`, Robin may ask for clean commits in a comment on the issue or PR. The
+  Test agent then opens a new PR with clean commits, which Robin merges with
+  **Rebase and merge**.
 
 Keep the stage label on the issue, including while its PR is open. When you
 start work, set the stage and link your work in the issue. If the issue already

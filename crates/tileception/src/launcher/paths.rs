@@ -22,8 +22,8 @@ use crate::{
 /// How long a folder may take before a row says it is being read.
 const READING_AFTER: Duration = Duration::from_millis(250);
 
-/// What a thread read: the generation it was asked for in, the folder, and
-/// its listing unless it could not be read.
+/// Worker reply containing the request generation, target directory, and
+/// directory listing (`None` on read error).
 type Reply = (u64, PathBuf, Option<Listing>);
 
 /// The folder being typed in and the folders being read.

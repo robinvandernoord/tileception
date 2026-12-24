@@ -22,6 +22,8 @@ use wasm_bindgen::prelude::*;
 
 /// The most bytes of one video frame collected before giving it up.
 const LARGEST_FRAME: usize = 8 * 1024 * 1024;
+/// Video frame buffer capacity to keep without shrinking.
+const SPARE_FRAME: usize = 1024 * 1024;
 
 /// The certificate hashes to offer at this time (`serverCertificateHashes`):
 /// the previous, the current and the next week's.
@@ -80,6 +82,20 @@ struct Window {
     /// The parts of the video frame received so far.
     video: Vec<u8>,
     parts: u32,
+    /// Size of the last complete frame in bytes.
+    frame_len: usize,
+}
+
+impl Window {
+    /// Clears the buffer for the next frame and releases excess capacity when
+    /// frames become much smaller.
+    fn clear_video(&mut self) {
+        self.video.clear();
+        self.parts = 0;
+        if self.video.capacity() > SPARE_FRAME && self.video.capacity() > 4 * self.frame_len {
+            self.video.shrink_to(self.frame_len * 2);
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -371,12 +387,10 @@ impl Connection {
     fn video(&mut self, part: &VideoPart, events: &Array) {
         let window = self.windows.entry(part.window).or_default();
         if part.index == 0 {
-            window.video.clear();
-            window.parts = 0;
+            window.clear_video();
         }
         if part.index != window.parts || window.video.len() + part.data.len() > LARGEST_FRAME {
-            window.video.clear();
-            window.parts = 0;
+            window.clear_video();
             let lost = event("videolost");
             set(&lost, "window", part.window as f64);
             events.push(&lost);
@@ -395,8 +409,8 @@ impl Connection {
         set(&frame, "key", part.start);
         set(&frame, "data", Uint8Array::from(&window.video[..]));
         events.push(&frame);
-        window.video.clear();
-        window.parts = 0;
+        window.frame_len = window.video.len();
+        window.clear_video();
     }
 
     /// RGBA of a part of a window's picture, to put on the page.
@@ -447,5 +461,43 @@ impl Connection {
         }
         self.queue(&sealed);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn whole_frame(window: &mut Window, len: usize) {
+        window.video.resize(len, 0);
+        window.frame_len = len;
+        window.clear_video();
+    }
+
+    #[test]
+    fn a_large_video_frame_s_room_is_given_back() {
+        let mut window = Window::default();
+        whole_frame(&mut window, LARGEST_FRAME);
+        // Keep the capacity in case the next frame is just as large.
+        assert!(window.video.capacity() >= LARGEST_FRAME);
+        whole_frame(&mut window, LARGEST_FRAME / 2);
+        assert!(window.video.capacity() >= LARGEST_FRAME);
+        whole_frame(&mut window, 50_000);
+        assert!((100_000..SPARE_FRAME).contains(&window.video.capacity()));
+        // An abandoned frame does not predict the next frame's size.
+        window.video.resize(LARGEST_FRAME, 0);
+        window.parts = 3;
+        window.clear_video();
+        assert_eq!((window.video.len(), window.parts), (0, 0));
+        assert!((100_000..SPARE_FRAME).contains(&window.video.capacity()));
+    }
+
+    #[test]
+    fn a_small_video_buffer_is_kept() {
+        let mut window = Window::default();
+        whole_frame(&mut window, SPARE_FRAME / 2);
+        let capacity = window.video.capacity();
+        whole_frame(&mut window, 100);
+        assert_eq!(window.video.capacity(), capacity);
     }
 }

@@ -121,6 +121,9 @@ pub struct Tileception {
     pub relative_pointer_state: smithay::wayland::relative_pointer::RelativePointerManagerState,
     pub pointer_gestures_state: smithay::wayland::pointer_gestures::PointerGesturesState,
     pub xwayland_shell_state: XWaylandShellState,
+    pub xwayland_keyboard_grab_state: smithay::wayland::xwayland_keyboard_grab::XWaylandKeyboardGrabState,
+    /// The keyboard grab an X11 program holds, if any.
+    pub x11_keyboard_grab: Option<crate::x11_keyboard_grab::X11KeyboardGrab>,
     pub xwm: Option<X11Wm>,
     pub xdisplay: Option<u32>,
     /// X11 menus and tooltips, which place themselves, topmost last.
@@ -132,6 +135,8 @@ pub struct Tileception {
     pub x11_overlay_moves: crate::xwayland::OverlayMoves,
     /// A connection of our own to Xwayland, for asking where windows are.
     pub x11_query: Option<x11rb::rust_connection::RustConnection>,
+    /// Reads windows' `_NET_WM_BYPASS_COMPOSITOR` hints off the main thread.
+    pub x11_bypass_probe: Option<crate::xwayland::BypassProbe>,
     /// Where X11 windows asked to be before smithay would place them, by X
     /// window, applied when they map.
     pub x11_refused_configure: std::collections::HashMap<u32, smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
@@ -196,7 +201,7 @@ pub struct Tileception {
     pub keyboards: Vec<smithay::reexports::input::Device>,
     /// A modifier pressed on its own, which fires its tap binding if it is
     /// let go before anything else happens.
-    pub tap_armed: Option<crate::config::Mods>,
+    pub tap_armed: Option<(crate::config::Mods, crate::input::TapFor)>,
     pub tap_fired: Vec<crate::commands::Command>,
     /// Super+D: held to peek, tapped to clear the desk.
     pub desk: crate::desk::Desk,
@@ -206,6 +211,8 @@ pub struct Tileception {
     /// Set by a lock screen or greeter key to repeat while it is held.
     pub greeter_repeat: Option<crate::key_repeat::Repeat>,
     pub pending_press: Option<PendingPress>,
+    /// Pressed mouse buttons, regardless of which target received the press.
+    pub(crate) buttons_held: std::collections::HashSet<u32>,
     pub terminal: String,
     pub ipc_socket: Option<std::path::PathBuf>,
     pub(crate) keyboard_focus: Option<WindowId>,
@@ -408,12 +415,17 @@ impl Tileception {
                 &display_handle,
             ),
             xwayland_shell_state,
+            xwayland_keyboard_grab_state: smithay::wayland::xwayland_keyboard_grab::XWaylandKeyboardGrabState::new::<
+                Self,
+            >(&display_handle),
+            x11_keyboard_grab: None,
             xwm: None,
             xdisplay: None,
             x11_overlays: Vec::new(),
             x11_overlay_geometry: std::collections::HashMap::new(),
             x11_overlay_moves: crate::xwayland::OverlayMoves::default(),
             x11_query: None,
+            x11_bypass_probe: None,
             x11_refused_configure: std::collections::HashMap::new(),
             popups: PopupManager::default(),
             seat,
@@ -455,6 +467,7 @@ impl Tileception {
             key_repeat: Default::default(),
             greeter_repeat: None,
             pending_press: None,
+            buttons_held: Default::default(),
             terminal,
             ipc_socket: None,
             outputs: Default::default(),

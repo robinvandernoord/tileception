@@ -278,7 +278,7 @@ impl Tileception {
         for entry in std::mem::take(&mut self.pending_autostart) {
             tracing::info!(file = %entry.file.display(), "starting XDG autostart entry");
             let line = entry.command_line(&self.terminal_prefix());
-            self.spawn_app(Some(&entry.app.id), "sh", &["-c".to_string(), line]);
+            self.spawn_app(Some(&entry.app.desktop_id), "sh", &["-c".to_string(), line]);
         }
     }
 
@@ -395,6 +395,41 @@ impl Tileception {
         }
     }
 
+    /// Requests an asynchronous read of `_NET_WM_BYPASS_COMPOSITOR`. Games and
+    /// fullscreen players set it to 1. Smithay's window manager does not track
+    /// this property. Read it on a worker so a busy server or a client's server
+    /// grab cannot block the compositor. The result arrives through the event
+    /// loop (see [`crate::game::GameMode::answer_bypass`]). Returns whether the
+    /// request was queued.
+    pub(crate) fn ask_x11_bypass(&mut self, window: u32) -> bool {
+        if self.x11_bypass_probe.is_none() {
+            let Some(display) = self.xdisplay else { return false };
+            let (answers, incoming) = smithay::reexports::calloop::channel::channel::<(u32, bool)>();
+            let registered = self.loop_handle.insert_source(incoming, |event, _, state| {
+                if let smithay::reexports::calloop::channel::Event::Msg((window, bypass)) = event {
+                    state.game.answer_bypass(window, bypass);
+                }
+            });
+            if let Err(error) = registered {
+                tracing::warn!("could not register the Xwayland hint channel: {error}");
+                return false;
+            }
+            match BypassProbe::start(display, answers) {
+                Ok(probe) => self.x11_bypass_probe = Some(probe),
+                Err(error) => {
+                    tracing::warn!("could not start the Xwayland hint worker: {error}");
+                    return false;
+                }
+            }
+        }
+        if self.x11_bypass_probe.as_ref().is_some_and(|probe| probe.ask(window)) {
+            return true;
+        }
+        // The connection closed. Restart the worker on the next request.
+        self.x11_bypass_probe = None;
+        false
+    }
+
     /// The X server's top-level windows, the lowest first.
     pub(crate) fn x11_stacking(&mut self) -> Vec<u32> {
         use x11rb::{connection::Connection as _, protocol::xproto::ConnectionExt as _};
@@ -450,6 +485,71 @@ impl Tileception {
 
     fn x11_window_id(&self, surface: &X11Surface) -> Option<tileception_core::WindowId> {
         self.windows.iter().find(|(_, window)| window.x11_surface() == Some(surface)).map(|(window_id, _)| *window_id)
+    }
+}
+
+/// The `_NET_WM_BYPASS_COMPOSITOR` property is a single 32-bit value.
+/// 1 requests bypass, 0 expresses no preference and 2 requests compositing.
+fn bypass_hint(format: u8, value: &[u8]) -> bool {
+    format == 32 && value.get(..4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_ne_bytes) == Some(1)
+}
+
+/// Reads `_NET_WM_BYPASS_COMPOSITOR` over a dedicated Xwayland connection on
+/// a worker thread. An unresponsive server blocks only the worker.
+pub struct BypassProbe {
+    questions: std::sync::mpsc::Sender<u32>,
+}
+
+impl BypassProbe {
+    fn start(
+        display: u32,
+        answers: smithay::reexports::calloop::channel::Sender<(u32, bool)>,
+    ) -> std::io::Result<Self> {
+        let (questions, incoming) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("tileception-xhint".into()).spawn(move || {
+            use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+            let connection = match x11rb::rust_connection::RustConnection::connect(Some(&format!(":{display}"))) {
+                Ok((connection, _)) => connection,
+                Err(error) => return tracing::warn!("could not connect to Xwayland for window hints: {error}"),
+            };
+            let atom = match connection.intern_atom(false, b"_NET_WM_BYPASS_COMPOSITOR").map(|cookie| cookie.reply()) {
+                Ok(Ok(reply)) => reply.atom,
+                _ => return,
+            };
+            answer_questions(&incoming, &answers, |window| {
+                match connection
+                    .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)
+                    .map(|cookie| cookie.reply())
+                {
+                    Ok(Ok(property)) => Some(bypass_hint(property.format, &property.value)),
+                    // The window is gone.
+                    Ok(Err(_)) => Some(false),
+                    // The connection closed.
+                    Err(_) => None,
+                }
+            });
+        })?;
+        Ok(Self { questions })
+    }
+
+    /// Queues a read request. Returns `false` if the worker has exited.
+    fn ask(&self, window: u32) -> bool {
+        self.questions.send(window).is_ok()
+    }
+}
+
+/// Reads each requested window with `read` until it returns `None` or
+/// either channel closes.
+fn answer_questions(
+    questions: &std::sync::mpsc::Receiver<u32>,
+    answers: &smithay::reexports::calloop::channel::Sender<(u32, bool)>,
+    mut read: impl FnMut(u32) -> Option<bool>,
+) {
+    for window in questions {
+        let Some(bypass) = read(window) else { return };
+        if answers.send((window, bypass)).is_err() {
+            return;
+        }
     }
 }
 
@@ -695,8 +795,9 @@ impl XwmHandler for Tileception {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
-    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::calloop::{EventLoop, channel};
 
     use super::*;
 
@@ -828,5 +929,67 @@ mod tests {
         moves.asked(MENU, place(20, 10), now);
         moves.forget(MENU);
         assert_eq!(moves.heading(MENU, now), None);
+    }
+
+    #[test]
+    fn a_server_that_does_not_answer_holds_up_the_reader_only() {
+        let (questions, incoming) = mpsc::channel();
+        let (answers, replies) = channel::channel();
+        let (stuck, release) = mpsc::channel::<()>();
+        let reader = std::thread::spawn(move || {
+            answer_questions(&incoming, &answers, |window| {
+                // A server under a grab: the first window waits for it.
+                if window == 1 {
+                    let _ = release.recv();
+                }
+                Some(window == 2)
+            });
+        });
+        // Queue requests without waiting for Xwayland.
+        let started = Instant::now();
+        questions.send(1).unwrap();
+        questions.send(2).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        stuck.send(()).unwrap();
+        drop(questions);
+        reader.join().unwrap();
+        let mut said = Vec::new();
+        let mut event_loop = EventLoop::<Vec<(u32, bool)>>::try_new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(replies, |event, _, said| {
+                if let channel::Event::Msg(answer) = event {
+                    said.push(answer);
+                }
+            })
+            .unwrap();
+        event_loop.dispatch(Duration::from_millis(100), &mut said).unwrap();
+        assert_eq!(said, [(1, false), (2, true)]);
+    }
+
+    #[test]
+    fn a_reader_stops_when_the_connection_is_lost() {
+        let (questions, incoming) = mpsc::channel();
+        let (answers, _replies) = channel::channel();
+        questions.send(1).unwrap();
+        questions.send(2).unwrap();
+        let mut asked = Vec::new();
+        answer_questions(&incoming, &answers, |window| {
+            asked.push(window);
+            None
+        });
+        assert_eq!(asked, [1]);
+    }
+
+    #[test]
+    fn only_a_one_asks_to_bypass_the_compositor() {
+        assert!(bypass_hint(32, &1u32.to_ne_bytes()));
+        // No preference, and asking to stay composited.
+        assert!(!bypass_hint(32, &0u32.to_ne_bytes()));
+        assert!(!bypass_hint(32, &2u32.to_ne_bytes()));
+        // Not set, or not a number.
+        assert!(!bypass_hint(0, &[]));
+        assert!(!bypass_hint(8, b"1"));
+        assert!(!bypass_hint(32, &[1, 0]));
     }
 }

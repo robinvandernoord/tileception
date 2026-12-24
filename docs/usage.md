@@ -325,10 +325,26 @@ mouse pointer. Tileception counts a window as a game when:
 
 - it reports the Wayland game content type;
 - it runs under Wine, as Windows games do;
-- its program, or the program that started it (Steam, Lutris, Heroic, a game's
-  own launcher), has an application entry in the **Game** category.
+- the game or its launcher (Steam, Lutris, Heroic, Bottles or the game's own
+  launcher) has an application entry in the **Game** category, including
+  launchers installed as Flatpaks;
+- the game has loaded FMOD, the Steamworks library or the GameMode library;
+- the game is registered with [Feral GameMode](https://github.com/FeralInteractive/gamemode),
+  for example via `gamemoderun`. Tileception listens when the daemon is running.
+  GameMode is optional.
 
-Any fullscreen window that takes the pointer and hides it, as games do for
+Other applications use Unity (including walkthroughs and kiosks), SDL and
+OpenAL (including video players and editors). X11 applications can also
+request that the compositor be bypassed. With any combination of these weaker
+signals, game mode requires a fullscreen window and a pointer lock, as with
+mouse-look. Confining the pointer to the window is insufficient because remote
+desktop clients do that too. A Unity program that also loads FMOD or the
+Steamworks library counts as a game.
+
+Tileception ignores weak signals for known remote desktop and virtual machine
+clients such as FreeRDP, Remmina, virt-viewer and Boxes.
+
+Any fullscreen window that locks the pointer and hides it, as games do for
 mouse-look, counts too. A window rule with `game = true` or `game = false`
 decides for games Tileception misses or mistakes (see
 [Window rules](configuration.md#window-rules)).
@@ -344,9 +360,27 @@ without switching Caps Lock. While a game has the keyboard, Super+Caps Lock
 always leaves game mode, whatever your key bindings say. After you switch it
 off, it does not come back by itself for that game until the game leaves
 fullscreen and lets go of the pointer, or closes. From a script or another key
-binding, use `tileception msg game-mode` (`on`, `off`, or `status`, which says
-why a window counts as a game). Switching consoles with **Ctrl+Alt+F1** to
-**F12** keeps working in game mode.
+binding, use `tileception msg game-mode` with `on`, `off` or `status`.
+Use `status` to see how Tileception classifies the window, even while game
+mode is off. It reports `perhaps` for weak signals.
+Switching consoles with **Ctrl+Alt+F1** to **F12** keeps working in game mode.
+
+An X11 game that grabs the keyboard receives Super and all Super combinations
+while its window has keyboard focus. The grab works even in a window, with
+game mode off and the pointer free. Click another window to restore Tileception
+shortcuts, or press **Super+Caps Lock** to restore them until the game releases
+the grab and grabs the keyboard again. One press restores shortcuts even if
+game mode and the grab are both active. Tap Super to see the hint. Press
+Super+Caps Lock a second time to enable game mode. You can still switch consoles.
+Keyboard grabs from other X11 programs, such as open menus, leave Super
+shortcuts available.
+
+The grab belongs to the game on the X server, and Tileception cannot release
+it. While the grab is active, the X server sends keystrokes to the game even
+after you click and type in another X11 window. Super+Caps Lock restores Super
+shortcuts only. Wayland windows are unaffected. Games usually release the grab
+when they lose focus.
+If a game keeps the grab, switch back to it or close it before typing elsewhere.
 
 ## Desktop controls
 
@@ -717,17 +751,17 @@ makes the next tap a right click. The keyboard button opens the on-screen
 keyboard, and the screen gets smaller so that nothing is hidden behind it.
 
 The mouse never stays on a page that stopped showing your desktop. When the page
-freezes, goes to the background or loses its connection, the pointer returns to
-your own screen the next time you move the mouse. **Ctrl+Super+Escape** brings it back at
-any time. A page that stays away for 15 seconds loses its screen: its windows
-move to your machine, and return when the page connects again. Locking your
-machine darkens the page.
+freezes, goes to the background or loses its connection, moving the mouse
+returns the pointer to your own screen. Press **Ctrl+Super+Escape** to bring it
+back at any time. If a page stays disconnected for 15 seconds, it loses its
+screen. Its windows move back to your machine and return when the page
+reconnects. Locking your machine darkens the page.
 
-The page has two clipboard switches, in **Settings > Clipboard**. **Send copied
-items to the machine**, on by default, gives your machine this device's copied
-text when you paste in the page. **Receive copied items from the machine**, off
-by default, puts text you copy on your machine on this device's clipboard.
-**Send clipboard** in the panel works with either setting.
+The page has two clipboard switches in **Settings > Clipboard**. **Send copied
+items to the machine** (on by default) sends this device's clipboard text to
+your machine when you paste in the page. **Receive copied items from the
+machine** (off by default) copies text from your machine onto this device's
+clipboard. **Send clipboard** in the panel works with either setting.
 
 The page's files come from web.tileception.space, but the connection goes
 straight to your machine over your network: windows, typing and the
@@ -1172,6 +1206,13 @@ their touchpad equivalents.
 
 In the overview, a two-finger pinch out zooms into a tile; pinching in leaves
 the overview. Ordinary touches on application windows are passed to the app.
+
+Tileception adds two-finger scrolling to GNOME Terminal, Ptyxis, GNOME Console,
+Tilix, Xfce Terminal, Terminator and LXTerminal. Drag with two fingers to scroll.
+A one-finger drag still goes to the terminal, where it usually selects text.
+This also works on a phone or tablet in **Direct touch** mode. To turn scrolling
+on or off for an application, set
+`touch_scroll` in a [window rule](configuration.md#window-rules).
 
 The [default configuration](../crates/tileception/src/default-config.toml) lists
 all gesture bindings and touchpad options.

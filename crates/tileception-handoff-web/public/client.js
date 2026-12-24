@@ -351,7 +351,7 @@ export class Client extends EventTarget {
         "Answered",
         link?.live.answers
           ? ago(link.live.answered)
-          : "the machine does not answer pings",
+          : "the machine does not reply to pings",
       ],
       [
         "Network",
@@ -1042,7 +1042,7 @@ export class Client extends EventTarget {
   videoFailed() {
     journal.note("no decoder plays the video: connecting again without it");
     this.toast(
-      "This browser cannot play the video your machine sends. Reconnecting without it: films may be less smooth.",
+      "This browser cannot play video from your machine. Reconnecting without video; playback may be less smooth.",
     );
     this.#reopen();
   }
@@ -1587,6 +1587,9 @@ class Desk {
       { Left: "right", Right: "left", Top: "bottom", Bottom: "top" }[side] ??
       "left";
     this.#told = "";
+    // The host ignores page size reports while mirroring to this page.
+    // Resend the size after mirroring stops.
+    this.#screenTold = "";
     this.#tellSize();
     this.#count();
   }

@@ -621,16 +621,38 @@ title = "Horizon"
 game = true
 ```
 
+Set `touch_scroll` to `true` to [scroll the window](usage.md#touchscreen) with
+a two-finger drag on a touchscreen or on a phone or tablet in **Direct touch**
+mode. Set it to `false` to pass both fingers to the application as touch
+events. By default, Tileception adds two-finger scrolling to GNOME Terminal,
+Ptyxis, GNOME Console, Tilix, Xfce Terminal, Terminator and LXTerminal. It passes
+touch events through unchanged in all other windows.
+
+```toml
+[[rules]]
+app_id = "mate-terminal"
+touch_scroll = true
+
+[[rules]]
+app_id = "org.gnome.Console"
+touch_scroll = false
+```
+
+In the terminals listed above, the text follows your fingers. Other applications
+you enable may scroll faster or slower than your fingers move. Leave
+`touch_scroll` unset for browsers, maps and other applications that handle touch.
+Setting it to `true` prevents them from receiving two-finger gestures such as pinching.
+
 Every rule field is unset by default. A rule must specify `app_id` or `title`;
-leaving both unset is rejected. Unset `float`, `size` and `game` leave the
-application's request (or Tileception's own guess) unchanged unless an earlier
-matching rule sets them. Unset `fullscreen` and `minimized` keep earlier
+leaving both unset is rejected. Unset `float`, `size`, `game` and
+`touch_scroll` leave the application's request (or Tileception's own guess)
+unchanged unless an earlier matching rule sets them. Unset `fullscreen` and `minimized` keep earlier
 matching rules' values; otherwise both are false. Set either explicitly to
 `false` to override an earlier matching rule.
 
 All matching rules apply in file order, with later values overriding earlier
-ones. Editing a rule affects newly opened windows; `game` also applies to
-windows that are already open.
+ones. Editing a rule affects newly opened windows; `game` and `touch_scroll` also
+apply to windows that are already open.
 
 ## Clipboard
 
@@ -1032,21 +1054,21 @@ the device file and survives imports and refreshes.
 
 ## Computer use
 
-Agents can see your screen and use your windows: Wizard's agent, or any agent
-you give `tileception computer-mcp` as an MCP server (see
-[Development](development.md#computer-use) for the details). The first time an
-agent wants to look or act in a session, a notification asks you. **Allow**
-lets agents in until you log out or click **Stop agent** in the bar, which
-also stops what is running. **Don't allow**, or closing the notification,
-turns them away for five minutes. Locking the screen also stops what is
-running, and an agent gets no picture from then until you unlock it.
+Agents can see your screen and use your windows. This includes Wizard's agent
+and any agent configured with `tileception computer-mcp` as an MCP server (see
+[Development](development.md#computer-use)). On an agent's first attempt to
+observe or act in a session, a notification prompts you for permission.
+**Allow** grants access until you log out or click **Stop agent** in the bar,
+which also stops any running actions. **Don't allow**, or closing the
+notification, blocks agents for five minutes. Locking the screen also stops
+running actions and blocks screenshots until you unlock.
 
-An agent can click and type anywhere. In your windows it uses a pointer and
-keyboard of its own, next to yours: its pointer is the arrow with a small
-accent square, shown while it may use the screen. It types into the window it
-clicked last, or one that opened while it was acting, such as an app it
-started; that window shows as active, while your pointer, keyboard focus and
-layout stay as they are.
+An agent can click and type anywhere. In your windows it uses its own pointer
+and keyboard alongside yours. Its pointer (an arrow with a small accent
+square) is visible while it has screen access. It types into its last clicked
+window, or a window opened during its actions, such as a newly launched app.
+That window appears active, while your pointer, keyboard focus and layout
+stay unchanged.
 
 Tileception's own panels, the bar and key bindings only know one pointer and
 keyboard, so there the agent uses yours, as if you did it: tapping Super opens
@@ -1057,8 +1079,8 @@ focus there, and back there before it types if you clicked elsewhere meanwhile;
 your pointer goes back where it was after each click. The agent cannot
 log out, restart Tileception, switch consoles or type on the lock screen.
 
-`computer-mcp` also switches accessibility on, as a screen reader does, so
-that programs list their buttons, fields and links for the agent.
+`computer-mcp` also enables accessibility, as a screen reader does, so
+programs expose their buttons, fields and links to the agent.
 
 A program only takes the agent's pointer and keyboard if it starts after they
 exist. They are made when an agent first acts; to have them from login, set:

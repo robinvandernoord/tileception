@@ -1,7 +1,7 @@
 # tileception-notify
 
-Standalone, non-visual Desktop Notifications Specification 1.2 service. This
-crate is intentionally outside the compositor workspace until integration.
+The compositor uses this crate to provide a standalone, non-visual
+Desktop Notifications Specification 1.2 service.
 
 ```rust,no_run
 use tileception_notify::{Config, NotifyService, Request};
@@ -28,8 +28,8 @@ bus. Never run an experiment with `None` on a desktop running another daemon.
 The example above is for eventual compositor integration.
 
 Events are `Shown(Notification)`, `Replaced(Notification)`, and
-`Closed { id, reason }`. `Shown` includes notifications suppressed by do not
-disturb; check `show_popup` before displaying a popup. Wake callbacks execute
+`Closed { notification_id, reason }`. `Shown` includes notifications suppressed
+by Do Not Disturb. Check `show_popup` before displaying a popup. Wake callbacks execute
 on background D-Bus/service threads while state is locked. They must only
 signal the event loop, return promptly, and never call back into the service.
 Callbacks must not panic.
@@ -73,12 +73,14 @@ link activation and file/image loading. No sounds or UI are produced here.
 
 ## Validation
 
-Install Rust and `dbus-daemon`, then run from this directory:
+The tests need `dbus-daemon` on the builder. `make codespace` installs it on a
+Codespace. `make test` and `make lint` cover this crate. To check it alone, run
+from the repository root:
 
 ```sh
-cargo test
-cargo clippy -- -D warnings
-cargo fmt --check
+cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS cargo test -p tileception-notify
+cargo plane clippy -p tileception-notify --all-targets -- -D warnings
+cargo plane fmt -p tileception-notify --check
 ```
 
 Every integration test launches its own

@@ -185,8 +185,8 @@ pub fn parse_key(name: &str) -> Option<Result<u32, String>> {
     parse_gesture(name, false).map(|gesture| gesture.map(GestureKey::key))
 }
 
-/// As `parse_key`, also allowing two-finger touch pinches, which Tileception
-/// only takes in Overview: for scripted tests.
+/// Parses a gesture like `parse_key`. Also accepts two-finger touchscreen
+/// gestures for scripted tests. Bindings cannot use those gestures.
 pub fn parse_gesture(name: &str, test: bool) -> Option<Result<GestureKey, String>> {
     let lower = name.to_ascii_lowercase();
     let (touch, lower) = match lower.strip_prefix("touch") {
@@ -221,7 +221,7 @@ pub fn parse_gesture(name: &str, test: bool) -> Option<Result<GestureKey, String
         }
     };
     // Two fingers on the touchscreen belong to programs.
-    let least = if pinch && (!touch || test) { 2 } else { 3 };
+    let least = if (touch && test) || (pinch && !touch) { 2 } else { 3 };
     let example = match (touch, pinch) {
         (false, false) => "Swipe3Left",
         (false, true) => "Pinch2In",
@@ -372,7 +372,7 @@ fn resize_way(commands: &[Command]) -> Option<(f64, f64)> {
         way = (way.0 + across, way.1 + down);
     }
     let length = way.0.hypot(way.1);
-    (length > 0.0).then(|| (way.0 / length, way.1 / length))
+    (length > 0.0).then_some((way.0 / length, way.1 / length))
 }
 
 /// How far a pinch goes, as a scale, before it counts.
@@ -715,6 +715,9 @@ mod tests {
         assert_eq!(decode(edge.key()), Some(edge));
         assert!(matches!(parse_key("TouchPinch2In"), Some(Err(_))));
         assert_eq!(parse_gesture("TouchPinch2In", true), Some(Ok(GestureKey::Touch(2, Motion::In))));
+        assert_eq!(parse_gesture("TouchSwipe2Up", true), Some(Ok(GestureKey::Touch(2, Motion::Up))));
+        assert!(parse_gesture("TouchSwipe2Up", false).expect("a gesture").is_err());
+        assert!(parse_gesture("Swipe2Up", true).expect("a gesture").is_err());
         assert!(matches!(parse_key("TouchEdgeMiddle"), Some(Err(_))));
         assert!(matches!(parse_key("Swipe2Left"), Some(Err(_))));
         assert!(matches!(parse_key("Pinch3Left"), Some(Err(_))));
