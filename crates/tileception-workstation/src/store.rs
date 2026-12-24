@@ -1,7 +1,10 @@
-//! The store's `software/` folder: one file per install method, custom
-//! recipes, and per host what that host ignores.
+//! The store: its layout, and what its `software/` folder declares: one file
+//! per install method, custom recipes, and per host what that host ignores.
 //!
 //! ```text
+//! home/                 config files (see `files`)
+//! desktop/              dconf settings (see `desktop`)
+//! age-recipient.txt     the public key files are encrypted to (see `secrets`)
 //! software/
 //!   apt.toml            packages, and third-party repositories
 //!   snap.toml           snaps
@@ -15,6 +18,9 @@
 //! Every file is optional. A missing file declares nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::Permissions;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -266,6 +272,23 @@ impl Store {
         self.root.join("software")
     }
 
+    /// Config files, in the file layer's own format.
+    pub fn home_dir(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    /// `dconf.toml`, which lists the settings to sync, and one file with the
+    /// values of each.
+    pub fn desktop_dir(&self) -> PathBuf {
+        self.root.join("desktop")
+    }
+
+    /// The public key that encrypted files are encrypted to. The private key
+    /// is never in the store.
+    pub fn recipient_file(&self) -> PathBuf {
+        self.root.join("age-recipient.txt")
+    }
+
     /// The file that declares items of this kind.
     pub fn file_for(&self, kind: Kind) -> PathBuf {
         let name = match kind {
@@ -335,6 +358,33 @@ pub(crate) fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option
     }
 }
 
+/// Replaces a file at once, so that a sync tool or another program never sees
+/// half of it. An existing file keeps its permissions; a new one gets `mode`,
+/// less the umask.
+pub(crate) fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let failed = |error: std::io::Error| format!("{}: {error}", path.display());
+    let dir = path.parent().ok_or_else(|| format!("{}: not a file", path.display()))?;
+    let mut new = tempfile::Builder::new()
+        .prefix(".tileception-")
+        .suffix(".new")
+        .permissions(Permissions::from_mode(mode))
+        .tempfile_in(dir)
+        .map_err(failed)?;
+    if let Ok(old) = std::fs::metadata(path) {
+        new.as_file().set_permissions(old.permissions()).map_err(failed)?;
+    }
+    new.write_all(bytes).map_err(failed)?;
+    new.persist(path).map_err(|error| failed(error.error))?;
+    Ok(())
+}
+
+/// Whether a name from the store can be a file name.
+pub(crate) fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['.', '-'])
+        && name.chars().all(|character| character.is_ascii_alphanumeric() || "._-".contains(character))
+}
+
 fn toml_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -356,9 +406,7 @@ fn check_unique(software: &Software) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for item in software.declared() {
         let file_name = matches!(item.kind, Kind::AptRepository | Kind::FlatpakRemote | Kind::AppImage | Kind::Recipe);
-        let plain = !item.name.starts_with(['.', '-'])
-            && item.name.chars().all(|character| character.is_ascii_alphanumeric() || "._-".contains(character));
-        if item.name.trim().is_empty() || (file_name && !plain) {
+        if item.name.trim().is_empty() || (file_name && !plain_name(&item.name)) {
             return Err(format!("{item}: use only letters, digits, '.', '_' and '-' in this name"));
         }
         if !seen.insert(item.clone()) {
