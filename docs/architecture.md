@@ -295,11 +295,16 @@ than the desktop session does not make them look changed. Writing also takes
 away what the current umask does: a file written under a stricter one gets
 fewer permissions, and `umasks.toml` in Tileception's state notes its umask to
 compare it with from then on. Later runs do not widen such a file. Capturing
-one that is `0600` marks it as private in the store. Only single files that are named are added
-to the store, never a folder as a whole; a settings file inside a state folder
-can still be named. The private folder, Tileception's state and the store
-itself are refused, also through a link. chezmoi's check for plaintext secrets
-stops a file from being added unencrypted. Later changes to a file that is
+one that is `0600` marks it as private in the store. The names of files in the
+store cannot say more than that: one that only its group may read (`0640`) is
+an ordinary file there. Capturing it notes a umask that matches its
+permissions, so it keeps them on this machine. Another machine does not know
+them and gives the file those of an ordinary one, normally `0644`. Only single
+files that are named are added to the store, never a folder as a whole; a
+settings file inside a state folder can still be named. The private folder,
+Tileception's state and the store itself are refused, also through a link.
+chezmoi's check for plaintext secrets stops a file from being added
+unencrypted. Later changes to a file that is
 already in the store are not checked, because chezmoi's `re-add` cannot.
 
 Recipes stay the only way for a store to run commands. Scripts, externals and

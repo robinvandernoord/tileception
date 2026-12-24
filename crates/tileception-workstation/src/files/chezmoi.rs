@@ -29,7 +29,6 @@
 //!   record the permissions the file has.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -62,7 +61,8 @@ struct Managed {
 /// A shell can have another umask than the desktop session. Comparing with
 /// that one would make files look changed in the store, so files are compared
 /// with the umask of the first run, or with their own when they were written
-/// under a stricter one. Writing also takes away what the current umask does.
+/// under a stricter one, or captured with permissions that the first one does
+/// not give. Writing also takes away what the current umask does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Umasks {
     first: u32,
@@ -126,6 +126,27 @@ impl Attributes {
             mode &= !0o222;
         }
         mode & !umask
+    }
+
+    /// The umask with which chezmoi gives the file exactly these permissions,
+    /// or `None` when the first run's does. A name in the store cannot say
+    /// that only the group may read a file.
+    fn umask_for(self, mode: u32, first: u32) -> Option<u32> {
+        let mode = mode & 0o777;
+        if self.link || self.mode(first) == mode {
+            return None;
+        }
+        let asked = self.mode(0);
+        // What the name does not ask for now follows the first run's, should
+        // the name change later.
+        let mut umask = (asked & !mode) | (first & !asked);
+        // Who may do nothing with it now does not get to run it later.
+        for who in [0o700, 0o070, 0o007] {
+            if mode & who == 0 {
+                umask |= who;
+            }
+        }
+        Some(umask)
     }
 }
 
@@ -411,7 +432,9 @@ impl<'a> Chezmoi<'a> {
     /// it had before takes away.
     fn apply_file(&self, file: &Managed, state: &State, backup: &Path, current: u32) -> Result<(), String> {
         let umask = file.umask | current;
-        self.create_folders(umask, &file.absolute)?;
+        let first = self.umasks()?.ok_or(NO_UMASK)?.first;
+        // Not the file's own, which can take away what a folder needs.
+        self.create_folders(first | current, &file.absolute)?;
         let is_there = file.absolute.symlink_metadata();
         if is_there.as_ref().is_ok_and(|found| found.is_dir()) {
             return Err("a folder is in its place; move it away first".into());
@@ -420,7 +443,6 @@ impl<'a> Chezmoi<'a> {
             back_up(&file.absolute, &self.context.home, backup)?;
         }
         let attributes = Attributes::from_name(&file.source_absolute);
-        let first = self.umasks()?.ok_or(NO_UMASK)?.first;
         let differs = !attributes.link && attributes.mode(umask) != attributes.mode(first);
         // Before writing: without the note, a next run could give more.
         let before = self.note_umask(&file.absolute, differs.then_some(umask))?;
@@ -432,7 +454,8 @@ impl<'a> Chezmoi<'a> {
         })
     }
 
-    /// Takes one changed file that is already in the store.
+    /// Takes one changed file that is already in the store. Needs
+    /// [`Self::captured`] afterwards.
     fn take(&self, file: &Managed, current: u32) -> Result<(), String> {
         let attributes = Attributes::from_name(&file.source_absolute);
         if attributes.encrypted {
@@ -442,19 +465,25 @@ impl<'a> Chezmoi<'a> {
         let found = file.absolute.symlink_metadata().map_err(|error| error.to_string())?;
         let umask = file.umask | current;
         if attributes.link || found.is_symlink() {
-            self.add(umask, &file.absolute, attributes.encrypted)?;
+            self.add(umask, &file.absolute, attributes.encrypted)
         } else {
-            self.run(umask, &["re-add", "--recursive=false", "--", path])?;
+            self.run(umask, &["re-add", "--recursive=false", "--", path]).map(|_| ())
         }
-        self.captured(file, found.permissions().mode())
     }
 
-    /// Forgets the umask of a file that was just captured with these
-    /// permissions, when they no longer come from it: they were widened here,
-    /// or the store now has the file as private.
-    fn captured(&self, file: &Managed, mode: u32) -> Result<(), String> {
-        if mode & file.umask & 0o777 != 0 || mode & 0o077 == 0 {
-            self.note_umask(&file.absolute, None)?;
+    /// Notes the umasks that go with the permissions these files were just
+    /// captured with, so that a later apply does not give them others.
+    fn captured(&self, paths: &[PathBuf]) -> Result<(), String> {
+        let first = self.umasks()?.ok_or(NO_UMASK)?.first;
+        let written = self.written()?;
+        // Capturing can change the name in the store.
+        for file in self.managed()?.into_iter().filter(|file| paths.contains(&file.absolute)) {
+            let Some(last) = written.get(&file.absolute) else { continue };
+            let umask = Attributes::from_name(&file.source_absolute).umask_for(last.mode, first);
+            if let Some(umask) = umask {
+                self.configure(umask)?;
+            }
+            self.note_umask(&file.absolute, umask)?;
         }
         Ok(())
     }
@@ -485,6 +514,7 @@ impl<'a> Chezmoi<'a> {
             if !self.managed()?.iter().any(|file| file.absolute == path) {
                 return Err("chezmoi did not add it; an ignore list in the store may name it".into());
             }
+            self.captured(&[path.to_path_buf()])?;
             report.done.push(path.to_path_buf());
             return Ok(());
         };
@@ -500,12 +530,14 @@ impl<'a> Chezmoi<'a> {
                 return Err("the store has a template for it, which is not encrypted".into());
             }
             None | Some(State::ChangedHere) if encrypt => {
-                let mode = path.symlink_metadata().map_err(|error| error.to_string())?.permissions().mode();
                 self.add(file.umask | current, path, true)?;
-                self.captured(&file, mode)?;
+                self.captured(&[path.to_path_buf()])?;
             }
             None => {}
-            Some(State::ChangedHere) => self.take(&file, current)?,
+            Some(State::ChangedHere) => {
+                self.take(&file, current)?;
+                self.captured(&[path.to_path_buf()])?;
+            }
             Some(state) => {
                 report.skipped.push((path.to_path_buf(), state));
                 return Ok(());
@@ -577,8 +609,12 @@ impl FileLayer for Chezmoi<'_> {
                 _ => report.skipped.push((file.absolute, state)),
             }
         }
-        // chezmoi leaves out what it cannot re-add without saying so.
-        let left = if taken.is_empty() { Vec::new() } else { self.compare()?.changes };
+        let mut left = Vec::new();
+        if !taken.is_empty() {
+            self.captured(&taken)?;
+            // chezmoi leaves out what it cannot re-add without saying so.
+            left = self.compare()?.changes;
+        }
         for path in taken {
             if left.iter().any(|(file, _)| file.absolute == path) {
                 report.failed.push((path, "chezmoi did not take the change".into()));
@@ -701,7 +737,7 @@ fn text(path: &Path) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
     use crate::testing::{Sandbox, have};
@@ -761,6 +797,26 @@ mod tests {
         ] {
             let attributes = Attributes::from_name(Path::new(name));
             assert_eq!([0o022, 0o077, 0o002].map(|umask| attributes.mode(umask)), modes, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_captured_file_keeps_its_permissions() {
+        for (name, mode, first, umask) in [
+            ("dot_x", 0o644, 0o022, None),
+            ("dot_x", 0o640, 0o022, Some(0o027)),
+            ("dot_x", 0o640, 0o077, Some(0o037)),
+            ("dot_x", 0o664, 0o022, Some(0o002)),
+            ("private_dot_x", 0o600, 0o022, None),
+            ("executable_dot_x", 0o750, 0o022, Some(0o027)),
+            ("readonly_dot_x", 0o440, 0o022, Some(0o027)),
+            ("symlink_dot_x", 0o777, 0o022, None),
+        ] {
+            let attributes = Attributes::from_name(Path::new(name));
+            assert_eq!(attributes.umask_for(mode, first), umask, "{name} {mode:o}");
+            if let Some(umask) = umask {
+                assert_eq!(attributes.mode(umask), mode, "{name} {mode:o}");
+            }
         }
     }
 
@@ -1032,6 +1088,102 @@ mod tests {
         capture("077", &file("~/.added", false));
         assert_eq!((mode(&stored("dot_added")), mode(&path(".added"))), (0o600, 0o644));
         assert_eq!((changes("077"), changes("022")), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_file_shared_with_the_group_stays_so_after_capture() {
+        if !have("chezmoi") {
+            return;
+        }
+        // How the file starts: as a new one here with these permissions,
+        // captured, or from the store under this umask.
+        enum Start {
+            Captured(u32),
+            Applied(&'static str),
+        }
+        for (start, all) in [
+            // The first capture of a file that is 0640 already.
+            (Start::Captured(0o640), false),
+            // 0600 first, then shared with the group and captured again.
+            (Start::Captured(0o600), true),
+            (Start::Captured(0o600), false),
+            // 0600 only because of a stricter umask than that of the first run.
+            (Start::Applied("077"), true),
+        ] {
+            let sandbox = Sandbox::new();
+            let received = Received::for_store(&sandbox.store);
+            let path = sandbox.home().join(".a");
+            let set = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("changed");
+            let mode = || path.metadata().expect("there").permissions().mode() & 0o777;
+            let take = |umask, what: &Capture| {
+                with_umask(&sandbox, Some(umask), |layer| {
+                    let report = layer.capture(what).expect("captured");
+                    assert_eq!((report.done.as_slice(), report.failed.len()), (std::slice::from_ref(&path), 0));
+                });
+            };
+            let unchanged = |expected| {
+                for umask in ["022", "077", "002"] {
+                    with_umask(&sandbox, Some(umask), |layer| {
+                        assert!(layer.status().expect("status").is_empty(), "{umask}");
+                        assert!(layer.apply(&received).expect("applied").done.is_empty(), "{umask}");
+                    });
+                    assert_eq!(mode(), expected, "{umask}");
+                }
+            };
+            let apply_change = |umask, text: &str| {
+                sandbox.write("Sync/store/home/dot_a", text);
+                with_umask(&sandbox, Some(umask), |layer| {
+                    let changes = layer.status().expect("status").changes;
+                    assert_eq!(changes, [(path.clone(), State::ChangedInStore)]);
+                    assert_eq!(layer.apply(&received).expect("applied").done, std::slice::from_ref(&path));
+                });
+                assert_eq!(sandbox.read(".a"), text);
+            };
+            with_umask(&sandbox, Some("022"), |layer| assert!(layer.status().expect("status").is_empty()));
+            match start {
+                Start::Captured(before) => {
+                    sandbox.write(".a", "a");
+                    set(before);
+                    take("022", &file("~/.a", false));
+                }
+                Start::Applied(umask) => {
+                    sandbox.write("Sync/store/home/dot_a", "a");
+                    with_umask(&sandbox, Some(umask), |layer| {
+                        assert_eq!(layer.apply(&received).expect("applied").done, std::slice::from_ref(&path));
+                    });
+                    assert_eq!(mode(), 0o600);
+                }
+            }
+            if mode() != 0o640 {
+                set(0o640);
+                take("022", &if all { Capture::Changed } else { file("~/.a", false) });
+            }
+            assert!(sandbox.store.home_dir().join("dot_a").exists());
+            unchanged(0o640);
+            apply_change("022", "changed");
+            assert_eq!(mode(), 0o640);
+
+            // An edit here is only that, and a change of permissions in the
+            // store is still seen.
+            sandbox.write(".a", "edited");
+            with_umask(&sandbox, Some("022"), |layer| {
+                assert_eq!(layer.status().expect("status").changes, [(path.clone(), State::ChangedHere)]);
+            });
+            take("022", &Capture::Changed);
+            let name = |name: &str| sandbox.store.home_dir().join(name);
+            std::fs::rename(name("dot_a"), name("private_dot_a")).expect("renamed");
+            with_umask(&sandbox, Some("022"), |layer| {
+                assert_eq!(layer.status().expect("status").changes, [(path.clone(), State::ChangedInStore)]);
+            });
+            std::fs::rename(name("private_dot_a"), name("dot_a")).expect("renamed");
+
+            // Shared with everyone by hand, it stays that way.
+            set(0o644);
+            take("022", &Capture::Changed);
+            unchanged(0o644);
+            apply_change("022", "again");
+            assert_eq!(mode(), 0o644);
+        }
     }
 
     #[test]
