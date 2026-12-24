@@ -159,6 +159,9 @@
     $link.style.setProperty("--c", colors[$level.dataset.color] || colors.ink);
     const $label = document.createElement("span");
     $label.textContent = $level.dataset.name;
+    // Give each level link an accessible name.
+    // On narrow screens, only the current level's label is visible.
+    $link.setAttribute("aria-label", $level.dataset.name);
     $link.appendChild($label);
     $hud.appendChild($link);
     return $link;

@@ -1,7 +1,8 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.11"
-# dependencies = ["markdown-it-py==4.0.0"]
+# # Pillow 12.0.0 has no wheel for Python 3.15, so uv would build it from source.
+# requires-python = ">=3.11,<3.15"
+# dependencies = ["markdown-it-py==4.0.0", "pillow==12.0.0"]
 # ///
 """Writes public/changelog/index.html from website/changelog/v*.toml.
 
@@ -21,6 +22,7 @@ import tomllib
 from pathlib import Path
 
 from markdown_it import MarkdownIt
+from PIL import Image
 
 WEBSITE = Path(__file__).resolve().parent.parent
 DATA = WEBSITE / "changelog"
@@ -208,6 +210,13 @@ def plain_text(tokens):
     return "".join(parts)
 
 
+def image(path, alt):
+    """Return an img tag with the image dimensions to reserve space while the image loads."""
+    with Image.open(PUBLIC / "changelog" / path) as picture:
+        width, height = picture.size
+    return f'<img src="{path}" alt="{alt}" width="{width}" height="{height}" loading="lazy" />'
+
+
 class Page:
     def __init__(self, areas):
         self.areas = areas
@@ -244,8 +253,8 @@ class Page:
             inner = (
                 '<div class="compare" style="--split: 50%" tabindex="0" role="slider" '
                 f'aria-label="{left} and {right}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">'
-                f'<img src="{folder}{media["before"]}" alt="{left}: {alt}" loading="lazy" />'
-                f'<div class="after-layer"><img src="{folder}{media["after"]}" alt="{right}: {alt}" loading="lazy" /></div>'
+                f'{image(folder + media["before"], f"{left}: {alt}")}'
+                f'<div class="after-layer">{image(folder + media["after"], f"{right}: {alt}")}</div>'
                 '<div class="handle" aria-hidden="true"></div>'
                 f'<span class="label before">{left}</span><span class="label after">{right}</span>'
                 "</div>"
@@ -257,7 +266,7 @@ class Page:
                 f'aria-label="{alt}"></video>'
             )
         else:
-            inner = f'<img src="{folder}{media["src"]}" alt="{alt}" loading="lazy" />'
+            inner = image(folder + media["src"], alt)
         return f'<div class="media">{inner}</div>'
 
     @staticmethod
