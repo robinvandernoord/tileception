@@ -955,6 +955,8 @@ impl Tileception {
                 let message = match &task {
                     Task::Refresh => "Package lists refreshed.".to_string(),
                     Task::Install(_) | Task::InstallKeeping { .. } => "Updates installed.".to_string(),
+                    Task::Add(names) if names.len() == 1 => format!("Installed {}.", names[0]),
+                    Task::Add(names) => format!("Installed {} packages.", names.len()),
                     Task::Kernels { .. } => "Kernel changes applied.".to_string(),
                     Task::Remove(names) if names.len() == 1 => "Removed 1 package.".to_string(),
                     Task::Remove(names) => format!("Removed {} packages.", names.len()),
@@ -979,6 +981,7 @@ impl Tileception {
                 }
                 self.updates.window.task_done(&task);
                 self.updates.outcome = Some(Ok(message));
+                self.smart_home_installed(&task);
                 if let Some(action) = after {
                     self.power_menu = None;
                     self.run_power_action(action);

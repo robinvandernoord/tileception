@@ -14,7 +14,7 @@ use crate::sound::{Clip, Family};
 pub(super) const TITLE: &str = "Notifications";
 
 /// The page's place in [`CATEGORIES`], which its fields name.
-pub(super) const PAGE: usize = 12;
+pub(super) const PAGE: usize = 11;
 
 const CLIPS: [(Clip, &str); 4] =
     [(Clip::Low, "Low"), (Clip::Normal, "Normal"), (Clip::Critical, "Critical"), (Clip::Alarm, "Alarm")];

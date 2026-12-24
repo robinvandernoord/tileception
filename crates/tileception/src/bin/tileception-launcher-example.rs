@@ -206,6 +206,9 @@ fn page(saved: &Saved) -> Value {
           {"type":"row","id":"shout","title":"Shout","detail":"Echo in capitals","enabled":true,
            "switch":{"on":saved.shout}},
           {"type":"buttons","buttons":[{"title":"Test token","enabled":true,"action":{"type":"tool","name":"test"}}]}
+        ]},
+        {"type":"group","title":"Help","folded":true,"items":[
+          {"type":"text","text":"Type echo and some words in the launcher to see the greeting."}
         ]}
       ]}],
       "footer":{"text":status,"good":!saved.greeting.is_empty()}})

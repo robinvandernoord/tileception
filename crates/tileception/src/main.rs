@@ -56,7 +56,6 @@ mod gtk_theme;
 mod handlers;
 mod handoff;
 mod headless;
-mod home;
 mod ics;
 mod idle;
 mod image_copy;
@@ -108,6 +107,7 @@ mod shortcuts_inhibit;
 mod shot;
 mod shrink;
 mod sleep;
+mod smart_home;
 mod sound;
 mod state;
 mod text;
@@ -194,6 +194,7 @@ Environment:
   TILECEPTION_RENDER_NODE    headless render node, such as /dev/dri/renderD128
   TILECEPTION_UPDATES        start the update manager nested or headless too
   TILECEPTION_POLKIT         be the polkit agent nested or headless too
+  TILECEPTION_MOVE_SMART_HOME move an old [home] section nested or headless too
   TILECEPTION_PORTAL         serve the portal backend nested or headless too
   RUST_LOG                   log filter (default: info,smithay=warn)
   GREETD_SOCK                greetd's socket, set by greetd (greeter)
@@ -271,11 +272,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if argv.first().map(String::as_str) == Some("home") {
-        if let Err(err) = home::run(&argv[1..]) {
-            eprintln!("tileception home: {err}");
-            std::process::exit(1);
-        }
-        return Ok(());
+        eprintln!("tileception home: {}", smart_home::moved_program(&argv[1..]));
+        std::process::exit(1);
     }
     if argv.first().map(String::as_str) == Some("greeter") {
         if let Err(err) = greeter::edit::run(&argv[1..]) {
@@ -453,6 +451,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.init_icons();
     state.init_plugins();
     state.init_installer();
+    // A nested or headless instance shares the config with the desktop it
+    // runs in, which moves it: there, only on request.
+    if state.session_services || std::env::var_os(smart_home::VARIABLE).is_some() {
+        state.start_smart_home_move();
+    }
     state.apply_calendar();
     let args: Vec<String> = std::env::args().skip_while(|argument| argument != "--").skip(1).collect();
     if let Some((cmd, rest)) = args.split_first() {

@@ -66,8 +66,10 @@ pub struct ConfigFile {
     pub outputs: BTreeMap<String, crate::scale::OutputConfig>,
     /// Sharing the mouse, keyboard and clipboard with other machines.
     pub handoff: crate::handoff::HandoffConfig,
-    /// Tuya smart home devices in the notification panel.
-    pub home: crate::home::HomeConfig,
+    /// No longer used: the smart home is a plugin. Still read, to move its
+    /// settings there (see [`crate::smart_home`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home: Option<crate::smart_home::HomeConfig>,
     /// Extra arguments for programs the launcher starts, by desktop file name.
     pub launch_args: BTreeMap<String, Vec<String>>,
     pub binds: Option<BTreeMap<String, BindValue>>,
@@ -79,6 +81,22 @@ pub struct ConfigFile {
 pub enum BindValue {
     One(String),
     Many(Vec<String>),
+}
+
+/// The command on a line of a key binding.
+///
+/// Old and renamed Tileception commands are taken here only, so older
+/// configs keep working. Never list an external program: someone may really
+/// want to run it.
+pub(crate) fn bound_command(line: &str) -> Result<Command, String> {
+    match line.trim() {
+        "spawn tileception-power" => commands::parse("power-menu"),
+        "spawn tileception-screenshot region --ask" | "spawn tileception-screenshot region" => commands::parse("snip"),
+        line => match crate::smart_home::binding(line) {
+            Some(moved) => commands::parse(&moved),
+            None => commands::parse(line),
+        },
+    }
 }
 
 impl BindValue {
@@ -281,21 +299,7 @@ impl Config {
             if matches!(value, BindValue::One(line) if line.trim() == "none") {
                 continue;
             }
-            let parsed: Result<Vec<Command>, String> = value
-                .lines()
-                .into_iter()
-                .map(|line| {
-                    // Old and renamed Tileception commands only, so older
-                    // configs keep working. Never list an external program
-                    // here: someone may really want to run it.
-                    let line = match line.trim() {
-                        "spawn tileception-power" => "power-menu",
-                        "spawn tileception-screenshot region --ask" | "spawn tileception-screenshot region" => "snip",
-                        other => other,
-                    };
-                    commands::parse(line)
-                })
-                .collect();
+            let parsed: Result<Vec<Command>, String> = value.lines().into_iter().map(bound_command).collect();
             match parsed {
                 Ok(commands) => binds.push(Bind { mods: combo_keys.0, key: combo_keys.1, commands }),
                 Err(error) => errors.push(format!("{combo:?}: {error}")),
@@ -735,7 +739,8 @@ impl Tileception {
         self.apply_shell(&old.shell);
         self.apply_clipboard();
         self.apply_handoff_config(&old.handoff);
-        // The smart home is a bundled plugin that runs while [home] is enabled.
+        // `[home] enabled = false`, from the built-in smart home, still keeps
+        // its plugin off.
         if old.plugins != self.config.file.plugins
             || old.launcher != self.config.file.launcher
             || old.home != self.config.file.home

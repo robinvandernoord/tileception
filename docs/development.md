@@ -109,6 +109,7 @@ locked dependencies for all platforms, and ship with both installation paths.
 | `tileception-media`   | Audio, media playback and backlight controls                                                            |
 | `tileception-acp`     | Agent registry, installation and ACP client                                                             |
 | `tileception-updates` | Pending APT updates, kernels, release checks, apt history, and the helper that changes packages as root |
+| `tileception-home`    | Smart home plugin, a program and package of its own that only uses the plugin protocol                  |
 
 The layout engine has no Smithay dependency or I/O. The compositor drives it
 with window and input events, then renders the resulting layout. DRM/KMS runs
@@ -471,6 +472,10 @@ After building for your current system, install the package with:
 sudo apt install ./target/deb/tileception_*.deb
 ```
 
+The same build makes `tileception-home`, the
+[smart home plugin](configuration.md#smart-home). It depends on `tileception`,
+which only suggests it. Install its `.deb` in the same command to try both.
+
 Packages use the `dist` profile with fat LTO and one codegen unit. The shipped
 binary is stripped; a separate `tileception-dbgsym` package provides debug
 symbols for file and line information in backtraces and debuggers. Install the
@@ -550,7 +555,8 @@ Pushing the tag starts the [release workflow](../.github/workflows/release.yml):
 3. Publish the packages and a per-distribution archive-keyring package to
    `https://apt.tileception.space`, then check the repository metadata and
    package downloads.
-4. Attach the compositor and debug-symbol packages to a GitHub release.
+4. Attach the compositor, smart home and debug-symbol packages to a GitHub
+   release.
 
 APT publishing and GitHub release creation run as separate jobs after the
 builds. Check that both succeed.

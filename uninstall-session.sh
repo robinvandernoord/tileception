@@ -64,6 +64,16 @@ for f in "$bindir/tileception" "$bindir/tileception-clip-persist" "$bindir/tilec
         echo "Removed $f"
     fi
 done
+# The smart home plugin; a manifest that runs something else is not ours.
+home_manifest="${XDG_DATA_HOME:-$HOME/.local/share}/tileception/plugins/home.toml"
+if [ -e "$bindir/tileception-home" ]; then
+    rm -f "$bindir/tileception-home"
+    echo "Removed $bindir/tileception-home"
+fi
+if [ -e "$home_manifest" ] && grep -q "^command = \"$bindir/tileception-home\"" "$home_manifest"; then
+    rm -f "$home_manifest"
+    echo "Removed $home_manifest"
+fi
 # The screen sharing portal's settings, while they are as the installer
 # wrote them (by its checksum); changed ones are someone's own.
 wlr_sum="$HOME/.local/share/tileception/xdg-desktop-portal-wlr.sha256"

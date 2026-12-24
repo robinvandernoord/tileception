@@ -1646,7 +1646,17 @@ impl Tileception {
             Verb::Add if argument.is_empty() => vec![Entry::Manage(Manage::Add)],
             Verb::Add => vec![Entry::Manage(Manage::Source(argument.to_string()))],
             Verb::List => self.installed_rows(),
-            Verb::Configure => installed(Manage::Configure),
+            Verb::Configure => {
+                // Also plugins from elsewhere that have a page in Settings.
+                let record = &self.installer.record.plugins;
+                let pages = self.settings_plugin_pages().into_iter().map(|(plugin_id, _)| plugin_id.to_string());
+                let pages =
+                    pages.filter(|plugin_id| plugin_id.starts_with(argument) && !record.contains_key(plugin_id));
+                installed(Manage::Configure)
+                    .into_iter()
+                    .chain(pages.map(|plugin_id| Entry::Manage(Manage::Configure(plugin_id))))
+                    .collect()
+            }
             Verb::Update => {
                 let all = (argument.is_empty() && !self.installer.record.plugins.is_empty())
                     .then_some(Entry::Manage(Manage::Update(None)));
@@ -1797,7 +1807,11 @@ impl Tileception {
             Manage::Configure(plugin_id) => (
                 glyph::SETTINGS,
                 format!("Configure {}", self.plugin_name(plugin_id)),
-                "Press Enter to run setup again".into(),
+                if self.settings_plugin_page_of(plugin_id).is_some() {
+                    "Press Enter to open its page in Settings".into()
+                } else {
+                    "Press Enter to run setup again".into()
+                },
             ),
             Manage::Update(None) => (
                 glyph::RESTART,

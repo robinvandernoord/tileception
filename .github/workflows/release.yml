@@ -85,6 +85,7 @@ jobs:
       - name: Check the suite
         run: |
           ls target/deb/${{ matrix.release.suite }}/*_${{ matrix.arch }}.deb
+          ls target/deb/${{ matrix.release.suite }}/tileception-home_*_${{ matrix.arch }}.deb
       - uses: actions/upload-artifact@v4
         with:
           name: deb-${{ matrix.release.suite }}-${{ matrix.arch }}
@@ -150,7 +151,7 @@ jobs:
           COMPONENT: ${{ needs.version.outputs.component }}
           DEB_VERSION: ${{ needs.version.outputs.deb }}
         run: |
-          packages=tileception
+          packages="tileception tileception-home"
           [ "$COMPONENT" != main ] || packages="$packages tileception-archive-keyring"
           curl -fsS -o /dev/null "$APT_URL/tileception.gpg"
           for suite in dist/*; do

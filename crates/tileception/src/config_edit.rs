@@ -18,6 +18,8 @@ Commands:
   get <section.key>           print the value in effect: yours, else the default
   set <section.key> <value>   set a value, checked against the config schema;
                               `set idle.lock_after 300` writes a number
+                              a plugin's are plugins.<id>.<key>, such as
+                              `set plugins.home.enabled false`
   add <section.key> <value>   add a string to a list, such as general.autostart,
                               unless it is there already
   path                        print the config file's path
@@ -161,6 +163,20 @@ fn insert_plugin(
             "[{section}.{plugin_id}] is already there; edit it, or add this one under another id with --id"
         ));
     }
+    let entry = plugin_table(doc, plugin_id)?;
+    entry["command"] = toml_edit::value(command);
+    if !args.is_empty() {
+        entry["args"] = toml_edit::value(args.iter().map(String::as_str).collect::<toml_edit::Array>());
+    }
+    if bar {
+        // An empty `[bar]` block is what shows a plugin's chips.
+        entry["bar"] = Item::Table(toml_edit::Table::new());
+    }
+    Ok(())
+}
+
+/// The plugin's table, made after everything else when the file has none.
+pub(crate) fn plugin_table<'a>(doc: &'a mut DocumentMut, plugin_id: &str) -> Result<&'a mut toml_edit::Table, String> {
     let plugins = doc
         .entry("plugins")
         .or_insert_with(|| {
@@ -170,32 +186,35 @@ fn insert_plugin(
         })
         .as_table_mut()
         .ok_or("[plugins] is not a table")?;
-    let mut entry = toml_edit::Table::new();
-    entry["command"] = toml_edit::value(command);
-    if !args.is_empty() {
-        entry["args"] = toml_edit::value(args.iter().map(String::as_str).collect::<toml_edit::Array>());
-    }
-    if bar {
-        // An empty `[bar]` block is what shows a plugin's chips.
-        entry["bar"] = Item::Table(toml_edit::Table::new());
-    }
-    // A table without a position is written straight after the last table
-    // read, which can be ahead of tables added before; pin it to the end.
-    entry.set_position(Some(isize::MAX));
-    plugins.insert(plugin_id, Item::Table(entry));
-    // Comments after the last key, such as a commented-out setting of the
-    // last table, are kept as the file's trailing text, which is written
-    // after every table. Left there, they would end up in the new table:
-    // keep them where they were, in front of it.
-    let trailing = doc.trailing().as_str().unwrap_or_default().to_string();
-    if !trailing.trim().is_empty() {
-        doc.set_trailing("");
-        let prefix = format!("{}\n\n", trailing.trim_end());
-        if let Some(entry) = doc["plugins"].get_mut(plugin_id).and_then(Item::as_table_mut) {
-            entry.decor_mut().set_prefix(prefix);
+    if !plugins.contains_key(plugin_id) {
+        let mut entry = toml_edit::Table::new();
+        // A table without a position is written straight after the last table
+        // read, which can be ahead of tables added before; pin it to the end.
+        entry.set_position(Some(isize::MAX));
+        plugins.insert(plugin_id, Item::Table(entry));
+        // Comments after the last key, such as a commented-out setting of the
+        // last table, are kept as the file's trailing text, which is written
+        // after every table. Left there, they would end up in the new table:
+        // keep them where they were, in front of it.
+        let trailing = doc.trailing().as_str().unwrap_or_default().to_string();
+        if !trailing.trim().is_empty() {
+            doc.set_trailing("");
+            let prefix = format!("{}\n\n", trailing.trim_end());
+            if let Some(entry) = doc["plugins"].get_mut(plugin_id).and_then(Item::as_table_mut) {
+                entry.decor_mut().set_prefix(prefix);
+            }
         }
     }
-    Ok(())
+    let item = &mut doc["plugins"][plugin_id];
+    if let Some(inline) = item.as_inline_table() {
+        *item = Item::Table(inline.clone().into_table());
+    }
+    let entry = item.as_table_mut().ok_or_else(|| format!("[plugins.{plugin_id}] is not a table"))?;
+    // `[plugins.x.bar]` alone gives `[plugins.x]` no heading of its own.
+    if entry.is_implicit() {
+        entry.set_implicit(false);
+    }
+    Ok(entry)
 }
 
 /// Writes an app's `[lock.notification_apps]` exception under the first of
@@ -511,12 +530,51 @@ fn write(path: &Path, doc: &DocumentMut) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     }
+    replace(path, &text)
+}
+
+/// Puts `text` in place of the config at `path`, which keeps its permissions:
+/// it can hold passphrases and tokens. A new config is private.
+pub(crate) fn replace(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mode = std::fs::metadata(path).map_or(0o600, |metadata| metadata.permissions().mode() & 0o777);
+    // What a link points to can be read-only because something else manages
+    // it. The file that replaces the link is the user's own.
+    let mode = if path.is_symlink() { mode | 0o200 } else { mode };
     let tmp = path.with_extension("toml.new");
-    std::fs::write(&tmp, text).map_err(|error| format!("{}: {error}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|error| format!("{}: {error}", path.display()))
+    // One left by an interrupted write would keep its own permissions.
+    match std::fs::remove_file(&tmp) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("{}: {error}", tmp.display()));
+        }
+        _ => {}
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|error| format!("{}: {error}", tmp.display()))?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode)))
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("{}: {error}", path.display())
+        })
+}
+
+/// The plugin and setting in `plugins.<id>.<name>`.
+fn plugin_key(key: &str) -> Option<(&str, &str)> {
+    let (plugin_id, name) = key.strip_prefix("plugins.")?.split_once('.')?;
+    (!plugin_id.is_empty() && !name.is_empty() && !name.contains('.')).then_some((plugin_id, name))
 }
 
 fn split(key: &str) -> Result<(&str, &str), String> {
+    if key == "home.enabled" || key == "home.devices" {
+        return Err("[home] is now the smart home plugin: see plugins.home.enabled and Settings > Smart home".into());
+    }
     match key.split_once('.') {
         Some((section, name)) if !section.is_empty() && !name.is_empty() && !name.contains('.') => {
             Ok(current_name(section, name))
@@ -542,6 +600,14 @@ pub(crate) fn show(value: &Value) -> String {
 }
 
 fn get(doc: &DocumentMut, key: &str) -> Result<String, String> {
+    if let Some((plugin_id, name)) = plugin_key(key) {
+        let value = doc.get("plugins").and_then(|plugins| plugins.get(plugin_id)?.get(name)?.as_value());
+        return value.map(show).ok_or_else(|| format!("{key} is not set, so the plugin decides"));
+    }
+    // Only read, by install-session.sh: the smart home is a plugin now.
+    if let Some(name) = key.strip_prefix("home.") {
+        return lookup(doc, "home", name).map(show).ok_or_else(|| format!("{key} is not set"));
+    }
     let (section, name) = split(key)?;
     if let Some(value) = lookup(doc, section, name) {
         return Ok(show(value));
@@ -612,6 +678,19 @@ pub(crate) fn table<'a>(doc: &'a mut DocumentMut, section: &str) -> Result<&'a m
 
 /// Sets one value, keeping the comments around it. False when it already had it.
 fn set(doc: &mut DocumentMut, key: &str, text: &str) -> Result<bool, String> {
+    if let Some((plugin_id, name)) = plugin_key(key) {
+        let table = plugin_table(doc, plugin_id)?;
+        let current = table.get(name).and_then(Item::as_value).cloned();
+        let mut value = typed(current.as_ref(), text, key)?;
+        if let Some(old) = &current {
+            if show(old) == show(&value) {
+                return Ok(false);
+            }
+            *value.decor_mut() = old.decor().clone();
+        }
+        table[name] = Item::Value(value);
+        return Ok(true);
+    }
     let (section, name) = split(key)?;
     let defaults = defaults();
     let current = lookup(doc, section, name).cloned();
@@ -743,6 +822,27 @@ mod tests {
 
     fn doc(text: &str) -> DocumentMut {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn plugin_settings_have_three_parts() {
+        let mut config = doc("[theme]\nradius = 12\n\n[plugins.home.lock] # quiet\nenabled = false\n");
+        assert!(get(&config, "plugins.home.enabled").is_err());
+        assert_eq!(set(&mut config, "plugins.home.enabled", "false"), Ok(true));
+        assert_eq!(set(&mut config, "plugins.home.enabled", "false"), Ok(false));
+        assert_eq!(get(&config, "plugins.home.enabled").as_deref(), Ok("false"));
+        assert_eq!(set(&mut config, "plugins.timers.enabled", "true"), Ok(true));
+        let file = crate::config::Config::parse(&config.to_string()).unwrap().file;
+        assert_eq!(file.plugins["home"].enabled, Some(false));
+        assert!(!file.plugins["home"].on_lock_screen());
+        assert_eq!(file.plugins["timers"].enabled, Some(true));
+        assert!(config.to_string().contains("# quiet"));
+        assert!(set(&mut config, "plugins.home.lock.enabled", "true").is_err());
+        assert!(set(&mut config, "home.enabled", "true").is_err_and(|error| error.contains("plugins.home.enabled")));
+        assert!(get(&config, "home.enabled").is_err());
+        for old in ["[home]\nenabled = true\n", "home = { enabled = true }\n", "home.enabled = true\n"] {
+            assert_eq!(get(&doc(old), "home.enabled").as_deref(), Ok("true"), "{old}");
+        }
     }
 
     #[test]
@@ -996,5 +1096,47 @@ mod tests {
         set(&mut file, "shell.doctor", "builtin").unwrap();
         assert_eq!(get(&file, "shell.wizard").unwrap(), "builtin");
         assert!(!file.to_string().contains("doctor"));
+    }
+
+    #[test]
+    #[allow(unsafe_code, reason = "umask has no safe wrapper in std")]
+    fn a_written_config_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tileception-config-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let leftover = path.with_extension("toml.new");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let chmod = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // SAFETY: umask only sets a number of this process, and cannot fail.
+        let umask = unsafe { libc::umask(0o022) };
+        for (kept, radius) in [(0o600, "1"), (0o640, "2"), (0o664, "3"), (0o444, "4")] {
+            std::fs::write(&path, "[theme]\nradius = 9\n").unwrap();
+            chmod(&path, kept);
+            // Left by a write that was interrupted, readable by everyone.
+            std::fs::write(&leftover, "[th").unwrap();
+            chmod(&leftover, 0o666);
+            set_value(&path, "theme.radius", radius).unwrap();
+            assert_eq!(mode(&path), kept, "{kept:o}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("[theme]\nradius = {radius}\n"));
+            assert!(!leftover.exists());
+            std::fs::remove_file(&path).unwrap();
+        }
+        // A new config is private.
+        set_value(&path, "theme.radius", "5").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        // A file that replaces a link to a read-only one can be edited.
+        let managed = dir.join("managed.toml");
+        std::fs::rename(&path, &managed).unwrap();
+        chmod(&managed, 0o400);
+        std::os::unix::fs::symlink(&managed, &path).unwrap();
+        set_value(&path, "theme.radius", "6").unwrap();
+        assert_eq!((mode(&path), mode(&managed)), (0o600, 0o400));
+        // SAFETY: as above.
+        unsafe { libc::umask(umask) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

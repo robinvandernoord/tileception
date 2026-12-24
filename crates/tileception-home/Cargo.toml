@@ -3,7 +3,7 @@ name = "tileception-home"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Local control of Tuya smart home devices for Tileception"
+description = "Smart home plugin for Tileception: local control of Tuya devices"
 
 [lints]
 workspace = true
