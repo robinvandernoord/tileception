@@ -25,7 +25,7 @@ use smithay::{
 };
 
 use crate::{
-    capture::{Redraw, patch_rows},
+    capture::{Redraw, patch_rows, read_region_into, regions_to_read},
     render::OutputElement,
 };
 
@@ -41,7 +41,8 @@ enum Handover {
     /// Drawn by the primary, sampled by the secondary GPU.
     Shared(Dmabuf),
     /// Drawn on the primary, read back into `pixels` and uploaded from there.
-    Memory { texture: GlesTexture, pixels: Vec<u8> },
+    /// What changed passes through `staging`, whose memory is used again.
+    Memory { texture: GlesTexture, pixels: Vec<u8>, staging: Vec<u8> },
 }
 
 impl Mirror {
@@ -96,12 +97,12 @@ impl Mirror {
                     return Err(error);
                 }
             }
-            Handover::Memory { texture, pixels } => {
+            Handover::Memory { texture, pixels, staging } => {
                 let damage = self.redraw.draw(primary, texture, elements, clear)?;
-                for rect in damage {
-                    let handed = crate::capture::read_region(primary, texture, rect)
-                        .and_then(|rows| {
-                            patch_rows(pixels, width, rect, &rows)
+                for rect in regions_to_read(&damage) {
+                    let handed = read_region_into(primary, texture, rect, staging)
+                        .and_then(|()| {
+                            patch_rows(pixels, width, rect, staging)
                                 .then_some(())
                                 .ok_or_else(|| format!("{rect:?} is not inside the {width}x{height} frame"))
                         })
@@ -171,5 +172,5 @@ fn memory(
     let pixels = vec![0; size.w as usize * size.h as usize * 4];
     let shown =
         secondary.import_memory(&pixels, Fourcc::Abgr8888, buffer_size, false).map_err(|error| error.to_string())?;
-    Ok((Handover::Memory { texture, pixels }, shown))
+    Ok((Handover::Memory { texture, pixels, staging: Vec::new() }, shown))
 }
