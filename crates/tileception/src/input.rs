@@ -294,6 +294,18 @@ impl Tileception {
         self.ui_pressed = None;
         // This machine's own keys are typed with its own layout.
         self.type_with(Source::Local);
+        let num_lock =
+            |state: &Tileception| state.seat.get_keyboard().is_some_and(|keyboard| keyboard.modifier_state().num_lock);
+        let before = num_lock(self);
+        self.route_key(code, key_state, time);
+        let after = num_lock(self);
+        if after != before {
+            self.num_lock_toggled(after);
+        }
+    }
+
+    /// Routes local key events to the machine currently receiving keyboard input.
+    fn route_key(&mut self, code: smithay::input::keyboard::Keycode, key_state: KeyState, time: u32) {
         let visible =
             self.handoff.held.key(Source::Local, code.raw().saturating_sub(8), key_state == KeyState::Pressed);
         if let Some(peer) = self.handoff.forwarding {

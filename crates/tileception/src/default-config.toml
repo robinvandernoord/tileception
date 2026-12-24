@@ -522,6 +522,9 @@ tray_max_icons = 3
 # model = ""
 repeat_delay = 400
 repeat_rate = 30
+# Set Num Lock at startup to "remember", "on" or "off".
+# With "remember", Tileception restores your last Num Lock state.
+num_lock = "remember"
 
 # Key bindings: "Modifiers+Key" = "command", or a list of commands run in
 # order: "Super+Escape" = ["reload", "spawn notify-send 'Reloaded'"].

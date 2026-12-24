@@ -70,6 +70,11 @@ const DEMO_PASSWORD: &str = "tide";
 /// read it came from.
 type FoundCard = (usize, card::Card, Option<(Vec<u8>, u32, u32)>, bool, u64);
 
+/// Returns the last Num Lock state saved by a toggle on the login screen.
+pub fn remembered_num_lock(file: &GreeterFile) -> Option<bool> {
+    Memory::load(&file.state_path()).num_lock
+}
+
 /// The greeter's log of its last run, `greeter.log` beside its memory file
 /// (normally /var/lib/tileception-greeter), started afresh each time. None
 /// when that directory cannot be written, such as when testing nested.
@@ -792,6 +797,19 @@ impl Tileception {
         self.apply_greeter_look();
     }
 
+    /// Saves Num Lock for the next login screen startup. Returns false during
+    /// a session because the lock screen has no separate saved Num Lock state.
+    pub(crate) fn greeter_remembers_num_lock(&mut self, num_lock: bool) -> bool {
+        let Some(greeter) = self.greeter.as_deref_mut().filter(|greeter| !greeter.locked()) else { return false };
+        greeter.memory.num_lock = Some(num_lock);
+        if !greeter.demo
+            && let Err(error) = greeter.memory.save(&greeter.memory_path)
+        {
+            tracing::warn!("greeter: could not remember Num Lock: {error}");
+        }
+        true
+    }
+
     fn select_person(&mut self, index: usize) {
         let theme = self.theme.clone();
         let Some(greeter) = self.greeter.as_deref_mut() else { return };
@@ -1022,7 +1040,8 @@ impl Tileception {
     }
 
     /// Compiles `picked` (layout, variant), or the configured keymap, with the
-    /// configured model and options. Not while the keyboard handles a key.
+    /// configured model and options. Keeps the current Caps Lock and Num Lock states.
+    /// Not while the keyboard handles a key.
     fn load_keymap(&mut self, picked: Option<&(String, String)>) -> bool {
         let Some(keyboard) = self.seat.get_keyboard() else { return false };
         let configured = &self.config.file.keyboard;
@@ -1042,10 +1061,12 @@ impl Tileception {
             options,
             ..Default::default()
         };
+        let locks = crate::handoff::Locks::from_state(&keyboard.modifier_state());
         if let Err(error) = keyboard.set_xkb_config(self, xkb) {
             tracing::warn!("greeter: keyboard layout {layout:?} {variant:?} did not compile: {error:?}");
             return false;
         }
+        self.set_locks(locks);
         true
     }
 
