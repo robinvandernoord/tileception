@@ -510,7 +510,7 @@ the arrow keys or **Tab** and press **Enter**. **Escape**, or **Super+Enter**
 again, gives the keyboard back without answering.
 
 **Super+N** opens notification history and sound controls, and your smart home
-devices once [set up](#smart-home). Use the switch in the panel to choose how
+devices with [its plugin](#smart-home). Use the switch in the panel to choose how
 notifications arrive.
 
 - **Sound** shows banners and plays notification sounds.
@@ -872,15 +872,15 @@ built-in controls. These alternatives are available without dedicated keys:
 
 ### Smart home
 
-With [smart home devices](configuration.md#smart-home) set up, the notification
-panel has a **Home** block. An air conditioner shows its room temperature, a
+With the [smart home plugin](configuration.md#smart-home) installed and your
+devices imported, the notification panel has a **Home** block. An air conditioner shows its room temperature, a
 target you change with **-** and **+**, its mode and fan speed, and a trend
 line of the last six hours of temperature and target underneath. Below it are
 the lights, plugs and sensors by room, each light and plug with a switch, and
 each sensor with a small trend line of its last six hours. Temperature is drawn
 in the accent colour and humidity in the second accent colour, each on its own
-scale. For a device that reports both, **Settings**, **Smart home**,
-**History** chooses temperature, humidity or both. Click a light to show its
+scale. For a device that reports both, **Settings**, **Smart home** chooses
+temperature, humidity or both. Click a light to show its
 brightness and colour sliders. **All** lists everything in one list instead,
 with what is on first, and **All off** switches off every light and plug.
 
@@ -895,11 +895,19 @@ In the launcher, type `home` and a space to switch devices and rooms:
 `home living` switches a room, `home airco 21` sets the air conditioner and
 `home desk 40` dims a light.
 
-`tileception msg home` lists the devices, `tileception msg home why <name>`
-explains why one is unreachable, and commands such as
-`tileception msg home toggle Couch` or `tileception msg home brightness Couch 40`
-control them from scripts and key bindings; `tileception msg --help` lists them
-all.
+From scripts, `tileception msg plugin home status` lists the devices. The
+`command` tool takes the same words as key bindings do, such as `why <name>`,
+which explains why a device is unreachable, `toggle <name>`,
+`brightness <name> <percent>`, `target <name> <degrees>` and `all-off`:
+
+```sh
+tileception msg plugin home command '{"text":"brightness Couch 40"}'
+```
+
+```toml
+[binds]
+"Super+F9" = 'plugin home command {"text":"toggle Couch"}'
+```
 
 ### Bluetooth
 

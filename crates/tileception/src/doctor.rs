@@ -5861,18 +5861,15 @@ fn doctor_context(mode: &str) -> String {
          The launcher query `plugins` shows discovery results and errors. To set up a plugin the user asks \
          for, run `tileception msg plugin add [--id <id>] [--bar] <command> [args...]`, which writes its \
          `[plugins.<id>]` entry to config.toml and so starts it; plugins.md explains the id and refusals.\n\
-         - Smart home devices (Tuya lights, plugs, air conditioners, sensors): `tileception msg home` lists them \
-         with their state, and `tileception msg home why <name>` explains why one is unreachable and what to check. \
-         `tileception msg home on|off|toggle <name>`, `home brightness <name> <percent>`, `home target <name> <degrees>`, \
-         `home mode <name> cool|heat|dry|fan|auto` control them; `tileception home status` connects for a few seconds \
-         and lists what answers. The panel's Home block is switched on with `[home] enabled = true` in the config, \
-         `tileception config set home.enabled true` or `tileception msg home enable`. To set up devices or fetch their \
-         local keys again, the user opens Settings > Smart home (`tileception msg settings` opens Settings), which \
-         walks through the Tuya project, imports and lists the devices, and has Refresh devices and switches for \
-         reading cloud sensors and refreshing at startup. In a terminal, `tileception home import` does the same \
-         import: it asks for the Tuya IoT Platform project's Access ID, data center and Access Secret (`--client-id`, `--region`, `--secret-file` make it \
-         unattended; `--cloud-sensors`/`--no-cloud-sensors` choose whether battery sensors are read from the cloud \
-         every 10 minutes). Devices behind a Zigbee or Bluetooth gateway are not \
+         - Smart home devices (Tuya lights, plugs, air conditioners, sensors) need the `home` plugin, a separate \
+         package: `sudo apt install tileception-home`, or `SMART_HOME=yes ./install-session.sh` from a source \
+         checkout. With it, `tileception msg plugin home status` lists the devices with their state, and \
+         `tileception msg plugin home command '{{\"text\": \"<words>\"}}'` takes `why <name>` (why one is unreachable \
+         and what to check), `on|off|toggle <name>`, `brightness <name> <percent>`, `target <name> <degrees>` and \
+         `mode <name> cool|heat|dry|fan|auto`. To set up devices or fetch their local keys again, the user opens \
+         Settings > Smart home, which walks through the Tuya project, imports and lists the devices, and has \
+         Refresh devices and switches for reading cloud sensors and refreshing at startup. In a terminal, \
+         `tileception-home import` does the same import. Devices behind a Zigbee or Bluetooth gateway are not \
          supported yet and show as unavailable.\n\
          - Plugins may also give you tools as MCP servers named after them, such as `home` for the smart \
          home. Prefer those tools to the matching commands. Tileception asks the user before each call as the \

@@ -19,7 +19,8 @@ help:
 	@echo "make lint        clippy and formatting checks"
 	@echo "make install     check packages, build, install the session (config kept;"
 	@echo "                 SETUP_ARGS='--preset minimal' passes setup choices;"
-	@echo "                 offers to restart a running session, RESTART=yes|no answers)"
+	@echo "                 offers to restart a running session, RESTART=yes|no answers;"
+	@echo "                 SMART_HOME=yes adds the smart home plugin)"
 	@echo "make setup       choose the parts of the desktop and the login screen"
 	@echo "make uninstall   remove the session (config and logs are kept)"
 	@echo "make install-greeter    make the Tileception greeter the login screen (from the next boot)"
@@ -127,7 +128,7 @@ lint: tools
 install: tools
 	@scripts/deps.sh check build runtime
 	cargo plane exec scripts/deps.sh check build
-	RESTART=$(RESTART) ./install-session.sh $(SETUP_ARGS)
+	RESTART=$(RESTART) SMART_HOME=$(SMART_HOME) ./install-session.sh $(SETUP_ARGS)
 
 setup:
 	resources/tileception-setup $(SETUP_ARGS)

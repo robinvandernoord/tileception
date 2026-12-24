@@ -4,6 +4,7 @@
 #
 #   target/deb/tileception_<version>_<arch>.deb          the session
 #   target/deb/tileception-dbgsym_<version>_<arch>.deb    its debug symbols
+#   target/deb/tileception-home_<version>_<arch>.deb      the smart home plugin
 #
 # The compositor is built with the `dist` profile (fat LTO, one codegen unit),
 # then its debug info is split off into the -dbgsym package and the shipped
@@ -71,22 +72,26 @@ if [ -n "$cargo_target" ]; then
     export "CARGO_TARGET_${target_env}_LINKER=$DEB_HOST_GNU_TYPE-gcc"
     export PKG_CONFIG_ALLOW_CROSS=1
     export PKG_CONFIG_LIBDIR="/usr/lib/$DEB_HOST_MULTIARCH/pkgconfig:/usr/share/pkgconfig"
-    cargo build --locked --profile dist -p tileception -p tileception-updates --target "$cargo_target"
+    cargo build --locked --profile dist -p tileception -p tileception-updates -p tileception-home --target "$cargo_target"
     scripts/build-clipboard-helper.sh --package --target "$cargo_target"
     built="$target_dir/$cargo_target/dist/tileception"
     built_updates_helper="$target_dir/$cargo_target/dist/tileception-updates-helper"
+    built_home="$target_dir/$cargo_target/dist/tileception-home"
 else
-    cargo build --locked --profile dist -p tileception -p tileception-updates
+    cargo build --locked --profile dist -p tileception -p tileception-updates -p tileception-home
     scripts/build-clipboard-helper.sh --package
     built="$target_dir/dist/tileception"
     built_updates_helper="$target_dir/dist/tileception-updates-helper"
+    built_home="$target_dir/dist/tileception-home"
 fi
 
 out="${DEB_OUT:-$target_dir/deb}"
 root="$out/staging-$arch/$package"
 dbg="$out/staging-$arch/$package-dbgsym"
-rm -rf "$root" "$dbg"
-mkdir -p "$root/DEBIAN" "$dbg/DEBIAN"
+home_package=tileception-home
+home="$out/staging-$arch/$home_package"
+rm -rf "$root" "$dbg" "$home"
+mkdir -p "$root/DEBIAN" "$dbg/DEBIAN" "$home/DEBIAN"
 
 # Files. The same set install-session.sh puts in ~/.local, at system paths.
 install -D -m 755 "$built" "$root/usr/bin/tileception"
@@ -144,13 +149,23 @@ install -D -m 644 resources/protocols/tileception-dashboard-v1.xml \
 mkdir -p "$root/usr/share/accountsservice/interfaces"
 ln -s ../../dbus-1/interfaces/org.tileception.Greeter.xml \
     "$root/usr/share/accountsservice/interfaces/org.tileception.Greeter.xml"
-install -D -m 644 packaging/copyright "$root/usr/share/doc/$package/copyright"
 install -D -m 644 README.md "$root/usr/share/doc/$package/README.md"
 gzip -9n "$root/usr/share/doc/$package/README.md"
-printf '%s (%s) unstable; urgency=medium\n\n  * Built from %s.\n\n -- %s  %s\n' \
-    "$package" "$version" "$(git rev-parse --short HEAD 2>/dev/null || echo 'a source tree')" \
-    "$maintainer" "$(date -R -d "@$SOURCE_DATE_EPOCH")" \
-    | gzip -9n > "$root/usr/share/doc/$package/changelog.Debian.gz"
+
+# The smart home plugin: its program, and the manifest that makes Tileception
+# find it. The session's package does not need it.
+install -D -m 755 "$built_home" "$home/usr/bin/tileception-home"
+"${binutils_prefix}strip" --strip-unneeded "$home/usr/bin/tileception-home"
+install -D -m 644 crates/tileception-home/home.toml "$home/usr/share/tileception/plugins/home.toml"
+
+for name in "$package" "$home_package"; do
+    doc="$out/staging-$arch/$name/usr/share/doc/$name"
+    install -D -m 644 packaging/copyright "$doc/copyright"
+    printf '%s (%s) unstable; urgency=medium\n\n  * Built from %s.\n\n -- %s  %s\n' \
+        "$name" "$version" "$(git rev-parse --short HEAD 2>/dev/null || echo 'a source tree')" \
+        "$maintainer" "$(date -R -d "@$SOURCE_DATE_EPOCH")" \
+        | gzip -9n > "$doc/changelog.Debian.gz"
+done
 
 # Debug symbols: keep them, by build ID, for the -dbgsym package, then strip
 # the binary the way dh_strip does and point it at its debug file.
@@ -169,7 +184,7 @@ chmod 644 "$debug_file"
 mkdir -p "$dbg/usr/share/doc"
 ln -s "$package" "$dbg/usr/share/doc/$package-dbgsym"
 
-# Library dependencies from the binary. dpkg-shlibdeps insists on running next
+# Library dependencies from the binaries. dpkg-shlibdeps insists on running next
 # to a debian/control, so give it a scratch one.
 shlibs_dir=$(mktemp -d)
 trap 'rm -rf "$shlibs_dir"' EXIT
@@ -178,8 +193,10 @@ printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "$package" "$package" > 
 abs_bin=$(realpath "$bin")
 abs_helper=$(realpath "$root/usr/bin/tileception-clip-persist")
 abs_updates_helper=$(realpath "$root/usr/libexec/tileception-updates-helper")
-shlibs=$(cd "$shlibs_dir" && dpkg-shlibdeps -O "$abs_bin" "$abs_helper" "$abs_updates_helper" \
-    | sed -n 's/^shlibs:Depends=//p')
+abs_home=$(realpath "$home/usr/bin/tileception-home")
+shlibdeps() { (cd "$shlibs_dir" && dpkg-shlibdeps -O "$@") | sed -n 's/^shlibs:Depends=//p'; }
+shlibs=$(shlibdeps "$abs_bin" "$abs_helper" "$abs_updates_helper")
+home_shlibs=$(shlibdeps "$abs_home")
 
 # Companion programs, from deps/debian.txt: Xwayland is required, the rest of
 # the runtime group and the recommended group are recommended (apt installs
@@ -200,8 +217,8 @@ recommends="tileception-archive-keyring, $recommends"
 recommended=$(group recommended | sed 's/|/ | /g' | paste -sd, - | sed 's/,/, /g')
 recommends="$recommends${recommended:+, $recommended}"
 suggests=$(group optional | paste -sd, - | sed 's/,/, /g')
-# For the login screen, `tileception --greeter`.
-suggests="greetd, $suggests"
+# For the login screen, `tileception --greeter`, and the smart home plugin.
+suggests="greetd, $home_package, $suggests"
 
 installed_size() { du -sk --exclude=DEBIAN "$1" | cut -f1; }
 
@@ -283,8 +300,28 @@ Build-Ids: $build_id
 Description: debug symbols for $package
 EOF
 
+# It speaks the plugin protocol of the release it was built with, which later
+# releases keep supporting.
+cat > "$home/DEBIAN/control" <<EOF
+Package: $home_package
+Source: $package
+Version: $version
+Architecture: $arch
+Maintainer: $maintainer
+Installed-Size: $(installed_size "$home")
+Depends: $home_shlibs, $package (>= $version)
+Section: x11
+Priority: optional
+Homepage: https://github.com/robinvandernoord/tileception
+Description: smart home plugin for Tileception
+ Shows Tuya lights, plugs, sensors and air conditioners in Tileception's
+ notification panel, bar, launcher and lock screen, and switches them over
+ the local network. Set it up on the Smart home page in Tileception's
+ Settings.
+EOF
+
 # Checksums of everything but the conffiles, which dpkg tracks itself.
-for dir in "$root" "$dbg"; do
+for dir in "$root" "$dbg" "$home"; do
     (cd "$dir" && find . \( -path ./DEBIAN -o -path ./etc \) -prune -o -type f -print | sed 's|^\./||' | sort \
         | xargs -r md5sum > DEBIAN/md5sums)
 done
@@ -293,5 +330,8 @@ deb="$out/${package}_${version}_$arch.deb"
 dbg_deb="$out/${package}-dbgsym_${version}_$arch.deb"
 dpkg-deb --root-owner-group -Zxz --build "$root" "$deb"
 dpkg-deb --root-owner-group -Zxz --build "$dbg" "$dbg_deb"
+home_deb="$out/${home_package}_${version}_$arch.deb"
+dpkg-deb --root-owner-group -Zxz --build "$home" "$home_deb"
 echo "Built $deb"
 echo "Built $dbg_deb"
+echo "Built $home_deb"

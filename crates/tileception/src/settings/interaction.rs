@@ -97,13 +97,6 @@ impl Tileception {
         if self.settings.section.is_some() {
             return self.section_pointer_target(point);
         }
-        // The credentials form is part of the Smart home page: what it does
-        // not take goes to the page.
-        if self.settings.connect.is_some()
-            && let Some(target) = self.connect_pointer_target(point)
-        {
-            return Some(target);
-        }
         if self.settings.editor.is_some() {
             return self.editor_pointer_target(point);
         }
@@ -188,9 +181,6 @@ impl Tileception {
         if self.settings_plugin_caret(&frame, point, extend) {
             return;
         }
-        if self.settings_connect_caret(point, extend) {
-            return;
-        }
         if let Some(index) = self.settings.editing {
             let Some((rect, _)) = frame.hits.iter().find(|(_, hit)| *hit == Hit::Field(index)) else { return };
             let inset = if matches!(FIELDS[index].control, Control::Colour) { 34. } else { 10. };
@@ -228,8 +218,6 @@ impl Tileception {
             self.settings_network_selected_text()
         } else if self.settings_plugin_typing() {
             self.settings_plugin_selected_text()
-        } else if self.settings_connect_typing() {
-            self.settings_connect_selected_text()
         } else if self.settings.editing.is_some() {
             self.settings.input.selected_text()
         } else if self.settings.focus == Some(Hit::Search) {

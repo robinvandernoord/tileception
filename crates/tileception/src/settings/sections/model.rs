@@ -1049,7 +1049,7 @@ impl Screen {
                 for command in row.value.as_array().map_or_else(|| vec![&row.value], |array| array.iter().collect()) {
                     let command = command.as_str().ok_or("A shortcut action must be text.")?;
                     if command != "none" {
-                        crate::commands::parse(command)?;
+                        crate::config::bound_command(command)?;
                     }
                 }
             }

@@ -1,0 +1,9 @@
+# The smart home plugin: Tuya lights, plugs, sensors and air conditioners.
+# Settings of your own go in [plugins.home] in config.toml, such as another
+# device file: args = ["serve", "--devices", "/path/to/devices.json"]
+command = "/usr/bin/tileception-home"
+args = ["serve"]
+
+[bar]
+
+[lock]

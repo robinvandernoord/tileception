@@ -4250,7 +4250,6 @@ dependencies = [
  "tileception-auth",
  "tileception-core",
  "tileception-handoff",
- "tileception-home",
  "tileception-media",
  "tileception-notify",
  "tileception-updates",
