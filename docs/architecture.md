@@ -125,6 +125,13 @@ with the wire format in `tileception-handoff`).
   pixels that differ. Damage alone is not enough: programs redraw a whole window
   without changing it, for example when the pointer enters a part of it, and on
   Wi-Fi each resend made the pointer stutter.
+- For each update, the receiver copies changed tiles and video regions into the
+  render buffer, then uploads and redraws the damaged regions (`Unshown` in
+  `windows.rs`). It allocates a buffer on first use or when the dimensions
+  differ. The receiver groups damage into up to four rectangles and uploads
+  each separately before drawing. Grouping all damage into a single upload
+  would make two changes in opposite corners span the whole window. Smithay
+  redraws the full buffer if it falls more than four commits behind.
 - Up to six pictures, or about 64 KiB, may wait for an answer at once
   (`InFlight` in `stream.rs`). With one at a time, nothing follows a lost packet
   to reveal it, so the picture stands still until a timeout.
