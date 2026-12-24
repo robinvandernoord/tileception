@@ -558,10 +558,10 @@ impl<O: Outlet> Worker<O> {
         sent
     }
 
-    /// What to take for changed in a picture, when looking for video. Programs
-    /// redraw a whole window for a blinking cursor: that must not pass for a
-    /// video that plays on. A real one changes nearly all it redraws, and then
-    /// its own rectangles say best where it is.
+    /// Computes changed regions for video detection. Programs often redraw an
+    /// entire window for a blinking cursor, which must not trigger video. Real
+    /// video changes most redrawn pixels, so the reported damage rectangles
+    /// best locate it.
     fn changed(&self, job: &Job) -> Vec<Area> {
         let Header { width, height, .. } = job.header;
         // What was sent as video is not known exactly; the picture is.

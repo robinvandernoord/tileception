@@ -1,8 +1,8 @@
 # tileception-handoff-web
 
-The browser client for handoff: the page served at `web.tileception.space`.
-A phone, tablet or another computer opens it, pairs once with a code the
-machine shows, and can then show the machine's windows or its whole screen.
+The browser client for handoff, served at `web.tileception.space`. Open it on
+a phone, tablet or another computer, pair once with the six-digit code
+displayed on your machine, and view the machine's windows or its whole screen.
 See [Architecture](../../docs/architecture.md#browsers-as-handoff-clients) for
 how browser handoff works.
 
@@ -19,10 +19,10 @@ how browser handoff works.
   `make test`).
 - `public/index.html`, `style.css`, `ui.js`: the page itself (home screen,
   pairing, settings panel). `desk.css` styles the shared windows.
-- `public/manifest.webmanifest`, `sw.js`, `icons/`: the page as an
-  installable app. The service worker fetches every file fresh and keeps
-  the last copy, so an installed page opens when the site cannot be
-  reached; the machines are on the local network and need no internet.
+- `public/manifest.webmanifest`, `sw.js`, `icons/`: installable web app files.
+  The service worker fetches fresh copies when online and caches the last
+  version, so an installed app still opens offline to reach machines on the
+  local network.
 
 The page is static files. It needs a secure context, so it is served over
 HTTPS (or from `localhost` while developing).

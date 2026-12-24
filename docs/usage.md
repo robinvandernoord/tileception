@@ -751,17 +751,17 @@ makes the next tap a right click. The keyboard button opens the on-screen
 keyboard, and the screen gets smaller so that nothing is hidden behind it.
 
 The mouse never stays on a page that stopped showing your desktop. When the page
-freezes, goes to the background or loses its connection, the pointer returns to
-your own screen the next time you move the mouse. **Ctrl+Super+Escape** brings it back at
-any time. A page that stays away for 15 seconds loses its screen: its windows
-move to your machine, and return when the page connects again. Locking your
-machine darkens the page.
+freezes, goes to the background or loses its connection, moving the mouse
+returns the pointer to your own screen. Press **Ctrl+Super+Escape** to bring it
+back at any time. If a page stays disconnected for 15 seconds, it loses its
+screen. Its windows move back to your machine and return when the page
+reconnects. Locking your machine darkens the page.
 
-The page has two clipboard switches, in **Settings > Clipboard**. **Send copied
-items to the machine**, on by default, gives your machine this device's copied
-text when you paste in the page. **Receive copied items from the machine**, off
-by default, puts text you copy on your machine on this device's clipboard.
-**Send clipboard** in the panel works with either setting.
+The page has two clipboard switches in **Settings > Clipboard**. **Send copied
+items to the machine** (on by default) sends this device's clipboard text to
+your machine when you paste in the page. **Receive copied items from the
+machine** (off by default) copies text from your machine onto this device's
+clipboard. **Send clipboard** in the panel works with either setting.
 
 The page's files come from web.tileception.space, but the connection goes
 straight to your machine over your network: windows, typing and the

@@ -86,15 +86,12 @@ impl Features {
     /// Shows another machine's whole screen, and lets its own be shown:
     /// takes `Mirror`, `ScreenGesture` and the `MIRROR` window.
     pub const MIRROR: Features = Features(2);
-    /// A browser that says this is one more screen of the machine while it
-    /// extends it: the machine makes an output of the page's size and shows
-    /// it as the `MIRROR` window. A machine that says this makes one, and
-    /// takes `WindowTouch`.
+    /// Browser extends the desktop as a virtual output sized to the page and
+    /// streamed as the `MIRROR` window. A machine advertising this feature
+    /// creates that output and accepts `WindowTouch`.
     pub const SCREEN: Features = Features(4);
-    /// A machine that says this to a browser answers each of its pings at
-    /// once with one of its own, so the page knows the machine still hears
-    /// it: what the page sends can stop arriving while what the machine
-    /// sends still does.
+    /// Machine replies immediately to each browser ping so the page can
+    /// detect one-way packet loss when incoming traffic still arrives.
     pub const ANSWERS: Features = Features(8);
 
     pub fn has(self, feature: Features) -> bool {

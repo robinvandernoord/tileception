@@ -116,7 +116,7 @@ pub(crate) fn across(offset: f64, from: f64, theirs: Option<f64>, stretch: bool)
         return Some(fraction);
     }
     let there = offset - (from - theirs) / 2.0;
-    (0.0..=theirs).contains(&there).then(|| there / theirs)
+    (0.0..=theirs).contains(&there).then_some(there / theirs)
 }
 
 impl Tileception {

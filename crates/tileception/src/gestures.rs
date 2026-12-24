@@ -372,7 +372,7 @@ fn resize_way(commands: &[Command]) -> Option<(f64, f64)> {
         way = (way.0 + across, way.1 + down);
     }
     let length = way.0.hypot(way.1);
-    (length > 0.0).then(|| (way.0 / length, way.1 / length))
+    (length > 0.0).then_some((way.0 / length, way.1 / length))
 }
 
 /// How far a pinch goes, as a scale, before it counts.

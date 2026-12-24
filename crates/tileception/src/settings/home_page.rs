@@ -338,7 +338,7 @@ impl Tileception {
             let subtitle = if !self.settings_home_connected() {
                 let them = if count == 1 { "it" } else { "them" };
                 format!(
-                    "{count} {noun} imported. Switch on Smart home in the panel above and apply to connect to {them}."
+                    "{count} {noun} imported. Enable Smart home above and click Apply changes to connect to {them}."
                 )
             } else {
                 let homes = if homes > 1 { format!(" in {homes} homes") } else { String::new() };

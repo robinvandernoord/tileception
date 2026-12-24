@@ -50,9 +50,9 @@ const CONNECTIONS_MAX: usize = 64;
 /// The most connections accepted before the rest of the loop gets its turn.
 const ACCEPTS_MAX: usize = 16;
 
-/// Ends a command whose sender wants to know the length of the reply, and
-/// starts the line with that length before the reply. Without it a reply that
-/// was cut off looks complete, because both end with the connection closing.
+/// Trailing command marker requesting a length-prefixed reply, and prefix for
+/// that length header line. Without it, a truncated reply looks complete
+/// because both end when the connection closes.
 ///
 /// It counts as whitespace, so a compositor that does not know it, still
 /// running after an update, ignores it and sends the reply alone.
@@ -378,8 +378,8 @@ enum Input {
 fn read_command(stream: &UnixStream, input: &mut Vec<u8>) -> std::io::Result<Input> {
     let mut buffer = [0; 4096];
     loop {
-        // A command that asks for the length of its reply may be as long as
-        // one that does not, so its marker does not take the newline's place.
+        // Allow a length-prefixed command the same payload limit as a plain
+        // command so the trailing marker does not count against it.
         let marked = input.get(COMMAND_MAX - 1) == Some(&(COUNTED as u8));
         let max = COMMAND_MAX + usize::from(marked);
         if input.len() >= max {

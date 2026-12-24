@@ -243,13 +243,12 @@ send separate events at your own pace, as handoff pages do. For example, run
 
 ### Computer use
 
-`tileception computer-mcp` gives any agent computer use over MCP on stdio:
-`observe` (a screenshot, the windows with their titles and places, and the
-buttons, fields and links on screen by id), `act` (a list of actions run in
-order, answered with a screenshot), `zoom` (part of the screen at full
-resolution) and `stop` (ending computer use, as `tileception msg computer
-stop` does). Point it at an instance with
-`TILECEPTION_SOCKET`, for example in an agent's MCP configuration:
+`tileception computer-mcp` exposes computer use over MCP on stdio. Its four
+tools are `observe` (screenshot, window bounds and on-screen controls by ID),
+`act` (runs actions and returns a screenshot), `zoom` (full-resolution crop)
+and `stop` (ends computer use, like `tileception msg computer stop`). Set
+`TILECEPTION_SOCKET` to target a specific instance, for example in an agent's
+MCP configuration:
 
 ```json
 {
@@ -259,15 +258,14 @@ stop` does). Point it at an instance with
 }
 ```
 
-Actions go to the agent's own seat, or the person's for Tileception's own
-panels, key bindings and programs that bind one seat only
-([Configuration](configuration.md#computer-use)); `shared` in the reply
-counts those. In a headless or nested instance nobody is asked first. Start
-the instance with `TILECEPTION_COMPUTER_ASK=1` to try a real session's
-behaviour, with the notification asking first. The server asks
-the compositor through
-`tileception msg computer observe [JSON]` and `computer act JSON`, which can be
-tried directly:
+Actions go to the agent's own seat, or to the user's seat for Tileception
+panels, key bindings and single-seat programs
+([Configuration](configuration.md#computer-use)). The `shared` field in the
+reply counts user-seat actions. Headless and nested instances skip the
+permission prompt; set `TILECEPTION_COMPUTER_ASK=1` to test the desktop prompt
+flow. The MCP server calls the compositor through
+`tileception msg computer observe [JSON]` and `computer act JSON`, which you
+can run directly:
 
 ```sh
 tileception msg computer observe '{"image": false}'
@@ -276,14 +274,14 @@ tileception msg computer act '{"actions": [{"click": {"x": 300, "y": 400}},
 tileception msg computer stop
 ```
 
-`computer check` only answers whether an agent may act now, asking the person
-first when needed. `computer-mcp` calls it before each `press` and `fill`,
-which go to the program through accessibility and not through the compositor:
-so **Stop agent** and the lock screen hold for those too.
+`computer check` returns whether an agent currently has permission to act,
+prompting the user first if needed. `computer-mcp` calls it before each
+`press` and `fill` (which go through accessibility rather than the compositor)
+so **Stop agent** and the lock screen block those too.
 
-The elements come from the accessibility bus (AT-SPI), which the server
-switches on as a screen reader does (`org.a11y.Status` `IsEnabled`): GTK, Qt
-and Chromium-based programs list their controls then. Their places are
+The elements come from the accessibility bus (AT-SPI). The server enables it
+(`org.a11y.Status` `IsEnabled`), as a screen reader does, so GTK, Qt and
+Chromium-based programs expose their controls. Their places are
 relative to their own window, so the server matches each window's frame by
 process id and title and places it where the compositor draws the window.
 With `computer-mcp`, you can pass an `element` instead of `x` and `y` to
@@ -316,16 +314,16 @@ handle its Super+pointer bindings. A button and its modifiers stay held
 from `mouse_down` to the matching `mouse_up`. Tileception releases anything
 still held when the sequence finishes, stops early or times out.
 
-`msg computer` uses screen coordinates. `computer-mcp` converts them from the
-last full screenshot's pixels. After each action the compositor waits until
-no window has drawn more than 32x32 pixels for 150 ms, at most 3 seconds;
-`waited_ms` in the reply says how long each took and `unsettled` how many hit
-the limit. A program that redraws itself for a while after an action holds
-it up: GTK 4 windows redraw for about 600 ms after focus moves between them.
-A window that opens or closes stops the list early, unless the next action is
-a `wait_for` (so you can open a program, wait for its window and type into it
-in one call). A refused or failed action also stops the list early; `stopped`
-says why and `ran` how many actions were done.
+`msg computer` uses screen coordinates, which `computer-mcp` converts from the
+last full screenshot's pixels. After each action, the compositor waits until
+no window draws more than 32x32 pixels for 150 ms (up to 3 seconds). The reply
+reports each wait in `waited_ms` and counts timeouts in `unsettled`. Programs
+that keep redrawing delay this settle step; GTK 4 windows redraw for about
+600 ms after focus changes. Opening or closing a window stops the action list
+early unless the next action is `wait_for` (letting you launch a program, wait
+for its window and type into it in one call). A rejected or failed action also
+stops the list early; `stopped` gives the reason and `ran` counts completed
+actions.
 
 ### Screen sharing
 
@@ -481,11 +479,10 @@ session buses that keep the instances away from your own desktop.
 
 A part of a window that plays video is sent as H.264 when both instances
 loaded `libopenh264` (see [Architecture](architecture.md#handoff)).
-`TILECEPTION_OPENH264=<path>` makes an instance load that file instead of the
-system's library: a path that does not exist leaves it without video, which is
-how to try the fallback to tiles and a mix of machines with and without the
-library, and a library unpacked from another release's package tries that
-version (`dpkg -x libopenh264-8_*.deb dir`). The codec's tests load the same
+Set `TILECEPTION_OPENH264=<path>` to load a specific library instead of the
+system one. A nonexistent path disables video so you can test tile fallback
+and mixed setups. Unpacking a library from another release's package
+(`dpkg -x libopenh264-8_*.deb dir`) lets you test that version. The codec's tests load the same
 way, so they can be run against each version too. If the codec tests cannot
 load OpenH264, they fail with `TILECEPTION_REQUIRE_OPENH264=1`. Otherwise,
 they print `skipped` and give the reason.

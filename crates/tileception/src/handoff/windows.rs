@@ -251,9 +251,9 @@ struct Claimed {
     overlay: X11Surface,
     /// The window whose picture it is drawn into.
     owner: WindowId,
-    /// Whether it moves when `owner` does. Not when it names a parent that
-    /// could not be found: `owner` is then only the likeliest of its
-    /// program's windows, good enough to draw it with and not to move it.
+    /// Whether this overlay moves with `owner`. False when its declared
+    /// parent was not found, since `owner` is only a best-guess fallback for
+    /// rendering.
     follows: bool,
 }
 
@@ -267,13 +267,12 @@ struct Shown {
     height: Option<usize>,
 }
 
-/// Which of a program's windows shown on a machine a new X11 menu or tooltip
-/// belongs to, and whether it moves with it. The parent it names
-/// (`WM_TRANSIENT_FOR`) decides: one of the windows, or a menu already
-/// claimed, as a submenu's is. Only a menu that names none goes to the
-/// program's highest window, which is where menus open. One that names a
-/// parent not found is drawn with that window too, and left where it is when
-/// the window moves: it may belong to another.
+/// Determines which shared X11 window owns a new menu or tooltip, and whether
+/// it follows that window's movement. Matches `WM_TRANSIENT_FOR` against shown
+/// windows or already-claimed menus (for submenus). If `WM_TRANSIENT_FOR` is
+/// unset, attaches to the program's topmost window with `follows = true`. If
+/// the named parent is missing, renders with the topmost window with
+/// `follows = false`.
 fn overlay_owner(named: Option<u32>, shown: &[Shown], claimed: &[(u32, WindowId, bool)]) -> Option<(WindowId, bool)> {
     let highest = shown.iter().max_by_key(|shown| (shown.height, shown.window.0)).map(|shown| shown.window)?;
     let Some(parent) = named else { return Some((highest, true)) };
@@ -1058,7 +1057,7 @@ impl Tileception {
         match receiver.part(part, &mut remote.canvas) {
             video::Received::Painted => remote.video_frames += 1,
             video::Received::Lost => {
-                tracing::debug!("handoff: a video frame of window {local:?} was lost; asking for a key frame");
+                tracing::debug!("handoff: lost a video frame for window {local:?}; requesting a key frame");
                 self.handoff.send(peer, Message::WindowVideoLost { window: part.window });
             }
             video::Received::Waiting | video::Received::Ignored => {}
@@ -1412,7 +1411,7 @@ impl Tileception {
         }
         let (scale_x, scale_y) = drawn.scale;
         (scale_x > 0.0 && scale_y > 0.0)
-            .then(|| ((pos.x - drawn.content.x) / scale_x, (pos.y - drawn.content.y) / scale_y))
+            .then_some(((pos.x - drawn.content.x) / scale_x, (pos.y - drawn.content.y) / scale_y))
     }
 
     /// Pointer motion here over another machine's window goes to its owner.

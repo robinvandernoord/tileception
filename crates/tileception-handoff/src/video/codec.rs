@@ -66,7 +66,7 @@ impl std::fmt::Display for LoadError {
             LoadError::Missing(error) => write!(formatter, "libopenh264 is not installed ({error})"),
             LoadError::Incomplete(error) => write!(formatter, "the library is not OpenH264 ({error})"),
             LoadError::Unknown { major, minor, revision } => {
-                write!(formatter, "OpenH264 {major}.{minor}.{revision} is not a version Tileception knows")
+                write!(formatter, "OpenH264 {major}.{minor}.{revision} is not supported by Tileception")
             }
         }
     }
@@ -788,7 +788,7 @@ mod tests {
             // argument must be what the library expects every time.
             let forced = step % 20 == 10;
             if forced {
-                assert!(encoder.force_key(), "OpenH264 refused to force a key frame");
+                assert!(encoder.force_key(), "OpenH264 failed to force a key frame");
             }
             let encoded = encoder.encode(&luma, &blue, &red, step as u64 * 33).expect("encodes");
             let Some(encoded) = encoded else {

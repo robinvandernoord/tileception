@@ -236,10 +236,10 @@ impl Atspi {
             self.call(&element.bus, element.path.as_str(), "org.a11y.atspi.EditableText", "SetTextContents", &(text,));
         match done {
             Some(true) => Ok(()),
-            Some(false) => Err(format!("{} {:?} refused the text", element.role, element.name)),
+            Some(false) => Err(format!("{} {:?} rejected the text", element.role, element.name)),
             // Chromium-based programs offer no editable text this way.
             None => Err(format!(
-                "{} {:?} cannot be filled in through accessibility (Chromium-based programs do not offer it)",
+                "{} {:?} cannot be filled through accessibility (Chromium-based programs do not support EditableText)",
                 element.role, element.name
             )),
         }
