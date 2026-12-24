@@ -66,8 +66,9 @@ uses cargo-plane 0.2's unattended setup to reuse the configured `codespace`
 remote or create one when needed. New machines request at least 16 GB of RAM
 (normally 4 CPUs) and a 30-minute idle timeout. Setup installs the basic remote
 Rust build tools. The target then runs `apt-get update` on that machine and
-installs only this project's build and test dependencies. Tests need OpenH264
-for handoff video and `dbus-daemon` for a private session bus.
+installs only this project's build and test dependencies: the `build`, `test`
+and `recommended` groups of `deps/debian.txt`. A package that only the tests
+need goes in `test`, which `make deps`, CI and the builders all install.
 It always selects the named `codespace` remote, even if another builder is
 currently selected. Repeating the target refreshes dependencies on the same
 machine. Creation options do not resize an existing Codespace.
@@ -128,7 +129,8 @@ testing that crate alone. The plain Cargo invocation inside `exec` runs on the
 selected builder.
 
 `make test` also runs the browser client's tests in
-`crates/tileception-handoff-web/tests` locally with Node.js (`node --test`).
+`crates/tileception-handoff-web/tests` on the builder with Node.js
+(`node --test`). They must pass on Node 18, which Ubuntu 24.04 ships.
 
 `cargo plane build` copies binaries back to `target/`; `cargo plane run` builds
 on the builder and runs locally. For locally runnable artifacts, match the
