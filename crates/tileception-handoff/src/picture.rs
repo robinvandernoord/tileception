@@ -156,23 +156,26 @@ impl Shown {
 
 /// The parts of `areas` where two pictures of the same size differ; all of
 /// them for pictures of another size.
-pub fn changes(before: &[u8], after: &[u8], width: u32, height: u32, areas: &[Area]) -> Vec<Area> {
+fn changes(before: &[u8], after: &[u8], width: u32, height: u32, areas: &[Area]) -> Vec<Area> {
     let size = width as usize * height as usize * 4;
     if before.len() != size || after.len() != size {
         return areas.to_vec();
     }
     let tiles = areas.iter().flat_map(|area| cut(*area, width, height));
-    tiles.filter_map(|tile| change(before, after, width, tile)).collect()
+    let whole = Area { left: 0, top: 0, width, height };
+    tiles.filter_map(|tile| change(before, width, after, whole, tile)).collect()
 }
 
-/// The smallest part of `tile` around everything that differs.
-fn change(before: &[u8], after: &[u8], width: u32, tile: Area) -> Option<Area> {
+/// The smallest part of `tile` around everything that differs between a
+/// picture `width` wide and `after`, the pixels of `place` in the next one.
+fn change(before: &[u8], width: u32, after: &[u8], place: Area, tile: Area) -> Option<Area> {
     let stride = width as usize * 4;
     let row = tile.width as usize * 4;
     let (mut top, mut bottom, mut left, mut right) = (None, 0, row, 0);
     for line in tile.top..tile.top + tile.height {
         let start = line as usize * stride + tile.left as usize * 4;
-        let (new, old) = (&after[start..start + row], &before[start..start + row]);
+        let within = ((line - place.top) as usize * place.width as usize + (tile.left - place.left) as usize) * 4;
+        let (new, old) = (&after[within..within + row], &before[start..start + row]);
         if new == old {
             continue;
         }
@@ -298,7 +301,31 @@ pub fn pack_thumbnail(width: u32, height: u32, pixels: &[u8]) -> Option<Thumbnai
 /// open window would otherwise hold on to.
 const KEPT: usize = 32 * (TILE_WIDTH * TILE_HEIGHT * 4) as usize;
 
-/// A picture put back together from its messages.
+/// Part of a picture: the pixels that `area` has from now on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Patch {
+    pub area: Area,
+    /// RGBA rows of the area alone, top to bottom.
+    pub pixels: Vec<u8>,
+}
+
+impl Patch {
+    /// Whether `area` lies within this one.
+    fn covers(&self, area: Area) -> bool {
+        area.left >= self.area.left
+            && area.top >= self.area.top
+            && area.left.saturating_add(area.width) <= self.area.left.saturating_add(self.area.width)
+            && area.top.saturating_add(area.height) <= self.area.top.saturating_add(self.area.height)
+    }
+
+    /// Whether it lies within a picture of this size and has all its pixels.
+    fn fits(&self, width: u32, height: u32) -> bool {
+        let whole = Patch { area: Area { left: 0, top: 0, width, height }, pixels: Vec::new() };
+        whole.covers(self.area) && self.pixels.len() == self.area.width as usize * self.area.height as usize * 4
+    }
+}
+
+/// A picture put back together from its messages, or from what was read of it.
 #[derive(Debug, Default)]
 pub struct Canvas {
     pub width: u32,
@@ -323,6 +350,41 @@ impl Canvas {
             self.pixels = vec![0; width as usize * height as usize * 4];
         }
         true
+    }
+
+    /// Puts a part of the picture in its place. False, changing nothing, when
+    /// it does not lie within the picture.
+    pub fn patch(&mut self, patch: &Patch) -> bool {
+        if !patch.fits(self.width, self.height) {
+            return false;
+        }
+        let (stride, row) = (self.width as usize * 4, patch.area.width as usize * 4);
+        if row == 0 {
+            return true;
+        }
+        for (line, source) in patch.pixels.chunks_exact(row).enumerate() {
+            let start = (patch.area.top as usize + line) * stride + patch.area.left as usize * 4;
+            self.pixels[start..start + row].copy_from_slice(source);
+        }
+        true
+    }
+
+    /// The parts of `areas` that `patches` would change. An area that no
+    /// patch covers counts as changed.
+    pub fn changes(&self, patches: &[Patch], areas: &[Area]) -> Vec<Area> {
+        let mut changed = Vec::new();
+        for area in areas {
+            let patch = patches.iter().find(|patch| patch.covers(*area) && patch.fits(self.width, self.height));
+            match patch {
+                Some(patch) => changed.extend(
+                    cut(*area, self.width, self.height)
+                        .into_iter()
+                        .filter_map(|tile| change(&self.pixels, self.width, &patch.pixels, patch.area, tile)),
+                ),
+                None => changed.push(*area),
+            }
+        }
+        changed
     }
 
     /// Paints one message's tiles, starting afresh when the size changed.

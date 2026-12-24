@@ -125,6 +125,12 @@ with the wire format in `tileception-handoff`).
   pixels that differ. Damage alone is not enough: programs redraw a whole window
   without changing it, for example when the pointer enters a part of it, and on
   Wi-Fi each resend made the pointer stutter.
+- The sender reads only the damaged parts of a window back from the GPU, close
+  ones together (`capture::regions_to_read`), and its thread patches them into a
+  frame it keeps for as long as the stream lasts. A whole window is read back
+  only for the first picture, a new size, or after a picture was dropped. The
+  compositor still waits for the GPU before reading: reading a frame later would
+  not block, but shows everything a frame later too.
 - For each update, the receiver copies changed tiles and video regions into the
   render buffer, then uploads and redraws the damaged regions (`Unshown` in
   `windows.rs`). It allocates a buffer on first use or when the dimensions
@@ -179,9 +185,8 @@ with the wire format in `tileception-handoff`).
   once it is opaque and steady.
 - Nothing captured before a pause or lock is sent after it, video included:
   the thread checks the stream's round before every video part, as before
-  every message of tiles. It keeps the last capture only while video plays
-  (to send the area exactly once it stands still), and drops it when video
-  ends.
+  every message of tiles. The first picture after a pause is read back whole,
+  so the frame kept from before it is never sent.
 - The encoder's bitrate target stays fixed for a given area at 4 bits per
   second per pixel, between 1 and 16 Mbit/s (8.3 Mbit/s for 1920x1080).
   The encoder uses no B-frames and buffers no frames. Several pictures can

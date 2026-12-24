@@ -659,13 +659,73 @@ pub fn read_region(
     texture: &GlesTexture,
     region: Rectangle<i32, Buffer>,
 ) -> Result<Vec<u8>, String> {
+    let mut rows = Vec::new();
+    read_region_into(renderer, texture, region, &mut rows)?;
+    Ok(rows)
+}
+
+/// [`read_region`] into `rows`, replacing what it held. Its memory is used
+/// again, unless it is far more than the region needs.
+pub fn read_region_into(
+    renderer: &mut GlesRenderer,
+    texture: &GlesTexture,
+    region: Rectangle<i32, Buffer>,
+    rows: &mut Vec<u8>,
+) -> Result<(), String> {
+    make_room(rows, region.size.w as usize * 4 * region.size.h as usize);
     let mapping = renderer.copy_texture(texture, region, Fourcc::Abgr8888).map_err(|err| err.to_string())?;
     // Smithay draws into a texture with its top row first, so the rows come
     // back top-down as they are. (Its mapping reports every texture as
     // flipped, which describes GL's convention rather than these rows.)
     let data = renderer.map_texture(&mapping).map_err(|err| err.to_string())?;
     let length = region.size.w as usize * 4 * region.size.h as usize;
-    data.get(..length).map(<[u8]>::to_vec).ok_or_else(|| "short read".into())
+    rows.extend_from_slice(data.get(..length).ok_or("short read")?);
+    Ok(())
+}
+
+/// Empties `rows` for `length` bytes. Memory from when the whole of a large
+/// picture changed (32 MiB at 4K) is not kept for a blinking caret.
+fn make_room(rows: &mut Vec<u8>, length: usize) {
+    const SMALL: usize = 1 << 20;
+    rows.clear();
+    if rows.capacity() > length.saturating_mul(4).max(SMALL) {
+        *rows = Vec::new();
+    }
+}
+
+/// Reading a region has a cost of its own, about that of this many pixels:
+/// two are read as one when their box adds no more than this.
+const READ_COST: i64 = 32 * 1024;
+/// The most regions read back for one picture.
+const MOST_READS: usize = 8;
+/// With more damage than this, it is not worth looking for what lies close.
+const MOST_DAMAGE: usize = 64;
+
+/// The few regions to read back that cover all of `damage`. Each damaged
+/// rectangle lies within one of them.
+pub fn regions_to_read(damage: &[Rectangle<i32, Buffer>]) -> Vec<Rectangle<i32, Buffer>> {
+    let pixels = |rect: &Rectangle<i32, Buffer>| i64::from(rect.size.w) * i64::from(rect.size.h);
+    let mut regions: Vec<_> = damage.iter().copied().filter(|rect| !rect.is_empty()).collect();
+    if regions.len() > MOST_DAMAGE {
+        return bounding(&regions).into_iter().collect();
+    }
+    loop {
+        let pairs = (0..regions.len()).flat_map(|one| (0..one).map(move |other| (one, other)));
+        let closest = pairs
+            .map(|(one, other)| {
+                let (first, second) = (&regions[one], &regions[other]);
+                (pixels(&first.merge(*second)) - pixels(first) - pixels(second), one, other)
+            })
+            .min();
+        match closest {
+            Some((extra, one, other)) if extra <= READ_COST || regions.len() > MOST_READS => {
+                // `one` comes after `other`, which keeps its place.
+                let merged = regions.swap_remove(one).merge(regions[other]);
+                regions[other] = merged;
+            }
+            _ => return regions,
+        }
+    }
 }
 
 /// A picture drawn again and again into the same buffer: each frame draws
@@ -1039,6 +1099,41 @@ impl Tileception {
 #[cfg(test)]
 mod damage_tests {
     use super::*;
+
+    #[test]
+    fn memory_is_used_again_unless_far_too_large() {
+        let mut rows = vec![1; 32 << 20];
+        make_room(&mut rows, 16 << 20);
+        assert!(rows.is_empty() && rows.capacity() >= 32 << 20);
+        make_room(&mut rows, 100);
+        assert_eq!(rows.capacity(), 0);
+        rows = vec![1; 1000];
+        make_room(&mut rows, 100);
+        assert!(rows.is_empty() && rows.capacity() >= 1000);
+    }
+
+    #[test]
+    fn close_damage_is_read_together() {
+        // A caret and the letter beside it, and a clock far away.
+        let damage = [rect(100, 100, 2, 20), rect(110, 100, 10, 20), rect(3700, 2000, 120, 30)];
+        let mut regions = regions_to_read(&damage);
+        regions.sort_by_key(|region| region.loc.x);
+        assert_eq!(regions, [rect(100, 100, 20, 20), rect(3700, 2000, 120, 30)]);
+        assert!(regions_to_read(&[]).is_empty());
+        assert!(regions_to_read(&[rect(5, 5, 0, 10)]).is_empty());
+    }
+
+    #[test]
+    fn scattered_damage_is_read_in_a_few_regions_that_cover_it() {
+        for count in [MOST_READS as i32 + 5, MOST_DAMAGE as i32 + 5] {
+            let damage: Vec<_> = (0..count).map(|index| rect(index * 977 % 3800, index * 631 % 2100, 30, 20)).collect();
+            let regions = regions_to_read(&damage);
+            assert!(regions.len() <= MOST_READS, "{}", regions.len());
+            for damaged in &damage {
+                assert!(regions.iter().any(|region| region.contains_rect(*damaged)), "{damaged:?}");
+            }
+        }
+    }
 
     fn rect(left: i32, top: i32, width: i32, height: i32) -> Rectangle<i32, Buffer> {
         Rectangle::new((left, top).into(), (width, height).into())
