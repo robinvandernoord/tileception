@@ -23,7 +23,10 @@ mod screens;
 mod stream;
 mod windows;
 
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 use serde::{Deserialize, Serialize};
 use smithay::reexports::calloop::{RegistrationToken, channel};
@@ -300,6 +303,51 @@ impl Handoff {
             .map(|(peer, _)| *peer)
             .ok_or_else(|| format!("no connected machine called {name:?}"))
     }
+
+    /// A peer that may see something of this machine, by name (any case) or
+    /// hex id: also a browser that lost its connection and still has its
+    /// screen here.
+    fn find_viewer(&self, name: &str) -> Result<PeerId, String> {
+        self.find(Some(name)).or_else(|error| {
+            let mut lost = self.screens.peers().into_iter();
+            lost.find(|peer| {
+                format!("{peer:016x}") == name
+                    || self.screens.name_of(*peer).is_some_and(|known| known.eq_ignore_ascii_case(name))
+            })
+            .ok_or(error)
+        })
+    }
+
+    /// Whether `peer` is a browser that extends this machine's desktop: as a
+    /// screen of it, also while its lost connection may still come back, or
+    /// showing windows one by one, as older pages do.
+    pub(crate) fn extends(&self, peer: PeerId) -> bool {
+        match self.peers.get(&peer) {
+            Some(Peer { link: Link::Mirror, .. }) => false,
+            Some(Peer { link: Link::Linked { .. }, browser: true, .. }) => true,
+            _ => self.screens.has(peer),
+        }
+    }
+
+    /// The edge an extending browser is at.
+    pub(crate) fn extending_edge(&self, peer: PeerId) -> Option<&Edge> {
+        match self.peers.get(&peer).map(|entry| &entry.link) {
+            Some(Link::Linked { edge, .. }) => Some(edge),
+            _ => self.screens.edge_at(peer),
+        }
+    }
+
+    /// The browsers that extend this machine's desktop, with their names.
+    pub(crate) fn extending(&self) -> Vec<(PeerId, String)> {
+        let peers: BTreeSet<PeerId> = self.peers.keys().copied().chain(self.screens.peers()).collect();
+        let extending = peers.into_iter().filter(|peer| self.extends(*peer));
+        extending
+            .map(|peer| {
+                let name = self.peers.get(&peer).map(|entry| entry.name.clone());
+                (peer, name.or_else(|| self.screens.name_of(peer)).unwrap_or_default())
+            })
+            .collect()
+    }
 }
 
 /// `handoff ...` commands, for bindings and `tileception msg`.
@@ -534,6 +582,7 @@ impl Tileception {
         }
         let peers: Vec<PeerId> = self.handoff.peers.keys().copied().collect();
         for peer in peers {
+            self.withdraw_stop_extending(peer);
             self.stop_watch(peer, false);
             self.forget_input(peer);
             self.clipboard_peer_gone(peer);
@@ -648,6 +697,7 @@ impl Tileception {
                 self.browser_screen_lost(peer);
                 if !self.handoff.screens.has(peer) {
                     self.handoff.screens.forget_size(peer);
+                    self.withdraw_stop_extending(peer);
                 }
                 self.handoff.edges.forget(peer);
                 self.keymap_peer_gone(peer);
@@ -1004,8 +1054,9 @@ impl Tileception {
         self.unlink(peer);
         self.windows_peer_gone(peer);
         // Showing screens is apart from the edges, except for a browser,
-        // whose only link is mirroring.
-        if self.handoff.peers.get(&peer).is_some_and(|entry| entry.browser) {
+        // whose only link is mirroring. One that lost its connection may be
+        // known by its screen alone.
+        if self.handoff.screens.has(peer) || self.handoff.peers.get(&peer).is_some_and(|entry| entry.browser) {
             self.stop_watch(peer, true);
             self.drop_browser_screen(peer);
         }
@@ -1121,7 +1172,7 @@ impl Tileception {
                 self.unmirror_peer(peer)?;
             }
             HandoffCommand::Unwatch(name) => {
-                let peer = name.map(|name| self.handoff.find(Some(&name))).transpose()?;
+                let peer = name.map(|name| self.handoff.find_viewer(&name)).transpose()?;
                 self.unwatch(peer)?;
             }
             HandoffCommand::Mode { browser, mirror } => {
@@ -1263,6 +1314,27 @@ mod tests {
         assert!(!handoff.shows(2, 7) && !handoff.shows(2, MIRROR));
         handoff.windows.screens_asked.extend([1, 2, 3]);
         assert!(handoff.shows(1, MIRROR) && !handoff.shows(2, MIRROR) && !handoff.shows(3, MIRROR));
+    }
+
+    #[test]
+    fn only_a_linked_browser_extends_this_desktop() {
+        let mut handoff = Handoff::default();
+        let edge = Edge { output: "eDP-1".into(), side: Side::Left };
+        let linked = |paused| Link::Linked { edge: edge.clone(), paused };
+        let links = [
+            (1, linked(None), true),
+            (2, linked(Some(Pause::Ours)), true),
+            (3, Link::Mirror, true),
+            (4, Link::Dismissed, true),
+            (5, Link::Asking { ours: Some(edge.clone()), theirs: false }, true),
+            // Another machine at an edge is no browser.
+            (6, linked(None), false),
+        ];
+        for (peer, link, browser) in links {
+            let name = format!("browser {peer}");
+            handoff.peers.insert(peer, Peer { name, link, features: Features::MIRROR, browser });
+        }
+        assert_eq!(handoff.extending(), [(1, "browser 1".into()), (2, "browser 2".into())]);
     }
 
     #[test]

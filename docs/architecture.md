@@ -308,6 +308,11 @@ is the compositor's own, and the page only shows a picture and passes input on.
 - A browser that loses its connection keeps its output for 15 seconds, so a
   short drop moves no windows. After that the output goes as an unplugged monitor
   does, and its windows return when the browser is back.
+- The bar shows extending browsers in a chip of their own, in the accent colour.
+  The red chip and the line around the screen mean that someone sees a local
+  screen, which an extending browser does not. Stopping works the same for both,
+  also during those 15 seconds, but `handoff unwatch` without a name stops only
+  those who watch a local screen.
 - The machine sends something at least every two seconds, so a page that hears
   nothing for six connects again itself. QUIC's own timeout, which browsers do
   not let a page set, can take much longer.

@@ -116,6 +116,16 @@ impl BrowserScreens {
         self.by_peer.keys().copied().collect()
     }
 
+    /// What the browser whose screen this is was called when it got it.
+    pub(super) fn name_of(&self, peer: PeerId) -> Option<String> {
+        self.by_peer.get(&peer).map(|screen| screen.output.physical_properties().model)
+    }
+
+    /// The edge the screen of `peer` stands at.
+    pub(super) fn edge_at(&self, peer: PeerId) -> Option<&Edge> {
+        self.by_peer.get(&peer).map(|screen| &screen.edge)
+    }
+
     /// Returns the last reported size for `peer`, even before its output
     /// is placed.
     fn size_for(&self, peer: PeerId) -> PageSize {
@@ -316,6 +326,7 @@ impl Tileception {
     /// Takes a browser's screen away: its windows move to another one, and
     /// return should the browser do so.
     pub(super) fn drop_browser_screen(&mut self, peer: PeerId) {
+        self.withdraw_stop_extending(peer);
         if !self.handoff.screens.has(peer) {
             return;
         }
@@ -571,6 +582,29 @@ mod tests {
         screens.sizes.insert(3, said);
         screens.forget_sizes();
         assert!(screens.sizes.is_empty());
+    }
+
+    #[test]
+    fn a_lost_browser_extends_until_its_screen_goes() {
+        use crate::handoff::{Handoff, Link, Peer};
+        let size = PageSize { pixels: (1280, 720), scale: 1.0 };
+        let mut handoff = Handoff::default();
+        // Disconnected, so its screen is all that is left of it.
+        let mut lost = screen(size);
+        let physical = PhysicalProperties { model: "Chrome on Android".into(), ..lost.output.physical_properties() };
+        lost.output = Output::new(format!("{PREFIX}lost"), physical);
+        handoff.screens.by_peer.insert(1, lost);
+        assert_eq!(handoff.extending(), [(1, "Chrome on Android".into())]);
+        assert_eq!(handoff.find_viewer("chrome on android"), Ok(1));
+        assert_eq!(handoff.find_viewer("0000000000000001"), Ok(1));
+        assert!(handoff.find_viewer("Edge").is_err());
+        // Back to mirror: it no longer extends.
+        let peer = Peer { name: "Chrome".into(), link: Link::Mirror, features: Features::SCREEN, browser: true };
+        handoff.peers.insert(1, peer);
+        assert!(handoff.extending().is_empty());
+        handoff.peers.clear();
+        handoff.screens.remove(1, false);
+        assert!(handoff.extending().is_empty());
     }
 
     #[test]

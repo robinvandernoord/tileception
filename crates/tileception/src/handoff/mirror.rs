@@ -14,7 +14,9 @@
 //! would, outside the edges and windows shared otherwise.
 //!
 //! While a screen is watched, the bar names who watches it (clicking that
-//! offers to stop) and a thin line runs around the screen.
+//! offers to stop) and a thin line runs around the screen. A browser that
+//! extends the desktop instead sees only its own screen: the bar names it
+//! apart, without the line, and offers to stop it the same way.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -98,6 +100,8 @@ pub(crate) struct Watches {
     pub(crate) by_peer: BTreeMap<PeerId, Watch>,
     /// The notification that offers to stop them, while it shows.
     notice: Option<u32>,
+    /// The notifications that offer to stop browsers extending the desktop.
+    stop_extending: BTreeMap<PeerId, u32>,
     /// Notifications for resuming sharing or approving mirroring.
     pub(crate) retries: BTreeMap<PeerId, u32>,
     /// Mirroring approval by browser. `None` means the browser is connected.
@@ -174,6 +178,14 @@ pub(crate) fn picture_size(screen: (i32, i32), wanted: Option<(u32, u32)>) -> (i
     let factor = wanted
         .map_or(1.0, |(across, down)| (f64::from(across.max(1)) / width).min(f64::from(down.max(1)) / height).min(1.0));
     (((width * factor).round() as i32).max(1), ((height * factor).round() as i32).max(1))
+}
+
+fn extending_label(browsers: &[(PeerId, String)]) -> Option<String> {
+    match browsers {
+        [] => None,
+        [(_, name)] => Some(format!("{name} extends this desktop")),
+        _ => Some(format!("{} browsers extend this desktop", browsers.len())),
+    }
 }
 
 /// Whether a message for the owner of a window is about the screen window.
@@ -386,6 +398,7 @@ impl Tileception {
                 !matches!(entry.link, Link::Dismissed | Link::Mirror | Link::Asking { ours: None, theirs: _ });
             entry.link = Link::Mirror;
             self.set_dismissed(peer, false);
+            self.withdraw_stop_extending(peer);
             if was_linked {
                 // Its windows come home: it shows the whole screen instead.
                 self.handoff.send(peer, Message::Dismissed);
@@ -708,6 +721,39 @@ impl Tileception {
         self.handoff.watches.notice = Some(notice);
     }
 
+    /// Bar label for browsers extending the desktop: one name, or a count.
+    pub(crate) fn extending_label(&self) -> Option<String> {
+        extending_label(&self.handoff.extending())
+    }
+
+    /// The bar's mark for extending browsers was clicked: offers to stop
+    /// each of them.
+    pub(crate) fn offer_stop_extending(&mut self) {
+        for (peer, name) in self.handoff.extending() {
+            self.withdraw_stop_extending(peer);
+            // Browsers often share a name, so this says which one it is.
+            let place = self.handoff.extending_edge(peer);
+            let place = place.map_or_else(String::new, |edge| {
+                format!("It is at the {} edge of {}. ", edge.side.name(), edge.output)
+            });
+            let body =
+                format!("{place}Stop brings its windows back here, and it shares nothing until you allow it again.");
+            // By id: without a name, this stops those who mirror a screen.
+            let stop = crate::commands::Command::Handoff(HandoffCommand::Unwatch(Some(format!("{peer:016x}"))));
+            let buttons = vec![("Stop", Some(stop)), ("Keep", None)];
+            let summary = format!("{name} extends this desktop");
+            let notice = self.notify_locally_with(&summary, &body, Urgency::Normal, buttons);
+            self.handoff.watches.stop_extending.insert(peer, notice);
+        }
+    }
+
+    /// The offer to stop a browser extending the desktop no longer applies.
+    pub(super) fn withdraw_stop_extending(&mut self, peer: PeerId) {
+        if let Some(notice) = self.handoff.watches.stop_extending.remove(&peer) {
+            self.close_local_notification(notice);
+        }
+    }
+
     /// The offer to allow a stopped browser again no longer applies.
     pub(crate) fn withdraw_retry(&mut self, peer: PeerId) {
         if let Some(notice) = self.handoff.watches.retries.remove(&peer) {
@@ -732,17 +778,19 @@ impl Tileception {
         self.handoff.watches.retries.insert(peer, notice);
     }
 
-    /// Ends the watching of this machine's screen by one or all.
+    /// Ends the watching of this machine's screen by one or all. A browser
+    /// that extends the desktop stops only when it is the one named.
     pub(crate) fn unwatch(&mut self, peer: Option<PeerId>) -> Result<(), String> {
         let peers: Vec<PeerId> = match peer {
             Some(peer) => vec![peer],
             None => self.watchers().map(|(peer, _)| peer).collect(),
         };
-        if peers.iter().all(|peer| !self.handoff.watches.watching(*peer)) {
+        if peers.iter().all(|peer| !self.handoff.watches.watching(*peer) && !self.handoff.extends(*peer)) {
             return Err("nobody watches this screen".into());
         }
         for peer in peers {
-            let browser = self.handoff.peers.get(&peer).is_some_and(|entry| entry.browser);
+            let browser =
+                self.handoff.extends(peer) || self.handoff.peers.get(&peer).is_some_and(|entry| entry.browser);
             self.stop_watch(peer, true);
             if browser {
                 // Stopped from here: it shares nothing until asked again.
@@ -826,6 +874,14 @@ mod tests {
         // Disconnecting grants no approval to an unapproved browser.
         watches.left(2);
         assert!(!watches.may_mirror(2));
+    }
+
+    #[test]
+    fn the_bar_names_one_extending_browser_and_counts_more() {
+        let browsers = [(1, "Chrome on Android".to_string()), (2, "Edge".to_string())];
+        assert_eq!(extending_label(&[]), None);
+        assert_eq!(extending_label(&browsers[..1]).as_deref(), Some("Chrome on Android extends this desktop"));
+        assert_eq!(extending_label(&browsers).as_deref(), Some("2 browsers extend this desktop"));
     }
 
     #[test]
