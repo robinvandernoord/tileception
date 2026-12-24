@@ -287,7 +287,8 @@ impl Handoff {
         }
     }
 
-    /// A peer by name (any case) or hex id; the only one when none is given.
+    /// A peer by hex id or name (any case); the only one when none is given.
+    /// An id wins from a peer that is called like it.
     fn find(&self, name: Option<&str>) -> Result<PeerId, String> {
         let Some(name) = name else {
             let mut peers = self.peers.keys();
@@ -297,24 +298,28 @@ impl Handoff {
                 _ => Err("more than one machine is connected; name one".into()),
             };
         };
-        self.peers
-            .iter()
-            .find(|(peer, entry)| entry.name.eq_ignore_ascii_case(name) || format!("{peer:016x}") == name)
-            .map(|(peer, _)| *peer)
+        let by_id = self.peers.keys().find(|peer| format!("{peer:016x}") == name);
+        by_id
+            .or_else(|| {
+                let mut peers = self.peers.iter();
+                peers.find(|(_, entry)| entry.name.eq_ignore_ascii_case(name)).map(|(peer, _)| peer)
+            })
+            .copied()
             .ok_or_else(|| format!("no connected machine called {name:?}"))
     }
 
-    /// A peer that may see something of this machine, by name (any case) or
-    /// hex id: also a browser that lost its connection and still has its
-    /// screen here.
+    /// A peer that may see something of this machine, by hex id or name (any
+    /// case): also a browser that lost its connection and still has its
+    /// screen here. An id wins from any peer that is called like it.
     fn find_viewer(&self, name: &str) -> Result<PeerId, String> {
+        let screens = self.screens.peers();
+        if let Some(peer) = screens.iter().find(|peer| format!("{peer:016x}") == name) {
+            return Ok(*peer);
+        }
         self.find(Some(name)).or_else(|error| {
-            let mut lost = self.screens.peers().into_iter();
-            lost.find(|peer| {
-                format!("{peer:016x}") == name
-                    || self.screens.name_of(*peer).is_some_and(|known| known.eq_ignore_ascii_case(name))
-            })
-            .ok_or(error)
+            let named =
+                |peer: &PeerId| self.screens.name_of(*peer).is_some_and(|known| known.eq_ignore_ascii_case(name));
+            screens.into_iter().find(named).ok_or(error)
         })
     }
 

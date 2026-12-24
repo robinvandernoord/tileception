@@ -60,6 +60,7 @@ enum PeerAction {
 }
 
 /// A computer or browser on the Sharing page.
+#[derive(PartialEq)]
 struct PeerRow {
     peer: PeerId,
     name: String,
@@ -648,7 +649,7 @@ impl Tileception {
                     Link::Mirror => PeerAction::Extend,
                     _ => PeerAction::Mirror,
                 });
-                if matches!(entry.link, Link::Linked { .. } | Link::Mirror) {
+                if entry.link == Link::Mirror || self.handoff.extends(peer) {
                     actions.push(PeerAction::Stop);
                 }
                 actions.push(PeerAction::Forget);
@@ -665,6 +666,9 @@ impl Tileception {
             if !self.handoff.peers.contains_key(&client.peer) {
                 let (status, actions) = if client.stopped {
                     ("Stopped, not connected", vec![PeerAction::Allow, PeerAction::Forget])
+                } else if self.handoff.extends(client.peer) {
+                    // Its screen stays for a while, in case it comes back.
+                    ("Extends this desktop, not connected", vec![PeerAction::Stop, PeerAction::Forget])
                 } else {
                     ("Not connected", vec![PeerAction::Forget])
                 };
@@ -677,13 +681,28 @@ impl Tileception {
                 row.status = format!("{}, {there}", row.status);
                 // Before Forget, which stays last.
                 row.actions.insert(0, PeerAction::BringBack);
-                row.actions.retain(|action| matches!(action, PeerAction::BringBack | PeerAction::Forget));
+                row.actions
+                    .retain(|action| matches!(action, PeerAction::BringBack | PeerAction::Stop | PeerAction::Forget));
             } else {
                 let status = format!("Not connected, {there}");
                 rows.push(PeerRow { peer, name: machine, status, actions: vec![PeerAction::BringBack] });
             }
         }
         rows
+    }
+
+    /// Draws the Sharing page again once its computers and browsers changed,
+    /// so its buttons are those a click finds. That happens apart from
+    /// Settings, such as when a browser loses its connection.
+    pub(super) fn section_connected_peers(&self, screen: &mut Screen) {
+        if screen.kind != Kind::Sharing {
+            return;
+        }
+        let rows = self.sharing_rows();
+        if screen.peers != rows {
+            screen.peers = rows;
+            self.invalidate_settings_client();
+        }
     }
 
     fn sharing_peer_action(&mut self, peer: PeerId, action: PeerAction) -> Result<(), String> {

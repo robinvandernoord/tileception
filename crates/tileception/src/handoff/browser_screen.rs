@@ -598,6 +598,17 @@ mod tests {
         assert_eq!(handoff.find_viewer("chrome on android"), Ok(1));
         assert_eq!(handoff.find_viewer("0000000000000001"), Ok(1));
         assert!(handoff.find_viewer("Edge").is_err());
+        // Another browser that is called like its id does not take its place,
+        // whether it lost its connection or not.
+        let link = Link::Asking { ours: None, theirs: false };
+        let peer =
+            |name: &str| Peer { name: name.into(), link: link.clone(), features: Features::SCREEN, browser: true };
+        handoff.peers.insert(0, peer("0000000000000001"));
+        assert_eq!(handoff.find_viewer("0000000000000001"), Ok(1));
+        handoff.peers.insert(1, peer("Chrome"));
+        assert_eq!(handoff.find_viewer("0000000000000001"), Ok(1));
+        assert_eq!(handoff.find(Some("0000000000000001")), Ok(1));
+        handoff.peers.clear();
         // Back to mirror: it no longer extends.
         let peer = Peer { name: "Chrome".into(), link: Link::Mirror, features: Features::SCREEN, browser: true };
         handoff.peers.insert(1, peer);

@@ -1623,6 +1623,7 @@ impl Tileception {
             && let Some(mut screen) = self.settings.section.take()
         {
             self.section_detected_displays(&mut screen);
+            self.section_connected_peers(&mut screen);
             self.settings.section = Some(screen);
         }
         if let Some(area) = self.settings.window.and_then(|window| self.area_for_window(window))
