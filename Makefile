@@ -56,7 +56,7 @@ CODESPACE_ARGS ?= --ram 16 --idle-timeout 30
 
 codespace: tools
 	cargo plane --remote codespace setup codespace -y $(CODESPACE_ARGS)
-	cargo plane --remote codespace exec sh -c 'set -eu; sudo apt-get update; sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y $$(scripts/deps.sh list build recommended) dbus-daemon fonts-dejavu-core; scripts/deps.sh check build recommended'
+	cargo plane --remote codespace exec sh -c 'set -eu; sudo apt-get update; sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y $$(scripts/deps.sh list build test recommended); scripts/deps.sh check build test recommended'
 	@echo "Codespace server is fully prepared and ready to build Tileception."
 
 # A Docker or Podman build container on your own SSH host. The build
@@ -73,8 +73,8 @@ container: tools
 		exit 1; \
 	fi
 	cargo plane --remote container setup container $(CONTAINER_HOST) -y \
-		--packages "$$(scripts/deps.sh list build | paste -sd, -),dbus-daemon,fonts-dejavu-core" $(CONTAINER_ARGS)
-	cargo plane --remote container exec scripts/deps.sh check build
+		--packages "$$(scripts/deps.sh list build test | paste -sd, -)" $(CONTAINER_ARGS)
+	cargo plane --remote container exec scripts/deps.sh check build test
 	@echo "Build container is fully prepared and ready to build Tileception."
 
 deps: tools
@@ -108,11 +108,10 @@ REQUIRE_OPENH264 ?= 1
 # Clear the builder's session bus address so tileception-notify tests can
 # start a private bus.
 test: tools
-	cargo plane exec scripts/deps.sh check build $(if $(filter 1,$(REQUIRE_OPENH264)),recommended)
+	cargo plane exec scripts/deps.sh check build test $(if $(filter 1,$(REQUIRE_OPENH264)),recommended)
 	cargo plane exec env -u DBUS_SESSION_BUS_ADDRESS TILECEPTION_REQUIRE_OPENH264=$(REQUIRE_OPENH264) cargo test --workspace
 	@for c in $(CRATES); do echo "== $$c"; (cd $$c && cargo plane exec cargo test) || exit 1; done
-	@command -v node >/dev/null || { echo "Node.js is needed for the browser client's tests in $(WEB)/tests." >&2; exit 1; }
-	node --test $(WEB)/tests/*.test.mjs
+	cargo plane exec node --test $(WEB)/tests/*.test.mjs
 
 fmt: tools
 	cargo plane fmt --all
