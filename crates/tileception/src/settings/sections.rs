@@ -49,6 +49,8 @@ enum PeerAction {
     /// The browser mirrors this screen instead of extending it.
     Mirror,
     Extend,
+    /// Blocks browser sharing until the user allows it again.
+    Stop,
     /// Shares again with a browser stopped from here.
     Allow,
     /// Brings this machine's windows back from where they wait.
@@ -58,11 +60,17 @@ enum PeerAction {
 }
 
 /// A computer or browser on the Sharing page.
+#[derive(PartialEq)]
 struct PeerRow {
     peer: PeerId,
     name: String,
     status: String,
     actions: Vec<PeerAction>,
+}
+
+/// Returns the button counts used to size each row.
+fn button_counts(rows: &[PeerRow]) -> Vec<usize> {
+    rows.iter().map(|row| row.actions.len()).collect()
 }
 
 struct Layout {
@@ -641,6 +649,9 @@ impl Tileception {
                     Link::Mirror => PeerAction::Extend,
                     _ => PeerAction::Mirror,
                 });
+                if entry.link == Link::Mirror || self.handoff.extends(peer) {
+                    actions.push(PeerAction::Stop);
+                }
                 actions.push(PeerAction::Forget);
             } else if connected && entry.features.has(tileception_handoff::Features::MIRROR) {
                 actions.push(if self.handoff.windows.mirror_of(peer).is_some() {
@@ -655,6 +666,9 @@ impl Tileception {
             if !self.handoff.peers.contains_key(&client.peer) {
                 let (status, actions) = if client.stopped {
                     ("Stopped, not connected", vec![PeerAction::Allow, PeerAction::Forget])
+                } else if self.handoff.extends(client.peer) {
+                    // The browser keeps its screen briefly after disconnecting.
+                    ("Extends this desktop, disconnected", vec![PeerAction::Stop, PeerAction::Forget])
                 } else {
                     ("Not connected", vec![PeerAction::Forget])
                 };
@@ -667,13 +681,27 @@ impl Tileception {
                 row.status = format!("{}, {there}", row.status);
                 // Before Forget, which stays last.
                 row.actions.insert(0, PeerAction::BringBack);
-                row.actions.retain(|action| matches!(action, PeerAction::BringBack | PeerAction::Forget));
+                row.actions
+                    .retain(|action| matches!(action, PeerAction::BringBack | PeerAction::Stop | PeerAction::Forget));
             } else {
                 let status = format!("Not connected, {there}");
                 rows.push(PeerRow { peer, name: machine, status, actions: vec![PeerAction::BringBack] });
             }
         }
         rows
+    }
+
+    /// Redraws Sharing when peer rows change so clicks match the visible buttons.
+    /// Peer changes can happen outside Settings, such as a browser disconnect.
+    pub(super) fn section_connected_peers(&self, screen: &mut Screen) {
+        if screen.kind != Kind::Sharing {
+            return;
+        }
+        let rows = self.sharing_rows();
+        if screen.peers != rows {
+            screen.peers = rows;
+            self.invalidate_settings_client();
+        }
     }
 
     fn sharing_peer_action(&mut self, peer: PeerId, action: PeerAction) -> Result<(), String> {
@@ -687,6 +715,7 @@ impl Tileception {
                 self.switch_browser_mirror(peer, true);
             }
             PeerAction::Extend => self.switch_browser_mirror(peer, false),
+            PeerAction::Stop => return self.unwatch(Some(peer)),
             PeerAction::Allow => self.retry_peers(&[peer]),
             PeerAction::BringBack => {
                 self.reclaim_windows(Some(&format!("{peer:016x}")));
@@ -712,13 +741,13 @@ impl Tileception {
     fn section_scroll_pane(&mut self, amount: f64, in_list: bool) {
         let layout = self.section_layout();
         let visible = ((self.section_menu_rect(&layout).h - 44.) / 32.).floor().max(1.) as usize;
-        let peers = self.sharing_rows().len();
+        let peers = button_counts(&self.sharing_rows());
         if let Some(screen) = self.settings.section.as_mut() {
             if let Some(menu) = screen.menu.as_mut() {
                 menu.scroll(amount, visible);
             } else if in_list {
                 let total = if screen.kind == Kind::Sharing {
-                    draw::sharing_height(peers)
+                    draw::sharing_height(&peers)
                 } else {
                     screen.visible_rows().len() as f64 * 52.
                 };
@@ -770,13 +799,14 @@ impl Tileception {
         }
     }
 
-    /// Scrolls the Sharing page's list to a computer's or browser's buttons.
-    fn sharing_reveal(&mut self, peer: PeerId) {
+    /// Scrolls the Sharing list to reveal the requested peer button.
+    fn sharing_reveal(&mut self, peer: PeerId, action: PeerAction) {
         let rows = self.sharing_rows();
         let Some(index) = rows.iter().position(|row| row.peer == peer) else { return };
+        let place = rows[index].actions.iter().position(|known| *known == action).unwrap_or_default();
         let list = self.section_layout().list;
         if let Some(screen) = self.settings.section.as_mut() {
-            screen.list_scroll = draw::sharing_scroll_to(list, screen.list_scroll, index, rows.len());
+            screen.list_scroll = draw::sharing_scroll_to(list, screen.list_scroll, index, place, &button_counts(&rows));
         }
         self.schedule_render();
     }
@@ -1014,8 +1044,8 @@ impl Tileception {
                         }
                     }
                     self.settings.editor_epoch = self.settings.editor_epoch.wrapping_add(1);
-                    if let Action::Peer(peer, _) = action {
-                        self.sharing_reveal(peer);
+                    if let Action::Peer(peer, wanted) = action {
+                        self.sharing_reveal(peer, wanted);
                     }
                 }
             }
@@ -1045,9 +1075,9 @@ impl Tileception {
                 // Its button went away, such as after Allow again.
                 Action::Peer(..) if !peers.contains(&action) => screen.focus = None,
                 // Out of view, it is shown before it runs.
-                Action::Peer(peer, _) if !layout.hits.iter().any(|(_, hit)| *hit == action) => {
+                Action::Peer(peer, wanted) if !layout.hits.iter().any(|(_, hit)| *hit == action) => {
                     screen.forgetting = None;
-                    self.sharing_reveal(peer);
+                    self.sharing_reveal(peer, wanted);
                 }
                 _ => self.section_activate(action),
             }
