@@ -82,7 +82,10 @@ impl Host for Tileception {
     }
 
     fn run(&mut self, line: &str) -> Result<String, String> {
-        self.execute(crate::commands::parse(line)?)
+        let reply = crate::commands::parse(line).and_then(|command| self.execute(command));
+        // A command may change anything on screen.
+        self.schedule_render();
+        reply
     }
 
     fn gave_up(&mut self, request: u64) {

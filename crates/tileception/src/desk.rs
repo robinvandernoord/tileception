@@ -120,6 +120,12 @@ impl Tileception {
         }
     }
 
+    /// Every frame while windows fade to outlines or back.
+    pub(crate) fn desk_due(&self, now: Instant) -> crate::redraw::Due {
+        let fading = self.desk.changed.is_some_and(|changed| now.duration_since(changed).as_secs_f64() < FADE);
+        crate::redraw::Due::every(fading)
+    }
+
     /// How far windows have faded to outlines: 0 not at all, 1 fully.
     pub(crate) fn peek_fade(&self) -> f32 {
         let progress = self.desk.changed.map_or(1.0, |changed| (changed.elapsed().as_secs_f64() / FADE).min(1.0));

@@ -62,7 +62,7 @@ impl Page {
 pub(crate) struct Window {
     pub(crate) open: bool,
     window: Option<WindowId>,
-    client: Option<Client>,
+    pub(crate) client: Option<Client>,
     pub(crate) size: (f64, f64),
     pointer: (f64, f64),
     pressed: Option<PointerTarget>,

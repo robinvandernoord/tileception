@@ -191,6 +191,18 @@ impl Client {
         self.dirty.set(true);
     }
 
+    /// When the window next looks for a frame to draw: soon when it has
+    /// changes (after a resize, once [`RESIZE_FRAME_EVERY`] is up), and a
+    /// second after its last frame otherwise, which shows what changes
+    /// with time alone.
+    pub fn due(&self) -> crate::redraw::Due {
+        match self.last_draw.get() {
+            None => crate::redraw::Due::Every,
+            Some((drawn, _)) if self.dirty.get() => crate::redraw::Due::Then(drawn + RESIZE_FRAME_EVERY),
+            Some((drawn, _)) => crate::redraw::Due::Then(drawn + Duration::from_secs(1)),
+        }
+    }
+
     /// Whether to draw a frame of `size` physical pixels now. While the size
     /// keeps changing, at most every [`RESIZE_FRAME_EVERY`]: the window
     /// stretches the last one meanwhile and asks again once it settles.

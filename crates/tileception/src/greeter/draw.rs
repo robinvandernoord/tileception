@@ -7,6 +7,7 @@ use tileception_core::{Point, Rect};
 use super::{Action, Auth, Greeter, access::Aid, rain, rain_gl, settings::Panel, settings::WallpaperFallback};
 use crate::{
     Tileception,
+    redraw::Due,
     render::OutputElement,
     shapes::Shape,
     theme::Colour,
@@ -47,6 +48,8 @@ const SHAKE: f64 = 0.45;
 const CROSSFADE: f64 = 0.3;
 /// How long the rain stays the danger colour after a wrong password, in seconds.
 const RAIN_ALARM: f64 = 0.9;
+/// Seconds the field stays marked after a wrong answer.
+const FAILED_FOR: f64 = 3.0;
 /// Tileception's logo, the website's favicon at twice the size with rounded
 /// corners; shown for its sessions when no other login screen's badge is
 /// installed.
@@ -133,6 +136,51 @@ fn body(rect: Rect) -> Rect {
 }
 
 impl Tileception {
+    /// When the login or lock screen next changes by itself: its rain,
+    /// fades, the shake after a wrong password, the waiting dots, its
+    /// carets, its clock and the machine's uptime.
+    pub(crate) fn greeter_due(&self, greeter: &Greeter, now: std::time::Instant) -> Due {
+        let within =
+            |since: std::time::Instant, seconds: f64| now.saturating_duration_since(since).as_secs_f64() < seconds;
+        let still = greeter.file.reduce_motion;
+        let rain_drawn = wallpaper_fallback(greeter) == WallpaperFallback::Rain && !greeter.aid_on(Aid::HighContrast);
+        // After a wrong answer the field shakes (not with reduced motion)
+        // and the rain turns to the danger colour and back; the field's
+        // highlight then stays, still, until it goes.
+        let (failed_moving, failed_ends) = greeter.failed_at.map_or((false, Due::Never), |failed_at| {
+            let moves_for = if still { 0.0 } else { SHAKE }.max(if rain_drawn { RAIN_ALARM } else { 0.0 });
+            let ends = failed_at + std::time::Duration::from_secs_f64(FAILED_FOR);
+            (within(failed_at, moves_for), Due::ahead(ends, now))
+        });
+        let moving = (rain_drawn && !still)
+            || greeter.leaving.is_some()
+            // The waiting dots pulse, unless motion is reduced.
+            || (greeter.busy() && !still)
+            || within(greeter.switched_at, CROSSFADE)
+            || failed_moving
+            || greeter.palette.as_ref().and_then(|palette| palette.opened).is_some_and(|opened| within(opened, 0.16));
+        let clock = if shows_seconds(&greeter.file.clock_format) {
+            crate::redraw::next_second(now)
+        } else {
+            crate::redraw::next_minute(now)
+        };
+        let caret = if greeter.palette.is_some() {
+            crate::redraw::caret(self.start, now)
+        } else if greeter.focus == Panel::Login && !greeter.busy() {
+            // The login field hides its caret while a password is checked.
+            crate::redraw::caret(greeter.typed_at, now)
+        } else {
+            Due::Never
+        };
+        // The ages of what came in while away ("now", "1 min").
+        let away = self
+            .lock_screen_notifications()
+            .1
+            .iter()
+            .fold(Due::Never, |due, (notification, _)| due.min(crate::ui::ago_due(notification.created, now)));
+        Due::every(moving).min(failed_ends).min(clock).min(caret).min(uptime_due(now)).min(away)
+    }
+
     fn greeter_scene(&self) -> Scene {
         let screen = self.output_rect();
         let bar = Rect::new(screen.x, screen.y, screen.w, BAR_H);
@@ -722,7 +770,7 @@ impl Tileception {
         let failed_for = greeter.failed_at.map(|failed_at| failed_at.elapsed().as_secs_f64());
         let still = greeter.file.reduce_motion;
         let shake = failed_for.map_or(0.0, |elapsed| shake_offset(elapsed, still));
-        let failed = failed_for.is_some_and(|elapsed| elapsed < 3.0);
+        let failed = failed_for.is_some_and(|elapsed| elapsed < FAILED_FOR);
         let field = Rect::new(layout.field.x + shake, layout.field.y, layout.field.w, layout.field.h);
         let focused = greeter.focus == Panel::Login && greeter.palette.is_none();
         let edge = if failed {
@@ -1735,6 +1783,20 @@ fn format_tm(format: &str, datetime: &libc::tm) -> String {
     String::from_utf8_lossy(&buffer[..written.min(buffer.len())]).into_owned()
 }
 
+/// Whether a clock in strftime's `format` shows seconds, with any flag or
+/// modifier (`%S`, `%-S`, `%OS`, `%T`, `%c`...): asked of strftime itself, by
+/// formatting two times a second apart.
+fn shows_seconds(format: &str) -> bool {
+    // SAFETY: libc::tm is plain data, and all zeroes is a valid value.
+    #[allow(unsafe_code, reason = "a zeroed libc::tm to format")]
+    let mut datetime: libc::tm = unsafe { std::mem::zeroed() };
+    (datetime.tm_year, datetime.tm_mday, datetime.tm_hour, datetime.tm_min) = (126, 1, 12, 30);
+    datetime.tm_sec = 10;
+    let before = format_tm(format, &datetime);
+    datetime.tm_sec = 11;
+    before != format_tm(format, &datetime)
+}
+
 /// When someone last logged in, `timestamp` seconds since 1970, said the way the
 /// rest of the sentence "Last login ..." needs: "today at 09:12",
 /// "yesterday at 18:02", "3 days ago", "last week" or "on 12 October".
@@ -1771,15 +1833,30 @@ fn describe_login(days: i64, time: &str, date: &str, dated: &str) -> Option<Stri
     })
 }
 
+/// How long since the machine started, suspend included, in whole seconds.
+fn uptime() -> Option<std::time::Duration> {
+    Some(std::time::Duration::from_secs(boot_time()?.as_secs()))
+}
+
 /// How long since the machine started, suspend included.
 #[allow(unsafe_code, reason = "boot time comes from libc's clock_gettime")]
-fn uptime() -> Option<std::time::Duration> {
+fn boot_time() -> Option<std::time::Duration> {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: clock_gettime only writes the caller-owned `now`.
     if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
         return None;
     }
-    Some(std::time::Duration::from_secs(u64::try_from(now.tv_sec).ok()?))
+    Some(std::time::Duration::new(u64::try_from(now.tv_sec).ok()?, u32::try_from(now.tv_nsec).ok()?))
+}
+
+/// When the uptime shown next changes: at its next whole minute.
+fn uptime_due(now: std::time::Instant) -> Due {
+    let since = std::time::Instant::now().saturating_duration_since(now);
+    boot_time().map(|booted| booted.saturating_sub(since)).map_or(Due::Never, |since_boot| {
+        let into = since_boot.as_nanos() % 60_000_000_000;
+        let left = u64::try_from(60_000_000_000 - into).unwrap_or(0);
+        Due::Then(now + std::time::Duration::from_nanos(left) + std::time::Duration::from_millis(2))
+    })
 }
 
 /// The host, how long it has been up and its kernel, such as
@@ -1872,6 +1949,16 @@ mod tests {
         let mut datetime: libc::tm = unsafe { std::mem::zeroed() };
         (datetime.tm_year, datetime.tm_mon, datetime.tm_mday, datetime.tm_wday) = (year - 1900, month, mday, wday);
         datetime
+    }
+
+    #[test]
+    fn a_clock_shows_seconds_with_any_flag() {
+        for format in ["%H:%M:%S", "%H:%M:%OS", "%H:%M:%-S", "%T", "%r", "%_S"] {
+            assert!(shows_seconds(format), "{format}");
+        }
+        for format in ["%H:%M", "%-I:%M %p", "%R", "100%%S"] {
+            assert!(!shows_seconds(format), "{format}");
+        }
     }
 
     /// The filled rectangles of an SVG made of plain `<rect>`s, scaled by

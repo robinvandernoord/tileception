@@ -1772,12 +1772,16 @@ impl Tileception {
             Event::Rows { .. }
             | Event::MoreRows { .. }
             | Event::Answers { .. }
-            | Event::Action { place: Place::Launcher, .. } => self.launcher_plugin_event(event),
+            | Event::Action { place: Place::Launcher, .. } => {
+                self.launcher_plugin_event(event);
+                self.schedule_render();
+            }
             Event::Notification { plugin, method, params } if method == "notifications/tileception/launcher_append" => {
                 if let Some(generation) = params["generation"].as_u64()
                     && let Ok(rows) = parse_rows(params)
                 {
                     self.launcher_plugin_event(Event::MoreRows { generation, plugin, rows });
+                    self.schedule_render();
                 }
             }
             Event::Notification { plugin, method, params } if method == "notifications/tileception/osd" => {
@@ -1841,6 +1845,9 @@ impl Tileception {
         }
         if changed.routes {
             self.launcher_routes_changed();
+            if self.launcher.open {
+                self.schedule_render();
+            }
         }
         if changed.panels {
             self.panel_changed();

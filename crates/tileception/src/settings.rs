@@ -3340,6 +3340,29 @@ impl Tileception {
         lines.into_iter().map(|(label, value)| (label.to_string(), value)).collect()
     }
 
+    /// When Settings next changes by itself on screen: the screens'
+    /// names going, and a sound sample ending.
+    pub(crate) fn settings_due(&self, now: std::time::Instant) -> crate::redraw::Due {
+        use crate::redraw::Due;
+        if !self.settings.open {
+            return Due::Never;
+        }
+        let identify = self.settings.identify_until.map_or(Due::Never, |until| Due::ahead(until, now));
+        let sound = self.settings.sound_preview.map_or(Due::Never, |(family, clip, started)| {
+            Due::ahead(started + crate::sound::length(family, clip), now)
+        });
+        identify.min(sound)
+    }
+
+    /// When a built-in window (Settings, Updates, the Wizard in a window)
+    /// next looks for a frame to draw.
+    pub(crate) fn client_windows_due(&self, _now: std::time::Instant) -> crate::redraw::Due {
+        [self.settings.client.as_ref(), self.doctor.client.as_ref(), self.updates.window.client.as_ref()]
+            .into_iter()
+            .flatten()
+            .fold(crate::redraw::Due::Never, |due, client| due.min(client.due()))
+    }
+
     pub(crate) fn settings_identify_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
         if !self.settings.open || self.settings.identify_until.is_none_or(|until| until <= std::time::Instant::now()) {
             return Vec::new();

@@ -5,7 +5,7 @@
 //! Built-in and plugin levels and messages share the on-screen display format ([`block::Osd`]) and
 //! drawing function. The media card uses its own drawing function for cover art.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use smithay::backend::renderer::gles::GlesRenderer;
 use tileception_core::Rect;
@@ -16,6 +16,7 @@ use crate::{
     controls::{level_bar, value_label, volume_icon},
     media::OsdKind,
     panel::block,
+    redraw::Due,
     render::OutputElement,
     ui::{Painter, Style, ease_out, glyph},
 };
@@ -28,7 +29,24 @@ fn problem(text: &str) -> block::Osd {
     block::Osd { icon: Some("glyph:alert".into()), text: Some(text.into()), alert: true, ..block::Osd::default() }
 }
 
+/// When a card shown at `shown` until `until` next changes by itself: it
+/// fades in, stays, then fades out.
+pub fn fading_due(shown: Instant, until: Instant, now: Instant, fade_in: f64, fade_out: f64) -> Due {
+    if now < shown + Duration::from_secs_f64(fade_in) {
+        Due::Every
+    } else if now < until {
+        Due::Then(until)
+    } else {
+        Due::until(until + Duration::from_secs_f64(fade_out), now)
+    }
+}
+
 impl Tileception {
+    /// When the card next changes by itself.
+    pub fn osd_due(&self, now: Instant) -> Due {
+        self.media.osd.as_ref().map_or(Due::Never, |osd| fading_due(osd.shown, osd.until, now, FADE_IN, FADE_OUT))
+    }
+
     /// Whether the card is still (fading) on screen.
     pub fn osd_visible(&self) -> bool {
         self.media
@@ -206,5 +224,21 @@ fn draw_osd(painter: &mut Painter, card: Rect, osd: &block::Osd) {
             let style = Style::new(theme.font_size * 0.92, theme.muted);
             painter.text(text.unwrap_or_default(), Rect::new(text_x, below.y - 2.0, text_w, 20.0), style);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_fades_in_stays_and_fades_out() {
+        let shown = Instant::now();
+        let until = shown + Duration::from_secs(2);
+        let after = |millis: u64| shown + Duration::from_millis(millis);
+        assert_eq!(fading_due(shown, until, after(50), FADE_IN, FADE_OUT), Due::Every);
+        assert_eq!(fading_due(shown, until, after(500), FADE_IN, FADE_OUT), Due::Then(until));
+        assert_eq!(fading_due(shown, until, after(2100), FADE_IN, FADE_OUT), Due::Every);
+        assert_eq!(fading_due(shown, until, after(2300), FADE_IN, FADE_OUT), Due::Never);
     }
 }

@@ -149,6 +149,8 @@ pub struct Tileception {
     pub cursor_status: CursorImageStatus,
     /// A frame is already asked for when the animated pointer's next picture is due.
     pub cursor_wake_pending: bool,
+    /// Something asked for a frame since the last one, on any backend.
+    pub render_asked: bool,
     /// Shaking the mouse to make the pointer grow.
     pub shake: crate::shake::Shake,
     /// Set when running as the session's compositor.
@@ -434,6 +436,7 @@ impl Tileception {
             syncobj_state: None,
             cursor_status: CursorImageStatus::default_named(),
             cursor_wake_pending: false,
+            render_asked: false,
             shake: Default::default(),
             udev: None,
             world: World::new(settings, Rect::new(0.0, 0.0, 1280.0, 800.0)),
@@ -573,6 +576,10 @@ impl Tileception {
                 unsafe {
                     display.get_mut().dispatch_clients(state).expect("dispatch clients");
                 }
+                // Not every request that changes the screen comes with a
+                // commit: a window or menu that goes, a lock, a pointer
+                // that changes shape, a new title.
+                state.schedule_render();
                 Ok(PostAction::Continue)
             })
             .expect("display source");
@@ -1421,6 +1428,7 @@ impl Tileception {
         }
         self.popups.cleanup();
         self.update_strip();
+        self.retire_parked_peeks();
         self.update_bar();
         self.update_home();
         self.update_toplevels();

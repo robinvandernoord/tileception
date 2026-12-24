@@ -68,6 +68,79 @@ const BOLT: &str = r#"<path d="M13 3L6 13h5l-1 8 7-10h-5z"/>"#;
 /// by [`ErrorWatch`].
 static LAST_ERROR: Mutex<Option<(u64, String)>> = Mutex::new(None);
 
+/// Wakes the event loop when an error is logged, to draw the health light.
+/// The loop draws for it at most once every [`ERROR_WAKE_EVERY`] (an error
+/// logged while drawing must not keep asking for frames), and an error that
+/// comes sooner is drawn when the interval ends. See [`error_logged`].
+static ERROR_WAKE: Mutex<Option<smithay::reexports::calloop::ping::Ping>> = Mutex::new(None);
+const ERROR_WAKE_EVERY: Duration = Duration::from_secs(1);
+
+/// Draws the health light when an error is logged from now on.
+pub fn watch_errors(handle: &smithay::reexports::calloop::LoopHandle<'static, Tileception>) {
+    let Ok((ping, source)) = smithay::reexports::calloop::ping::make_ping() else { return };
+    if handle.insert_source(source, |_, _, state| error_logged(state)).is_ok()
+        && let Ok(mut wake) = ERROR_WAKE.lock()
+    {
+        *wake = Some(ping);
+    }
+}
+
+/// When the loop last drew for an error, and whether a timer will draw for
+/// one that came too soon after it. Only the event loop's thread uses it.
+#[derive(Clone, Copy, Default)]
+struct ErrorDraw {
+    drawn: Option<Instant>,
+    waiting: bool,
+}
+
+thread_local! {
+    static ERROR_DRAW: std::cell::Cell<ErrorDraw> = const { std::cell::Cell::new(ErrorDraw { drawn: None, waiting: false }) };
+}
+
+/// What to do for an error logged `now`: draw at once, wait for the
+/// returned time (the end of the interval), or nothing, because a wait
+/// is already set.
+fn error_wake(draw: &mut ErrorDraw, now: Instant) -> Option<Option<Instant>> {
+    if draw.waiting {
+        return None;
+    }
+    match draw.drawn.map(|drawn| drawn + ERROR_WAKE_EVERY).filter(|&next| next > now) {
+        Some(next) => {
+            draw.waiting = true;
+            Some(Some(next))
+        }
+        None => {
+            draw.drawn = Some(now);
+            Some(None)
+        }
+    }
+}
+
+/// Draws the health light for an error, or arranges to draw it when the
+/// rate limit allows, so no error goes unshown until an unrelated redraw.
+fn error_logged(state: &mut Tileception) {
+    let now = Instant::now();
+    let mut draw = ERROR_DRAW.get();
+    let wake = error_wake(&mut draw, now);
+    ERROR_DRAW.set(draw);
+    match wake {
+        Some(None) => state.schedule_render(),
+        Some(Some(next)) => {
+            let timer = smithay::reexports::calloop::timer::Timer::from_deadline(next);
+            let inserted = state.loop_handle.insert_source(timer, |_, _, state| {
+                ERROR_DRAW.set(ErrorDraw { drawn: Some(Instant::now()), waiting: false });
+                state.schedule_render();
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            });
+            if inserted.is_err() {
+                ERROR_DRAW.set(ErrorDraw { drawn: Some(now), waiting: false });
+                state.schedule_render();
+            }
+        }
+        None => {}
+    }
+}
+
 thread_local! {
     /// Errors logged now are expected and handled: see [`expecting_errors`].
     static EXPECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -114,6 +187,11 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorWatch {
         if let Ok(mut last) = LAST_ERROR.lock() {
             let seq = last.as_ref().map_or(1, |(seq, _)| seq + 1);
             *last = Some((seq, message.0.chars().take(400).collect()));
+        }
+        if let Ok(wake) = ERROR_WAKE.lock()
+            && let Some(ping) = wake.as_ref()
+        {
+            ping.ping();
         }
     }
 }
@@ -188,6 +266,11 @@ impl Bar {
         }
     }
 
+    /// Whether it is sliding in or out.
+    fn sliding(&self) -> bool {
+        self.changed.elapsed().as_secs_f64() < SLIDE
+    }
+
     fn set_revealed(&mut self, revealed: bool) {
         if revealed != self.revealed {
             self.level_then = self.reveal_level();
@@ -224,6 +307,11 @@ impl Zoom {
         } else {
             self.level_then * (1.0 - progress)
         }
+    }
+
+    /// Whether it is opening or closing, in an animation of `duration` seconds.
+    pub(crate) fn moving(&self, duration: f64) -> bool {
+        self.changed.elapsed().as_secs_f64() < duration
     }
 
     /// Starts animating open or closed. Returns `true` if the target state changed.
@@ -465,6 +553,36 @@ impl Tileception {
     /// Follows the camera and the pointer: reserves the edge or gives it to a
     /// framed window, and slides a hairline bar open while the pointer is at
     /// its edge. Called after each frame and on pointer motion.
+    /// When the bar of the screen in use next changes by itself: sliding,
+    /// a card zooming, the clock's next minute (which also moves the
+    /// calendar's chip on) and the capture chip going.
+    pub(crate) fn bar_due(&self, now: Instant) -> crate::redraw::Due {
+        use crate::redraw::Due;
+        // Covered by a fullscreen window or off, the bar and its cards are
+        // not drawn, even with a card left open.
+        if matches!(self.bar_mode(), Mode::Off | Mode::Covered) {
+            return Due::Never;
+        }
+        let mut due = Due::every(
+            self.bar.sliding()
+                || self.bar.minimap.zoom.moving(self.bar.minimap.speed)
+                || self.panel.popover.zoom.moving(self.card_zoom()),
+        );
+        if self.calendar_open() {
+            // Its banner shows the seconds.
+            due = due.min(crate::redraw::next_second(now));
+        }
+        // The updates card says how long ago it checked.
+        due = due.min(self.updates_popover_due(now));
+        if self.bar_rect().is_some() {
+            due = due.min(crate::redraw::next_minute(now));
+            if let Some((captured, _)) = self.bar.capture {
+                due = due.min(Due::ahead(captured + CAPTURE_LINGER, now));
+            }
+        }
+        due
+    }
+
     pub fn update_bar(&mut self) {
         self.load_chip_order();
         let mode = self.bar_mode();
@@ -2266,6 +2384,19 @@ pub(crate) fn iso_week(days: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_inside_the_rate_limit_is_drawn_when_it_ends() {
+        let start = Instant::now();
+        let mut draw = ErrorDraw::default();
+        assert_eq!(error_wake(&mut draw, start), Some(None), "the first error draws at once");
+        let soon = start + Duration::from_millis(300);
+        assert_eq!(error_wake(&mut draw, soon), Some(Some(start + ERROR_WAKE_EVERY)), "a second waits");
+        assert_eq!(error_wake(&mut draw, soon), None, "one wait covers further errors");
+        let drawn = start + ERROR_WAKE_EVERY;
+        draw = ErrorDraw { drawn: Some(drawn), waiting: false };
+        assert_eq!(error_wake(&mut draw, drawn + ERROR_WAKE_EVERY), Some(None));
+    }
 
     #[test]
     fn chip_badges_show_counts() {

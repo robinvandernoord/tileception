@@ -93,6 +93,7 @@ mod pointer_lock;
 mod polkit;
 mod power;
 mod read_slots;
+mod redraw;
 mod remote_desktop;
 mod render;
 mod rounded;
@@ -382,6 +383,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     config::watch(&event_loop.handle(), config_path);
     memory::watch(&event_loop.handle());
     wallpaper::watch(&event_loop.handle());
+    bar::watch_errors(&event_loop.handle());
     let socket = ipc::socket_path(&state.socket_name.to_string_lossy());
     ipc::listen(&mut event_loop, &socket)?;
     state.ipc_socket = Some(socket.clone());

@@ -725,6 +725,13 @@ impl Tileception {
         bypass
     }
 
+    /// When the toast next changes by itself.
+    pub fn game_toast_due(&self, now: Instant) -> crate::redraw::Due {
+        self.game.toast.map_or(crate::redraw::Due::Never, |(shown, _)| {
+            crate::osd::fading_due(shown, shown + TOAST, now, FADE_IN, FADE_OUT)
+        })
+    }
+
     /// The toast at the top centre saying game mode is on and how to leave
     /// it, or that it is off: a struck-through, quiet gamepad then, so the
     /// two are told apart at a glance. A keyboard stands for an X11

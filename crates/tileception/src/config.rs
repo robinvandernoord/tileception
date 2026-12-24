@@ -677,6 +677,8 @@ pub fn watch(handle: &LoopHandle<'static, Tileception>, path: PathBuf) {
             if let Err(err) = state.reload_config() {
                 tracing::error!("config: {err}");
             }
+            // Also when it failed partway, with some settings applied.
+            state.schedule_render();
         }
         TimeoutAction::ToDuration(Duration::from_secs(1))
     });
