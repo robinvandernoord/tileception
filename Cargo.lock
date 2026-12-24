@@ -4225,7 +4225,7 @@ dependencies = [
 
 [[package]]
 name = "tileception"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "async-channel",
  "async-lock",
@@ -4270,7 +4270,7 @@ dependencies = [
 
 [[package]]
 name = "tileception-acp"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "base64 0.22.1",
  "rustix 1.1.6",
@@ -4281,14 +4281,14 @@ dependencies = [
 
 [[package]]
 name = "tileception-apps"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "unicode-normalization",
 ]
 
 [[package]]
 name = "tileception-auth"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "libc",
  "rpassword",
@@ -4299,14 +4299,14 @@ dependencies = [
 
 [[package]]
 name = "tileception-core"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "tileception-handoff"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "getrandom 0.3.4",
  "libloading",
@@ -4326,7 +4326,7 @@ dependencies = [
 
 [[package]]
 name = "tileception-home"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4343,14 +4343,14 @@ dependencies = [
 
 [[package]]
 name = "tileception-launcher-example"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "tileception-media"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "async-io",
  "futures-lite",
@@ -4363,7 +4363,7 @@ dependencies = [
 
 [[package]]
 name = "tileception-notify"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "ammonia",
  "image",
@@ -4373,7 +4373,7 @@ dependencies = [
 
 [[package]]
 name = "tileception-updates"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "serde_json",
 ]

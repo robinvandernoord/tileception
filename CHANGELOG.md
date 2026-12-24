@@ -4,6 +4,42 @@ The release notes with screenshots are on [tileception.space/changelog](https://
 
 <!-- next-version-placeholder -->
 
+## v0.34.0 (2026-12-24)
+
+### Features
+- **settings:** allow navigating directly to search result headings
+- **game-mode:** detect games across more engines and launchers
+- **input:** add two-finger touchscreen scrolling in terminals
+- **gaming:** respect Xwayland keyboard grabs for games
+
+### Fixes
+- **game-mode:** stop blocking on Xwayland; distinguish games from remote desktops
+- **wizard:** clear entered API keys when exiting the login prompt
+- **media:** cap concurrent cover art downloads
+- **media:** deduplicate queued cover art downloads
+- **handoff-web:** re-send page dimensions when promoted to a screen
+- **frost:** release scratch textures on mode changes and window close
+- **doctor:** release images attached to answers on `/clear`
+- **handoff-web:** release memory from large video frames
+- **apps:** cap the icon lookup cache
+- **media:** cap requested cover art URL tracking
+- **duck:** cap the speech bubble tail cache
+- **handoff:** drop tracked page sizes when a browser closes
+- **gaming:** press `Super+Caps Lock` once to release shortcut grabs
+
+### Performance
+- **text:** store only standard lines at exact dimensions for hit testing
+- **text:** reuse shaped lines while dragging selections
+
+### Documentation
+- tighten wording across comments and docs
+- **game-mode:** document weak-signal requirements and non-blocking conditions
+- **game-mode:** document game detection rules
+- switch crate READMEs to `cargo-plane` commands
+- document the single root workspace
+- **gaming:** clarify that only game keyboard grabs apply
+- **gaming:** document X11 keyboard grab handling
+
 ## v0.33.0 (2026-12-23)
 
 ### Features
