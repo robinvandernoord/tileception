@@ -445,11 +445,11 @@ commands under `[binds]`.
 
 ### Plugins
 
-Plugins are executables that speak MCP over stdio. They add launcher sources,
+Plugins are executables that use MCP over stdio. They add launcher sources,
 cards under the launcher, panel blocks, bar chips, dashboard items, readings
-on the lock screen and pages in Settings. Bluetooth, `z` folders
-and timers are bundled plugins; the [smart home](#smart-home) is a plugin you
-install. Each plugin has a `[plugins.<id>]` table:
+on the lock screen and pages in Settings. Bluetooth, `z` folders and timers
+are bundled plugins; the [smart home](#smart-home) plugin is installed
+separately. Each plugin has a `[plugins.<id>]` table:
 
 ```toml
 [plugins.bluetooth]
@@ -1001,7 +1001,7 @@ keep working without internet.
 
 ### Installing the plugin
 
-With the Tileception package installed, install the plugin's package and load
+If you installed Tileception as a package, install the plugin package and load
 it:
 
 ```sh
@@ -1009,28 +1009,28 @@ sudo apt install tileception-home
 tileception msg plugins reload
 ```
 
-If your `config.toml` has `[home] enabled = false`, from when the smart home was
-built in, the plugin stays off until you switch it on. Earlier versions wrote
-that line into every new config:
+If your `config.toml` has `[home] enabled = false` (written into every new
+config by earlier versions, when smart home support was built in), the plugin
+stays disabled until you enable it:
 
 ```sh
 tileception config set plugins.home.enabled true
 ```
 
-From a source checkout, run `make install SMART_HOME=yes`, which also switches
-it on unless `[plugins.home]` says otherwise. If `config.toml` is read-only or
-a link, it is left alone and the installer says what to set. Later installs keep
-the plugin up to date; `SMART_HOME=no` skips it.
+From a source checkout, run `make install SMART_HOME=yes`. This also enables the
+plugin unless `[plugins.home]` specifies otherwise. If `config.toml` is
+read-only or a symlink, the installer leaves it unchanged and prints what to
+set. Later installs keep the plugin up to date; `SMART_HOME=no` skips it.
 
-The smart home was built into earlier versions. If it was switched on with
-`[home] enabled = true`, Tileception installs the package after an update and
-asks for your password. Then it moves your settings and key bindings to the
-plugin; your devices and their keys stay where they are. If you cancel the
+Smart home support was built into earlier versions. If you had
+`[home] enabled = true`, Tileception prompts for your password after an update
+to install the plugin package, then moves your settings and key bindings to
+the plugin; your devices and their keys stay where they are. If you cancel the
 password prompt or the package cannot be downloaded, nothing changes and
-Tileception asks again at the next login. For source installs, and when
-`[updates] enabled = false`, a notification says how to install the plugin
-yourself. If `config.toml` is read-only or a link, a notification says what to
-change in it:
+Tileception prompts again at the next login. For source installs, and when
+`[updates] enabled = false`, a notification explains how to install the plugin
+yourself. If `config.toml` is read-only or a symlink, a notification shows
+what to change in it:
 
 | Before                              | Now                                                         |
 | ----------------------------------- | ----------------------------------------------------------- |
@@ -1057,17 +1057,17 @@ out. Fetch the keys once with a free project on the
 your app account's data center, and link your app account under **Devices**,
 **Link App Account**.
 
-**Settings > Smart home** has a how-to and fixes for the usual problems. Enter
-the project's Access ID and Access Secret, choose its data center and click
-**Connect**: your devices are saved with their homes, rooms and local
-keys to `~/.config/tileception/home-devices.json`, readable by you only. After
-that the page lists the devices and whether they answer. **Refresh devices**
-fetches the list again, for example after adding a light in the app; with a
-saved Access Secret it needs no typing. An import runs in the background, and
-**Stop** cancels it. If it stops or fails, your saved devices and account stay as
-they were, and **Try again** repeats it.
+**Settings > Smart home** includes a setup guide and fixes for common problems.
+Enter the project's Access ID and Access Secret, choose its data center and click
+**Connect**. Your devices, homes, rooms and local keys are saved to
+`~/.config/tileception/home-devices.json`, readable only by you. The page then
+lists each device and whether it responds. Click **Refresh devices** to fetch the
+list again (for example after adding a light in the app); if your Access Secret
+is saved, you do not need to re-enter it. Imports run in the background; click
+**Stop** to cancel. If an import stops or fails, your saved devices and account
+stay unchanged, and you can click **Try again** to retry.
 
-Two uses of the cloud keep the Access Secret in the device file. Each has a
+Two cloud features store the Access Secret in the device file. Each has a
 switch on the page:
 
 - **Read cloud-only sensors**: battery sensors only report to the cloud, so
@@ -1082,32 +1082,32 @@ The same import runs in a terminal:
 tileception-home import
 ```
 
-It asks for the Access ID, data center and Access Secret. `--client-id`,
-`--region` and `--secret-file` make it unattended;
+It prompts for the Access ID, data center and Access Secret. Pass
+`--client-id`, `--region` and `--secret-file` to run unattended, and
 `--cloud-sensors`/`--no-cloud-sensors` and
-`--startup-refresh`/`--no-startup-refresh` choose the cloud uses without
-asking. The plugin connects again when the device file changes, so a new import
+`--startup-refresh`/`--no-startup-refresh` to set the cloud options without
+prompting. The plugin reconnects when the device file changes, so a new import
 needs no restart.
 
-If your account has several homes, the panel shows the one whose devices answer
-on the network you are on. To use another device file, give its path to the
-plugin, and pass the same path to `tileception-home` with `--file`:
+If your account has several homes, the panel shows the one whose devices
+respond on your current network. To use a different device file, pass its path
+to the plugin and to `tileception-home` with `--file`:
 
 ```toml
 [plugins.home]
 args = ["serve", "--devices", "~/nas/home-devices.json"]
 ```
 
-`tileception-home status` lists the imported devices and whether they answer,
+`tileception-home status` lists the imported devices and whether they respond,
 and `tileception msg plugin home command '{"text":"why <name>"}'` explains why
-one is unreachable and what to check. The climate widget draws a trend line of
-the last six hours of room temperature and target under itself, and each
-temperature or humidity sensor one of its readings beside its name. The
-readings are sampled locally (cloud sensors as they are polled) and kept in
-`~/.local/state/tileception/home-history.json`. For a device that reports
-both temperature and humidity, its choice on the Smart home page in Settings
-decides which of them the trend shows; it is kept with the device in the
-device file and survives imports and refreshes.
+a device is unreachable and what to check. The climate widget draws a six-hour
+trend line of room temperature and target underneath, and each temperature or
+humidity sensor draws a trend line of one of its readings beside its name.
+Readings are sampled locally (cloud sensors as they are polled) and stored in
+`~/.local/state/tileception/home-history.json`. For a device that reports both
+temperature and humidity, choose which reading the trend shows on the Smart
+home page in Settings; that choice is stored with the device in the device
+file and survives imports and refreshes.
 
 ## Computer use
 

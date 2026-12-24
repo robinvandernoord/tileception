@@ -136,7 +136,7 @@ locked dependencies for all platforms, and ship with both installation paths.
 | `tileception-acp`              | Agent registry, installation and ACP client                                                             |
 | `tileception-updates`          | Pending APT updates, kernels, release checks, apt history, and the helper that changes packages as root |
 | `tileception-launcher-example` | Example launcher plugin, an MCP server over stdio                                                       |
-| `tileception-home`             | Smart home plugin, a program and package of its own that only uses the plugin protocol                  |
+| `tileception-home`             | Smart home plugin, a separate program and package that uses only the plugin protocol                    |
 
 The layout engine has no Smithay dependency or I/O. The compositor drives it
 with window and input events, then renders the resulting layout. DRM/KMS runs
@@ -193,13 +193,13 @@ cargo plane run -p tileception -- --headless
 The command interface supports screenshots and input injection in headless and
 nested instances. `tileception msg --help` lists the commands.
 
-A screen on DRM is drawn only when something asks for a frame or something
-drawn is due to change ([Architecture](architecture.md), Redrawing). Set
-`TILECEPTION_REDRAW_CHECK=1` on a headless instance to find drawing that
-changes without either: it builds every screen's scene at each tick and logs a
-warning, with the screen and the changed area, for a change on a still screen
-that nothing asked for and that `next_due` did not expect. Try new animations,
-timeouts and clocks with it.
+On DRM, a screen redraws only when a frame is requested or drawn content is
+due to update ([Architecture](architecture.md), Redrawing). Set
+`TILECEPTION_REDRAW_CHECK=1` on a headless instance to catch changes that do
+neither: it builds every screen's scene on each tick and logs a warning with
+the screen and changed area whenever a still screen changes without a
+requested redraw or a `next_due` deadline. Test new animations, timeouts and
+clocks with it.
 
 A nested or headless instance leaves updates to the desktop it runs in. Set
 `TILECEPTION_UPDATES=1` to start the update manager there too. It runs
@@ -506,7 +506,8 @@ video is on and, per window shown elsewhere, how many bytes went as tiles and
 as video.
 
 To compare the speed of the picture and video code before and after a change,
-run its timing test on both. It prints times and checks nothing:
+run its timing test on each version. It prints timings and makes no
+assertions:
 
 ```sh
 cargo plane test --release -p tileception-handoff --lib -- --ignored --nocapture timing
@@ -544,9 +545,10 @@ After building for your current system, install the package with:
 sudo apt install ./target/deb/tileception_*.deb
 ```
 
-The same build makes `tileception-home`, the
-[smart home plugin](configuration.md#smart-home). It depends on `tileception`,
-which only suggests it. Install its `.deb` in the same command to try both.
+The same build produces `tileception-home`, the
+[smart home plugin](configuration.md#smart-home). `tileception-home` depends
+on `tileception`, which only suggests it. Install its `.deb` in the same
+command to try both.
 
 Packages use the `dist` profile with fat LTO and one codegen unit. The shipped
 binary is stripped; a separate `tileception-dbgsym` package provides debug

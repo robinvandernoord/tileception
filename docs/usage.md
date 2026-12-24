@@ -509,9 +509,9 @@ popup shows the hint): its buttons get numbers. Press a number, or choose with
 the arrow keys or **Tab** and press **Enter**. **Escape**, or **Super+Enter**
 again, gives the keyboard back without answering.
 
-**Super+N** opens notification history and sound controls, and your smart home
-devices with [its plugin](#smart-home). Use the switch in the panel to choose how
-notifications arrive.
+Press **Super+N** to open notification history and sound controls, plus your
+smart home devices with the [smart home plugin](#smart-home). Use the switch in
+the panel to choose how notifications arrive.
 
 - **Sound** shows banners and plays notification sounds.
 - **Silent** (the default) shows banners with sound off. Turn on **Alarms still
@@ -872,17 +872,15 @@ built-in controls. These alternatives are available without dedicated keys:
 
 ### Smart home
 
-With the [smart home plugin](configuration.md#smart-home) installed and your
-devices imported, the notification panel has a **Home** block. An air conditioner shows its room temperature, a
-target you change with **-** and **+**, its mode and fan speed, and a trend
-line of the last six hours of temperature and target underneath. Below it are
-the lights, plugs and sensors by room, each light and plug with a switch, and
-each sensor with a small trend line of its last six hours. Temperature is drawn
-in the accent colour and humidity in the second accent colour, each on its own
-scale. For a device that reports both, **Settings**, **Smart home** chooses
-temperature, humidity or both. Click a light to show its
-brightness and colour sliders. **All** lists everything in one list instead,
-with what is on first, and **All off** switches off every light and plug.
+With the [smart home plugin](configuration.md#smart-home) installed and your devices imported, the
+notification panel shows a **Home** block. An air conditioner displays its room temperature, a
+target you can adjust with **-** and **+**, its mode and fan speed, and a six-hour trend line of
+temperature and target underneath. Below it are your lights, plugs and sensors grouped by room: each
+light and plug has a switch, and each sensor has a small six-hour trend line. Temperature is drawn
+in the accent colour and humidity in the second accent colour, each on its own scale. For a device
+that reports both, use **Settings**, **Smart home** to choose temperature, humidity or both. Click a
+light to show its brightness and colour sliders. Click **All** to show everything in one list with
+active devices first, and click **All off** to switch off every light and plug.
 
 The block folds to one line while nothing is on and unfolds when something
 turns on; click its title to fold or unfold it yourself, or a room's name to
@@ -896,8 +894,8 @@ In the launcher, type `home` and a space to switch devices and rooms:
 `home desk 40` dims a light.
 
 From scripts, `tileception msg plugin home status` lists the devices. The
-`command` tool takes the same words as key bindings do, such as `why <name>`,
-which explains why a device is unreachable, `toggle <name>`,
+`command` tool accepts the same commands as key bindings, such as `why <name>`
+(which explains why a device is unreachable), `toggle <name>`,
 `brightness <name> <percent>`, `target <name> <degrees>` and `all-off`:
 
 ```sh

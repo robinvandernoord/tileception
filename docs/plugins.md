@@ -39,12 +39,12 @@ replaces the bundled plugin.
 
 ## The smart home plugin
 
-The [smart home](configuration.md#smart-home) is a package of its own,
+The [smart home](configuration.md#smart-home) plugin is a separate package,
 `tileception-home`, in the same apt repository. It adds a panel block, `home`
-in the launcher, a bar chip, the indoor temperature on the [lock
-screen](#lock-screen), a page in Settings and tools for the Wizard's agent, all
-through the protocol described here. It is also an example of a plugin that is
-installed system-wide: the package holds the program and a manifest,
+in the launcher, a bar chip, the indoor temperature on the
+[lock screen](#lock-screen), a page in Settings and tools for the Wizard's
+agent, all through the protocol described here. It is also an example of a
+system-wide plugin: the package installs the binary and a manifest at
 `/usr/share/tileception/plugins/home.toml`. Its source is in
 [crates/tileception-home](../crates/tileception-home).
 
@@ -127,11 +127,11 @@ it; a manifest you wrote before installing stays. The plugin's configuration
 and cache stay unless its `uninstall` removes them.
 
 Installed plugins are recorded in
-`$XDG_DATA_HOME/tileception/installed-plugins.toml`. Plugins set up by hand
-keep working, but `update` and `remove` only know the ones in this file.
-`configure` also opens the Settings page of any other plugin that has one. A
-plugin installed as a system package, such as the [smart
-home](#the-smart-home-plugin), is updated and removed with apt.
+`$XDG_DATA_HOME/tileception/installed-plugins.toml`. Manually configured
+plugins keep working, but `update` and `remove` only manage plugins listed in
+this file. `configure` also opens the Settings page of any other plugin that
+has one. A plugin installed as a system package, such as the
+[smart home](#the-smart-home-plugin) plugin, is updated and removed with apt.
 
 ## Adding a plugin by hand
 
@@ -987,14 +987,14 @@ such as connecting, in the background and report progress through the
 status line.
 
 A field shows the plugin's `value` until the user edits it. Secret fields
-start empty. Keep the saved value when you receive an empty secret, and
-never send the stored secret back. Set `"saved": true` to show **Saved** in
-place of the placeholder when the plugin has a saved secret. **Saved**
-also appears if you submit a secret with Apply changes and the plugin
-returns no error for that field. The label stays until Settings closes, or
-until the plugin says `"saved": false` because it did not keep the secret.
-Tileception wipes typed secrets after the plugin accepts changes, when
-you click Discard or when Settings closes.
+start empty. Keep the saved value when you receive an empty secret, and never
+send the stored secret back. Set `"saved": true` to show **Saved** in place of
+the placeholder when the plugin has a saved secret. **Saved** also appears
+when the user submits a secret with Apply changes and the plugin returns no
+error for that field. The label stays until Settings closes, or until the
+plugin returns `"saved": false` because it did not keep the secret.
+Tileception wipes typed secrets after the plugin accepts changes, when the
+user clicks Discard or when Settings closes.
 
 The format supports one column and one live status line. The plugin
 supplies field validation.
@@ -1278,10 +1278,10 @@ the JSON. The Wizard's calls have the usual three-second deadline once allowed.
 
 ### Lock screen
 
-A `tileception://lock` resource holds readings for Tileception's own lock
-screen, for plugins with a `[lock]` block. Without the block, nothing of the
-plugin shows there, whatever it offers. The smart home plugin offers the
-indoor temperature:
+A `tileception://lock` resource provides readings for Tileception's own lock
+screen when the plugin has a `[lock]` block. Without that block, nothing from
+the plugin appears on the lock screen regardless of what it returns. The smart
+home plugin provides the indoor temperature:
 
 ```json
 {

@@ -146,10 +146,10 @@ Choose a mode below the input field, or use `/mode`:
 Ask is the initial default. Tweak can read Tileception's config and state
 folders, edit files in its config folder, and approve `tileception msg tree`,
 `reload`, `plugins reload`, `volume`, `mic`, `brightness` and `media`
-commands, and `tileception greeter show` and `get`, which read the login
-screen's settings. Other permission
-requests are shown for approval, a greeter change (`tileception greeter set`)
-among them, which also asks for an administrator's password.
+commands, as well as `tileception greeter show` and `get` (which read the
+login screen's settings). Other permission requests are shown for approval,
+including greeter changes (`tileception greeter set`), which also prompt for
+an administrator's password.
 
 Wizard also sets the agent's own permission mode, using the modes it actually
 advertises. Codex uses `read-only` for Ask and Tweak, and `agent-full-access`
@@ -179,27 +179,24 @@ Paths approved for a change are remembered only for that message, then cleared.
 
 ### Plugin tools
 
-[Plugins](plugins.md#wizard-tools) can offer the agent tools, such as the [smart
-home](configuration.md#smart-home) plugin's: listing devices, explaining why one is unreachable, and switching,
-dimming or setting them. Each plugin becomes an MCP server named after it
-(`home`), given to the agent when a conversation starts. Calls pass through
-Tileception, which decides by the Wizard's mode whatever the agent's own settings
-say:
+[Plugins](plugins.md#wizard-tools) can provide tools to the agent, such as those in the
+[smart home](configuration.md#smart-home) plugin: listing devices, explaining why one is
+unreachable, and switching, dimming or setting them. Each plugin is provided to the agent as an MCP
+server named after the plugin (`home`) when a conversation starts. Tool calls pass through
+Tileception, which enforces the Wizard's mode regardless of the agent's own settings:
 
 | Mode  | Plugin tool calls                                                                   |
 | ----- | ----------------------------------------------------------------------------------- |
 | Ask   | Every call asks, showing the plugin, the tool and its arguments                     |
-| Tweak | Bundled plugins' tools marked read-only go ahead; the rest ask                      |
+| Tweak | Bundled plugin tools marked read-only go ahead; the rest ask for approval           |
 | Yolo  | Every call goes ahead                                                               |
 
-The tools of plugins you installed, the smart home's among them, ask in Tweak
-even when marked read-only: the mark is the plugin's own claim. Unanswered tool calls time out
-and are denied after ten minutes, or sooner if the agent cancels the request.
-While the screen is locked, plugin
-tools do not run. The agent may also ask on its own before using a tool. The
-answers go to the agent's provider like anything else the agent reads. To keep
-a plugin's tools from the Wizard, set `[plugins.<id>.doctor] enabled = false`
-in `config.toml`.
+Tools from plugins you installed, including the smart home plugin, require approval in Tweak
+even when marked read-only, because the plugin sets that mark itself. Unanswered tool calls
+time out and are denied after ten minutes, or sooner if the agent cancels the request. Plugin
+tools do not run while the screen is locked. The agent may also ask before using a tool. Tool
+results go to the agent's provider like anything else the agent reads. To hide a plugin's
+tools from the Wizard, set `[plugins.<id>.doctor] enabled = false` in `config.toml`.
 
 ### Changes and undo
 
