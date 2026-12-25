@@ -854,6 +854,12 @@ shortcut unset. The keys are remembered for that program, and clicking
 On Wayland, KeePassXC cannot see window titles, so the shortcut always opens its
 entry picker: search, press Enter, and it types into the window you came from.
 
+When a program suggests keys for a shortcut and they are free, the question also
+has a button to use them. A program can suggest a modifier on its own, such as
+Ctrl to open a menu for the file you are dragging. You can then also answer by
+tapping a modifier. Such a shortcut only works while you drag something from a
+Wayland window, so typing and shortcuts like Ctrl+C never set it off.
+
 The portal reads Tileception's portal files when it starts. After installing or
 updating Tileception, log out and back in before trying auto-type.
 

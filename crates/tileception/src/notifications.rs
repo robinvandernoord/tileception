@@ -142,12 +142,12 @@ impl crate::ui::PointerAction for PointerAction {
             Self::Close { identifier, kind: NotificationKind::Question, .. } => {
                 state.withdraw_question(*identifier);
                 state.answer_typing(*identifier, None);
-                state.answer_shortcut(*identifier);
+                state.answer_shortcut(*identifier, None);
             }
             Self::Invoke { identifier, kind: NotificationKind::Question, key } => {
                 state.withdraw_question(*identifier);
                 state.answer_typing(*identifier, Some(key));
-                state.answer_shortcut(*identifier);
+                state.answer_shortcut(*identifier, Some(key));
             }
             Self::Close { identifier, history, .. } => {
                 if *history {
@@ -1149,7 +1149,7 @@ impl Tileception {
         } else if self.notifications.questions.contains(&notification.notification_id) {
             self.withdraw_question(notification.notification_id);
             self.answer_typing(notification.notification_id, Some(key));
-            self.answer_shortcut(notification.notification_id);
+            self.answer_shortcut(notification.notification_id, Some(key));
         } else {
             self.notification_request(Request::Invoke {
                 notification_id: notification.notification_id,

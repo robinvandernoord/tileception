@@ -382,7 +382,7 @@ impl Tileception {
                 return FilterResult::Forward;
             }
             // Applications' global shortcuts, and the question for their keys,
-            // which takes every key press but modifiers.
+            // which takes every key press. Modifiers still reach the program.
             if state.settings_record_key(pressed, raw_sym, Mods::from_state(mods)) {
                 return FilterResult::Intercept(Vec::new());
             }
@@ -390,16 +390,27 @@ impl Tileception {
             let modifier = crate::config::modifier_of(raw_sym).is_some() || handle.modified_sym().is_modifier_key();
             if state.asking_for_shortcut() && pressed && !modifier {
                 let held = Mods::from_state(mods);
-                let taken = builtin(held, sym, raw_sym, false).is_some()
-                    || state.config.lookup(held, raw_sym).or_else(|| state.config.lookup(held, sym)).is_some();
+                let taken = state.uses_keys(held, sym, raw_sym);
+                state.shortcuts.tap_armed = None;
                 state.shortcut_keys_pressed(trigger, types(sym), taken);
                 return FilterResult::Intercept(Vec::new());
             }
+            if state.asking_for_modifier() {
+                let (this, held) = (crate::config::modifier_of(raw_sym), Mods::from_state(mods));
+                if let Some(tap) = track_tap(&mut state.shortcuts.tap_armed, pressed, this, held, TapFor::Desktop) {
+                    let taken = state.uses_keys(tap, TAP, TAP);
+                    state.shortcut_keys_pressed(crate::global_shortcuts::Trigger::new(tap, TAP), false, taken);
+                    // Choosing the modifier is not also a tap of it.
+                    state.tap_armed = None;
+                }
+            }
             // An application's shortcut that went off before keeps its key
-            // until let go.
+            // until let go. A modifier on its own was not kept.
             if (game || inhibited) && !pressed && state.holds_portal_key(keycode) {
                 state.portal_shortcut_key(keycode, trigger, false);
-                return FilterResult::Intercept(Vec::new());
+                if kept_release {
+                    return FilterResult::Intercept(Vec::new());
+                }
             }
             if game {
                 // The game takes every key, Super ones included, except
@@ -470,7 +481,9 @@ impl Tileception {
                 }
                 return FilterResult::Forward;
             }
-            if state.portal_shortcut_key(keycode, trigger, pressed) {
+            if let Some(modifier) = crate::config::modifier_of(raw_sym) {
+                state.portal_modifier_key(keycode, modifier, Mods::from_state(mods), pressed);
+            } else if state.portal_shortcut_key(keycode, trigger, pressed) {
                 return FilterResult::Intercept(Vec::new());
             }
             if let Some(tap) = state.track_tap(pressed, raw_sym, Mods::from_state(mods), TapFor::Desktop) {
@@ -697,6 +710,12 @@ impl Tileception {
     /// and still has the same recipient.
     fn track_tap(&mut self, pressed: bool, sym: u32, held: Mods, whose: TapFor) -> Option<Mods> {
         track_tap(&mut self.tap_armed, pressed, crate::config::modifier_of(sym), held, whose)
+    }
+
+    /// Whether Tileception itself has a use for a key combination.
+    pub(crate) fn uses_keys(&self, held: Mods, sym: u32, raw_sym: u32) -> bool {
+        builtin(held, sym, raw_sym, false).is_some()
+            || self.config.lookup(held, raw_sym).or_else(|| self.config.lookup(held, sym)).is_some()
     }
 
     pub fn run(&mut self, action: Action) {
@@ -1109,6 +1128,7 @@ impl Tileception {
 
     pub(crate) fn on_button(&mut self, button: u32, state: ButtonState, time: u32) {
         self.tap_armed = None;
+        self.shortcuts.tap_armed = None;
         match state {
             ButtonState::Pressed => self.buttons_held.insert(button),
             ButtonState::Released => self.buttons_held.remove(&button),
@@ -1947,7 +1967,7 @@ pub(crate) fn builtin(held: Mods, sym: u32, raw: u32, in_overview: bool) -> Opti
 
 /// Whether a key is one the Doctor's or the launcher's text field uses: text,
 /// or editing and moving around in it. Everything else may run its shortcut.
-fn types(sym: u32) -> bool {
+pub(crate) fn types(sym: u32) -> bool {
     use keysyms::*;
     let editing = [
         KEY_Return,
