@@ -59,6 +59,8 @@ pub struct LocalDrag {
     pub source: Option<WlDataSource>,
     pub mime_types: Vec<String>,
     icon: Option<WlSurface>,
+    /// What was under the pointer when a layer surface last changed.
+    over: Option<WlSurface>,
     /// Where the icon goes from the pointer, as the program moved it.
     icon_offset: Point<i32, Logical>,
     /// Filled in from the background once the program said what it drags.
@@ -105,10 +107,30 @@ impl Tileception {
         if let Some(source) = &source {
             describe(source, &mime_types, described.clone());
         }
-        self.drag = Some(LocalDrag { source, mime_types, icon, icon_offset: Point::default(), described, card: None });
+        self.drag = Some(LocalDrag {
+            source,
+            mime_types,
+            icon,
+            over: None,
+            icon_offset: Point::default(),
+            described,
+            card: None,
+        });
         // Started by another machine's pointer in a window shown there.
         self.drag_out_of_away();
+        self.portal_modifier_held();
         self.schedule_render();
+    }
+
+    /// Offers the drag to a layer surface that came under a pointer that is
+    /// not moving, such as a menu for the dragged file.
+    pub(crate) fn refresh_drag_focus(&mut self) {
+        let under = self.surface_under(self.pointer).map(|(surface, _)| surface);
+        let Some(drag) = self.drag.as_mut().filter(|drag| drag.over != under) else {
+            return;
+        };
+        drag.over = under;
+        self.on_motion(self.pointer, (self.now() * 1000.0) as u32);
     }
 
     /// A program's drag here ended, dropped or not.

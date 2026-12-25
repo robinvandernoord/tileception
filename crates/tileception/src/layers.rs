@@ -108,6 +108,10 @@ impl Tileception {
             self.force_keyboard_focus_sync();
         }
         self.update_usable_area();
+        if self.drag.is_some() {
+            // Once this output is done; the pointer may be on another.
+            self.loop_handle.insert_idle(|state| state.refresh_drag_focus());
+        }
         true
     }
 

@@ -858,7 +858,8 @@ When a program suggests keys for a shortcut and they are free, the question also
 has a button to use them. A program can suggest a modifier on its own, such as
 Ctrl to open a menu for the file you are dragging. You can then also answer by
 tapping a modifier. Such a shortcut only works while you drag something from a
-Wayland window, so typing and shortcuts like Ctrl+C never set it off.
+Wayland window, so typing and shortcuts like Ctrl+C never set it off. Holding the
+modifier from before the drag works too.
 
 The portal reads Tileception's portal files when it starts. After installing or
 updating Tileception, log out and back in before trying auto-type.

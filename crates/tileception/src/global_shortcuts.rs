@@ -23,7 +23,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use smithay::reexports::calloop::channel;
+use smithay::{input::keyboard::KeysymHandle, reexports::calloop::channel};
 use zbus::{
     ObjectServer,
     zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value},
@@ -31,7 +31,7 @@ use zbus::{
 
 use crate::{
     Tileception,
-    config::{Mods, TAP},
+    config::{Mods, TAP, modifier_of},
     remote_desktop::Program,
 };
 
@@ -77,7 +77,7 @@ impl Trigger {
     fn preferred(text: &str) -> Option<Trigger> {
         let (mods, key) = crate::config::parse_combo(text).ok()?;
         // Config's names for the wheel and gestures are not keys.
-        let is_key = key == TAP || crate::config::modifier_of(key).is_none() && key < crate::config::WHEEL_UP;
+        let is_key = key == TAP || modifier_of(key).is_none() && key < crate::config::WHEEL_UP;
         is_key.then(|| Trigger::new(mods, key))
     }
 
@@ -690,6 +690,25 @@ impl Tileception {
         }
     }
 
+    /// A drag started: a modifier already held on its own counts as pressed.
+    pub(crate) fn portal_modifier_held(&mut self) {
+        let game = self.game_has_keys() && !self.panel_has_keys();
+        if self.is_locked() || self.shortcuts_inhibited() || game {
+            return;
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let held = Mods::from_state(&keyboard.modifier_state());
+        let keycode = keyboard.with_pressed_keysyms(|keys| {
+            let modifier = |key: &KeysymHandle<'_>| key.raw_syms().first().and_then(|sym| modifier_of(sym.raw()));
+            keys.iter().find(|key| modifier(key) == Some(held)).map(|key| key.raw_code().raw())
+        });
+        if let Some(keycode) = keycode {
+            self.portal_modifier_key(keycode, held, held, true);
+        }
+    }
+
     fn emit_shortcut_activation(&self, signal: &str, session: &str, shortcut_id: &str, timestamp: u64) {
         if let Ok(path) = ObjectPath::try_from(session) {
             self.emit_shortcut_signal(signal, &(path, shortcut_id, timestamp, HashMap::<&str, Value<'_>>::new()));
@@ -923,6 +942,17 @@ mod tests {
         state.drag_ended();
         key(state, LEFT_CTRL, false);
         assert!(state.shortcuts.pressed.is_empty());
+
+        // Held from before the drag.
+        key(state, LEFT_SHIFT, true);
+        state.drag_started(None, None);
+        assert_eq!(state.shortcuts.pressed.values().next().unwrap().1, "convert");
+        key(state, LEFT_SHIFT, false);
+        state.drag_ended();
+        key(state, LEFT_CTRL, true);
+        key(state, LEFT_SHIFT, true);
+        state.drag_started(None, None);
+        assert!(state.shortcuts.pressed.is_empty(), "two held are a combination");
     }
 
     /// A private session bus.
