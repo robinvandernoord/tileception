@@ -40,6 +40,8 @@ pub struct ConfigFile {
     /// Exact touchscreen device names mapped to output connector names.
     pub touchscreens: BTreeMap<String, crate::touch::TouchscreenConfig>,
     pub idle: crate::idle::IdleConfig,
+    /// Warmer screens in the evening.
+    pub night_light: crate::night_light::NightLightConfig,
     /// What Tileception's own lock screen shows of notifications.
     pub lock: crate::lock::LockConfig,
     /// Notification sounds and the times the mode menu offers.
@@ -315,6 +317,7 @@ impl Config {
         crate::rules::validate(&file.rules)?;
         crate::scale::validate(&file.outputs)?;
         file.touchpad.validate()?;
+        file.night_light.validate()?;
         crate::touch::validate(&file.touchscreens)?;
         let battery = file.battery.colours(&theme)?;
         Ok(Config { file, binds, drag_mod, theme, battery })
@@ -750,6 +753,7 @@ impl Tileception {
         }
         self.configure_touchpads();
         self.computer_startup();
+        self.refresh_night_light();
         // Also lays everything out again.
         if let Err(error) = self.configure_outputs() {
             self.config.file.outputs = old.outputs;

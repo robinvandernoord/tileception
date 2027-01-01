@@ -344,6 +344,8 @@ pub mod glyph {
         r#"<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4M8 22h8"/>"#;
     pub const MIC_OFF: &str = r#"<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4M8 22h8M3 3l18 18"/>"#;
     pub const SUN: &str = r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>"#;
+    /// A sun half below the horizon: the night light.
+    pub const SUNSET: &str = r#"<path d="M7 17a5 5 0 0 1 10 0"/><path d="M2 17h2M20 17h2M12 7V4M4.9 9.9l1.5 1.5M19.1 9.9l-1.5 1.5M5 21h14"/>"#;
     pub const PLAY: &str = r#"<path d="M7 4.5l12 7.5-12 7.5z"/>"#;
     pub const PAUSE: &str = r#"<path d="M8 5v14M16 5v14"/>"#;
     pub const NEXT: &str = r#"<path d="M5 5l10 7-10 7zM19 5v14"/>"#;

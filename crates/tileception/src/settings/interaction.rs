@@ -59,7 +59,7 @@ impl Tileception {
                 Hit::Plugin(index) if self.settings_plugin_text_hit(&frame, *index) => CursorIcon::Text,
                 Hit::LevelAt(_) => CursorIcon::EwResize,
                 Hit::Field(index) => match FIELDS[*index].control {
-                    Control::Text | Control::Colour => CursorIcon::Text,
+                    Control::Text | Control::Colour | Control::Decimal(..) => CursorIcon::Text,
                     Control::Path(_) if self.settings.editing == Some(*index) => CursorIcon::Text,
                     Control::Number(..) if self.settings.editing != Some(*index) => CursorIcon::EwResize,
                     Control::Number(..) => CursorIcon::Text,

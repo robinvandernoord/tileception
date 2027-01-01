@@ -101,6 +101,7 @@ impl Tileception {
                 Rect::new(panel.x + if compact { 148. } else { 480. }, second, 100., 28.),
                 Action::Touchscreens,
             ));
+            hits.push((Rect::new(panel.x + if compact { 256. } else { 588. }, second, 92., 28.), Action::NightLight));
         }
         let specs = screen.fields(&self.section_outputs(), &self.touch.devices);
         let mut fields = Vec::new();
@@ -766,6 +767,7 @@ impl Tileception {
                 },
                 Action::Identify => "Identify",
                 Action::Touchscreens => "Touchscreens",
+                Action::NightLight => "Night light",
                 Action::Automatic => "Automatic layout",
                 Action::Cancel => "Discard changes",
                 Action::Back => "Back",

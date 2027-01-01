@@ -64,6 +64,9 @@ taffy = { version = "0.15", default-features = false, features = [
   "flexbox",
   "grid",
 ] }
+# The night light's gamma blobs: drm only makes blobs of a fixed size. Keep it
+# at the version Smithay's drm uses.
+drm-ffi = "0.9"
 smithay-drm-extras = { version = "0.1", default-features = false }
 x11rb = { version = "0.13", default-features = false }
 wayland-client = "0.31"

@@ -143,6 +143,8 @@ pub enum Command {
     Duck,
     /// Switches game mode for the focused window, or says whether it is on.
     GameMode(crate::game::GameModeCommand),
+    /// Switches or pauses the night light, or says what it is doing.
+    NightLight(crate::night_light::NightLightCommand),
     /// Opens a pre-filled GitHub issue in the browser, with this title.
     Feedback(String),
     /// A key pressed while the duck's question has the keyboard (not available as text).
@@ -270,6 +272,9 @@ Shell:
                             while recording, stop
   colour-scheme <s>         dark, light or default, until the config is reloaded
                             (also: color-scheme)
+  night-light [on|off|pause|resume|status]
+                            warm the screens, or stop until the schedule's next
+                            change (no argument toggles)
   next-wallpaper            switch to the next wallpaper in the folder
   wizard                    open or close the Wizard (also: doctor)
   wizard ask <question>     ask the Wizard about your setup
@@ -637,6 +642,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "snip" => return Err(format!("snip takes no arguments, not {rest:?}")),
         "duck" if rest.is_empty() => return Ok(Command::Duck),
         "game-mode" => return crate::game::parse(&args).map(Command::GameMode),
+        "night-light" => return crate::night_light::parse(&args).map(Command::NightLight),
         "duck" => return Err(format!("duck takes no arguments, not {rest:?}")),
         "feedback" => return Ok(Command::Feedback(rest.to_string())),
         "quit" => Action::Quit,
@@ -839,6 +845,7 @@ impl Tileception {
             }
             Command::Duck => self.toggle_duck(),
             Command::GameMode(command) => return self.game_mode_command(command),
+            Command::NightLight(command) => return self.night_light_command(command),
             Command::Feedback(title) => self.send_feedback(&title),
             Command::FeedbackKey(sym, mods) => self.feedback_key(sym, mods),
             Command::DuckKey(sym, mods) => self.duck_key(sym, mods),
@@ -1032,6 +1039,20 @@ mod tests {
         assert_eq!(parse("duck"), Ok(Command::Duck));
         assert_eq!(parse("game-mode"), Ok(Command::GameMode(crate::game::GameModeCommand::Toggle)));
         assert!(parse("game-mode maybe").is_err());
+        {
+            use crate::night_light::NightLightCommand;
+            for (line, command) in [
+                ("night-light", NightLightCommand::Toggle),
+                ("night-light on", NightLightCommand::On),
+                ("night-light off", NightLightCommand::Off),
+                ("night-light pause", NightLightCommand::Pause),
+                ("night-light resume", NightLightCommand::Resume),
+                ("night-light status", NightLightCommand::Status),
+            ] {
+                assert_eq!(parse(line), Ok(Command::NightLight(command)));
+            }
+            assert!(parse("night-light dim").is_err());
+        }
         assert_eq!(parse("feedback"), Ok(Command::Feedback(String::new())));
         assert_eq!(parse("feedback zoom is slow"), Ok(Command::Feedback("zoom is slow".into())));
         assert!(parse("duck duck goose").is_err());

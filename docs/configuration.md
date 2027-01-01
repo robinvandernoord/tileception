@@ -285,6 +285,42 @@ of the other. Only the part of an edge that no other screen of the same
 machine lies beyond is shared. It applies
 when you save and does not require a special build.
 
+### Night light
+
+The night light makes the screens warmer, always or in the evening. Turn it on
+in **Settings > Displays > Night light**, or in `config.toml`:
+
+```toml
+[night_light]
+mode = "sunset"
+temperature = 4000
+```
+
+| Key                      | Default              | Meaning                                                   |
+| ------------------------ | -------------------- | --------------------------------------------------------- |
+| `mode`                   | `"off"`              | `"off"`, `"always"`, `"schedule"` or `"sunset"`           |
+| `temperature`            | `4000`               | From 2000 (very warm) to 6500 (normal colours), in kelvin |
+| `from`, `to`             | `"20:00"`, `"07:00"` | When `"schedule"` starts and ends                         |
+| `latitude`, `longitude`  | Unset                | Where you are, for `"sunset"`, in degrees                 |
+
+With `"sunset"`, it runs from sunset to sunrise. Tileception estimates where
+you are from the system time zone, using the main city the system's zone tables
+list for it. In a wide time zone that can be off by an hour or more; set
+`latitude` and `longitude` for your own sunset. South and west are negative, and
+both must be set. A time zone without a place, such as UTC, needs them.
+Nothing is looked up online. Settings shows today's sunset and sunrise. On days
+when the sun does not rise or set, the night light stays on or off all day.
+
+Scheduled changes fade over half an hour, starting at the set time, sunset or
+sunrise. One schedule and temperature apply to every screen. See
+[Night light](usage.md#night-light) for switching and pausing it.
+
+The tint is set in each screen's gamma table, so screenshots, recordings, shared
+screens, the colour picker and handoff keep their normal colours. A screen whose
+driver has no gamma control is not tinted. Settings and
+`tileception msg night-light status` list such screens. The login screen does
+not follow the night light; the built-in lock screen does.
+
 ### Touchscreen mapping
 
 Map an exact touchscreen device name from **Settings > Displays** to a connector

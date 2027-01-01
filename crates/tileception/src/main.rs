@@ -50,6 +50,7 @@ mod frame_timing;
 mod frost;
 mod game;
 mod game_engines;
+mod gamma;
 mod generations;
 mod gestures;
 mod global_shortcuts;
@@ -78,6 +79,7 @@ mod minimized;
 mod mirror;
 mod mirroring;
 mod network;
+mod night_light;
 mod notification_mode;
 mod notification_switch;
 mod notifications;
@@ -365,6 +367,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut state =
         Tileception::new(&mut event_loop, display, config, nested, tileception_apps::AppIndex::scan_default());
     state.init_idle();
+    state.start_night_light();
     state.computer_startup();
     crate::frame_timing::init(&mut state);
 
@@ -482,6 +485,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = state.display_handle.flush_clients();
         state.flush_dashboard_clients();
     })?;
+    // The screens keep their gamma table after this process, so the night
+    // light's tint would stay.
+    state.restore_gamma();
     // Restart replaces this process without running its destructors.
     drop(state.recording.take());
     drop(state.display_export.take());
