@@ -180,6 +180,13 @@ impl Keyboard {
         }
     }
 
+    /// These repeat settings with the keymap of `running`. The seat keeps the
+    /// keymap it started with, so whatever works out keys from the
+    /// configuration must keep it too.
+    fn with_keymap_of(&self, running: &Keyboard) -> Keyboard {
+        Keyboard { repeat_delay: self.repeat_delay, repeat_rate: self.repeat_rate, ..running.clone() }
+    }
+
     /// The xkb model, layout, variant and options. Without a layout it is US
     /// international: AltGr types accents and dead keys, ' and " stay plain.
     pub fn names(&self) -> (String, String, String, Option<String>) {
@@ -202,12 +209,31 @@ impl Keyboard {
     }
 }
 
+/// The first word of a shell assignment's value without its quotes, leaving
+/// out a comment after it.
+fn shell_word(text: &str) -> String {
+    let mut word = String::new();
+    let mut quote = None;
+    for character in text.trim_start().chars() {
+        match quote {
+            Some(open) if character == open => quote = None,
+            None if matches!(character, '"' | '\'') => quote = Some(character),
+            None if character.is_whitespace() => break,
+            // A # inside a word is part of it; one that starts it is a comment.
+            None if character == '#' && word.is_empty() => break,
+            _ => word.push(character),
+        }
+    }
+    word
+}
+
 /// The keymap in Debian's `/etc/default/keyboard` (shell variables).
 fn parse_system_keyboard(text: &str) -> Keyboard {
     let value = |key: &str| {
         text.lines().find_map(|line| {
             let (name, value) = line.trim().split_once('=')?;
-            let value = value.trim().trim_matches('"').trim_matches('\'').trim();
+            let value = shell_word(value);
+            let value = value.trim();
             (name.trim() == key && !value.is_empty()).then(|| value.to_string())
         })
     };
@@ -259,7 +285,8 @@ pub struct Config {
     pub theme: crate::theme::Theme,
     pub battery: crate::battery::BorderColours,
     /// The keyboard to type with: `file.keyboard`, with the system's layout
-    /// once `with_system_keyboard` has filled it in.
+    /// once `with_system_keyboard` has filled it in. Its keymap stays the one
+    /// the session started with when the configuration is reloaded.
     pub keyboard: Keyboard,
 }
 
@@ -744,7 +771,7 @@ impl Tileception {
         // Not TOML at all: the config that is running stays, and an open
         // Settings shows the file as it is, to be repaired there.
         let (config, problems) = Config::parse_lenient(&text).inspect_err(|_| self.settings_config_changed(&text))?;
-        let result = self.apply_config(config.with_system_keyboard());
+        let result = self.apply_config(config);
         // An open Settings follows the file, keeping what was edited there.
         self.settings_config_changed(&text);
         result?;
@@ -756,7 +783,8 @@ impl Tileception {
         Ok(())
     }
 
-    pub fn apply_config(&mut self, config: Config) -> Result<(), String> {
+    pub fn apply_config(&mut self, mut config: Config) -> Result<(), String> {
+        config.keyboard = config.keyboard.with_keymap_of(&self.config.keyboard);
         self.cancel_output_preview();
         if self.config.file.touchscreens != config.file.touchscreens {
             self.touch_cancel((self.now() * 1000.0) as u32);
@@ -851,6 +879,32 @@ mod tests {
         assert_eq!(keyboard.variant, None);
         assert_eq!(keyboard.options.as_deref(), Some("compose:ralt"));
         assert_eq!(keyboard.model.as_deref(), Some("pc105"));
+    }
+
+    #[test]
+    fn reads_system_values_as_a_shell_does() {
+        let layout = |value: &str| parse_system_keyboard(&format!("XKBLAYOUT={value}\n")).layout;
+        for value in ["de", "\"de\"", "'de'", "\"de\" # German", "'de'\t# it's \"German\"", "de # German", " de "] {
+            assert_eq!(layout(value).as_deref(), Some("de"), "{value:?}");
+        }
+        assert_eq!(layout("\"us,ru\" # both").as_deref(), Some("us,ru"));
+        // Only a # at the start of a word is a comment.
+        assert_eq!(layout("\"d # e\"").as_deref(), Some("d # e"));
+        assert_eq!(layout("de#x").as_deref(), Some("de#x"));
+        for value in ["", "\"\"", "# none", "\"\" # none"] {
+            assert_eq!(layout(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_reload_keeps_the_running_keymap() {
+        let running =
+            Keyboard { repeat_rate: Some(30), ..parse_system_keyboard("XKBLAYOUT=de\nXKBOPTIONS=compose:ralt") };
+        for text in ["[keyboard]\nrepeat_rate = 50", "[keyboard]\nlayout = \"us\"\nrepeat_rate = 50"] {
+            let reloaded = Config::parse(text).unwrap().keyboard.with_keymap_of(&running);
+            assert_eq!(reloaded.names(), running.names());
+            assert_eq!((reloaded.repeat_rate, reloaded.repeat_delay), (Some(50), None));
+        }
     }
 
     #[test]
