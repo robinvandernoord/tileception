@@ -81,13 +81,16 @@ static KEY_ON_LINE: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"^(?:(?:\\[rn]|\s)*[A-Za-z0-9+/=\\]{16,})+(?:\s+[A-Za-z0-9+/]*={1,2})?"));
 
 /// A password may hold any of `/?#@`, so with one it goes on to the last `@`,
-/// even if that hides the host too.
+/// even if that hides the host too. An apostrophe is valid in a login, so
+/// it ends none, even where it closes a quoted URL before the `@`.
 static URL_LOGIN: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r#"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/:@"'`]*:[^\s"'`]+|[^\s/?#"'`]+)@"#));
+    LazyLock::new(|| pattern(r#"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/:@"`]*:[^\s"`]+|[^\s/?#"`]+)@"#));
 static PORT: LazyLock<Regex> = LazyLock::new(|| pattern(r"^[^:]*:\d{1,5}[/?#]"));
+/// An apostrophe belongs to the value when more of it follows; otherwise it
+/// closes a quoted URL.
 static URL_PARAMETER: LazyLock<Regex> = LazyLock::new(|| {
     pattern(
-        r#"(?i)([?&#](?:(?:access|auth|refresh|id)_?token|token|api_?key|key|(?:client_?)?secret|password|passwd|pwd|auth|sig|signature|x-amz-(?:signature|credential|security-token))=)[^\s&#"'`<>\[]+"#,
+        r#"(?i)([?&#](?:(?:access|auth|refresh|id)_?token|token|api_?key|key|(?:client_?)?secret|password|passwd|pwd|auth|sig|signature|x-amz-(?:signature|credential|security-token))=)(?:[^\s&#"'`<>\[]|'[\w%])+"#,
     )
 });
 
@@ -126,6 +129,9 @@ static MACS: LazyLock<Regex> = LazyLock::new(|| {
     // BlueZ writes dev_AA_BB_CC_DD_EE_FF.
     pattern(&["[:]", "-", "_"].map(|separator| format!("(?:{hex}{separator}){{5}}{hex}")).join("|"))
 });
+/// Firewall logs write the whole link header as one row: both addresses and
+/// the EtherType. Its length depends on the kind of link.
+static MAC_FIELD: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)(\bMAC=)[0-9a-f]{2}:[0-9a-f:]+"));
 /// The names systemd gives network interfaces after their MAC address.
 static MAC_NAMES: LazyLock<Regex> = LazyLock::new(|| pattern(r"\b((?:en|wl|ww)x)[0-9a-f]{12}\b"));
 static IPV6: LazyLock<Regex> = LazyLock::new(|| pattern(r"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*"));
@@ -209,6 +215,7 @@ impl Masker {
                 EMAIL.to_string()
             }
         });
+        let text = MAC_FIELD.replace_all(&text, format!("${{1}}{MAC}"));
         let text = replace_where(&MACS, &text, MAC, |before, after| {
             // Longer rows are fingerprints and dates.
             !before.ends_with(|character: char| joins(character) || character == ':')
@@ -392,6 +399,13 @@ mod tests {
         masks("postgres://app:p@ss/w#rd@db:5432/main", "postgres://[credentials]@db:5432/main");
         masks("redis://:secret@cache", "redis://[credentials]@cache");
         masks("https://x.org/a?user=1&access_token=abc123&b=2", "https://x.org/a?user=1&access_token=[token]&b=2");
+        // An apostrophe is valid in a login, and also quotes URLs.
+        masks("https://alice:pa'ss@intranet", "https://[credentials]@intranet");
+        masks("https://o'neil:secret@intranet", "https://[credentials]@intranet");
+        masks("https://o'neil@intranet/x", "https://[credentials]@intranet/x");
+        masks("curl 'https://alice:pa'ss@intranet/x' -v", "curl 'https://[credentials]@intranet/x' -v");
+        masks("'https://x.org/a?token=ab'cd' -v", "'https://x.org/a?token=[token]' -v");
+        keeps("curl 'https://x.org/a' 'http://localhost:3000/@name'");
         keeps("https://unpkg.com/react@18.3.1/index.js");
         keeps("http://localhost:3000/@name");
         keeps("https://example.com/search?q=token");
@@ -454,6 +468,14 @@ mod tests {
         masks("3c-7c-3f-1e-22-0a", "[MAC address]");
         masks("/org/bluez/hci0/dev_3C_7C_3F_1E_22_0A", "/org/bluez/hci0/dev_[MAC address]");
         masks("enx3c7c3f1e220a wlx3c7c3f1e220a", "enx[MAC address] wlx[MAC address]");
+        // Firewall logs: both addresses and the EtherType, or a tunnel's header.
+        masks(
+            "IN=eth0 OUT= MAC=3c:7c:3f:1e:22:0a:00:11:22:33:44:55:08:00 SRC=10.0.0.5 DST=10.0.0.6 LEN=60",
+            "IN=eth0 OUT= MAC=[MAC address] SRC=[IP address] DST=[IP address] LEN=60",
+        );
+        masks("MAC=3c:7c:3f:1e:22:0a:00:11:2", "MAC=[MAC address]");
+        masks("MACSRC=3c:7c:3f:1e:22:0a MACPROTO=0800", "MACSRC=[MAC address] MACPROTO=0800");
+        keeps("IN=lo OUT= MAC= LEN=60");
         keeps("2026-12-31-23-59-58, enp4s0, wlan0");
     }
 
