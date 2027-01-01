@@ -870,6 +870,33 @@ built-in controls. These alternatives are available without dedicated keys:
 | Super+Ctrl+Left / Right        | Previous / next track    |
 | Super+Ctrl+Page Up / Page Down | Raise / lower brightness |
 
+### Night light
+
+The [night light](configuration.md#night-light) makes the screens warmer in the
+evening. Set its schedule and colour temperature in
+**Settings > Displays > Night light**.
+
+While it is on, the bar shows a setting sun. Click it to pause, for example to
+work with colours, and click again to resume. Hover over it to see how long the
+night light or the pause lasts. A pause ends at the schedule's next change, or
+when you resume if the night light is always on. It survives a restart.
+
+Type `night light` in the launcher to switch it on or off. Scripts and key
+bindings can use:
+
+| Command                              | Action                                              |
+| ------------------------------------ | --------------------------------------------------- |
+| `tileception msg night-light`        | Switch it on or off                                 |
+| `tileception msg night-light on`     | Turn it on, also before the schedule does           |
+| `tileception msg night-light off`    | Turn it off until the schedule turns it on again    |
+| `tileception msg night-light pause`  | Pause it                                            |
+| `tileception msg night-light resume` | Resume it                                           |
+| `tileception msg night-light status` | Show its state, next change and untinted screens    |
+
+These don't change `config.toml`. Switched on early, it follows the schedule
+again once the evening has come. With `mode = "off"`, it stays on until you
+switch it off. Changing the schedule ends whatever was switched by hand.
+
 ### Smart home
 
 With [smart home devices](configuration.md#smart-home) set up, the notification
