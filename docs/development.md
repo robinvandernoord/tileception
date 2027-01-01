@@ -246,7 +246,7 @@ send separate events at your own pace, as handoff pages do. For example, run
 `tileception computer-mcp` exposes computer use over MCP on stdio. Its four
 tools are `observe` (screenshot, window bounds and on-screen controls by ID),
 `act` (runs actions and returns a screenshot), `zoom` (full-resolution crop)
-and `stop` (ends computer use, like `tileception msg computer stop`). Set
+and `stop` (ends the agent's own computer use). Set
 `TILECEPTION_SOCKET` to target a specific instance, for example in an agent's
 MCP configuration:
 
@@ -277,7 +277,24 @@ tileception msg computer stop
 `computer check` returns whether an agent currently has permission to act,
 prompting the user first if needed. `computer-mcp` calls it before each
 `press` and `fill` (which go through accessibility rather than the compositor)
-so **Stop agent** and the lock screen block those too.
+so stopping the agent in the bar and the lock screen block those too.
+
+Permission, pointer position and keyboard focus belong to one agent
+(`computer.rs`, `Agent`). On its first call, `computer-mcp` makes a random ID,
+sends `computer register {"id": ..., "name": ...}` and keeps that connection
+open. The compositor forgets the agent when the connection closes, also when
+the process is killed. Its other commands carry the ID, as in
+`computer as <id> observe`. The name is `TILECEPTION_AGENT_NAME` if set (Wizard
+uses this), otherwise the title or name from MCP's `clientInfo`. It is not a
+security boundary between programs of the same user. Connected to an older
+compositor that does not know `register`, `computer-mcp` sends commands without
+an ID.
+
+Commands without an ID share one agent, Command line. `computer stop` without an
+ID stops every agent. To try several agents, start `computer-mcp` more than once
+against a headless instance with `TILECEPTION_COMPUTER_ASK=1`. Without that
+setting, input the agent's seat cannot deliver goes to the window with the
+user's focus.
 
 The elements come from the accessibility bus (AT-SPI). The server enables it
 (`org.a11y.Status` `IsEnabled`), as a screen reader does, so GTK, Qt and

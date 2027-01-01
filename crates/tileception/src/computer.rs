@@ -17,9 +17,17 @@
 //! Actions go through the agent's own seat (`computer_seat.rs`), using the
 //! person's seat for Tileception panels, shortcuts and single-seat programs
 //! once the person allows computer use.
+//!
+//! Every agent has its own [`Agent`] here: the person allows and stops each
+//! by itself, and each has its own pointer position and focused window. They
+//! share one seat, so they take turns: one `act` runs at a time, and the seat
+//! changes hands when another agent's starts. `computer-mcp` registers its
+//! process with an id and a name, over a connection that stays open as long
+//! as it runs; an agent is forgotten when that closes. The name is what the
+//! program calls itself, to tell agents apart. It is no proof of who it is.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -32,11 +40,11 @@ use smithay::{
         timer::{TimeoutAction, Timer},
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Buffer, Rectangle},
+    utils::{Buffer, Logical, Point, Rectangle},
     wayland::compositor::{BufferAssignment, Damage, SurfaceAttributes, with_states},
 };
 
-use crate::{Tileception, inject::Inject};
+use crate::{Tileception, computer_seat::Desk, inject::Inject};
 
 /// How long nothing may change before the screen counts as settled.
 const QUIET: Duration = Duration::from_millis(150);
@@ -59,6 +67,15 @@ const LONGEST_WAIT: u64 = 30_000;
 const CONSENT_WAIT: Duration = Duration::from_secs(120);
 /// How long a refusal holds before an agent may ask again.
 const REFUSED_FOR: Duration = Duration::from_secs(300);
+/// The longest name shown for an agent, in characters.
+const NAME_MAX: usize = 32;
+/// The most agents registered at once. Each keeps a connection to the command
+/// socket open, which takes a limited number of them.
+const AGENTS_MAX: usize = 32;
+/// Told to a command with an id that is not registered (any more).
+const UNKNOWN_AGENT: &str = "computer: no agent is registered with this id";
+/// The name of whoever runs `tileception msg computer`.
+const COMMAND_LINE: &str = "Command line";
 
 /// The `[computer]` section of the config.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, serde::Serialize)]
@@ -69,23 +86,54 @@ pub struct ComputerConfig {
     pub seat: bool,
 }
 
+/// Which agent a command is from: the random id its process registered with,
+/// or the default for `tileception msg computer` without one, which has no
+/// lasting process.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AgentId(String);
+
+impl AgentId {
+    pub(crate) fn new(text: &str) -> Result<AgentId, String> {
+        let valid = (16..=64).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_alphanumeric());
+        valid
+            .then(|| AgentId(text.into()))
+            .ok_or_else(|| "computer: an agent's id is 16 to 64 letters and digits".into())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// `tileception msg computer ...`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ComputerCommand {
+    /// A new agent and what it calls itself. It lasts as long as the
+    /// connection that sent this.
+    Register(AgentId, String),
+    /// What an agent asks for.
+    Call(AgentId, Call),
+    /// Stops every agent.
+    StopAll,
+    /// The person's answer to one agent, from its notification's buttons
+    /// (not available as text, so an agent cannot give it itself).
+    Consent(AgentId, bool),
+}
+
+/// What an agent can ask for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Call {
     Observe(Look),
     Act(Vec<Step>, Look),
     /// Whether an agent may act now, for what it does outside the
     /// compositor: asks the person like any other command, and fails while
     /// the screen is locked.
     Check,
-    /// Stops the actions running and takes the permission back.
+    /// Stops the agent's own actions and gives its permission back.
     Stop,
-    /// The person's answer to computer use, from its notification's buttons
-    /// (not available as text, so an agent cannot give it itself).
-    Consent(bool),
 }
 
-/// Whether the person lets agents use this session.
+/// Whether the person lets an agent use this session.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 enum Consent {
     #[default]
@@ -255,14 +303,45 @@ impl Button {
     }
 }
 
-/// `computer observe [JSON]` or `computer act JSON`.
+/// The first word and what follows it.
+fn first_word(text: &str) -> (&str, &str) {
+    let text = text.trim();
+    let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    (word, rest.trim())
+}
+
+/// `computer observe [JSON]` or `computer act JSON`, or those after `as ID`
+/// for a registered agent.
 pub fn parse(rest: &str) -> Result<ComputerCommand, String> {
-    let (verb, json) = rest.trim().split_once(char::is_whitespace).unwrap_or((rest.trim(), ""));
-    let json = json.trim();
+    match first_word(rest) {
+        ("register", json) => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Register {
+                #[serde(rename = "id")]
+                agent: String,
+                name: String,
+            }
+            let register: Register =
+                serde_json::from_str(json).map_err(|error| format!("computer register: {error}"))?;
+            Ok(ComputerCommand::Register(AgentId::new(&register.agent)?, register.name))
+        }
+        ("as", rest) => {
+            let (agent, call) = first_word(rest);
+            Ok(ComputerCommand::Call(AgentId::new(agent)?, parse_call(call)?))
+        }
+        // The person's way to end all computer use.
+        ("stop", "") => Ok(ComputerCommand::StopAll),
+        _ => Ok(ComputerCommand::Call(AgentId::default(), parse_call(rest)?)),
+    }
+}
+
+fn parse_call(text: &str) -> Result<Call, String> {
+    let (verb, json) = first_word(text);
     match verb {
         "observe" => {
             let look = if json.is_empty() { Look::default() } else { look_from(json)? };
-            Ok(ComputerCommand::Observe(look))
+            Ok(Call::Observe(look))
         }
         "act" => {
             #[derive(Deserialize)]
@@ -283,11 +362,31 @@ pub fn parse(rest: &str) -> Result<ComputerCommand, String> {
             if let Some(unknown) = modifiers.into_iter().find(|name| crate::inject::modifier_key(name).is_none()) {
                 return Err(format!("computer act: {unknown:?} is not a modifier: use shift, ctrl, alt or super"));
             }
-            Ok(ComputerCommand::Act(act.actions, act.look))
+            Ok(Call::Act(act.actions, act.look))
         }
-        "check" if json.is_empty() => Ok(ComputerCommand::Check),
-        "stop" if json.is_empty() => Ok(ComputerCommand::Stop),
+        "check" if json.is_empty() => Ok(Call::Check),
+        "stop" if json.is_empty() => Ok(Call::Stop),
         _ => Err("computer takes \"observe [JSON]\", \"act JSON\", \"check\" or \"stop\"".into()),
+    }
+}
+
+/// An agent's name as it is shown: one line of plain text without markup or
+/// characters that change how the text around it reads, and not too long.
+fn shown_name(name: &str) -> String {
+    let plain: String = name
+        .chars()
+        .filter(|letter| {
+            // Marks that turn the direction of text, or take no room.
+            let hidden = matches!(letter, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+            !hidden && !matches!(letter, '<' | '>' | '&')
+        })
+        .map(|letter| if letter.is_control() { ' ' } else { letter })
+        .collect();
+    let words = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    match words.char_indices().nth(NAME_MAX) {
+        Some((end, _)) => format!("{}\u{2026}", words[..end].trim_end()),
+        None if words.is_empty() => "Unnamed agent".into(),
+        None => words,
     }
 }
 
@@ -387,6 +486,103 @@ impl Step {
     }
 }
 
+/// An agent and what the person lets it do.
+struct Agent {
+    agent_id: AgentId,
+    /// What it calls itself, made fit to show.
+    name: String,
+    consent: Consent,
+    /// Calls waiting for the person's answer.
+    waiting: Vec<(u64, Call)>,
+    /// The connection that lasts as long as its process, as the request
+    /// that opened it.
+    connection: Option<u64>,
+    /// Its pointer and focus while another agent has the seat.
+    desk: Desk,
+}
+
+impl Agent {
+    fn new(agent_id: AgentId, name: String, connection: Option<u64>) -> Agent {
+        Agent { agent_id, name, consent: Consent::default(), waiting: Vec::new(), connection, desk: Desk::default() }
+    }
+}
+
+/// Every agent, in the order they came. The command line is always there.
+struct Agents {
+    list: Vec<Agent>,
+    /// Names refused lately, so that restarting an agent does not ask again
+    /// at once.
+    refused: BTreeMap<String, Instant>,
+}
+
+impl Default for Agents {
+    fn default() -> Self {
+        let command_line = Agent::new(AgentId::default(), COMMAND_LINE.into(), None);
+        Agents { list: vec![command_line], refused: BTreeMap::new() }
+    }
+}
+
+impl Agents {
+    fn get(&self, agent: &AgentId) -> Option<&Agent> {
+        self.list.iter().find(|known| known.agent_id == *agent)
+    }
+
+    fn get_mut(&mut self, agent: &AgentId) -> Option<&mut Agent> {
+        self.list.iter_mut().find(|known| known.agent_id == *agent)
+    }
+
+    fn register(&mut self, agent: AgentId, name: &str, connection: u64) -> Result<(), String> {
+        if self.get(&agent).is_some() {
+            return Err("computer: an agent with this id is registered already".into());
+        }
+        if self.list.len() > AGENTS_MAX {
+            return Err(format!("computer: {AGENTS_MAX} agents are registered already"));
+        }
+        let mut new = Agent::new(agent, shown_name(name), Some(connection));
+        self.refused.retain(|_, when| when.elapsed() < REFUSED_FOR);
+        if let Some(when) = self.refused.get(&new.name) {
+            new.consent = Consent::Refused(*when);
+        }
+        self.list.push(new);
+        Ok(())
+    }
+
+    /// Notes the person's answer and gives the calls that waited for it.
+    fn answer(&mut self, agent: &AgentId, allowed: bool) -> Vec<(u64, Call)> {
+        let Some(known) = self.list.iter_mut().find(|known| known.agent_id == *agent) else { return Vec::new() };
+        known.consent = if allowed {
+            self.refused.remove(&known.name);
+            Consent::Allowed
+        } else {
+            let now = Instant::now();
+            self.refused.insert(known.name.clone(), now);
+            Consent::Refused(now)
+        };
+        std::mem::take(&mut known.waiting)
+    }
+
+    /// Takes the agent's permission back, so the person is asked next time;
+    /// gives the calls that waited and the notification still asking. A
+    /// refusal stays: an agent must not clear it by stopping.
+    fn stop(&mut self, agent: &AgentId) -> (Vec<(u64, Call)>, Option<u32>) {
+        let Some(known) = self.get_mut(agent) else { return (Vec::new(), None) };
+        let asking = match known.consent {
+            Consent::Asking(notification) => Some(notification),
+            _ => None,
+        };
+        if !matches!(known.consent, Consent::Refused(_)) {
+            known.consent = Consent::Unasked;
+        }
+        (std::mem::take(&mut known.waiting), asking)
+    }
+
+    /// The agent asking in this notification.
+    fn asking(&self, notification: u32) -> Option<AgentId> {
+        let asked = self.list.iter().find(|known| known.consent == Consent::Asking(notification));
+        asked.map(|known| known.agent_id.clone())
+    }
+}
+
 /// Computer use's part of the compositor's state.
 pub struct Computer {
     /// When a window last drew more than [`SMALL_CHANGE`].
@@ -394,14 +590,16 @@ pub struct Computer {
     run: Option<Run>,
     /// Observations whose picture is not sent yet. One taken out of here,
     /// as the screen locks or the person stops the agent, is never sent.
-    observing: BTreeSet<u64>,
+    observing: BTreeMap<u64, AgentId>,
     /// Pictures encoded off the compositor thread come back here.
     encoded: Option<(channel::Sender<Encoded>, RegistrationToken)>,
     /// The agent's own pointer and keyboard (`computer_seat.rs`).
     pub(crate) seat: Option<crate::computer_seat::AgentSeat>,
-    consent: Consent,
-    /// Calls waiting for the person's answer.
-    waiting: Vec<(u64, ComputerCommand)>,
+    agents: Agents,
+    /// The agent whose pointer and focus the seat has: the last that acted.
+    on_seat: Option<AgentId>,
+    /// An agent's input is being given the person's way now.
+    pub(crate) pretending: bool,
 }
 
 impl Default for Computer {
@@ -409,11 +607,12 @@ impl Default for Computer {
         Computer {
             changed: Instant::now(),
             run: None,
-            observing: BTreeSet::new(),
+            observing: BTreeMap::new(),
             encoded: None,
             seat: None,
-            consent: Consent::default(),
-            waiting: Vec::new(),
+            agents: Agents::default(),
+            on_seat: None,
+            pretending: false,
         }
     }
 }
@@ -421,6 +620,7 @@ impl Default for Computer {
 /// An `act` being carried out.
 struct Run {
     request: u64,
+    agent: AgentId,
     steps: VecDeque<Step>,
     total: usize,
     done: usize,
@@ -481,40 +681,56 @@ impl Tileception {
 
     pub(crate) fn computer(&mut self, command: ComputerCommand) -> Result<String, String> {
         match command {
-            ComputerCommand::Stop => {
-                self.computer_cancel("stopped by the person");
-                for (request, _) in std::mem::take(&mut self.computer.waiting) {
-                    self.reply_later(request, Err("stopped by the person".into()));
+            ComputerCommand::Register(agent, name) => {
+                if !self.ipc.is_serving() {
+                    return Err("computer register: only a program can register, over the command socket".into());
                 }
-                if let Consent::Asking(notification) = self.computer.consent {
-                    self.close_local_notification(notification);
+                let connection = self.ipc.next_request();
+                self.computer.agents.register(agent, &name, connection)?;
+                self.keep_connection(connection);
+                Ok("registered\n".into())
+            }
+            ComputerCommand::StopAll => {
+                let agents: Vec<AgentId> =
+                    self.computer.agents.list.iter().map(|known| known.agent_id.clone()).collect();
+                for agent in agents {
+                    self.computer_stop(&agent, "stopped by the person");
+                    // The person's own word, unlike an agent's stop, also ends
+                    // a refusal: asked again next time.
+                    if let Some(known) = self.computer.agents.get_mut(&agent) {
+                        known.consent = Consent::Unasked;
+                    }
                 }
-                // Asked again next time.
-                self.computer.consent = Consent::Unasked;
-                self.schedule_render();
+                self.computer.agents.refused.clear();
                 Ok("stopped\n".into())
             }
-            ComputerCommand::Consent(allowed) => {
-                self.computer.consent = if allowed { Consent::Allowed } else { Consent::Refused(Instant::now()) };
-                // The bar shows the agent may use the screen.
-                self.schedule_render();
-                for (request, waiting) in std::mem::take(&mut self.computer.waiting) {
+            ComputerCommand::Consent(agent, allowed) => {
+                for (request, waiting) in self.computer.agents.answer(&agent, allowed) {
                     if !self.reply_awaited(request) {
                         continue;
                     }
                     if allowed {
-                        let _ = self.computer_start(request, waiting, false);
+                        let _ = self.computer_start(&agent, request, waiting, false);
                     } else {
                         self.reply_later(request, Err("the person did not allow computer use".into()));
                     }
                 }
+                self.computer_agents_changed();
                 Ok(String::new())
             }
-            command => {
+            ComputerCommand::Call(agent, Call::Stop) => {
+                if self.computer.agents.get(&agent).is_none() {
+                    return Err(UNKNOWN_AGENT.into());
+                }
+                self.computer_stop(&agent, "stopped");
+                Ok("stopped\n".into())
+            }
+            ComputerCommand::Call(agent, call) => {
+                let Some(known) = self.computer.agents.get(&agent) else { return Err(UNKNOWN_AGENT.into()) };
+                let consent = known.consent;
                 let request = self.ipc.next_request();
-                let real = self.computer_real();
-                match self.computer.consent {
-                    _ if !real => {}
+                match consent {
+                    _ if !self.computer_real() => {}
                     Consent::Allowed => {}
                     Consent::Refused(when) if when.elapsed() < REFUSED_FOR => {
                         return Err("the person did not allow computer use; try again later".into());
@@ -523,19 +739,84 @@ impl Tileception {
                         // Asked once, for as long as the notification shows.
                         let showing = matches!(asked, Consent::Asking(shown) if self.local_notification_shows(shown));
                         if !showing {
-                            self.ask_consent();
+                            self.ask_consent(&agent);
                         }
                         // Those that timed out wait no longer.
-                        let mut waiting = std::mem::take(&mut self.computer.waiting);
-                        waiting.retain(|(request, _)| self.reply_awaited(*request));
-                        waiting.push((request, command.clone()));
-                        self.computer.waiting = waiting;
-                        self.defer_reply_for(request, CONSENT_WAIT + budget(&command), "the person did not answer");
+                        let ipc = &self.ipc;
+                        if let Some(known) = self.computer.agents.get_mut(&agent) {
+                            known.waiting.retain(|(request, _)| ipc.awaited(*request));
+                            known.waiting.push((request, call.clone()));
+                        }
+                        self.defer_reply_for(request, CONSENT_WAIT + budget(&call), "the person did not answer");
                         return Ok(String::new());
                     }
                 }
-                self.computer_start(request, command, true)
+                self.computer_start(&agent, request, call, true)
             }
+        }
+    }
+
+    /// Ends what one agent is doing or waiting for, and its permission.
+    pub(crate) fn computer_stop(&mut self, agent: &AgentId, reason: &str) {
+        self.computer_cancel(Some(agent), reason);
+        let (waiting, asking) = self.computer.agents.stop(agent);
+        for (request, _) in waiting {
+            self.reply_later(request, Err(reason.into()));
+        }
+        if let Some(notification) = asking {
+            self.close_local_notification(notification);
+        }
+        self.computer_agents_changed();
+    }
+
+    /// A connection closed: when it was an agent's, its process ended, and
+    /// its permission with it.
+    pub(crate) fn computer_hung_up(&mut self, request: u64) {
+        let gone = self.computer.agents.list.iter().find(|known| known.connection == Some(request));
+        let Some(agent) = gone.map(|known| known.agent_id.clone()) else { return };
+        self.computer_stop(&agent, "the agent ended");
+        // It stays noted as the last on the seat, which the next one clears.
+        if self.computer.on_seat.as_ref() == Some(&agent) {
+            self.computer_sit(Desk::default());
+        }
+        self.computer.agents.list.retain(|known| known.agent_id != agent);
+    }
+
+    /// The bar shows which agents may use the screen, and so does its list.
+    fn computer_agents_changed(&mut self) {
+        self.chip_popover_changed();
+        self.schedule_render();
+    }
+
+    /// Gives the seat to `agent`, with its own pointer and focus, when
+    /// another had it.
+    fn computer_take_seat(&mut self, agent: &AgentId) {
+        if self.computer.on_seat.as_ref() == Some(agent) {
+            return;
+        }
+        let desk = self.computer.agents.get(agent).map(|known| known.desk.clone()).unwrap_or_default();
+        let before = self.computer.on_seat.replace(agent.clone());
+        // The first has the seat to itself.
+        let Some(before) = before else { return };
+        let left = self.computer_sit(desk);
+        if let Some(known) = self.computer.agents.get_mut(&before) {
+            known.desk = left;
+        }
+    }
+
+    /// An agent's pointer, once it moved it.
+    fn computer_pointer_of(&self, agent: &AgentId) -> Option<Point<f64, Logical>> {
+        if self.computer.on_seat.as_ref() == Some(agent) {
+            return self.computer_pointer();
+        }
+        self.computer.agents.get(agent).and_then(|known| known.desk.pointer)
+    }
+
+    /// Forgets a closed window where an agent without the seat had its
+    /// keyboard in it.
+    pub(crate) fn computer_desks_forget(&mut self, window: tileception_core::WindowId) {
+        for known in &mut self.computer.agents.list {
+            known.desk.forget(window);
         }
     }
 
@@ -551,10 +832,12 @@ impl Tileception {
         }
     }
 
-    /// Takes the active run and releases its held buttons and modifiers.
-    /// This prevents stuck drags and modifiers that affect the user's typing.
+    /// Takes the active run and releases its held buttons, modifiers and keys.
+    /// This prevents stuck drags and modifiers that affect the user's typing
+    /// or the next agent's.
     fn computer_end_run(&mut self) -> Option<Run> {
         let mut run = self.computer.run.take()?;
+        self.computer_let_go();
         for (button, modifiers) in std::mem::take(&mut run.held).into_iter().rev() {
             let release = Inject::Button { button: button.code(), pressed: false };
             for input in std::iter::once(release).chain(hold(&modifiers, false)) {
@@ -566,13 +849,21 @@ impl Tileception {
         Some(run)
     }
 
-    /// Ends the actions running and the observations not sent yet.
-    fn computer_cancel(&mut self, reason: &str) {
-        if let Some(run) = self.computer_end_run() {
+    /// Ends the actions running and the observations not sent yet, of one
+    /// agent or of all.
+    fn computer_cancel(&mut self, agent: Option<&AgentId>, reason: &str) {
+        let meant = |owner: &AgentId| agent.is_none_or(|agent| agent == owner);
+        if self.computer.run.as_ref().is_some_and(|run| meant(&run.agent))
+            && let Some(run) = self.computer_end_run()
+        {
             let (done, total) = (run.done, run.total);
             self.reply_later(run.request, Err(format!("{reason}, after {done} of {total} actions")));
         }
-        for request in std::mem::take(&mut self.computer.observing) {
+        let (ended, kept) =
+            std::mem::take(&mut self.computer.observing).into_iter().partition(|(_, owner)| meant(owner));
+        self.computer.observing = kept;
+        let ended: BTreeMap<u64, AgentId> = ended;
+        for request in ended.into_keys() {
             self.reply_later(request, Err(reason.into()));
         }
     }
@@ -581,15 +872,15 @@ impl Tileception {
     /// not even in an answer already on its way.
     pub(crate) fn computer_lock_changed(&mut self) {
         if self.is_locked() {
-            self.computer_cancel("the screen locked");
+            self.computer_cancel(None, "the screen locked");
         }
     }
 
     /// The person closed a notification without choosing: closing the
     /// question about computer use refuses it, so nothing keeps waiting.
     pub(crate) fn computer_prompt_closed(&mut self, notification: u32) {
-        if self.computer.consent == Consent::Asking(notification) {
-            let _ = self.computer(ComputerCommand::Consent(false));
+        if let Some(agent) = self.computer.agents.asking(notification) {
+            let _ = self.computer(ComputerCommand::Consent(agent, false));
         }
     }
 
@@ -601,34 +892,72 @@ impl Tileception {
         (self.headless.is_none() && !self.nested) || std::env::var_os("TILECEPTION_COMPUTER_ASK").is_some()
     }
 
-    /// Whether an agent may use the screen now, or is using it: the bar
-    /// then offers to stop it.
-    pub(crate) fn computer_in_control(&self) -> bool {
-        self.computer.consent == Consent::Allowed || self.computer.run.is_some()
+    /// The agents that may use the screen now, or are using it, with their
+    /// names: the bar then offers to stop them.
+    pub(crate) fn computer_in_control(&self) -> Vec<(&AgentId, &str)> {
+        let running = self.computer.run.as_ref().map(|run| &run.agent);
+        let agents = self.computer.agents.list.iter();
+        agents
+            .filter(|known| known.consent == Consent::Allowed || running == Some(&known.agent_id))
+            .map(|known| (&known.agent_id, known.name.as_str()))
+            .collect()
+    }
+
+    /// Whether the agent that has the seat may use the screen now.
+    pub(crate) fn computer_seat_in_control(&self) -> bool {
+        self.computer
+            .on_seat
+            .as_ref()
+            .is_some_and(|on_seat| self.computer_in_control().iter().any(|(agent, _)| *agent == on_seat))
+    }
+
+    /// Whether `command` is an answer only the person can give, while an
+    /// agent is pressing what gives it: one agent must not allow another.
+    pub(crate) fn computer_must_not_answer(&self, command: Option<&crate::commands::Command>) -> bool {
+        use crate::commands::Command;
+        self.computer.pretending && matches!(command, Some(Command::Computer(ComputerCommand::Consent(..))))
     }
 
     /// Asks the person, in a notification, whether an agent may use the session.
-    fn ask_consent(&mut self) {
+    fn ask_consent(&mut self, agent: &AgentId) {
         use crate::commands::Command;
+        let Some(name) = self.computer.agents.get(agent).map(|known| known.name.clone()) else { return };
+        // The card shows the first lines: what it may do, and whose name this is.
+        let (may, until) = if *agent == AgentId::default() {
+            (
+                "Any program that runs \u{201c}tileception msg computer\u{201d} could then see your screen and \
+                 click and type anywhere.",
+                "you log out",
+            )
+        } else {
+            (
+                "It could then see your screen and click and type anywhere. The program chose this name \
+                 itself; Tileception cannot check it.",
+                "it quits, you log out",
+            )
+        };
         let notification = self.notify_locally_with(
-            "An agent wants to use your computer",
-            "It can see your screen and click and type anywhere. In your windows it has its own \
-             pointer and keyboard; in Tileception's panels and shortcuts, and in apps that only take \
-             one mouse and keyboard, it uses yours. This lasts until you log out or click Stop agent \
-             in the bar.",
+            &format!("{name} wants to use your computer"),
+            &format!(
+                "{may} In your windows it has its own pointer and keyboard; in Tileception's panels and \
+                 shortcuts, and in apps that only take one mouse and keyboard, it uses yours. This lasts \
+                 until {until} or you stop it in the bar."
+            ),
             tileception_notify::Urgency::Critical,
             vec![
-                ("Allow", Some(Command::Computer(ComputerCommand::Consent(true)))),
-                ("Don't allow", Some(Command::Computer(ComputerCommand::Consent(false)))),
+                ("Allow", Some(Command::Computer(ComputerCommand::Consent(agent.clone(), true)))),
+                ("Don't allow", Some(Command::Computer(ComputerCommand::Consent(agent.clone(), false)))),
             ],
         );
-        self.computer.consent = Consent::Asking(notification);
+        if let Some(known) = self.computer.agents.get_mut(agent) {
+            known.consent = Consent::Asking(notification);
+        }
     }
 
     /// Starts an observation or actions for `request`. `now` while the
     /// command is being handled: then the answer is returned, and a later
     /// one is deferred; otherwise it is sent.
-    fn computer_start(&mut self, request: u64, command: ComputerCommand, now: bool) -> Result<String, String> {
+    fn computer_start(&mut self, agent: &AgentId, request: u64, call: Call, now: bool) -> Result<String, String> {
         let answer = |state: &mut Self, answer: Result<String, String>| {
             if now {
                 answer
@@ -637,9 +966,9 @@ impl Tileception {
                 Ok(String::new())
             }
         };
-        match command {
-            ComputerCommand::Observe(look) => {
-                if let Some(observed) = self.observe(request, &look, json!({})) {
+        match call {
+            Call::Observe(look) => {
+                if let Some(observed) = self.observe(agent, request, &look, json!({})) {
                     return answer(self, observed);
                 }
                 if now {
@@ -647,14 +976,23 @@ impl Tileception {
                 }
                 Ok(String::new())
             }
-            ComputerCommand::Act(steps, look) => {
-                if self.computer.run.as_ref().is_some_and(|run| self.reply_awaited(run.request)) {
-                    return answer(self, Err("computer act: the actions before these are still running".into()));
+            Call::Act(steps, look) => {
+                if let Some(run) = self.computer.run.as_ref().filter(|run| self.reply_awaited(run.request)) {
+                    let why = if run.agent == *agent {
+                        "computer act: the actions before these are still running"
+                    } else {
+                        "computer act: another agent is acting now; try again in a moment"
+                    };
+                    return answer(self, Err(why.into()));
                 }
-                let budget = budget(&ComputerCommand::Act(steps.clone(), look.clone()));
+                // One that nobody waits for any more.
+                self.computer_end_run();
+                self.computer_take_seat(agent);
+                let budget = budget(&Call::Act(steps.clone(), look.clone()));
                 let started = Instant::now();
                 self.computer.run = Some(Run {
                     request,
+                    agent: agent.clone(),
                     total: steps.len(),
                     steps: steps.into(),
                     done: 0,
@@ -673,8 +1011,10 @@ impl Tileception {
                 });
                 // From the event loop: the reply can only be sent once this
                 // command has returned, and the first action may fail.
-                let inserted = self.loop_handle.insert_source(Timer::immediate(), |_, _, state| {
-                    state.computer_next();
+                let inserted = self.loop_handle.insert_source(Timer::immediate(), move |_, _, state| {
+                    if state.computer_runs(request) {
+                        state.computer_next();
+                    }
                     TimeoutAction::Drop
                 });
                 if let Err(error) = inserted {
@@ -686,12 +1026,17 @@ impl Tileception {
                 }
                 Ok(String::new())
             }
-            ComputerCommand::Check => {
+            Call::Check => {
                 let allowed = if self.is_locked() { Err("the screen is locked".into()) } else { Ok("ok\n".into()) };
                 answer(self, allowed)
             }
-            ComputerCommand::Stop | ComputerCommand::Consent(_) => Ok(String::new()),
+            Call::Stop => Ok(String::new()),
         }
+    }
+
+    /// Whether the actions of `request` are the ones running.
+    fn computer_runs(&self, request: u64) -> bool {
+        self.computer.run.as_ref().is_some_and(|run| run.request == request)
     }
 
     /// The windows a step concerns once it is done.
@@ -738,11 +1083,12 @@ impl Tileception {
             if run.shared > 0 {
                 report["shared"] = run.shared.into();
             }
-            if let Some(answer) = self.observe(run.request, &run.look, report) {
+            if let Some(answer) = self.observe(&run.agent, run.request, &run.look, report) {
                 self.reply_later(run.request, answer);
             }
             return;
         };
+        let request = run.request;
         let now = Instant::now();
         run.acted = now;
         run.earliest = now + FIRST_LOOK;
@@ -795,8 +1141,12 @@ impl Tileception {
         }
         self.schedule_render();
         let timer = Timer::from_duration(POLL);
-        let inserted = self.loop_handle.insert_source(timer, |_, _, state| {
-            if state.computer_waited() { TimeoutAction::Drop } else { TimeoutAction::ToDuration(POLL) }
+        let inserted = self.loop_handle.insert_source(timer, move |_, _, state| {
+            if !state.computer_runs(request) || state.computer_waited() {
+                TimeoutAction::Drop
+            } else {
+                TimeoutAction::ToDuration(POLL)
+            }
         });
         if let Err(error) = inserted {
             tracing::warn!("computer use: {error}");
@@ -881,13 +1231,19 @@ impl Tileception {
 
     /// The windows and, when asked for, a picture: the answer now when it
     /// needs no picture, or `None` once a capture answers `request` later.
-    fn observe(&mut self, request: u64, look: &Look, mut report: Value) -> Option<Result<String, String>> {
+    fn observe(
+        &mut self,
+        agent: &AgentId,
+        request: u64,
+        look: &Look,
+        mut report: Value,
+    ) -> Option<Result<String, String>> {
         if self.is_locked() {
             return Some(Err("the screen is locked".into()));
         }
         let screen = self.output_rect();
         report["screen"] = json!({ "width": screen.w.round(), "height": screen.h.round() });
-        let pointer = self.computer_pointer().unwrap_or(self.pointer);
+        let pointer = self.computer_pointer_of(agent).unwrap_or(self.pointer);
         report["pointer"] = json!([pointer.x.round(), pointer.y.round()]);
         report["windows"] = self.window_report();
         let (pixels_w, pixels_h) = self.output_pixels();
@@ -911,8 +1267,8 @@ impl Tileception {
         let capture = Capture { request, max: look.max, report };
         // Without those that timed out before a frame was drawn.
         let mut observing = std::mem::take(&mut self.computer.observing);
-        observing.retain(|request| self.reply_awaited(*request));
-        observing.insert(request);
+        observing.retain(|request, _| self.reply_awaited(*request));
+        observing.insert(request, agent.clone());
         self.computer.observing = observing;
         self.pending_captures
             .push(crate::capture::PendingCapture { region, target: crate::capture::CaptureTarget::Computer(capture) });
@@ -967,7 +1323,7 @@ impl Tileception {
     /// The captured pixels of an observation: scaled and encoded off the
     /// compositor thread, then sent.
     pub(crate) fn computer_captured(&mut self, capture: Capture, pixels: Result<(Vec<u8>, u32, u32), String>) {
-        if !self.computer.observing.contains(&capture.request) {
+        if !self.computer.observing.contains_key(&capture.request) {
             return;
         }
         let Some(sender) = self.computer_encoder() else {
@@ -988,7 +1344,7 @@ impl Tileception {
                 .loop_handle
                 .insert_source(receiver, |event, _, state| {
                     if let channel::Event::Msg(Encoded { request, mut report, picture }) = event
-                        && state.computer.observing.remove(&request)
+                        && state.computer.observing.remove(&request).is_some()
                     {
                         let reply = picture.map(|picture| {
                             if let Some(picture) = picture {
@@ -1008,9 +1364,9 @@ impl Tileception {
 }
 
 /// The longest a command's answer may take once it starts.
-fn budget(command: &ComputerCommand) -> Duration {
-    match command {
-        ComputerCommand::Act(steps, _) => {
+fn budget(call: &Call) -> Duration {
+    match call {
+        Call::Act(steps, _) => {
             let waits: u64 = steps.iter().map(Step::longest).sum();
             SETTLE_CAP * steps.len() as u32 + Duration::from_millis(waits) + Duration::from_secs(5)
         }
@@ -1088,7 +1444,7 @@ mod tests {
                 "look": {"max": [1024, 768]}}"#,
         )
         .unwrap();
-        let ComputerCommand::Act(steps, look) = command else { panic!("not act") };
+        let ComputerCommand::Call(_, Call::Act(steps, look)) = command else { panic!("not act") };
         assert_eq!(steps.len(), 6);
         assert_eq!(steps[0], Step::Click { x_pos: 10.0, y_pos: 20.0, button: Button::Left, modifiers: vec![] });
         assert_eq!(steps[1], Step::Type("hello".into()));
@@ -1100,8 +1456,9 @@ mod tests {
 
     #[test]
     fn observe_defaults_to_a_picture_that_fits_agents() {
-        assert_eq!(parse("observe"), Ok(ComputerCommand::Observe(Look::default())));
-        let ComputerCommand::Observe(look) = parse(r#"observe {"region": [0, 0, 200, 100], "image": false}"#).unwrap()
+        assert_eq!(parse("observe"), Ok(ComputerCommand::Call(AgentId::default(), Call::Observe(Look::default()))));
+        let ComputerCommand::Call(_, Call::Observe(look)) =
+            parse(r#"observe {"region": [0, 0, 200, 100], "image": false}"#).unwrap()
         else {
             panic!("not observe")
         };
@@ -1120,7 +1477,7 @@ mod tests {
 
     #[test]
     fn wait_for_names_a_window_and_has_a_timeout() {
-        let ComputerCommand::Act(steps, _) =
+        let ComputerCommand::Call(_, Call::Act(steps, _)) =
             parse(r#"act {"actions": [{"key": "Super+T"}, {"wait_for": {"window": "foot"}}]}"#).unwrap()
         else {
             panic!("not act")
@@ -1131,12 +1488,104 @@ mod tests {
 
     #[test]
     fn stop_is_text_but_consent_is_not() {
-        assert_eq!(parse("stop"), Ok(ComputerCommand::Stop));
-        assert_eq!(parse("check"), Ok(ComputerCommand::Check));
+        assert_eq!(parse("stop"), Ok(ComputerCommand::StopAll));
+        assert_eq!(parse("check"), Ok(ComputerCommand::Call(AgentId::default(), Call::Check)));
         assert!(parse("stop now").is_err());
         // Only the notification's buttons give consent: an agent cannot.
         assert!(parse("consent").is_err());
         assert!(parse("allow").is_err());
+        assert!(parse(&format!("as {WIZARD} consent")).is_err());
+        assert!(parse(&format!("as {WIZARD} allow")).is_err());
+    }
+
+    const WIZARD: &str = "0123456789abcdef0123456789abcdef";
+    const OTHER: &str = "fedcba9876543210fedcba9876543210";
+
+    fn agent_id(text: &str) -> AgentId {
+        AgentId::new(text).unwrap()
+    }
+
+    #[test]
+    fn a_registered_agent_commands_by_its_id() {
+        assert_eq!(
+            parse(&format!(r#"register {{"id": "{WIZARD}", "name": "Claude Code"}}"#)),
+            Ok(ComputerCommand::Register(agent_id(WIZARD), "Claude Code".into()))
+        );
+        assert!(parse(r#"register {"id": "", "name": "Claude Code"}"#).is_err());
+        assert!(parse("register").is_err());
+        assert_eq!(parse(&format!("as {WIZARD} check")), Ok(ComputerCommand::Call(agent_id(WIZARD), Call::Check)));
+        // Its own stop is not everyone's.
+        assert_eq!(parse(&format!("as {WIZARD} stop")), Ok(ComputerCommand::Call(agent_id(WIZARD), Call::Stop)));
+        let ComputerCommand::Call(agent, Call::Act(steps, _)) =
+            parse(&format!(r#"as {WIZARD} act {{"actions": [{{"type": "as  is"}}]}}"#)).unwrap()
+        else {
+            panic!("not act")
+        };
+        assert_eq!((agent, steps), (agent_id(WIZARD), vec![Step::Type("as  is".into())]));
+        assert!(parse("as observe").is_err());
+        assert!(parse(&format!("as {WIZARD}")).is_err());
+    }
+
+    /// Two registered agents, both waiting for an answer.
+    fn two_asking() -> Agents {
+        let mut agents = Agents::default();
+        for (number, (agent, name)) in [(WIZARD, "Wizard"), (OTHER, "Codex")].into_iter().enumerate() {
+            agents.register(agent_id(agent), name, number as u64).unwrap();
+            let known = agents.get_mut(&agent_id(agent)).unwrap();
+            known.consent = Consent::Asking(number as u32);
+            known.waiting.push((number as u64, Call::Check));
+        }
+        agents
+    }
+
+    #[test]
+    fn an_answer_and_a_stop_are_for_one_agent() {
+        let mut agents = two_asking();
+        assert_eq!(agents.asking(1), Some(agent_id(OTHER)));
+        assert_eq!(agents.answer(&agent_id(WIZARD), true), [(0, Call::Check)]);
+        assert_eq!(agents.get(&agent_id(WIZARD)).unwrap().consent, Consent::Allowed);
+        assert_eq!(agents.get(&agent_id(OTHER)).unwrap().consent, Consent::Asking(1));
+        assert_eq!(agents.get(&AgentId::default()).unwrap().consent, Consent::Unasked);
+        assert_eq!(agents.answer(&agent_id(OTHER), true).len(), 1);
+        assert_eq!(agents.stop(&agent_id(WIZARD)), (vec![], None));
+        assert_eq!(agents.get(&agent_id(WIZARD)).unwrap().consent, Consent::Unasked);
+        assert_eq!(agents.get(&agent_id(OTHER)).unwrap().consent, Consent::Allowed);
+        // Stopped while it is asked about: its calls and its notification end.
+        assert_eq!(two_asking().stop(&agent_id(OTHER)), (vec![(1, Call::Check)], Some(1)));
+    }
+
+    #[test]
+    fn a_refusal_holds_for_a_new_process_with_the_same_name() {
+        let mut agents = two_asking();
+        agents.answer(&agent_id(WIZARD), false);
+        assert_eq!(agents.get(&agent_id(OTHER)).unwrap().consent, Consent::Asking(1));
+        // Nor does the agent clear it by stopping.
+        agents.stop(&agent_id(WIZARD));
+        assert!(matches!(agents.get(&agent_id(WIZARD)).unwrap().consent, Consent::Refused(_)));
+        let (again, unrelated) = ("a".repeat(32), "b".repeat(32));
+        agents.register(agent_id(&again), "Wizard", 2).unwrap();
+        assert!(matches!(agents.get(&agent_id(&again)).unwrap().consent, Consent::Refused(_)));
+        agents.register(agent_id(&unrelated), "Claude Code", 3).unwrap();
+        assert_eq!(agents.get(&agent_id(&unrelated)).unwrap().consent, Consent::Unasked);
+    }
+
+    #[test]
+    fn an_id_is_registered_once_and_there_is_room_for_so_many() {
+        let mut agents = Agents::default();
+        agents.register(agent_id(WIZARD), "Wizard", 0).unwrap();
+        assert!(agents.register(agent_id(WIZARD), "Codex", 1).is_err());
+        for number in 1..AGENTS_MAX {
+            agents.register(agent_id(&format!("{number:032x}")), "Codex", number as u64).unwrap();
+        }
+        assert!(agents.register(agent_id(OTHER), "Codex", 99).unwrap_err().contains("32 agents"));
+    }
+
+    #[test]
+    fn a_name_is_shown_as_one_short_plain_line() {
+        assert_eq!(shown_name("Claude Code"), "Claude Code");
+        assert_eq!(shown_name("  <b>Two</b>\n lines\u{202e}"), "bTwo/b lines");
+        assert_eq!(shown_name("\u{200b} \n"), "Unnamed agent");
+        assert_eq!(shown_name(&"n".repeat(100)).chars().count(), NAME_MAX + 1);
     }
 
     #[test]
@@ -1158,7 +1607,7 @@ mod tests {
 
     #[test]
     fn modifiers_are_held_around_the_pointer_action_after_it_moves() {
-        let ComputerCommand::Act(steps, _) = parse(
+        let ComputerCommand::Call(_, Call::Act(steps, _)) = parse(
             r#"act {"actions": [{"click": {"x": 5, "y": 6, "modifiers": ["shift", "ctrl"]}},
                 {"drag": {"from": [0, 0], "to": [8, 0], "button": "middle", "modifiers": ["alt"]}}]}"#,
         )
@@ -1196,7 +1645,7 @@ mod tests {
 
     #[test]
     fn clicks_count_and_take_any_button() {
-        let ComputerCommand::Act(steps, _) = parse(
+        let ComputerCommand::Call(_, Call::Act(steps, _)) = parse(
             r#"act {"actions": [{"triple_click": {"x": 1, "y": 2}},
                 {"double_click": {"x": 1, "y": 2, "button": "right"}}]}"#,
         )
@@ -1212,7 +1661,7 @@ mod tests {
 
     #[test]
     fn a_button_and_a_key_can_be_held() {
-        let ComputerCommand::Act(steps, _) = parse(
+        let ComputerCommand::Call(_, Call::Act(steps, _)) = parse(
             r#"act {"actions": [{"mouse_down": {"x": 1, "y": 2, "modifiers": ["alt"]}}, {"move": {"x": 50, "y": 2}},
                 {"mouse_up": {}}, {"hold_key": {"key": "super+d", "ms": 600}},
                 {"scroll": {"x": 1, "y": 2, "notches": 3, "horizontal": true}}]}"#,

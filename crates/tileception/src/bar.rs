@@ -282,7 +282,7 @@ enum Hit {
     Notifications,
     Tray(crate::tray::Slot),
     Bar,
-    /// Stops the agent using the screen.
+    /// Stops the agent using the screen, or lists them when there are more.
     Computer,
 }
 
@@ -327,7 +327,7 @@ enum ChipKind {
     Network,
     /// The event on now, or else the next today, from `[calendar]`.
     Event,
-    /// An agent may use the screen: stops it.
+    /// Agents may use the screen: stops the only one, or lists them.
     Computer,
 }
 
@@ -792,8 +792,8 @@ impl Tileception {
             chips.push((ChipKind::Network, label));
         }
         // First, so it is never pushed out of sight.
-        if self.computer_in_control() {
-            chips.insert(0, (ChipKind::Computer, "Stop agent".to_string()));
+        if let Some(label) = self.computer_chip_label() {
+            chips.insert(0, (ChipKind::Computer, label));
         }
         if let Some((label, _)) = self.updates.chip().filter(|_| self.updates_available()) {
             chips.push((ChipKind::Updates, label));
@@ -863,7 +863,7 @@ impl Tileception {
             .zip(&ids)
             .map(|(chip, chip_id)| (arranged.iter().position(|known| *known == chip_id).unwrap_or(usize::MAX), chip))
             .collect();
-        // Keep Stop agent first so it is never pushed out of sight.
+        // Keep the agents' chip first so it is never pushed out of sight.
         placed.sort_by_key(|(place, (kind, _))| (*kind != ChipKind::Computer, *place));
         placed.into_iter().map(|(_, chip)| chip).collect()
     }
@@ -1179,9 +1179,7 @@ impl Tileception {
     fn bar_activate_hit(&mut self, hit: Hit) {
         match hit {
             Hit::Launcher => self.shell_launcher(),
-            Hit::Computer => {
-                let _ = self.computer(crate::computer::ComputerCommand::Stop);
-            }
+            Hit::Computer => self.computer_chip_clicked(),
             Hit::Doctor => match unseen_error(self.bar.seen_error) {
                 Some((seq, message)) => {
                     self.bar.seen_error = seq;
@@ -1301,6 +1299,16 @@ impl Tileception {
         layout
             .as_ref()
             .and_then(|placed| placed.chips.iter().find(|chip| matches!(chip.kind, ChipKind::Updates)))
+            .map(|chip| chip.rect)
+            .unwrap_or_else(|| self.calendar_clock(layout.as_ref()))
+    }
+
+    /// Where the agents' chip is, or the clock while the chip is not shown.
+    pub(crate) fn computer_chip_rect(&self) -> Rect {
+        let layout = self.bar_layout();
+        layout
+            .as_ref()
+            .and_then(|placed| placed.chips.iter().find(|chip| matches!(chip.kind, ChipKind::Computer)))
             .map(|chip| chip.rect)
             .unwrap_or_else(|| self.calendar_clock(layout.as_ref()))
     }
@@ -1679,7 +1687,7 @@ impl Tileception {
             }
             ChipKind::Computer => {
                 (look.icon, look.tint) = (ChipIcon::Glyph(glyph::MOUSE), theme.danger);
-                look.lit = hit == Some(Hit::Computer);
+                look.lit = hit == Some(Hit::Computer) || self.computer_agents_open();
             }
             ChipKind::Event => {
                 look.icon = ChipIcon::Glyph(glyph::CALENDAR);

@@ -303,7 +303,7 @@ Shell:
                             skip the screenshot with {\"image\": false}
   computer act JSON         run actions and report the resulting screen
   computer check            check whether computer use is allowed and ask if needed
-  computer stop             stop computer use and revoke access
+  computer stop             stop computer use and revoke access for every agent
   updates                   list pending updates and other maintenance tasks
   updates check             refresh the package lists (asks for your password)
   updates install [security|package...]

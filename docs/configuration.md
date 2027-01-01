@@ -1057,11 +1057,27 @@ the device file and survives imports and refreshes.
 Agents can see your screen and use your windows. This includes Wizard's agent
 and any agent configured with `tileception computer-mcp` as an MCP server (see
 [Development](development.md#computer-use)). On an agent's first attempt to
-observe or act in a session, a notification prompts you for permission.
-**Allow** grants access until you log out or click **Stop agent** in the bar,
-which also stops any running actions. **Don't allow**, or closing the
-notification, blocks agents for five minutes. Locking the screen also stops
+observe or act, a notification names it and prompts you for permission.
+**Allow** grants access to that agent only, until it quits, you log out or you
+stop it. **Don't allow**, or closing the notification, blocks the agent for
+five minutes, also if it restarts under the same name. Locking the screen stops
 running actions and blocks screenshots until you unlock.
+
+While one agent has access, the bar shows **Stop** with its name. Click it to
+take the access back and stop any running actions. With several agents, the bar
+shows how many there are. Click it for a list with a **Stop** button for each
+and **Stop all**.
+
+Wizard's agent is called Wizard. Other agents choose their own name, and
+Tileception cannot check it. The name helps you tell agents apart. It does not
+protect you from a program that pretends to be another one. Commands run as
+`tileception msg computer` count as one agent, called Command line, which
+keeps its access until you log out or stop it.
+
+Agents take turns, one list of actions at a time. Each has its own pointer
+position and types into the window it last clicked itself, whatever other
+agents click in between. A menu that one agent leaves open closes when another
+agent acts.
 
 An agent can click and type anywhere. In your windows it uses its own pointer
 and keyboard alongside yours. Its pointer (an arrow with a small accent

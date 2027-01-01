@@ -141,6 +141,8 @@ pub(crate) enum Builtin {
     /// The clock's calendar.
     Calendar,
     Network,
+    /// The agents that may use the screen.
+    Agents,
 }
 
 impl BlockKey {

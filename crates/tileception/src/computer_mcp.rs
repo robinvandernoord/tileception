@@ -7,6 +7,10 @@
 //! this server converts them to screen coordinates, so a screen scaled for
 //! HiDPI or a picture made smaller to save tokens does not change what the
 //! agent has to do.
+//!
+//! It registers as an agent of its own with a name, so the person allows and
+//! stops it apart from others, and keeps that connection open as long as it
+//! runs ([`Registration`]).
 
 use std::io::{BufRead, Write};
 
@@ -18,6 +22,9 @@ use crate::computer_atspi::Element;
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /// The command socket reads lines of up to 64 KiB.
 const LINE_LIMIT: usize = 60 * 1024;
+/// The environment variable with the agent's name, for a program that starts
+/// this server and knows better than the MCP client what to call it.
+pub(crate) const NAME: &str = "TILECEPTION_AGENT_NAME";
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
@@ -136,8 +143,8 @@ fn tools() -> Value {
         },
         {
             "name": "stop",
-            "description": "Ends computer use, when the person asks or you are done: takes your pointer off the \
-                screen. The person is asked again before you next use it.",
+            "description": "Ends your computer use, when the person asks or you are done: takes your pointer off \
+                the screen. Other agents keep theirs. The person is asked again before you next use it.",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
@@ -154,15 +161,84 @@ fn tools() -> Value {
     ])
 }
 
-/// Asks the compositor; its error as text.
-type Ask = dyn FnMut(&[String]) -> Result<String, String>;
+/// Asks the compositor as the agent with this name; its error as text.
+type Ask = dyn FnMut(&str, &[String]) -> Result<String, String>;
 
-fn ask_compositor(words: &[String]) -> Result<String, String> {
-    let reply = crate::ipc::request(words).map_err(|error| format!("Tileception: {error}"))?;
+/// The compositor's reply, or its error.
+fn answered(reply: std::io::Result<String>) -> Result<String, String> {
+    let reply = reply.map_err(|error| format!("Tileception: {error}"))?;
     match reply.strip_prefix("error: ") {
         Some(error) => Err(error.trim().to_string()),
         None => Ok(reply),
     }
+}
+
+/// This process as an agent the compositor knows: its id, and the connection
+/// by which the compositor sees that it still runs.
+struct Registration {
+    agent: String,
+    connection: crate::ipc::Kept,
+}
+
+/// Registers with the compositor; `None` for one from before agents had ids,
+/// still running after an update.
+fn register(name: &str) -> Result<Option<Registration>, String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|error| format!("no randomness: {error}"))?;
+    let agent = format!("{:032x}", u128::from_ne_bytes(bytes));
+    let about = json!({ "id": agent, "name": name }).to_string();
+    let (connection, reply) = crate::ipc::request_kept(&["computer".into(), "register".into(), about])
+        .map_err(|error| format!("Tileception: {error}"))?;
+    Ok(registered(reply)?.then_some(Registration { agent, connection }))
+}
+
+/// Whether the compositor took the registration, or does not know how to.
+fn registered(reply: String) -> Result<bool, String> {
+    match answered(Ok(reply)) {
+        Ok(reply) if reply.trim() == "registered" => Ok(true),
+        Ok(_) => Err("Tileception closed the connection.".into()),
+        // What an older one says to any command it does not know.
+        Err(error) if error.starts_with("computer takes ") => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The command's words with the agent's id in them.
+fn as_agent(agent: Option<&str>, words: &[String]) -> Vec<String> {
+    let mut words = words.to_vec();
+    if let Some(agent) = agent {
+        words.splice(1..1, ["as".to_string(), agent.to_string()]);
+    }
+    words
+}
+
+/// Asks the running compositor, registering first and again when the
+/// connection was lost, such as after it restarted.
+fn ask_compositor() -> Box<Ask> {
+    let mut registration: Option<Registration> = None;
+    Box::new(move |name, words| {
+        if !registration.as_ref().is_some_and(|known| known.connection.is_open()) {
+            registration = register(name)?;
+        }
+        let agent = registration.as_ref().map(|known| known.agent.as_str());
+        answered(crate::ipc::request(&as_agent(agent, words)))
+    })
+}
+
+/// What to call the agent: the name Tileception or another program that
+/// started this server gave it, else what the MCP client calls itself. The
+/// compositor names one without any.
+fn agent_name(given: Option<String>, client: &Value) -> String {
+    let named = |name: &str| !name.trim().is_empty();
+    given
+        .filter(|name| named(name))
+        .or_else(|| {
+            let names = [&client["title"], &client["name"]];
+            names.into_iter().filter_map(Value::as_str).find(|name| named(name)).map(str::to_string)
+        })
+        // Only its start is shown, and a command has to fit a line.
+        .map(|name| name.chars().take(200).collect())
+        .unwrap_or_default()
 }
 
 /// The controls on screen, from accessibility (`computer_atspi.rs`).
@@ -189,6 +265,8 @@ impl Controls for crate::computer_atspi::Atspi {
 struct Server {
     frame: Option<Frame>,
     ask: Box<Ask>,
+    /// What the agent is called, known once the client introduced itself.
+    name: String,
     controls: Option<Box<dyn Controls>>,
     /// The elements of the last list given, by position: `e1` is the first.
     elements: Vec<Element>,
@@ -206,7 +284,7 @@ impl Server {
         if line.len() > LINE_LIMIT {
             return Err("Too many actions for one call.".into());
         }
-        let reply = (self.ask)(&["computer".into(), verb.into(), line])?;
+        let reply = (self.ask)(&self.name, &["computer".into(), verb.into(), line])?;
         serde_json::from_str(&reply).map_err(|error| format!("Unexpected response from Tileception: {error}"))
     }
 
@@ -248,7 +326,7 @@ impl Server {
             }
             "act" => self.act(arguments),
             "stop" => {
-                (self.ask)(&["computer".into(), "stop".into()])?;
+                (self.ask)(&self.name, &["computer".into(), "stop".into()])?;
                 self.frame = None;
                 self.elements.clear();
                 Ok(
@@ -316,7 +394,7 @@ impl Server {
                 // Accessibility goes past the compositor, so it is asked
                 // first: the person may have stopped the agent, or locked
                 // the screen, since the list the element is from.
-                if let Err(why) = (self.ask)(&["computer".into(), "check".into()]) {
+                if let Err(why) = (self.ask)(&self.name, &["computer".into(), "check".into()]) {
                     if index == 0 {
                         return Err(why);
                     }
@@ -506,7 +584,10 @@ impl Server {
         let method = message["method"].as_str().unwrap_or_default();
         let params = &message["params"];
         let result = match method {
-            "initialize" => Ok(initialized(params)),
+            "initialize" => {
+                self.name = agent_name(std::env::var(NAME).ok(), &params["clientInfo"]);
+                Ok(initialized(params))
+            }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tools() })),
             "tools/call" => match params["name"].as_str() {
@@ -540,7 +621,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             None
         }
     };
-    let mut server = Server { frame: None, ask: Box::new(ask_compositor), controls, elements: Vec::new() };
+    let name = agent_name(std::env::var(NAME).ok(), &Value::Null);
+    let mut server = Server { frame: None, ask: ask_compositor(), name, controls, elements: Vec::new() };
     let stdout = std::io::stdout();
     for line in std::io::stdin().lock().lines() {
         let line = line.map_err(|error| error.to_string())?;
@@ -573,11 +655,11 @@ mod tests {
         let asked = Rc::new(RefCell::new(Vec::new()));
         let log = asked.clone();
         let mut replies = replies.into_iter();
-        let ask = move |words: &[String]| {
+        let ask = move |_: &str, words: &[String]| {
             log.borrow_mut().push(words.to_vec());
             replies.next().map(|reply| reply.to_string()).ok_or_else(|| "no reply".to_string())
         };
-        (Server { frame: None, ask: Box::new(ask), controls: None, elements: Vec::new() }, asked)
+        (Server { frame: None, ask: Box::new(ask), name: String::new(), controls: None, elements: Vec::new() }, asked)
     }
 
     fn report(scale: f64) -> Value {
@@ -741,6 +823,31 @@ mod tests {
         server.call("observe", &json!({})).unwrap();
         let error = server.call("act", &json!({ "actions": [{ "press": "e9" }] })).unwrap_err();
         assert!(error.contains("no element e9"), "{error}");
+    }
+
+    #[test]
+    fn the_agent_is_called_what_its_starter_or_client_says() {
+        let client = json!({ "name": "claude-code", "title": "Claude Code", "version": "2" });
+        assert_eq!(agent_name(Some("Wizard".into()), &client), "Wizard");
+        assert_eq!(agent_name(Some(" ".into()), &client), "Claude Code");
+        assert_eq!(agent_name(None, &json!({ "name": "codex", "title": "" })), "codex");
+        assert_eq!(agent_name(None, &Value::Null), "");
+        assert_eq!(agent_name(None, &json!({ "name": "a".repeat(100_000) })).len(), 200);
+    }
+
+    #[test]
+    fn every_command_carries_the_id_unless_the_compositor_is_older() {
+        for command in ["observe", "act", "check", "stop"] {
+            let words = ["computer".to_string(), command.to_string()];
+            assert_eq!(as_agent(Some("abc"), &words), ["computer", "as", "abc", command]);
+            assert_eq!(as_agent(None, &words), words);
+        }
+        assert_eq!(registered("registered\n".into()), Ok(true));
+        let older = "error: computer takes \"observe [JSON]\", \"act JSON\", \"check\" or \"stop\"\n";
+        assert_eq!(registered(older.into()), Ok(false));
+        // Anything else is not a reason to go without an id.
+        assert!(registered("error: computer: 32 agents are registered already\n".into()).is_err());
+        assert!(registered(String::new()).is_err());
     }
 
     #[test]
