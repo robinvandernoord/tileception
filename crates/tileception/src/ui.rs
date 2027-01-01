@@ -146,6 +146,9 @@ impl Tileception {
         if self.password_prompt.is_some() {
             return self.password_prompt_pointer_target(point);
         }
+        if self.resume_asking() {
+            return self.resume_prompt_pointer_target(point);
+        }
         if self.power_menu.is_some() {
             return self.power_pointer_target(point);
         }
@@ -247,6 +250,7 @@ impl Tileception {
         }
         (self.feedback.is_some()
             || self.password_prompt.is_some()
+            || self.resume_asking()
             || self.power_menu.is_some()
             || (self.launcher.open && self.launcher_takes(point))
             || self.doctor_contains(point)

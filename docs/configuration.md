@@ -718,6 +718,28 @@ with the same name in your user autostart directory and set `Hidden=true` under
 XDG autostart entries are skipped in nested instances. Avoid adding a program
 to `general.autostart` if an XDG entry already starts it.
 
+## Resuming the last session
+
+Tileception can offer to open your windows again after a restart. This is off
+by default. Turn on **Resume last session** under **Settings > Lock & session**,
+or set:
+
+```toml
+[general]
+resume_session = true
+```
+
+From then on, each new session first asks whether to
+[resume where you left off](usage.md#resuming-the-last-session). While the
+setting is on, Tileception keeps the app IDs and positions of your open
+windows in `~/.local/state/tileception/session.toml`, without their titles or
+contents. Turning it off deletes that file.
+
+`general.restore_layout` is a separate setting: it only puts windows back when
+you open the apps yourself. You don't need it to resume a session.
+
+Nested instances never save or resume a session.
+
 ## Keyboard, touchpad and pointer
 
 ### Keyboard

@@ -400,6 +400,29 @@ If a game keeps the grab, switch back to it or close it before typing elsewhere.
 | Super+Caps Lock | Switch [game mode](#game-mode) on or off |
 | Super+Shift+E   | End the Tileception session              |
 
+### Resuming the last session
+
+With [`resume_session`](configuration.md#resuming-the-last-session) on,
+Tileception asks after a restart, or when you log in again, whether to resume
+where you left off. The prompt lists the apps that were open.
+
+- **Resume** (**Enter**) starts those apps and puts their windows back: on the
+  same screen and [split area](#split-screens), with the same tiles, tabs,
+  floating positions, pins and saved views. Windows that were minimized are
+  minimized again.
+- **Start fresh** (**Escape**) opens nothing and forgets the old session.
+
+Tileception starts each app the way the launcher does, so documents, browser
+tabs and terminal sessions only return if the app restores them itself.
+Dialogs and programs without a desktop entry are not reopened, and a window
+that was fullscreen returns to its tile. If a screen is no longer connected,
+its windows open on the screen in use.
+
+An app with several windows opens them one by one, a few seconds apart, since
+some apps bring back all their windows themselves. Apps that already start
+with the session are not started twice. Tileception stops waiting for missing
+windows after a minute.
+
 ### Launcher and notifications
 
 Press **Super**, type an application or window name, and press **Enter** to

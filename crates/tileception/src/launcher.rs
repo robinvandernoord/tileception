@@ -2113,6 +2113,19 @@ impl Tileception {
         }
     }
 
+    /// Starts an app that was not chosen in the launcher.
+    pub(crate) fn start_app(&self, app_id: &str) {
+        if let Some(command) = self.launcher.index.get(app_id).map(|app| self.app_command(app)) {
+            self.spawn_app(Some(app_id), "sh", &["-c".into(), command]);
+        }
+    }
+
+    /// Windows are about to open: the welcome screen does not wait for them.
+    pub(crate) fn launcher_makes_way(&mut self) {
+        self.launcher.quiet_until = Some(Instant::now() + HOME_QUIET);
+        self.close_launcher();
+    }
+
     /// Starts an app's command line and counts it towards its usage.
     fn launch_command(&mut self, command: String, app_id: &str) {
         if self.launcher.home {

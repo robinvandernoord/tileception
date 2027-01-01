@@ -101,17 +101,17 @@ pub struct Outputs {
 
 /// Identifies a screen for saved desktop state by connector name and optional
 /// EDID monitor identity (shared by identical monitors without serial numbers).
-#[derive(Debug, Clone, PartialEq)]
-struct ScreenKey {
-    connector: String,
-    monitor: Option<String>,
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ScreenKey {
+    pub(crate) connector: String,
+    pub(crate) monitor: Option<String>,
 }
 
 impl ScreenKey {
     /// Finds the index of the matching entry in `saved`:
     /// 1. Exact `(connector, monitor)` match.
     /// 2. Unique `monitor` match on a different connector (when `self.monitor` is `Some`).
-    fn find<'a>(&self, saved: impl IntoIterator<Item = &'a ScreenKey>) -> Option<usize> {
+    pub(crate) fn find<'a>(&self, saved: impl IntoIterator<Item = &'a ScreenKey>) -> Option<usize> {
         let saved: Vec<&ScreenKey> = saved.into_iter().collect();
         if let Some(index) = saved.iter().position(|key| *key == self) {
             return Some(index);
@@ -731,7 +731,7 @@ impl Tileception {
     }
 
     /// Key for remembering a disconnected output's desktops (connector + EDID identity).
-    fn screen_key(&self, output: &Output) -> ScreenKey {
+    pub(crate) fn screen_key(&self, output: &Output) -> ScreenKey {
         ScreenKey { connector: output.name(), monitor: crate::edid::identity(output) }
     }
 

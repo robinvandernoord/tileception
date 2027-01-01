@@ -393,6 +393,7 @@ impl Tileception {
         let covered = self.shot.is_some()
             || self.colour_pick.is_some()
             || self.password_prompt.is_some()
+            || self.resume_asking()
             || self.feedback.is_some();
         let pointer = self.seat.get_pointer().expect("seat has a pointer");
         !covered

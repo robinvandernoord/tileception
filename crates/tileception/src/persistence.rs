@@ -34,18 +34,19 @@ struct SessionLayout {
     windows: Vec<WindowRecord>,
 }
 
-struct WriterState {
-    pending: Option<(PathBuf, SessionLayout)>,
+struct WriterState<T> {
+    pending: Option<(PathBuf, T)>,
     closed: bool,
 }
 
-struct Writer {
-    shared: Arc<(Mutex<WriterState>, Condvar)>,
+/// Writes the latest of what it is given to its file, on a thread of its own.
+pub(crate) struct Writer<T: Serialize + Send + 'static> {
+    shared: Arc<(Mutex<WriterState<T>>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl Writer {
-    fn start() -> std::io::Result<Self> {
+impl<T: Serialize + Send + 'static> Writer<T> {
+    pub(crate) fn start() -> std::io::Result<Self> {
         let shared = Arc::new((Mutex::new(WriterState { pending: None, closed: false }), Condvar::new()));
         let worker = shared.clone();
         let thread = thread::Builder::new().name("tileception-layout-writer".into()).spawn(move || {
@@ -68,7 +69,7 @@ impl Writer {
         Ok(Self { shared, thread: Some(thread) })
     }
 
-    fn send(&self, path: PathBuf, snapshot: SessionLayout) {
+    pub(crate) fn send(&self, path: PathBuf, snapshot: T) {
         let mut guard = self.shared.0.lock().expect("layout writer mutex");
         guard.pending = Some((path, snapshot));
         self.shared.1.notify_one();
@@ -86,7 +87,7 @@ impl Writer {
     }
 }
 
-impl Drop for Writer {
+impl<T: Serialize + Send + 'static> Drop for Writer<T> {
     fn drop(&mut self) {
         self.finish();
     }
@@ -98,7 +99,7 @@ pub struct Persistence {
     matched: HashMap<WindowId, WindowId>,
     pending: Option<(PathBuf, SessionLayout)>,
     timer: Option<RegistrationToken>,
-    writer: Option<Writer>,
+    writer: Option<Writer<SessionLayout>>,
 }
 
 impl Persistence {
@@ -114,7 +115,12 @@ impl Persistence {
 
 impl Tileception {
     pub fn restore_window_layout(&mut self, window: WindowId) {
-        if !self.config.file.general.restore_layout || self.all_outputs().len() > 1 || self.has_split() {
+        // A resumed session places its windows itself.
+        if self.is_reopening()
+            || !self.config.file.general.restore_layout
+            || self.all_outputs().len() > 1
+            || self.has_split()
+        {
             return;
         }
         self.persistence.matched.retain(|_, live| self.windows.contains_key(live));
@@ -131,19 +137,40 @@ impl Tileception {
         {
             self.persistence.matched.insert(record.window_id, window);
         }
+        let complete = self.persistence.matched.len() >= saved.windows.len();
+        let layout = saved.layout.clone();
+        let matched = self.persistence.matched.clone();
+        let now = self.now();
+        if !self.lay_out_saved(&layout, &matched, now) {
+            tracing::warn!("saved layout is invalid; keeping the current layout");
+            self.persistence.saved = None;
+            return;
+        }
+        self.world.focus_window(window, now);
+        if complete {
+            self.persist_layout();
+        }
+    }
+
+    /// Lays the context area out as `layout`, with the open windows that
+    /// `matched` gives for its own. Other open windows are added beside them.
+    /// False, with nothing changed, when the layout is not valid.
+    pub(crate) fn lay_out_saved(
+        &mut self,
+        layout: &LayoutSnapshot,
+        matched: &HashMap<WindowId, WindowId>,
+        now: f64,
+    ) -> bool {
         let extras: Vec<_> = self
             .world
             .tree()
             .windows_in(self.world.tree().root())
             .into_iter()
-            .filter(|live| !self.persistence.matched.values().any(|matched| matched == live))
+            .filter(|live| !matched.values().any(|matched| matched == live))
             .map(|live| (live, self.world.float_rect(live)))
             .collect();
-        let now = self.now();
-        if !self.world.restore_layout(&saved.layout, &self.persistence.matched, now) {
-            tracing::warn!("saved layout is invalid; keeping the current layout");
-            self.persistence.saved = None;
-            return;
+        if !self.world.restore_layout(layout, matched, now) {
+            return false;
         }
         for (extra, float) in extras {
             self.world.add_window(extra, if float.is_some() { Placement::Float } else { Placement::Dock }, now);
@@ -151,11 +178,19 @@ impl Tileception {
                 self.world.set_float_rect(extra, rect);
             }
         }
-        self.world.focus_window(window, now);
-        let complete = self.persistence.matched.len() >= saved.windows.len();
-        if complete {
-            self.persist_layout();
-        }
+        true
+    }
+
+    /// The windows will be placed some other way.
+    pub(crate) fn forget_saved_layout(&mut self) {
+        self.persistence.saved = None;
+        self.persistence.matched.clear();
+    }
+
+    /// Whether this instance keeps its windows for the next one: the
+    /// desktop does, a nested or headless one leaves the files alone.
+    pub(crate) fn keeps_session(&self) -> bool {
+        !self.nested && (self.headless.is_none() || std::env::var_os("TILECEPTION_PERSIST_HEADLESS").is_some())
     }
 
     pub fn persist_layout(&mut self) {
@@ -163,7 +198,7 @@ impl Tileception {
             return;
         }
         // Empty desktops and application teardown at logout must not erase the layout.
-        if self.nested || self.headless.is_some() && std::env::var_os("TILECEPTION_PERSIST_HEADLESS").is_none() {
+        if !self.keeps_session() {
             return;
         }
         let mut ids = self.world.tree().windows_in(self.world.tree().root());
@@ -239,7 +274,7 @@ impl Tileception {
     }
 }
 
-fn write_layout(path: &Path, snapshot: &SessionLayout) -> std::io::Result<()> {
+fn write_layout(path: &Path, snapshot: &impl Serialize) -> std::io::Result<()> {
     let data = toml::to_string(snapshot).map_err(std::io::Error::other)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -250,8 +285,13 @@ fn write_layout(path: &Path, snapshot: &SessionLayout) -> std::io::Result<()> {
 }
 
 fn layout_path() -> PathBuf {
+    state_file("layout.toml")
+}
+
+/// A file in Tileception's state directory.
+pub(crate) fn state_file(name: &str) -> PathBuf {
     let root = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
-    root.join("tileception/layout.toml")
+    root.join("tileception").join(name)
 }

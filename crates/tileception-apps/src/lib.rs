@@ -166,6 +166,24 @@ impl AppIndex {
         found.find(|app| !app.hidden).or(Some(first))
     }
 
+    /// The application a window belongs to, by its Wayland app ID or X11
+    /// class: the entry of that name, else one that declares it
+    /// (`StartupWMClass`), else one that runs a program of that name. Case
+    /// does not matter, since X11 classes are often capitalised.
+    pub fn by_window(&self, app_id: &str) -> Option<&App> {
+        if app_id.is_empty() {
+            return None;
+        }
+        let desktop_id = format!("{app_id}.desktop");
+        let declares = |app: &&App| app.wm_class.as_ref().is_some_and(|class| class.eq_ignore_ascii_case(app_id));
+        self.get(&desktop_id)
+            .or_else(|| self.apps.values().find(|app| !app.hidden && declares(app)))
+            .or_else(|| self.apps.values().find(declares))
+            .or_else(|| self.apps.values().find(|app| app.desktop_id.eq_ignore_ascii_case(&desktop_id)))
+            .or_else(|| self.by_program(Path::new(app_id)))
+            .or_else(|| self.by_program(Path::new(&app_id.to_lowercase())))
+    }
+
     pub fn refresh(&mut self) {
         self.apps.clear();
         self.normalized.clear();

@@ -51,12 +51,23 @@ pub enum Node {
     Desktop { floats: Vec<WindowId>, shown: bool },
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind")]
 pub enum LayoutNode {
     Split { axis: Axis, children: Vec<LayoutNode>, weights: Vec<f64> },
     Tile { views: Vec<WindowId>, selected: usize },
     Desktop { floats: Vec<WindowId>, shown: bool },
+}
+
+impl LayoutNode {
+    /// Whether a window is in this part of the layout, tiled or floating.
+    pub fn contains(&self, window: WindowId) -> bool {
+        match self {
+            LayoutNode::Split { children, .. } => children.iter().any(|child| child.contains(window)),
+            LayoutNode::Tile { views, .. } => views.contains(&window),
+            LayoutNode::Desktop { floats, .. } => floats.contains(&window),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

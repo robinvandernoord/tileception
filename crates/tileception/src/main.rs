@@ -94,6 +94,7 @@ mod power;
 mod read_slots;
 mod remote_desktop;
 mod render;
+mod resume;
 mod rounded;
 mod rules;
 mod scale;
@@ -464,6 +465,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if state.session_services {
         state.pending_autostart = tileception_apps::autostart_entries();
     }
+    state.start_resume();
     state.start_xwayland();
     state.init_launcher();
     state.init_icons();
@@ -490,6 +492,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Logging out, quitting and restarting close no windows.
     state.remember_doctor_window();
     state.flush_layout();
+    state.flush_session();
     state.stop_plugins();
     if state.restart {
         return Err(restart_in_place().into());

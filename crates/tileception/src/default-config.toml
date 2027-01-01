@@ -46,6 +46,10 @@ autostart = []
 # Experimental app-matched layout persistence is disabled unless opted into.
 # It does nothing with several screens or while a screen is split.
 # restore_layout = false
+# After you restart the computer or log in again, ask whether to reopen the
+# apps that were open and put their windows back. Remembers the open apps in
+# ~/.local/state/tileception/session.toml while on.
+# resume_session = false
 # Suspend is enabled by default. Set false to disable the power-menu action.
 # suspend_enabled = true
 # [binds] below adds to and overrides the built-in bindings, so new built-in

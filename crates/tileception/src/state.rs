@@ -295,6 +295,8 @@ pub struct Tileception {
     pub bar: crate::bar::Bar,
     pub tray: crate::tray::Tray,
     pub persistence: crate::persistence::Persistence,
+    /// Reopening the last session's windows.
+    pub resume: crate::resume::Resume,
     pub idle: crate::idle::Idle,
     pub game: crate::game::GameMode,
     pub fifo: crate::frame_timing::Fifo,
@@ -531,6 +533,7 @@ impl Tileception {
             bar: Default::default(),
             tray: Default::default(),
             persistence: crate::persistence::Persistence::load(),
+            resume: Default::default(),
             idle: Default::default(),
             game: Default::default(),
             kept_keys: Default::default(),
@@ -849,6 +852,7 @@ impl Tileception {
         } else if rule.fullscreen {
             self.set_fullscreen(window_id, true);
         }
+        self.place_resumed(window_id);
     }
 
     /// The window a dialog belongs to: its xdg-shell parent, named by the
@@ -1014,6 +1018,7 @@ impl Tileception {
     /// they redraw during the animation. In Overview nothing is resized: the
     /// windows keep the size they have when framed and are drawn scaled.
     pub fn apply_layout(&mut self) {
+        self.session_changed();
         // A window with a modal dialog open cannot be used until the dialog
         // is answered: focusing it, however, focuses the dialog.
         if let Some(dialog) = self.world.focus().and_then(|focus| self.modal_dialog_of(focus)) {
@@ -1113,6 +1118,7 @@ impl Tileception {
             self.lock_surface().map(|surface| KeyboardFocus::Wayland(surface.clone()))
         } else if self.feedback.is_some()
             || self.password_prompt.is_some()
+            || self.resume_asking()
             || self.power_menu.is_some()
             || self.colour_pick.is_some()
             || self.shot.is_some()

@@ -241,6 +241,12 @@ send separate events at your own pace, as handoff pages do. For example, run
 `touch down 0 300 400`, `touch down 1 380 400`, `touch move 0 300 380` and
 `touch up 0`.
 
+Headless instances neither save nor restore windows between runs. Set
+`TILECEPTION_PERSIST_HEADLESS=1` to try `general.restore_layout` and
+`general.resume_session` there. Give the instance its own `HOME`, or
+`XDG_STATE_HOME` and `XDG_CONFIG_HOME`, so that it does not overwrite your
+desktop's `layout.toml` and `session.toml`.
+
 ### Computer use
 
 `tileception computer-mcp` exposes computer use over MCP on stdio. Its four

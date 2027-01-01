@@ -77,6 +77,8 @@ pub enum Command {
     Unlock,
     /// A key pressed while the power menu is open (not available as text).
     PowerMenuKey(u32),
+    /// A key for the prompt that offers to resume the last session.
+    ResumeKey(u32),
     /// A key pressed in the feedback confirmation.
     FeedbackKey(u32, crate::config::Mods),
     /// Process launcher input after Smithay releases its keyboard lock.
@@ -848,6 +850,7 @@ impl Tileception {
             }
             Command::NotificationPanelKey(sym, mods) => self.notification_panel_key(sym, mods),
             Command::PowerMenuKey(sym) => self.power_menu_key(sym),
+            Command::ResumeKey(sym) => self.resume_prompt_key(sym),
             Command::LauncherKey(sym, mods) => self.launcher_key(sym, mods),
             Command::Settings => self.toggle_settings(),
             Command::SettingsKey(sym, mods) => self.settings_key(sym, mods),

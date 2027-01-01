@@ -253,7 +253,7 @@ pub struct World {
     float_room: Option<Rect>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LayoutSnapshot {
     pub root: crate::tree::LayoutNode,
     pub floats: Vec<(WindowId, Rect)>,

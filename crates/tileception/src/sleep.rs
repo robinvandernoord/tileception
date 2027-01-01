@@ -3,6 +3,8 @@
 //! desktop never shows on waking, however sleep was asked for: the power
 //! menu, a closed lid, `systemctl suspend` or a nearly empty battery. logind
 //! goes ahead anyway after its delay (five seconds by default).
+//!
+//! Also hears of the computer shutting down, for [`crate::resume`].
 
 use std::os::fd::OwnedFd;
 
@@ -15,6 +17,8 @@ enum Event {
     Inhibitor(OwnedFd),
     Preparing,
     Woke,
+    /// The computer is shutting down, or (false) no longer is.
+    Shutdown(bool),
 }
 
 #[derive(Default)]
@@ -73,6 +77,8 @@ impl Tileception {
                 self.refresh_battery();
                 self.wake_udev();
             }
+            Event::Shutdown(true) => self.session_shutting_down(false),
+            Event::Shutdown(false) => self.session_goes_on(),
         }
     }
 
@@ -125,6 +131,15 @@ fn watch(events: &channel::Sender<Event>) -> zbus::Result<()> {
     };
     // Listening first, so no signal falls between the two.
     let signals = manager.receive_signal("PrepareForSleep")?;
+    let shutdowns = manager.receive_signal("PrepareForShutdown")?;
+    let sender = events.clone();
+    std::thread::Builder::new().name("tileception-shutdown".into()).spawn(move || {
+        for message in shutdowns {
+            if let Ok(starting) = message.body().deserialize() {
+                let _ = sender.send(Event::Shutdown(starting));
+            }
+        }
+    })?;
     let _ = events.send(inhibit()?);
     for message in signals {
         let starting: bool = message.body().deserialize()?;

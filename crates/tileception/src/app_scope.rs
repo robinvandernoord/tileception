@@ -268,7 +268,7 @@ fn unit_name(cmd: &str, args: &[String], app_id: Option<&str>, invocation: &str,
 }
 
 /// The program `cmd` with `args` runs, in the characters a unit name allows.
-fn program_name(cmd: &str, args: &[String]) -> String {
+pub(crate) fn program_name(cmd: &str, args: &[String]) -> String {
     let program = if cmd == "sh" && args.first().map(String::as_str) == Some("-c") {
         let line = args.get(1).map(String::as_str).unwrap_or_default();
         let mut words = line.split_whitespace().skip_while(|word| *word != "exec");

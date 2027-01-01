@@ -86,6 +86,26 @@ fn finds_apps_by_program() {
 }
 
 #[test]
+fn finds_apps_by_window() {
+    let fixture = Fixture::new();
+    let entry = |name: &str, rest: &str| format!("[Desktop Entry]\nType=Application\nName={name}\n{rest}\n");
+    fixture.write("apps/foot.desktop", &entry("Foot", "Exec=foot"));
+    fixture.write("apps/org.gnome.Calculator.desktop", &entry("Calculator", "Exec=gnome-calculator"));
+    fixture
+        .write("apps/code-url.desktop", &entry("Opener", "Exec=code --open-url\nNoDisplay=true\nStartupWMClass=Code"));
+    fixture.write("apps/code.desktop", &entry("Code", "Exec=/opt/code/bin/run\nStartupWMClass=Code"));
+    fixture.write("apps/debian-xterm.desktop", &entry("XTerm", "Exec=xterm"));
+    let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
+    let name = |app_id: &str| index.by_window(app_id).map(|app| app.name.as_str());
+    assert_eq!(name("foot"), Some("Foot"));
+    assert_eq!(name("org.gnome.calculator"), Some("Calculator"));
+    assert_eq!(name("Code"), Some("Code"));
+    assert_eq!(name("XTerm"), Some("XTerm"));
+    assert_eq!(name("unknown"), None);
+    assert_eq!(name(""), None);
+}
+
+#[test]
 fn looks_through_wrappers_for_the_program() {
     let fixture = Fixture::new();
     // Valve's own Steam entry.
