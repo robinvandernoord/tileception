@@ -34,6 +34,10 @@ on:
         description: Build from this ref instead of the latest release (to try a recipe early)
         type: string
         default: ""
+      bootstrap:
+        description: Publish to a bucket without a manifest.json (the first time only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -71,6 +75,24 @@ jobs:
           echo "Building from $ref"
       - name: Install tools
         run: sudo apt-get update -qq && sudo apt-get install -y -qq distro-info distro-info-data ubuntu-keyring jq
+      - name: Fetch the published manifest
+        # Without it, the plan cannot tell which ISOs are published, and
+        # publishing would delete the ones it does not rebuild. So a missing
+        # manifest is an error, except when publishing for the first time.
+        env:
+          BOOTSTRAP: ${{ inputs.bootstrap && '1' || '0' }}
+        run: |
+          manifest=$RUNNER_TEMP/manifest.json
+          status=$(curl -sSL --retry 5 --retry-all-errors --connect-timeout 30 -o "$manifest" -w '%{http_code}' "$MANIFEST_URL")
+          if [ "$status" = 404 ] && [ "$BOOTSTRAP" = 1 ]; then
+            echo '{"isos": []}' > "$manifest"
+          elif [ "$status" != 200 ]; then
+            echo "::error::Could not fetch $MANIFEST_URL (HTTP $status). If no ISO was ever published, run this workflow with bootstrap."
+            exit 1
+          elif ! jq -e '.isos | length > 0' "$manifest" > /dev/null; then
+            echo "::error::$MANIFEST_URL lists no ISOs"
+            exit 1
+          fi
       - name: Plan
         # Every Ubuntu release scripts/suites.sh lists, once the apt
         # repository has its packages.
@@ -78,7 +100,7 @@ jobs:
         env:
           FORCE: ${{ inputs.force && '1' || '0' }}
         run: |
-          builds=$(iso/plan.sh "$MANIFEST_URL")
+          builds=$(iso/plan.sh "$RUNNER_TEMP/manifest.json")
           echo "builds=$builds" >> "$GITHUB_OUTPUT"
           echo "To build: $builds"
       - name: Plan the install tests
@@ -90,14 +112,8 @@ jobs:
         env:
           BUILDS: ${{ steps.plan.outputs.builds }}
         run: |
-          all=$(FORCE=1 ARCHES=amd64 iso/plan.sh "$MANIFEST_URL")
+          all=$(FORCE=1 ARCHES=amd64 iso/plan.sh "$RUNNER_TEMP/manifest.json")
           [ "$all" != '[]' ] || { echo "::error::No Ubuntu release has a tileception-desktop package to test"; exit 1; }
-          status=$(curl -sSL --retry 5 --retry-all-errors --connect-timeout 30 -o "$RUNNER_TEMP/manifest.json" -w '%{http_code}' "$MANIFEST_URL")
-          case $status in
-            200) ;;
-            404) echo '{"isos": []}' > "$RUNNER_TEMP/manifest.json" ;; # Nothing is published yet.
-            *) echo "::error::Could not fetch $MANIFEST_URL (HTTP $status)"; exit 1 ;;
-          esac
           suites=$(scripts/suites.sh ubuntu)
           published=$(jq -c --arg suites "$suites" '($suites | split(" ")) as $suites
             | [.isos[] | select(.arch == "amd64" and (.codename | IN($suites[]))) | {codename, arch}]' "$RUNNER_TEMP/manifest.json")
@@ -235,6 +251,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq distro-info jq
       - name: Sign and publish the index
         env:
+          BOOTSTRAP: ${{ inputs.bootstrap && '1' || '0' }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}

@@ -10,6 +10,8 @@
 # ISOs in the bucket that the manifest no longer lists are deleted.
 #
 # Environment:
+#   BOOTSTRAP=1                 publish for the first time: without it, a missing
+#                               published manifest is an error
 #   ISO_BUCKET                  the R2 bucket
 #   R2_ENDPOINT                 https://<account>.r2.cloudflarestorage.com
 #   AWS_ACCESS_KEY_ID           an R2 API token's key, with write access to the bucket
@@ -31,13 +33,16 @@ trap 'rm -rf "$work"' EXIT
 
 old='{"isos": []}'
 if [ -n "$source" ]; then
-    # Only a missing manifest means nothing is published yet: any other
-    # failure would drop the published ISOs from the new one.
+    # Going on without the published manifest would delete the ISOs it lists,
+    # so a missing one is accepted only when publishing for the first time.
     status=$(curl -sSL --retry 5 --retry-all-errors --connect-timeout 30 -o "$work/old.json" -w '%{http_code}' "$source") \
         || { echo "publish: could not fetch $source" >&2; exit 1; }
     case $status in
         200) old=$(cat "$work/old.json") ;;
-        404) ;;
+        404)
+            [ "${BOOTSTRAP:-0}" = 1 ] \
+                || { echo "publish: $source is missing; set BOOTSTRAP=1 if nothing was ever published" >&2; exit 1; }
+            ;;
         *) echo "publish: $source answered $status" >&2; exit 1 ;;
     esac
 fi
