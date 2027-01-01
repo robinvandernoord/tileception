@@ -517,13 +517,11 @@ alerts = true
         let path = dir.0.join("config.toml");
         std::fs::write(&path, "[home]\nenabled = true\ndevices = \"/d.json\"\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        // Left by a write that was interrupted.
-        std::fs::write(path.with_extension("toml.new"), "[ho").unwrap();
         assert_eq!(move_config(&path, Path::new(USUAL)), Ok(true));
         let first = std::fs::read_to_string(&path).unwrap();
         assert!(first.contains("--devices") && !first.contains("[home]"), "{first}");
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        assert!(!path.with_extension("toml.new").exists());
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
         assert_eq!(move_config(&path, Path::new(USUAL)), Ok(false));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
     }

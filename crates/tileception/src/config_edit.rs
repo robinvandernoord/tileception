@@ -537,25 +537,12 @@ fn write(path: &Path, doc: &DocumentMut) -> Result<(), String> {
 /// it can hold passphrases and tokens. A new config is private.
 pub(crate) fn replace(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(path).map_or(0o600, |metadata| metadata.permissions().mode() & 0o777);
     // What a link points to can be read-only because something else manages
     // it. The file that replaces the link is the user's own.
     let mode = if path.is_symlink() { mode | 0o200 } else { mode };
-    let tmp = path.with_extension("toml.new");
-    // One left by an interrupted write would keep its own permissions.
-    match std::fs::remove_file(&tmp) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(format!("{}: {error}", tmp.display()));
-        }
-        _ => {}
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|error| format!("{}: {error}", tmp.display()))?;
+    let (tmp, mut file) = temporary(path)?;
     file.write_all(text.as_bytes())
         .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode)))
         .and_then(|()| std::fs::rename(&tmp, path))
@@ -563,6 +550,23 @@ pub(crate) fn replace(path: &Path, text: &str) -> Result<(), String> {
             let _ = std::fs::remove_file(&tmp);
             format!("{}: {error}", path.display())
         })
+}
+
+/// A new private file next to `path`, for one write only: another write may be
+/// under way, in this process or another, so a file that exists is left alone.
+fn temporary(path: &Path) -> Result<(PathBuf, std::fs::File), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let number = WRITES.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("toml.{}-{number}.new", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("{}: {error}", tmp.display())),
+        }
+    }
 }
 
 /// The plugin and setting in `plugins.<id>.<name>`.
@@ -1122,7 +1126,6 @@ mod tests {
             set_value(&path, "theme.radius", radius).unwrap();
             assert_eq!(mode(&path), kept, "{kept:o}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("[theme]\nradius = {radius}\n"));
-            assert!(!leftover.exists());
             std::fs::remove_file(&path).unwrap();
         }
         // A new config is private.
@@ -1137,6 +1140,45 @@ mod tests {
         assert_eq!((mode(&path), mode(&managed)), (0o600, 0o400));
         // SAFETY: as above.
         unsafe { libc::umask(umask) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_writes_each_put_their_whole_text_in_place() {
+        let dir = std::env::temp_dir().join(format!("tileception-config-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let texts: Vec<String> = (1..=8).map(|writer| format!("# writer {writer}\n").repeat(writer * 500)).collect();
+        replace(&path, &texts[0]).unwrap();
+        std::thread::scope(|scope| {
+            for text in &texts {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        replace(&path, text).unwrap();
+                        let found = std::fs::read_to_string(&path).unwrap();
+                        assert!(texts.contains(&found), "{} bytes", found.len());
+                    }
+                });
+            }
+        });
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(files, ["config.toml"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_leaves_the_file_of_another_write_alone() {
+        let dir = std::env::temp_dir().join(format!("tileception-config-paused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        // A write that has not put its file in place yet.
+        let (paused, _file) = temporary(&path).unwrap();
+        std::fs::write(&paused, "# first\n").unwrap();
+        replace(&path, "# second\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# second\n");
+        assert_eq!(std::fs::read_to_string(&paused).unwrap(), "# first\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
