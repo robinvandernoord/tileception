@@ -43,26 +43,33 @@ enum Got {
 }
 
 #[derive(Default)]
-struct Client {
+pub(crate) struct Client {
     got: Vec<Got>,
+    /// The serial of the last button press or release.
+    pub(crate) serial: Option<u32>,
+    /// The activation token asked for last.
+    pub(crate) token: Option<String>,
     configured: Option<(xdg_surface::XdgSurface, u32)>,
     size: (i32, i32),
     answered: bool,
 }
 
-struct Desk {
+pub(crate) struct Desk {
     event_loop: EventLoop<'static, Tileception>,
-    state: Tileception,
+    pub(crate) state: Tileception,
     connection: Connection,
-    globals: GlobalList,
-    queue: EventQueue<Client>,
-    client: Client,
+    pub(crate) globals: GlobalList,
+    pub(crate) queue: EventQueue<Client>,
+    pub(crate) client: Client,
+    pub(crate) seat: wl_seat::WlSeat,
+    /// The windows' surfaces, in the order they opened.
+    pub(crate) surfaces: Vec<wl_surface::WlSurface>,
     time: u32,
 }
 
 impl Desk {
     /// A desktop with one window, which fills it.
-    fn new(app_id: &str, rules: Vec<WindowRule>) -> Self {
+    pub(crate) fn new(app_id: &str, rules: Vec<WindowRule>) -> Self {
         let mut config = Config::default_config();
         config.file.rules = rules;
         Self::with_config(app_id, config)
@@ -99,17 +106,19 @@ impl Desk {
             state.display_handle.flush_clients().unwrap();
         }
         let (connection, globals, queue) = connecting.join().unwrap();
-        let mut desk = Desk { event_loop, state, connection, globals, queue, client: Client::default(), time: 1000 };
-        let seat: wl_seat::WlSeat = desk.globals.bind(&desk.queue.handle(), 5..=8, ()).unwrap();
-        seat.get_pointer(&desk.queue.handle(), ());
-        seat.get_touch(&desk.queue.handle(), ());
+        let seat: wl_seat::WlSeat = globals.bind(&queue.handle(), 5..=8, ()).unwrap();
+        seat.get_pointer(&queue.handle(), ());
+        seat.get_touch(&queue.handle(), ());
+        let client = Client::default();
+        let surfaces = Vec::new();
+        let mut desk = Desk { event_loop, state, connection, globals, queue, client, seat, surfaces, time: 1000 };
         desk.open(app_id);
         desk.client.got.clear();
         desk
     }
 
     /// Opens a window, beside those already there.
-    fn open(&mut self, app_id: &str) {
+    pub(crate) fn open(&mut self, app_id: &str) {
         let handle = self.queue.handle();
         let compositor: wl_compositor::WlCompositor = self.globals.bind(&handle, 4..=6, ()).unwrap();
         let shell: xdg_wm_base::XdgWmBase = self.globals.bind(&handle, 1..=1, ()).unwrap();
@@ -125,6 +134,7 @@ impl Desk {
         self.state.apply_layout();
         self.settle();
         self.paint(&shm, &surface);
+        self.surfaces.push(surface);
     }
 
     /// Draws the window at each configured size until the size stabilises.
@@ -144,7 +154,7 @@ impl Desk {
     }
 
     /// Runs both sides until the client has everything sent to it so far.
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         // The second exchange delivers replies to requests from the first.
         for _ in 0..2 {
             self.client.answered = false;
@@ -195,13 +205,18 @@ impl Desk {
 
 /// Runs `test` in a process with a runtime directory, which CI may not have.
 fn with_runtime_dir(name: &str, test: fn()) {
+    test_in_runtime_dir(&format!("touch::client_tests::{name}"), test);
+}
+
+/// The same for a test anywhere in this crate, by its full name.
+pub(crate) fn test_in_runtime_dir(name: &str, test: fn()) {
     if std::env::var_os(INSIDE).is_some() {
         return test();
     }
-    let runtime = std::env::temp_dir().join(format!("tileception-touch-{name}-{}", std::process::id()));
+    let runtime = std::env::temp_dir().join(format!("tileception-{}-{}", name.replace("::", "-"), std::process::id()));
     std::fs::create_dir_all(&runtime).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &format!("touch::client_tests::{name}"), "--nocapture"])
+        .args(["--exact", name, "--nocapture"])
         .env(INSIDE, "1")
         .env("XDG_RUNTIME_DIR", &runtime)
         .output()
@@ -466,7 +481,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Client {
     ) {
         let vertical = WEnum::Value(wl_pointer::Axis::VerticalScroll);
         client.got.push(match event {
-            wl_pointer::Event::Button { .. } => Got::Press,
+            wl_pointer::Event::Button { serial, .. } => {
+                client.serial = Some(serial);
+                Got::Press
+            }
             wl_pointer::Event::Axis { axis, value, .. } if axis == vertical => Got::Scroll(value),
             wl_pointer::Event::AxisStop { axis, .. } if axis == vertical => Got::Stop,
             _ => return,

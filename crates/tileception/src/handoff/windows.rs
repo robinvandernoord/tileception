@@ -669,6 +669,7 @@ impl Tileception {
         let away = Away { peer, stream: Some(stream), machine, title, app_id: app, room: None, size: None };
         self.handoff.windows.away.insert(window, away);
         self.selection.windows.remove(&window);
+        self.clear_attention(window);
         let now = self.now();
         self.world.remove_window(window, now);
         // Shown elsewhere, it leaves this machine's window list.

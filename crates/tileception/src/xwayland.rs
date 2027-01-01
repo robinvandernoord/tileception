@@ -231,6 +231,7 @@ impl Tileception {
                         state.xwm = Some(window_manager);
                         state.xdisplay = Some(display_number);
                         state.plugins_display_ready(display_number);
+                        state.listen_for_x11_requests(display_number);
                         tracing::info!("Xwayland ready on DISPLAY=:{display_number}");
                         state.export_display(display_number);
                     }
@@ -483,8 +484,117 @@ impl Tileception {
         Some(one & !mask == other & !mask)
     }
 
+    /// Listens for X11 windows that ask to be activated, or for attention
+    /// through their state. Smithay's window manager drops both, and any
+    /// client may see them, so a worker reads them on its own connection.
+    fn listen_for_x11_requests(&mut self, display: u32) {
+        let (sender, incoming) = channel::channel::<(u32, X11Request)>();
+        let registered = self.loop_handle.insert_source(incoming, |event, _, state| {
+            if let channel::Event::Msg((window, request)) = event {
+                state.x11_requested(window, request);
+            }
+        });
+        if let Err(error) = registered {
+            tracing::warn!("could not register the channel for X11 attention requests: {error}");
+            return;
+        }
+        let started = std::thread::Builder::new().name("tileception-xask".into()).spawn(move || {
+            if let Err(error) = read_x11_requests(display, &sender) {
+                tracing::warn!("no longer listening for X11 attention requests: {error}");
+            }
+        });
+        if let Err(error) = started {
+            tracing::warn!("could not listen for X11 attention requests: {error}");
+        }
+    }
+
+    fn x11_requested(&mut self, x11: u32, request: X11Request) {
+        let found = self.windows.iter().find_map(|(window_id, window)| {
+            let surface = window.x11_surface().filter(|surface| surface.window_id() == x11)?;
+            Some((*window_id, surface.startup_id()))
+        });
+        let Some((window_id, startup)) = found else { return };
+        match request {
+            X11Request::Activate => {
+                let valid = startup.is_some_and(|token| self.use_token(&token));
+                self.window_asks(window_id, valid);
+            }
+            X11Request::Attention => self.request_attention(window_id, true),
+            X11Request::Toggle if !self.attention.marked(window_id) => self.request_attention(window_id, true),
+            X11Request::Toggle | X11Request::Withdraw => self.withdraw_attention(window_id),
+        }
+    }
+
     fn x11_window_id(&self, surface: &X11Surface) -> Option<tileception_core::WindowId> {
         self.windows.iter().find(|(_, window)| window.x11_surface() == Some(surface)).map(|(window_id, _)| *window_id)
+    }
+}
+
+/// What an X11 window asks of the window manager.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum X11Request {
+    /// `_NET_ACTIVE_WINDOW`: to be brought forward.
+    Activate,
+    /// `_NET_WM_STATE_DEMANDS_ATTENTION` set, unset or switched.
+    Attention,
+    Withdraw,
+    Toggle,
+}
+
+/// The change a `_NET_WM_STATE` message makes to `state`, if any. It holds
+/// what to do and up to two states to do it to.
+fn state_request(data: [u32; 5], state: u32) -> Option<X11Request> {
+    if !data[1..=2].contains(&state) {
+        return None;
+    }
+    match data[0] {
+        0 => Some(X11Request::Withdraw),
+        1 => Some(X11Request::Attention),
+        2 => Some(X11Request::Toggle),
+        _ => None,
+    }
+}
+
+/// Sends on what X11 windows ask until the connection or the channel closes.
+fn read_x11_requests(
+    display: u32,
+    sender: &channel::Sender<(u32, X11Request)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::{
+            Event,
+            xproto::{AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, PropMode},
+        },
+        wrapper::ConnectionExt as _,
+    };
+    let (connection, screen) = x11rb::rust_connection::RustConnection::connect(Some(&format!(":{display}")))?;
+    let root = connection.setup().roots.get(screen).ok_or("Xwayland has no screen")?.root;
+    let atom = |name: &[u8]| -> Result<u32, Box<dyn std::error::Error>> {
+        Ok(connection.intern_atom(false, name)?.reply()?.atom)
+    };
+    let active = atom(b"_NET_ACTIVE_WINDOW")?;
+    let state = atom(b"_NET_WM_STATE")?;
+    let attention = atom(b"_NET_WM_STATE_DEMANDS_ATTENTION")?;
+    // These messages go to whoever listens for changes to the root's windows.
+    let listen = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
+    connection.change_window_attributes(root, &listen)?.check()?;
+    // Smithay does not list this one among what the window manager supports.
+    let supported = atom(b"_NET_SUPPORTED")?;
+    connection.change_property32(PropMode::APPEND, root, supported, AtomEnum::ATOM, &[attention])?;
+    connection.flush()?;
+    loop {
+        let Event::ClientMessage(message) = connection.wait_for_event()? else { continue };
+        let request = match message.type_ {
+            kind if message.format != 32 || ![active, state].contains(&kind) => None,
+            kind if kind == active => Some(X11Request::Activate),
+            _ => state_request(message.data.as_data32(), attention),
+        };
+        if let Some(request) = request
+            && sender.send((message.window, request)).is_err()
+        {
+            return Ok(());
+        }
     }
 }
 
@@ -578,7 +688,16 @@ impl XwmHandler for Tileception {
             tracing::warn!("could not map X11 window: {err}");
             return;
         }
-        self.new_x11_window(window);
+        self.new_x11_window(window.clone());
+        // It took focus as it opened, which its token was for.
+        if let Some(token) = window.startup_id() {
+            self.use_token(&token);
+        }
+        if window.hints().is_some_and(|hints| hints.urgent)
+            && let Some(window_id) = self.x11_window_id(&window)
+        {
+            self.request_attention(window_id, true);
+        }
     }
 
     /// Menus and tooltips place themselves; they are drawn above everything.
@@ -612,10 +731,30 @@ impl XwmHandler for Tileception {
         }
     }
 
-    /// Refreshes foreign toplevel metadata when X11 title or class properties change.
-    fn property_notify(&mut self, _xwm: XwmId, _window: X11Surface, property: WmWindowProperty) {
-        if matches!(property, WmWindowProperty::Title | WmWindowProperty::Class) {
-            self.mark_toplevels_dirty();
+    /// Refreshes foreign toplevel metadata when X11 title or class properties
+    /// change, and follows the urgency hint and activation tokens.
+    fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        match property {
+            WmWindowProperty::Title | WmWindowProperty::Class => self.mark_toplevels_dirty(),
+            WmWindowProperty::Hints => {
+                let Some(window_id) = self.x11_window_id(&window) else { return };
+                if window.hints().is_some_and(|hints| hints.urgent) {
+                    self.request_attention(window_id, true);
+                } else {
+                    self.withdraw_attention(window_id);
+                }
+            }
+            // Only a valid token asks for something here. A program that
+            // wants more follows up with `_NET_ACTIVE_WINDOW`.
+            WmWindowProperty::StartupId => {
+                if let Some(window_id) = self.x11_window_id(&window)
+                    && let Some(token) = window.startup_id()
+                    && self.use_token(&token)
+                {
+                    self.window_asks(window_id, true);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -680,7 +819,9 @@ impl XwmHandler for Tileception {
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(window_id) = self.x11_window_id(&window) {
+        if let Some(window_id) = self.x11_window_id(&window)
+            && self.may_come_forward(window_id)
+        {
             self.maximize_window(window_id);
         }
     }
@@ -688,7 +829,9 @@ impl XwmHandler for Tileception {
     fn unmaximize_request(&mut self, _xwm: XwmId, _window: X11Surface) {}
 
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(window_id) = self.x11_window_id(&window) {
+        if let Some(window_id) = self.x11_window_id(&window)
+            && self.may_come_forward(window_id)
+        {
             self.set_fullscreen(window_id, true);
         }
     }
@@ -708,6 +851,7 @@ impl XwmHandler for Tileception {
 
     fn unminimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
         if let Some(window_id) = self.x11_window_id(&window)
+            && self.may_come_forward(window_id)
             && let Some(area) = self.area_for_window(window_id)
         {
             self.with_area(&area, |state| {
@@ -979,6 +1123,17 @@ mod tests {
             None
         });
         assert_eq!(asked, [1]);
+    }
+
+    #[test]
+    fn state_messages_ask_for_attention() {
+        let attention = 300;
+        assert_eq!(state_request([1, attention, 0, 1, 0], attention), Some(X11Request::Attention));
+        assert_eq!(state_request([1, 200, attention, 1, 0], attention), Some(X11Request::Attention));
+        assert_eq!(state_request([0, attention, 0, 1, 0], attention), Some(X11Request::Withdraw));
+        assert_eq!(state_request([2, attention, 0, 1, 0], attention), Some(X11Request::Toggle));
+        assert_eq!(state_request([1, 200, 0, attention, 0], attention), None, "only two are states");
+        assert_eq!(state_request([7, attention, 0, 1, 0], attention), None);
     }
 
     #[test]

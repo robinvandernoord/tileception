@@ -66,6 +66,10 @@ smithay::backend::renderer::element::render_elements! {
     ShrunkCropped = crate::shrink::CroppedShrunk,
 }
 
+/// A window drawn smaller than this is easy to miss: when it asks for
+/// attention, the group around it is marked too.
+const NOTICEABLE: (f64, f64) = (260.0, 160.0);
+
 /// How long a session takes to fade in from black, in seconds: it follows the
 /// greeter's fade out, so logging in is no hard cut.
 const FADE_IN: f64 = 0.35;
@@ -356,6 +360,7 @@ impl Tileception {
             elements.extend(self.selection_elements(renderer));
             elements.extend(self.pin_elements(renderer));
         }
+        elements.extend(self.minimized_hint_elements(renderer));
         elements.extend(bar);
         // Under the bar, so the calendar and the map open over it.
         if active && self.launcher.home {
@@ -491,6 +496,10 @@ impl Tileception {
             };
             return AreaLayers { tiles, ..AreaLayers::default() };
         }
+        for group in self.marked_groups(view) {
+            let outline = Shape { radius: theme.radius, glow_radius: 0.0, ..self.marked_frame(Shape::default()) };
+            push_shape(&mut elements, shapes.as_ref(), &group, outline);
+        }
         let mut popups = Vec::new();
         let mut float_popups = Vec::new();
         let mut floats = Vec::new();
@@ -543,7 +552,14 @@ impl Tileception {
             };
             if floating {
                 // Not cut to the area: it may reach over the next one.
-                push_shape(&mut floats, shapes.as_ref(), &frame_rect, self.frame(focused, false));
+                let frame = self.frame(focused, false);
+                let marked = !focused && self.attention.marked(drawn.window_id);
+                push_shape(
+                    &mut floats,
+                    shapes.as_ref(),
+                    &frame_rect,
+                    if marked { self.marked_frame(frame) } else { frame },
+                );
                 self.blur_window(window, drawn, None, &surfaces);
                 floats.extend(surfaces);
                 // Floating windows cast a soft shadow onto the layout.
@@ -558,7 +574,20 @@ impl Tileception {
             }
             let mask_corners =
                 round.is_none() || plain_touches_corners(&surfaces, &frame_rect, area, theme.radius, self.scale);
-            push_shape(&mut elements, shapes.as_ref(), &frame_rect, self.frame(focused, mask_corners));
+            let frame = self.frame(focused, mask_corners);
+            // A tab that is not shown marks its tile, which its strip may be
+            // too small to do.
+            let marked = !focused
+                && match self.world.tree().node(drawn.leaf) {
+                    Node::Tile { views, .. } => self.attention.any_marked(views.iter().copied()),
+                    _ => self.attention.marked(drawn.window_id),
+                };
+            push_shape(
+                &mut elements,
+                shapes.as_ref(),
+                &frame_rect,
+                if marked { self.marked_frame(frame) } else { frame },
+            );
             let surfaces = match &tile_clip {
                 Some(clip) => clip_elements(surfaces, clip, self.scale),
                 None => surfaces,
@@ -665,6 +694,55 @@ impl Tileception {
         }
     }
 
+    /// `frame` for a window that asks for attention.
+    fn marked_frame(&self, frame: Shape) -> Shape {
+        let warning = self.theme.warning;
+        Shape {
+            border_width: 2.0,
+            border: warning,
+            border_end: None,
+            glow_radius: self.theme.glow,
+            glow: warning.alpha(0.3),
+            ..frame
+        }
+    }
+
+    /// Where to outline groups, each for a window in it that asks for
+    /// attention and is too small on screen to notice: the smallest group
+    /// around it that is not, or else the largest. Never the framed space or
+    /// one around it, which say nothing about where to look.
+    fn marked_groups(&self, view: Rect) -> Vec<Rect> {
+        let tree = self.world.tree();
+        let mut groups: Vec<NodeId> = Vec::new();
+        for window in self.attention.windows() {
+            let Some(tile) = tree.tile_of(window) else { continue };
+            let noticeable = |node: NodeId| {
+                self.world.node_rect(node, view).is_some_and(|rect| rect.w >= NOTICEABLE.0 && rect.h >= NOTICEABLE.1)
+            };
+            if noticeable(tile) {
+                continue;
+            }
+            let framed = if self.world.in_overview() { tree.root() } else { self.world.framed() };
+            let mut around: Vec<NodeId> = tree
+                .ancestors(tile)
+                .into_iter()
+                .skip(1)
+                .take_while(|node| *node != framed && *node != tree.root())
+                .collect();
+            around.truncate(around.iter().position(|node| noticeable(*node)).map_or(around.len(), |index| index + 1));
+            if let Some(group) = around.last().filter(|group| !groups.contains(group)) {
+                groups.push(*group);
+            }
+        }
+        let inset = self.world.settings.gap / 8.0;
+        groups
+            .into_iter()
+            .filter_map(|group| self.world.node_rect(group, view))
+            .map(|rect| rect.inset(inset))
+            .filter(|rect| rect.intersects(&self.world.layout_room()))
+            .collect()
+    }
+
     /// The frame of another machine's window: always in the guest colour,
     /// a little wider, glowing when it has the keyboard.
     fn guest_frame(&self, focused: bool, mask_corners: bool) -> Shape {
@@ -704,7 +782,12 @@ impl Tileception {
                 .map(crate::state::window_title)
                 .or_else(|| self.handoff.windows.remote_title(*win))
                 .unwrap_or_default();
-            let text_colour = if active { theme.text } else { theme.muted };
+            let marked = self.attention.marked(*win);
+            let text_colour = match (marked, active) {
+                (true, _) => theme.warning,
+                (false, true) => theme.text,
+                (false, false) => theme.muted,
+            };
             // App mark: a small rounded square, accent on the shown tab.
             let mark = 16.0;
             let mark_rect = Rect::new(tab.x + 8.0, tab.y + (tab.h - mark) / 2.0, mark, mark);
@@ -738,6 +821,12 @@ impl Tileception {
                 push_image(&mut out, renderer, icon, (mark_rect.x, mark_rect.y), self.scale);
             } else if icon.is_missing() {
                 push_shape(&mut out, shapes, &mark_rect, mark_shape);
+            }
+            if marked {
+                // It asks for attention: outlined and tinted in the warning colour.
+                let warning =
+                    Shape { border_width: 1.5, border: theme.warning, ..Shape::filled(theme.warning.alpha(0.16), 4.0) };
+                push_shape(&mut out, shapes, &tab, warning);
             }
             if active {
                 // The shown tab: tinted, with an accent line along the bottom.

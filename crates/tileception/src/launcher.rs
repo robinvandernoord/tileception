@@ -413,6 +413,7 @@ const COMMANDS: &[Builtin] = &[
     builtin("Maximize window", "frame alone", glyph::WINDOW, Does::Line("maximize")),
     builtin("Minimize window", "hide", glyph::WINDOW, Does::Line("minimize")),
     builtin("Restore minimized window", "unminimize bring back", glyph::WINDOW, Does::Line("restore")),
+    builtin("Go to the window that wants attention", "urgent marked alert", glyph::WINDOW, Does::Line("attention")),
     builtin("Float or tile window", "floating dock", glyph::WINDOW, Does::Line("float")),
     builtin("Pin or unpin window", "pin fix lock place keep sticky", glyph::PIN, Does::Line("pin")),
     builtin(
@@ -2019,11 +2020,11 @@ impl Tileception {
             }
             ActionKind::Open { target } => {
                 self.close_launcher();
-                self.spawn("xdg-open", &[target]);
+                self.spawn_for_user(None, "xdg-open", &[target]);
             }
             ActionKind::Run { command, args } => {
                 self.close_launcher();
-                self.spawn(&command, &args);
+                self.spawn_for_user(None, &command, &args);
             }
             ActionKind::Settings { page } => {
                 self.close_launcher();
@@ -2090,7 +2091,7 @@ impl Tileception {
             Detail::Folder => {
                 self.close_launcher();
                 if let Some(folder) = app.source.parent() {
-                    self.spawn("xdg-open", &[folder.to_string_lossy().into_owned()]);
+                    self.spawn_for_user(None, "xdg-open", &[folder.to_string_lossy().into_owned()]);
                 }
             }
         }
@@ -2099,16 +2100,16 @@ impl Tileception {
     /// Opens a file in the default text editor (`mimeapps.list`), a terminal
     /// editor in the configured terminal; without one, its folder. A desktop
     /// file handed to xdg-open could start the app instead.
-    fn open_in_text_editor(&self, path: &std::path::Path) {
+    fn open_in_text_editor(&mut self, path: &std::path::Path) {
         let file = path.to_string_lossy().into_owned();
         match self.launcher.apps().default_for("text/plain") {
             Some(editor) => {
                 let line = tileception_apps::command_line_with(editor, &self.terminal_prefix(), &[file]);
-                self.spawn("sh", &["-c".into(), line]);
+                self.spawn_for_user(None, "sh", &["-c".into(), line]);
             }
             None => {
                 let folder = path.parent().map_or_else(|| file.clone(), |folder| folder.to_string_lossy().into_owned());
-                self.spawn("xdg-open", &[folder]);
+                self.spawn_for_user(None, "xdg-open", &[folder]);
             }
         }
     }
@@ -2119,7 +2120,7 @@ impl Tileception {
             self.launcher.quiet_until = Some(Instant::now() + HOME_QUIET);
         }
         self.close_launcher();
-        self.spawn_app(Some(app_id), "sh", &["-c".into(), command]);
+        self.spawn_for_user(Some(app_id), "sh", &["-c".into(), command]);
         let entry = self.launcher.usage.entry(app_id.to_string()).or_insert(Usage { count: 0, last_used: UNIX_EPOCH });
         entry.count = entry.count.saturating_add(1);
         entry.last_used = SystemTime::now();

@@ -1365,6 +1365,8 @@ fn describe_command(command: &str, plugins: &dyn PluginLabels) -> String {
         ("fullscreen", _) => "Fullscreen",
         ("minimize", _) => "Minimize",
         ("restore", _) => "Restore a minimized window",
+        ("attention", "") => "Go to the window that wants attention",
+        ("attention", _) => "Return from the window that wanted attention",
         ("show-minimized", _) => "Show minimized windows",
         ("send-key", _) => return format!("Press {}", first.replace('_', " ")),
         ("send-scroll", _) => return format!("Scroll {first} notches"),

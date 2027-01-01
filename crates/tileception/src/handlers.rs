@@ -537,7 +537,9 @@ impl XdgShellHandler for Tileception {
         if !surface.is_initial_configure_sent() {
             return;
         }
-        if let Some(window_id) = self.window_id(surface.wl_surface()) {
+        if let Some(window_id) = self.window_id(surface.wl_surface())
+            && self.may_come_forward(window_id)
+        {
             self.maximize_window(window_id);
         }
         // The protocol wants an answer even when the size stays the same.
@@ -553,6 +555,11 @@ impl XdgShellHandler for Tileception {
     ) {
         match self.window_id(surface.wl_surface()) {
             Some(window_id) => {
+                if !self.may_come_forward(window_id) {
+                    // The protocol wants an answer even when nothing changes.
+                    surface.send_configure();
+                    return;
+                }
                 if let Some(output) = requested_output.as_ref().and_then(smithay::output::Output::from_resource)
                     && self.output_for_window(window_id).is_some()
                 {

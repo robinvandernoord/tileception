@@ -35,6 +35,8 @@ const PREVIEW_H: f64 = 112.0;
 const LABEL_H: f64 = 34.0;
 const PAD: f64 = 10.0;
 const MARGIN: f64 = 14.0;
+/// The line at the bottom edge while a hidden window asks for attention.
+const HINT: (f64, f64) = (96.0, 4.0);
 
 pub struct Strip {
     open: bool,
@@ -352,14 +354,19 @@ impl Tileception {
         for card in self.strip_cards() {
             let hover = matches!(hit, Some(Hit::Card(window) | Hit::Close(window)) if window == card.window);
             let lit = hover || pressed == Some(card.window);
+            let marked = self.attention.marked(card.window);
             let fill = if lit { theme.surface_raised } else { theme.surface };
             painter.shape(
                 card.rect,
                 Shape {
-                    border_width: 1.0,
-                    border: if lit { theme.accent.alpha(0.7) } else { theme.border },
-                    glow_radius: if lit { theme.glow * 0.6 } else { 0.0 },
-                    glow: theme.accent.alpha(0.2),
+                    border_width: if marked { 2.0 } else { 1.0 },
+                    border: match (marked, lit) {
+                        (true, _) => theme.warning,
+                        (false, true) => theme.accent.alpha(0.7),
+                        (false, false) => theme.border,
+                    },
+                    glow_radius: if lit || marked { theme.glow * 0.6 } else { 0.0 },
+                    glow: if marked { theme.warning.alpha(0.3) } else { theme.accent.alpha(0.2) },
                     ..Shape::filled(fill, theme.radius)
                 },
             );
@@ -402,15 +409,23 @@ impl Tileception {
             let capacity = self.strip_capacity();
             let first = self.strip.first.min(count.saturating_sub(capacity));
             let (previous, next) = strip_paging_buttons(strip);
-            for (rect, icon, which, enabled) in [
-                (previous, glyph::CHEVRON_RIGHT, Hit::Previous, first > 0),
-                (next, glyph::CHEVRON_RIGHT, Hit::Next, first + capacity < count),
+            // A window that asks for attention may be on another page.
+            let before = self.attention.any_marked(self.world.minimized().rev().take(first));
+            let after = self.attention.any_marked(self.world.minimized().rev().skip(first + capacity));
+            for (rect, icon, which, enabled, marked) in [
+                (previous, glyph::CHEVRON_RIGHT, Hit::Previous, first > 0, before),
+                (next, glyph::CHEVRON_RIGHT, Hit::Next, first + capacity < count, after),
             ] {
                 if hit == Some(which) && enabled {
                     painter.fill(rect, theme.surface_raised, theme.radius);
                 }
                 let icon = if which == Hit::Previous { glyph::ARROW_LEFT } else { icon };
-                painter.glyph(icon, rect, 14, if enabled { theme.text } else { theme.muted.alpha(0.5) });
+                let colour = match (marked, enabled) {
+                    (true, _) => theme.warning,
+                    (false, true) => theme.text,
+                    (false, false) => theme.muted.alpha(0.5),
+                };
+                painter.glyph(icon, rect, 14, colour);
             }
             let label = format!("{} to {} of {count} · Scroll for more", first + 1, (first + capacity).min(count));
             painter.text(
@@ -418,6 +433,37 @@ impl Tileception {
                 Rect::new(previous.right() + 6.0, previous.y, next.x - previous.right() - 12.0, previous.h),
                 Style::new(theme.font_size * 0.85, theme.muted).align(crate::ui::Align::Centre),
             );
+        }
+        painter.finish()
+    }
+
+    /// A short line where the strip comes from, in every area of the screen
+    /// with a minimized window that asks for attention, while the strip does
+    /// not show it.
+    pub(crate) fn minimized_hint_elements(&self, renderer: &mut GlesRenderer) -> Vec<OutputElement> {
+        if self.fullscreen.is_some() {
+            return Vec::new();
+        }
+        let out = self.output_rect();
+        let bar_height = if self.bar_at_bottom() { BAR_H } else { 0.0 };
+        let own = self.area_index();
+        let mut painter = Painter::new(self, renderer);
+        for (index, world) in self.area_worlds() {
+            if !self.attention.any_marked(world.minimized()) {
+                continue;
+            }
+            let shown = if index == own && self.is_active_output() { ease_out(self.strip.level()) } else { 0.0 };
+            painter.alpha = (1.0 - shown) as f32;
+            let room = world.screen();
+            let (width, height) = HINT;
+            let line =
+                Rect::new(room.center().x - width / 2.0, out.bottom() - bar_height - height - 2.0, width, height);
+            let shape = Shape {
+                glow_radius: self.theme.glow,
+                glow: self.theme.warning.alpha(0.4),
+                ..Shape::filled(self.theme.warning, (height / 2.0) as f32)
+            };
+            painter.shape(line, shape);
         }
         painter.finish()
     }

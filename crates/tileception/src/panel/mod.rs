@@ -700,8 +700,8 @@ impl Tileception {
             }
             ActionKind::Settings { page } => self.open_settings_named(&page),
             ActionKind::Copy { text, sensitive } => self.copy_text_with(text, sensitive),
-            ActionKind::Open { target } => self.spawn("xdg-open", &[target]),
-            ActionKind::Run { command, args } => self.spawn(&command, &args),
+            ActionKind::Open { target } => self.spawn_for_user(None, "xdg-open", &[target]),
+            ActionKind::Run { command, args } => self.spawn_for_user(None, &command, &args),
             ActionKind::Terminal { directory } => self.open_terminal_in(&directory),
             // Prompts belong to the launcher.
             ActionKind::Prompt { .. } => tracing::warn!("Plugin {plugin}: prompts only work in the launcher"),

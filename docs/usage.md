@@ -61,17 +61,19 @@ error appears in Settings.
 
 ## Moving around
 
-| Shortcut                | Action                                               |
-| ----------------------- | ---------------------------------------------------- |
-| Super+Arrow keys        | Focus a neighbouring window or group                 |
-| Alt+Tab / Alt+Shift+Tab | Cycle through windows forward / backward             |
-| Super+= / Super+I       | Zoom one level in towards the focused window         |
-| Super+- / Super+U       | Zoom one level out                                   |
-| Super+Scroll up / down  | Zoom in towards the pointer / zoom out               |
-| Super+O                 | Toggle the overview                                  |
-| Super+F                 | Toggle app fullscreen; the app may hide its controls |
-| Super+M                 | Toggle zoom to the focused window; keep app controls |
-| Super+[ / Super+]       | Go back / forward through previous views             |
+| Shortcut                | Action                                                                |
+| ----------------------- | --------------------------------------------------------------------- |
+| Super+Arrow keys        | Focus a neighbouring window or group                                  |
+| Alt+Tab / Alt+Shift+Tab | Cycle through windows forward / backward                              |
+| Super+= / Super+I       | Zoom one level in towards the focused window                          |
+| Super+- / Super+U       | Zoom one level out                                                    |
+| Super+Scroll up / down  | Zoom in towards the pointer / zoom out                                |
+| Super+O                 | Toggle the overview                                                   |
+| Super+F                 | Toggle app fullscreen; the app may hide its controls                  |
+| Super+M                 | Toggle zoom to the focused window; keep app controls                  |
+| Super+[ / Super+]       | Go back / forward through previous views                              |
+| Super+A                 | Go to the window that [wants attention](#windows-that-want-attention) |
+| Super+Shift+A           | Return to where you were before that                                  |
 
 Each zoom step moves one level through the tree.
 
@@ -97,6 +99,35 @@ previous view. Saved slots also appear in the bar; click one to return to it.
 Saved views refer to windows in the running session. Recalling one also restores
 any minimized windows that belong to it. On a split screen, a slot holds the view
 of every area: recalling it restores each area that has a view saved there.
+
+## Windows that want attention
+
+Clicking a link brings an open browser to the front, on whichever screen or
+view it is. An open window takes focus only when you just did something that
+leads to it: a key, click or touch in the program that asks, or a start or
+notification button in Tileception, at most 10 seconds ago. Otherwise the
+window is marked in the theme's warning colour and your focus stays where it
+is. X11 programs that set their urgency hint are marked too. Newly opened
+windows still take focus.
+
+The mark shows wherever the window is:
+
+- Its frame, and its tab if it is in a tab group. The group around a very
+  small window gets an outline.
+- The minimap, and a dot on the saved views and breadcrumbs that contain it.
+  While the bar is hidden, the line at the screen's edge changes colour.
+- Its card in the minimized-window strip, and a short line at the bottom edge
+  while that strip is closed.
+
+Press **Super+A** to go to the window that asked last. Focusing a window takes
+its mark away, so pressing it again goes to the one before. **Super+Shift+A**
+returns to where you were before you started. From a script, use
+`tileception msg attention` and `tileception msg attention back`;
+`tileception msg tree` lists the marked windows.
+
+Do not disturb and [game mode](#game-mode) do not hide marks, which make no
+sound. While a game in game mode has the keyboard, other windows are only
+marked and never take focus. Windows on another machine are not marked.
 
 ## Minimap
 
