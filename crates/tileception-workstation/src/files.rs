@@ -1,9 +1,8 @@
-//! Config files: which ones the store has, how they differ from this
-//! machine's, applying them and capturing changes.
+//! Lists stored config files, compares them with local files, applies updates and captures local
+//! changes.
 //!
-//! Only files that were deliberately added are in the store. No folder is
-//! captured as a whole, so an app's `state_dirs` (see [`crate::recipe`])
-//! never end up in it.
+//! Add files individually. Capture skips whole directories, including an app's `state_dirs`
+//! (see [`crate::recipe`]).
 
 pub mod chezmoi;
 
@@ -17,39 +16,36 @@ pub use crate::sync::State;
 pub type Report = sync::Report<PathBuf>;
 pub type Status = sync::Status<PathBuf>;
 
-/// The tool that keeps config files in the store. Files are named by their
-/// full path on this machine.
+/// Manages config files in the store. Identifies files by their absolute local paths.
 pub trait FileLayer {
-    /// Writes what is new or changed in the store. A file that changed on
-    /// this machine is skipped, and one that was never applied is copied to
-    /// a backup folder first.
+    /// Applies new or updated files from the store, skips local edits and backs up local files
+    /// that have never been applied before replacing them.
     fn apply(&self, received: &Received) -> Result<Report, String>;
 
-    /// The files that differ from the store.
+    /// Reports files that differ from the store.
     fn status(&self) -> Result<Status, String>;
 
-    /// Takes changes on this machine into the store. A file that changed in
-    /// the store too is refused.
+    /// Captures local changes and refuses files that also changed in the store.
     fn capture(&self, what: &Capture) -> Result<Report, String>;
 }
 
-/// What to take into the store.
+/// Files to capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Capture {
-    /// Every file of the store that changed on this machine.
+    /// All stored files that changed locally.
     Changed,
-    /// One file, which is added when the store does not have it.
+    /// One file. Adds it if it is missing from the store.
     File {
         /// A full path, or one that starts with `~/`.
         path: String,
-        /// Encrypts it in the store. A file that is encrypted there stays so
-        /// either way.
+        /// Encrypts the stored file. Files already encrypted in the store stay encrypted either
+        /// way.
         encrypt: bool,
     },
 }
 
-/// The folders whose files are never captured or applied: the private folder
-/// with the keys, Tileception's state, and the store itself.
+/// Directories excluded from capture and apply. These include the private key directory,
+/// Tileception's state and the store.
 struct Protected(Vec<PathBuf>);
 
 impl Protected {
@@ -58,19 +54,19 @@ impl Protected {
         Protected(folders.iter().flat_map(|folder| [folder.clone(), resolve(folder)]).collect())
     }
 
-    /// Fails for a path that is in a protected folder, holds one, or leads to
-    /// one through a link.
+    /// Rejects paths inside or containing a protected directory, including paths that reach it
+    /// through a symbolic link.
     fn check(&self, path: &Path) -> Result<(), String> {
         for path in [path, &resolve(path)] {
             if let Some(folder) = self.0.iter().find(|folder| path.starts_with(folder) || folder.starts_with(path)) {
-                return Err(format!("{} is kept out of the files in the store", folder.display()));
+                return Err(format!("{} is excluded from config file sync", folder.display()));
             }
         }
         Ok(())
     }
 }
 
-/// A path with its links followed, also when its last parts do not exist.
+/// Resolves symbolic links in a path, even if its final components do not exist.
 fn resolve(path: &Path) -> PathBuf {
     path.ancestors()
         .find_map(|existing| {
@@ -81,18 +77,18 @@ fn resolve(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-/// The full path of a file to capture: one existing file in the home folder.
+/// Returns the absolute path of an existing file in the home directory to capture.
 fn named_file(context: &Context, path: &str) -> Result<PathBuf, String> {
     let real = context.real(path);
     if !real.is_absolute() || real.components().any(|part| part == Component::ParentDir) {
-        return Err("give its full path, or one that starts with ~/".into());
+        return Err("use an absolute path or a path starting with ~/".into());
     }
     if !real.starts_with(&context.home) {
         return Err(format!("only files in {} are kept in the store", context.home.display()));
     }
     let found = real.symlink_metadata().map_err(|error| error.to_string())?;
     if found.is_dir() {
-        return Err("a folder is not added as a whole; name the files in it".into());
+        return Err("name individual files to add from the folder".into());
     }
     if !found.is_file() && !found.is_symlink() {
         return Err("not a regular file or a link".into());
@@ -114,7 +110,7 @@ fn back_up(path: &Path, home: &Path, dir: &Path) -> Result<(), String> {
         return std::os::unix::fs::symlink(target, &copy).map_err(failed);
     }
     if !found.is_file() {
-        return Err("something that is not a file is in its place; move it away first".into());
+        return Err("move the non-file entry at the destination before applying".into());
     }
     let mut from = std::fs::File::open(path).map_err(failed)?;
     let mut into = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&copy).map_err(failed)?;
@@ -160,7 +156,7 @@ mod tests {
         let context = sandbox.context(&runner);
         let settings = sandbox.write(".t3/userdata/settings.json", "{}");
         // An app's state folder is refused as a whole, but not a file in it.
-        assert!(named_file(&context, "~/.t3/userdata").expect_err("a folder").contains("name the files"));
+        assert!(named_file(&context, "~/.t3/userdata").expect_err("a folder").contains("name individual files"));
         assert_eq!(named_file(&context, "~/.t3/userdata/settings.json"), Ok(settings));
         assert!(named_file(&context, "~/../x").is_err());
         assert!(named_file(&context, ".bashrc").is_err());

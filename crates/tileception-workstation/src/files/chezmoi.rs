@@ -1,15 +1,12 @@
-//! The file layer on chezmoi, which reads the store's `home/` folder. Nothing
-//! else in this crate knows about chezmoi or the names it gives files.
+//! Implements the file layer using the store's `home/` directory. This module owns all chezmoi
+//! calls and filename handling.
 //!
-//! It never touches the user's own chezmoi setup: every call names its own
-//! configuration, state, source and destination. It is always asked about
-//! single files, never about everything at once, so it does not remove files
-//! or run the scripts and externals a store may hold. Modify scripts and
-//! templates that can run commands are refused before chezmoi reads them:
-//! recipes are the only way for a store to run commands.
+//! Each call specifies its own configuration, state, source and destination to isolate the user's
+//! chezmoi setup. File operations target individual files to avoid removals, scripts and
+//! externals. The layer rejects modify scripts and templates that can run commands before chezmoi
+//! reads them. Only recipes can run store commands.
 //!
-//! What chezmoi 2.75 does, tried with the program, where its documentation
-//! does not say:
+//! Undocumented behavior verified with chezmoi 2.75.
 //!
 //! - The first column of `status` compares the file with what chezmoi last
 //!   wrote, the second the file with the store. A file it never wrote and one
@@ -45,33 +42,32 @@ pub struct Chezmoi<'a> {
     secrets: &'a dyn Secrets,
 }
 
-/// What `chezmoi managed` says of one file.
+/// Metadata for one file from `chezmoi managed`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Managed {
     absolute: PathBuf,
     source_absolute: PathBuf,
-    /// The umask the file here got its permissions with, from [`Umasks`].
+    /// Local file umask from [`Umasks`].
     #[serde(skip)]
     umask: u32,
 }
 
-/// The umasks that files here got their permissions with.
+/// Umasks used to set local file permissions.
 ///
-/// A shell can have another umask than the desktop session. Comparing with
-/// that one would make files look changed in the store, so files are compared
-/// with the umask of the first run, or with their own when they were written
-/// under a stricter one, or captured with permissions that the first one does
-/// not give. Writing also takes away what the current umask does.
+/// The shell and desktop session can have different umasks. Compare with the first-run umask to
+/// avoid false store changes. Use a file-specific umask when a file was written under a stricter
+/// one or captured with permissions that differ from the first-run defaults. Writes also honor the
+/// current umask.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Umasks {
     first: u32,
-    /// Only files for which it makes a difference.
+    /// Overrides for files that differ from the default umask.
     #[serde(default)]
     files: BTreeMap<PathBuf, u32>,
 }
 
-/// What chezmoi last wrote, from its state.
+/// Last version written, from chezmoi state.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct Written {
     #[serde(default, rename = "contentsSHA256")]
@@ -80,12 +76,12 @@ struct Written {
     mode: u32,
 }
 
-/// What the name of a file in the store says about it.
+/// File attributes encoded in the store filename.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Attributes {
     encrypted: bool,
     template: bool,
-    /// A script that gets the file and prints what it should become.
+    /// Script that reads the file and prints its replacement.
     modify: bool,
     link: bool,
     private: bool,
@@ -128,19 +124,18 @@ impl Attributes {
         mode & !umask
     }
 
-    /// The umask with which chezmoi gives the file exactly these permissions,
-    /// or `None` when the first run's does. A name in the store cannot say
-    /// that only the group may read a file.
+    /// Returns the umask that gives the file exactly these permissions, or `None` if the first-run
+    /// umask does. Store filenames cannot encode group-only read access.
     fn umask_for(self, mode: u32, first: u32) -> Option<u32> {
         let mode = mode & 0o777;
         if self.link || self.mode(first) == mode {
             return None;
         }
         let asked = self.mode(0);
-        // What the name does not ask for now follows the first run's, should
-        // the name change later.
+        // Keep the first-run defaults for permissions the filename does not currently request. A
+        // later rename may request them.
         let mut umask = (asked & !mode) | (first & !asked);
-        // Who may do nothing with it now does not get to run it later.
+        // Keep execute permission off for anyone with no access now.
         for who in [0o700, 0o070, 0o007] {
             if mode & who == 0 {
                 umask |= who;
@@ -150,26 +145,25 @@ impl Attributes {
     }
 }
 
-/// Every file in the store compared with this machine.
+/// Comparison of stored files with local files.
 #[derive(Default)]
 struct Compared {
     changes: Vec<(Managed, State)>,
     failed: Vec<(PathBuf, String)>,
-    /// The same on both sides, but not noted by chezmoi as written. Until it
-    /// is, a later edit looks like a file that was never applied.
+    /// Matching files that chezmoi has yet to record as applied. Until then, a later edit looks
+    /// like a first apply.
     unrecorded: Vec<Managed>,
 }
 
-/// Prints the SHA-256 of what the store has for a file. The contents stay
-/// out of the [`crate::Runner`], which reads output as text. The first run
-/// is for its exit status, which a pipe would hide. A link's target is
-/// printed with a newline that is not part of it.
+/// Prints the SHA-256 hash of the stored file without passing its contents to [`crate::Runner`],
+/// which reads text. Runs chezmoi once to check the exit status that the pipeline would hide. The
+/// printed link target includes an extra newline.
 const HASH: &str = r#"set -e
 link=$1; shift
 "$@" >/dev/null
 if [ "$link" = link ]; then printf %s "$("$@")" | sha256sum; else "$@" | sha256sum; fi"#;
 
-const MISSING: &str = "chezmoi is not installed; config files need it";
+const MISSING: &str = "chezmoi is not installed. Install it to sync config files";
 const NO_UMASK: &str = "the umask of the first run was not saved";
 
 impl<'a> Chezmoi<'a> {
@@ -195,8 +189,7 @@ impl<'a> Chezmoi<'a> {
         store::replace(&self.state("umasks.toml"), saved.as_bytes(), 0o600)
     }
 
-    /// Notes the umask a file gets its permissions with, and returns what was
-    /// noted before. `None` is the umask of the first run.
+    /// Records the file umask and returns the previous setting. `None` means the first-run umask.
     fn note_umask(&self, file: &Path, umask: Option<u32>) -> Result<Option<u32>, String> {
         let mut umasks = self.umasks()?.ok_or(NO_UMASK)?;
         let before = match umask {
@@ -209,8 +202,8 @@ impl<'a> Chezmoi<'a> {
         Ok(before)
     }
 
-    /// Writes chezmoi's configurations, and returns the current umask. Fails
-    /// when chezmoi is not there.
+    /// Writes chezmoi configuration files and returns the current umask. Fails if chezmoi is
+    /// missing.
     fn prepare(&self) -> Result<u32, String> {
         self.context.runner.run("chezmoi", &["--version"]).map_err(|error| format!("{MISSING} ({error})"))?;
         private_folder(&self.machine.sync_dir())?;
@@ -224,7 +217,7 @@ impl<'a> Chezmoi<'a> {
                 umasks
             }
         };
-        // Everything is read with the one, and written with the other.
+        // Prepare recorded umasks for comparison and combine them with the current umask for writes.
         let used = umasks.files.values().chain([&umasks.first]).flat_map(|umask| [*umask, umask | current]);
         for umask in used.collect::<BTreeSet<_>>() {
             self.configure(umask)?;
@@ -254,7 +247,7 @@ impl<'a> Chezmoi<'a> {
         store::replace(&self.config(umask), config.to_string().as_bytes(), 0o600)
     }
 
-    /// A chezmoi call with everything that keeps it apart from the user's own.
+    /// Runs chezmoi with Tileception's own configuration, state, source and destination.
     fn args(&self, umask: u32, command: &[&str]) -> Result<Vec<String>, String> {
         let mut args = Vec::new();
         for (flag, path) in [
@@ -281,7 +274,8 @@ impl<'a> Chezmoi<'a> {
         if !self.store.home_dir().is_dir() {
             return Ok(Vec::new());
         }
-        // Before the first call: chezmoi fills these in to list the files.
+        // Validate these files before listing files because chezmoi renders them during the
+        // listing.
         refuse_commands(&self.store.home_dir())?;
         let umasks = self.umasks()?.ok_or(NO_UMASK)?;
         let command =
@@ -299,30 +293,29 @@ impl<'a> Chezmoi<'a> {
         serde_json::from_str(&state).map_err(|error| format!("chezmoi state: {error}"))
     }
 
-    /// Why chezmoi must not be asked about a file, if it must not.
+    /// Rejects files that are unsafe to pass to chezmoi and returns the reason.
     fn refusal(&self, file: &Managed, protected: &Protected) -> Result<(), String> {
         protected.check(&file.absolute)?;
         let attributes = Attributes::from_name(&file.source_absolute);
         if attributes.modify {
-            return Err("it is made by a script in the store, which is not run".into());
+            return Err("config file sync skips files generated by store scripts".into());
         }
         if attributes.encrypted {
-            self.secrets.unlock().map_err(|error| format!("it is encrypted: {error}"))?;
+            self.secrets.unlock().map_err(|error| format!("could not unlock the encrypted file: {error}"))?;
         }
         if attributes.template {
             if attributes.encrypted {
-                return Err("an encrypted template cannot be checked for commands, so it is not used".into());
+                return Err("skipped the encrypted template because it cannot be checked for commands".into());
             }
             let template = std::fs::read(&file.source_absolute).map_err(|error| error.to_string())?;
             if let Some(function) = runs_command(&String::from_utf8_lossy(&template)) {
-                return Err(format!("its template uses `{function}`, which can run commands and is not allowed"));
+                return Err(format!("template uses the blocked function `{function}`, which can run commands"));
             }
         }
         Ok(())
     }
 
-    /// The two status letters of each of these files that differs. They all
-    /// have this umask.
+    /// Returns two-letter status codes for files that differ, using the given umask.
     fn letters(&self, umask: u32, files: &[&Managed]) -> Result<BTreeMap<PathBuf, (char, char)>, String> {
         let mut command =
             vec!["status", "--exclude=scripts,externals", "--recursive=false", "--path-style=absolute", "--"];
@@ -347,8 +340,7 @@ impl<'a> Chezmoi<'a> {
         let all: BTreeMap<u32, _> =
             by_umask(&files).into_iter().map(|(umask, files)| (umask, self.letters(umask, &files))).collect();
         for file in files {
-            // One file that cannot be read fails the whole call: ask again
-            // for each.
+            // Retry each file individually if an unreadable file breaks the batch.
             let letters = match all.get(&file.umask) {
                 Some(Ok(letters)) => Ok(letters.get(&file.absolute).copied()),
                 _ => self.letters(file.umask, &[&file]).map(|letters| letters.get(&file.absolute).copied()),
@@ -364,7 +356,7 @@ impl<'a> Chezmoi<'a> {
         Ok(compared)
     }
 
-    /// Which side changed, or `None` when the file is as the store has it.
+    /// Returns which side changed, or `None` if the local and stored versions match.
     fn state_of(
         &self,
         file: &Managed,
@@ -372,9 +364,12 @@ impl<'a> Chezmoi<'a> {
         last: Option<&Written>,
     ) -> Result<Option<State>, String> {
         let Some((here, apply)) = letters.filter(|letters| letters.1 != ' ') else { return Ok(None) };
-        // Also when it was applied before: there is no copy to go back to.
+        // Refuse deletion even after a previous apply because there is no backup to restore.
         if apply == 'D' {
-            return Err("the store's version is empty, which would delete the file here; it was left alone".into());
+            return Err(
+                "the store's version is empty and applying it would delete the local file. The file was left alone"
+                    .into(),
+            );
         }
         let Some(last) = last else { return Ok(Some(State::New)) };
         if here == ' ' {
@@ -386,15 +381,17 @@ impl<'a> Chezmoi<'a> {
             return Ok(Some(State::ChangedInBoth));
         }
         Ok(Some(if here == 'D' {
-            State::NotCapturable("it was deleted here; delete it from the store by hand to delete it everywhere".into())
+            State::NotCapturable(
+                "the local file was deleted. Delete it from the store by hand to delete it everywhere".into(),
+            )
         } else if attributes.template {
-            State::NotCapturable("the store has a template for it; change that by hand".into())
+            State::NotCapturable("edit the template in the store by hand".into())
         } else {
             State::ChangedHere
         }))
     }
 
-    /// The SHA-256 of what applying would write.
+    /// Returns the SHA-256 hash of the file apply would write.
     fn store_hash(&self, file: &Managed, attributes: Attributes) -> Result<String, String> {
         let args = self.args(file.umask, &["cat", "--", text(&file.absolute)?])?;
         let mut shell = vec!["-c", HASH, "sh", if attributes.link { "link" } else { "file" }, "chezmoi"];
@@ -412,50 +409,47 @@ impl<'a> Chezmoi<'a> {
         self.run(umask, &command).map(|_| ())
     }
 
-    /// Makes the missing folders above a file, with the permissions the store
-    /// gives them. Folders that are there stay as they are: chezmoi's own
-    /// `--parent-dirs` would replace one that is a link, which hides
-    /// everything in it.
+    /// Creates missing parent directories with permissions from the store. Preserves existing
+    /// directories and links because chezmoi's `--parent-dirs` would replace a link and hide its
+    /// contents.
     fn create_folders(&self, umask: u32, file: &Path) -> Result<(), String> {
         let missing: Vec<&Path> =
             file.ancestors().skip(1).take_while(|folder| folder.symlink_metadata().is_err()).collect();
         for folder in missing.into_iter().rev() {
-            // Forced, because a folder that was written and deleted since is
-            // a conflict too, while there is nothing to lose.
+            // Force creation because chezmoi treats a previously applied directory as a conflict
+            // even when it is now absent.
             let command = ["apply", "--force", "--exclude=scripts,externals", "--recursive=false", "--", text(folder)?];
             self.run(umask, &command)?;
         }
         Ok(())
     }
 
-    /// Writes one file, without permissions that the current umask or the one
-    /// it had before takes away.
+    /// Writes one file, honoring both its recorded umask and the current umask.
     fn apply_file(&self, file: &Managed, state: &State, backup: &Path, current: u32) -> Result<(), String> {
         let umask = file.umask | current;
         let first = self.umasks()?.ok_or(NO_UMASK)?.first;
-        // Not the file's own, which can take away what a folder needs.
+        // Use the directory umask because the file umask may remove permissions directories need.
         self.create_folders(first | current, &file.absolute)?;
         let is_there = file.absolute.symlink_metadata();
         if is_there.as_ref().is_ok_and(|found| found.is_dir()) {
-            return Err("a folder is in its place; move it away first".into());
+            return Err("a folder is in its place. Move it before applying".into());
         }
         if *state == State::New && is_there.is_ok() {
             back_up(&file.absolute, &self.context.home, backup)?;
         }
         let attributes = Attributes::from_name(&file.source_absolute);
         let differs = !attributes.link && attributes.mode(umask) != attributes.mode(first);
-        // Before writing: without the note, a next run could give more.
+        // Record the umask before writing so a later run cannot widen permissions.
         let before = self.note_umask(&file.absolute, differs.then_some(umask))?;
         self.write(umask, &[file]).map_err(|error| {
-            // When this fails too, the stricter one stays.
+            // Keep the stricter umask if restoring the old one also fails.
             let _ = self.note_umask(&file.absolute, before);
-            // chezmoi says nothing about a conflict it was told to fail on.
-            if error == "chezmoi: failed" { "it changed while it was being applied".into() } else { error }
+            // chezmoi reports no details when configured to fail on a conflict.
+            if error == "chezmoi: failed" { "the file changed during apply".into() } else { error }
         })
     }
 
-    /// Takes one changed file that is already in the store. Needs
-    /// [`Self::captured`] afterwards.
+    /// Captures an updated file already in the store. Call [`Self::captured`] afterward.
     fn take(&self, file: &Managed, current: u32) -> Result<(), String> {
         let attributes = Attributes::from_name(&file.source_absolute);
         if attributes.encrypted {
@@ -471,8 +465,7 @@ impl<'a> Chezmoi<'a> {
         }
     }
 
-    /// Notes the umasks that go with the permissions these files were just
-    /// captured with, so that a later apply does not give them others.
+    /// Records umasks that preserve the captured files' permissions on later applies.
     fn captured(&self, paths: &[PathBuf]) -> Result<(), String> {
         let first = self.umasks()?.ok_or(NO_UMASK)?.first;
         let written = self.written()?;
@@ -494,8 +487,8 @@ impl<'a> Chezmoi<'a> {
             self.secrets.encrypt()?;
             command.push("--encrypt");
         }
-        // Replaces the store's version without asking. Never for plain
-        // contents, where it would switch off the check for secrets.
+        // Force replacement of encrypted files without prompting. Keep the plaintext secret check
+        // enabled for unencrypted files.
         if encrypt || path.is_symlink() {
             command.push("--force");
         }
@@ -510,9 +503,9 @@ impl<'a> Chezmoi<'a> {
         let Some(file) = managed else {
             let first = self.umasks()?.ok_or(NO_UMASK)?.first;
             self.add(first | current, path, encrypt)?;
-            // An ignore list in the store makes chezmoi leave it out quietly.
+            // chezmoi silently skips files on the store ignore list.
             if !self.managed()?.iter().any(|file| file.absolute == path) {
-                return Err("chezmoi did not add it; an ignore list in the store may name it".into());
+                return Err("chezmoi did not add the file. Check whether the store lists it in an ignore file".into());
             }
             self.captured(&[path.to_path_buf()])?;
             report.done.push(path.to_path_buf());
@@ -527,7 +520,7 @@ impl<'a> Chezmoi<'a> {
         let encrypt = encrypt && !attributes.encrypted;
         match state {
             None | Some(State::ChangedHere) if encrypt && attributes.template => {
-                return Err("the store has a template for it, which is not encrypted".into());
+                return Err("the store has an unencrypted template for this file".into());
             }
             None | Some(State::ChangedHere) if encrypt => {
                 self.add(file.umask | current, path, true)?;
@@ -565,7 +558,7 @@ impl FileLayer for Chezmoi<'_> {
                 Err(error) => report.failed.push((file.absolute, error)),
             }
         }
-        // These have the permissions of their own umask already.
+        // These files already use their recorded umasks.
         for (umask, files) in by_umask(&unrecorded) {
             if let Err(error) = self.write(umask, &files) {
                 report.failed.extend(files.into_iter().map(|file| (file.absolute.clone(), error.clone())));
@@ -604,7 +597,7 @@ impl FileLayer for Chezmoi<'_> {
                     Ok(()) => taken.push(file.absolute),
                     Err(error) => report.failed.push((file.absolute, error)),
                 },
-                // Something to apply, not to capture.
+                // Leave store-only changes for apply.
                 State::New | State::ChangedInStore => {}
                 _ => report.skipped.push((file.absolute, state)),
             }
@@ -612,12 +605,12 @@ impl FileLayer for Chezmoi<'_> {
         let mut left = Vec::new();
         if !taken.is_empty() {
             self.captured(&taken)?;
-            // chezmoi leaves out what it cannot re-add without saying so.
+            // chezmoi silently skips files it cannot re-add.
             left = self.compare()?.changes;
         }
         for path in taken {
             if left.iter().any(|(file, _)| file.absolute == path) {
-                report.failed.push((path, "chezmoi did not take the change".into()));
+                report.failed.push((path, "chezmoi did not capture the change".into()));
             } else {
                 report.done.push(path);
             }
@@ -634,7 +627,7 @@ fn by_umask(files: &[Managed]) -> BTreeMap<u32, Vec<&Managed>> {
     found
 }
 
-/// `status` as letters per file.
+/// Parses per-file status codes from `status`.
 fn parse_status(text: &str) -> Result<BTreeMap<PathBuf, (char, char)>, String> {
     text.lines()
         .map(|line| {
@@ -657,7 +650,7 @@ fn parse_status(text: &str) -> Result<BTreeMap<PathBuf, (char, char)>, String> {
 /// The `template` action only takes the checked files in `.chezmoitemplates`.
 const COMMANDS: [&str; 4] = ["output", "outputList", "exec", "includeTemplate"];
 
-/// The function with which a template can run a command, if it has one.
+/// Returns a template function that can run commands, if present.
 fn runs_command(template: &str) -> Option<&'static str> {
     let find = |code: &str| {
         code.split(|character: char| !character.is_alphanumeric() && character != '_')
@@ -685,8 +678,8 @@ fn runs_command(template: &str) -> Option<&'static str> {
     None
 }
 
-/// Where a template action ends: at the first `}}` outside a quoted string,
-/// as Go reads it. An action that does not end takes the rest.
+/// Finds the first `}}` outside a Go quoted string. An unclosed action consumes the remaining
+/// input.
 fn action_end(action: &str) -> usize {
     let mut quote = None;
     let mut characters = action.char_indices();
@@ -705,8 +698,8 @@ fn action_end(action: &str) -> usize {
     action.len()
 }
 
-/// Refuses a store in which a file that chezmoi fills in for every call, or
-/// that any template may include, runs a command.
+/// Rejects stores with command execution in files that chezmoi renders on every call or that any
+/// template can include.
 fn refuse_commands(dir: &Path) -> Result<(), String> {
     fn walk(dir: &Path, shared: bool) -> Result<(), String> {
         let failed = |error: std::io::Error| format!("{}: {error}", dir.display());
@@ -721,7 +714,7 @@ fn refuse_commands(dir: &Path) -> Result<(), String> {
                 let text = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
                 if let Some(function) = runs_command(&String::from_utf8_lossy(&text)) {
                     let path = path.display();
-                    return Err(format!("{path}: uses `{function}`, which can run commands and is not allowed"));
+                    return Err(format!("{path}: uses the blocked function `{function}`, which can run commands"));
                 }
             }
         }
@@ -731,7 +724,7 @@ fn refuse_commands(dir: &Path) -> Result<(), String> {
 }
 
 fn text(path: &Path) -> Result<&str, String> {
-    path.to_str().ok_or_else(|| format!("{}: its name is not UTF-8", path.display()))
+    path.to_str().ok_or_else(|| format!("{}: the filename is not valid UTF-8", path.display()))
 }
 
 #[cfg(test)]
@@ -820,8 +813,7 @@ mod tests {
         }
     }
 
-    /// Runs programs for real, with the sandbox as home and optionally a
-    /// umask, and notes them.
+    /// Runs and records real commands with the sandbox as home and an optional umask.
     struct Real<'a>(&'a Sandbox, Option<&'a str>, RefCell<Vec<String>>);
 
     impl Runner for Real<'_> {
@@ -909,7 +901,7 @@ mod tests {
         assert_eq!((mode(&copy), mode(copy.parent().expect("folder"))), (0o600, 0o700));
         assert!(status(&sandbox).is_empty());
 
-        // A file that was the same all along counts as applied as well.
+        // Matching files count as applied.
         sandbox.write(".same", "edited\n");
         sandbox.write(".bashrc", "edited\n");
         sandbox.write("Sync/store/home/private_dot_ssh/config", "Host y\n");
@@ -946,7 +938,7 @@ mod tests {
         assert_eq!((sandbox.read(".a"), sandbox.read("Sync/store/home/dot_a")), ("here".into(), "there".into()));
         assert_eq!(sandbox.read("Sync/store/home/symlink_dot_link").trim(), "two");
 
-        // Only the permissions changed in the store, and only the text here.
+        // Only permissions changed in the store and only content changed locally.
         for (before, after) in [
             ("dot_a", "executable_dot_a"),
             ("dot_a", "private_dot_a"),
@@ -993,7 +985,7 @@ mod tests {
             assert_eq!(mode_of(&same), mode, "{first} to {later}");
         }
 
-        // A change of permissions in the store still is one.
+        // A store permission change still counts as a change.
         let sandbox = Sandbox::new();
         sandbox.write("Sync/store/home/dot_a", "a");
         with_umask(&sandbox, Some("022"), |layer| {
@@ -1055,7 +1047,8 @@ mod tests {
             assert_eq!(mode(&path(name)), expected, "{name}");
         }
 
-        // Nothing changed, whatever the umask is, and an edit is only that.
+        // Changing the current umask leaves the status clean. A local edit registers only as a
+        // local change.
         for umask in ["022", "077", "002"] {
             assert_eq!(changes(umask), [], "{umask}");
             assert_eq!(apply(umask), Vec::<PathBuf>::new(), "{umask}");
@@ -1068,21 +1061,21 @@ mod tests {
         capture("022", &Capture::Changed);
         assert_eq!(changes("022"), []);
 
-        // A later change does not widen them, and one that makes a private
-        // file public is still seen.
+        // A later change preserves the narrower permissions. A store change that makes a private
+        // file public is still detected.
         sandbox.write("Sync/store/home/dot_new", "newer");
         std::fs::rename(stored("private_dot_private"), stored("dot_private")).expect("renamed");
         assert_eq!(changes("077"), [".new", ".private"].map(|name| (path(name), State::ChangedInStore)));
         assert_eq!(apply("022").len(), 2);
         assert_eq!((mode(&path(".new")), mode(&path(".private"))), (0o600, 0o644));
 
-        // Unless the user widens them here.
+        // A local permission change can widen them.
         std::fs::set_permissions(path(".new"), std::fs::Permissions::from_mode(0o644)).expect("changed");
         assert_eq!(changes("022"), [(path(".new"), State::ChangedHere)]);
         capture("022", &Capture::Changed);
         assert_eq!((changes("022"), apply("022").len(), mode(&path(".new"))), (vec![], 0, 0o644));
 
-        // What capture writes in the store is not wider either.
+        // Capture also preserves narrower permissions in the store.
         sandbox.write(".added", "added");
         std::fs::set_permissions(path(".added"), std::fs::Permissions::from_mode(0o644)).expect("changed");
         capture("077", &file("~/.added", false));
@@ -1203,7 +1196,12 @@ mod tests {
             // Edited since the comparison.
             sandbox.write(".a", "here");
             let backup = sandbox.machine.new_backup_dir();
-            assert!(layer.apply_file(&file, &state, &backup, current).expect_err("refused").contains("it changed"));
+            assert!(
+                layer
+                    .apply_file(&file, &state, &backup, current)
+                    .expect_err("refused")
+                    .contains("changed during apply")
+            );
             assert_eq!(layer.umasks().expect("read").expect("saved").files, BTreeMap::new());
         });
         assert_eq!(sandbox.read(".a"), "here");
@@ -1224,7 +1222,7 @@ mod tests {
         let stored = sandbox.read("Sync/store/home/encrypted_dot_token.age");
         assert!(stored.starts_with("-----BEGIN AGE") && !stored.contains("hunter2"), "{stored}");
 
-        // Changed and captured again, it stays encrypted.
+        // Recapturing an edited file keeps it encrypted.
         sandbox.write(".token", "hunter3\n");
         sandbox.write(".config/app/data", [&binary[..], &[0xff]].concat());
         assert_eq!(status(&sandbox).changes.len(), 2);
@@ -1232,7 +1230,7 @@ mod tests {
         assert_eq!(capture(&sandbox, &Capture::Changed).done.len(), 1);
         assert!(!sandbox.store.home_dir().join("dot_token").exists());
 
-        // The same store on another machine: without the key first.
+        // Start with the same store on another machine without its key.
         let other = Sandbox::new();
         let copied = System
             .run("cp", &["-a", &format!("{}/.", sandbox.store.root.display()), text(&other.store.root).expect("text")]);
@@ -1252,12 +1250,12 @@ mod tests {
         let report = apply(&other);
         assert_eq!((report.done, report.failed.len()), (vec![other.home().join(".fine")], 1));
 
-        // A key that is not the store's does not encrypt.
+        // A key that differs from the store key cannot encrypt files.
         let fresh = Sandbox::new();
         AgeKey::new(&fresh.machine, &fresh.store).create().expect("a key");
         std::fs::copy(sandbox.store.recipient_file(), fresh.store.recipient_file()).expect("copied");
         fresh.write(".token", "x");
-        assert!(capture(&fresh, &file("~/.token", true)).failed[0].1.contains("does not belong"));
+        assert!(capture(&fresh, &file("~/.token", true)).failed[0].1.contains("does not match"));
         assert!(std::fs::read_dir(fresh.store.home_dir()).expect("folder").next().is_none());
     }
 
@@ -1274,20 +1272,20 @@ mod tests {
         symlink(sandbox.machine.age_key(), sandbox.home().join("key")).expect("link");
         for (path, why) in [
             ("~/.netrc", "Generic API Key"),
-            ("~/.t3/userdata", "name the files"),
-            ("~/key", "kept out"),
-            ("~/.local/share/tileception/private/age.key", "kept out"),
-            ("~/.local/share", "a folder"),
+            ("~/.t3/userdata", "name individual files"),
+            ("~/key", "excluded"),
+            ("~/.local/share/tileception/private/age.key", "excluded"),
+            ("~/.local/share", "individual files"),
         ] {
             let report = capture(&sandbox, &file(path, false));
             assert!(report.done.is_empty() && report.failed[0].1.contains(why), "{path}: {report:?}");
         }
         assert!(capture(&sandbox, &file("~/.t3/userdata/settings.json", false)).succeeded());
         assert_eq!(status(&sandbox), Status::default());
-        // Nor does a store that has one get to replace the key.
+        // Receiving a store with another key leaves the local key in place.
         let key = sandbox.read(".local/share/tileception/private/age.key");
         sandbox.write("Sync/store/home/dot_local/share/tileception/private/age.key", "other");
-        assert!(apply(&sandbox).failed[0].1.contains("kept out"));
+        assert!(apply(&sandbox).failed[0].1.contains("excluded"));
         assert_eq!(sandbox.read(".local/share/tileception/private/age.key"), key);
     }
 
@@ -1317,12 +1315,12 @@ mod tests {
         assert_eq!(sandbox.read(".host"), "linux");
         assert!(!ran.exists() && !sandbox.home().join(".external").exists());
 
-        // The template's result was edited, which capture cannot take.
+        // Capture cannot save edits to a rendered template.
         sandbox.write(".host", "edited");
         let report = capture(&sandbox, &Capture::Changed);
         assert!(matches!(report.skipped[0].1, State::NotCapturable(_)), "{report:?}");
 
-        // chezmoi fills this one in whatever it is asked.
+        // chezmoi renders this template on every call.
         sandbox.write("Sync/store/home/.chezmoiignore", &command);
         with_layer(&sandbox, |layer| {
             assert!(layer.status().expect_err("refused").contains(".chezmoiignore"));
@@ -1336,7 +1334,7 @@ mod tests {
             return;
         }
         let sandbox = Sandbox::new();
-        // As stow leaves it: a linked file, and a linked folder.
+        // A symlinked file and directory match the layout produced by stow.
         sandbox.write("dotfiles/bashrc", "stow");
         sandbox.write("dotfiles/app/other", "other");
         symlink("dotfiles/bashrc", sandbox.home().join(".bashrc")).expect("link");
@@ -1353,7 +1351,7 @@ mod tests {
         assert_eq!(std::fs::read_link(copy).expect("a link"), Path::new("dotfiles/bashrc"));
         assert_eq!((sandbox.read(".app/new"), sandbox.read(".app/other")), ("new".into(), "other".into()));
 
-        // Deleted here, and then the folder it was in too.
+        // Delete the local file, then its parent directory.
         std::fs::remove_file(sandbox.home().join(".bashrc")).expect("removed");
         let report = apply(&sandbox);
         assert!(matches!(report.skipped[0].1, State::NotCapturable(_)), "{report:?}");
@@ -1365,7 +1363,7 @@ mod tests {
         assert!(apply(&sandbox).failed.iter().any(|(_, error)| error.contains("left alone")));
         assert_eq!(sandbox.read(".empty"), "mine");
 
-        // Nor one that was, edited since or not.
+        // The same holds for previously applied files, with or without local edits.
         let sandbox = Sandbox::new();
         sandbox.write("Sync/store/home/dot_a", "a");
         sandbox.write("Sync/store/home/dot_b", "b");

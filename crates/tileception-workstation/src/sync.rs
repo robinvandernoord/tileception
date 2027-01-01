@@ -1,28 +1,26 @@
-//! What config files and desktop settings have in common. Each has three
-//! versions: the store's, this machine's, and the one last applied here. The
-//! last one tells which side changed.
+//! Shared sync types for config files and desktop settings. Compare the store and local versions
+//! with the last-applied version to tell which side changed.
 
 use std::path::PathBuf;
 
-/// How something in the store and on this machine differs.
+/// How the store and local versions differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
-    /// The store has it, and it was never applied here. What this machine
-    /// has instead, if anything, is saved before it is replaced.
+    /// The store has a version that has never been applied here. Apply backs up any local version
+    /// before replacing it.
     New,
-    /// Changed in the store since it was applied: applying is safe.
+    /// Only the store changed since the last apply. Applying is safe.
     ChangedInStore,
-    /// Changed on this machine since it was applied: capture takes it, and
-    /// applying leaves it alone.
+    /// Only the local version changed since the last apply. Capture records it and apply leaves it
+    /// alone.
     ChangedHere,
-    /// Changed on both sides: neither applied nor captured.
+    /// Both sides changed. Apply and capture skip the entry.
     ChangedInBoth,
-    /// Changed on this machine, in a way that capture cannot take. The reason
-    /// says what to do instead.
+    /// Capture cannot record this local change. The reason gives the next step.
     NotCapturable(String),
 }
 
-/// Everything that differs. What is the same on both sides is left out.
+/// Differences between the store and local versions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status<Name> {
     pub changes: Vec<(Name, State)>,
@@ -42,14 +40,14 @@ impl<Name> Status<Name> {
     }
 }
 
-/// What applying or capturing did. One failure does not stop the rest.
+/// Apply or capture results. A failure leaves the remaining entries eligible to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report<Name> {
     pub done: Vec<Name>,
-    /// Left alone, to not lose a change.
+    /// Entries skipped to preserve changes.
     pub skipped: Vec<(Name, State)>,
     pub failed: Vec<(Name, String)>,
-    /// Copies of what was replaced without ever having been applied here.
+    /// Backups of local entries replaced on their first apply.
     pub backup: Option<PathBuf>,
 }
 
@@ -60,7 +58,7 @@ impl<Name> Default for Report<Name> {
 }
 
 impl<Name> Report<Name> {
-    /// Nothing was left out.
+    /// Returns whether every entry was processed.
     pub fn succeeded(&self) -> bool {
         self.skipped.is_empty() && self.failed.is_empty()
     }

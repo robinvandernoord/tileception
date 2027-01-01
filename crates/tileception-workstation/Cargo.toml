@@ -3,7 +3,7 @@ name = "tileception-workstation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Workstation sync for Tileception: the store, declared software, config files, desktop settings and transport"
+description = "Tileception workstation sync for declared software, config files and desktop settings, including store management and transport"
 
 [dependencies]
 bech32 = "0.11"

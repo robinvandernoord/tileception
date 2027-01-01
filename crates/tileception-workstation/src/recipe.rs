@@ -6,7 +6,7 @@
 //! description = "T3 Code"
 //! # Must exist too, besides every step being done.
 //! check = ["/opt/t3/t3", "/usr/local/bin/t3"]
-//! # Folders that hold the app's state: kept on this machine and never synced.
+//! # Local app state folders excluded from sync.
 //! state_dirs = ["~/.t3/userdata"]
 //! # Folders it leaves behind that hold nothing worth keeping.
 //! leftover_dirs = ["~/.t3/caches"]
@@ -42,9 +42,8 @@ pub struct Recipe {
     pub name: String,
     pub description: String,
     pub check: Vec<String>,
-    /// Folders that hold the app's state: databases, checkouts, tokens. They
-    /// stay on this machine. The file layer takes no folder as a whole; a
-    /// single settings file in one can still be added to the store by name.
+    /// Local directories for app state such as databases, checkouts and tokens. The file layer
+    /// skips whole directories but can capture a settings file by name.
     pub state_dirs: Vec<String>,
     pub leftover_dirs: Vec<String>,
     pub steps: Vec<Step>,

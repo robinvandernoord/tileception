@@ -1,5 +1,4 @@
-//! Where workstation sync keeps what belongs to this machine: nothing here is
-//! ever in the store.
+//! Machine-local workstation sync files kept outside the store.
 
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -15,7 +14,7 @@ pub struct Machine {
 }
 
 impl Machine {
-    /// This machine's, for the user whose home folder this is.
+    /// Resolves this user's local directories from their home directory.
     pub fn system(home: &Path) -> Machine {
         let base = |variable: &str, fallback: &str| {
             std::env::var_os(variable)
@@ -36,18 +35,18 @@ impl Machine {
         self.private_dir().join("age.key")
     }
 
-    /// Where a store that comes from a git remote is cloned.
+    /// Local path for cloning a Git-backed store.
     pub fn clone_dir(&self) -> PathBuf {
         self.data.join("store")
     }
 
-    /// What was last applied, and copies of what was replaced.
+    /// Directory for last-applied state and backups of replaced files.
     pub fn sync_dir(&self) -> PathBuf {
         self.state.join("workstation")
     }
 
-    /// A new folder for copies of what one run replaces, named after the
-    /// time in seconds. It is made when the first copy goes in.
+    /// Returns a backup path for this run, named by timestamp in seconds. The first backup creates
+    /// the directory.
     pub(crate) fn new_backup_dir(&self) -> PathBuf {
         let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_secs()).unwrap_or_default();
         let backups = self.sync_dir().join("backups");
@@ -59,7 +58,7 @@ impl Machine {
     }
 }
 
-/// Makes a folder and the missing ones above it, for the user alone.
+/// Creates a user-only directory and any missing parents.
 pub(crate) fn private_folder(dir: &Path) -> Result<(), String> {
     std::fs::DirBuilder::new()
         .recursive(true)

@@ -1,10 +1,9 @@
-//! How the store reaches another machine: a folder that the user's own tool
-//! syncs, or a clone of a self-hosted git remote.
+//! Syncs the store through a folder managed by your sync tool or through a clone of a self-hosted
+//! Git remote.
 //!
-//! Sync tools keep both versions of a file that changed on two machines at
-//! once, as a conflict copy beside it. Applying such a store would pick one
-//! of the two without anyone noticing, so [`receive`] refuses it and lists
-//! the copies. What applies the store takes the [`Received`] it returns.
+//! When the same file changes on two machines, sync tools may save a conflict copy beside the
+//! original. [`receive`] lists those copies and refuses the store so apply cannot silently pick
+//! one version. Apply operations require the returned [`Received`].
 
 use std::path::{Path, PathBuf};
 
@@ -12,27 +11,29 @@ use crate::{Runner, Store};
 
 /// Moves the store between this machine and the others.
 pub trait Transport {
-    /// Gets the other machines' changes. Called through [`receive`].
+    /// Fetches changes from other machines. Called through [`receive`].
     fn receive(&self, store: &Store) -> Result<(), String>;
 
-    /// Hands on this machine's changes. Called through [`send`].
+    /// Sends this machine's changes. Called through [`send`].
     fn send(&self, store: &Store) -> Result<(), String>;
 }
 
-/// A store that was brought up to date and had no conflict copies. Only
-/// [`receive`] makes one. A sync tool can change the folder at any time, so
-/// what applies the store still looks for copies again.
+/// Identifies a store that [`receive`] updated and found free of conflict copies. Only [`receive`]
+/// creates it. Apply checks again because sync tools can update the directory at any time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
     root: PathBuf,
 }
 
 impl Received {
-    /// Fails when `store` is another store than was received, or has got
-    /// conflict copies since. Every apply starts with this.
+    /// Checks at apply time that `store` is the received store and has no conflict copies.
     pub(crate) fn check(&self, store: &Store) -> Result<(), String> {
         if self.root != store.root {
-            return Err(format!("{} was not received; {} was", store.root.display(), self.root.display()));
+            return Err(format!(
+                "cannot apply {} because the received store is {}",
+                store.root.display(),
+                self.root.display()
+            ));
         }
         refuse_conflict_copies(store)
     }
@@ -48,21 +49,20 @@ impl Received {
     }
 }
 
-/// Brings the store up to date and checks it. Everything that applies the
-/// store needs the result.
+/// Updates the store and checks for conflict copies. Apply operations require the result.
 pub fn receive(transport: &dyn Transport, store: &Store) -> Result<Received, String> {
     transport.receive(store)?;
     refuse_conflict_copies(store)?;
     Ok(Received { root: store.root.clone() })
 }
 
-/// Hands on what was captured, unless there are conflict copies.
+/// Sends captured changes if the store has no conflict copies.
 pub fn send(transport: &dyn Transport, store: &Store) -> Result<(), String> {
     refuse_conflict_copies(store)?;
     transport.send(store)
 }
 
-/// Fails with every conflict copy in the store.
+/// Returns an error listing all conflict copies in the store.
 pub(crate) fn refuse_conflict_copies(store: &Store) -> Result<(), String> {
     let copies = conflict_copies(store)?;
     if copies.is_empty() {
@@ -70,14 +70,14 @@ pub(crate) fn refuse_conflict_copies(store: &Store) -> Result<(), String> {
     }
     let list: Vec<String> = copies.iter().map(|path| format!("  {}", path.display())).collect();
     Err(format!(
-        "the store has sync conflict copies; keep one version of each file and delete the copy:\n{}",
+        "the store has sync conflict copies. Keep one version of each file and delete its conflict copy.\n{}",
         list.join("\n")
     ))
 }
 
-/// The conflict copies that Syncthing (`x.sync-conflict-<date>-<device>.toml`),
-/// Nextcloud and Dropbox (`x (conflicted copy <date>).toml`) left anywhere in
-/// the store, sorted. Links are not followed.
+/// Lists and sorts conflict copies anywhere in the store, including Syncthing (`x.sync-
+/// conflict-<date>-<device>.toml`), Nextcloud and Dropbox (`x (conflicted copy <date>).toml`).
+/// Skips traversing symbolic links.
 pub fn conflict_copies(store: &Store) -> Result<Vec<PathBuf>, String> {
     fn walk(dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), String> {
         let failed = |error: std::io::Error| format!("{}: {error}", dir.display());
@@ -98,15 +98,14 @@ pub fn conflict_copies(store: &Store) -> Result<Vec<PathBuf>, String> {
     Ok(found)
 }
 
-/// A folder that Syncthing, Nextcloud or another tool syncs. When it does so
-/// is up to that tool.
+/// A folder synced on the schedule of Syncthing, Nextcloud or another sync tool.
 pub struct Folder;
 
 impl Transport for Folder {
     fn receive(&self, store: &Store) -> Result<(), String> {
         match std::fs::metadata(&store.root) {
             Ok(found) if found.is_dir() => Ok(()),
-            Ok(_) => Err(format!("{}: the store has to be a folder", store.root.display())),
+            Ok(_) => Err(format!("{}: the store must be a directory", store.root.display())),
             Err(error) => Err(format!("{}: {error}", store.root.display())),
         }
     }
@@ -116,20 +115,19 @@ impl Transport for Folder {
     }
 }
 
-/// A clone of a self-hosted git remote. Nothing is ever forced: a conflict is
-/// undone and reported, for the user to resolve.
+/// A clone of a self-hosted Git remote. Sync aborts and reports conflicts for the user to resolve.
+/// Pushes never use force.
 pub struct Git<'a> {
     pub runner: &'a dyn Runner,
-    /// The remote, as `git clone` takes it.
+    /// Remote URL passed to `git clone`.
     pub url: String,
     /// This machine's name, for the commit messages.
     pub host: String,
 }
 
-/// Runs git in a folder, without anything that asks: no password, passphrase,
-/// host key or editor. A failure is put on one line, because the runner keeps
-/// only the last one and git explains itself in several. A fresh machine has
-/// no name to commit with yet.
+/// Runs Git without password, passphrase or host key prompts and without opening an editor. Joins
+/// errors onto one line because the runner keeps only the last line. Supplies a fallback commit
+/// identity for a fresh machine.
 const GIT: &str = r#"dir=$1; shift
 export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=true SSH_ASKPASS=true GIT_EDITOR=true
 export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -oBatchMode=yes"
@@ -152,7 +150,7 @@ impl Git<'_> {
         })
     }
 
-    /// Clones the remote, or checks that the clone is of this remote.
+    /// Clones the remote or verifies that the existing clone uses it.
     fn clone_once(&self, store: &Store) -> Result<(), String> {
         let root = &store.root;
         if root.join(".git").exists() {
@@ -169,13 +167,12 @@ impl Git<'_> {
         self.git(root, &["clone", "--", &self.url, "."]).map(|_| ())
     }
 
-    /// Commits this machine's changes and puts them on top of the remote's.
-    /// Returns the branch. After a conflict the clone is as it was, with the
-    /// changes committed.
+    /// Commits local changes, rebases onto the remote branch and returns the branch name. Aborts a
+    /// conflicting rebase and leaves the local commit in place.
     fn update(&self, store: &Store) -> Result<String, String> {
         let root = &store.root;
         if ["rebase-merge", "rebase-apply", "MERGE_HEAD"].iter().any(|name| root.join(".git").join(name).exists()) {
-            return Err(format!("{}: finish or abort the merge or rebase in it first", root.display()));
+            return Err(format!("{}: finish or abort the merge or rebase before syncing", root.display()));
         }
         let branch = self.git(root, &["symbolic-ref", "--short", "HEAD"])?.trim().to_string();
         refuse_conflict_copies(store)?;
@@ -186,14 +183,14 @@ impl Git<'_> {
         self.git(root, &["fetch", "--quiet", "origin"])?;
         let remote = format!("refs/remotes/origin/{branch}");
         if self.git(root, &["rev-parse", "--verify", "--quiet", &remote]).is_err() {
-            // A new remote, which has nothing yet.
+            // The remote branch does not exist yet.
             return Ok(branch);
         }
         if self.git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err() {
             self.git(root, &["merge", "--quiet", "--ff-only", &remote])?;
         } else if let Err(error) = self.git(root, &["rebase", "--quiet", &remote]) {
             let files = self.git(root, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
-            // Nothing to abort when it did not start.
+            // Abort only if the rebase started.
             if root.join(".git/rebase-merge").exists() || root.join(".git/rebase-apply").exists() {
                 self.git(root, &["rebase", "--abort"])?;
             }
@@ -202,7 +199,7 @@ impl Git<'_> {
             }
             let files: Vec<String> = files.lines().map(|file| format!("  {file}")).collect();
             return Err(format!(
-                "these files changed here and in the git remote; merge them by hand in {}:\n{}",
+                "these files changed locally and on the Git remote. Merge them by hand in {}.\n{}",
                 root.display(),
                 files.join("\n")
             ));
@@ -223,13 +220,13 @@ impl Transport for Git<'_> {
         if self.git(&store.root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err() {
             return Ok(()); // Nothing was ever committed.
         }
-        // The rebase can have brought in copies that another tool pushed.
+        // Check again for conflict copies pulled in by the rebase.
         refuse_conflict_copies(store)?;
         self.git(&store.root, &["push", "--quiet", "--set-upstream", "origin", &branch]).map(|_| ())
     }
 }
 
-/// Takes the user name and password out of every URL in a message.
+/// Removes credentials from every URL in a message.
 fn without_credentials(text: &str) -> String {
     let mut parts = text.split("://");
     let mut clean = parts.next().unwrap_or_default().to_string();
@@ -288,7 +285,7 @@ mod tests {
         let received = receive(&Folder, &store).expect("received");
         assert_eq!(received.check(&store), Ok(()));
         assert!(received.check(&Store::open("/other")).is_err());
-        // The sync tool goes on after the store was received.
+        // The sync tool can add a conflict copy after receive.
         let copy = "software/apt.sync-conflict-20261201-101010-ABCDEFG.toml";
         write(&store, copy, "");
         assert!(received.check(&store).expect_err("refused").contains(copy));
@@ -342,7 +339,8 @@ mod tests {
         let log = System.run("git", &["-C", &remote, "log", "--format=%s"]).expect("log");
         assert_eq!(log, "Update from desktop\nUpdate from laptop\nUpdate from laptop\n");
 
-        // A real conflict: undone, reported, and nothing lost or sent.
+        // A conflicting rebase is aborted and reported. The local commit stays and nothing is
+        // pushed.
         write(&on_laptop, "home/dot_a", "one");
         write(&on_desktop, "home/dot_a", "two");
         send(&laptop, &on_laptop).expect("sent");
@@ -356,7 +354,7 @@ mod tests {
         let status = desktop.git(&on_desktop.root, &["status", "--porcelain", "--branch"]).expect("status");
         assert!(status.lines().count() == 1 && status.contains("[ahead 1, behind 1]"), "{status}");
 
-        // A conflict copy that arrives while sending stops it as well.
+        // A conflict copy fetched during send blocks the push.
         let (phone, on_phone) = machine("phone");
         receive(&phone, &on_phone).expect("cloned");
         let copy = "home/dot_a.sync-conflict-20261201-101010-ABCDEFG";
@@ -372,7 +370,7 @@ mod tests {
         send(&phone, &on_phone).expect("sent");
         assert_eq!(log(), "Update from phone\n");
 
-        // Another remote, or a folder that is something else, is left alone.
+        // Leave clones of other remotes and nonempty directories without a clone alone.
         let other = Git { runner: &System, url: "/elsewhere".into(), host: "laptop".into() };
         assert!(receive(&other, &on_laptop).expect_err("another").contains("another remote"));
         let store = Store::open(dir.path().join("full"));

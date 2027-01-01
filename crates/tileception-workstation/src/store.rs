@@ -1,5 +1,5 @@
-//! The store: its layout, and what its `software/` folder declares: one file
-//! per install method, custom recipes, and per host what that host ignores.
+//! Store layout. The `software/` directory holds one file per install method, custom recipes and
+//! each host's exclusions.
 //!
 //! ```text
 //! home/                 config files (see `files`)
@@ -277,14 +277,12 @@ impl Store {
         self.root.join("home")
     }
 
-    /// `dconf.toml`, which lists the settings to sync, and one file with the
-    /// values of each.
+    /// Directory with `dconf.toml` and one values file per entry.
     pub fn desktop_dir(&self) -> PathBuf {
         self.root.join("desktop")
     }
 
-    /// The public key that encrypted files are encrypted to. The private key
-    /// is never in the store.
+    /// Path to the public key used to encrypt files. The private key stays outside the store.
     pub fn recipient_file(&self) -> PathBuf {
         self.root.join("age-recipient.txt")
     }
@@ -358,9 +356,8 @@ pub(crate) fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option
     }
 }
 
-/// Replaces a file at once, so that a sync tool or another program never sees
-/// half of it. An existing file keeps its permissions; a new one gets `mode`,
-/// less the umask.
+/// Replaces a file atomically so sync tools and other programs see complete files. Preserves
+/// existing permissions or sets `mode` masked by the umask on a new file.
 pub(crate) fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     let failed = |error: std::io::Error| format!("{}: {error}", path.display());
     let dir = path.parent().ok_or_else(|| format!("{}: not a file", path.display()))?;
@@ -378,7 +375,7 @@ pub(crate) fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String
     Ok(())
 }
 
-/// Whether a name from the store can be a file name.
+/// Checks whether a store name is valid as a filename.
 pub(crate) fn plain_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with(['.', '-'])

@@ -1,10 +1,8 @@
-//! What unlocks encrypted files. One age key, for now: a file handed to a
-//! machine once, so that everything after that runs without a prompt.
+//! Install the age key once per machine to unlock encrypted files without prompts. The file layer
+//! currently uses one age key.
 //!
-//! The private key is at `$XDG_DATA_HOME/tileception/private/age.key`. The
-//! store has the public key, so that a machine with another key is noticed
-//! before it encrypts something the others cannot read. No error quotes
-//! the key.
+//! The private key is at `$XDG_DATA_HOME/tileception/private/age.key`. Before encrypting, check
+//! the store's public key so other machines can decrypt the result. Errors omit key material.
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Write};
@@ -18,18 +16,18 @@ use curve25519_dalek::MontgomeryPoint;
 use crate::machine::private_folder;
 use crate::{Machine, Store, store};
 
-/// Where the secrets for encrypted files come from.
+/// Provides keys for encrypted config files.
 pub trait Secrets {
-    /// What the file layer needs to read encrypted files, or why this machine
-    /// cannot read them.
+    /// Returns the key information needed to decrypt files or an error explaining why decryption
+    /// is unavailable.
     fn unlock(&self) -> Result<Unlock, String>;
 
-    /// Like [`Secrets::unlock`], but also refuses when the store's other
-    /// machines could not read what is encrypted here.
+    /// Returns key information as in [`Secrets::unlock`] and checks that other machines can
+    /// decrypt what this machine encrypts.
     fn encrypt(&self) -> Result<Unlock, String>;
 }
 
-/// How the file layer decrypts and encrypts.
+/// Key information for config file encryption and decryption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unlock {
     Age {
@@ -55,9 +53,9 @@ impl AgeKey {
         AgeKey { key: machine.age_key(), recipient: store.recipient_file() }
     }
 
-    /// Makes `file` this machine's key. A different key that is already there
-    /// is kept, and one that cannot read the store's files is refused. The
-    /// first key of a store becomes the one its files are encrypted to.
+    /// Imports `file` as this machine's key. Rejects a key that differs from the local key or does
+    /// not match the store's public key. If the store has no public key, uses the imported key's
+    /// public half as the recipient.
     pub fn import(&self, file: &Path) -> Result<(), String> {
         let text = std::fs::read_to_string(file).map_err(|error| format!("{}: {error}", file.display()))?;
         let secret = secret_key(&text).map_err(|error| format!("{}: {error}", file.display()))?;
@@ -68,7 +66,7 @@ impl AgeKey {
         }
         if self.key.symlink_metadata().is_ok() {
             if public_key(&self.read()?)? != public {
-                return Err(format!("{} already has a different key; it was kept", self.key.display()));
+                return Err(format!("{} already has a different key. That key is still in place", self.key.display()));
             }
         } else {
             self.write(&secret, &public)?;
@@ -76,13 +74,12 @@ impl AgeKey {
         if expected.is_none() { self.write_recipient(&public) } else { Ok(()) }
     }
 
-    /// Makes the first key of a store. Refused once the store has a public
-    /// key: its files need the key that belongs to that one. A key this
-    /// machine already has is used.
+    /// Sets up the store's first public key. Reuses the local key if present. Refuses when the
+    /// store already has a public key because its files require the matching private key.
     pub fn create(&self) -> Result<(), String> {
         if self.store_recipient()?.is_some() {
             return Err(format!(
-                "the store already has a key ({}); import that key file instead of making another",
+                "the store already has a public key at {}. Import that key's matching private key file",
                 self.recipient.display()
             ));
         }
@@ -90,7 +87,7 @@ impl AgeKey {
             public_key(&self.read()?)?
         } else {
             let mut secret = [0u8; 32];
-            getrandom::fill(&mut secret).map_err(|error| format!("no random key: {error}"))?;
+            getrandom::fill(&mut secret).map_err(|error| format!("could not generate a random key: {error}"))?;
             let public = public_key(&secret)?;
             self.write(&secret, &public)?;
             public
@@ -99,10 +96,10 @@ impl AgeKey {
     }
 
     fn mismatch(&self) -> String {
-        format!("this key does not belong to the public key in {}", self.recipient.display())
+        format!("the private key does not match the public key in {}", self.recipient.display())
     }
 
-    /// The private key, from a file that only the user can read.
+    /// Reads the private key from an owner-only file.
     fn read(&self) -> Result<[u8; 32], String> {
         let path = self.key.display();
         let found = self.key.symlink_metadata().map_err(|error| match error.kind() {
@@ -111,13 +108,13 @@ impl AgeKey {
         })?;
         let user = std::fs::metadata("/proc/self").map_err(|error| format!("/proc/self: {error}"))?.uid();
         if !found.is_file() {
-            return Err(format!("{path}: the age key has to be a regular file"));
+            return Err(format!("{path}: the age key must be a regular file"));
         }
         if found.uid() != user {
             return Err(format!("{path}: the age key belongs to another user"));
         }
         if found.mode() & 0o7777 != 0o600 {
-            return Err(format!("{path}: only you may read the age key; run chmod 600 on it"));
+            return Err(format!("{path}: the age key requires mode 600. Run chmod 600 on the key file"));
         }
         let mut text = String::new();
         std::fs::File::open(&self.key)
@@ -131,12 +128,12 @@ impl AgeKey {
         if let Some(dir) = self.key.parent() {
             private_folder(dir)?;
         }
-        let secret =
-            bech32::encode_upper::<Bech32>(HRP_SECRET, secret).map_err(|_| "the key cannot be written".to_string())?;
+        let secret = bech32::encode_upper::<Bech32>(HRP_SECRET, secret)
+            .map_err(|_| "could not encode the private key".to_string())?;
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.key).map_err(failed)?;
         file.write_all(format!("# public key: {public}\n{secret}\n").as_bytes()).and_then(|()| file.sync_all()).map_err(
             |error| {
-                // Half a key would be kept as if it were a different one.
+                // Remove the incomplete key so later imports do not treat it as a different key.
                 let _ = std::fs::remove_file(&self.key);
                 failed(error)
             },
@@ -151,7 +148,7 @@ impl AgeKey {
             Err(error) => return Err(format!("{}: {error}", self.recipient.display())),
         };
         let recipient = text.trim();
-        // Not quoted: a private key may have been pasted here.
+        // Omit the contents from errors because the file could contain a pasted private key.
         if !matches!(decode(recipient, HRP_PUBLIC), Some(key) if key.len() == 32) {
             return Err(format!("{}: not an age public key", self.recipient.display()));
         }
@@ -185,7 +182,7 @@ fn decode(text: &str, expected: Hrp) -> Option<Vec<u8>> {
     (parsed.hrp() == expected).then(|| parsed.byte_iter().collect())
 }
 
-/// The one key in a key file, whose other lines are comments.
+/// Reads the single private key, skipping comments and blank lines.
 fn secret_key(text: &str) -> Result<[u8; 32], String> {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'));
     let (Some(line), None) = (lines.next(), lines.next()) else {
@@ -194,10 +191,10 @@ fn secret_key(text: &str) -> Result<[u8; 32], String> {
     decode(line, HRP_SECRET).and_then(|key| key.try_into().ok()).ok_or_else(|| "not an age key".into())
 }
 
-/// The public key that belongs to a private one, as age writes it.
+/// Returns the corresponding public key in age format.
 fn public_key(secret: &[u8; 32]) -> Result<String, String> {
     let point = MontgomeryPoint::mul_base_clamped(*secret);
-    bech32::encode::<Bech32>(HRP_PUBLIC, point.as_bytes()).map_err(|_| "the public key cannot be written".into())
+    bech32::encode::<Bech32>(HRP_PUBLIC, point.as_bytes()).map_err(|_| "could not encode the public key".into())
 }
 
 #[cfg(test)]
@@ -207,7 +204,7 @@ mod tests {
     use super::*;
     use crate::testing::Sandbox;
 
-    /// Made with `age-keygen` for this test; it protects nothing.
+    /// Test fixture generated with `age-keygen`. It protects no data.
     const KEY: &str = "AGE-SECRET-KEY-1LF945GMCQCGN6E786VAC7X32LY5DHLJCZQND43VXMAZLAFMLCQ2QTT3NM5";
     const PUBLIC: &str = "age1g4nwtc9ejpknnq3lfpxjqqhnxcpn498v0r34xx94exl2ddmryddqn6mjhw";
 
@@ -233,7 +230,7 @@ mod tests {
         key.import(&sandbox.home().join("usb/age.key")).expect("the same key again");
         assert!(key.encrypt().is_ok());
 
-        // Another machine's store, so that only the existing key is in the way.
+        // Clear the store recipient so the import only checks the existing local key.
         std::fs::remove_file(sandbox.store.recipient_file()).expect("removed");
         let other = Sandbox::new();
         AgeKey::new(&other.machine, &other.store).create().expect("created");
@@ -248,7 +245,7 @@ mod tests {
         let key = AgeKey::new(&sandbox.machine, &sandbox.store);
         key.create().expect("created");
         assert!(matches!(key.encrypt(), Ok(Unlock::Age { recipient: Some(_), .. })));
-        assert!(key.create().expect_err("has one").contains("import that key"));
+        assert!(key.create().expect_err("has one").contains("matching private key file"));
     }
 
     #[test]
@@ -257,14 +254,14 @@ mod tests {
         let key = AgeKey::new(&sandbox.machine, &sandbox.store);
         key.create().expect("created");
         std::fs::write(sandbox.store.recipient_file(), PUBLIC).expect("written");
-        assert!(key.encrypt().expect_err("another key").contains("does not belong"));
+        assert!(key.encrypt().expect_err("another key").contains("does not match"));
         // It may still be able to read something.
         assert!(key.unlock().is_ok());
         let fresh = Sandbox::new();
         std::fs::write(fresh.store.recipient_file(), PUBLIC).expect("written");
         let error =
             AgeKey::new(&fresh.machine, &fresh.store).import(&sandbox.machine.age_key()).expect_err("another key");
-        assert!(error.contains("does not belong"), "{error}");
+        assert!(error.contains("does not match"), "{error}");
         assert!(!fresh.machine.age_key().exists());
     }
 

@@ -1,6 +1,5 @@
-//! Workstation sync: the software, config files and desktop settings a
-//! workstation should have, declared in a self-hosted store, compared with
-//! what the machine has, and applied.
+//! Workstation sync compares software, config files and desktop settings from a self-hosted store
+//! with the local machine and applies changes.
 //!
 //! The store is a folder, synced by any tool or cloned from a self-hosted
 //! git remote. Its `software/` folder holds one file per install method
@@ -10,12 +9,10 @@
 //! difference; [`plan`] turns what is missing into commands, and [`apply()`]
 //! does both and runs them.
 //!
-//! Config files go through a [`FileLayer`] ([`files`]), with encrypted ones
-//! unlocked by [`secrets`], and dconf settings through [`desktop`]. Both
-//! compare three versions, so what changed on this machine is reported and
-//! never overwritten ([`sync`]). [`transport`] brings the store up to date
-//! first and refuses it while it holds sync conflict copies: everything that
-//! applies the store asks for the [`Received`] that [`receive`] returns.
+//! [`FileLayer`] ([`files`]) handles config files, [`secrets`] unlocks encrypted files, and
+//! [`desktop`] handles dconf settings. File and settings sync compare three versions to report and
+//! preserve local changes ([`sync`]). [`transport`] updates the store first and rejects it if it
+//! contains conflict copies. Apply operations require the [`Received`] returned by [`receive`].
 //!
 //! Programs are run through a [`Runner`] and files are looked up below a
 //! root folder ([`Context`]), so everything here is tested on captured
@@ -231,8 +228,8 @@ pub(crate) mod testing {
         }
     }
 
-    /// A folder standing in for a home folder, with a store and Tileception's
-    /// own folders in it, for tests that run real programs.
+    /// Temporary home directory with a store and Tileception directories for tests that run real
+    /// programs.
     pub struct Sandbox {
         pub dir: tempfile::TempDir,
         pub store: Store,
@@ -271,7 +268,7 @@ pub(crate) mod testing {
         }
     }
 
-    /// Whether a program the test needs is there; says so when it is not.
+    /// Checks whether a test dependency is installed and reports when it is missing.
     pub fn have(program: &str) -> bool {
         let found = std::process::Command::new(program).arg("--version").output().is_ok()
             || std::process::Command::new(program).arg("help").output().is_ok();

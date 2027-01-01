@@ -1,19 +1,18 @@
-//! Desktop settings that live in dconf, such as GNOME applications' own.
-//! `desktop/dconf.toml` lists what to sync:
+//! Syncs dconf settings, including GNOME application preferences. List the paths to sync in
+//! `desktop/dconf.toml`.
 //!
 //! ```toml
 //! [[settings]]
 //! name = "interface"
 //! path = "/org/gnome/desktop/interface/"
-//! # Keys to leave out, and folders below `path`, which end in a slash.
-//! # Tileception switches gtk-theme itself, with the light or dark style.
+//! # Exclude keys or subfolders under `path`. End subfolder names with a slash.
+//! # Tileception sets gtk-theme when switching between light and dark styles.
 //! exclude = ["gtk-theme"]
 //! ```
 //!
-//! The values are in `desktop/<name>.ini`, as `dconf dump` writes them. Every
-//! key is compared on its own with the value last applied here. A value can
-//! be spelled in several ways (`"a"` and `'a'`), so all are compared as dconf
-//! prints them. Keys the store does not have are never reset.
+//! Values in `desktop/<name>.ini` use the output format of `dconf dump`. Compare each key with the
+//! value last applied on this machine. Use dconf's output to compare equivalent spellings such as
+//! `"a"` and `'a'`. Applying settings leaves keys absent from the store alone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::Permissions;
@@ -31,7 +30,7 @@ use crate::{Machine, Received, Runner, Store, store, sync, transport};
 pub type Report = sync::Report<String>;
 pub type Status = sync::Status<String>;
 
-/// Values by key, relative to their entry's path.
+/// Values indexed by key relative to the entry path.
 type Values = BTreeMap<String, String>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -44,7 +43,7 @@ struct Settings {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
-    /// The file its values are in.
+    /// Name of the file that holds the values.
     name: String,
     path: String,
     #[serde(default)]
@@ -67,7 +66,7 @@ impl Entry {
     }
 }
 
-/// The three versions of one entry's values.
+/// Store, local and last-applied values for one entry.
 struct Versions {
     store: Values,
     here: Values,
@@ -75,7 +74,7 @@ struct Versions {
 }
 
 impl Versions {
-    /// The keys that differ, and which side changed them.
+    /// Reports which keys differ and where they changed.
     fn changes(&self) -> Vec<(String, State)> {
         let keys: BTreeSet<&String> = self.store.keys().chain(self.here.keys()).chain(self.last.keys()).collect();
         keys.into_iter().filter_map(|key| self.state(key).map(|state| (key.clone(), state))).collect()
@@ -88,7 +87,7 @@ impl Versions {
         } else if last.is_none() {
             Some(if store.is_some() { State::New } else { State::ChangedHere })
         } else if here == last {
-            // Taken out of the store: the value here stays.
+            // Keep the local value when the key is removed from the store.
             store.map(|_| State::ChangedInStore)
         } else if store == last {
             Some(State::ChangedHere)
@@ -97,7 +96,7 @@ impl Versions {
         }
     }
 
-    /// Notes the keys that are the same on both sides as applied.
+    /// Records matching keys as applied.
     fn note_same(&mut self) {
         let same = self.store.iter().filter(|(key, value)| self.here.get(*key) == Some(value));
         self.last.extend(same.map(|(key, value)| (key.clone(), value.clone())));
@@ -105,7 +104,7 @@ impl Versions {
     }
 }
 
-/// dconf settings between the store and this machine.
+/// Syncs dconf settings between the store and this machine.
 pub struct Desktop<'a> {
     pub runner: &'a dyn Runner,
     pub store: &'a Store,
@@ -113,7 +112,7 @@ pub struct Desktop<'a> {
 }
 
 impl Desktop<'_> {
-    /// The settings that differ from the store.
+    /// Reports settings that differ from the store.
     pub fn status(&self) -> Result<Status, String> {
         let mut status = Status::default();
         for entry in self.entries()? {
@@ -127,8 +126,7 @@ impl Desktop<'_> {
         Ok(status)
     }
 
-    /// Sets what is new or changed in the store. A setting that changed on
-    /// this machine is skipped.
+    /// Applies new or updated settings from the store and skips locally changed settings.
     pub fn apply(&self, received: &Received) -> Result<Report, String> {
         received.check(self.store)?;
         let mut report = Report::default();
@@ -142,8 +140,7 @@ impl Desktop<'_> {
         Ok(report)
     }
 
-    /// Takes the settings that changed on this machine into the store, also
-    /// ones that were reset. One that changed in the store too is refused.
+    /// Captures local changes and resets. Skips keys that also changed in the store.
     pub fn capture(&self) -> Result<Report, String> {
         transport::refuse_conflict_copies(self.store)?;
         let mut report = Report::default();
@@ -198,7 +195,7 @@ impl Desktop<'_> {
                     };
                     taken.push(entry.full(&key));
                 }
-                // Something to apply, not to capture.
+                // Leave store-only changes for apply.
                 State::New | State::ChangedInStore => {}
                 _ => report.skipped.push((entry.full(&key), state)),
             }
@@ -212,7 +209,7 @@ impl Desktop<'_> {
         Ok(())
     }
 
-    /// The entries of `dconf.toml`, checked.
+    /// Reads and validates entries in `dconf.toml`.
     fn entries(&self) -> Result<Vec<Entry>, String> {
         let file = self.store.desktop_dir().join("dconf.toml");
         let Settings { settings } = store::read(&file)?.unwrap_or_default();
@@ -223,14 +220,14 @@ impl Desktop<'_> {
                 return failed(name, "use only letters, digits, '.', '_' and '-' in this name");
             }
             if !path.starts_with('/') || !path.ends_with('/') || path.contains("//") {
-                return failed(name, "its path has to start and end with one slash");
+                return failed(name, "the dconf path must start and end with one slash");
             }
             for other in &settings[..index] {
                 if other.name == *name {
                     return failed(name, "is listed twice");
                 }
                 if path.starts_with(&other.path) || other.path.starts_with(path.as_str()) {
-                    return failed(name, &format!("its path overlaps with that of {}", other.name));
+                    return failed(name, &format!("the dconf path overlaps with the path for {}", other.name));
                 }
             }
         }
@@ -267,8 +264,8 @@ impl Desktop<'_> {
         })
     }
 
-    /// The values as `dconf dump` prints them, by way of a database file of
-    /// their own. The user's settings are not involved.
+    /// Normalizes values with `dconf dump` using a separate database that leaves the user's
+    /// settings alone.
     fn normalize(&self, values: Values) -> Result<Values, String> {
         if values.is_empty() {
             return Ok(values);
@@ -282,8 +279,8 @@ impl Desktop<'_> {
         read_values(&printed).map_err(|error| format!("dconf dump: {error}"))
     }
 
-    /// A private folder for one call's files, which goes when it is dropped.
-    /// Never shared: a status can run while settings are being applied.
+    /// Creates a private temporary directory per call so status can run during apply. Dropping it
+    /// removes the directory.
     fn temporary(&self) -> Result<tempfile::TempDir, String> {
         let dir = self.machine.sync_dir();
         private_folder(&dir)?;
@@ -311,8 +308,8 @@ fn write_private(dir: &Path, name: &str, values: &Values) -> Result<PathBuf, Str
     Ok(path)
 }
 
-/// Reads what `dconf dump` prints: `[folder]` lines, `[/]` for the path
-/// itself, and `key=value` lines.
+/// Parses `dconf dump` output. `[folder]` starts a section, `[/]` denotes the path itself, and
+/// `key=value` sets a value.
 fn read_values(text: &str) -> Result<Values, String> {
     let mut values = Values::new();
     let mut folder = None;
@@ -324,17 +321,17 @@ fn read_values(text: &str) -> Result<Values, String> {
             folder = Some(if name == "/" { String::new() } else { format!("{name}/") });
             continue;
         }
-        // The line is not quoted: a setting can hold something private.
+        // Omit the line from errors because it may contain private data.
         let entry = folder.as_ref().zip(line.split_once('='));
         let (folder, (key, value)) =
-            entry.ok_or_else(|| format!("line {} is not a key and a value in a folder", index + 1))?;
+            entry.ok_or_else(|| format!("line {} must contain a key and value in a folder section", index + 1))?;
         values.insert(format!("{folder}{}", key.trim()), value.trim().to_string());
     }
     Ok(values)
 }
 
-/// Writes values as `dconf dump` does, sorted, so that the same settings are
-/// the same file on every machine.
+/// Writes sorted settings in `dconf dump` format so matching settings produce identical files
+/// across machines.
 fn write_values(values: &Values) -> String {
     let mut folders: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
     for (path, value) in values {
@@ -362,12 +359,12 @@ mod tests {
     const DCONF: &str = include_str!("../tests/store/desktop/dconf.toml");
     const DUMP: &str = "[/]\nclock-format='24h'\ngtk-theme='Adwaita'\n\n[a11y/keyboard]\nenable=true\n";
 
-    /// Stands in for dconf: every folder has the same settings, and values
-    /// are already spelled as dconf prints them.
+    /// Simulates dconf with the same settings in every folder and values already in dconf output
+    /// format.
     struct Pretend<'a> {
         sandbox: &'a Sandbox,
         dump: &'a str,
-        /// Asks for the status in the middle of the next normalization.
+        /// Checks status during the next normalization.
         interrupt: Cell<bool>,
         loaded: RefCell<Vec<(String, String)>>,
     }
@@ -487,13 +484,12 @@ mod tests {
         assert_eq!((report.done.len(), runner.interrupt.get()), (2, false), "{report:?}");
         let loaded = |path: &str, value: &str| (path.to_string(), format!("[/]\nclock-format={value}\n"));
         assert_eq!(*runner.loaded.borrow(), [loaded("/a/", "'12h'"), loaded("/b/", "'24h'")]);
-        // Nothing is left of the files in between.
+        // Check that temporary files were removed.
         let left = std::fs::read_dir(sandbox.machine.sync_dir()).expect("folder");
         assert_eq!(left.map(|entry| entry.expect("entry").file_name()).collect::<Vec<_>>(), ["desktop"]);
     }
 
-    /// Runs dconf with a configuration folder of its own, on the private bus
-    /// the test below started.
+    /// Runs dconf with a separate configuration directory on the test's private bus.
     struct Bus(PathBuf);
 
     impl Runner for Bus {
@@ -560,7 +556,7 @@ mod tests {
         );
         assert_eq!(desktop.status().expect("status").changes, [both]);
 
-        // Another spelling is the same value, and no change here once applied.
+        // Equivalent spellings compare equal and stay clean after apply.
         let sandbox_store = |text: &str| sandbox.write("Sync/store/desktop/interface.ini", text);
         write("cursor-size", "48");
         write("deep/er/list", "['there']");

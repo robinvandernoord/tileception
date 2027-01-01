@@ -49,7 +49,7 @@ pub struct Action {
     pub commands: Vec<Command>,
 }
 
-/// What [`apply()`] did.
+/// Result of [`apply()`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
     pub done: Vec<Item>,
@@ -64,10 +64,9 @@ impl Report {
     }
 }
 
-/// Installs what `store` wants on `host` and the system does not have. The
-/// store has to be the received one, and it is read and planned here, so that
-/// nothing from an unchecked store gets installed. Root commands go through
-/// `sudo -n` unless `as_root` says this is root.
+/// Installs missing software declared for `host`. Loads `store`, verifies it against the received
+/// store and checks for conflict copies before planning any installs. Runs root commands through
+/// `sudo -n` unless `as_root` is true.
 pub fn apply(
     received: &Received,
     store: &Store,
@@ -76,8 +75,8 @@ pub fn apply(
     as_root: bool,
 ) -> Result<Report, String> {
     let software = store.load(host);
-    // After reading, so that a copy that arrived with what was read counts,
-    // and before its error: the copy of a recipe can be what is wrong.
+    // Check for conflict copies after loading to catch copies that arrived during the read. Report
+    // them before any load error because a recipe copy can cause that error.
     received.check(store)?;
     let software = software?;
     let missing = drift(&software, context).missing;
@@ -85,7 +84,7 @@ pub fn apply(
 }
 
 /// Runs the actions in order. A failing command stops its own action only:
-/// everything else is still tried, and the report says what failed.
+/// the report lists failures and the remaining actions still run.
 pub(crate) fn run(runner: &dyn Runner, actions: &[Action], as_root: bool) -> Report {
     let mut report = Report::default();
     'actions: for action in actions {
@@ -120,19 +119,23 @@ mod tests {
         let runner = Captured::default().with("uv tool list", "black v1\n- black\n").with("uv tool install ruff", "");
         let context = other.context(&runner);
         let received = Received::for_store(&clean.store);
-        assert!(apply(&received, &other.store, "vm", &context, false).expect_err("refused").contains("not received"));
+        assert!(
+            apply(&received, &other.store, "vm", &context, false)
+                .expect_err("refused")
+                .contains("the received store is")
+        );
         assert!(runner.ran.borrow().is_empty());
         let received = Received::for_store(&other.store);
         let report = apply(&received, &other.store, "vm", &context, false).expect("applied");
         assert_eq!((report.done, report.failed), (vec![Item::new(Kind::UvTool, "ruff")], Vec::new()));
-        // Nor after a conflict copy arrived in the store that was received.
+        // Refuse a conflict copy that arrived after receiving the store.
         runner.ran.borrow_mut().clear();
         other.write("Sync/store/software/tools.sync-conflict-20261201-101010-ABCDEFG.toml", "uv = []");
         assert!(
             apply(&received, &other.store, "vm", &context, false).expect_err("refused").contains("conflict copies")
         );
         assert!(runner.ran.borrow().is_empty());
-        // Also when that is why the store cannot be read.
+        // Report the conflict copy even when it prevents the store from loading.
         let recipe = "name = \"t3\"\ncheck = [\"/opt/t3\"]\n[[steps]]\nlink = \"/opt/t3\"\ntarget = \"/x\"\n";
         clean.write("Sync/store/software/recipes/t3.toml", recipe);
         let received = Received::for_store(&clean.store);

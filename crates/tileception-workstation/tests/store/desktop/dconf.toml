@@ -1,4 +1,4 @@
-# Tileception switches gtk-theme itself, with the light or dark style.
+# Tileception sets gtk-theme when switching between light and dark styles.
 [[settings]]
 name = "interface"
 path = "/org/gnome/desktop/interface/"
