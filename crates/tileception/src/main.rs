@@ -67,6 +67,7 @@ mod input;
 mod ipc;
 mod jumps;
 mod key_repeat;
+mod latin_key;
 mod launcher;
 mod layers;
 mod lock;

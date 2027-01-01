@@ -195,6 +195,11 @@ impl Keys {
         Some(Keys { keymap })
     }
 
+    /// What a key gives in `layout` without any modifier.
+    pub(crate) fn base_sym(&self, code: Keycode, layout: u32) -> Option<xkb::Keysym> {
+        self.keymap.key_get_syms_by_level(code, layout, 0).first().copied()
+    }
+
     fn find(&self, sym: xkb::Keysym) -> Option<(Keycode, bool)> {
         self.locate(sym, 0, 2).map(|(code, level)| (code, level == 1))
     }

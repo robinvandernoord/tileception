@@ -752,6 +752,11 @@ to `""`. `model` is also accepted if you need to specify a keyboard model;
 The example's repeat settings are the defaults:
 wait 400 milliseconds before repeating, then repeat 30 times per second.
 
+If the active layout has no Latin letters, as with Russian or Greek, key
+bindings also work by position: `Super+T` is the key that has T on the first
+layout with Latin letters in `layout`, or on a US keyboard if there is none.
+Text is still typed in the active layout.
+
 Repeat settings apply when you save. Changes to `layout`, `variant`, `options`
 or `model` currently require `tileception msg restart` (which closes open
 windows), logging out and back in, or restarting a nested instance. The same

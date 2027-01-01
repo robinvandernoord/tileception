@@ -341,8 +341,8 @@ impl Tileception {
         // never saw it go down.
         let kept_release = !pressed && self.kept_keys.remove(&keycode);
         let commands = keyboard.input::<Vec<Command>, _>(self, code, key_state, serial, time, |state, mods, handle| {
-            let sym = handle.modified_sym().raw();
-            let raw_sym = handle.raw_syms().first().map(|keysym| keysym.raw()).unwrap_or(sym);
+            let raw_sym = handle.raw_syms().first().copied().unwrap_or_else(|| handle.modified_sym()).raw();
+            let sym = crate::latin_key::shortcut_sym(&state.config, state.nested, Mods::from_state(mods), &handle);
             modifier = crate::config::modifier_of(raw_sym).is_some();
             if state.is_locked() {
                 state.tap_armed = None;
