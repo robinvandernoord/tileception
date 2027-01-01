@@ -83,13 +83,26 @@ jobs:
           echo "To build: $builds"
       - name: Plan the install tests
         # The amd64 ISOs that the build job does not build, and so test, itself.
+        # iso/plan.sh skips an Ubuntu release without packages, as a new one
+        # has none yet. One with a published ISO must have them, so it is
+        # tested anyway: its install then fails.
         id: tests
         env:
           BUILDS: ${{ steps.plan.outputs.builds }}
         run: |
           all=$(FORCE=1 ARCHES=amd64 iso/plan.sh "$MANIFEST_URL")
           [ "$all" != '[]' ] || { echo "::error::No Ubuntu release has a tileception-desktop package to test"; exit 1; }
-          tests=$(jq -nc --argjson all "$all" --argjson builds "$BUILDS" '$all - $builds')
+          status=$(curl -sSL --retry 5 --retry-all-errors --connect-timeout 30 -o "$RUNNER_TEMP/manifest.json" -w '%{http_code}' "$MANIFEST_URL")
+          case $status in
+            200) ;;
+            404) echo '{"isos": []}' > "$RUNNER_TEMP/manifest.json" ;; # Nothing is published yet.
+            *) echo "::error::Could not fetch $MANIFEST_URL (HTTP $status)"; exit 1 ;;
+          esac
+          suites=$(scripts/suites.sh ubuntu)
+          published=$(jq -c --arg suites "$suites" '($suites | split(" ")) as $suites
+            | [.isos[] | select(.arch == "amd64" and (.codename | IN($suites[]))) | {codename, arch}]' "$RUNNER_TEMP/manifest.json")
+          tests=$(jq -nc --argjson all "$all" --argjson published "$published" --argjson builds "$BUILDS" \
+            '($all + $published | unique) - $builds')
           echo "tests=$tests" >> "$GITHUB_OUTPUT"
           echo "To test without building: $tests"
 
@@ -298,9 +311,11 @@ jobs:
           marker='<!-- iso-workflow-failure -->'
           # A job that timed out counts as cancelled, not as failed.
           failed=$(jq -r 'to_entries | map(select(.value.result | IN("success", "skipped") | not) | .key) | join(", ")' <<< "$NEEDS")
-          issue=$(gh api --paginate "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
-            | jq -rs --arg marker "$marker" \
-              'add | map(select(.pull_request == null and ((.body // "") | contains($marker))))[0].number // empty')
+          # Fetched apart from the pipes and conditions that use the answers, so
+          # that a failed request ends the step instead of reading as "nothing".
+          issues=$(gh api --paginate "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100")
+          issue=$(jq -rs --arg marker "$marker" \
+            'add | map(select(.pull_request == null and ((.body // "") | contains($marker))))[0].number // empty' <<< "$issues")
 
           if [ -n "$failed" ]; then
             details=$(printf '%s\n' "- Run: $RUN_URL" "- Tileception release: $REF" "- Failed jobs: $failed")
@@ -321,8 +336,9 @@ jobs:
           elif [ -n "$issue" ]; then
             # Runs after a release skip the published job, so they cannot
             # tell that its failure is solved.
+            history=$(gh issue view "$issue" --json body,comments --jq '.body, .comments[].body')
             if [ "$(jq -r .published.result <<< "$NEEDS")" = skipped ] \
-              && gh issue view "$issue" --json body,comments --jq '.body, .comments[].body' | grep -q '^- Failed jobs:.*published'; then
+              && grep -q '^- Failed jobs:.*published' <<< "$history"; then
               echo "Leaving #$issue open until the published ISOs are checked again"
               exit 0
             fi
