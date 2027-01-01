@@ -6,7 +6,7 @@
 //! description = "T3 Code"
 //! # Must exist too, besides every step being done.
 //! check = ["/opt/t3/t3", "/usr/local/bin/t3"]
-//! # Folders that hold the app's state: kept, and captured by the file layer.
+//! # Local app state folders excluded from sync.
 //! state_dirs = ["~/.t3/userdata"]
 //! # Folders it leaves behind that hold nothing worth keeping.
 //! leftover_dirs = ["~/.t3/caches"]
@@ -42,6 +42,8 @@ pub struct Recipe {
     pub name: String,
     pub description: String,
     pub check: Vec<String>,
+    /// Local directories for app state such as databases, checkouts and tokens. The file layer
+    /// skips whole directories but can capture a settings file by name.
     pub state_dirs: Vec<String>,
     pub leftover_dirs: Vec<String>,
     pub steps: Vec<Step>,
@@ -358,7 +360,7 @@ into = "~/bin/wrapper"
         let item = Item::new(Kind::Recipe, "app");
         let round = || {
             let missing = crate::drift(&software, &context).missing;
-            let report = crate::apply(&Real, &crate::plan(&software, &missing, &context), true);
+            let report = crate::action::run(&Real, &crate::plan(&software, &missing, &context), true);
             (missing, report.succeeded())
         };
         // The file to copy is not there yet: it fails after `check` exists.
@@ -393,7 +395,7 @@ into = "~/bin/wrapper"
         let software = crate::Software { recipes: vec![recipe], ..Default::default() };
         let round = || {
             let missing = crate::drift(&software, &context).missing;
-            let report = crate::apply(&Real, &crate::plan(&software, &missing, &context), true);
+            let report = crate::action::run(&Real, &crate::plan(&software, &missing, &context), true);
             (missing.len(), report.succeeded())
         };
         assert_eq!(round(), (1, true));
@@ -506,7 +508,7 @@ into = "~/bin/wrapper"
         let runner = Sandbox { root: root.to_path_buf() };
         let context = Context { runner: &runner, root: "/".into(), home: root.join("home"), suite: "noble".into() };
         let missing = crate::drift(software, &context).missing;
-        let report = crate::apply(&runner, &crate::plan(software, &missing, &context), true);
+        let report = crate::action::run(&runner, &crate::plan(software, &missing, &context), true);
         (missing.len(), report)
     }
 

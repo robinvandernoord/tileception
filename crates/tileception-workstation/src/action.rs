@@ -1,6 +1,6 @@
 //! What installing one missing item takes, and running it.
 
-use crate::{Item, Runner};
+use crate::{Context, Item, Received, Runner, Store, drift, plan};
 
 /// One program to run, as the user or as root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +49,7 @@ pub struct Action {
     pub commands: Vec<Command>,
 }
 
-/// What [`apply`] did.
+/// Result of [`apply()`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
     pub done: Vec<Item>,
@@ -64,10 +64,28 @@ impl Report {
     }
 }
 
+/// Installs missing software declared for `host`. Loads `store`, verifies it against the received
+/// store and checks for conflict copies before planning any installs. Runs root commands through
+/// `sudo -n` unless `as_root` is true.
+pub fn apply(
+    received: &Received,
+    store: &Store,
+    host: &str,
+    context: &Context,
+    as_root: bool,
+) -> Result<Report, String> {
+    let software = store.load(host);
+    // Check for conflict copies after loading to catch copies that arrived during the read. Report
+    // them before any load error because a recipe copy can cause that error.
+    received.check(store)?;
+    let software = software?;
+    let missing = drift(&software, context).missing;
+    Ok(run(context.runner, &plan(&software, &missing, context), as_root))
+}
+
 /// Runs the actions in order. A failing command stops its own action only:
-/// everything else is still tried, and the report says what failed. Root
-/// commands go through `sudo -n` unless `as_root` says this is root.
-pub fn apply(runner: &dyn Runner, actions: &[Action], as_root: bool) -> Report {
+/// the report lists failures and the remaining actions still run.
+pub(crate) fn run(runner: &dyn Runner, actions: &[Action], as_root: bool) -> Report {
     let mut report = Report::default();
     'actions: for action in actions {
         for command in &action.commands {
@@ -92,7 +110,41 @@ pub fn apply(runner: &dyn Runner, actions: &[Action], as_root: bool) -> Report {
 mod tests {
     use super::*;
     use crate::Kind;
-    use crate::testing::Captured;
+    use crate::testing::{Captured, Sandbox};
+
+    #[test]
+    fn only_software_of_the_received_store_is_installed() {
+        let (clean, other) = (Sandbox::new(), Sandbox::new());
+        other.write("Sync/store/software/tools.toml", "uv = [\"ruff\", \"black\"]");
+        let runner = Captured::default().with("uv tool list", "black v1\n- black\n").with("uv tool install ruff", "");
+        let context = other.context(&runner);
+        let received = Received::for_store(&clean.store);
+        assert!(
+            apply(&received, &other.store, "vm", &context, false)
+                .expect_err("refused")
+                .contains("the received store is")
+        );
+        assert!(runner.ran.borrow().is_empty());
+        let received = Received::for_store(&other.store);
+        let report = apply(&received, &other.store, "vm", &context, false).expect("applied");
+        assert_eq!((report.done, report.failed), (vec![Item::new(Kind::UvTool, "ruff")], Vec::new()));
+        // Refuse a conflict copy that arrived after receiving the store.
+        runner.ran.borrow_mut().clear();
+        other.write("Sync/store/software/tools.sync-conflict-20261201-101010-ABCDEFG.toml", "uv = []");
+        assert!(
+            apply(&received, &other.store, "vm", &context, false).expect_err("refused").contains("conflict copies")
+        );
+        assert!(runner.ran.borrow().is_empty());
+        // Report the conflict copy even when it prevents the store from loading.
+        let recipe = "name = \"t3\"\ncheck = [\"/opt/t3\"]\n[[steps]]\nlink = \"/opt/t3\"\ntarget = \"/x\"\n";
+        clean.write("Sync/store/software/recipes/t3.toml", recipe);
+        let received = Received::for_store(&clean.store);
+        let copy = clean.write("Sync/store/software/recipes/t3.sync-conflict-20261201-101010-ABCDEFG.toml", recipe);
+        assert!(clean.store.load("vm").expect_err("twice").contains("declared twice"));
+        let error = apply(&received, &clean.store, "vm", &context, false).expect_err("refused");
+        assert!(error.contains(&copy.display().to_string()), "{error}");
+        assert!(runner.ran.borrow().is_empty());
+    }
 
     #[test]
     fn a_failing_action_does_not_stop_the_others() {
@@ -117,7 +169,7 @@ mod tests {
                 commands: vec![Command::user("uv", &["tool", "install", "ruff"])],
             },
         ];
-        let report = apply(&runner, &actions, false);
+        let report = run(&runner, &actions, false);
         assert_eq!(report.done, [Item::new(Kind::Apt, "git"), Item::new(Kind::UvTool, "ruff")]);
         assert_eq!(report.failed, [(Item::new(Kind::Flatpak, "org.gimp.GIMP"), "flatpak: no remote".to_string())]);
         assert!(!runner.ran.borrow().iter().any(|line| line.starts_with("never")));
@@ -131,7 +183,7 @@ mod tests {
             item: Item::new(Kind::Apt, "git"),
             commands: vec![Command::root("apt-get", &["install", "-y", "git"])],
         }];
-        assert!(apply(&runner, &actions, true).succeeded());
+        assert!(run(&runner, &actions, true).succeeded());
     }
 
     #[test]

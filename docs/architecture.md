@@ -195,12 +195,27 @@ start while a file with device keys is still in the old place.
 
 ## Workstation software
 
-The second step of workstation sync (#147) declares the software a
-workstation should have. It lives in `crates/tileception-workstation`, which
-knows nothing of the compositor: programs run through the `Runner` of
-`tileception-updates` and system files are looked up below a root folder, so
-every parser is tested on captured output. Only the command and the Settings
-page will be in the `tileception` crate.
+The workstation sync store (#147) declares software, config files and
+desktop settings for each workstation. The
+`crates/tileception-workstation` crate runs independently of the compositor. It
+runs programs through the `Runner` from `tileception-updates` and looks up system
+files under a root directory, so tests can feed captured output to every
+parser. The `tileception` crate will host only the command and Settings page.
+
+| In the store          | Holds                                                          |
+| --------------------- | -------------------------------------------------------------- |
+| `software/`           | declared software                                              |
+| `home/`               | config files, as chezmoi's source folder                       |
+| `desktop/dconf.toml`  | which dconf paths to sync, and the keys to leave out           |
+| `desktop/<name>.ini`  | their values                                                   |
+| `age-recipient.txt`   | the public key that encrypted files are encrypted to           |
+
+Each machine keeps its age key in `$XDG_DATA_HOME/tileception/private/` and its
+Git clone of the store in `$XDG_DATA_HOME/tileception/store`. Last-applied state
+and backups go in `$XDG_STATE_HOME/tileception/workstation/`. These paths are
+outside the shared store.
+
+### Software
 
 The store's `software/` folder has one file per install method, because
 each method has its own way of asking what is installed and of installing:
@@ -249,8 +264,100 @@ through `sudo -n` unless the caller is root.
 
 Recipes cover software that spans methods. T3 is the first, kept as a test
 fixture in `tests/store/`: an archive unpacked in `/opt`, a command-line link,
-a wrapper script, and its state folders (kept, for the file layer to
-capture) apart from its leftover folders (reported by drift).
+a wrapper script, local state folders and leftover folders. State folders stay
+on the machine and drift reports leftover folders. State folders can contain
+live databases, checkouts and login tokens. Copying them while the app runs can
+corrupt the copies. A Git remote would retain any committed tokens in its
+history.
+
+### Config files
+
+The crate manages config files through `FileLayer` (`apply`, `status`, `capture`).
+The implementation in `files/chezmoi.rs` requires chezmoi and returns an error
+if it is missing. It runs with separate configuration, state, source and
+destination paths to keep your own chezmoi setup separate.
+
+Tileception compares the stored and local versions of each file with the
+last-applied version to tell which side changed.
+
+| File state              | Apply                                           | Capture                             |
+| ----------------------- | ----------------------------------------------- | ----------------------------------- |
+| Changed in store only   | Writes the stored version                       | Leaves the stored version alone     |
+| Changed locally only    | Skips and reports the change                    | Saves the local version             |
+| Changed on both sides   | Skips and reports the conflict                  | Rejects the conflicting file        |
+| Never applied locally   | Backs up any local file before replacing it     | Rejects an explicitly named file    |
+
+If one file fails, Tileception still tries the others. Applying changes
+preserves local files removed from the store. An empty stored version would
+make chezmoi delete the local file, so Tileception reports an error and keeps
+the file.
+
+Permission changes in the store count as changes. Comparisons use the
+machine's first-run umask so different umasks in the shell and desktop session
+do not cause false changes. Writes also honor the current umask. When a
+stricter umask limits permissions, Tileception records it in `umasks.toml` in
+its state directory. Later runs compare using that umask and preserve the
+narrower permissions.
+
+Capturing a file with mode `0600` marks it private in the store. The store
+filename cannot encode group read access, so a file with mode `0640` has an
+ordinary filename. Capture records a matching umask to preserve its local
+permissions. Other machines apply ordinary file permissions, normally
+`0644`.
+
+Add files individually by naming them, including settings files inside state
+directories. Capture and apply exclude Tileception's private directory, its
+state and the store itself, including paths through symbolic links. chezmoi
+checks for plaintext secrets when adding files and blocks unencrypted adds
+that contain them. It cannot check later updates made through `re-add`.
+
+Only recipes can run store commands. File sync skips scripts, externals and
+modify scripts. It rejects templates that call `output`, `outputList` or
+`exec` before chezmoi reads them. It also rejects `includeTemplate` because
+that function can render files that have not been checked. Use the `template`
+action to include files from `.chezmoitemplates`. To keep changes made to a
+rendered file, edit its template by hand.
+
+### Encrypted files
+
+`Secrets` provides encryption and decryption keys so KeePassXC can be added
+as a second source. The current source is `AgeKey`. Install the key file with
+mode 0600 once per machine to use it without password prompts.
+
+Tileception encrypts files to the store's public key. It blocks encryption
+on machines with a different key so other machines can decrypt the result.
+Unencrypted files still apply without a key. Any existing key stays in
+place. Tileception generates a key only when the store has no public key and
+the machine has no key to reuse. Errors omit keys.
+
+### Desktop settings
+
+Tileception compares each key under the paths in `desktop/dconf.toml` using
+the same rules as config files. It normalizes stored values in a temporary
+database with `dconf compile` so equivalent spellings compare equal. Apply
+leaves keys absent from the store alone. Capture removes keys from the store
+when you reset them locally. Exclude `gtk-theme` because Tileception sets it
+when switching between light and dark styles.
+
+### Transport
+
+Use a folder managed by your sync tool or a clone of a self-hosted Git
+remote. Sending through Git commits local changes, rebases them onto the
+remote branch and pushes. A conflict aborts the rebase and reports the
+conflicting files. Pushes never use force. Git runs without prompts, and
+errors omit URL credentials.
+
+Syncthing, Nextcloud and Dropbox save a conflict copy when the same file
+changes on two machines. `receive` updates the store and rejects it if any
+conflict copies exist. The error lists all copies.
+
+Applying software, files or desktop settings requires the `Received` returned
+for that store. Each operation checks again for conflict copies because a sync
+tool can change the folder after receipt. When applying software, Tileception
+reads the store and builds its own plan so every installation goes through
+these checks.
+Capture and send also reject conflict copies. Git send checks again after
+rebasing and before pushing.
 
 ## Workspace
 

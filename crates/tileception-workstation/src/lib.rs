@@ -1,33 +1,49 @@
-//! Workstation sync: the software a workstation should have, declared in a
-//! self-hosted store, compared with what is installed, and installed.
+//! Workstation sync compares software, config files and desktop settings from a self-hosted store
+//! with the local machine and applies changes.
 //!
 //! The store is a folder, synced by any tool or cloned from a self-hosted
 //! git remote. Its `software/` folder holds one file per install method
 //! ([`store`]), custom recipes for setups that span several methods
 //! ([`recipe`]) and, per host, what that host ignores. [`drift`] compares
 //! the store with the system and offers adopt or ignore for each
-//! difference; [`plan`] turns what is missing into commands, and [`apply`]
-//! runs them.
+//! difference; [`plan`] turns what is missing into commands, and [`apply()`]
+//! does both and runs them.
+//!
+//! [`FileLayer`] ([`files`]) handles config files, [`secrets`] unlocks encrypted files, and
+//! [`desktop`] handles dconf settings. File and settings sync compare three versions to report and
+//! preserve local changes ([`sync`]). [`transport`] updates the store first and rejects it if it
+//! contains conflict copies. Apply operations require the [`Received`] returned by [`receive`].
 //!
 //! Programs are run through a [`Runner`] and files are looked up below a
 //! root folder ([`Context`]), so everything here is tested on captured
 //! output.
 
 pub mod action;
+pub mod desktop;
 pub mod drift;
+pub mod files;
+pub mod machine;
 pub mod methods;
 pub mod recipe;
+pub mod secrets;
 pub mod store;
+pub mod sync;
+pub mod transport;
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub use action::{Action, Command, Report, apply};
+pub use desktop::Desktop;
 pub use drift::{Drift, adopt, drift, ignore};
+pub use files::FileLayer;
+pub use machine::Machine;
 pub use methods::plan;
+pub use secrets::{AgeKey, Secrets};
 pub use store::{Software, Store};
 pub use tileception_updates::{Runner, System};
+pub use transport::{Folder, Git, Received, Transport, receive, send};
 
 /// The kind of thing the store declares, which also says how it is
 /// installed.
@@ -210,6 +226,56 @@ pub(crate) mod testing {
             self.ran.borrow_mut().push(line.clone());
             self.answers.get(&line).cloned().unwrap_or_else(|| Err(format!("{program}: not found")))
         }
+    }
+
+    /// Temporary home directory with a store and Tileception directories for tests that run real
+    /// programs.
+    pub struct Sandbox {
+        pub dir: tempfile::TempDir,
+        pub store: Store,
+        pub machine: Machine,
+    }
+
+    impl Sandbox {
+        pub fn new() -> Sandbox {
+            let dir = tempfile::tempdir().expect("temp");
+            let home = dir.path().join("home");
+            let store = Store::open(home.join("Sync/store"));
+            std::fs::create_dir_all(&store.root).expect("store");
+            let machine =
+                Machine { data: home.join(".local/share/tileception"), state: home.join(".local/state/tileception") };
+            Sandbox { dir, store, machine }
+        }
+
+        pub fn home(&self) -> PathBuf {
+            self.dir.path().join("home")
+        }
+
+        pub fn context<'a>(&self, runner: &'a dyn Runner) -> Context<'a> {
+            Context { runner, root: PathBuf::from("/"), home: self.home(), suite: "noble".into() }
+        }
+
+        /// Writes a file in the home folder.
+        pub fn write(&self, file: &str, bytes: impl AsRef<[u8]>) -> PathBuf {
+            let path = self.home().join(file);
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("folder");
+            std::fs::write(&path, bytes).expect("written");
+            path
+        }
+
+        pub fn read(&self, file: &str) -> String {
+            std::fs::read_to_string(self.home().join(file)).expect("read")
+        }
+    }
+
+    /// Checks whether a test dependency is installed and reports when it is missing.
+    pub fn have(program: &str) -> bool {
+        let found = std::process::Command::new(program).arg("--version").output().is_ok()
+            || std::process::Command::new(program).arg("help").output().is_ok();
+        if !found {
+            eprintln!("skipped: {program} is not installed");
+        }
+        found
     }
 
     pub fn context<'a>(runner: &'a dyn Runner, root: &Path) -> Context<'a> {
