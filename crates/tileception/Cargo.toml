@@ -96,3 +96,7 @@ features = [
   "desktop",
   "xwayland",
 ]
+
+[dev-dependencies]
+# Its tests stand in for a program on the accessibility bus.
+zbus = { version = "5", features = ["p2p"] }

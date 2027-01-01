@@ -8,7 +8,13 @@
 //! HiDPI or a picture made smaller to save tokens does not change what the
 //! agent has to do.
 
-use std::io::{BufRead, Write};
+use std::{
+    collections::VecDeque,
+    io::{BufRead, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+};
 
 use serde_json::{Value, json};
 
@@ -154,11 +160,19 @@ fn tools() -> Value {
     ])
 }
 
+/// Why a cancelled call ends. The agent never sees it, as it gets no answer.
+const CANCELLED: &str = "The call was cancelled.";
+
 /// Asks the compositor; its error as text.
 type Ask = dyn FnMut(&[String]) -> Result<String, String>;
 
-fn ask_compositor(words: &[String]) -> Result<String, String> {
-    let reply = crate::ipc::request(words).map_err(|error| format!("Tileception: {error}"))?;
+fn ask_compositor(calls: &Calls, words: &[String]) -> Result<String, String> {
+    let reply = crate::ipc::request_over(words, |stream| calls.connected(stream));
+    // Checked first: a connection that was shut down gives an empty reply.
+    if calls.cancelled() {
+        return Err(CANCELLED.into());
+    }
+    let reply = reply.map_err(|error| format!("Tileception: {error}"))?;
     match reply.strip_prefix("error: ") {
         Some(error) => Err(error.trim().to_string()),
         None => Ok(reply),
@@ -167,14 +181,15 @@ fn ask_compositor(words: &[String]) -> Result<String, String> {
 
 /// The controls on screen, from accessibility (`computer_atspi.rs`).
 trait Controls {
-    fn elements(&self, windows: &[Value]) -> Vec<Element>;
+    /// Stops looking, with what it has, once `cancelled`.
+    fn elements(&self, windows: &[Value], cancelled: &dyn Fn() -> bool) -> Vec<Element>;
     fn press(&self, element: &Element) -> Result<(), String>;
     fn fill(&self, element: &Element, text: &str) -> Result<(), String>;
 }
 
 impl Controls for crate::computer_atspi::Atspi {
-    fn elements(&self, windows: &[Value]) -> Vec<Element> {
-        crate::computer_atspi::Atspi::elements(self, windows)
+    fn elements(&self, windows: &[Value], cancelled: &dyn Fn() -> bool) -> Vec<Element> {
+        crate::computer_atspi::Atspi::elements(self, windows, cancelled)
     }
 
     fn press(&self, element: &Element) -> Result<(), String> {
@@ -192,6 +207,8 @@ struct Server {
     controls: Option<Box<dyn Controls>>,
     /// The elements of the last list given, by position: `e1` is the first.
     elements: Vec<Element>,
+    /// Tells whether the call being carried out was cancelled.
+    calls: Arc<Calls>,
 }
 
 /// Something done through accessibility before a part of an act.
@@ -224,7 +241,7 @@ impl Server {
     /// The controls on screen in a full observation, kept for their ids.
     fn read_elements(&mut self, report: &Value) {
         self.elements = match (&self.controls, report["windows"].as_array()) {
-            (Some(controls), Some(windows)) => controls.elements(windows),
+            (Some(controls), Some(windows)) => controls.elements(windows, &|| self.calls.cancelled()),
             _ => Vec::new(),
         };
     }
@@ -324,6 +341,11 @@ impl Server {
                     break;
                 }
                 let controls = self.controls.as_ref().ok_or("Accessibility is not available.")?;
+                // Nothing interrupts accessibility, so a cancellation since
+                // the check has to be noticed here.
+                if self.calls.cancelled() {
+                    return Err(CANCELLED.into());
+                }
                 let done = match through {
                     Through::Press(element) => controls.press(&self.elements[*element]),
                     Through::Fill(element, text) => controls.fill(&self.elements[*element], text),
@@ -526,8 +548,172 @@ impl Server {
     }
 }
 
+/// A message from the agent, or why its line could not be read as one.
+type Message = Result<Value, String>;
+
+/// What came in on stdin and was not answered yet, shared between the thread
+/// that reads and the one that answers.
+#[derive(Default)]
+struct Calls {
+    state: Mutex<CallState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct CallState {
+    waiting: VecDeque<Message>,
+    running: Option<Running>,
+    /// Set once stdin ended, with the error if it failed.
+    closed: Option<Result<(), String>>,
+}
+
+/// The tool call being carried out.
+struct Running {
+    request: Value,
+    cancelled: bool,
+    /// Its connection to the compositor, which stops when this is shut down.
+    connection: Option<UnixStream>,
+}
+
+impl Running {
+    fn cancel(&mut self) {
+        self.cancelled = true;
+        if let Some(connection) = self.connection.take() {
+            let _ = connection.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// The id of a tool call, the only request that can be cancelled: the others
+/// are answered at once, and MCP does not allow cancelling `initialize`.
+fn call_id(message: &Message) -> Option<&Value> {
+    let message = message.as_ref().ok().filter(|message| message["method"] == "tools/call")?;
+    message.get("id")
+}
+
+impl Calls {
+    fn state(&self) -> MutexGuard<'_, CallState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads `input` to its end, then stops the calls: nobody is left to
+    /// read their answers.
+    fn read(&self, input: impl BufRead) {
+        let mut closed = Ok(());
+        for line in input.lines() {
+            match line {
+                Ok(line) if line.trim().is_empty() => {}
+                Ok(line) => self.received(serde_json::from_str(&line).map_err(|error| error.to_string())),
+                Err(error) => {
+                    closed = Err(error.to_string());
+                    break;
+                }
+            }
+        }
+        let mut state = self.state();
+        state.waiting.retain(|message| call_id(message).is_none());
+        if let Some(running) = &mut state.running {
+            running.cancel();
+        }
+        state.closed = Some(closed);
+        self.changed.notify_all();
+    }
+
+    fn received(&self, message: Message) {
+        let mut state = self.state();
+        match &message {
+            Ok(notification) if notification["method"] == "notifications/cancelled" => {
+                let Some(cancelled) = notification["params"].get("requestId") else { return };
+                match &mut state.running {
+                    Some(running) if running.request == *cancelled => running.cancel(),
+                    _ => state.waiting.retain(|message| call_id(message) != Some(cancelled)),
+                }
+            }
+            _ => {
+                state.waiting.push_back(message);
+                self.changed.notify_all();
+            }
+        }
+    }
+
+    /// The next message, once there is one, or how stdin ended.
+    fn next(&self) -> Result<Message, Result<(), String>> {
+        let mut state = self.state();
+        loop {
+            if let Some(message) = state.waiting.pop_front() {
+                state.running = call_id(&message).map(|request| Running {
+                    request: request.clone(),
+                    cancelled: false,
+                    connection: None,
+                });
+                return Ok(message);
+            }
+            if let Some(closed) = &state.closed {
+                return Err(closed.clone());
+            }
+            state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// The running call opened a connection. An error when it was cancelled,
+    /// so that nothing is sent.
+    fn connected(&self, stream: &UnixStream) -> std::io::Result<()> {
+        if let Some(running) = &mut self.state().running {
+            if running.cancelled {
+                return Err(std::io::ErrorKind::ConnectionAborted.into());
+            }
+            running.connection = Some(stream.try_clone()?);
+        }
+        Ok(())
+    }
+
+    /// Whether the running call was cancelled. Only called between exchanges
+    /// with the compositor, when the last connection is no longer needed.
+    fn cancelled(&self) -> bool {
+        self.state().running.as_mut().is_some_and(|running| {
+            running.connection = None;
+            running.cancelled
+        })
+    }
+
+    /// The running call is over; whether it was cancelled before that.
+    fn finished(&self) -> bool {
+        self.state().running.take().is_some_and(|running| running.cancelled)
+    }
+}
+
+impl Server {
+    /// Answers messages one at a time, in order, until stdin ends. MCP wants
+    /// no answer to a cancelled call.
+    fn serve(&mut self, mut out: impl Write) -> Result<(), String> {
+        let calls = self.calls.clone();
+        loop {
+            let message = match calls.next() {
+                Ok(message) => message,
+                Err(closed) => return closed,
+            };
+            let (frame, elements) = (self.frame, self.elements.clone());
+            let answer = match message {
+                Ok(message) => self.answer(&message),
+                Err(error) => {
+                    Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": error } }))
+                }
+            };
+            if calls.finished() {
+                // The agent never saw this call's screenshot and element ids.
+                (self.frame, self.elements) = (frame, elements);
+                continue;
+            }
+            if let Some(answer) = answer {
+                writeln!(out, "{answer}").and_then(|()| out.flush()).map_err(|error| error.to_string())?;
+            }
+        }
+    }
+}
+
 /// `tileception computer-mcp`: serves until the agent closes stdin. Calls
-/// go one at a time, in order, as actions on one screen must.
+/// go one at a time, in order, as actions on one screen must. Stdin has a
+/// thread of its own, so that a call can be cancelled while it runs.
 pub fn run(args: &[String]) -> Result<(), String> {
     if !args.is_empty() {
         return Err("usage: tileception computer-mcp (set TILECEPTION_SOCKET to choose the instance)".into());
@@ -540,25 +726,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
             None
         }
     };
-    let mut server = Server { frame: None, ask: Box::new(ask_compositor), controls, elements: Vec::new() };
-    let stdout = std::io::stdout();
-    for line in std::io::stdin().lock().lines() {
-        let line = line.map_err(|error| error.to_string())?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let answer = match serde_json::from_str::<Value>(&line) {
-            Ok(message) => server.answer(&message),
-            Err(error) => {
-                Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": error.to_string() } }))
-            }
-        };
-        if let Some(answer) = answer {
-            let mut out = stdout.lock();
-            writeln!(out, "{answer}").and_then(|()| out.flush()).map_err(|error| error.to_string())?;
-        }
-    }
-    Ok(())
+    let calls = Arc::new(Calls::default());
+    let asking = calls.clone();
+    let ask = Box::new(move |words: &[String]| ask_compositor(&asking, words));
+    let mut server = Server { frame: None, ask, controls, elements: Vec::new(), calls: calls.clone() };
+    let reading = calls;
+    std::thread::Builder::new()
+        .name("stdin".into())
+        .spawn(move || reading.read(std::io::stdin().lock()))
+        .map_err(|error| error.to_string())?;
+    server.serve(std::io::stdout())
 }
 
 #[cfg(test)]
@@ -577,7 +754,8 @@ mod tests {
             log.borrow_mut().push(words.to_vec());
             replies.next().map(|reply| reply.to_string()).ok_or_else(|| "no reply".to_string())
         };
-        (Server { frame: None, ask: Box::new(ask), controls: None, elements: Vec::new() }, asked)
+        let calls = Arc::new(Calls::default());
+        (Server { frame: None, ask: Box::new(ask), controls: None, elements: Vec::new(), calls }, asked)
     }
 
     fn report(scale: f64) -> Value {
@@ -665,7 +843,7 @@ mod tests {
     }
 
     impl Controls for FakeControls {
-        fn elements(&self, _windows: &[Value]) -> Vec<Element> {
+        fn elements(&self, _windows: &[Value], _cancelled: &dyn Fn() -> bool) -> Vec<Element> {
             vec![
                 element("Save", "push button", (100.0, 40.0, 80.0, 30.0)),
                 element("Name", "entry", (100.0, 100.0, 300.0, 30.0)),
@@ -757,5 +935,172 @@ mod tests {
             .answer(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "observe" } }))
             .unwrap();
         assert_eq!(failed["result"]["isError"], true);
+    }
+
+    fn tool_call(number: u64, tool: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "id": number, "method": "tools/call",
+            "params": { "name": tool, "arguments": { "actions": [{ "wait": 5000 }, { "type": "no" }] } } })
+    }
+
+    fn cancel(number: u64) -> Value {
+        json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": number } })
+    }
+
+    /// Serves `calls`; the compositor answers everything but an act, which
+    /// runs `during` and then waits until its connection is shut down.
+    /// Returns the ids answered and the verbs asked.
+    fn serve(calls: &Arc<Calls>, during: impl Fn() + 'static) -> (Vec<Value>, Vec<String>) {
+        let (mut server, _) = server(vec![]);
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let (log, asking) = (asked.clone(), calls.clone());
+        server.calls = calls.clone();
+        server.ask = Box::new(move |words: &[String]| {
+            log.borrow_mut().push(words[1].clone());
+            let (ours, mut theirs) = UnixStream::pair().unwrap();
+            theirs.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            asking.connected(&ours).map_err(|error| error.to_string())?;
+            if words[1] == "act" {
+                during();
+                // The end of the stream, rather than the timeout.
+                assert_eq!(std::io::Read::read(&mut theirs, &mut [0]).unwrap(), 0);
+            }
+            if asking.cancelled() { Err("cancelled".into()) } else { Ok(report(0.5).to_string()) }
+        });
+        let mut out = Vec::new();
+        server.serve(&mut out).unwrap();
+        let answers = String::from_utf8(out).unwrap();
+        let ids = answers.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["id"].clone()).collect();
+        (ids, asked.take())
+    }
+
+    #[test]
+    fn a_cancelled_running_call_stops_without_an_answer() {
+        let calls = Arc::new(Calls::default());
+        calls.received(Ok(tool_call(1, "act")));
+        let agent = calls.clone();
+        let (answered, asked) = serve(&calls, move || {
+            // Cancelling another call leaves this one running.
+            agent.received(Ok(cancel(9)));
+            assert!(!agent.state().running.as_ref().unwrap().cancelled);
+            agent.received(Ok(cancel(1)));
+            agent.received(Ok(tool_call(2, "observe")));
+            agent.state().closed = Some(Ok(()));
+        });
+        assert_eq!(answered, [json!(2)]);
+        assert_eq!(asked, ["observe", "act", "observe"]);
+    }
+
+    #[test]
+    fn a_cancelled_queued_call_never_starts() {
+        let calls = Arc::new(Calls::default());
+        for message in [tool_call(1, "observe"), tool_call(2, "act"), tool_call(3, "observe"), cancel(2)] {
+            calls.received(Ok(message));
+        }
+        calls.state().closed = Some(Ok(()));
+        let (answered, asked) = serve(&calls, || panic!("the cancelled act ran"));
+        assert_eq!(answered, [json!(1), json!(3)]);
+        assert_eq!(asked, ["observe", "observe"]);
+    }
+
+    #[test]
+    fn calls_stop_when_stdin_closes() {
+        let calls = Arc::new(Calls::default());
+        calls.received(Ok(tool_call(1, "act")));
+        let agent = calls.clone();
+        let (answered, asked) = serve(&calls, move || {
+            let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+            agent.read(format!("{}\n\n{list}\n", tool_call(2, "observe")).as_bytes());
+        });
+        // Only what acts on the screen is dropped.
+        assert_eq!(answered, [json!(3)]);
+        assert_eq!(asked, ["observe", "act"]);
+    }
+
+    #[test]
+    fn a_cancelled_call_leaves_the_last_screenshot_the_agent_saw() {
+        let (mut server, _) = server(vec![report(0.5), report(0.25)]);
+        let calls = server.calls.clone();
+        calls.received(Ok(tool_call(1, "observe")));
+        calls.received(Ok(tool_call(2, "observe")));
+        let agent = calls.clone();
+        let mut ask = server.ask;
+        // The second is cancelled once its screenshot is in.
+        let mut screenshots = 0;
+        server.ask = Box::new(move |words: &[String]| {
+            let reply = ask(words);
+            screenshots += 1;
+            if screenshots == 2 {
+                agent.received(Ok(cancel(2)));
+                assert!(agent.state().running.as_ref().unwrap().cancelled);
+                agent.state().closed = Some(Ok(()));
+            }
+            reply
+        });
+        server.serve(Vec::new()).unwrap();
+        assert_eq!(server.frame.unwrap().scale, 0.5);
+    }
+
+    #[test]
+    fn nothing_is_pressed_or_filled_when_cancelled_after_the_check() {
+        for action in [json!({ "press": "e1" }), json!({ "fill": { "element": "e2", "text": "Ada" } })] {
+            let done = Rc::new(RefCell::new(Vec::new()));
+            let (mut server, asked) = server(vec![report(0.5), json!("ok")]);
+            server.controls = Some(Box::new(FakeControls(done.clone())));
+            let calls = server.calls.clone();
+            calls.received(Ok(tool_call(1, "observe")));
+            calls.received(Ok(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "act", "arguments": { "actions": [action] } } })));
+            let mut ask = server.ask;
+            server.ask = Box::new(move |words: &[String]| {
+                let reply = ask(words);
+                if words[1] == "check" {
+                    assert!(reply.is_ok());
+                    calls.received(Ok(cancel(2)));
+                    calls.state().closed = Some(Ok(()));
+                }
+                reply
+            });
+            let mut out = Vec::new();
+            server.serve(&mut out).unwrap();
+            assert!(done.borrow().is_empty());
+            assert_eq!(asked.borrow().iter().map(|words| words[1].as_str()).collect::<Vec<_>>(), ["observe", "check"]);
+            assert_eq!(String::from_utf8(out).unwrap().lines().count(), 1);
+        }
+    }
+
+    /// Accessibility whose first scan is cancelled halfway.
+    struct CancelledScan(Arc<Calls>);
+
+    impl Controls for CancelledScan {
+        fn elements(&self, _windows: &[Value], cancelled: &dyn Fn() -> bool) -> Vec<Element> {
+            assert!(!cancelled());
+            self.0.received(Ok(cancel(1)));
+            // The second call's scan goes on.
+            let first = self.0.state().running.as_ref().unwrap().request == json!(1);
+            assert_eq!(cancelled(), first);
+            Vec::new()
+        }
+
+        fn press(&self, _element: &Element) -> Result<(), String> {
+            unreachable!()
+        }
+
+        fn fill(&self, _element: &Element, _text: &str) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_scan_for_elements_is_told_of_the_cancellation() {
+        let (mut server, _) = server(vec![report(0.5), report(0.5)]);
+        let calls = server.calls.clone();
+        server.controls = Some(Box::new(CancelledScan(calls.clone())));
+        calls.received(Ok(tool_call(1, "observe")));
+        calls.received(Ok(tool_call(2, "observe")));
+        calls.state().closed = Some(Ok(()));
+        let mut out = Vec::new();
+        server.serve(&mut out).unwrap();
+        let answer: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(answer["id"], 2);
     }
 }

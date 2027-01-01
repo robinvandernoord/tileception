@@ -2,12 +2,15 @@
 //! Keys and clicks take the same path as real ones. Only headless or nested,
 //! so a script can never drive a real session.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay::{
     backend::input::{ButtonState, KeyState},
     input::keyboard::{Keycode, xkb},
-    reexports::calloop::timer::{TimeoutAction, Timer},
+    reexports::calloop::{
+        RegistrationToken,
+        timer::{TimeoutAction, Timer},
+    },
     utils::{Logical, Point},
 };
 
@@ -52,6 +55,16 @@ pub enum Inject {
     /// One touch event per frame for a numbered finger. A press or move
     /// carries a position. A release only needs the finger number.
     Finger { finger: u32, down: bool, position: Option<(f64, f64)> },
+}
+
+/// Keys held down until a timer releases them.
+pub(crate) struct TimedHold {
+    held: Vec<Keycode>,
+    key: Keycode,
+    /// Whether they are held on the agent's keyboard rather than the person's.
+    agent: bool,
+    until: Instant,
+    timer: RegistrationToken,
 }
 
 pub fn parse(verb: &str, rest: &str) -> Result<Inject, String> {
@@ -377,17 +390,46 @@ impl Tileception {
             self.handle_key(*modifier, KeyState::Pressed, time);
         }
         self.handle_key(key, KeyState::Pressed, time + 1);
-        let timer = Timer::from_duration(Duration::from_millis(u64::from(millis)));
-        let inserted = self.loop_handle.insert_source(timer, move |_, _, state| {
-            let time = (state.now() * 1000.0) as u32;
-            state.handle_key(key, KeyState::Released, time);
-            for modifier in held.iter().rev() {
-                state.handle_key(*modifier, KeyState::Released, time + 1);
-            }
+        self.let_go_later(held, key, millis, false);
+    }
+
+    /// Releases `key`, then `held`, after `millis` milliseconds without
+    /// blocking the compositor: on the agent's keyboard when `agent`, else on
+    /// the person's. Leaves the hold in `Computer::timed_hold`, so a run that
+    /// ends early can end it too.
+    pub(crate) fn let_go_later(&mut self, held: Vec<Keycode>, key: Keycode, millis: u32, agent: bool) {
+        let wait = Duration::from_millis(u64::from(millis));
+        let keys = held.clone();
+        let inserted = self.loop_handle.insert_source(Timer::from_duration(wait), move |_, _, state| {
+            state.let_go(&keys, key, agent);
             TimeoutAction::Drop
         });
-        if let Err(error) = inserted {
-            tracing::warn!("could not time the held key: {error}");
+        match inserted {
+            Ok(timer) => {
+                self.computer.timed_hold = Some(TimedHold { held, key, agent, until: Instant::now() + wait, timer });
+            }
+            Err(error) => tracing::warn!("could not time the held key: {error}"),
+        }
+    }
+
+    fn let_go(&mut self, held: &[Keycode], key: Keycode, agent: bool) {
+        if agent {
+            self.computer_let_go(held, key);
+            return;
+        }
+        let time = (self.now() * 1000.0) as u32;
+        self.handle_key(key, KeyState::Released, time);
+        for modifier in held.iter().rev() {
+            self.handle_key(*modifier, KeyState::Released, time + 1);
+        }
+    }
+
+    /// Releases a timed hold now. One whose time is up is left to its timer,
+    /// so a key the person pressed since is not released as well.
+    pub(crate) fn end_timed_hold(&mut self, hold: TimedHold) {
+        if Instant::now() < hold.until {
+            self.loop_handle.remove(hold.timer);
+            self.let_go(&hold.held, hold.key, hold.agent);
         }
     }
 

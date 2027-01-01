@@ -46,9 +46,10 @@ pub struct AgentSeat {
     /// Its keys go the person's way: it last clicked Tileception's own
     /// panels or a program that only listens to the person's keyboard.
     keys_shared: bool,
-    /// A button it holds was pressed the person's way, so it is let go there.
-    held_shared: bool,
-    /// Where the person's pointer was before that press, to go back to.
+    /// The buttons it holds, each let go on the seat it was pressed on.
+    held_buttons: HeldButtons,
+    /// Where the person's pointer was before the first button held their way,
+    /// to go back to once the last of those is let go.
     person_at: Option<Point<f64, Logical>>,
     /// The program it works in the person's way: their keyboard focus is put
     /// back there before it types, in case they clicked elsewhere meanwhile.
@@ -57,6 +58,27 @@ pub struct AgentSeat {
     /// whether each uses the user's seat. While any held key uses that seat,
     /// pointer input uses it too so the program receives both together.
     held_keys: Vec<(String, bool)>,
+}
+
+/// The buttons an agent holds, and whether each was pressed the person's way.
+#[derive(Debug, Default)]
+struct HeldButtons(Vec<(u32, bool)>);
+
+impl HeldButtons {
+    fn press(&mut self, button: u32, shared: bool) {
+        self.0.push((button, shared));
+    }
+
+    /// Forgets `button`, and returns whether it was pressed the person's way.
+    fn release(&mut self, button: u32) -> bool {
+        let index = self.0.iter().rposition(|(held, _)| *held == button);
+        index.is_some_and(|index| self.0.remove(index).1)
+    }
+
+    /// Whether any button still held was pressed the person's way.
+    fn shared(&self) -> bool {
+        self.0.iter().any(|(_, shared)| *shared)
+    }
 }
 
 /// How an input was given.
@@ -99,7 +121,7 @@ impl Tileception {
                 arrow: None,
                 late: !self.config.file.computer.seat,
                 keys_shared: false,
-                held_shared: false,
+                held_buttons: HeldButtons::default(),
                 person_at: None,
                 shared_window: None,
                 held_keys: Vec::new(),
@@ -177,7 +199,7 @@ impl Tileception {
     pub(crate) fn computer_input(&mut self, input: &Inject) -> Reach {
         let time = (self.now() * 1000.0) as u32;
         match input {
-            Inject::Pointer(x_pos, y_pos) if self.computer_seat().held_shared => {
+            Inject::Pointer(x_pos, y_pos) if self.computer_seat().held_buttons.shared() => {
                 // A drag pressed the person's way moves their pointer too.
                 self.computer_seat().pointer = (*x_pos, *y_pos).into();
                 self.as_person(std::slice::from_ref(input), None)
@@ -205,13 +227,14 @@ impl Tileception {
             }
             Inject::Button { button, pressed } => {
                 let pos = self.computer_seat().pointer;
+                let dragging = self.computer_seat().held_buttons.shared();
                 let shared = if *pressed {
                     self.pointer_shared(pos)
                 } else {
-                    std::mem::take(&mut self.computer_seat().held_shared)
+                    self.computer_seat().held_buttons.release(*button)
                 };
                 if *pressed {
-                    self.computer_seat().held_shared = shared;
+                    self.computer_seat().held_buttons.press(*button, shared);
                     self.computer_seat().keys_shared = shared;
                     if shared {
                         self.computer_seat().shared_window = self.program_window_at(pos);
@@ -221,11 +244,15 @@ impl Tileception {
                     return self.computer_button(*button, *pressed, time);
                 }
                 let press = Inject::Button { button: *button, pressed: *pressed };
-                // Held, the person's pointer follows the drag; let go, it
-                // goes back to where they had it.
+                // While any is held, the person's pointer follows the drag;
+                // with the last let go, it goes back to where they had it.
                 let back = if *pressed {
-                    let person = self.pointer;
-                    self.computer_seat().person_at = Some(person);
+                    if !dragging {
+                        let person = self.pointer;
+                        self.computer_seat().person_at = Some(person);
+                    }
+                    None
+                } else if self.computer_seat().held_buttons.shared() {
                     None
                 } else {
                     self.computer_seat().person_at.take()
@@ -562,7 +589,7 @@ impl Tileception {
             }
             press(self, *key, KeyState::Pressed, &mut time);
             if let Some(millis) = hold.filter(|_| index + 1 == strokes.len()) {
-                self.computer_let_go_later(held.clone(), *key, millis);
+                self.let_go_later(held.clone(), *key, millis, true);
                 continue;
             }
             press(self, *key, KeyState::Released, &mut time);
@@ -573,31 +600,15 @@ impl Tileception {
         Reach::Done
     }
 
-    /// Schedules the agent's keyboard to release `key`, then `held`, after
-    /// `millis` milliseconds without blocking the compositor.
-    fn computer_let_go_later(&mut self, held: Vec<Keycode>, key: Keycode, millis: u32) {
-        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-        let timer = Timer::from_duration(std::time::Duration::from_millis(u64::from(millis)));
-        let inserted = self.loop_handle.insert_source(timer, move |_, _, state| {
-            let Some(keyboard) = state.computer.seat.as_ref().and_then(|agent| agent.seat.get_keyboard()) else {
-                return TimeoutAction::Drop;
-            };
-            let mut time = (state.now() * 1000.0) as u32;
-            for code in std::iter::once(key).chain(held.iter().rev().copied()) {
-                time += 1;
-                keyboard.input::<(), _>(
-                    state,
-                    code,
-                    KeyState::Released,
-                    SERIAL_COUNTER.next_serial(),
-                    time,
-                    |_, _, _| FilterResult::Forward,
-                );
-            }
-            TimeoutAction::Drop
-        });
-        if let Err(error) = inserted {
-            tracing::warn!("computer use: could not time the held key: {error}");
+    /// Releases `key`, then the modifiers in `held`, on the agent's keyboard.
+    pub(crate) fn computer_let_go(&mut self, held: &[Keycode], key: Keycode) {
+        let Some(keyboard) = self.computer.seat.as_ref().and_then(|agent| agent.seat.get_keyboard()) else { return };
+        let mut time = (self.now() * 1000.0) as u32;
+        for code in std::iter::once(key).chain(held.iter().rev().copied()) {
+            time += 1;
+            keyboard.input::<(), _>(self, code, KeyState::Released, SERIAL_COUNTER.next_serial(), time, |_, _, _| {
+                FilterResult::Forward
+            });
         }
     }
 
@@ -611,5 +622,40 @@ impl Tileception {
         if let Some(keyboard) = agent.seat.get_keyboard() {
             keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inject::{BTN_LEFT, BTN_MIDDLE};
+
+    #[test]
+    fn each_button_is_let_go_on_the_seat_it_was_pressed_on() {
+        // In either order, and whichever seat the other button is on.
+        for (left, middle) in [(true, true), (true, false), (false, true), (false, false)] {
+            for left_first in [true, false] {
+                let mut held = HeldButtons::default();
+                held.press(BTN_LEFT, left);
+                held.press(BTN_MIDDLE, middle);
+                let mut order = [(BTN_LEFT, left), (BTN_MIDDLE, middle)];
+                if !left_first {
+                    order.reverse();
+                }
+                let [(first, first_shared), (last, last_shared)] = order;
+                assert_eq!(held.release(first), first_shared);
+                assert_eq!(held.shared(), last_shared, "the other button is still held");
+                assert_eq!(held.release(last), last_shared);
+                assert!(!held.shared());
+            }
+        }
+    }
+
+    #[test]
+    fn a_button_not_held_is_not_the_persons() {
+        let mut held = HeldButtons::default();
+        held.press(BTN_LEFT, true);
+        assert!(!held.release(BTN_MIDDLE));
+        assert!(held.shared());
     }
 }
