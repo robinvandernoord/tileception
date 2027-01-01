@@ -127,6 +127,22 @@ off_after = 600
 # desktop never shows on waking.
 # lock_before_sleep = true
 
+[night_light]
+# Make the screens warmer: "off", "always", "schedule" (between the times
+# below) or "sunset" (from sunset to sunrise). Scheduled changes take half an
+# hour. Screenshots and shared screens keep their normal colours.
+# mode = "off"
+# In kelvin, from 2000 (very warm) to 6500 (normal colours).
+# temperature = 4000
+# For mode = "schedule".
+# from = "20:00"
+# to = "07:00"
+# For mode = "sunset": where you are, in degrees (south and west are
+# negative). Set both or neither. Unset: the main city of your time zone,
+# which can be off by an hour or more. Nothing is looked up online.
+# latitude = 52.37
+# longitude = 4.90
+
 [lock]
 # Behind the lock screen's tiles: "wallpaper" (the [theme] wallpaper, dimmed)
 # or "rain" (tile glyphs falling in the accent colours, with the clock drawn

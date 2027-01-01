@@ -37,6 +37,8 @@ enum Action {
     Back,
     Stage,
     Touchscreens,
+    /// The night light's rows, on the page behind the displays.
+    NightLight,
     /// A button of a computer or browser on the Sharing page.
     Peer(PeerId, PeerAction),
 }
@@ -436,6 +438,12 @@ impl Tileception {
             }
             return;
         }
+        if action == Action::NightLight {
+            if self.section_stage(false) {
+                self.settings.scroll = 0.;
+            }
+            return;
+        }
         if action == Action::Cancel || action == Action::Back {
             self.section_back(action == Action::Cancel);
             return;
@@ -601,6 +609,7 @@ impl Tileception {
             | Action::Back
             | Action::Stage
             | Action::Touchscreens
+            | Action::NightLight
             | Action::Peer(..) => {}
         }
         self.settings.section = Some(screen);

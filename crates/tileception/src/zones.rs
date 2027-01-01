@@ -2,7 +2,10 @@
 //! arithmetic, for the launcher's "time in tokyo" and date answers. Nothing
 //! here touches the process's own time zone settings.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 const ZONEINFO: &str = "/usr/share/zoneinfo";
 
@@ -527,6 +530,90 @@ pub fn from_local(civil_seconds: i64) -> i64 {
     civil_seconds - local_offset(first)
 }
 
+/// The system time zone's name, such as "Europe/Amsterdam": `TZ`, else what
+/// /etc/localtime links to, else /etc/timezone.
+pub fn local_name() -> Option<String> {
+    let known = |name: &str| {
+        let name = name.trim().trim_start_matches(':');
+        let name = name.split_once("zoneinfo/").map_or(name, |(_, name)| name);
+        let name = name.strip_prefix("posix/").or_else(|| name.strip_prefix("right/")).unwrap_or(name);
+        (!name.is_empty() && !name.starts_with('/')).then(|| name.to_string())
+    };
+    if let Ok(name) = std::env::var("TZ")
+        && !name.is_empty()
+    {
+        return known(&name);
+    }
+    std::fs::read_link("/etc/localtime")
+        .ok()
+        .filter(|target| target.to_string_lossy().contains("zoneinfo/"))
+        .and_then(|target| known(&target.to_string_lossy()))
+        .or_else(|| known(&std::fs::read_to_string("/etc/timezone").ok()?))
+}
+
+/// The latitude and longitude of a zone's main city, from the system's zone
+/// tables. None for zones without a place, such as UTC.
+pub fn coordinates(name: &str) -> Option<(f64, f64)> {
+    type Answer = (String, Option<(f64, f64)>);
+    /// The last zone asked for and its answer: it is asked for often.
+    static LAST: Mutex<Option<Answer>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &*last {
+        Some((known, place)) if known == name => *place,
+        _ => last.insert((name.to_string(), read_coordinates(name))).1,
+    }
+}
+
+fn read_coordinates(name: &str) -> Option<(f64, f64)> {
+    let read = |file: &str| std::fs::read_to_string(Path::new(ZONEINFO).join(file)).unwrap_or_default();
+    // zone.tab has a city for each country, where zone1970.tab joins zones
+    // that agree since 1970, sometimes across borders.
+    let tables = [read("zone.tab"), read("zone1970.tab")];
+    let find = |name: &str| tables.iter().find_map(|table| coordinates_in(table, name));
+    find(name).or_else(|| find(alias_in(&read("tzdata.zi"), name)?)).or_else(|| {
+        // An old name, such as US/Pacific, can be a link to the current one.
+        let path = std::fs::canonicalize(Path::new(ZONEINFO).join(name)).ok()?;
+        find(path.strip_prefix(ZONEINFO).ok()?.to_str()?)
+    })
+}
+
+/// The zone `name` is another name for, from tzdata.zi's links
+/// (`L America/Los_Angeles US/Pacific`).
+fn alias_in<'a>(links: &'a str, name: &str) -> Option<&'a str> {
+    links.lines().find_map(|line| {
+        let mut words = line.strip_prefix("L ")?.split_whitespace();
+        let target = words.next()?;
+        (words.next() == Some(name)).then_some(target)
+    })
+}
+
+/// A zone's coordinates in the text of zone.tab or zone1970.tab.
+fn coordinates_in(table: &str, name: &str) -> Option<(f64, f64)> {
+    table.lines().filter(|line| !line.starts_with('#')).find_map(|line| {
+        let mut columns = line.split('\t').skip(1);
+        let place = columns.next()?;
+        (columns.next() == Some(name)).then(|| iso6709(place)).flatten()
+    })
+}
+
+/// Reads `+5222+00454` or `+404251-0740023`: degrees, minutes and maybe
+/// seconds, latitude then longitude.
+fn iso6709(text: &str) -> Option<(f64, f64)> {
+    let middle = text.char_indices().skip(1).find(|(_, character)| matches!(character, '+' | '-'))?.0;
+    let degrees = |part: &str, width: usize| -> Option<f64> {
+        let sign = if part.starts_with('-') { -1.0 } else { 1.0 };
+        let digits = part.get(1..)?;
+        if !digits.bytes().all(|byte| byte.is_ascii_digit()) || ![width + 2, width + 4].contains(&digits.len()) {
+            return None;
+        }
+        let whole: f64 = digits[..width].parse().ok()?;
+        let minutes: f64 = digits[width..width + 2].parse().ok()?;
+        let seconds: f64 = digits.get(width + 2..).filter(|rest| !rest.is_empty()).map_or(Ok(0.0), str::parse).ok()?;
+        Some(sign * (whole + minutes / 60.0 + seconds / 3600.0))
+    };
+    Some((degrees(&text[..middle], 2)?, degrees(&text[middle..], 3)?))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
 mod tests {
@@ -614,5 +701,26 @@ mod tests {
             );
             assert_eq!(got, expected, "{zone} at {seconds}");
         }
+    }
+
+    #[test]
+    fn zone_tables_give_coordinates() {
+        let table = "# comment\nNL\t+5222+00454\tEurope/Amsterdam\nUS\t+404251-0740023\tAmerica/New_York\tEastern\n\
+                     AR\t-3436-05827\tAmerica/Argentina/Buenos_Aires\n";
+        let near = |name: &str, latitude: f64, longitude: f64| {
+            let (found_latitude, found_longitude) = coordinates_in(table, name).expect(name);
+            assert!((found_latitude - latitude).abs() < 0.01, "{name}: {found_latitude}");
+            assert!((found_longitude - longitude).abs() < 0.01, "{name}: {found_longitude}");
+        };
+        near("Europe/Amsterdam", 52.37, 4.9);
+        near("America/New_York", 40.71, -74.01);
+        near("America/Argentina/Buenos_Aires", -34.6, -58.45);
+        assert_eq!(coordinates_in(table, "Etc/UTC"), None);
+        for wrong in ["", "+5222", "+52+004", "+5222+0045x", "5222+00454"] {
+            assert_eq!(iso6709(wrong), None, "{wrong}");
+        }
+        let links = "# version\nZ Europe/Amsterdam 1\nL America/Los_Angeles US/Pacific\n";
+        assert_eq!(alias_in(links, "US/Pacific"), Some("America/Los_Angeles"));
+        assert_eq!(alias_in(links, "US/Eastern"), None);
     }
 }

@@ -136,6 +136,7 @@ struct Lit {
     crtc: crtc::Handle,
     output: Output,
     drm_output: Surface,
+    gamma: crate::gamma::Gamma,
     frame_pending: bool,
     /// Vblank pacing timer waiting until just before this output's next refresh.
     render_timer: Option<RegistrationToken>,
@@ -511,6 +512,11 @@ pub fn init(
                     state.loop_handle.remove(poll);
                 }
                 for gpu in &mut udev.gpus {
+                    // Mostly too late by now, and then harmless: `change_vt`
+                    // does it in time for a switch from here.
+                    for lit in &mut gpu.surfaces {
+                        lit.gamma.restore(gpu.manager.device(), &lit.output.name());
+                    }
                     gpu.manager.pause();
                     for lit in &mut gpu.surfaces {
                         lit.retire_frame(&state.loop_handle);
@@ -534,6 +540,7 @@ pub fn init(
                     }
                     for lit in &mut gpu.surfaces {
                         lit.reset_scanout(&state.loop_handle, "after resume");
+                        lit.gamma.forget();
                     }
                 }
             }
@@ -607,6 +614,7 @@ impl Tileception {
         for gpu in &mut udev.gpus {
             for lit in &mut gpu.surfaces {
                 lit.reset_scanout(&self.loop_handle, "after wake");
+                lit.gamma.forget();
             }
         }
         self.scan_connectors();
@@ -665,6 +673,7 @@ impl Tileception {
                 }
             } else {
                 lit.drm_output.reset_buffers();
+                lit.gamma.forget();
                 true
             };
             if cleared {
@@ -673,7 +682,47 @@ impl Tileception {
                 lit.retire_frame(&self.loop_handle);
             }
         }
+        if !asleep {
+            self.apply_gamma();
+        }
         success
+    }
+
+    /// Gives every screen the night light's tint as it is now; those that
+    /// have it already are left alone.
+    pub(crate) fn apply_gamma(&mut self) {
+        let factors = self.night_light_factors();
+        let Some(udev) = self.udev.as_mut().filter(|udev| udev.session.is_active()) else { return };
+        for gpu in &mut udev.gpus {
+            for lit in gpu.surfaces.iter_mut().filter(|lit| lit.enabled) {
+                lit.gamma.apply(gpu.manager.device(), &lit.output.name(), factors);
+            }
+        }
+    }
+
+    /// Puts back the gamma tables the screens had before the night light.
+    pub(crate) fn restore_gamma(&mut self) {
+        let Some(udev) = self.udev.as_mut().filter(|udev| udev.session.is_active()) else { return };
+        for gpu in &mut udev.gpus {
+            for lit in &mut gpu.surfaces {
+                lit.gamma.restore(gpu.manager.device(), &lit.output.name());
+            }
+        }
+    }
+
+    /// The screens the night light cannot tint. A nested or headless
+    /// instance drives no screen, so none of its own can be.
+    pub(crate) fn screens_without_gamma(&self) -> Vec<String> {
+        match &self.udev {
+            Some(udev) => udev
+                .gpus
+                .iter()
+                .flat_map(|gpu| &gpu.surfaces)
+                .filter(|lit| lit.enabled && !lit.gamma.supported())
+                .map(|lit| lit.output.name())
+                .collect(),
+            None => self.all_outputs().iter().map(Output::name).collect(),
+        }
     }
 
     fn scan_connectors(&mut self) {
@@ -708,6 +757,8 @@ impl Tileception {
                             let mut lit = gpu.surfaces.remove(index);
                             lit.cancel_render_timer(&self.loop_handle);
                             lit.drop_unchanged();
+                            // The next screen on this CRTC starts clean.
+                            lit.gamma.restore(gpu.manager.device(), &lit.output.name());
                             self.remove_output(&lit.output);
                             self.forget_connected_output(&lit.output);
                         }
@@ -743,6 +794,7 @@ impl Tileception {
         if let Err(error) = self.configure_outputs() {
             tracing::error!("output configuration rejected; retaining connected displays: {error}");
         }
+        self.apply_gamma();
         self.schedule_render();
     }
 
@@ -820,6 +872,10 @@ impl Tileception {
         };
         let size = wl_mode.size;
         tracing::info!("lit {name} at {}x{}@{:.2}", size.w, size.h, wl_mode.refresh as f64 / 1000.0);
+        let gamma = crate::gamma::Gamma::new(manager.device(), crtc);
+        if !gamma.supported() {
+            tracing::info!("{name}: no gamma control, so the night light leaves it alone");
+        }
         self.connect_output(output.clone());
         surfaces.push(Lit {
             connector: connector.handle(),
@@ -829,6 +885,7 @@ impl Tileception {
             crtc,
             output,
             drm_output,
+            gamma,
             frame_pending: false,
             render_timer: None,
             in_flight: Vec::new(),
@@ -849,6 +906,7 @@ impl Tileception {
         transform: smithay::utils::Transform,
         enabled: bool,
     ) -> Result<(), String> {
+        let factors = self.night_light_factors();
         let Some(udev) = self.udev.as_mut() else { return Ok(()) };
         for gpu in &mut udev.gpus {
             let Some(lit) = gpu.surfaces.iter_mut().find(|lit| &lit.output == output) else { continue };
@@ -905,8 +963,12 @@ impl Tileception {
                     lit.drop_unchanged();
                 }
                 lit.mirror = None;
+                lit.gamma.forget();
             }
             lit.enabled = true;
+            if udev.session.is_active() {
+                lit.gamma.apply(gpu.manager.device(), &output.name(), factors);
+            }
             return Ok(());
         }
         Err(format!("{} is no longer connected to DRM", output.name()))
@@ -1398,6 +1460,10 @@ impl Tileception {
 
     /// Opens a device for a VT switch, from the keyboard shortcut.
     pub fn change_vt(&mut self, vt_number: i32) {
+        // The console and other sessions should not inherit the night light,
+        // and after the switch it is too late. If there is no switch after
+        // all, the night light's next check tints the screens again.
+        self.restore_gamma();
         if let Some(udev) = self.udev.as_mut()
             && let Err(err) = udev.session.change_vt(vt_number)
         {

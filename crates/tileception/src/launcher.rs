@@ -371,6 +371,12 @@ const COMMANDS: &[Builtin] = &[
     builtin("Restart into UEFI", "bios firmware setup reboot", glyph::RESTART, Does::Power(PowerAction::Uefi)),
     builtin("Power off", "shut down shutdown turn off", glyph::POWER, Does::Power(PowerAction::PowerOff)),
     builtin("Do not disturb", "dnd quiet silence notifications", glyph::BELL, Does::Line("do-not-disturb")),
+    builtin(
+        "Night light",
+        "warm screen blue light colour temperature evening sunset redshift",
+        glyph::SUNSET,
+        Does::Line("night-light"),
+    ),
     builtin("Notifications", "history messages", glyph::BELL, Does::Line("notifications")),
     builtin("Take a screenshot", "print screen capture", glyph::CAMERA, Does::Line("spawn tileception-screenshot")),
     builtin(
@@ -3025,6 +3031,7 @@ impl Tileception {
                 let enabled = self.do_not_disturb();
                 format!("Tileception \u{b7} currently {}", if enabled { "on" } else { "off" })
             }
+            Does::Line("night-light") => format!("Tileception \u{b7} currently {}", self.night_light_state()),
             Does::Power(_) => "Tileception \u{b7} confirm in the power menu".into(),
             Does::Line("feedback") => "Preview and confirm a new GitHub issue".into(),
             _ => "Tileception".into(),

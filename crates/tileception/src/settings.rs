@@ -38,6 +38,8 @@ enum Control {
     Number(f64, f64, f64, &'static str),
     Choice(&'static [&'static str]),
     Text,
+    /// A typed number between these, or empty; the last says what that means.
+    Decimal(f64, f64, &'static str),
     /// A path, typed or chosen in the file chooser with one of these.
     Path(&'static [crate::file_chooser::Pick]),
     Colour,
@@ -140,6 +142,11 @@ const CATEGORIES: &[Category] = &[
         icon: glyph::BELL,
     },
 ];
+
+/// The Displays page, which ends with what to know about the night light.
+const DISPLAYS: usize = 8;
+/// The height of one such note, which may take two lines.
+const NOTE_H: f64 = 36.;
 
 /// The Default apps page.
 fn apps_page() -> usize {
@@ -626,6 +633,36 @@ const FIELDS: &[Field] = &[
         Control::Toggle,
     ),
     field(8, "touchscreens", "Touchscreens", "Choose the display each touchscreen controls.", Control::Section),
+    field(
+        8,
+        "night_light.mode",
+        "Night light",
+        "Make the screens warmer, always or in the evening.",
+        Control::Choice(&["off", "always", "schedule", "sunset"]),
+    ),
+    field(
+        8,
+        "night_light.temperature",
+        "Colour temperature",
+        "Lower is warmer. 6500 K leaves colours as they are.",
+        Control::Number(crate::night_light::WARMEST as f64, crate::night_light::NEUTRAL as f64, 100., "K"),
+    ),
+    field(8, "night_light.from", "From", "When the screens start to turn warmer, e.g. 20:00.", Control::Text),
+    field(8, "night_light.to", "To", "When they start to return to normal, e.g. 07:00.", Control::Text),
+    field(
+        8,
+        "night_light.latitude",
+        "Latitude",
+        "In degrees, such as 52.37. South is negative.",
+        Control::Decimal(-90., 90., "From time zone"),
+    ),
+    field(
+        8,
+        "night_light.longitude",
+        "Longitude",
+        "In degrees, such as 4.90. West is negative.",
+        Control::Decimal(-180., 180., "From time zone"),
+    ),
     field(9, "handoff", "Sharing", "Connect computers to share mouse, keyboard and clipboard.", Control::Section),
 ];
 
@@ -828,6 +865,7 @@ fn group(key: &str) -> &'static str {
         "general.default_binds" | "binds" => "Shortcuts",
         "general.autostart" | "general.terminal" | "launch_args" => "Applications",
         "general.stretch_screen_edges" | "outputs" | "touchscreens" => "Displays",
+        key if key.starts_with("night_light.") => "Night light",
         "handoff" => "Sharing",
         key if advanced_appearance(key) => "Advanced",
         key if key.starts_with("media.") => "Media keys",
@@ -857,6 +895,7 @@ const GROUPS: &[&str] = &[
     "Shortcuts",
     "Applications",
     "Displays",
+    "Night light",
     "Sharing",
     "Advanced",
 ];
@@ -877,6 +916,9 @@ fn choice_label(key: &str, value: &str) -> String {
         ("theme.wallpaper_interval", "1h") => "Every hour".into(),
         ("theme.wallpaper_interval", "3h") => "Every 3 hours".into(),
         ("theme.wallpaper_interval", "1d") => "Every day".into(),
+        ("night_light.mode", "always") => "Always on".into(),
+        ("night_light.mode", "schedule") => "Fixed times".into(),
+        ("night_light.mode", "sunset") => "Sunset to sunrise".into(),
         (_, "center") => "Centre".into(),
         (_, "areas") => "Click areas".into(),
         (_, "clickfinger") => "Finger count".into(),
@@ -958,6 +1000,8 @@ struct Frame {
     network: Option<network_page::NetworkFrame>,
     /// The Notifications page's family cards.
     sounds: Option<notifications_page::SoundsFrame>,
+    /// What to know about the night light, under its rows on Displays.
+    night_light: Vec<(Rect, String)>,
     /// A plugin's page.
     plugin: Option<plugin_page::PluginFrame>,
     /// The battery colour thresholds, under their row on Power & battery.
@@ -1142,6 +1186,14 @@ impl Settings {
                         // Smart home's rows wait until devices are set up.
                         && (self.home_ready || !field.key.starts_with("home."))
                         && field.key != "general.stretch_screen_edges"
+                        // Only what the night light's mode uses.
+                        && match field.key {
+                            "night_light.from" | "night_light.to" => self.text("night_light.mode") == "schedule",
+                            "night_light.latitude" | "night_light.longitude" => {
+                                self.text("night_light.mode") == "sunset"
+                            }
+                            _ => true,
+                        }
                 } else {
                     format!("{} {} {}", field.label, field.description, field.key).to_lowercase().contains(&query)
                 }
@@ -1196,6 +1248,16 @@ impl Settings {
 
     fn text(&self, key: &str) -> &str {
         self.value(key).and_then(toml::Value::as_str).unwrap_or("")
+    }
+
+    /// The night light as the draft has it.
+    fn night_light(&self) -> crate::night_light::NightLightConfig {
+        let keys = ["mode", "temperature", "from", "to", "latitude", "longitude"];
+        let table: toml::Table = keys
+            .iter()
+            .filter_map(|key| Some(((*key).to_string(), self.value(&format!("night_light.{key}"))?.clone())))
+            .collect();
+        table.try_into().unwrap_or_default()
     }
 
     /// The battery colour thresholds in the draft: charge and colour.
@@ -1692,6 +1754,7 @@ impl Tileception {
             advanced: None,
             home: None,
             sounds: None,
+            night_light: Vec::new(),
             apps: None,
             network: None,
             plugin: None,
@@ -1805,6 +1868,13 @@ impl Tileception {
                 offset += gap + sounds.height + 20.;
                 frame.sounds = Some(sounds);
             }
+            if self.settings.page == Some(DISPLAYS) && self.settings.query.is_empty() {
+                offset += 10.;
+                for note in self.night_light_notes(&self.settings.night_light()) {
+                    frame.night_light.push((Rect::new(content.x + 2., offset, row_width - 4., NOTE_H), note));
+                    offset += NOTE_H;
+                }
+            }
             if self.settings.page.is_some_and(|page| page >= CATEGORIES.len())
                 && let Some(plugin) = self.settings_plugin_layout(content.x, offset, row_width)
             {
@@ -1828,6 +1898,9 @@ impl Tileception {
             }
             if let Some(sounds) = &mut frame.sounds {
                 sounds.shift(shift);
+            }
+            for (rect, _) in &mut frame.night_light {
+                rect.y += shift;
             }
             if let Some(plugin) = &mut frame.plugin {
                 plugin.shift(shift);
@@ -2081,6 +2154,21 @@ impl Tileception {
             self.settings.error = true;
             return false;
         }
+        if let Control::Decimal(min, max, _) = FIELDS[index].control {
+            self.settings.draft[index] = match text.replace(',', ".").parse::<f64>() {
+                _ if text.is_empty() => None,
+                Ok(number) if (min..=max).contains(&number) => Some(toml::Value::Float(number)),
+                _ => {
+                    self.settings.message = format!("Enter a number from {min} to {max}, or press Escape to cancel.");
+                    self.settings.error = true;
+                    return false;
+                }
+            };
+            self.settings.editing = None;
+            self.settings.editor_epoch = self.settings.editor_epoch.wrapping_add(1);
+            self.settings.error = false;
+            return true;
+        }
         self.settings.draft[index] =
             if matches!(FIELDS[index].control, Control::Text | Control::Path(_) | Control::Keyboard) && text.is_empty()
             {
@@ -2096,7 +2184,11 @@ impl Tileception {
 
     /// Starts typing in a field, with its draft as the text.
     fn settings_edit_text(&mut self, index: usize) {
-        let text = self.settings.draft[index].as_ref().and_then(toml::Value::as_str).unwrap_or("").to_string();
+        let text = match self.settings.draft[index].as_ref() {
+            Some(toml::Value::String(text)) => text.clone(),
+            Some(number @ (toml::Value::Float(_) | toml::Value::Integer(_))) => show(Some(number)),
+            _ => String::new(),
+        };
         self.settings.input = crate::text_input::TextInput::new(text);
         self.settings.editor_epoch = self.settings.editor_epoch.wrapping_add(1);
         self.settings.editing = Some(index);
@@ -2506,7 +2598,7 @@ impl Tileception {
                             toml::Value::Float((number * 1000.).round() / 1000.)
                         }
                     }
-                    Control::Text | Control::Colour => {
+                    Control::Text | Control::Colour | Control::Decimal(..) => {
                         self.settings_edit_text(index);
                         self.schedule_render();
                         return;
@@ -2797,6 +2889,9 @@ impl Tileception {
             }
             if let Some(sounds) = &frame.sounds {
                 self.settings_draw_sounds(painter, sounds);
+            }
+            for (rect, note) in &frame.night_light {
+                painter.text(note, *rect, Style::new(11., theme.muted).lines(2));
             }
             if let Some(plugin) = &frame.plugin {
                 self.settings_draw_plugin_page(painter, plugin, pointer);
@@ -3326,6 +3421,7 @@ impl Tileception {
                     format!("{} connected", self.connected_monitors().iter().filter(|monitor| monitor.enabled).count()),
                 ),
                 ("Full-edge crossing", switch("general.stretch_screen_edges")),
+                ("Night light", text("night_light.mode", "Off")),
             ],
             _ => vec![("Sharing", switch("handoff.enabled")), ("Computers", self.handoff.peers.len().to_string())],
         };
@@ -3491,6 +3587,7 @@ impl Tileception {
                         "None".into()
                     }
                     (Some(text), Control::Choice(_)) => choice_label(field.key, text),
+                    (_, Control::Decimal(_, _, unset)) if value.is_none() => unset.into(),
                     (None, Control::Choice(_)) if field.key == "touchpad.click_method" => "Device default".into(),
                     _ => show(value),
                 };

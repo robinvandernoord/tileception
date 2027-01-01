@@ -277,6 +277,7 @@ enum Hit {
     Network,
     /// The calendar event's chip: the one on now, or the next today.
     Event,
+    NightLight,
     Clock,
     Battery,
     Notifications,
@@ -327,6 +328,8 @@ enum ChipKind {
     Network,
     /// The event on now, or else the next today, from `[calendar]`.
     Event,
+    /// The night light tints the screens, or is paused: switches between them.
+    NightLight,
     /// An agent may use the screen: stops it.
     Computer,
 }
@@ -694,7 +697,8 @@ impl Tileception {
             };
             // An icon-only chip is its icon, widened for a badge like the
             // bell's; hovering it says the rest.
-            let icon_only = matches!(kind, ChipKind::Network) || plugin.is_some_and(|chip| chip.icon_only);
+            let icon_only =
+                matches!(kind, ChipKind::Network | ChipKind::NightLight) || plugin.is_some_and(|chip| chip.icon_only);
             let width = if icon_only {
                 let badge = plugin.and_then(badge_label).map_or(0.0, |label| self.badge_width(&label));
                 30.0 + (badge - 16.0).max(0.0)
@@ -791,6 +795,9 @@ impl Tileception {
         if let Some((label, ..)) = self.network_chip() {
             chips.push((ChipKind::Network, label));
         }
+        if let Some(chip) = self.night_light_chip() {
+            chips.push((ChipKind::NightLight, chip.title));
+        }
         // First, so it is never pushed out of sight.
         if self.computer_in_control() {
             chips.insert(0, (ChipKind::Computer, "Stop agent".to_string()));
@@ -833,6 +840,7 @@ impl Tileception {
             ChipKind::Network => "network".into(),
             ChipKind::Updates => "updates".into(),
             ChipKind::Event => "event".into(),
+            ChipKind::NightLight => "night-light".into(),
             ChipKind::Capture => "capture".into(),
             ChipKind::Watched => "watched".into(),
             ChipKind::Computer => "computer".into(),
@@ -918,6 +926,7 @@ impl Tileception {
             ChipKind::Plugin(index) => Hit::Plugin(index),
             ChipKind::Network => Hit::Network,
             ChipKind::Event => Hit::Event,
+            ChipKind::NightLight => Hit::NightLight,
             ChipKind::Capture | ChipKind::Watched | ChipKind::Computer => return,
         };
         self.bar_activate_hit(hit);
@@ -1021,6 +1030,7 @@ impl Tileception {
                     ChipKind::Plugin(index) => Hit::Plugin(index),
                     ChipKind::Network => Hit::Network,
                     ChipKind::Event => Hit::Event,
+                    ChipKind::NightLight => Hit::NightLight,
                     ChipKind::Capture => Hit::Bar,
                     ChipKind::Watched => Hit::Watched,
                     ChipKind::Computer => Hit::Computer,
@@ -1047,7 +1057,7 @@ impl Tileception {
                 match hit {
                     Hit::Tray(slot) => self.tray_slot_target(slot, rect),
                     // Held on press, so a chip can be dragged; a click acts on release.
-                    Hit::Updates | Hit::Network | Hit::Event | Hit::Media | Hit::Plugin(_) => {
+                    Hit::Updates | Hit::Network | Hit::Event | Hit::NightLight | Hit::Media | Hit::Plugin(_) => {
                         Some(PointerTarget::new(rect, hit, smithay::input::pointer::CursorIcon::Pointer))
                     }
                     _ => Some(PointerTarget::button(rect, hit)),
@@ -1159,7 +1169,7 @@ impl Tileception {
         }
         let Some(layout) = self.bar_layout() else { return true };
         let Some(hit) = self.bar_hit(&layout, point) else { return true };
-        if matches!(hit, Hit::Updates | Hit::Network | Hit::Event | Hit::Media | Hit::Plugin(_))
+        if matches!(hit, Hit::Updates | Hit::Network | Hit::Event | Hit::NightLight | Hit::Media | Hit::Plugin(_))
             && let Some((index, chip)) = layout.chips.iter().enumerate().find(|(_, chip)| chip.rect.contains(point))
         {
             // Held: a click on release where it was, else a drag.
@@ -1214,6 +1224,7 @@ impl Tileception {
             Hit::Watched => self.offer_stop_watching(),
             Hit::Updates => self.toggle_updates_popover(),
             Hit::Network => self.toggle_network(),
+            Hit::NightLight => self.night_light_chip_clicked(),
             Hit::Clock | Hit::Event => self.open_calendar(),
             Hit::Notifications => self.shell_notifications(),
             Hit::Tray(slot) => self.tray_slot_button(slot, crate::input::BTN_LEFT),
@@ -1601,6 +1612,13 @@ impl Tileception {
             let (title, body) = self.network_tooltip();
             self.bar_tooltip(painter, (chip.rect.x - 120.0).max(bar.x + 6.0), bar, &title, &body);
         }
+        if hit == Some(Hit::NightLight)
+            && let Some(chip) = layout.chips.iter().find(|chip| chip.kind == ChipKind::NightLight)
+            && let Some(night_light) = self.night_light_chip()
+        {
+            let left = (chip.rect.x - 120.0).max(bar.x + 6.0);
+            self.bar_tooltip(painter, left, bar, &night_light.title, &night_light.body);
+        }
         if let Some(Hit::Plugin(index)) = hit
             && !self.chip_popover_shows(index)
             && let Some(chip) = layout.chips.iter().find(|chip| chip.kind == ChipKind::Plugin(index))
@@ -1684,6 +1702,13 @@ impl Tileception {
             ChipKind::Event => {
                 look.icon = ChipIcon::Glyph(glyph::CALENDAR);
                 look.lit = hit == Some(Hit::Event);
+            }
+            ChipKind::NightLight => {
+                let paused = self.night_light_chip().is_some_and(|chip| chip.paused);
+                look.icon = ChipIcon::Glyph(glyph::SUNSET);
+                look.tint = if paused { theme.muted.alpha(0.6) } else { theme.warning };
+                look.icon_only = true;
+                look.lit = hit == Some(Hit::NightLight);
             }
             ChipKind::Plugin(index) => {
                 if let Some((_, plugin)) = self.plugin_chips().get(index) {
