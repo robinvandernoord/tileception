@@ -147,6 +147,7 @@ Ask is the initial default. Tweak can read Tileception's config and state
 folders, edit files in its config folder, and approve `tileception msg tree`,
 `reload`, `plugins reload`, `volume`, `mic`, `brightness`, `media` and `home`
 commands (which switch smart home devices), `tileception home status`,
+[`tileception check`](troubleshooting.md#check-the-installation),
 `tileception config set home.enabled true|false`, and `tileception greeter
 show` and `get`, which read the login screen's settings. Other permission
 requests are shown for approval, a greeter change (`tileception greeter set`)

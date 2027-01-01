@@ -88,6 +88,12 @@ pub fn details(renderer: &Renderer) -> String {
     details + &describe(renderer, Path::new("/sys"), &String::from_utf8_lossy(&ids))
 }
 
+/// Every graphics card with its kernel driver, from the system below `root`.
+pub fn cards(root: &Path) -> Vec<String> {
+    let ids = PCI_IDS.iter().find_map(|path| std::fs::read(root.join(path.trim_start_matches('/'))).ok());
+    gpus(&root.join("sys"), &String::from_utf8_lossy(&ids.unwrap_or_default()), None)
+}
+
 fn describe(renderer: &Renderer, sys: &Path, ids: &str) -> String {
     let software = renderer.is_software();
     let mut details = String::new();

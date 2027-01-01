@@ -577,7 +577,7 @@ fn only_socket() -> std::io::Result<PathBuf> {
 /// socket is named after its Wayland display, which lies beside it; anything
 /// else called `tileception-*.sock`, such as the session's link to the SSH
 /// agent, is not an instance.
-fn sockets_in(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+pub(crate) fn sockets_in(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(std::fs::read_dir(dir)?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| {
@@ -640,7 +640,7 @@ pub fn request(args: &[String]) -> std::io::Result<String> {
 ///
 /// Only the first line is a command: the compositor ignores what follows, so
 /// that is not sent, and the marker goes where the compositor looks for it.
-fn exchange(mut stream: UnixStream, command: &str) -> std::io::Result<String> {
+pub(crate) fn exchange(mut stream: UnixStream, command: &str) -> std::io::Result<String> {
     let line = command.split('\n').next().unwrap_or_default();
     stream.write_all(format!("{line}{COUNTED}\n").as_bytes())?;
     let mut received = Vec::new();

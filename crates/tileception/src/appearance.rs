@@ -15,7 +15,7 @@ use crate::{
     theme::{ColourScheme, Theme},
 };
 
-const NAME: &str = "org.freedesktop.impl.portal.desktop.tileception";
+pub(crate) const NAME: &str = "org.freedesktop.impl.portal.desktop.tileception";
 const PATH: &str = "/org/freedesktop/portal/desktop";
 const INTERFACE: &str = "org.freedesktop.impl.portal.Settings";
 const NAMESPACE: &str = "org.freedesktop.appearance";

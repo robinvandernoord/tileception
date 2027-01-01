@@ -4,6 +4,7 @@
 //!   `tileception [--nested | --session] [-- command args...]`
 //!   `tileception --greeter` is the login screen, started by greetd.
 //!   `tileception msg <command>` controls a running instance.
+//!   `tileception check` says what is wrong with the installation or session.
 //!   `tileception config <command>` reads or changes one setting.
 //!
 //! Without a flag, Tileception runs nested when started inside another desktop
@@ -20,6 +21,7 @@ mod bundled;
 mod calc;
 mod calendar;
 mod capture;
+mod check;
 mod clipboard;
 mod colour_pick;
 mod commands;
@@ -145,6 +147,7 @@ Usage:
   tileception --greeter [--nested | --headless]
   tileception msg <command> [args...]
   tileception msg --help
+  tileception check [--json]
   tileception config get|set|add <section.key> [value]
   tileception greeter show|get|set|path [key] [value]
   tileception setup [options]
@@ -154,6 +157,8 @@ Usage:
   tileception computer-mcp
 
 Starts the Tileception compositor, or with `msg` controls a running one.
+`check` looks for problems with the installation and the session and
+changes nothing (`tileception check --help`).
 `config` reads or changes one setting in config.toml, keeping its comments
 (`tileception config --help`); `greeter` does the same for the login
 screen's settings, asking for an administrator's password to change them
@@ -290,6 +295,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
         return Ok(());
+    }
+    if argv.first().map(String::as_str) == Some("check") {
+        std::process::exit(check::run(&argv[1..]));
     }
     if argv.first().map(String::as_str) == Some("config") {
         if let Err(err) = config_edit::run(&argv[1..]) {

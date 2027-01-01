@@ -1,5 +1,32 @@
 # Troubleshooting
 
+## Check the installation
+
+Start with the built-in check. It looks at the installation, config, graphics,
+session, services, login screen and last logs:
+
+```sh
+tileception check
+```
+
+It changes nothing, asks for no password and sends nothing. It also works from
+a [text console](#switch-to-a-text-console) when the session does not start.
+Each line starts with one of these:
+
+- `ok`: nothing wrong was found.
+- `warning`: something optional is missing, or something may need attention.
+  Errors in a log can be old or harmless.
+- `failed`: something Tileception needs is broken or missing.
+- `skipped`: the check does not apply. It may need a running session, or you
+  switched that part off or replaced it.
+
+A `Next:` line says what to do about a warning or failure. The exit code is 1
+when a check failed, 2 for wrong arguments and 0 otherwise.
+`tileception check --json` prints the same for scripts.
+
+With several instances running, set `TILECEPTION_SOCKET` to choose one; see
+[A command cannot find the session](#a-command-cannot-find-the-session).
+
 ## Find the logs
 
 Desktop sessions write to `~/.local/state/tileception/tileception.log`, or
@@ -256,7 +283,9 @@ from the text console.
 
 [Open an issue](https://github.com/robinvandernoord/tileception/issues) with:
 
-- The output of `tileception --version` and your distribution and release.
+- The output of `tileception check`, and your distribution and release. Names,
+  addresses and tokens are masked, but masking can miss things, so read the
+  output before sharing it.
 - Graphics hardware and driver, and whether this is nested mode or a desktop
   session. **Include system details** in [Send feedback](usage.md#launcher-and-notifications)
   fills these in.

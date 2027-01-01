@@ -147,7 +147,7 @@ impl Masker {
         Self::new(&home, &user, &host)
     }
 
-    fn new(home: &str, user: &str, host: &str) -> Self {
+    pub fn new(home: &str, user: &str, host: &str) -> Self {
         let home = home.trim_end_matches('/');
         let host = host.trim();
         let short = host.split('.').next().unwrap_or_default();

@@ -5833,6 +5833,9 @@ fn doctor_context(mode: &str) -> String {
          - `tileception msg <command>` runs a compositor command, for example `tree` (the layout) or `volume`. \
          `tileception msg help` lists every command; features that are switched on and off rather than \
          configured, such as the rubber duck (`duck`), are only there.\n\
+         - When something does not work, run `tileception check --json` first. It checks the installation, config, \
+         graphics, session, services, login screen and last logs, and gives a next step for every problem. It changes \
+         nothing. Its `warning`s may be harmless, and `skipped` checks do not apply here.\n\
          - Plugins: `tileception msg plugins reload` rescans installed plugin manifests and restarts plugins \
          without restarting Tileception or changing config.toml. Use it after installing or changing a manifest. \
          The launcher query `plugins` shows discovery results and errors. To set up a plugin the user asks \
