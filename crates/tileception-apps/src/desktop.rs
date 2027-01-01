@@ -1,6 +1,7 @@
 use crate::{App, AppAction};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn groups(text: &str) -> HashMap<String, HashMap<String, String>> {
@@ -446,6 +447,36 @@ pub fn interpreted_program(executable: &Path, cmdline: &[String]) -> Option<Opti
 /// `sh`. `None` when no program is left, as for a bare shell. A bare
 /// interpreter is a program of its own.
 pub fn launched_program(args: &[String]) -> Option<String> {
+    launched(args).map(|(program, _)| program)
+}
+
+/// The script an Exec line's arguments run in another language than the
+/// shell's, because they name its interpreter or the file itself does
+/// (`#!/usr/bin/python3`). A shell script is none: it often starts a program
+/// kept elsewhere.
+pub(crate) fn launched_script(args: &[String]) -> Option<String> {
+    let (program, interpreted) = launched(args)?;
+    (interpreted || names_interpreter(Path::new(&program))).then_some(program)
+}
+
+/// Whether a file's first line has an interpreter run it.
+fn names_interpreter(file: &Path) -> bool {
+    let mut start = Vec::new();
+    // A program named without its directory is not looked for.
+    if !file.is_absolute()
+        || !file.is_file()
+        || fs::File::open(file).and_then(|file| file.take(256).read_to_end(&mut start)).is_err()
+    {
+        return false;
+    }
+    let start = String::from_utf8_lossy(&start);
+    start.lines().next().and_then(|line| line.strip_prefix("#!")).is_some_and(|line| {
+        line.split_whitespace().filter_map(|word| Path::new(word).file_name()?.to_str()).any(is_interpreter)
+    })
+}
+
+/// [`launched_program`], and whether an interpreter was named to run it.
+fn launched(args: &[String]) -> Option<(String, bool)> {
     let mut args = args.to_vec();
     for _ in 0..MAX_WRAPPERS {
         let mut rest = args.iter().skip_while(|arg| arg.as_str() == "exec" || is_assignment(arg));
@@ -484,7 +515,7 @@ pub fn launched_program(args: &[String]) -> Option<String> {
         } else if let Some((with_value, with_code)) = interpreter_options(name) {
             let mut rest = rest.peekable();
             if rest.peek().is_none() {
-                return Some(first.clone());
+                return Some((first.clone(), false));
             }
             while let Some(arg) = rest.next() {
                 if with_code.contains(&arg.as_str()) {
@@ -492,12 +523,12 @@ pub fn launched_program(args: &[String]) -> Option<String> {
                 } else if with_value.contains(&arg.as_str()) {
                     rest.next();
                 } else if !arg.starts_with('-') {
-                    return Some(arg.clone());
+                    return Some((arg.clone(), true));
                 }
             }
             return None;
         } else {
-            return Some(first.clone());
+            return Some((first.clone(), false));
         }
     }
     None

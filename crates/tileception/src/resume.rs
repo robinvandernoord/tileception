@@ -35,6 +35,7 @@ use tileception_notify::Urgency;
 use crate::{
     Tileception,
     app_scope::program_name,
+    game::WindowProgram,
     outputs::{AreaId, SavedSplit, ScreenKey},
     persistence::Writer,
     render::OutputElement,
@@ -150,8 +151,8 @@ pub struct Resume {
     resume_focused: bool,
     /// Desktop entries and programs that start with the session.
     autostarted: HashSet<String>,
-    /// Desktop entries found by process, for windows whose app ID names none.
-    by_process: HashMap<WindowId, Option<String>>,
+    /// What each window's process says, for app IDs that do not name an entry.
+    by_process: HashMap<WindowId, WindowProgram>,
     written: Option<SavedSession>,
     timer: Option<RegistrationToken>,
     writer: Option<Writer<SavedSession>>,
@@ -193,6 +194,13 @@ impl SavedSession {
 impl SavedArea {
     fn minimizes(&self, window: WindowId) -> bool {
         self.minimized.iter().any(|minimized| minimized.window == window)
+    }
+
+    /// Of the windows that are back, those with a place in this layout. Others
+    /// can be here too, when their own screen is gone.
+    fn placed(&self, matched: &HashMap<WindowId, WindowId>) -> HashMap<WindowId, WindowId> {
+        let placed = matched.iter().filter(|(saved, _)| self.layout.root.contains(**saved));
+        placed.map(|(saved, live)| (*saved, *live)).collect()
     }
 }
 
@@ -406,19 +414,18 @@ impl Tileception {
         }
         let opened = self.windows.get(&window)?;
         let app = crate::state::app_id(opened);
-        if let Some(found) = self.launcher.apps().by_window(&app) {
-            return Some((app, found.desktop_id.clone()));
-        }
         // A window keeps its process, so one look is enough.
-        let entry = match self.resume.by_process.get(&window) {
+        let program = match self.resume.by_process.get(&window) {
             Some(known) => known.clone(),
             None => {
-                let entry = crate::game::entry_by_process(self, opened);
+                let program = crate::game::window_program(self, opened);
                 self.resume.by_process.retain(|known, _| self.windows.contains_key(known));
-                self.resume.by_process.insert(window, entry.clone());
-                entry
+                self.resume.by_process.insert(window, program.clone());
+                program
             }
         };
+        let named = self.launcher.apps().by_window(&app, program.script.as_deref());
+        let entry = named.map(|found| found.desktop_id.clone()).or(program.entry);
         Some((app, entry?))
     }
 
@@ -676,11 +683,9 @@ impl Tileception {
     fn lay_out_resumed(&mut self, place: &SavedArea, matched: &HashMap<WindowId, WindowId>, latest: WindowId) {
         let Some(window) = matched.get(&latest).copied() else { return };
         let now = self.now();
-        let here: HashMap<WindowId, WindowId> = matched
-            .iter()
-            .filter(|(_, live)| self.world.contains_window(**live) && !self.world.is_minimized(**live))
-            .map(|(saved, live)| (*saved, *live))
-            .collect();
+        // The layout's own windows only: `lay_out_saved` keeps the rest beside them.
+        let mut here = place.placed(matched);
+        here.retain(|_, live| self.world.contains_window(*live) && !self.world.is_minimized(*live));
         if !self.lay_out_saved(&place.layout, &here, now) {
             return tracing::warn!("the last session's layout is invalid; leaving the windows where they opened");
         }
@@ -900,6 +905,14 @@ mod tests {
             assert!(saved.area_of(WindowId(number)).is_some(), "{number}");
         }
         assert!(saved.area_of(WindowId(5)).is_none());
+    }
+
+    #[test]
+    fn a_window_of_a_screen_that_is_gone_has_no_place_in_another_layout() {
+        let saved = session();
+        // 9 was on the other screen and came back first; 4 was minimized here.
+        let matched = HashMap::from([9, 1, 4].map(|number| (WindowId(number), WindowId(100 + number))));
+        assert_eq!(saved.areas[0].placed(&matched), HashMap::from([(WindowId(1), WindowId(101))]));
     }
 
     #[test]

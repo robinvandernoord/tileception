@@ -96,7 +96,7 @@ fn finds_apps_by_window() {
     fixture.write("apps/code.desktop", &entry("Code", "Exec=/opt/code/bin/run\nStartupWMClass=Code"));
     fixture.write("apps/debian-xterm.desktop", &entry("XTerm", "Exec=xterm"));
     let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
-    let name = |app_id: &str| index.by_window(app_id).map(|app| app.name.as_str());
+    let name = |app_id: &str| index.by_window(app_id, None).map(|app| app.name.as_str());
     assert_eq!(name("foot"), Some("Foot"));
     assert_eq!(name("org.gnome.calculator"), Some("Calculator"));
     assert_eq!(name("Code"), Some("Code"));
@@ -143,6 +143,36 @@ fn a_full_path_tells_programs_of_one_name_apart() {
     assert_eq!(desktop_id(Path::new("main.py")), Some("alpha.desktop"));
     assert_eq!(desktop_id(&real), Some("linked.desktop"));
     assert_eq!(desktop_id(Path::new("/usr/bin/view")), Some("view.desktop"));
+}
+
+#[test]
+fn a_script_is_not_the_entry_of_another_script() {
+    let fixture = Fixture::new();
+    let entry = |exec: &str| format!("[Desktop Entry]\nType=Application\nName=Any\nExec={exec}\n");
+    fixture.write("apps/alpha.desktop", &entry("env A=1 python3 /opt/alpha/main.py"));
+    // Run by its own first line, and a shell script that can start another.
+    let direct = fixture.write("direct/tool.py", "#!/usr/bin/env python3\nprint()\n");
+    let wrapper = fixture.write("bin/viewer", "#!/bin/sh\nexec python3 /opt/viewer/viewer\n");
+    fixture.write("apps/direct.desktop", &entry(direct.to_str().unwrap()));
+    fixture.write("apps/viewer.desktop", &entry(wrapper.to_str().unwrap()));
+    let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
+    let by_script = |script: &Path| index.by_script(script).map(|app| app.desktop_id.as_str());
+    assert_eq!(by_script(Path::new("/opt/alpha/main.py")), Some("alpha.desktop"));
+    assert_eq!(by_script(Path::new("/opt/beta/main.py")), None);
+    assert_eq!(by_script(Path::new("main.py")), Some("alpha.desktop"));
+    assert_eq!(by_script(&direct), Some("direct.desktop"));
+    assert_eq!(by_script(Path::new("/opt/other/tool.py")), None);
+    assert_eq!(by_script(Path::new("/opt/viewer/viewer")), Some("viewer.desktop"));
+
+    // The file name as the window's ID does not say which script it is.
+    let by_window = |app_id: &str, script: Option<&str>| {
+        index.by_window(app_id, script.map(Path::new)).map(|app| app.desktop_id.as_str())
+    };
+    assert_eq!(by_window("main.py", Some("/opt/alpha/main.py")), Some("alpha.desktop"));
+    assert_eq!(by_window("main.py", Some("/opt/beta/main.py")), None);
+    assert_eq!(by_window("main.py", None), Some("alpha.desktop"));
+    // An ID that names the entry does.
+    assert_eq!(by_window("alpha", Some("/opt/beta/main.py")), Some("alpha.desktop"));
 }
 
 #[test]

@@ -52,6 +52,14 @@ impl App {
     pub fn program(&self) -> Option<String> {
         desktop::launched_program(&self.args)
     }
+
+    /// Whether the entry is known to run another script than `script`: both
+    /// give full paths, which lead to different files. Of an entry for an
+    /// ordinary program or a shell script this cannot be said, since that may
+    /// start `script` itself.
+    fn runs_other_script(&self, script: &Path) -> bool {
+        desktop::launched_script(&self.args).is_some_and(|runs| are_different_files(Path::new(&runs), script))
+    }
 }
 
 /// A terminal emulator's options from the proposed freedesktop Default
@@ -168,9 +176,19 @@ impl AppIndex {
     /// program, then the one with the fewest arguments: `foot` is
     /// `foot.desktop`, not `foot-server.desktop` with its `foot --server`.
     pub fn by_program(&self, program: &Path) -> Option<&App> {
+        self.best_by_program(program, |_| true)
+    }
+
+    /// As [`AppIndex::by_program`], for the script an interpreter runs. An
+    /// entry for another script of that name does not count.
+    pub fn by_script(&self, script: &Path) -> Option<&App> {
+        self.best_by_program(script, |app| !app.runs_other_script(script))
+    }
+
+    fn best_by_program(&self, program: &Path, accepts: impl Fn(&App) -> bool) -> Option<&App> {
         let name = program.file_name()?;
         let runs = |app: &&App| app.program().is_some_and(|runs| Path::new(&runs).file_name() == Some(name));
-        self.apps.values().filter(runs).min_by_key(|app| {
+        self.apps.values().filter(runs).filter(|app| accepts(app)).min_by_key(|app| {
             let named = Path::new(&app.desktop_id).file_stem() == Some(name);
             let elsewhere = app.program().is_some_and(|runs| are_different_files(Path::new(&runs), program));
             (elsewhere, app.hidden, !named, app.args.iter().filter(|arg| !arg.starts_with('%')).count())
@@ -180,19 +198,24 @@ impl AppIndex {
     /// The application a window belongs to, by its Wayland app ID or X11
     /// class: the entry of that name, else one that declares it
     /// (`StartupWMClass`), else one that runs a program of that name. Case
-    /// does not matter, since X11 classes are often capitalised.
-    pub fn by_window(&self, app_id: &str) -> Option<&App> {
+    /// does not matter, since X11 classes are often capitalised. `script` is
+    /// the script the window's process runs, if any: toolkits use its file
+    /// name as the ID, which another script's entry can share.
+    pub fn by_window(&self, app_id: &str, script: Option<&Path>) -> Option<&App> {
         if app_id.is_empty() {
             return None;
         }
         let desktop_id = format!("{app_id}.desktop");
         let declares = |app: &&App| app.wm_class.as_ref().is_some_and(|class| class.eq_ignore_ascii_case(app_id));
+        let by_name = |name: &str| {
+            self.best_by_program(Path::new(name), |app| !script.is_some_and(|script| app.runs_other_script(script)))
+        };
         self.get(&desktop_id)
             .or_else(|| self.apps.values().find(|app| !app.hidden && declares(app)))
             .or_else(|| self.apps.values().find(declares))
             .or_else(|| self.apps.values().find(|app| app.desktop_id.eq_ignore_ascii_case(&desktop_id)))
-            .or_else(|| self.by_program(Path::new(app_id)))
-            .or_else(|| self.by_program(Path::new(&app_id.to_lowercase())))
+            .or_else(|| by_name(app_id))
+            .or_else(|| by_name(&app_id.to_lowercase()))
     }
 
     pub fn refresh(&mut self) {

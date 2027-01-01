@@ -805,27 +805,44 @@ fn window_pid(state: &Tileception, window: &smithay::desktop::Window) -> Option<
     u32::try_from(credentials.pid).ok()
 }
 
-/// The desktop entry of the program a window belongs to, by its process,
-/// for windows whose app ID names no entry.
-pub(crate) fn entry_by_process(state: &Tileception, window: &smithay::desktop::Window) -> Option<String> {
-    let process = read_process(Path::new("/proc"), window_pid(state, window)?)?;
-    entry_of_process(&process, state.launcher.apps())
+/// What a window's process says about the app it belongs to.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct WindowProgram {
+    /// The desktop entry that runs it.
+    pub entry: Option<String>,
+    /// The script it runs, when it is an interpreter.
+    pub script: Option<PathBuf>,
+}
+
+pub(crate) fn window_program(state: &Tileception, window: &smithay::desktop::Window) -> WindowProgram {
+    window_pid(state, window)
+        .and_then(|pid| read_process(Path::new("/proc"), pid))
+        .map(|process| program_of(&process, state.launcher.apps()))
+        .unwrap_or_default()
 }
 
 /// The entry that runs a process's program: for an interpreter, the script
 /// it runs, never the interpreter itself.
-fn entry_of_process(process: &Process, apps: &AppIndex) -> Option<String> {
+fn program_of(process: &Process, apps: &AppIndex) -> WindowProgram {
     if let Some(app) = &process.flatpak {
-        return apps.get(&format!("{app}.desktop")).map(|app| app.desktop_id.clone());
+        let entry = apps.get(&format!("{app}.desktop")).map(|app| app.desktop_id.clone());
+        return WindowProgram { entry, script: None };
     }
     let first = process.cmdline.first().map(Path::new);
     let script =
         process.exe.as_deref().or(first).and_then(|executable| interpreted_program(executable, &process.cmdline));
-    let programs: Vec<&Path> = match &script {
-        Some(script) => script.as_deref().map(Path::new).into_iter().collect(),
-        None => process.exe.as_deref().into_iter().chain(first).collect(),
+    let Some(script) = script else {
+        let mut programs = process.exe.as_deref().into_iter().chain(first);
+        let entry = programs.find_map(|program| apps.by_program(program)).map(|app| app.desktop_id.clone());
+        return WindowProgram { entry, script: None };
     };
-    programs.into_iter().find_map(|program| apps.by_program(program)).map(|app| app.desktop_id.clone())
+    // Started as `python3 main.py`, its directory says which one it is.
+    let script = script.map(PathBuf::from).map(|script| match &process.cwd {
+        Some(cwd) if cwd.join(&script).is_file() => cwd.join(script),
+        _ => script,
+    });
+    let entry = script.as_deref().and_then(|script| apps.by_script(script)).map(|app| app.desktop_id.clone());
+    WindowProgram { entry, script }
 }
 
 /// What `/proc` says about one process.
@@ -834,6 +851,7 @@ struct Process {
     exe: Option<PathBuf>,
     cmdline: Vec<String>,
     parent: u32,
+    cwd: Option<PathBuf>,
     /// The Flatpak app it runs in, if any.
     flatpak: Option<String>,
 }
@@ -850,6 +868,7 @@ fn read_process(proc: &Path, pid: u32) -> Option<Process> {
             .map(|arg| String::from_utf8_lossy(arg).into_owned())
             .collect(),
         parent: parent_of(&stat)?,
+        cwd: std::fs::read_link(dir.join("cwd")).ok(),
         flatpak: flatpak_of(&dir),
     })
 }
@@ -1304,7 +1323,7 @@ mod tests {
                 cmdline: args.iter().map(|arg| (*arg).to_owned()).collect(),
                 ..Default::default()
             };
-            entry_of_process(&process, &fixture.apps())
+            program_of(&process, &fixture.apps()).entry
         };
         assert_eq!(entry(Some("/opt/viewer/view"), &["view", "a.png"]).as_deref(), Some("viewer.desktop"));
         // Started by a name of its own, such as a wrapper's.
@@ -1322,8 +1341,30 @@ mod tests {
             assert_eq!(found, Some(format!("{name}.desktop")));
         }
         assert_eq!(entry(Some("/usr/bin/python3"), &["python3", "/home/me/other.py"]), None);
+        // One without an entry is not the app that shares its file name.
+        assert_eq!(entry(Some("/usr/bin/python3"), &["python3", "/opt/gamma/main.py"]), None);
         // What a program opened does not say which program it is.
         assert_eq!(entry(Some("/usr/bin/other"), &["other", "/opt/viewer/view"]), None);
+    }
+
+    #[test]
+    fn a_script_started_from_its_directory_has_a_full_path() {
+        let fixture = Fixture::new("relative");
+        let directory = fixture.root.join("beta");
+        std::fs::create_dir_all(&directory).expect("script dir");
+        std::fs::write(directory.join("main.py"), "").expect("script");
+        fixture.entry("alpha", "python3 /opt/alpha/main.py", "");
+        let process = |cwd: &Path| Process {
+            exe: Some("/usr/bin/python3".into()),
+            cmdline: vec!["python3".into(), "main.py".into()],
+            cwd: Some(cwd.to_owned()),
+            ..Default::default()
+        };
+        let found = program_of(&process(&directory), &fixture.apps());
+        assert_eq!(found, WindowProgram { entry: None, script: Some(directory.join("main.py")) });
+        // Gone from there, it can be any.
+        let found = program_of(&process(&fixture.root), &fixture.apps());
+        assert_eq!(found.entry.as_deref(), Some("alpha.desktop"));
     }
 
     #[test]
