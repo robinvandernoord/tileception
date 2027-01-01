@@ -1772,6 +1772,7 @@ impl World {
                     continue;
                 }
                 cleared.windows.retain(|candidate| candidate != window);
+                cleared.later.retain(|(candidate, _)| candidate != window);
                 cleared.later.push((*window, self.floats.get(window).map(|float| float.rect)));
             }
             // The window worked in since keeps focus when they come back.
@@ -3243,6 +3244,20 @@ mod tests {
         assert_eq!(world.minimized().count(), 4);
         assert!(world.toggle_desk(0.0));
         assert!(same_rects(&rects(&world), &before), "{:?}\nvs {before:?}", rects(&world));
+    }
+
+    #[test]
+    fn a_window_opened_on_a_cleared_desk_and_cleared_twice_comes_back_once() {
+        let mut world = world();
+        world.add_window(WindowId(1), Placement::Dock, 0.0);
+        world.clear_desk(0.0);
+        world.add_window(WindowId(2), Placement::Dock, 0.0);
+        world.clear_desk(0.0);
+        world.restore(WindowId(2), 0.0);
+        world.clear_desk(0.0);
+        assert!(world.bring_back_desk(0.0));
+        world.tree().check_invariants();
+        assert_eq!(world.tree().windows_in(world.tree().root()).len(), 2);
     }
 
     #[test]
