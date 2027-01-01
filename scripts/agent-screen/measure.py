@@ -139,7 +139,10 @@ def cpu_seconds(pid):
 
 
 def gpu(pids):
-    """Busy seconds and bytes of each DRM client, or None without counters."""
+    """Driver, busy seconds, bytes and part of each DRM client.
+
+    The seconds or the bytes are None where the descriptor does not have them.
+    """
     clients = {}
     for pid in pids:
         try:
@@ -153,7 +156,8 @@ def gpu(pids):
             client = values.get("drm-client-id", "").strip()
             if not client:
                 continue
-            busy = sum(int(v.split()[0]) for k, v in values.items() if re.match(r"drm-engine-(?!capacity)", k)) / 1e9
+            engines = [int(v.split()[0]) for k, v in values.items() if re.match(r"drm-engine-(?!capacity)", k)]
+            busy = sum(engines) / 1e9 if engines else None
             # Drivers give either name; drm-memory is the older one.
             units = {"KiB": 1024, "MiB": 1024**2}
             memory = {}
@@ -161,9 +165,20 @@ def gpu(pids):
                 if found := re.match(r"drm-(memory|resident)-(.+)", key):
                     number, unit = (value.split() + [""])[:2]
                     memory.setdefault(found[2], {})[found[1]] = int(number) * units.get(unit, 1)
-            held = sum(kinds.get("resident", kinds.get("memory", 0)) for kinds in memory.values())
-            clients[values.get("drm-pdev", ""), client] = (busy, held, part(pid))
-    return clients or None
+            held = sum(kinds.get("resident", kinds.get("memory")) for kinds in memory.values()) if memory else None
+            driver = values.get("drm-driver", "").strip()
+            clients[values.get("drm-pdev", ""), client] = (driver, busy, held, part(pid))
+    return clients
+
+
+def counted(clients, field):
+    """Whether every driver in use has this figure, so that its sum is whole.
+
+    One client that has it is enough: amdgpu leaves out the engines that a
+    client did not use yet.
+    """
+    drivers = {client[0] for client in clients.values()}
+    return bool(drivers) and drivers == {client[0] for client in clients.values() if client[field] is not None}
 
 
 def scope_memory(unit):
@@ -230,12 +245,15 @@ def compare(before, after, spent):
             result["unread"] += 1
         result["memory"][name] += memory or 0
         result["cpu"][name] += (used - cpu.get(pid, 0.0)) / spent * 100
-    if drawing_after:
-        result["gpu"], result["gpu_memory"] = dict.fromkeys(PARTS, 0.0), dict.fromkeys(PARTS, 0)
-        for client, (busy, held, name) in drawing_after.items():
-            before = (drawing or {}).get(client, (0.0,))[0]
-            result["gpu"][name] += (busy - before) / spent * 100
-            result["gpu_memory"][name] += held
+    if counted(drawing_after, 1):
+        result["gpu"] = dict.fromkeys(PARTS, 0.0)
+        for client, (_, busy, _, name) in drawing_after.items():
+            busy_before = drawing[client][1] if client in drawing else None
+            result["gpu"][name] += ((busy or 0.0) - (busy_before or 0.0)) / spent * 100
+    if counted(drawing_after, 2):
+        result["gpu_memory"] = dict.fromkeys(PARTS, 0)
+        for _, _, held, name in drawing_after.values():
+            result["gpu_memory"][name] += held or 0
     return result
 
 
@@ -352,7 +370,19 @@ def run(options):
     link(options.bin, options.desktop, options.agent)
     # The person's own work, which must keep its focus.
     msg(options.bin, options.desktop, "spawn", x11)
-    wait_until(f"{x11} on the desktop", lambda: " tile " in msg(options.bin, options.desktop, "tree"))
+
+    def focused():
+        """The id of the desktop's focused window, or None."""
+        found = re.search(r"focus (\d+)", msg(options.bin, options.desktop, "tree"))
+        return found and found[1]
+
+    own = wait_until(f"{x11} on the desktop", focused)
+
+    def focus_own():
+        """Gives the keyboard back to the person's own window."""
+        if focused() != own:
+            msg(options.bin, options.desktop, "cycle")
+        return focused() == own
 
     def show():
         """Shows the agent's screen; how long until its first picture."""
@@ -374,6 +404,8 @@ def run(options):
     states = {"idle": measure()}
     first_picture = show()
     startup["First picture in the tile, from the request"] = first_picture
+    # A new window takes the focus, the tile too. The person goes back to work.
+    wait_until(f"the focus back on {x11}", focus_own, 5)
     states["idle_shown"] = measure()
 
     def undisturbed():
@@ -411,7 +443,8 @@ def run(options):
 
     go("moving.html", "Moving page")
     states["moving_shown"] = measure()
-    kept = before == undisturbed()
+    after = undisturbed()
+    kept = before == after and focused() == own
     hide()
     states["moving"] = measure()
     go("still.html", "Still page")
@@ -424,7 +457,7 @@ def run(options):
         "states": states,
         "typed": typed,
         "desktop_kept_focus": kept,
-        "desktop_before_after": [before, undisturbed()],
+        "desktop_before_after": [before, after],
         "renderer": renderer[1].strip() if renderer else "unknown",
         "driver": gpu_driver(tagged(agent_tag)),
         "size": os.environ.get("AGENT_SCREEN_SIZE", "1920x1080"),
@@ -512,6 +545,7 @@ def report(paths):
     if unread:
         print(f"Memory of up to {unread} processes could not be read and is not counted.\n")
     print("Memory is PSS. CPU and GPU are percentages of one core and of one GPU engine.")
+    print("A dash is a figure that this machine does not provide.")
     print(f"Typing into the X11 program arrived in {sum(run['typed'] for run in runs)} of {len(runs)} runs. ", end="")
     print(f"The desktop kept its focus and pointer in {sum(run['desktop_kept_focus'] for run in runs)} of {len(runs)}.")
 

@@ -75,14 +75,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 # launch <name> <port> <peer's port> <passphrase> <flag>: an instance with its
-# own config, state, session bus and runtime directory, where your session
-# keeps its accessibility bus and documents portal. The agent's gets a systemd
-# scope when there is a user systemd, for its memory and for stopping it as a
-# whole.
+# own config, state, session bus and runtime directory. The accessibility bus
+# and documents portal have fixed paths in that directory, so the two cannot
+# share one, nor use your session's. The agent's gets a systemd scope when there
+# is a user systemd, for its memory and for stopping it as a whole.
 launch() {
     local name=$1 port=$2 peer=$3 phrase=$4 flag=$5
     local dir=$RUN/$name scope=() display=()
-    mkdir -p "$dir/config/tileception" "$dir/state"
+    mkdir -p "$dir/config/tileception" "$dir/state" "$dir/runtime"
     cat >"$dir/config/tileception/config.toml" <<TOML
 [general]
 welcome = false
@@ -110,7 +110,7 @@ TOML
     date +%s.%N >"$dir/started"
     # The tag finds whatever is started here, wherever it ends up.
     # shellcheck disable=SC2016 # The inner shell expands these.
-    setsid "${scope[@]}" env -u DBUS_SESSION_BUS_ADDRESS "${display[@]}" XDG_RUNTIME_DIR="$RUN/runtime" \
+    setsid "${scope[@]}" env -u DBUS_SESSION_BUS_ADDRESS "${display[@]}" XDG_RUNTIME_DIR="$dir/runtime" \
         XDG_CONFIG_HOME="$dir/config" XDG_STATE_HOME="$dir/state" \
         TILECEPTION_HEADLESS_SIZE="$([ "$name" = agent ] && echo "$SIZE" || echo 1920x1080)" \
         AGENT_SCREEN_TAG="$TAG-$name" RUST_LOG=info,smithay=error NO_COLOR=1 \
@@ -144,7 +144,6 @@ start_all() {
     umask 077
     RUN=$(mktemp -d /tmp/agent-screen.XXXXXX)
     TAG=$(basename "$RUN" | tr . -)
-    mkdir "$RUN/runtime"
     local ports phrase
     ports=$(helper ports)
     phrase=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
@@ -190,7 +189,7 @@ $(helper mcp-config "$BIN" "${SOCKET[agent]}" "$(cat "$RUN/agent/bus")" | tee "$
 
 Programs the agent starts from its own shell open on its screen with:
 
-  export WAYLAND_DISPLAY=${agent_display%.sock} DISPLAY=$agent_x11 XDG_RUNTIME_DIR='$RUN/runtime' DBUS_SESSION_BUS_ADDRESS='$(cat "$RUN/agent/bus")'
+  export WAYLAND_DISPLAY=${agent_display%.sock} DISPLAY=$agent_x11 XDG_RUNTIME_DIR='$RUN/agent/runtime' DBUS_SESSION_BUS_ADDRESS='$(cat "$RUN/agent/bus")'
 
 Programs started that way are not in the agent's scope and are not stopped
 with it. These are:
