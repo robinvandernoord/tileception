@@ -292,7 +292,9 @@ impl Tileception {
         if self.touch.mode == Some(Mode::Client) {
             let focus = self.touch_target(pos);
             let touch = self.seat.get_touch().expect("seat has touch");
-            touch.down(self, focus, &DownEvent { slot, location: pos, serial: SERIAL_COUNTER.next_serial(), time });
+            let serial = SERIAL_COUNTER.next_serial();
+            self.user_touched(slot, serial, focus.as_ref().map(|(surface, _)| surface));
+            touch.down(self, focus, &DownEvent { slot, location: pos, serial, time });
         }
     }
 
@@ -452,7 +454,9 @@ impl Tileception {
     /// Sends a release for a touch the program received.
     fn touch_send_up(&mut self, slot: TouchSlot, time: u32) {
         let touch = self.seat.get_touch().expect("seat has touch");
-        touch.up(self, &UpEvent { slot, serial: SERIAL_COUNTER.next_serial(), time });
+        let serial = SERIAL_COUNTER.next_serial();
+        self.user_lifted(slot, serial);
+        touch.up(self, &UpEvent { slot, serial, time });
         touch.frame(self);
     }
 
@@ -636,7 +640,9 @@ impl Tileception {
         match self.touch.mode {
             Some(Mode::Client) => {
                 let touch = self.seat.get_touch().expect("seat has touch");
-                touch.up(self, &UpEvent { slot, serial: SERIAL_COUNTER.next_serial(), time });
+                let serial = SERIAL_COUNTER.next_serial();
+                self.user_lifted(slot, serial);
+                touch.up(self, &UpEvent { slot, serial, time });
             }
             Some(Mode::Pointer(first)) if first == slot => self.on_button(BTN_LEFT, ButtonState::Released, time),
             _ => {}
@@ -803,4 +809,4 @@ mod tests {
 #[cfg(test)]
 #[path = "touch_client_tests.rs"]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions should fail immediately on unexpected errors")]
-mod client_tests;
+pub(crate) mod client_tests;

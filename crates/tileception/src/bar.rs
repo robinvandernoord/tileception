@@ -1391,7 +1391,13 @@ impl Tileception {
         if mode == Mode::Hairline {
             let out = self.output_rect();
             let top = if self.bar_at_bottom() { out.bottom() - 2.0 } else { out.y };
-            painter.fill(Rect::new(out.x, top, out.w, 2.0), theme.accent.alpha(0.35), 0.0);
+            // A window on this screen asks for attention, out of view.
+            let marked = self.area_worlds().iter().any(|(_, world)| {
+                let tree = world.tree();
+                self.attention.any_marked(tree.windows_in(tree.root()))
+            });
+            let colour = if marked { theme.warning } else { theme.accent.alpha(0.35) };
+            painter.fill(Rect::new(out.x, top, out.w, 2.0), colour, 0.0);
         }
         if let Some(layout) = &layout {
             self.draw_bar(&mut painter, layout, mode, feedback);
@@ -1534,6 +1540,9 @@ impl Tileception {
                         Style::new(theme.font_size * 0.74, theme.muted.alpha(0.45)).align(Align::Centre),
                     );
                 }
+            }
+            if worlds.iter().any(|(_, world)| self.attention.any_marked(world.saved_view_windows(*slot))) {
+                self.attention_dot(painter, *rect);
             }
         }
 
@@ -1848,7 +1857,18 @@ impl Tileception {
                     Style::new(theme.font_size * 0.7, theme.text).bold().align(Align::Centre),
                 );
             }
+            if crumb.node.is_some_and(|node| self.attention.any_marked(self.world.tree().windows_in(node))) {
+                self.attention_dot(painter, rect);
+            }
         }
+    }
+
+    /// A dot in the corner of something in the bar: a window in it asks for
+    /// attention.
+    fn attention_dot(&self, painter: &mut Painter, rect: Rect) {
+        const DOT: f64 = 7.0;
+        let dot = Rect::new(rect.right() - DOT, rect.y, DOT, DOT);
+        painter.fill(dot, self.theme.warning, (DOT / 2.0) as f32);
     }
 
     /// An app's icon, or its initial in an accent square.

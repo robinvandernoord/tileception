@@ -2229,7 +2229,7 @@ impl Tileception {
     fn open_link(&mut self, url: &str) {
         let known = ["https://", "http://", "mailto:", "file://"].iter().any(|scheme| url.starts_with(scheme));
         if known || url.starts_with('/') {
-            self.spawn("xdg-open", &[url.to_string()]);
+            self.spawn_for_user(None, "xdg-open", &[url.to_string()]);
         }
     }
 

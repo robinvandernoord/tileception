@@ -345,7 +345,7 @@ impl Tileception {
                     }
                     self.lend_clipboard_png(png);
                 }
-                self.spawn("xdg-open", &[url]);
+                self.spawn_for_user(None, "xdg-open", &[url]);
             }
             Action::AddShot | Action::EditShot => {
                 let Some(mut feedback) = self.feedback.take() else { return };

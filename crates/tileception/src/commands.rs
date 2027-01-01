@@ -222,6 +222,8 @@ Windows:
                             argument toggles)
   minimize                  take the focused or selected windows out of the layout
   restore [window-id]       put the last minimized window (or this one) back
+  attention                 go to the window that asked for attention last
+  attention back            return to where you were before that
   show-minimized            slide out the strip of minimized windows for a moment
   select [window-id...]     replace the selection (no ids clears it)
   group                     group the selection
@@ -724,6 +726,11 @@ pub fn parse(line: &str) -> Result<Command, String> {
                 id_text.parse().map_err(|_| "restore takes no arguments or a window id".to_string())?,
             ))),
         },
+        "attention" => match args.as_slice() {
+            [] => Action::Attention,
+            ["back"] => Action::AttentionBack,
+            _ => return Err(format!("attention takes no arguments or \"back\", not {rest:?}")),
+        },
         "next-tab" => Action::NextTab,
         "prev-tab" => Action::PrevTab,
         "save" => Action::SaveView(slot()?),
@@ -763,7 +770,7 @@ impl Tileception {
         }
         match command {
             Command::Action(action) => self.run(action),
-            Command::Spawn(line) => self.spawn("sh", &["-c".to_string(), line]),
+            Command::Spawn(line) => self.spawn_for_user(None, "sh", &["-c".to_string(), line]),
             Command::Tree => return Ok(crate::ipc::describe(self)),
             Command::Outputs => return Ok(self.outputs_status()),
             Command::FocusOutput(name) => {
@@ -980,6 +987,9 @@ mod tests {
         assert_eq!(parse("resize left 20"), Ok(Command::Action(Action::Resize(-20.0, 0.0))));
         assert_eq!(parse("step-in pointer"), Ok(Command::Action(Action::StepInPointer)));
         assert_eq!(parse("cycle prev"), Ok(Command::Action(Action::Cycle(false))));
+        assert_eq!(parse("attention"), Ok(Command::Action(Action::Attention)));
+        assert_eq!(parse("attention back"), Ok(Command::Action(Action::AttentionBack)));
+        assert!(parse("attention forward").is_err());
         assert!(parse("go 0").is_err());
         assert!(parse("bogus").is_err());
         assert_eq!(parse("wizard"), Ok(Command::Doctor(None)));

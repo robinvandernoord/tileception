@@ -12,6 +12,7 @@
 mod answers;
 mod app_scope;
 mod appearance;
+mod attention;
 mod bar;
 mod battery;
 mod blur;

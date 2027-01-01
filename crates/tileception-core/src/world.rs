@@ -972,6 +972,9 @@ impl World {
         if let Some(window) = navigation.focus.filter(|window| self.contains_window(*window)) {
             self.set_focus(Some(window));
             self.relayout();
+        } else if navigation.focus.is_some() {
+            // That window closed: one in view gets the focus instead.
+            self.focus_inside_framed();
         }
         let target = self.wanted_view();
         let held = self.camera.held.unwrap_or(1.0);
@@ -2313,6 +2316,17 @@ impl World {
         })
     }
 
+    /// The windows a saved view would show now: those in the space it frames,
+    /// and its minimized ones, which come back with it.
+    pub fn saved_view_windows(&self, slot: usize) -> Vec<WindowId> {
+        let Some(node) = self.saved_view_node(slot) else { return Vec::new() };
+        let mut windows = self.tree.windows_in(node);
+        if let Some(Some(view)) = slot.checked_sub(1).and_then(|index| self.saved.get(index)) {
+            windows.extend(self.minimized().filter(|window| view.windows.contains(window)));
+        }
+        windows
+    }
+
     /// Whether `back` (-1) or `forward` (1) would go anywhere.
     pub fn can_travel(&self, delta: isize) -> bool {
         let mut idx = self.history_index as isize;
@@ -3303,6 +3317,34 @@ mod tests {
         assert!(!world.is_minimized(WindowId(2)), "part of the view: restored");
         assert!(world.is_minimized(WindowId(1)), "not part of the view: stays out");
         assert_eq!(world.tree().windows_in(world.framed()), vec![WindowId(2), WindowId(3), WindowId(4)]);
+    }
+
+    #[test]
+    fn a_saved_views_windows_include_its_minimized_ones() {
+        let mut world = four();
+        let column = world.tree().parent(world.tree().tile_of(WindowId(2)).unwrap()).unwrap();
+        world.frame(column, 0.0);
+        world.save_view(1);
+        world.minimize(WindowId(2), 0.0);
+        world.minimize(WindowId(1), 0.0);
+        assert_eq!(world.saved_view_windows(1), vec![WindowId(3), WindowId(4), WindowId(2)]);
+        assert_eq!(world.saved_view_windows(2), Vec::new());
+        assert_eq!(world.saved_view_windows(0), Vec::new());
+    }
+
+    #[test]
+    fn navigation_back_to_a_closed_window_focuses_one_in_view() {
+        let mut world = four();
+        let column = world.tree().parent(world.tree().tile_of(WindowId(2)).unwrap()).unwrap();
+        world.frame(column, 0.0);
+        world.focus_window(WindowId(2), 0.0);
+        let before = world.navigation();
+        world.focus_window(WindowId(1), 0.0);
+        world.remove_window(WindowId(2), 0.0);
+        world.focus_window(WindowId(1), 0.0);
+        world.restore_navigation(before, 0.0);
+        let focus = world.focus().unwrap();
+        assert!(world.tree().shown_windows_in(world.framed()).contains(&focus), "{focus:?}");
     }
 
     #[test]

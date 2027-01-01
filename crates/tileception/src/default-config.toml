@@ -549,6 +549,8 @@ repeat_rate = 30
 #   maximize              frame the focused window on its own (again: back)
 #   minimize              take the focused or selected windows out of the layout
 #   restore [window-id]   put the last minimized window (or this one) back
+#   attention             go to the window that asked for attention last
+#   attention back        return to where you were before that
 #   back, forward         through the spaces you have framed
 #   save <n>, go <n>      save the current view in slot 1-9, or go to it
 #   next-tab, prev-tab    in the focused tile
@@ -614,6 +616,8 @@ repeat_rate = 30
 "Super+M" = "maximize"
 "Super+H" = "minimize"
 "Super+Shift+H" = "restore"
+"Super+A" = "attention"
+"Super+Shift+A" = "attention back"
 "Super+bracketleft" = "back"
 "Super+bracketright" = "forward"
 

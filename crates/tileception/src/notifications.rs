@@ -155,11 +155,7 @@ impl crate::ui::PointerAction for PointerAction {
                 }
                 state.notification_request(Request::Dismiss(*identifier));
             }
-            Self::Invoke { identifier, key, .. } => state.notification_request(Request::Invoke {
-                notification_id: *identifier,
-                action: key.clone(),
-                token: None,
-            }),
+            Self::Invoke { identifier, key, .. } => state.invoke_notification(*identifier, key),
         }
     }
 }
@@ -1151,12 +1147,15 @@ impl Tileception {
             self.answer_typing(notification.notification_id, Some(key));
             self.answer_shortcut(notification.notification_id);
         } else {
-            self.notification_request(Request::Invoke {
-                notification_id: notification.notification_id,
-                action: key.to_string(),
-                token: None,
-            });
+            self.invoke_notification(notification.notification_id, key);
         }
+    }
+
+    /// Passes a pressed button on to the program, with a token so that it can
+    /// bring the right window forward.
+    fn invoke_notification(&mut self, notification_id: u32, key: &str) {
+        let token = Some(self.launch_token());
+        self.notification_request(Request::Invoke { notification_id, action: key.to_string(), token });
     }
 
     /// The newest popup with buttons: the one Super+Enter answers.

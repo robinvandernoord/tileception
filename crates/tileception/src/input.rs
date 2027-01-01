@@ -12,6 +12,7 @@ use smithay::{
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Point, SERIAL_COUNTER},
+    wayland::seat::WaylandFocus,
 };
 use tileception_core::{Axis as LayoutAxis, Dir, Node, Side, WindowId};
 use tileception_handoff::Source;
@@ -93,6 +94,10 @@ pub enum Action {
     Minimize,
     /// Put a minimized window back where it was: this one, or the last.
     Restore(Option<WindowId>),
+    /// Go to the window that asked for attention last.
+    Attention,
+    /// Return to where you were before that.
+    AttentionBack,
 }
 
 impl Tileception {
@@ -656,6 +661,8 @@ impl Tileception {
             }
         });
         if commands.is_none() {
+            let focus = keyboard.current_focus();
+            self.user_input(serial, focus.as_ref().and_then(WaylandFocus::wl_surface).as_deref());
             self.key_to_owner(code, key_state);
         } else if pressed {
             self.kept_keys.insert(keycode);
@@ -729,6 +736,9 @@ impl Tileception {
                 | Action::ClearNotifications
                 | Action::DoNotDisturb(_)
                 | Action::NotificationMode(..)
+                // These see to it themselves.
+                | Action::Attention
+                | Action::AttentionBack
         );
         if let (Some(window_id), false) = (self.fullscreen, keeps_fullscreen) {
             self.set_fullscreen(window_id, false);
@@ -745,7 +755,7 @@ impl Tileception {
                 let mut parts = terminal.split_whitespace();
                 if let Some(cmd) = parts.next() {
                     let args: Vec<String> = parts.map(String::from).collect();
-                    self.spawn(cmd, &args);
+                    self.spawn_for_user(None, cmd, &args);
                 }
             }
             Action::Close => self.close_focused(),
@@ -816,6 +826,8 @@ impl Tileception {
                     None => self.world.restore_last(now),
                 };
             }
+            Action::Attention => self.go_to_attention(),
+            Action::AttentionBack => self.return_from_attention(),
             Action::Fullscreen => {
                 if let Some(window_id) = self.world.focus() {
                     let enable = self.fullscreen != Some(window_id);
@@ -1107,6 +1119,14 @@ impl Tileception {
             && self.pending_press.is_none()
     }
 
+    /// Gives the program under the pointer a button the user pressed or let
+    /// go of.
+    pub(crate) fn send_button(&mut self, event: &ButtonEvent) {
+        let pointer = self.seat.get_pointer().expect("seat has a pointer");
+        self.user_input(event.serial, pointer.current_focus().as_ref());
+        pointer.button(self, event);
+    }
+
     pub(crate) fn on_button(&mut self, button: u32, state: ButtonState, time: u32) {
         self.tap_armed = None;
         match state {
@@ -1120,7 +1140,7 @@ impl Tileception {
         // only lets go of it.
         if state == ButtonState::Released && !self.draws_lock_screen() && self.release_owed_to_program(button) {
             let pointer = self.seat.get_pointer().expect("seat has a pointer");
-            pointer.button(self, &ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time });
+            self.send_button(&ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time });
             pointer.frame(self);
             return;
         }
@@ -1128,7 +1148,7 @@ impl Tileception {
         // too: none of Tileception's window gestures.
         if self.game_has_pointer() {
             let pointer = self.seat.get_pointer().expect("seat has a pointer");
-            pointer.button(self, &ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time });
+            self.send_button(&ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time });
             pointer.frame(self);
             return;
         }
@@ -1178,7 +1198,7 @@ impl Tileception {
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.seat.get_pointer().expect("seat has a pointer");
         if self.is_locked() {
-            pointer.button(self, &ButtonEvent { button, state, serial, time });
+            self.send_button(&ButtonEvent { button, state, serial, time });
             pointer.frame(self);
             return;
         }
@@ -1335,7 +1355,7 @@ impl Tileception {
                 self.apply_layout();
                 self.persist_layout();
                 // A title bar drag began with a press the client saw; close it.
-                pointer.button(self, &ButtonEvent { button, state, serial, time });
+                self.send_button(&ButtonEvent { button, state, serial, time });
                 pointer.frame(self);
                 return;
             }
@@ -1430,7 +1450,7 @@ impl Tileception {
                 return;
             }
             let Some(shown) = under else {
-                pointer.button(self, &ButtonEvent { button, state, serial, time });
+                self.send_button(&ButtonEvent { button, state, serial, time });
                 pointer.frame(self);
                 return;
             };
@@ -1450,7 +1470,7 @@ impl Tileception {
         if self.button_to_owner(button, state) {
             return;
         }
-        pointer.button(self, &ButtonEvent { button, state, serial, time });
+        self.send_button(&ButtonEvent { button, state, serial, time });
         pointer.frame(self);
     }
 

@@ -388,7 +388,10 @@ impl Tileception {
                     let focused = focus.is_some_and(|window| views.contains(&window));
                     let hovered =
                         matches!(gesture, Some(Gesture::Hover(_, node) | Gesture::Click(_, node)) if node == leaf);
+                    let marked = self.attention.any_marked(views.iter().copied());
                     let colour = match (focused, detail) {
+                        // A window here asks for attention.
+                        _ if marked => theme.warning.alpha(if hovered || !detail { 0.9 } else { 0.7 }),
                         (true, _) => theme.accent.alpha(if detail { 0.4 } else { 0.85 }),
                         (false, true) if hovered => theme.text.alpha(0.24),
                         (false, true) => theme.surface_raised,
@@ -431,8 +434,17 @@ impl Tileception {
             let unit = Rect::new(corner.x, corner.y, far.x - corner.x, far.y - corner.y);
             let Some(rect) = clip(to_area(area, unit), area) else { continue };
             let focused = focus == Some(*window_id);
-            let border = if focused { theme.accent } else { theme.text.alpha(0.6) };
-            let fill = if detail { theme.surface } else { theme.text.alpha(0.5) };
+            let marked = self.attention.marked(*window_id);
+            let border = match (marked, focused) {
+                (true, _) => theme.warning,
+                (false, true) => theme.accent,
+                (false, false) => theme.text.alpha(0.6),
+            };
+            let fill = match (marked, detail) {
+                (true, _) => theme.warning.alpha(0.9),
+                (false, true) => theme.surface,
+                (false, false) => theme.text.alpha(0.5),
+            };
             painter.shape(rect, Shape { border_width: 1.0, border, ..Shape::filled(fill, radius) });
         }
 

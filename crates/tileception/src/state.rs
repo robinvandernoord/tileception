@@ -26,6 +26,7 @@ use smithay::{
         },
         shm::ShmState,
         socket::ListeningSocketSource,
+        xdg_activation::XdgActivationState,
         xdg_foreign::XdgForeignState,
         xwayland_shell::XWaylandShellState,
     },
@@ -90,6 +91,9 @@ pub struct Tileception {
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
     pub xdg_foreign_state: XdgForeignState,
+    pub xdg_activation_state: XdgActivationState,
+    /// Windows that ask for attention.
+    pub attention: crate::attention::Attention,
     /// Windows that have been put where a dialog of their parent goes. A
     /// parent named again later leaves them where the user has them.
     settled_dialogs: std::collections::HashSet<WindowId>,
@@ -335,6 +339,7 @@ impl Tileception {
         crate::blur::init_blur(&display_handle);
         let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
         let xdg_foreign_state = XdgForeignState::new::<Self>(&display_handle);
+        let xdg_activation_state = XdgActivationState::new::<Self>(&display_handle);
         let xdg_dialog_state = XdgDialogState::new::<Self>(&display_handle);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
         let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
@@ -387,6 +392,8 @@ impl Tileception {
             compositor_state,
             xdg_shell_state,
             xdg_foreign_state,
+            xdg_activation_state,
+            attention: Default::default(),
             settled_dialogs: std::collections::HashSet::new(),
             dialog_return: None,
             placed_at: HashMap::new(),
@@ -649,6 +656,18 @@ impl Tileception {
     /// named after the entry, which is the app ID xdg-desktop-portal gives
     /// the program.
     pub fn spawn_app(&self, app_id: Option<&str>, cmd: &str, args: &[String]) {
+        self.spawn_with_token(app_id, cmd, args, None);
+    }
+
+    /// Like [`Self::spawn_app`], for something the user starts: the program
+    /// gets an activation token, with which one that is already running can
+    /// bring its window forward.
+    pub fn spawn_for_user(&mut self, app_id: Option<&str>, cmd: &str, args: &[String]) {
+        let token = self.launch_token();
+        self.spawn_with_token(app_id, cmd, args, Some(&token));
+    }
+
+    fn spawn_with_token(&self, app_id: Option<&str>, cmd: &str, args: &[String], token: Option<&str>) {
         let app_id = app_id.map(|app_id| app_id.strip_suffix(".desktop").unwrap_or(app_id));
         let mut launch = self.launch_app(app_id, cmd, args);
         launch.configure(|command| {
@@ -656,6 +675,10 @@ impl Tileception {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
+            if let Some(token) = token {
+                // X11 programs take it from the older variable.
+                command.env("XDG_ACTIVATION_TOKEN", token).env("DESKTOP_STARTUP_ID", token);
+            }
         });
         let name = label(cmd, args);
         launch.spawn_then(move |child| match child {
@@ -722,7 +745,10 @@ impl Tileception {
             .env("QT_QPA_PLATFORM", "wayland;xcb")
             .env("MOZ_ENABLE_WAYLAND", "1")
             .env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
-            .envs(self.ipc_socket.iter().map(|socket| ("TILECEPTION_SOCKET", socket)));
+            .envs(self.ipc_socket.iter().map(|socket| ("TILECEPTION_SOCKET", socket)))
+            // What this process was started with is not for its programs.
+            .env_remove("XDG_ACTIVATION_TOKEN")
+            .env_remove("DESKTOP_STARTUP_ID");
         if self.session_services {
             command.env("XDG_SESSION_TYPE", "wayland");
             command.env(
@@ -946,7 +972,7 @@ impl Tileception {
 
     /// The modal dialog that keeps a window from being used, if it has one
     /// in this layout.
-    fn modal_dialog_of(&self, window_id: WindowId) -> Option<WindowId> {
+    pub(crate) fn modal_dialog_of(&self, window_id: WindowId) -> Option<WindowId> {
         let modals: Vec<(WindowId, WindowId)> = self
             .windows
             .iter()
@@ -989,6 +1015,7 @@ impl Tileception {
             return;
         }
         self.computer_window_gone(window_id);
+        self.clear_attention(window_id);
         self.mark_toplevels_dirty();
         self.window_forgotten(window_id);
         if self.move_drag.is_some_and(|drag| drag.window == window_id) {
@@ -1088,6 +1115,7 @@ impl Tileception {
                 }
             }
         }
+        self.attention_given();
         self.sync_keyboard_focus();
     }
 

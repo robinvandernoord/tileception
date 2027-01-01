@@ -2180,7 +2180,7 @@ impl Tileception {
             Hit::HomeTrouble => self.settings.home_trouble = !self.settings.home_trouble,
             Hit::HomeLink(index) => {
                 if let Some((_, url)) = home_page::LINKS.get(index) {
-                    self.spawn("xdg-open", &[(*url).to_string()]);
+                    self.spawn_for_user(None, "xdg-open", &[(*url).to_string()]);
                 }
             }
             Hit::HomeRefresh => {
