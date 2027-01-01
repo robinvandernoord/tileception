@@ -1313,6 +1313,14 @@ mod tests {
         assert_eq!(script.as_deref(), Some("script.desktop"));
         let explicit = entry(Some("/usr/bin/python3.12"), &["python3", "/opt/tools/explicit.py"]);
         assert_eq!(explicit.as_deref(), Some("explicit.desktop"));
+        // Scripts that share a file name are told apart by their path.
+        fixture.entry("alpha", "python3 /opt/alpha/main.py", "");
+        fixture.entry("beta", "python3 /opt/beta/main.py", "");
+        for name in ["alpha", "beta"] {
+            let script = format!("/opt/{name}/main.py");
+            let found = entry(Some("/usr/bin/python3.12"), &["python3", &script]);
+            assert_eq!(found, Some(format!("{name}.desktop")));
+        }
         assert_eq!(entry(Some("/usr/bin/python3"), &["python3", "/home/me/other.py"]), None);
         // What a program opened does not say which program it is.
         assert_eq!(entry(Some("/usr/bin/other"), &["other", "/opt/viewer/view"]), None);

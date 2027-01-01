@@ -120,6 +120,32 @@ fn a_program_is_its_plainest_entry() {
 }
 
 #[test]
+fn a_full_path_tells_programs_of_one_name_apart() {
+    let fixture = Fixture::new();
+    let entry = |exec: &str| format!("[Desktop Entry]\nType=Application\nName=Any\nExec={exec}\n");
+    fixture.write("apps/alpha.desktop", &entry("python3 /opt/alpha/main.py"));
+    fixture.write("apps/beta.desktop", &entry("python3 -u /opt/beta/main.py --window"));
+    fixture.write("apps/gamma.desktop", &(entry("/opt/gamma/main.py") + "NoDisplay=true\n"));
+    // A link to the program is the program, and a bare name may be it.
+    let real = fixture.write("real/tool", "");
+    let link = fixture.0.join("link/tool");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    fixture.write("apps/linked.desktop", &entry(link.to_str().unwrap()));
+    fixture.write("apps/other.desktop", &(entry(&format!("{} --service", real.display())) + "NoDisplay=true\n"));
+    fixture.write("apps/view.desktop", &entry("view"));
+    fixture.write("apps/view-service.desktop", &entry("/usr/bin/view --service"));
+    let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
+    let desktop_id = |program: &Path| index.by_program(program).map(|app| app.desktop_id.as_str());
+    assert_eq!(desktop_id(Path::new("/opt/alpha/main.py")), Some("alpha.desktop"));
+    assert_eq!(desktop_id(Path::new("/opt/beta/main.py")), Some("beta.desktop"));
+    assert_eq!(desktop_id(Path::new("/opt/gamma/main.py")), Some("gamma.desktop"));
+    assert_eq!(desktop_id(Path::new("main.py")), Some("alpha.desktop"));
+    assert_eq!(desktop_id(&real), Some("linked.desktop"));
+    assert_eq!(desktop_id(Path::new("/usr/bin/view")), Some("view.desktop"));
+}
+
+#[test]
 fn looks_through_wrappers_for_the_program() {
     let fixture = Fixture::new();
     // Valve's own Steam entry.

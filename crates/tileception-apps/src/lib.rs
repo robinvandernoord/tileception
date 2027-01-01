@@ -91,6 +91,13 @@ pub struct AppAction {
     pub exec: String,
 }
 
+/// Whether two full paths lead to different files, symlinks followed. A path
+/// that is not full does not say which file it is.
+fn are_different_files(one: &Path, other: &Path) -> bool {
+    let resolve = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    one.is_absolute() && other.is_absolute() && one != other && resolve(one) != resolve(other)
+}
+
 #[derive(Clone, Debug)]
 pub struct Usage {
     pub count: u32,
@@ -155,15 +162,18 @@ impl AppIndex {
     /// The application whose entry runs `program`, compared by file name so
     /// `/usr/bin/keepassxc` finds `Exec=keepassxc`, and looking through a
     /// wrapper (see [`App::program`]) so a shell is never mistaken for the
-    /// entry that uses it. Shown entries come first, then the one named after
-    /// the program, then the one with the fewest arguments: `foot` is
+    /// entry that uses it. An entry giving the full path of another file comes
+    /// last: `/opt/a/main.py` is not `/opt/b/main.py` when both have an entry.
+    /// Of the others, shown entries come first, then the one named after the
+    /// program, then the one with the fewest arguments: `foot` is
     /// `foot.desktop`, not `foot-server.desktop` with its `foot --server`.
     pub fn by_program(&self, program: &Path) -> Option<&App> {
         let name = program.file_name()?;
         let runs = |app: &&App| app.program().is_some_and(|runs| Path::new(&runs).file_name() == Some(name));
         self.apps.values().filter(runs).min_by_key(|app| {
             let named = Path::new(&app.desktop_id).file_stem() == Some(name);
-            (app.hidden, !named, app.args.iter().filter(|arg| !arg.starts_with('%')).count())
+            let elsewhere = app.program().is_some_and(|runs| are_different_files(Path::new(&runs), program));
+            (elsewhere, app.hidden, !named, app.args.iter().filter(|arg| !arg.starts_with('%')).count())
         })
     }
 
