@@ -199,6 +199,7 @@ Environment:
   TILECEPTION_HEADLESS_SIZE  headless screen size, such as 1280x800
   TILECEPTION_RENDER_NODE    headless render node, such as /dev/dri/renderD128
   TILECEPTION_UPDATES        start the update manager nested or headless too
+  TILECEPTION_LOGIND         follow logind's sleep and shutdown nested or headless too
   TILECEPTION_POLKIT         be the polkit agent nested or headless too
   TILECEPTION_PORTAL         serve the portal backend nested or headless too
   RUST_LOG                   log filter (default: info,smithay=warn)
@@ -404,10 +405,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.publish_greeter_card();
         state.start_portal();
         gtk_theme::follow(state.theme.colour_scheme);
-        state.start_sleep_watch();
         state.start_screensaver();
         export_session_environment(&state);
         start_portals(argv.iter().any(|argument| argument == RESTARTED));
+    }
+    // TILECEPTION_LOGIND makes a nested or headless instance follow logind
+    // too, for tests with a stand-in at DBUS_SYSTEM_BUS_ADDRESS.
+    if state.session_services || std::env::var_os("TILECEPTION_LOGIND").is_some() {
+        state.start_sleep_watch();
     }
     // TILECEPTION_PORTAL serves the portal backend from a nested or headless
     // instance, on its session bus, for tests with a portal of their own.

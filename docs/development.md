@@ -247,6 +247,11 @@ Headless instances neither save nor restore windows between runs. Set
 `XDG_STATE_HOME` and `XDG_CONFIG_HOME`, so that it does not overwrite your
 desktop's `layout.toml` and `session.toml`.
 
+Headless and nested instances don't follow logind either. To try sleep and
+shutdown, run a stand-in for `org.freedesktop.login1` on a bus of its own, and
+start the instance with `TILECEPTION_LOGIND=1` and `DBUS_SYSTEM_BUS_ADDRESS`
+set to that bus.
+
 ### Computer use
 
 `tileception computer-mcp` exposes computer use over MCP on stdio. Its four

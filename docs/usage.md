@@ -409,7 +409,8 @@ where you left off. The prompt lists the apps that were open.
 - **Resume** (**Enter**) starts those apps and puts their windows back: on the
   same screen and [split area](#split-screens), with the same tiles, tabs,
   floating positions, pins and saved views. Windows that were minimized are
-  minimized again.
+  minimized again, and go back to their old place when you restore them. The
+  widths of split areas return too, unless you changed `split` since.
 - **Start fresh** (**Escape**) opens nothing and forgets the old session.
 
 Tileception starts each app the way the launcher does, so documents, browser
@@ -421,7 +422,8 @@ its windows open on the screen in use.
 An app with several windows opens them one by one, a few seconds apart, since
 some apps bring back all their windows themselves. Apps that already start
 with the session are not started twice. Tileception stops waiting for missing
-windows after a minute.
+windows after a minute. A notification then names the apps whose windows did
+not come back, including programs without a desktop entry.
 
 ### Launcher and notifications
 

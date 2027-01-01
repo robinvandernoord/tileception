@@ -8,8 +8,10 @@
 //! window, since many bring all their windows back by themselves.
 //!
 //! When the computer shuts down, apps quit while Tileception still runs.
-//! Recording therefore stops at the power menu's choice or logind's
-//! `PrepareForShutdown`, whichever is first.
+//! The windows are therefore written down one last time at the power menu's
+//! choice and at logind's `PrepareForShutdown`, which an inhibitor of ours
+//! (`sleep.rs`) keeps from closing anything until that is done. Recording
+//! then stops.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -26,12 +28,13 @@ use smithay::{
         timer::{TimeoutAction, Timer},
     },
 };
-use tileception_core::{Point, Rect, WindowId, world::LayoutSnapshot};
+use tileception_core::{Point, Rect, SavedMinimized, WindowId, world::LayoutSnapshot};
+use tileception_notify::Urgency;
 
 use crate::{
     Tileception,
     app_scope::program_name,
-    outputs::{AreaId, ScreenKey},
+    outputs::{AreaId, SavedSplit, ScreenKey},
     persistence::Writer,
     render::OutputElement,
     theme::Colour,
@@ -62,6 +65,12 @@ struct SavedSession {
     version: u32,
     areas: Vec<SavedArea>,
     windows: Vec<SavedWindow>,
+    /// Widths of the areas of split screens.
+    #[serde(default)]
+    splits: Vec<SavedSplit>,
+    /// Programs with windows that no desktop entry can open again.
+    #[serde(default)]
+    skipped: Vec<String>,
 }
 
 /// A screen, or one area of a split screen.
@@ -72,7 +81,7 @@ struct SavedArea {
     /// The area input went to.
     active: bool,
     focus: Option<WindowId>,
-    minimized: Vec<WindowId>,
+    minimized: Vec<SavedMinimized>,
     layout: LayoutSnapshot,
 }
 
@@ -140,6 +149,8 @@ pub struct Resume {
     resume_focused: bool,
     /// Desktop entries and programs that start with the session.
     autostarted: HashSet<String>,
+    /// Desktop entries found by process, for windows whose app ID names none.
+    by_process: HashMap<WindowId, Option<String>>,
     written: Option<SavedSession>,
     timer: Option<RegistrationToken>,
     writer: Option<Writer<SavedSession>>,
@@ -168,7 +179,8 @@ impl SavedSession {
         let mut waiting = self
             .windows
             .iter()
-            .filter(|window| (window.app == app || window.entry == entry) && !taken.contains_key(&window.window_id));
+            .filter(|window| window.entry == entry || (!app.is_empty() && window.app == app))
+            .filter(|window| !taken.contains_key(&window.window_id));
         let first = waiting.clone().next()?;
         waiting.find(|window| self.floats(window.window_id) == floating).or(Some(first))
     }
@@ -178,7 +190,21 @@ impl SavedSession {
     }
 
     fn area_of(&self, window: WindowId) -> Option<&SavedArea> {
-        self.areas.iter().find(|area| area.minimized.contains(&window) || area.layout.root.contains(window))
+        self.areas.iter().find(|area| area.minimizes(window) || area.layout.root.contains(window))
+    }
+}
+
+impl SavedArea {
+    fn minimizes(&self, window: WindowId) -> bool {
+        self.minimized.iter().any(|minimized| minimized.window == window)
+    }
+}
+
+/// Counts one more of `name`.
+fn count(names: &mut Vec<(String, usize)>, name: &str) {
+    match names.iter_mut().find(|(known, _)| known == name) {
+        Some((_, count)) => *count += 1,
+        None => names.push((name.to_owned(), 1)),
     }
 }
 
@@ -233,7 +259,13 @@ impl Tileception {
         }
         let Some(mut saved) = SavedSession::read() else { return };
         let apps = self.launcher.apps();
-        saved.windows.retain(|window| apps.get(&window.entry).is_some());
+        let (windows, gone) =
+            std::mem::take(&mut saved.windows).into_iter().partition(|window| apps.get(&window.entry).is_some());
+        saved.windows = windows;
+        let gone: Vec<SavedWindow> = gone;
+        saved.skipped.extend(gone.into_iter().map(|window| {
+            if window.app.is_empty() { window.entry.trim_end_matches(".desktop").to_owned() } else { window.app }
+        }));
         if saved.windows.is_empty() {
             return;
         }
@@ -305,12 +337,10 @@ impl Tileception {
         if !matches!(self.resume.stage, Stage::Recording) {
             return;
         }
-        if let Some(since) = self.resume.shutdown {
-            if since.elapsed() < SHUTDOWN_LIMIT {
-                return;
-            }
-            self.resume.shutdown = None;
+        if self.session_shuts_down() {
+            return;
         }
+        self.resume.shutdown = None;
         // With every screen gone there is no telling where windows are.
         let Some(session) = self.session_now() else { return };
         if self.resume.written.as_ref() == Some(&session) {
@@ -331,63 +361,101 @@ impl Tileception {
     /// The windows that can be opened again, and where they are.
     fn session_now(&mut self) -> Option<SavedSession> {
         let active = self.active_area()?;
-        let mut session = SavedSession { version: VERSION, areas: Vec::new(), windows: Vec::new() };
+        let mut session = SavedSession {
+            version: VERSION,
+            areas: Vec::new(),
+            windows: Vec::new(),
+            splits: self.splits(),
+            skipped: Vec::new(),
+        };
         for area in self.all_areas() {
             let found = self.with_area(&area, |state| {
                 let mut layout = state.world.snapshot();
                 layout.floats.sort_by_key(|(window, _)| *window);
-                let minimized: Vec<WindowId> = state.world.minimized().collect();
-                (layout, minimized, state.world.focus())
+                (layout, state.world.minimized_homes(), state.world.focus())
             });
             let Some((layout, minimized, focus)) = found else { continue };
-            let windows = self
-                .windows
-                .keys()
-                .copied()
-                .filter(|window| minimized.contains(window) || layout.root.contains(*window))
-                .filter_map(|window| {
-                    let (app, entry) = self.reopens_as(window)?;
-                    Some(SavedWindow { window_id: window, app, entry })
-                });
-            session.windows.extend(windows);
-            session.areas.push(SavedArea {
+            let place = SavedArea {
                 screen: self.screen_key(&area.output),
                 index: area.index,
                 active: area == active,
                 focus,
                 minimized,
                 layout,
-            });
+            };
+            let here = |window: &WindowId| place.minimizes(*window) || place.layout.root.contains(*window);
+            let windows: Vec<WindowId> = self.windows.keys().copied().filter(here).collect();
+            for window in windows {
+                match self.reopens_as(window) {
+                    Some((app, entry)) => session.windows.push(SavedWindow { window_id: window, app, entry }),
+                    None => session.skipped.extend(self.cannot_reopen(window)),
+                }
+            }
+            session.areas.push(place);
         }
         session.windows.sort_by_key(|window| window.window_id);
+        session.skipped.sort();
         Some(session)
     }
 
-    /// A window's app ID and desktop entry. `None` for dialogs, for
-    /// Tileception's own windows and for programs without an entry.
-    fn reopens_as(&self, window: WindowId) -> Option<(String, String)> {
-        if self.is_settings_window(window)
-            || self.is_updates_window(window)
-            || self.is_doctor_window(window)
-            || self.parent_window(window).is_some()
-        {
+    /// A window's app ID and desktop entry, found by that ID or else by the
+    /// window's process. `None` for programs without an entry and for what
+    /// is not an app's window of its own.
+    fn reopens_as(&mut self, window: WindowId) -> Option<(String, String)> {
+        if !self.is_app_window(window) {
+            return None;
+        }
+        let opened = self.windows.get(&window)?;
+        let app = crate::state::app_id(opened);
+        if let Some(found) = self.launcher.apps().by_window(&app) {
+            return Some((app, found.desktop_id.clone()));
+        }
+        // A window keeps its process, so one look is enough.
+        let entry = match self.resume.by_process.get(&window) {
+            Some(known) => known.clone(),
+            None => {
+                let entry = crate::game::entry_by_process(self, opened);
+                self.resume.by_process.retain(|known, _| self.windows.contains_key(known));
+                self.resume.by_process.insert(window, entry.clone());
+                entry
+            }
+        };
+        Some((app, entry?))
+    }
+
+    /// Not a dialog, one of Tileception's own or another machine's.
+    fn is_app_window(&self, window: WindowId) -> bool {
+        !self.is_settings_window(window)
+            && !self.is_updates_window(window)
+            && !self.is_doctor_window(window)
+            && self.parent_window(window).is_none()
+            && !self.handoff.windows.is_remote(window)
+    }
+
+    /// What to call an app whose window has no desktop entry.
+    fn cannot_reopen(&self, window: WindowId) -> Option<String> {
+        if !self.is_app_window(window) {
             return None;
         }
         let app = crate::state::app_id(self.windows.get(&window)?);
-        let entry = self.launcher.apps().by_window(&app)?.desktop_id.clone();
-        Some((app, entry))
+        Some(if app.is_empty() { "An unnamed app".into() } else { app })
+    }
+
+    /// Whether a shutdown was announced and may still be under way.
+    pub(crate) fn session_shuts_down(&self) -> bool {
+        self.resume.shutdown.is_some_and(|since| since.elapsed() < SHUTDOWN_LIMIT)
     }
 
     /// The computer is about to go down: what is open now is what to come
-    /// back to. The power menu says so before any app quits (`fresh`);
-    /// after logind did, some may be gone already.
+    /// back to. It is on disk when this returns. `fresh` says that no app
+    /// has quit yet; otherwise what was recorded last stands.
     pub(crate) fn session_shutting_down(&mut self, fresh: bool) {
-        if self.resume.shutdown.is_some_and(|since| since.elapsed() < SHUTDOWN_LIMIT) {
-            return;
-        }
         if fresh {
+            self.resume.shutdown = None;
             self.record_session();
         }
+        // Finishes what it is writing first.
+        self.resume.writer = None;
         self.resume.shutdown = Some(Instant::now());
         if matches!(self.resume.stage, Stage::Recording) {
             self.resume_timer(SHUTDOWN_LIMIT, |state| {
@@ -432,6 +500,7 @@ impl Tileception {
         let Stage::Asking(saved) = std::mem::take(&mut self.resume.stage) else { return };
         // `restore_layout` would arrange the same windows by its own file.
         self.forget_saved_layout();
+        self.restore_splits(&saved.splits);
         let active = saved.areas.iter().find(|area| area.active).and_then(|area| self.live_area(&saved, area));
         if let Some(area) = active {
             self.activate_area(&area);
@@ -484,6 +553,7 @@ impl Tileception {
                 reopening.returned.len(),
                 reopening.saved.windows.len()
             );
+            self.tell_not_reopened();
             self.resume.stage = Stage::Recording;
             self.record_session();
             return false;
@@ -507,6 +577,27 @@ impl Tileception {
             self.start_app(&entry);
         }
         true
+    }
+
+    /// Names the apps whose windows did not come back.
+    fn tell_not_reopened(&mut self) {
+        let Stage::Reopening(reopening) = &self.resume.stage else { return };
+        let mut names = Vec::new();
+        for window in &reopening.saved.windows {
+            if !reopening.returned.contains(&window.window_id) {
+                let app = self.launcher.apps().get(&window.entry);
+                count(&mut names, app.map_or(window.app.as_str(), |app| app.name.as_str()));
+            }
+        }
+        for name in &reopening.saved.skipped {
+            count(&mut names, name);
+        }
+        if names.is_empty() {
+            return;
+        }
+        names.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let body = format!("Open these yourself: {}.", list(&names));
+        self.notify_locally_with("Some windows were not reopened", &body, Urgency::Normal, vec![("OK", None)]);
     }
 
     pub(crate) fn is_reopening(&self) -> bool {
@@ -538,13 +629,21 @@ impl Tileception {
         let saved = reopening.saved.clone();
         let matched = reopening.matched.clone();
         let Some(place) = saved.area_of(found.window_id) else { return };
-        // On a screen that is not there now, it stays where it opened.
-        let Some(target) = self.live_area(&saved, place) else { return };
-        if area != target
-            && let Err(error) = self.move_window_to_area(window, &target, false)
-        {
-            return tracing::warn!("could not move a reopened window to its screen: {error}");
-        }
+        // On a screen or area that is not there now, it stays where it opened.
+        let target = self.live_area(&saved, place).filter(|target| {
+            if area == *target {
+                return true;
+            }
+            self.move_window_to_area(window, target, false)
+                .inspect_err(|error| tracing::warn!("could not move a reopened window to its screen: {error}"))
+                .is_ok()
+        });
+        let Some(target) = target else {
+            if place.minimizes(found.window_id) {
+                self.minimize_window(window);
+            }
+            return;
+        };
         self.with_area(&target, |state| state.lay_out_resumed(place, &matched, found.window_id));
         self.schedule_render();
     }
@@ -553,8 +652,9 @@ impl Tileception {
     /// `latest` is the saved window that came back just now.
     fn lay_out_resumed(&mut self, place: &SavedArea, matched: &HashMap<WindowId, WindowId>, latest: WindowId) {
         let Some(window) = matched.get(&latest).copied() else { return };
-        if place.minimized.contains(&latest) {
-            return self.minimize_window(window);
+        if place.minimizes(latest) {
+            self.minimize_window(window);
+            return self.restore_homes(place, matched);
         }
         let now = self.now();
         let here: HashMap<WindowId, WindowId> = matched
@@ -567,7 +667,16 @@ impl Tileception {
         }
         let focus = place.focus.and_then(|focus| here.get(&focus)).copied().unwrap_or(window);
         self.world.focus_window(focus, now);
+        self.restore_homes(place, matched);
         self.apply_layout();
+    }
+
+    /// Where the minimized windows go back to, beside the windows that are
+    /// back by now.
+    fn restore_homes(&mut self, place: &SavedArea, matched: &HashMap<WindowId, WindowId>) {
+        for minimized in &place.minimized {
+            self.world.restore_home(minimized, &place.layout.pins, matched);
+        }
     }
 
     /// The area that stands for a saved one: the same part of the same
@@ -619,10 +728,8 @@ impl Tileception {
         let Stage::Asking(saved) = &self.resume.stage else { return Vec::new() };
         let mut names: Vec<(String, usize)> = Vec::new();
         for window in &saved.windows {
-            let Some(app) = self.launcher.apps().get(&window.entry) else { continue };
-            match names.iter_mut().find(|(name, _)| *name == app.name) {
-                Some((_, count)) => *count += 1,
-                None => names.push((app.name.clone(), 1)),
+            if let Some(app) = self.launcher.apps().get(&window.entry) {
+                count(&mut names, &app.name);
             }
         }
         names.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
@@ -690,7 +797,7 @@ fn path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use tileception_core::{Axis, tree::LayoutNode};
+    use tileception_core::{Axis, Side, tree::LayoutNode, world::Home};
 
     use super::*;
 
@@ -715,10 +822,14 @@ mod tests {
             saved: Vec::new(),
             pins: Vec::new(),
         };
+        let minimized = vec![SavedMinimized {
+            window: WindowId(4),
+            home: Home::Beside { windows: vec![WindowId(1)], side: Side::Right, share: 0.25 },
+        }];
         let screen = ScreenKey { connector: "DP-1".into(), monitor: None };
-        let area = SavedArea { screen, index: 0, active: true, focus: None, minimized: vec![WindowId(4)], layout };
+        let area = SavedArea { screen, index: 0, active: true, focus: None, minimized, layout };
         let windows = vec![window(1, "foot"), window(2, "foot"), window(3, "foot"), window(4, "mpv")];
-        SavedSession { version: VERSION, areas: vec![area], windows }
+        SavedSession { version: VERSION, areas: vec![area], windows, splits: Vec::new(), skipped: vec!["thing".into()] }
     }
 
     #[test]
@@ -744,6 +855,15 @@ mod tests {
         assert_eq!(take("gimp", false), None);
         // Another app ID than last time, from the same desktop entry.
         assert!(saved.find(&HashMap::new(), "Mpv", "mpv.desktop", false).is_some());
+    }
+
+    #[test]
+    fn windows_without_an_app_id_are_told_apart_by_their_entry() {
+        let mut saved = session();
+        saved.windows[0].app.clear();
+        assert!(saved.find(&HashMap::new(), "", "other.desktop", false).is_none());
+        let found = saved.find(&HashMap::new(), "", "foot.desktop", false).map(|window| window.window_id);
+        assert_eq!(found, Some(WindowId(1)));
     }
 
     #[test]

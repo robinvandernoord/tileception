@@ -106,6 +106,20 @@ fn finds_apps_by_window() {
 }
 
 #[test]
+fn a_program_is_its_plainest_entry() {
+    let fixture = Fixture::new();
+    let entry = |exec: &str| format!("[Desktop Entry]\nType=Application\nName=Any\nExec={exec}\n");
+    fixture.write("apps/foot-server.desktop", &entry("foot --server"));
+    fixture.write("apps/foot.desktop", &entry("foot"));
+    fixture.write("apps/a.view.desktop", &entry("view --new-window --private"));
+    fixture.write("apps/b.view.desktop", &entry("view %U"));
+    let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
+    let desktop_id = |program: &str| index.by_program(std::path::Path::new(program)).map(|app| app.desktop_id.as_str());
+    assert_eq!(desktop_id("/usr/bin/foot"), Some("foot.desktop"));
+    assert_eq!(desktop_id("view"), Some("b.view.desktop"));
+}
+
+#[test]
 fn looks_through_wrappers_for_the_program() {
     let fixture = Fixture::new();
     // Valve's own Steam entry.

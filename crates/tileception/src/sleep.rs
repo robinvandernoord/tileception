@@ -4,7 +4,8 @@
 //! menu, a closed lid, `systemctl suspend` or a nearly empty battery. logind
 //! goes ahead anyway after its delay (five seconds by default).
 //!
-//! Also hears of the computer shutting down, for [`crate::resume`].
+//! A second inhibitor holds a shutdown back until [`crate::resume`] has
+//! written down the open windows, before any app quits.
 
 use std::os::fd::OwnedFd;
 
@@ -17,6 +18,8 @@ enum Event {
     Inhibitor(OwnedFd),
     Preparing,
     Woke,
+    /// Held until the session is saved; dropping it lets a shutdown go ahead.
+    ShutdownInhibitor(OwnedFd),
     /// The computer is shutting down, or (false) no longer is.
     Shutdown(bool),
 }
@@ -24,6 +27,7 @@ enum Event {
 #[derive(Default)]
 pub struct Sleep {
     inhibitor: Option<OwnedFd>,
+    shutdown_inhibitor: Option<OwnedFd>,
     /// Sleep is waiting for the lock screen.
     preparing: bool,
     /// A frame with the lock is on its way to the screen.
@@ -77,7 +81,12 @@ impl Tileception {
                 self.refresh_battery();
                 self.wake_udev();
             }
-            Event::Shutdown(true) => self.session_shutting_down(false),
+            Event::ShutdownInhibitor(descriptor) => self.sleep.shutdown_inhibitor = Some(descriptor),
+            Event::Shutdown(true) => {
+                // While it is held, every app is still open.
+                let inhibitor = self.sleep.shutdown_inhibitor.take();
+                self.session_shutting_down(inhibitor.is_some());
+            }
             Event::Shutdown(false) => self.session_goes_on(),
         }
     }
@@ -116,6 +125,12 @@ impl Tileception {
     }
 }
 
+/// Asks logind to hold back `what` until the descriptor is closed.
+fn hold_back(manager: &zbus::blocking::Proxy, what: &str, why: &str) -> zbus::Result<OwnedFd> {
+    let descriptor: zbus::zvariant::OwnedFd = manager.call("Inhibit", &(what, "Tileception", why, "delay"))?;
+    Ok(descriptor.into())
+}
+
 fn watch(events: &channel::Sender<Event>) -> zbus::Result<()> {
     let bus = zbus::blocking::Connection::system()?;
     let manager = zbus::blocking::Proxy::new(
@@ -124,19 +139,25 @@ fn watch(events: &channel::Sender<Event>) -> zbus::Result<()> {
         "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager",
     )?;
-    let inhibit = || -> zbus::Result<Event> {
-        let descriptor: zbus::zvariant::OwnedFd =
-            manager.call("Inhibit", &("sleep", "Tileception", "Locking the screen first", "delay"))?;
-        Ok(Event::Inhibitor(descriptor.into()))
-    };
+    let inhibit = || hold_back(&manager, "sleep", "Locking the screen first").map(Event::Inhibitor);
     // Listening first, so no signal falls between the two.
     let signals = manager.receive_signal("PrepareForSleep")?;
     let shutdowns = manager.receive_signal("PrepareForShutdown")?;
     let sender = events.clone();
+    let shutdown_manager = manager.clone();
     std::thread::Builder::new().name("tileception-shutdown".into()).spawn(move || {
+        let inhibit = || match hold_back(&shutdown_manager, "shutdown", "Remembering the open windows") {
+            Ok(descriptor) => {
+                let _ = sender.send(Event::ShutdownInhibitor(descriptor));
+            }
+            Err(error) => tracing::warn!("could not hold a shutdown back to save the session: {error}"),
+        };
+        inhibit();
         for message in shutdowns {
-            if let Ok(starting) = message.body().deserialize() {
-                let _ = sender.send(Event::Shutdown(starting));
+            let Ok(starting) = message.body().deserialize::<bool>() else { continue };
+            let _ = sender.send(Event::Shutdown(starting));
+            if !starting {
+                inhibit();
             }
         }
     })?;

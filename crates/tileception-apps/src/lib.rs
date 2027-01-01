@@ -154,16 +154,16 @@ impl AppIndex {
     /// The application whose entry runs `program`, compared by file name so
     /// `/usr/bin/keepassxc` finds `Exec=keepassxc`, and looking through a
     /// wrapper (see [`App::program`]) so a shell is never mistaken for the
-    /// entry that uses it. Shown entries come first.
+    /// entry that uses it. Shown entries come first, then the one named after
+    /// the program, then the one with the fewest arguments: `foot` is
+    /// `foot.desktop`, not `foot-server.desktop` with its `foot --server`.
     pub fn by_program(&self, program: &Path) -> Option<&App> {
         let name = program.file_name()?;
         let runs = |app: &&App| app.program().is_some_and(|runs| Path::new(&runs).file_name() == Some(name));
-        let mut found = self.apps.values().filter(runs);
-        let first = found.next()?;
-        if !first.hidden {
-            return Some(first);
-        }
-        found.find(|app| !app.hidden).or(Some(first))
+        self.apps.values().filter(runs).min_by_key(|app| {
+            let named = Path::new(&app.desktop_id).file_stem() == Some(name);
+            (app.hidden, !named, app.args.iter().filter(|arg| !arg.starts_with('%')).count())
+        })
     }
 
     /// The application a window belongs to, by its Wayland app ID or X11

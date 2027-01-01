@@ -805,6 +805,33 @@ fn window_pid(state: &Tileception, window: &smithay::desktop::Window) -> Option<
     u32::try_from(credentials.pid).ok()
 }
 
+/// The desktop entry of the program a window belongs to, by its process,
+/// for windows whose app ID names no entry.
+pub(crate) fn entry_by_process(state: &Tileception, window: &smithay::desktop::Window) -> Option<String> {
+    let process = read_process(Path::new("/proc"), window_pid(state, window)?)?;
+    entry_of_process(&process, state.launcher.apps())
+}
+
+/// The entry that runs a process's program: for an interpreter, the script
+/// it runs, never the interpreter itself.
+fn entry_of_process(process: &Process, apps: &AppIndex) -> Option<String> {
+    if let Some(app) = &process.flatpak {
+        return apps.get(&format!("{app}.desktop")).map(|app| app.desktop_id.clone());
+    }
+    let interprets = |program: &Path| {
+        let name = program.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        let name = name.trim_end_matches(|character: char| character.is_ascii_digit() || character == '.');
+        matches!(name, "python" | "perl" | "ruby" | "node" | "gjs" | "gjs-console" | "java" | "sh" | "bash" | "dash")
+    };
+    let first = process.cmdline.first().map(Path::new);
+    let programs: Vec<&Path> = if process.exe.as_deref().or(first).is_some_and(interprets) {
+        process.cmdline.iter().skip(1).find(|arg| !arg.starts_with('-')).map(Path::new).into_iter().collect()
+    } else {
+        process.exe.as_deref().into_iter().chain(first).collect()
+    };
+    programs.into_iter().find_map(|program| apps.by_program(program)).map(|app| app.desktop_id.clone())
+}
+
 /// What `/proc` says about one process.
 #[derive(Debug, Default)]
 struct Process {
@@ -1266,6 +1293,30 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn a_window_process_names_its_desktop_entry() {
+        let fixture = Fixture::new("entry");
+        fixture.entry("viewer", "/opt/viewer/view %f", "");
+        fixture.entry("script", "/opt/tools/script.py", "");
+        fixture.entry("python", "python3", "");
+        let entry = |exe: Option<&str>, args: &[&str]| {
+            let process = Process {
+                exe: exe.map(PathBuf::from),
+                cmdline: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                ..Default::default()
+            };
+            entry_of_process(&process, &fixture.apps())
+        };
+        assert_eq!(entry(Some("/opt/viewer/view"), &["view", "a.png"]).as_deref(), Some("viewer.desktop"));
+        // Started by a name of its own, such as a wrapper's.
+        assert_eq!(entry(Some("/opt/viewer/view-bin"), &["/opt/viewer/view"]).as_deref(), Some("viewer.desktop"));
+        let script = entry(Some("/usr/bin/python3.12"), &["python3", "-u", "/opt/tools/script.py"]);
+        assert_eq!(script.as_deref(), Some("script.desktop"));
+        assert_eq!(entry(Some("/usr/bin/python3"), &["python3", "/home/me/other.py"]), None);
+        // What a program opened does not say which program it is.
+        assert_eq!(entry(Some("/usr/bin/other"), &["other", "/opt/viewer/view"]), None);
     }
 
     #[test]

@@ -325,7 +325,8 @@ Reducing the number of areas combines their windows side by side in the last
 area that remains, each keeping its layout. Setting `split = 1` or removing it
 puts everything back into one layout. Widths dragged by hand (see
 [Using Tileception](usage.md#split-screens)) last until Tileception restarts or
-`split` is changed; they are not written to the config.
+`split` is changed; they are not written to the config. They also return when you
+[resume the last session](#resuming-the-last-session).
 
 While any screen is split, `general.restore_layout` does not save or restore
 layouts.
