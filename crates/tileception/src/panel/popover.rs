@@ -156,6 +156,7 @@ impl Tileception {
             Builtin::Updates => self.updates_available().then(|| self.updates_block()),
             Builtin::Calendar => self.calendar_block(),
             Builtin::Network => self.network_block(),
+            Builtin::Agents => self.computer_agents_block(),
         }
     }
 
@@ -165,12 +166,18 @@ impl Tileception {
             Builtin::Updates => self.updates_tool(name),
             Builtin::Calendar => self.calendar_tool(name, arguments),
             Builtin::Network => self.network_tool(name, arguments),
+            Builtin::Agents => self.computer_agents_tool(name, arguments),
         }
         self.schedule_render();
     }
 
     pub(crate) fn chip_popover_open(&self) -> bool {
         self.panel.popover.zoom.open
+    }
+
+    /// The block the open popover shows.
+    pub(crate) fn open_popover_key(&self) -> Option<&BlockKey> {
+        self.panel.popover.key.as_ref().filter(|_| self.chip_popover_open())
     }
 
     /// Whether this block's popover is the one open.
@@ -299,6 +306,7 @@ impl Tileception {
             Spot::Builtin(Builtin::Updates) => Some(self.updates_chip_rect()),
             Spot::Builtin(Builtin::Calendar) => Some(self.clock_rect()),
             Spot::Builtin(Builtin::Network) => Some(self.network_anchor()),
+            Spot::Builtin(Builtin::Agents) => Some(self.computer_chip_rect()),
         }
     }
 

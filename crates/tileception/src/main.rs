@@ -24,6 +24,7 @@ mod clipboard;
 mod colour_pick;
 mod commands;
 mod computer;
+mod computer_agents;
 mod computer_atspi;
 mod computer_mcp;
 mod computer_seat;
@@ -479,6 +480,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // not with the next frame.
     event_loop.run(None, &mut state, |state| {
         state.game_mode_refresh();
+        state.computer_note_panels();
         let _ = state.display_handle.flush_clients();
         state.flush_dashboard_clients();
     })?;

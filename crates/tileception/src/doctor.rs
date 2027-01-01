@@ -2511,12 +2511,14 @@ impl Tileception {
         if let Some(socket) = &self.ipc_socket {
             env.insert("TILECEPTION_SOCKET".into(), socket.to_string_lossy().into_owned());
         }
+        let mut computer_env = env.clone();
+        computer_env.insert(crate::computer_mcp::NAME.into(), "Wizard".into());
         // Seeing the screen and using windows: the person is asked first.
         let mut servers = vec![tileception_acp::McpServer {
             name: "tileception-computer".into(),
             command: exe.clone(),
             args: vec!["computer-mcp".into()],
-            env: env.clone(),
+            env: computer_env,
         }];
         if let (Some(plugins), Some(token)) = (&self.plugins, &self.doctor.tool_token) {
             env.insert(crate::doctor_mcp::TOKEN.to_string(), token.clone());

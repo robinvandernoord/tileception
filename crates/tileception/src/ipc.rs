@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashMap,
-    io::{ErrorKind, Read, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::Shutdown,
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
@@ -70,6 +70,8 @@ trait Host: Sized + 'static {
     fn run(&mut self, line: &str) -> Result<String, String>;
     /// A deferred command was not answered in time.
     fn gave_up(&mut self, request: u64);
+    /// The sender of a deferred command hung up before its answer.
+    fn hung_up(&mut self, request: u64);
 }
 
 impl Host for Tileception {
@@ -87,6 +89,10 @@ impl Host for Tileception {
 
     fn gave_up(&mut self, request: u64) {
         self.drop_screenshot(request);
+    }
+
+    fn hung_up(&mut self, request: u64) {
+        self.computer_hung_up(request);
     }
 }
 
@@ -121,8 +127,10 @@ struct Connection {
 /// are answered later.
 pub struct Waiting {
     /// Set while handling a command that will be answered later: its
-    /// number, how long it may wait and what it is told after that.
-    deferred: Option<(u64, Duration, &'static str)>,
+    /// number, and how long it may wait and what it is told after that.
+    /// Without those, the reply is sent at once and the connection stays
+    /// open until the sender hangs up.
+    deferred: Option<(u64, Option<(Duration, &'static str)>)>,
     /// Open connections, by connection number.
     connections: HashMap<u64, Connection>,
     /// The connections waiting for a deferred reply, by request number.
@@ -170,7 +178,7 @@ impl Waiting {
     }
 
     /// Whether the sender of a deferred command is still there for its answer.
-    fn awaited(&self, request: u64) -> bool {
+    pub(crate) fn awaited(&self, request: u64) -> bool {
         self.by_request
             .get(&request)
             .and_then(|connection| self.connections.get(connection))
@@ -188,7 +196,14 @@ impl Tileception {
     /// Like [`Tileception::defer_reply`], waiting up to `wait` and then
     /// answering `late`.
     pub(crate) fn defer_reply_for(&mut self, request: u64, wait: Duration, late: &'static str) {
-        self.ipc.deferred = Some((request, wait, late));
+        self.ipc.deferred = Some((request, Some((wait, late))));
+    }
+
+    /// Keeps the connection of the command being handled open after its
+    /// reply, until its sender hangs up: [`Host::hung_up`] then gets this
+    /// number.
+    pub(crate) fn keep_connection(&mut self, request: u64) {
+        self.ipc.deferred = Some((request, None));
     }
 
     /// Whether a deferred command is still waiting for its answer: not
@@ -305,11 +320,15 @@ fn close<State: Host>(state: &mut State, number: u64) {
     clear_deadline(state, number);
     let ipc = state.ipc();
     let Some(connection) = ipc.connections.remove(&number) else { return };
-    if let Phase::Waiting(request) = connection.phase {
-        ipc.by_request.remove(&request);
-    }
+    let waiting = match connection.phase {
+        Phase::Waiting(request) => ipc.by_request.remove(&request).map(|_| request),
+        _ => None,
+    };
     if let Some(source) = connection.source {
         state.event_loop().remove(source);
+    }
+    if let Some(request) = waiting {
+        state.hung_up(request);
     }
 }
 
@@ -410,7 +429,7 @@ fn serve<State: Host>(state: &mut State, number: u64, line: &str) -> std::io::Re
     state.ipc().serving = true;
     let reply = state.run(line.trim());
     state.ipc().serving = false;
-    let Some((request, wait, late)) = state.ipc().deferred.take() else {
+    let Some((request, limit)) = state.ipc().deferred.take() else {
         return send(state, number, reply_text(reply));
     };
     clear_deadline(state, number);
@@ -418,6 +437,11 @@ fn serve<State: Host>(state: &mut State, number: u64, line: &str) -> std::io::Re
     let Some(connection) = ipc.connections.get_mut(&number) else { return Ok(()) };
     connection.phase = Phase::Waiting(request);
     ipc.by_request.insert(request, number);
+    let Some((wait, late)) = limit else {
+        // Nothing was sent before, so the stream has room for this.
+        (&connection.stream).write_all(reply_text(reply).as_bytes())?;
+        return watch(state, number, Interest::EMPTY);
+    };
     watch(state, number, Interest::EMPTY)?;
     state
         .event_loop()
@@ -623,6 +647,35 @@ fn unsendable(args: &[String]) -> Option<String> {
 
 /// Sends one command to the running compositor and returns its reply.
 pub fn request(args: &[String]) -> std::io::Result<String> {
+    exchange(connect()?, &args.join(" "))
+}
+
+/// A connection the compositor keeps open until either side closes it.
+pub struct Kept(BufReader<UnixStream>);
+
+impl Kept {
+    /// Whether the compositor still has the connection open.
+    pub fn is_open(&self) -> bool {
+        !hung_up(self.0.get_ref())
+    }
+}
+
+/// Sends a command whose connection the compositor keeps open, and returns
+/// that connection with the line it was answered with.
+pub fn request_kept(args: &[String]) -> std::io::Result<(Kept, String)> {
+    keep(connect()?, &args.join(" "))
+}
+
+fn keep(mut stream: UnixStream, command: &str) -> std::io::Result<(Kept, String)> {
+    stream.set_read_timeout(Some(CONNECT_WAIT))?;
+    stream.write_all(format!("{command}\n").as_bytes())?;
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    reader.read_line(&mut reply)?;
+    Ok((Kept(reader), reply))
+}
+
+fn connect() -> std::io::Result<UnixStream> {
     let path = match std::env::var_os("TILECEPTION_SOCKET") {
         Some(socket) => PathBuf::from(socket),
         None => match std::env::var("WAYLAND_DISPLAY") {
@@ -632,7 +685,7 @@ pub fn request(args: &[String]) -> std::io::Result<String> {
             Err(_) => only_socket()?,
         },
     };
-    exchange(UnixStream::connect(&path)?, &args.join(" "))
+    UnixStream::connect(&path)
 }
 
 /// Sends `command` and reads the whole reply; an error when the connection
@@ -710,6 +763,7 @@ mod tests {
         handle: LoopHandle<'static, Fake>,
         ran: Vec<String>,
         gave_up: Vec<u64>,
+        hung_up: Vec<u64>,
     }
 
     const BIG: usize = 8 * 1024 * 1024;
@@ -727,8 +781,9 @@ mod tests {
         fn run(&mut self, line: &str) -> Result<String, String> {
             self.ran.push(line.chars().take(40).collect());
             match line {
-                "later" => self.ipc.deferred = Some((LATER, Duration::from_secs(60), "too late")),
-                "soon" => self.ipc.deferred = Some((LATER, Duration::from_millis(50), "too late")),
+                "later" => self.ipc.deferred = Some((LATER, Some((Duration::from_secs(60), "too late")))),
+                "soon" => self.ipc.deferred = Some((LATER, Some((Duration::from_millis(50), "too late")))),
+                "stay" => self.ipc.deferred = Some((LATER, None)),
                 "big" => return Ok("x".repeat(BIG)),
                 "nothing" => return Ok(String::new()),
                 "bad" => return Err("no such command".into()),
@@ -739,6 +794,10 @@ mod tests {
 
         fn gave_up(&mut self, request: u64) {
             self.gave_up.push(request);
+        }
+
+        fn hung_up(&mut self, request: u64) {
+            self.hung_up.push(request);
         }
     }
 
@@ -761,7 +820,8 @@ mod tests {
             let event_loop = EventLoop::try_new().unwrap();
             let handle = event_loop.handle();
             accept_from(&handle, UnixListener::bind(&path).unwrap()).unwrap();
-            Self { event_loop, fake: Fake { ipc: Waiting::default(), handle, ran: vec![], gave_up: vec![] }, path }
+            let fake = Fake { ipc: Waiting::default(), handle, ran: vec![], gave_up: vec![], hung_up: vec![] };
+            Self { event_loop, fake, path }
         }
 
         fn connect(&self) -> UnixStream {
@@ -792,6 +852,16 @@ mod tests {
             client.write_all(format!("{command}\n").as_bytes()).unwrap();
             self.settle();
             read_all(&mut client)
+        }
+    }
+
+    /// Waits for a closed connection to be seen as closed. Another test that
+    /// starts a program at that moment holds a copy of it until the program runs.
+    fn wait_for(done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(1), "took too long");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -828,6 +898,7 @@ mod tests {
         // Nothing at all is not a command.
         drop(server.connect());
         server.settle();
+        server.run_until(|fake| fake.ipc.connections.is_empty());
         assert_eq!(server.fake.ran, ["echo end"]);
         assert!(server.fake.ipc.connections.is_empty());
     }
@@ -1016,6 +1087,7 @@ mod tests {
         client.write_all(b"soon\n").unwrap();
         server.run_until(|fake| !fake.gave_up.is_empty());
         assert_eq!(server.fake.gave_up, [LATER]);
+        assert!(server.fake.hung_up.is_empty());
         assert_eq!(read_all(&mut client), "error: too late\n");
     }
 
@@ -1026,13 +1098,41 @@ mod tests {
         client.write_all(b"later\n").unwrap();
         server.run_until(|fake| fake.ipc.awaited(LATER));
         drop(client);
-        // Known at once, and cleaned up by the loop.
-        assert!(!server.fake.ipc.awaited(LATER));
+        // Known without the loop, which cleans up after it.
+        wait_for(|| !server.fake.ipc.awaited(LATER));
         server.settle();
         assert!(server.fake.ipc.connections.is_empty());
         assert!(server.fake.ipc.by_request.is_empty());
+        assert_eq!(server.fake.hung_up, [LATER]);
         answer_later(&mut server.fake, LATER, Ok("done\n".into()));
         assert_eq!(server.ask("echo on"), "ran echo on\n");
+    }
+
+    #[test]
+    fn a_kept_connection_is_answered_at_once_and_stays_until_it_hangs_up() {
+        let mut server = Server::start("kept");
+        server.fake.ipc.connect_wait = Duration::from_millis(50);
+        let stream = server.connect();
+        let client = std::thread::spawn(move || keep(stream, "stay"));
+        server.run_until(|_| client.is_finished());
+        let (kept, reply) = client.join().unwrap().unwrap();
+        assert_eq!(reply, "ran stay\n");
+        // No deadline applies to it.
+        std::thread::sleep(Duration::from_millis(100));
+        server.settle();
+        assert!(server.fake.ipc.awaited(LATER) && kept.is_open());
+        assert!(server.fake.hung_up.is_empty() && server.fake.gave_up.is_empty());
+        drop(kept);
+        server.run_until(|fake| !fake.hung_up.is_empty());
+        assert_eq!(server.fake.hung_up, [LATER]);
+        assert!(server.fake.ipc.connections.is_empty());
+        // A command that is not kept is answered and closed, as before.
+        let stream = server.connect();
+        let client = std::thread::spawn(move || keep(stream, "bad"));
+        server.run_until(|_| client.is_finished());
+        let (kept, reply) = client.join().unwrap().unwrap();
+        assert_eq!(reply, "error: no such command\n");
+        wait_for(|| !kept.is_open());
     }
 
     #[test]
@@ -1055,7 +1155,7 @@ mod tests {
         assert_eq!(server.fake.ipc.connections.len(), CONNECTIONS_MAX);
         // One that leaves makes room.
         open.pop();
-        server.settle();
+        server.run_until(|fake| fake.ipc.connections.len() < CONNECTIONS_MAX);
         assert_eq!(server.ask("echo room"), "ran echo room\n");
     }
 }

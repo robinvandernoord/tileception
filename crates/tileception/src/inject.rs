@@ -373,17 +373,11 @@ impl Tileception {
     /// Holds `held` and presses `key`, then lets go of both after `millis`
     /// milliseconds without holding up the compositor meanwhile.
     fn hold(&mut self, held: Vec<Keycode>, key: Keycode, millis: u32, time: u32) {
-        for modifier in &held {
-            self.handle_key(*modifier, KeyState::Pressed, time);
-        }
-        self.handle_key(key, KeyState::Pressed, time + 1);
+        self.key_down(&held, key, time);
         let timer = Timer::from_duration(Duration::from_millis(u64::from(millis)));
         let inserted = self.loop_handle.insert_source(timer, move |_, _, state| {
             let time = (state.now() * 1000.0) as u32;
-            state.handle_key(key, KeyState::Released, time);
-            for modifier in held.iter().rev() {
-                state.handle_key(*modifier, KeyState::Released, time + 1);
-            }
+            state.key_up(&held, key, time);
             TimeoutAction::Drop
         });
         if let Err(error) = inserted {
@@ -393,13 +387,23 @@ impl Tileception {
 
     /// Holds `held`, presses and lets go of `key`, then lets go of `held`.
     fn tap(&mut self, held: &[Keycode], key: Keycode, time: u32) {
+        self.key_down(held, key, time);
+        self.key_up(held, key, time + 2);
+    }
+
+    /// Presses `held`, then `key`.
+    pub(crate) fn key_down(&mut self, held: &[Keycode], key: Keycode, time: u32) {
         for modifier in held {
             self.handle_key(*modifier, KeyState::Pressed, time);
         }
         self.handle_key(key, KeyState::Pressed, time + 1);
-        self.handle_key(key, KeyState::Released, time + 2);
+    }
+
+    /// Lets go of `key`, then `held`.
+    pub(crate) fn key_up(&mut self, held: &[Keycode], key: Keycode, time: u32) {
+        self.handle_key(key, KeyState::Released, time);
         for modifier in held.iter().rev() {
-            self.handle_key(*modifier, KeyState::Released, time + 3);
+            self.handle_key(*modifier, KeyState::Released, time + 1);
         }
     }
 }

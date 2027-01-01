@@ -624,6 +624,14 @@ impl Tileception {
 
     /// A button of one of Tileception's own notifications was pressed.
     fn local_action(&mut self, notification_id: u32, key: &str) {
+        let pressed = self
+            .notifications
+            .local_actions
+            .get(&notification_id)
+            .and_then(|commands| key.parse::<usize>().ok().and_then(|index| commands.get(index)));
+        if self.computer_must_not_answer(pressed.and_then(Option::as_ref)) {
+            return;
+        }
         let command = self
             .notifications
             .local_actions
