@@ -254,10 +254,10 @@ impl PluginFrame {
     }
 }
 
-/// One card on the page and the items in it.
+/// Settings card and its items.
 struct Card<'a> {
     title: &'a str,
-    /// The group, when it starts folded: its title then folds the card.
+    /// Group that starts folded. Its title toggles the card.
     folds: Option<&'a Group>,
     items: Vec<&'a Item>,
 }
@@ -884,7 +884,7 @@ impl Tileception {
             Ok(answer) => {
                 let (errors, status) = read_answer(&answer);
                 accepted = errors.is_empty();
-                // Without a status of its own, the answer leaves the footer's.
+                // A response without a status keeps the footer's current status.
                 draft.status = None;
                 if applied.is_none() && accepted && answer["applied"] == true {
                     draft.drop_edits();

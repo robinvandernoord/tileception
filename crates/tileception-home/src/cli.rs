@@ -1,5 +1,5 @@
-//! The command line: serving the plugin, importing the devices, listing them
-//! and simulating some to test with.
+//! Commands to serve the plugin, import and list devices, and simulate
+//! devices for testing.
 
 use std::{
     path::{Path, PathBuf},
@@ -16,19 +16,20 @@ use crate::{
 pub const CLI_USAGE: &str = "\
 Usage: tileception-home <command>
 
-  serve       run the plugin on stdin and stdout; Tileception starts this
-              itself (--devices PATH)
-  import      fetch your Tuya devices (names, rooms, local keys) from the
-              Tuya IoT Platform once; afterwards they are controlled on the
-              LAN only. Asks for the project's Access ID, data centre and
-              Access Secret. Options: --client-id ID, --region eu|we|us|ue|in|cn|sg,
+  serve       run the plugin on stdin and stdout (--devices PATH).
+              Tileception starts this command automatically.
+  import      fetch your Tuya device names, rooms and local keys once from
+              the Tuya IoT Platform. The plugin controls devices only over the
+              LAN after import. Prompts for the project's Access ID, data
+              centre and Access Secret.
+              Options: --client-id ID, --region eu|we|us|ue|in|cn|sg,
               --secret-file PATH, --cloud-sensors / --no-cloud-sensors,
               --startup-refresh / --no-startup-refresh,
               --file PATH
   status      connect to the imported devices for a few seconds and list them
               (--file PATH)
   simulate    start simulated devices on localhost and write a device file
-              for them (--file PATH); runs until interrupted
+              for them (--file PATH). Press Ctrl+C to stop.
 ";
 
 /// Runs the command in `args`.
@@ -36,7 +37,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let flag = |name: &str| args.iter().position(|arg| arg == name).and_then(|index| args.get(index + 1)).cloned();
     let has = |name: &str| args.iter().any(|arg| arg == name);
     let file = || {
-        flag("--file").map(PathBuf::from).or_else(store::default_path).ok_or_else(|| "no config directory".to_string())
+        flag("--file")
+            .map(PathBuf::from)
+            .or_else(store::default_path)
+            .ok_or_else(|| "could not find the config directory".to_string())
     };
     match args.first().map(String::as_str) {
         Some("serve") => server::serve(&mut HomePlugin::new(flag("--devices").as_deref())),
@@ -79,10 +83,10 @@ fn ask(question: &str) -> Result<String, String> {
     Ok(line.trim().to_string())
 }
 
-/// Reads a line showing `*` for each character typed: the terminal stops
-/// echoing and hands over every key at once; Backspace, Ctrl+U and Ctrl+C
-/// work, and the terminal is always put back.
-/// Without a terminal (input from a pipe) it reads a plain line.
+/// Reads a line, echoing `*` for each character. Disables terminal echo and
+/// reads keys as they arrive. Handles Backspace, Ctrl+U and Ctrl+C and always
+/// restores terminal settings.
+/// Reads a plain line from piped input.
 fn ask_hidden(question: &str) -> Result<zeroize::Zeroizing<String>, String> {
     use std::io::{Read, Write};
     let stty = |arguments: &[&str]| {
@@ -112,7 +116,7 @@ fn ask_hidden(question: &str) -> Result<zeroize::Zeroizing<String>, String> {
             }
             match byte[0] {
                 b'\n' | b'\r' => break,
-                // Ctrl+C or Ctrl+D: the terminal is put back before leaving.
+                // Restore the terminal before returning on Ctrl+C or Ctrl+D.
                 0x03 | 0x04 => return Err("cancelled".to_string()),
                 // Backspace or Delete.
                 0x08 | 0x7f => {
@@ -168,7 +172,7 @@ fn import(
         Some(region) => region,
         None => {
             println!("Data centres: {}", crate::cloud::REGIONS);
-            ask("Data centre (shown on the project's overview): ")?
+            ask("Data centre (see the project's Overview): ")?
         }
     };
     if crate::cloud::host(&region).is_none() {
@@ -206,7 +210,7 @@ fn import(
         None => {
             if !poll_sensors {
                 println!(
-                    "\nRefreshing devices, homes and rooms at startup needs the Access Secret stored in {} (readable by you only).",
+                    "\nTo refresh devices, homes and rooms at startup, save the Access Secret in {} (readable only by you).",
                     file.display()
                 );
             }
@@ -231,7 +235,7 @@ fn import(
         };
         println!("  {}  [{}]  {found}", device.name, if place.is_empty() { "-".into() } else { place });
     }
-    println!("\nThe notification panel (Super+N) shows them.");
+    println!("\nPress Super+N to see your devices in the notification panel.");
     Ok(())
 }
 

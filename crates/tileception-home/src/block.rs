@@ -1,6 +1,5 @@
-//! What the plugin tells Tileception to show: the parts of its block format
-//! (`docs/plugins.md`) this plugin uses. They only describe; Tileception lays
-//! them out and draws them.
+//! Block types for this plugin. See `docs/plugins.md` for the format.
+//! Tileception uses these types to lay out and draw blocks.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -12,13 +11,13 @@ pub const LOCK: &str = "tileception://lock";
 pub const SETTINGS: &str = "tileception://settings";
 pub const DOCTOR: &str = "tileception://doctor";
 
-/// What a click does.
+/// Action to run on click.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ActionKind {
     /// Calls one of this plugin's tools.
     Tool { name: String, arguments: Value },
-    /// Opens a page of Settings by its title.
+    /// Opens a Settings page by title.
     Settings { page: String },
     /// Opens a web page.
     Open { target: String },
@@ -30,15 +29,15 @@ pub struct Block {
     pub icon: Option<String>,
     /// Beside the title while folded.
     pub summary: String,
-    /// Beside the title while unfolded; the folded summary when missing.
+    /// Summary beside the expanded title. Defaults to the folded summary.
     pub summary_open: Option<String>,
-    /// How many things are on. The block starts folded while this is 0 and
-    /// unfolds when it changes; folding by hand holds until it does.
+    /// Number of active items. The block starts folded at 0 and unfolds when
+    /// the count changes. Manual folding lasts until the count changes.
     pub active: u32,
     /// Instead of items: setup needed, or why there is nothing to show.
     pub notice: Option<Notice>,
-    /// Ways to list the items, such as by room and all at once; a switch
-    /// in the header chooses between several.
+    /// Item views, such as by room or all at once. The header has a switch
+    /// when there are multiple views.
     pub views: Vec<View>,
     pub footer: Option<Footer>,
 }
@@ -46,7 +45,7 @@ pub struct Block {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Notice {
     pub text: String,
-    /// What clicking the block does.
+    /// Action to run when the block is clicked.
     pub action: Option<ActionKind>,
 }
 
@@ -92,11 +91,11 @@ pub struct Buttons {
     pub buttons: Vec<FooterAction>,
 }
 
-/// A line of text to type in, such as a password, edited as every field of
-/// Tileception is. Tileception keeps the text and sends it by its `id`.
+/// A text field, such as a password field, with Tileception's standard
+/// editing controls. Tileception keeps the text and submits it by `id`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Field {
-    /// `id`: the text is kept by it across updates.
+    /// `id`: identifies the field when retaining text across updates.
     #[serde(rename = "id")]
     pub key: String,
     /// Above the field.
@@ -107,7 +106,7 @@ pub struct Field {
     pub placeholder: String,
     /// Initial text, such as the current setting. Secret fields always start empty.
     pub value: String,
-    /// Shown as dots, with Show and Hide beside it.
+    /// Masks the text with dots and adds Show and Hide controls.
     pub secret: bool,
     /// Whether the plugin has a saved secret. An empty field shows Saved in place of the
     /// placeholder. Submitting an empty field keeps the saved value.
@@ -124,19 +123,19 @@ pub struct FieldOption {
     pub value: Option<String>,
 }
 
-/// A heading over its items, such as a room; clicking it folds them.
+/// A group of items, such as a room. Clicking its heading folds the group.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Group {
     pub title: String,
-    /// At the heading's right, such as the room's temperature.
+    /// Text to the right of the heading, such as the room temperature.
     pub detail: Option<String>,
-    /// Starts folded, until it is unfolded by hand.
+    /// Starts folded and stays folded until the user opens it.
     pub folded: bool,
     pub items: Vec<Item>,
 }
 
-/// One thing: an icon, a name over a detail line, an optional switch, and
-/// level bars that show while the row is selected.
+/// An item row with an icon, a name above its details, and an optional
+/// switch. Level bars appear while the row is selected.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Row {
     /// `id`: unique within the block; keeps the selection across updates.
@@ -148,9 +147,9 @@ pub struct Row {
     pub tint: Tint,
     /// The title is drawn dimmer, as for something switched off.
     pub dim: bool,
-    /// The detail is a problem, drawn in the danger colour.
+    /// Draws the detail in the danger colour to indicate a problem.
     pub alert: bool,
-    /// Whether it can be used now; a row that cannot is drawn faded.
+    /// Unavailable rows appear faded.
     pub enabled: bool,
     pub switch: Option<Switch>,
     pub levels: Vec<Level>,
@@ -167,7 +166,7 @@ pub struct Switch {
     /// `on`.
     #[serde(rename = "on")]
     pub checked: bool,
-    /// A change was sent and not yet confirmed.
+    /// A change is awaiting confirmation.
     pub pending: bool,
     pub action: Option<ActionKind>,
 }
@@ -250,12 +249,12 @@ pub struct Trend {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Line {
-    /// Thin and dashed, such as a target, instead of a solid reading.
+    /// Draws a thin, dashed line for values such as a target.
     pub dashed: bool,
-    /// A second kind of reading, such as humidity beside temperature: drawn
-    /// in a second colour, on its own scale.
+    /// A second reading, such as humidity alongside temperature. Uses a
+    /// second colour and its own scale.
     pub secondary: bool,
-    /// Points as (seconds ago, value); each value holds until the next.
+    /// Points as (seconds ago, value). Each value holds until the next point.
     pub points: Vec<(f64, f64)>,
 }
 
@@ -274,7 +273,7 @@ pub struct FooterAction {
     /// The block's main action, filled with the accent; Enter runs it in a
     /// popover before anything else is chosen.
     pub primary: bool,
-    /// Something to think twice about, drawn in the warning colour.
+    /// Draws the action in the warning colour.
     pub warning: bool,
     pub action: Option<ActionKind>,
 }
@@ -320,8 +319,8 @@ pub enum Tint {
     Danger,
     #[default]
     Muted,
-    /// Muted and see-through, for something that does not answer.
+    /// Muted and translucent for an unresponsive device.
     Faded,
-    /// Something to look at soon, such as security updates.
+    /// Items that need attention soon, such as security updates.
     Warning,
 }

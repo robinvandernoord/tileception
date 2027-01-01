@@ -1,5 +1,5 @@
-//! A minimal MCP server over stdio, as Tileception's plugin protocol needs:
-//! newline-delimited JSON-RPC, tools and subscribable resources.
+//! MCP server for Tileception plugins. Supports newline-delimited JSON-RPC
+//! over stdio, tools and resource subscriptions.
 
 use std::{
     collections::HashSet,
@@ -10,11 +10,11 @@ use std::{
 
 use serde_json::{Value, json};
 
-/// What a plugin implements; [`serve`] does the MCP around it.
+/// Plugin interface for the MCP server in [`serve`].
 pub trait Plugin {
     /// The `tools/list` entries.
     fn tools(&self) -> Value;
-    /// Runs a tool: its structured result, or an error to show.
+    /// Runs a tool and returns a structured result or a displayable error.
     fn call(&mut self, name: &str, arguments: &Value) -> Result<Value, String>;
     /// The resources it offers, as (uri, name).
     fn resources(&self) -> Vec<(&'static str, &'static str)> {
@@ -24,12 +24,12 @@ pub trait Plugin {
     fn read(&mut self, uri: &str) -> Result<Value, String> {
         Err(format!("no resource {uri}"))
     }
-    /// Called once before serving, with the means to say a resource changed.
+    /// Receives a resource notifier before the server starts, once per run.
     fn start(&mut self, _notifier: Notifier) {}
 }
 
-/// Tells Tileception that resources changed, when it subscribed to them.
-/// Changes close together are sent once.
+/// Notifies Tileception when a subscribed resource changes.
+/// Batches changes that occur close together.
 #[derive(Clone)]
 pub struct Notifier {
     sender: mpsc::Sender<String>,
@@ -45,7 +45,7 @@ impl Notifier {
     }
 }
 
-/// What the request loop and the notifier share.
+/// State shared by the request loop and the notifier.
 struct Shared {
     output: Mutex<Box<dyn Write + Send>>,
     subscribed: Mutex<HashSet<String>>,
@@ -58,7 +58,7 @@ impl Shared {
     }
 }
 
-/// How long the notifier gathers changes before saying so.
+/// How long the notifier batches changes before sending them.
 const SETTLE: Duration = Duration::from_millis(40);
 
 /// A minimal MCP server over stdio: newline-delimited JSON-RPC, tools and
@@ -98,7 +98,7 @@ pub fn serve(plugin: &mut dyn Plugin) -> Result<(), String> {
     Ok(())
 }
 
-/// The answer to one message; none for notifications.
+/// Returns a reply to one message or no reply for a notification.
 fn respond(plugin: &mut dyn Plugin, line: &str, subscribed: &Mutex<HashSet<String>>) -> Option<Value> {
     let request: Value = match serde_json::from_str(line) {
         Ok(request) => request,

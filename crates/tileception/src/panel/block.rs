@@ -238,7 +238,7 @@ pub struct Group {
     pub visible: Option<usize>,
 }
 
-/// A group folded or unfolded by hand, and what the plugin said then.
+/// Manual fold state and the plugin state at the time of the change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fold {
     pub folded: bool,
@@ -246,7 +246,7 @@ pub struct Fold {
 }
 
 impl Group {
-    /// Whether the group's items are hidden, given what was done by hand.
+    /// Checks whether the group is folded, including any manual override.
     pub fn is_folded(&self, by_hand: Option<Fold>) -> bool {
         by_hand.filter(|fold| fold.started == self.folded).map_or(self.folded, |fold| fold.folded)
     }

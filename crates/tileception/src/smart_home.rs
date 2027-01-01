@@ -1,12 +1,10 @@
-//! Moving users of the smart home that used to be built in to the
-//! `tileception-home` plugin: installing its package, and rewriting the old
-//! `[home]` section and key bindings.
+//! Migrates the built-in smart home to the `tileception-home` plugin.
+//! Installs the package and rewrites the old `[home]` section and key bindings.
 //!
-//! Someone with `[home] enabled = true` gets the package through the update
-//! manager, which asks for a password; nothing in the config changes before
-//! the plugin is there. When that fails or is called off, the next start
-//! offers it again. Every step can be repeated: once the config is
-//! rewritten, nothing here runs any more.
+//! With `[home] enabled = true`, the update manager prompts for a password
+//! to install the package. Tileception migrates the config after installation.
+//! If installation fails or is canceled, Tileception prompts again at the
+//! next start. Each step can be retried until the config is migrated.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,7 +16,7 @@ use toml_edit::{DocumentMut, Item, Value};
 
 use crate::{Tileception, plugins::PluginConfig, updates::Task};
 
-/// The plugin's id, which the built-in smart home had too.
+/// Plugin ID, inherited from the built-in smart home.
 const PLUGIN: &str = "home";
 /// The plugin's program and Debian package.
 const PROGRAM: &str = "tileception-home";
@@ -29,12 +27,12 @@ pub const VARIABLE: &str = "TILECEPTION_MOVE_SMART_HOME";
 const DELAY: Duration = Duration::from_secs(5);
 const SUMMARY: &str = "Smart home";
 
-/// The old `[home]` section, still read so that it can be moved.
+/// Legacy `[home]` settings read during migration.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HomeConfig {
     pub enabled: Option<bool>,
-    /// The device file, when it is not the usual one.
+    /// Path to a custom device file.
     pub devices: Option<String>,
 }
 
@@ -44,11 +42,11 @@ enum Found {
     Missing,
     /// The `tileception-home` program.
     Ours,
-    /// A plugin of the user's own with that id, which is left alone.
+    /// User-provided plugin with the same ID. Migration leaves it alone.
     Other,
 }
 
-/// Whether a program is the smart home plugin's own.
+/// Checks whether the command runs the smart home plugin.
 fn is_ours(command: &str) -> bool {
     Path::new(command).file_name().is_some_and(|name| name == PROGRAM)
 }
@@ -88,7 +86,7 @@ fn packaged() -> bool {
         && Path::new("/var/lib/dpkg/info/tileception.list").exists()
 }
 
-/// How to install the plugin by hand.
+/// Returns the command to install the plugin manually.
 fn install_hint() -> String {
     if packaged() { format!("sudo apt install {PROGRAM}") } else { "SMART_HOME=yes ./install-session.sh".into() }
 }
@@ -111,7 +109,7 @@ pub fn binding(line: &str) -> Option<String> {
     })
 }
 
-/// What to say to `tileception msg home ...`, which is gone.
+/// Returns the replacement command for `tileception msg home ...`.
 pub fn moved_command(text: &str) -> String {
     let line = binding(&format!("home {text}")).unwrap_or_default();
     let instead = match line.strip_prefix("spawn ") {
@@ -129,7 +127,7 @@ pub fn moved_command(text: &str) -> String {
     )
 }
 
-/// What to say to `tileception home ...`, which is gone.
+/// Returns the replacement command for `tileception home ...`.
 pub fn moved_program(args: &[String]) -> String {
     let command = args.first().filter(|command| matches!(command.as_str(), "import" | "status" | "simulate"));
     let instead = command.map_or(PROGRAM.to_string(), |command| format!("{PROGRAM} {command}"));
@@ -153,7 +151,7 @@ const TEMPLATE: [&str; 9] = [
     "# devices = \"~/.config/tileception/home-devices.json\"",
 ];
 
-/// The device file the plugin uses when it is not told of another.
+/// Default device file for the plugin.
 fn usual_devices() -> PathBuf {
     crate::config::path().with_file_name("home-devices.json")
 }
@@ -179,7 +177,7 @@ fn moved(text: &str, usual: &Path) -> Result<Option<String>, String> {
         }
     }
 
-    // The arguments of a user who overrode the built-in plugin's own.
+    // Preserve arguments set explicitly for the plugin.
     let own = doc
         .get("plugins")
         .and_then(|plugins| plugins.get(PLUGIN))
@@ -263,13 +261,13 @@ fn move_config(path: &Path, usual: &Path) -> Result<bool, String> {
     let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
     let Some(result) = moved(&text, usual)? else { return Ok(false) };
     if metadata.is_symlink() {
-        return Err("it is a link".into());
+        return Err("the config file is a symbolic link".into());
     }
     std::fs::OpenOptions::new().append(true).open(path).map_err(|error| error.to_string())?;
     // Mistakes that were there already are the user's to fix.
     let problems = |text: &str| crate::config::Config::parse_lenient(text).map(|(_, problems)| problems.len());
     if problems(&result)? > problems(&text)? {
-        return Err("the result would be invalid".into());
+        return Err("the migrated config would be invalid".into());
     }
     crate::config_edit::replace(path, &result)?;
     Ok(true)
@@ -310,8 +308,8 @@ impl Tileception {
             && file.plugins.get(PLUGIN).and_then(|plugin| plugin.enabled) != Some(false)
     }
 
-    /// Moves the config, or asks to install the plugin first. `false` when
-    /// it has to wait.
+    /// Migrates the config or prompts to install the plugin first. Returns
+    /// `false` if migration needs to wait.
     fn smart_home_move(&mut self) -> bool {
         if !self.smart_home_waiting() {
             return true;
@@ -328,15 +326,15 @@ impl Tileception {
     }
 
     fn smart_home_install(&mut self) {
-        let by_hand = format!("To keep using it, run {} and log in again.", install_hint());
+        let by_hand = format!("To keep using Smart home, run {} and log in again.", install_hint());
         if !packaged() || !self.updates_available() {
             let body = format!("Smart home is now a separate plugin. {by_hand}");
             return self.notify_locally(SUMMARY, &body, Urgency::Normal);
         }
         self.notify_locally(
             SUMMARY,
-            "It is now a separate package. Enter your password to install it and keep your devices and shortcuts, or \
-             cancel to decide at the next login.",
+            "Enter your password to install the Smart home package and keep your devices and shortcuts. \
+             Cancel to decide at the next login.",
             Urgency::Normal,
         );
         if let Err(error) = self.updates_start(Task::Add(vec![PROGRAM.into()])) {
@@ -373,7 +371,7 @@ impl Tileception {
                 }
                 self.notify_locally(
                     SUMMARY,
-                    "Smart home now runs as a plugin. Your settings and shortcuts were moved.",
+                    "Your smart home settings and shortcuts moved to the new plugin.",
                     Urgency::Low,
                 );
             }
@@ -381,8 +379,8 @@ impl Tileception {
             Err(error) => {
                 tracing::warn!("could not move [home] in {}: {error}", path.display());
                 let home = self.config.file.home.clone().unwrap_or_default();
-                // What to do first: a banner cuts off long text.
-                let body = format!("{} Tileception could not do this itself: {error}.", by_hand(&home, &usual));
+                // Put the first step before the banner truncates the text.
+                let body = format!("{} Automatic migration failed: {error}.", by_hand(&home, &usual));
                 self.notify_locally(SUMMARY, &body, Urgency::Normal);
             }
         }
@@ -456,7 +454,7 @@ enabled = false
         let plugin = &config.file.plugins["home"];
         assert_eq!(plugin.args.as_deref().unwrap(), ["serve", "--devices", "~/nas/home.json"]);
         assert!(!plugin.on_lock_screen() && plugin.command.is_none());
-        // Moved once, it stays as it is.
+        // Running the migration again leaves the config unchanged.
         assert_eq!(move_text(&result), None);
     }
 
@@ -479,7 +477,7 @@ enabled = true
 alerts = true
 ";
         assert_eq!(move_text(template).unwrap(), "[theme]\nradius = 12\n\n[battery]\nalerts = true\n");
-        // The usual device file needs no argument.
+        // The default device file needs no argument.
         let usual = format!("[home]\nenabled = true\ndevices = \"{USUAL}\"\n");
         assert_eq!(move_text(&usual).unwrap(), "");
     }
@@ -584,7 +582,7 @@ alerts = true
             assert_eq!(keep_off(plugin_id, &mut other), None);
             assert_eq!(other, before);
         }
-        // Only a switch that is written down counts.
+        // Only an explicit setting counts.
         let enabled = |text: &str| Config::parse(text).unwrap().file.home.and_then(|home| home.enabled);
         assert_eq!(enabled("[home]\nenabled = false\n"), Some(false));
         assert_eq!(enabled("home = { enabled = false }\n"), Some(false));

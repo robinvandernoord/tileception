@@ -965,36 +965,36 @@ keep working without internet.
 
 ### Installing the plugin
 
-With the Tileception package installed, install the plugin's package and load
-it:
+After installing Tileception, install and load the smart home plugin.
 
 ```sh
 sudo apt install tileception-home
 tileception msg plugins reload
 ```
 
-If your `config.toml` has `[home] enabled = false`, from when the smart home was
-built in, the plugin stays off until you switch it on. Earlier versions wrote
-that line into every new config:
+Earlier versions added `[home] enabled = false` to every new `config.toml` when
+smart home was built in. If your config still has that setting, enable the
+plugin with this command.
 
 ```sh
 tileception config set plugins.home.enabled true
 ```
 
-From a source checkout, run `make install SMART_HOME=yes`, which also switches
-it on unless `[plugins.home]` says otherwise. If `config.toml` is read-only or
-a link, it is left alone and the installer says what to set. Later installs keep
-the plugin up to date; `SMART_HOME=no` skips it.
+From a source checkout, run `make install SMART_HOME=yes` to install and enable
+the plugin. An explicit setting in `[plugins.home]` overrides this. If
+`config.toml` is read-only or a symbolic link, the installer gives you the
+setting to change manually. Later installs update the plugin. Use
+`SMART_HOME=no` to skip it.
 
-The smart home was built into earlier versions. If it was switched on with
-`[home] enabled = true`, Tileception installs the package after an update and
-asks for your password. Then it moves your settings and key bindings to the
-plugin; your devices and their keys stay where they are. If you cancel the
-password prompt or the package cannot be downloaded, nothing changes and
-Tileception asks again at the next login. For source installs, and when
-`[updates] enabled = false`, a notification says how to install the plugin
-yourself. If `config.toml` is read-only or a link, a notification says what to
-change in it:
+Earlier versions had built-in smart home support. If your config has
+`[home] enabled = true`, Tileception prompts for your password after the update
+to install the plugin. After installation, Tileception moves your settings
+and key bindings to the plugin and keeps your devices and local keys in their
+existing file. If you cancel the prompt or the download fails, Tileception
+keeps your config and prompts again at the next login. For source installs
+or when `[updates] enabled = false`, a notification gives manual installation
+instructions. If `config.toml` is read-only or a symbolic link, a notification
+lists the config changes to make.
 
 | Before                              | Now                                                         |
 | ----------------------------------- | ----------------------------------------------------------- |
@@ -1021,18 +1021,18 @@ out. Fetch the keys once with a free project on the
 your app account's data center, and link your app account under **Devices**,
 **Link App Account**.
 
-**Settings > Smart home** has a how-to and fixes for the usual problems. Enter
-the project's Access ID and Access Secret, choose its data center and click
-**Connect**: your devices are saved with their homes, rooms and local
-keys to `~/.config/tileception/home-devices.json`, readable by you only. After
-that the page lists the devices and whether they answer. **Refresh devices**
-fetches the list again, for example after adding a light in the app; with a
-saved Access Secret it needs no typing. An import runs in the background, and
-**Stop** cancels it. If it stops or fails, your saved devices and account stay as
-they were, and **Try again** repeats it.
+Open **Settings > Smart home** for setup and troubleshooting. Enter your
+project's Access ID and Access Secret, choose its data center and click
+**Connect**. The plugin saves devices, homes, rooms and local keys to
+`~/.config/tileception/home-devices.json`, which only you can read. The page then
+lists your devices and whether they respond. Click **Refresh devices** to fetch
+the list again, for example after adding a light in the app. A saved Access
+Secret lets you refresh without re-entering it. Imports run in the background.
+Click **Stop** to cancel. A canceled or failed import leaves your saved
+devices and account intact. Click **Try again** to repeat the import.
 
-Two uses of the cloud keep the Access Secret in the device file. Each has a
-switch on the page:
+The two cloud settings on this page save the Access Secret in the device
+file when enabled.
 
 - **Read cloud-only sensors**: battery sensors only report to the cloud, so
   they are read from there every 10 minutes.

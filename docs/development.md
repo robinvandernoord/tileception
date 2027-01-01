@@ -109,7 +109,7 @@ locked dependencies for all platforms, and ship with both installation paths.
 | `tileception-media`   | Audio, media playback and backlight controls                                                            |
 | `tileception-acp`     | Agent registry, installation and ACP client                                                             |
 | `tileception-updates` | Pending APT updates, kernels, release checks, apt history, and the helper that changes packages as root |
-| `tileception-home`    | Smart home plugin, a program and package of its own that only uses the plugin protocol                  |
+| `tileception-home`    | Standalone smart home plugin and package. Uses only the plugin protocol.                  |
 
 The layout engine has no Smithay dependency or I/O. The compositor drives it
 with window and input events, then renders the resulting layout. DRM/KMS runs

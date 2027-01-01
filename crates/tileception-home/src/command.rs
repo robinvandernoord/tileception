@@ -1,9 +1,9 @@
-//! The commands typed or bound to keys: the text of the plugin's `command`
-//! tool, such as `toggle Desk lamp`.
+//! Commands for the plugin's `command` tool, such as `toggle Desk lamp`.
+//! Use the same commands when typing or binding keys.
 
 use crate::Change;
 
-/// A change written as a command.
+/// A parsed smart home command.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Wanted {
     Toggle,
@@ -20,8 +20,7 @@ pub enum Command {
     AllOff,
 }
 
-/// Parses a command's text. Device names may have spaces; a value comes
-/// last.
+/// Parses a command. Device names can contain spaces. A value comes last.
 pub fn parse(rest: &str) -> Result<Command, String> {
     let rest = rest.trim();
     let (sub, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));

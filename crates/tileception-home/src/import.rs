@@ -1,5 +1,5 @@
-//! Fetching the devices from the Tuya cloud into the device file, for the
-//! command line and the Settings page.
+//! Imports devices from the Tuya cloud into the device file for the CLI and
+//! Settings page.
 
 use std::{path::Path, time::Duration};
 

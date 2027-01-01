@@ -953,8 +953,8 @@ impl<'a> Button<'a> {
     pub fn detail(self, detail: &'a str) -> Button<'a> {
         Button { detail: Some(detail), ..self }
     }
-    /// The heading of something that folds: the label at the left, and at the
-    /// right an arrow that points up while it is `open`.
+    /// Draws a collapsible heading with the label on the left and an arrow on
+    /// the right. The arrow points up while the section is `open`.
     pub fn disclosure(self, open: bool) -> Button<'a> {
         Button { disclosure: Some(open), ..self }
     }

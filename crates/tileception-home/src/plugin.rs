@@ -33,7 +33,7 @@ use crate::{
     store::{self, DeviceFile, Readings},
 };
 
-/// Everything that shows the devices.
+/// Plugin state for displaying devices.
 const SHOWN: [&str; 4] = [PANEL, BAR, LOCK, SETTINGS];
 /// How often the device file is checked for changes.
 const WATCH: Duration = Duration::from_secs(2);
@@ -78,7 +78,7 @@ pub struct HomePlugin {
 }
 
 impl HomePlugin {
-    /// A plugin for the device file at `devices`, or the usual one.
+    /// Creates a plugin for the device file at `devices` or the default path.
     pub fn new(devices: Option<&str>) -> Self {
         let path = devices.map(expand_home).or_else(store::default_path);
         Self {
@@ -584,7 +584,7 @@ impl HomePlugin {
         json!({ "rows": rows })
     }
 
-    /// A command as typed or bound to a key.
+    /// Runs a command entered directly or through a key binding.
     fn command(&mut self, text: &str) -> Result<String, String> {
         let command = command::parse(text)?;
         if self.service.is_none() {
@@ -1216,7 +1216,7 @@ mod tests {
         }
         assert!(rows > 0);
         assert!(block.footer.is_some());
-        // As the protocol names things.
+        // Check the protocol field names.
         let value = plugin.read(PANEL).unwrap();
         let group =
             &value["views"][0]["items"].as_array().unwrap().iter().find(|item| item["type"] == "group").unwrap();
@@ -1247,7 +1247,7 @@ mod tests {
         assert!(plugin.block().active > 0);
         let rows = plugin.search("");
         assert_eq!(rows["rows"][0]["title"], "All lights off");
-        // The chip names what is on.
+        // The chip lists the devices that are on.
         let chip = plugin.bar().chips.pop().expect("a chip while something is on");
         assert!(chip.label.contains(" on") || chip.label.contains(&light.name), "{}", chip.label);
         plugin.all_off().unwrap();

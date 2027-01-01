@@ -7,9 +7,9 @@
 # resources/tileception-setup, such as --preset minimal or --greeter
 # tileception, and applied at the end. `make setup` asks the questions.
 #
-# The smart home plugin is installed too with SMART_HOME=yes, when the config
-# still has the old [home] section switched on, or when it is there already.
-# SMART_HOME=no leaves it out.
+# Install the smart home plugin with SMART_HOME=yes, when the old [home]
+# section is enabled, or when the plugin is already installed.
+# SMART_HOME=no skips the plugin.
 #
 # Safe to run from inside a Tileception session: the running compositor keeps
 # going until the end, then is offered a restart into the new build in the
@@ -42,8 +42,7 @@ bindir="$HOME/.local/bin"
 # dev-install (Cargo.toml) rebuilds faster after an edit than release.
 build=target/dev-install/tileception
 cargo plane build --profile dev-install -p tileception -p tileception-updates
-# The new build reads the config: the old [home] section can be written in
-# several ways.
+# Use the new build to read the old [home] section in any supported format.
 home_switch=$("$build" config get home.enabled 2>/dev/null) || home_switch=""
 home_manifest="${XDG_DATA_HOME:-$HOME/.local/share}/tileception/plugins/home.toml"
 case ${SMART_HOME:-} in
@@ -86,11 +85,10 @@ if [ -n "$smart_home" ]; then
         install -D -m 644 target/tileception-home.toml "$home_manifest"
         echo "Installed the smart home plugin ($home_manifest)"
     fi
-    # Asked for by name, it also runs when the built-in one was switched off.
+    # An explicit install also enables the plugin if the built-in version was off.
     if [ -n "${SMART_HOME:-}" ] && [ "$home_switch" = false ] \
         && ! "$build" config get plugins.home.enabled >/dev/null 2>&1; then
-        # Setting it replaces the file, which would cut a linked config off
-        # from where it is managed.
+        # Replacing the config would break the symlink to the managed file.
         config="${XDG_CONFIG_HOME:-$HOME/.config}/tileception/config.toml"
         if [ ! -L "$config" ] && [ -w "$config" ] && "$build" config set plugins.home.enabled true; then
             echo "Switched the smart home plugin on in config.toml"

@@ -175,7 +175,7 @@ fn insert_plugin(
     Ok(())
 }
 
-/// The plugin's table, made after everything else when the file has none.
+/// Returns the plugin table. Adds it at the end if it is missing.
 pub(crate) fn plugin_table<'a>(doc: &'a mut DocumentMut, plugin_id: &str) -> Result<&'a mut toml_edit::Table, String> {
     let plugins = doc
         .entry("plugins")
@@ -533,8 +533,8 @@ fn write(path: &Path, doc: &DocumentMut) -> Result<(), String> {
     replace(path, &text)
 }
 
-/// Puts `text` in place of the config at `path`, which keeps its permissions:
-/// it can hold passphrases and tokens. A new config is private.
+/// Replaces the config at `path` with `text`, preserving permissions to protect
+/// passphrases and tokens. Creates new configs with private permissions.
 pub(crate) fn replace(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -552,8 +552,8 @@ pub(crate) fn replace(path: &Path, text: &str) -> Result<(), String> {
         })
 }
 
-/// A new private file next to `path`, for one write only: another write may be
-/// under way, in this process or another, so a file that exists is left alone.
+/// Creates a private file next to `path` for one write. Leaves existing files
+/// alone because another write may be in progress in this or another process.
 fn temporary(path: &Path) -> Result<(PathBuf, std::fs::File), String> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -577,7 +577,7 @@ fn plugin_key(key: &str) -> Option<(&str, &str)> {
 
 fn split(key: &str) -> Result<(&str, &str), String> {
     if key == "home.enabled" || key == "home.devices" {
-        return Err("[home] is now the smart home plugin: see plugins.home.enabled and Settings > Smart home".into());
+        return Err("Smart home moved to a plugin. See plugins.home.enabled and Settings > Smart home".into());
     }
     match key.split_once('.') {
         Some((section, name)) if !section.is_empty() && !name.is_empty() && !name.contains('.') => {
@@ -606,7 +606,7 @@ pub(crate) fn show(value: &Value) -> String {
 fn get(doc: &DocumentMut, key: &str) -> Result<String, String> {
     if let Some((plugin_id, name)) = plugin_key(key) {
         let value = doc.get("plugins").and_then(|plugins| plugins.get(plugin_id)?.get(name)?.as_value());
-        return value.map(show).ok_or_else(|| format!("{key} is not set, so the plugin decides"));
+        return value.map(show).ok_or_else(|| format!("{key} is unset. The plugin supplies the default"));
     }
     // Only read, by install-session.sh: the smart home is a plugin now.
     if let Some(name) = key.strip_prefix("home.") {

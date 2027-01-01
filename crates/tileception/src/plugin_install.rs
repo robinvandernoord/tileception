@@ -562,7 +562,7 @@ fn manifest_path(plugin_id: &str) -> PathBuf {
 fn not_installed(plugin_id: &str) -> String {
     let manifest = Path::new(crate::plugins::SYSTEM_MANIFESTS).join(format!("{plugin_id}.toml"));
     if !plugin_id.contains('/') && manifest.exists() {
-        format!("{plugin_id} was installed as a system package; update or remove it with apt")
+        format!("{plugin_id} is installed as a system package. Use apt to update or remove it")
     } else {
         format!("{plugin_id} was not installed from a repository")
     }

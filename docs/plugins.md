@@ -39,13 +39,13 @@ replaces the bundled plugin.
 
 ## The smart home plugin
 
-The [smart home](configuration.md#smart-home) is a package of its own,
-`tileception-home`, in the same apt repository. It adds a panel block, `home`
-in the launcher, a bar chip, the indoor temperature on the [lock
-screen](#lock-screen), a page in Settings and tools for the Wizard's agent, all
-through the protocol described here. It is also an example of a plugin that is
-installed system-wide: the package holds the program and a manifest,
-`/usr/share/tileception/plugins/home.toml`. Its source is in
+Install `tileception-home` from the Tileception apt repository to add the
+[smart home](configuration.md#smart-home) plugin. It uses this protocol to
+provide a panel block, `home` in the launcher, a bar chip, indoor temperature
+on the [lock
+screen](#lock-screen), a Settings page and tools for the Wizard's agent. The
+package installs the program and its manifest system-wide. The manifest is
+`/usr/share/tileception/plugins/home.toml`. The source is in
 [crates/tileception-home](../crates/tileception-home).
 
 ## Installing from GitHub
@@ -929,10 +929,10 @@ Settings supports these items and skips unsupported ones.
 - `text`: a note. Set `alert` to draw it in the danger colour.
 - `space`: a gap between items.
 
-Set `"folded": true` on a group to show only its title until the user clicks
-it, for example for a setup guide. The card stays as the user left it while the
-page is open, and an [error](#applying-changes) on one of its fields unfolds
-it. Panel blocks fold groups the same way.
+Set `"folded": true` on a group, such as a setup guide, to show only its title
+until the user clicks it. The card keeps its fold state while the page is open.
+An [error](#applying-changes) on a field opens its card. Panel blocks fold
+groups the same way.
 
 The footer's `actions` appear as buttons below the cards on the right.
 The footer's `text` supplies the status line below the page title. Set

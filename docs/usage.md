@@ -862,9 +862,9 @@ In the launcher, type `home` and a space to switch devices and rooms:
 `home desk 40` dims a light.
 
 From scripts, `tileception msg plugin home status` lists the devices. The
-`command` tool takes the same words as key bindings do, such as `why <name>`,
-which explains why a device is unreachable, `toggle <name>`,
-`brightness <name> <percent>`, `target <name> <degrees>` and `all-off`:
+`command` tool accepts the same commands as key bindings. Use `why <name>`
+to diagnose an unreachable device. Controls include `toggle <name>`,
+`brightness <name> <percent>`, `target <name> <degrees>` and `all-off`.
 
 ```sh
 tileception msg plugin home command '{"text":"brightness Couch 40"}'
