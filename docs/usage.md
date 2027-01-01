@@ -400,6 +400,31 @@ If a game keeps the grab, switch back to it or close it before typing elsewhere.
 | Super+Caps Lock | Switch [game mode](#game-mode) on or off |
 | Super+Shift+E   | End the Tileception session              |
 
+### Resuming the last session
+
+Enable [`resume_session`](configuration.md#resuming-the-last-session) to see a
+prompt after a restart or when you log in again. It lists the apps that were
+open in your previous session.
+
+- Choose **Resume** (**Enter**) to reopen the listed apps and restore their
+  windows to the same screen and [split area](#split-screens). Tileception
+  restores tiles, tabs, floating positions, pins and saved views. Minimized
+  windows stay minimized and return to their old positions when you restore
+  them. Split areas keep their saved widths unless you changed `split`.
+- Choose **Start fresh** (**Escape**) to discard the saved session without
+  reopening any of its windows.
+
+Tileception uses the launcher to open apps. Each app must restore
+its own documents, browser tabs or terminal sessions. Tileception skips
+dialogs and programs without a desktop entry. Fullscreen windows return to
+their tiles. Windows from disconnected screens open on the screen in use.
+
+Tileception waits a few seconds between attempts to reopen an app's windows,
+giving the app time to restore them on its own. Apps that already start with
+the session can open automatically without a second launch. After a minute,
+Tileception stops waiting for missing windows. A notification lists the apps
+whose windows did not reopen, including programs without a desktop entry.
+
 ### Launcher and notifications
 
 Press **Super**, type an application or window name, and press **Enter** to

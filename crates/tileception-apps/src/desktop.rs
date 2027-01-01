@@ -1,6 +1,7 @@
 use crate::{App, AppAction};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn groups(text: &str) -> HashMap<String, HashMap<String, String>> {
@@ -391,12 +392,86 @@ const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh", "fish"];
 /// Wrappers looked through at most, well past any real entry's nesting.
 const MAX_WRAPPERS: usize = 4;
 
-/// The program an Exec line's arguments run, looking through what starts
-/// it: `env` with its options and `VAR=value` settings, `exec`, and a shell
-/// given a command (`sh -c '...'`) or a script. Valve's Steam entry, for one,
-/// is `sh -c 'STEAM_FRAME_FORCE_CLOSE=1 steam %U'`, which runs `steam`, not
-/// `sh`. `None` when no program is left, as for a bare shell.
-pub(crate) fn launched_program(args: &[String]) -> Option<String> {
+/// Checks the file name for a non-shell script interpreter such as `python3.12`.
+fn is_interpreter(name: &str) -> bool {
+    interpreter_options(name).is_some()
+}
+
+/// Returns interpreter options for separate argument values and options for inline code. Returns
+/// `None` for other programs.
+fn interpreter_options(name: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    Some(match name.trim_end_matches(|character: char| character.is_ascii_digit() || character == '.') {
+        "python" => (&["-W", "-X"], &["-c"]),
+        "perl" => (&["-I"], &["-e", "-E"]),
+        "ruby" => (&["-I", "-r", "-C"], &["-e"]),
+        "node" => (&["-r", "--require", "--import", "-C", "--conditions"], &["-e", "--eval", "-p", "--print"]),
+        "gjs" | "gjs-console" => (&["-I", "--include-path", "-C", "--coverage-prefix"], &["-c", "--command"]),
+        "java" => (
+            &[
+                "-cp",
+                "-classpath",
+                "--class-path",
+                "-p",
+                "--module-path",
+                "--add-modules",
+                "--add-opens",
+                "--add-exports",
+            ],
+            &[],
+        ),
+        _ => return None,
+    })
+}
+
+/// Identifies a shell or interpreter process's script using its executable, command line and
+/// [`launched_program`]. Returns an inner `None` if there is no script to identify the app, or an
+/// outer `None` for other programs.
+pub fn interpreted_program(executable: &Path, cmdline: &[String]) -> Option<Option<String>> {
+    let name = |path: &Path| path.file_name().and_then(|name| name.to_str()).map(str::to_owned).unwrap_or_default();
+    let interprets = |name: &str| is_interpreter(name) || SHELLS.contains(&name);
+    if !interprets(&name(executable)) {
+        return None;
+    }
+    let args: Vec<String> =
+        std::iter::once(executable.to_string_lossy().into_owned()).chain(cmdline.iter().skip(1).cloned()).collect();
+    Some(launched_program(&args).filter(|program| !interprets(&name(Path::new(program)))))
+}
+
+/// Identifies the target program or script in an Exec line. Unwraps `env` with options and
+/// `VAR=value` assignments, `exec`, a shell command (`sh -c '...'`), a shell script or an
+/// interpreter (`python3 /opt/app.py`). For example, Valve's Steam entry `sh -c
+/// 'STEAM_FRAME_FORCE_CLOSE=1 steam %U'` resolves to `steam` through `sh`. Returns `None` for a
+/// bare shell and the interpreter's name for a bare interpreter.
+pub fn launched_program(args: &[String]) -> Option<String> {
+    launched(args).map(|(program, _)| program)
+}
+
+/// Finds a non-shell script from an explicit interpreter in the Exec line or from the file's
+/// shebang (`#!/usr/bin/python3`). Returns no match for shell scripts because they often launch a
+/// program elsewhere.
+pub(crate) fn launched_script(args: &[String]) -> Option<String> {
+    let (program, interpreted) = launched(args)?;
+    (interpreted || names_interpreter(Path::new(&program))).then_some(program)
+}
+
+/// Checks the file's shebang for a non-shell interpreter.
+fn names_interpreter(file: &Path) -> bool {
+    let mut start = Vec::new();
+    // Check only absolute paths.
+    if !file.is_absolute()
+        || !file.is_file()
+        || fs::File::open(file).and_then(|file| file.take(256).read_to_end(&mut start)).is_err()
+    {
+        return false;
+    }
+    let start = String::from_utf8_lossy(&start);
+    start.lines().next().and_then(|line| line.strip_prefix("#!")).is_some_and(|line| {
+        line.split_whitespace().filter_map(|word| Path::new(word).file_name()?.to_str()).any(is_interpreter)
+    })
+}
+
+/// Returns the result of [`launched_program`] with a flag for an explicit interpreter.
+fn launched(args: &[String]) -> Option<(String, bool)> {
     let mut args = args.to_vec();
     for _ in 0..MAX_WRAPPERS {
         let mut rest = args.iter().skip_while(|arg| arg.as_str() == "exec" || is_assignment(arg));
@@ -432,8 +507,23 @@ pub(crate) fn launched_program(args: &[String]) -> Option<String> {
             let operand = operand?;
             // The command is a line for the shell; a script runs as it is.
             args = if command { shell_words(&operand) } else { vec![operand] };
+        } else if let Some((with_value, with_code)) = interpreter_options(name) {
+            let mut rest = rest.peekable();
+            if rest.peek().is_none() {
+                return Some((first.clone(), false));
+            }
+            while let Some(arg) = rest.next() {
+                if with_code.contains(&arg.as_str()) {
+                    return None;
+                } else if with_value.contains(&arg.as_str()) {
+                    rest.next();
+                } else if !arg.starts_with('-') {
+                    return Some((arg.clone(), true));
+                }
+            }
+            return None;
         } else {
-            return Some(first.clone());
+            return Some((first.clone(), false));
         }
     }
     None

@@ -37,7 +37,7 @@ use smithay::{
         seat::WaylandFocus,
     },
 };
-use tileception_apps::AppIndex;
+use tileception_apps::{AppIndex, interpreted_program};
 use tileception_core::{Rect, WindowId};
 
 use crate::{
@@ -805,12 +805,52 @@ fn window_pid(state: &Tileception, window: &smithay::desktop::Window) -> Option<
     u32::try_from(credentials.pid).ok()
 }
 
+/// Desktop entry and script identified from a window's process.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct WindowProgram {
+    /// The desktop entry that launches the program or script.
+    pub entry: Option<String>,
+    /// The script run by the interpreter, if any.
+    pub script: Option<PathBuf>,
+}
+
+pub(crate) fn window_program(state: &Tileception, window: &smithay::desktop::Window) -> WindowProgram {
+    window_pid(state, window)
+        .and_then(|pid| read_process(Path::new("/proc"), pid))
+        .map(|process| program_of(&process, state.launcher.apps()))
+        .unwrap_or_default()
+}
+
+/// Finds the desktop entry for the process's program. For an interpreter, look up its script.
+fn program_of(process: &Process, apps: &AppIndex) -> WindowProgram {
+    if let Some(app) = &process.flatpak {
+        let entry = apps.get(&format!("{app}.desktop")).map(|app| app.desktop_id.clone());
+        return WindowProgram { entry, script: None };
+    }
+    let first = process.cmdline.first().map(Path::new);
+    let script =
+        process.exe.as_deref().or(first).and_then(|executable| interpreted_program(executable, &process.cmdline));
+    let Some(script) = script else {
+        let mut programs = process.exe.as_deref().into_iter().chain(first);
+        let entry = programs.find_map(|program| apps.by_program(program)).map(|app| app.desktop_id.clone());
+        return WindowProgram { entry, script: None };
+    };
+    // For `python3 main.py`, use the working directory to identify the script.
+    let script = script.map(PathBuf::from).map(|script| match &process.cwd {
+        Some(cwd) if cwd.join(&script).is_file() => cwd.join(script),
+        _ => script,
+    });
+    let entry = script.as_deref().and_then(|script| apps.by_script(script)).map(|app| app.desktop_id.clone());
+    WindowProgram { entry, script }
+}
+
 /// What `/proc` says about one process.
 #[derive(Debug, Default)]
 struct Process {
     exe: Option<PathBuf>,
     cmdline: Vec<String>,
     parent: u32,
+    cwd: Option<PathBuf>,
     /// The Flatpak app it runs in, if any.
     flatpak: Option<String>,
 }
@@ -827,6 +867,7 @@ fn read_process(proc: &Path, pid: u32) -> Option<Process> {
             .map(|arg| String::from_utf8_lossy(arg).into_owned())
             .collect(),
         parent: parent_of(&stat)?,
+        cwd: std::fs::read_link(dir.join("cwd")).ok(),
         flatpak: flatpak_of(&dir),
     })
 }
@@ -1266,6 +1307,64 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn a_window_process_names_its_desktop_entry() {
+        let fixture = Fixture::new("entry");
+        fixture.entry("viewer", "/opt/viewer/view %f", "");
+        fixture.entry("script", "/opt/tools/script.py", "");
+        fixture.entry("python", "python3", "");
+        fixture.entry("explicit", "python3 /opt/tools/explicit.py", "");
+        let entry = |exe: Option<&str>, args: &[&str]| {
+            let process = Process {
+                exe: exe.map(PathBuf::from),
+                cmdline: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                ..Default::default()
+            };
+            program_of(&process, &fixture.apps()).entry
+        };
+        assert_eq!(entry(Some("/opt/viewer/view"), &["view", "a.png"]).as_deref(), Some("viewer.desktop"));
+        // The process started under a distinct name, such as a wrapper name.
+        assert_eq!(entry(Some("/opt/viewer/view-bin"), &["/opt/viewer/view"]).as_deref(), Some("viewer.desktop"));
+        let script = entry(Some("/usr/bin/python3.12"), &["python3", "-u", "/opt/tools/script.py"]);
+        assert_eq!(script.as_deref(), Some("script.desktop"));
+        let explicit = entry(Some("/usr/bin/python3.12"), &["python3", "/opt/tools/explicit.py"]);
+        assert_eq!(explicit.as_deref(), Some("explicit.desktop"));
+        // Use paths to distinguish scripts with the same file name.
+        fixture.entry("alpha", "python3 /opt/alpha/main.py", "");
+        fixture.entry("beta", "python3 /opt/beta/main.py", "");
+        for name in ["alpha", "beta"] {
+            let script = format!("/opt/{name}/main.py");
+            let found = entry(Some("/usr/bin/python3.12"), &["python3", &script]);
+            assert_eq!(found, Some(format!("{name}.desktop")));
+        }
+        assert_eq!(entry(Some("/usr/bin/python3"), &["python3", "/home/me/other.py"]), None);
+        // A script without its own entry must stay unmatched even if it shares a file name with an
+        // app.
+        assert_eq!(entry(Some("/usr/bin/python3"), &["python3", "/opt/gamma/main.py"]), None);
+        // An open file does not identify the program that opened it.
+        assert_eq!(entry(Some("/usr/bin/other"), &["other", "/opt/viewer/view"]), None);
+    }
+
+    #[test]
+    fn a_script_started_from_its_directory_has_a_full_path() {
+        let fixture = Fixture::new("relative");
+        let directory = fixture.root.join("beta");
+        std::fs::create_dir_all(&directory).expect("script dir");
+        std::fs::write(directory.join("main.py"), "").expect("script");
+        fixture.entry("alpha", "python3 /opt/alpha/main.py", "");
+        let process = |cwd: &Path| Process {
+            exe: Some("/usr/bin/python3".into()),
+            cmdline: vec!["python3".into(), "main.py".into()],
+            cwd: Some(cwd.to_owned()),
+            ..Default::default()
+        };
+        let found = program_of(&process(&directory), &fixture.apps());
+        assert_eq!(found, WindowProgram { entry: None, script: Some(directory.join("main.py")) });
+        // With no matching file in the working directory, the script path is unknown.
+        let found = program_of(&process(&fixture.root), &fixture.apps());
+        assert_eq!(found.entry.as_deref(), Some("alpha.desktop"));
     }
 
     #[test]

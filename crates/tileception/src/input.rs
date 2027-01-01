@@ -495,6 +495,9 @@ impl Tileception {
             if state.password_prompt.is_some() {
                 return FilterResult::Intercept(vec![Command::UpdatesKey(sym, held)]);
             }
+            if state.resume_asking() {
+                return FilterResult::Intercept(vec![Command::ResumeKey(sym)]);
+            }
             if state.power_menu.is_some() {
                 // The menu takes every key while it is open.
                 return FilterResult::Intercept(vec![Command::PowerMenuKey(sym)]);
@@ -873,7 +876,7 @@ impl Tileception {
             self.colour_pick_moved();
             return;
         }
-        if !self.is_locked() && self.password_prompt.is_some() {
+        if !self.is_locked() && (self.password_prompt.is_some() || self.resume_asking()) {
             let pointer = self.seat.get_pointer().expect("seat has a pointer");
             pointer.motion(self, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
             pointer.frame(self);
@@ -1158,8 +1161,8 @@ impl Tileception {
             }
             return;
         }
-        // The password prompt is modal: clicks beside its buttons do nothing.
-        if !self.is_locked() && self.password_prompt.is_some() {
+        // These prompts are modal: clicks beside their buttons do nothing.
+        if !self.is_locked() && (self.password_prompt.is_some() || self.resume_asking()) {
             return;
         }
         // A held slider lets go wherever the button comes up.
@@ -1477,8 +1480,8 @@ impl Tileception {
             }
             return;
         }
-        // The password prompt and the area picker take the wheel from what is under them.
-        if !self.is_locked() && (self.password_prompt.is_some() || self.shot.is_some()) {
+        // Block scroll events from reaching surfaces under a prompt or the area picker.
+        if !self.is_locked() && (self.password_prompt.is_some() || self.resume_asking() || self.shot.is_some()) {
             return;
         }
         let point = tileception_core::Point::new(self.pointer.x, self.pointer.y);

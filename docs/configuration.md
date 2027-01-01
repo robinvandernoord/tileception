@@ -325,7 +325,8 @@ Reducing the number of areas combines their windows side by side in the last
 area that remains, each keeping its layout. Setting `split = 1` or removing it
 puts everything back into one layout. Widths dragged by hand (see
 [Using Tileception](usage.md#split-screens)) last until Tileception restarts or
-`split` is changed; they are not written to the config.
+`split` changes. The config does not store these widths. Tileception
+restores them when you [resume the last session](#resuming-the-last-session).
 
 While any screen is split, `general.restore_layout` does not save or restore
 layouts.
@@ -717,6 +718,28 @@ with the same name in your user autostart directory and set `Hidden=true` under
 
 XDG autostart entries are skipped in nested instances. Avoid adding a program
 to `general.autostart` if an XDG entry already starts it.
+
+## Resuming the last session
+
+Tileception can prompt you to reopen your windows after a restart. The prompt
+is off by default. Turn on **Resume last session** under **Settings > Lock & session**,
+or add this to your config.
+
+```toml
+[general]
+resume_session = true
+```
+
+At the start of each session, Tileception prompts you to
+[resume where you left off](usage.md#resuming-the-last-session). While enabled,
+Tileception saves app IDs and window positions in
+`~/.local/state/tileception/session.toml` and omits titles and contents. Turn
+off the setting to delete that file.
+
+Use `general.restore_layout` to restore window positions when you open apps
+yourself. Session resume works independently of this setting.
+
+Nested instances never save or resume a session.
 
 ## Keyboard, touchpad and pointer
 

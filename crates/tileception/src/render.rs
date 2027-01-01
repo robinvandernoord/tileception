@@ -322,6 +322,7 @@ impl Tileception {
             elements.extend(self.osd_elements(renderer));
             elements.extend(self.game_toast_elements(renderer));
             elements.extend(self.password_prompt_elements(renderer));
+            elements.extend(self.resume_prompt_elements(renderer));
             elements.extend(self.power_menu_elements(renderer));
             elements.extend(self.handoff_elements(renderer));
         }

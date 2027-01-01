@@ -56,6 +56,7 @@ impl Tileception {
             || self.power_menu.is_some()
             || self.feedback.is_some()
             || self.password_prompt.is_some()
+            || self.resume_asking()
             || self.colour_pick.is_some()
             || self.shot.is_some()
             || self.notifications_keyboard()

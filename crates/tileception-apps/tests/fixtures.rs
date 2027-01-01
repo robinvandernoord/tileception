@@ -86,6 +86,96 @@ fn finds_apps_by_program() {
 }
 
 #[test]
+fn finds_apps_by_window() {
+    let fixture = Fixture::new();
+    let entry = |name: &str, rest: &str| format!("[Desktop Entry]\nType=Application\nName={name}\n{rest}\n");
+    fixture.write("apps/foot.desktop", &entry("Foot", "Exec=foot"));
+    fixture.write("apps/org.gnome.Calculator.desktop", &entry("Calculator", "Exec=gnome-calculator"));
+    fixture
+        .write("apps/code-url.desktop", &entry("Opener", "Exec=code --open-url\nNoDisplay=true\nStartupWMClass=Code"));
+    fixture.write("apps/code.desktop", &entry("Code", "Exec=/opt/code/bin/run\nStartupWMClass=Code"));
+    fixture.write("apps/debian-xterm.desktop", &entry("XTerm", "Exec=xterm"));
+    let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
+    let name = |app_id: &str| index.by_window(app_id, None).map(|app| app.name.as_str());
+    assert_eq!(name("foot"), Some("Foot"));
+    assert_eq!(name("org.gnome.calculator"), Some("Calculator"));
+    assert_eq!(name("Code"), Some("Code"));
+    assert_eq!(name("XTerm"), Some("XTerm"));
+    assert_eq!(name("unknown"), None);
+    assert_eq!(name(""), None);
+}
+
+#[test]
+fn a_program_is_its_plainest_entry() {
+    let fixture = Fixture::new();
+    let entry = |exec: &str| format!("[Desktop Entry]\nType=Application\nName=Any\nExec={exec}\n");
+    fixture.write("apps/foot-server.desktop", &entry("foot --server"));
+    fixture.write("apps/foot.desktop", &entry("foot"));
+    fixture.write("apps/a.view.desktop", &entry("view --new-window --private"));
+    fixture.write("apps/b.view.desktop", &entry("view %U"));
+    let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
+    let desktop_id = |program: &str| index.by_program(std::path::Path::new(program)).map(|app| app.desktop_id.as_str());
+    assert_eq!(desktop_id("/usr/bin/foot"), Some("foot.desktop"));
+    assert_eq!(desktop_id("view"), Some("b.view.desktop"));
+}
+
+#[test]
+fn a_full_path_tells_programs_of_one_name_apart() {
+    let fixture = Fixture::new();
+    let entry = |exec: &str| format!("[Desktop Entry]\nType=Application\nName=Any\nExec={exec}\n");
+    fixture.write("apps/alpha.desktop", &entry("python3 /opt/alpha/main.py"));
+    fixture.write("apps/beta.desktop", &entry("python3 -u /opt/beta/main.py --window"));
+    fixture.write("apps/gamma.desktop", &(entry("/opt/gamma/main.py") + "NoDisplay=true\n"));
+    // A symlink matches its target, and a bare name may match either path.
+    let real = fixture.write("real/tool", "");
+    let link = fixture.0.join("link/tool");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    fixture.write("apps/linked.desktop", &entry(link.to_str().unwrap()));
+    fixture.write("apps/other.desktop", &(entry(&format!("{} --service", real.display())) + "NoDisplay=true\n"));
+    fixture.write("apps/view.desktop", &entry("view"));
+    fixture.write("apps/view-service.desktop", &entry("/usr/bin/view --service"));
+    let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
+    let desktop_id = |program: &Path| index.by_program(program).map(|app| app.desktop_id.as_str());
+    assert_eq!(desktop_id(Path::new("/opt/alpha/main.py")), Some("alpha.desktop"));
+    assert_eq!(desktop_id(Path::new("/opt/beta/main.py")), Some("beta.desktop"));
+    assert_eq!(desktop_id(Path::new("/opt/gamma/main.py")), Some("gamma.desktop"));
+    assert_eq!(desktop_id(Path::new("main.py")), Some("alpha.desktop"));
+    assert_eq!(desktop_id(&real), Some("linked.desktop"));
+    assert_eq!(desktop_id(Path::new("/usr/bin/view")), Some("view.desktop"));
+}
+
+#[test]
+fn a_script_is_not_the_entry_of_another_script() {
+    let fixture = Fixture::new();
+    let entry = |exec: &str| format!("[Desktop Entry]\nType=Application\nName=Any\nExec={exec}\n");
+    fixture.write("apps/alpha.desktop", &entry("env A=1 python3 /opt/alpha/main.py"));
+    // A script with an interpreter shebang and a shell wrapper for another program.
+    let direct = fixture.write("direct/tool.py", "#!/usr/bin/env python3\nprint()\n");
+    let wrapper = fixture.write("bin/viewer", "#!/bin/sh\nexec python3 /opt/viewer/viewer\n");
+    fixture.write("apps/direct.desktop", &entry(direct.to_str().unwrap()));
+    fixture.write("apps/viewer.desktop", &entry(wrapper.to_str().unwrap()));
+    let index = AppIndex::scan_with_options(&[fixture.0.join("apps")], "Tileception", "C", &[]);
+    let by_script = |script: &Path| index.by_script(script).map(|app| app.desktop_id.as_str());
+    assert_eq!(by_script(Path::new("/opt/alpha/main.py")), Some("alpha.desktop"));
+    assert_eq!(by_script(Path::new("/opt/beta/main.py")), None);
+    assert_eq!(by_script(Path::new("main.py")), Some("alpha.desktop"));
+    assert_eq!(by_script(&direct), Some("direct.desktop"));
+    assert_eq!(by_script(Path::new("/opt/other/tool.py")), None);
+    assert_eq!(by_script(Path::new("/opt/viewer/viewer")), Some("viewer.desktop"));
+
+    // Scripts can share an app ID based on their file name.
+    let by_window = |app_id: &str, script: Option<&str>| {
+        index.by_window(app_id, script.map(Path::new)).map(|app| app.desktop_id.as_str())
+    };
+    assert_eq!(by_window("main.py", Some("/opt/alpha/main.py")), Some("alpha.desktop"));
+    assert_eq!(by_window("main.py", Some("/opt/beta/main.py")), None);
+    assert_eq!(by_window("main.py", None), Some("alpha.desktop"));
+    // An app ID matching the desktop entry identifies the app.
+    assert_eq!(by_window("alpha", Some("/opt/beta/main.py")), Some("alpha.desktop"));
+}
+
+#[test]
 fn looks_through_wrappers_for_the_program() {
     let fixture = Fixture::new();
     // Valve's own Steam entry.
@@ -115,6 +205,22 @@ fn looks_through_wrappers_for_the_program() {
         assert!(index.by_program(Path::new(shell)).is_none(), "{shell}");
     }
     assert_eq!(index.by_program(Path::new("/usr/games/steam")).unwrap().name, "Steam");
+}
+
+#[test]
+fn looks_through_interpreters_for_the_script() {
+    let program = |line: &str| {
+        let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        tileception_apps::launched_program(&args)
+    };
+    assert_eq!(program("python3 /opt/tools/script.py").as_deref(), Some("/opt/tools/script.py"));
+    assert_eq!(program("env A=1 /usr/bin/python3.12 -u -W ignore app.py --x").as_deref(), Some("app.py"));
+    assert_eq!(program("python3 -m tool.gui").as_deref(), Some("tool.gui"));
+    assert_eq!(program("java -cp /opt/lib -jar /opt/app.jar").as_deref(), Some("/opt/app.jar"));
+    assert_eq!(program("gjs -m /opt/app.js").as_deref(), Some("/opt/app.js"));
+    assert_eq!(program("python3 -c print()"), None);
+    assert_eq!(program("python3").as_deref(), Some("python3"));
+    assert_eq!(program("pythonish --x").as_deref(), Some("pythonish"));
 }
 
 #[test]

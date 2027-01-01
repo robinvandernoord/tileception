@@ -482,6 +482,13 @@ const FIELDS: &[Field] = &[
         Control::Choice(&["none", "count", "apps", "full"]),
     ),
     field(6, "general.suspend_enabled", "Allow suspend", "Show suspend in the power menu.", Control::Toggle),
+    field(
+        6,
+        "general.resume_session",
+        "Resume last session",
+        "Prompt at login to reopen apps and restore their windows.",
+        Control::Toggle,
+    ),
     field(6, "general.welcome", "Welcome launcher", "Show the launcher on an empty desktop.", Control::Toggle),
     field(7, "general.autostart", "Autostart commands", "Commands run once when the session starts.", Control::Section),
     field(
@@ -824,7 +831,7 @@ fn group(key: &str) -> &'static str {
         key if key.starts_with("notifications.") => "Sounds",
         "shell.media" => "Media keys",
         "shell.lock" | "general.lock_command" | "lock.notifications" => "Lock screen",
-        "general.suspend_enabled" | "general.welcome" | "greeter.share" => "Session",
+        "general.suspend_enabled" | "general.resume_session" | "general.welcome" | "greeter.share" => "Session",
         "general.default_binds" | "binds" => "Shortcuts",
         "general.autostart" | "general.terminal" | "launch_args" => "Applications",
         "general.stretch_screen_edges" | "outputs" | "touchscreens" => "Displays",

@@ -376,6 +376,10 @@ impl Tileception {
         if matches!(action, PowerAction::Restart | PowerAction::PowerOff | PowerAction::Uefi) {
             // systemd ends the session without the event loop stopping.
             self.remember_doctor_window();
+            // If the user requested shutdown again, apps may already be quitting.
+            if !self.session_shuts_down() {
+                self.session_shutting_down(true);
+            }
         }
         match action {
             PowerAction::Lock => self.lock_session(false),

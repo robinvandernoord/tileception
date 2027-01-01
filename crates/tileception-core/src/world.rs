@@ -148,8 +148,8 @@ struct SavedView {
 }
 
 /// Where a minimized window was, to put it back there.
-#[derive(Debug, Clone)]
-enum Home {
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Home {
     /// A tab of the tile holding these windows.
     Tab(Vec<WindowId>),
     /// On `side` of the node holding these windows, with this share of the split.
@@ -160,10 +160,41 @@ enum Home {
     Alone,
 }
 
+impl Home {
+    /// Returns the same placement with neighbor IDs from `remap`. Skips neighbors without a match.
+    fn remapped(&self, remap: &HashMap<WindowId, WindowId>) -> Home {
+        let map = |windows: &[WindowId]| windows.iter().filter_map(|window| remap.get(window).copied()).collect();
+        match self {
+            Home::Tab(windows) => Home::Tab(map(windows)),
+            Home::Beside { windows, side, share } => Home::Beside { windows: map(windows), side: *side, share: *share },
+            Home::Float(_) | Home::Alone => self.clone(),
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        match self {
+            Home::Float(rect) => {
+                [rect.x, rect.y, rect.w, rect.h].iter().all(|coordinate| coordinate.is_finite())
+                    && rect.w > 0.0
+                    && rect.h > 0.0
+            }
+            Home::Beside { share, .. } => share.is_finite(),
+            Home::Tab(_) | Home::Alone => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Minimized {
     window: WindowId,
     home: Home,
+}
+
+/// A minimized window and its restore position in a future session.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SavedMinimized {
+    pub window: WindowId,
+    pub home: Home,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -253,7 +284,7 @@ pub struct World {
     float_room: Option<Rect>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LayoutSnapshot {
     pub root: crate::tree::LayoutNode,
     pub floats: Vec<(WindowId, Rect)>,
@@ -1537,6 +1568,36 @@ impl World {
     /// Minimized windows, oldest first.
     pub fn minimized(&self) -> impl DoubleEndedIterator<Item = WindowId> + '_ {
         self.minimized.iter().map(|minimized| minimized.window)
+    }
+
+    /// Returns minimized windows and their restore positions. Their pins are in
+    /// [`World::snapshot`].
+    pub fn minimized_homes(&self) -> Vec<SavedMinimized> {
+        self.minimized
+            .iter()
+            .map(|minimized| SavedMinimized { window: minimized.window, home: minimized.home.clone() })
+            .collect()
+    }
+
+    /// Restores the saved position and any pin for the minimized window identified by `remap`. Call
+    /// again if more neighbors open later.
+    pub fn restore_home(&mut self, saved: &SavedMinimized, pins: &[Pin], remap: &HashMap<WindowId, WindowId>) {
+        let Some(window) = remap.get(&saved.window).copied().filter(|_| saved.home.is_valid()) else { return };
+        let Some(minimized) = self.minimized.iter_mut().find(|minimized| minimized.window == window) else { return };
+        minimized.home = saved.home.remapped(remap);
+        self.pins.retain(|pin| pin.window != window);
+        if let Some(pin) = pins.iter().find(|pin| pin.window == saved.window) {
+            self.pins.push(Pin { window, ..*pin });
+        }
+    }
+
+    /// Places a minimized window immediately after the leading windows in `earlier`, ahead of the
+    /// rest.
+    pub fn minimized_after(&mut self, win: WindowId, earlier: &[WindowId]) {
+        let Some(index) = self.minimized.iter().position(|minimized| minimized.window == win) else { return };
+        let minimized = self.minimized.remove(index);
+        let place = self.minimized.iter().take_while(|minimized| earlier.contains(&minimized.window)).count();
+        self.minimized.insert(place, minimized);
     }
 
     pub fn is_minimized(&self, win: WindowId) -> bool {
@@ -3069,6 +3130,100 @@ mod tests {
         assert!(!world.is_minimized(WindowId(3)));
         assert_eq!(world.focus(), Some(WindowId(3)));
         assert!(same_rects(&rects(&world), &before), "{:?}\nvs {before:?}", rects(&world));
+    }
+
+    /// Reopens the windows from `old` with new IDs in a new world. A resumed session reopens
+    /// minimized windows first.
+    fn reopened(old: &World, count: u64) -> World {
+        let snapshot = old.snapshot();
+        let homes = old.minimized_homes();
+        let mut world = world();
+        let mut remap = HashMap::new();
+        let mut order: Vec<u64> = (1..=count).collect();
+        order.sort_by_key(|number| !old.is_minimized(WindowId(*number)));
+        for number in order {
+            let live = WindowId(number + 10);
+            remap.insert(WindowId(number), live);
+            world.add_window(live, Placement::Dock, 0.0);
+            if old.is_minimized(WindowId(number)) {
+                world.minimize(live, 0.0);
+            } else {
+                let shown: HashMap<_, _> = remap
+                    .iter()
+                    .filter(|(_, live)| !world.is_minimized(**live))
+                    .map(|(old, live)| (*old, *live))
+                    .collect();
+                assert!(world.restore_layout(&snapshot, &shown, 0.0));
+            }
+            for home in &homes {
+                world.restore_home(home, &snapshot.pins, &remap);
+            }
+        }
+        world
+    }
+
+    #[test]
+    fn a_minimized_tile_keeps_its_place_in_another_session() {
+        let mut old = four();
+        let before = rects(&old);
+        assert!(old.minimize(WindowId(3), 0.0));
+        let mut world = reopened(&old, 4);
+        assert!(world.is_minimized(WindowId(13)));
+        assert!(world.restore(WindowId(13), 0.0));
+        world.tree().check_invariants();
+        for (window, rect) in before {
+            let now = rect_of(&world, WindowId(window.0 + 10));
+            assert!(now.approx_eq(&rect, 1e-6), "{window:?}: {now:?} vs {rect:?}");
+        }
+    }
+
+    #[test]
+    fn a_minimized_tab_goes_back_to_its_tile_in_another_session() {
+        let mut old = four();
+        let tile = old.tree().tile_of(WindowId(1)).unwrap();
+        old.apply_drop(WindowId(3), DropTarget::Tab(tile), 0.0);
+        assert_eq!(old.tree().tile_of(WindowId(3)), old.tree().tile_of(WindowId(1)));
+        assert!(old.minimize(WindowId(3), 0.0));
+        let mut world = reopened(&old, 4);
+        assert!(world.restore(WindowId(13), 0.0));
+        assert_eq!(world.tree().tile_of(WindowId(13)), world.tree().tile_of(WindowId(11)));
+    }
+
+    #[test]
+    fn a_minimized_float_or_pin_keeps_its_place_in_another_session() {
+        let mut old = four();
+        let rect = Rect::new(100.0, 120.0, 500.0, 300.0);
+        for window in [WindowId(2), WindowId(3)] {
+            old.toggle_float(window, 0.0);
+            old.set_float_rect(window, rect);
+        }
+        assert!(old.toggle_pin(WindowId(3), 0.0));
+        let pinned = rect_of(&old, WindowId(3));
+        assert!(old.minimize(WindowId(2), 0.0));
+        assert!(old.minimize(WindowId(3), 0.0));
+        let mut world = reopened(&old, 4);
+        assert!(world.restore(WindowId(12), 0.0));
+        assert_eq!(world.float_rect(WindowId(12)), Some(rect));
+        assert!(world.restore(WindowId(13), 0.0));
+        assert!(world.is_pinned(WindowId(13)));
+        assert!(rect_of(&world, WindowId(13)).approx_eq(&pinned, 1e-6));
+    }
+
+    #[test]
+    fn minimized_windows_keep_their_order_whenever_they_arrive() {
+        let order = [WindowId(1), WindowId(2), WindowId(3)];
+        for arrivals in [[1, 2, 3], [3, 2, 1], [2, 3, 1], [3, 1, 2]] {
+            let mut world = four();
+            // The user minimized this window during restore, after the saved windows.
+            assert!(world.minimize(WindowId(4), 0.0));
+            for window in arrivals {
+                let index = usize::try_from(window - 1).unwrap();
+                assert!(world.minimize(WindowId(window), 0.0));
+                world.minimized_after(WindowId(window), &order[..index]);
+            }
+            let expected = [order.as_slice(), &[WindowId(4)]].concat();
+            assert_eq!(world.minimized().collect::<Vec<_>>(), expected, "{arrivals:?}");
+        }
     }
 
     #[test]

@@ -101,17 +101,17 @@ pub struct Outputs {
 
 /// Identifies a screen for saved desktop state by connector name and optional
 /// EDID monitor identity (shared by identical monitors without serial numbers).
-#[derive(Debug, Clone, PartialEq)]
-struct ScreenKey {
-    connector: String,
-    monitor: Option<String>,
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ScreenKey {
+    pub(crate) connector: String,
+    pub(crate) monitor: Option<String>,
 }
 
 impl ScreenKey {
     /// Finds the index of the matching entry in `saved`:
     /// 1. Exact `(connector, monitor)` match.
     /// 2. Unique `monitor` match on a different connector (when `self.monitor` is `Some`).
-    fn find<'a>(&self, saved: impl IntoIterator<Item = &'a ScreenKey>) -> Option<usize> {
+    pub(crate) fn find<'a>(&self, saved: impl IntoIterator<Item = &'a ScreenKey>) -> Option<usize> {
         let saved: Vec<&ScreenKey> = saved.into_iter().collect();
         if let Some(index) = saved.iter().position(|key| *key == self) {
             return Some(index);
@@ -163,6 +163,27 @@ struct Areas {
     parked: Vec<Option<Area>>,
     /// The room the areas share: the screen less what bars reserve.
     usable: Rect,
+}
+
+/// Split screen settings and widths saved for the next session.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedSplit {
+    screen: ScreenKey,
+    shares: Vec<f64>,
+    /// The saved `[outputs]` configuration. A newer setting overrides it.
+    configured: Vec<f64>,
+}
+
+impl SavedSplit {
+    /// Returns saved widths if the screen is still split as `configured`.
+    fn shares_for(&self, configured: &[f64]) -> Option<&[f64]> {
+        let same = self.configured.len() == configured.len()
+            && self.configured.iter().zip(configured).all(|(saved, now)| (saved - now).abs() < 1e-6);
+        let valid = self.shares.len() == configured.len()
+            && self.shares.iter().all(|share| share.is_finite() && *share > 0.0)
+            && (self.shares.iter().sum::<f64>() - 1.0).abs() < 1e-6;
+        (same && valid).then_some(self.shares.as_slice())
+    }
 }
 
 /// The narrowest an area may be dragged, as a share of the screen.
@@ -731,7 +752,7 @@ impl Tileception {
     }
 
     /// Key for remembering a disconnected output's desktops (connector + EDID identity).
-    fn screen_key(&self, output: &Output) -> ScreenKey {
+    pub(crate) fn screen_key(&self, output: &Output) -> ScreenKey {
         ScreenKey { connector: output.name(), monitor: crate::edid::identity(output) }
     }
 
@@ -1331,6 +1352,34 @@ impl Tileception {
         self.set_area_screens(usable);
         self.schedule_render();
         true
+    }
+
+    /// Returns the current settings and widths for each split screen.
+    pub(crate) fn splits(&self) -> Vec<SavedSplit> {
+        self.all_outputs()
+            .iter()
+            .filter_map(|output| {
+                let areas = self.outputs.areas.get(&output.name()).filter(|areas| areas.shares.len() > 1)?;
+                Some(SavedSplit {
+                    screen: self.screen_key(output),
+                    shares: areas.shares.clone(),
+                    configured: areas.configured.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Restores widths from `splits` on screens with the same split configuration.
+    pub(crate) fn restore_splits(&mut self, splits: &[SavedSplit]) {
+        for output in self.all_outputs() {
+            let Some(index) = self.screen_key(&output).find(splits.iter().map(|split| &split.screen)) else { continue };
+            let Some(areas) = self.outputs.areas.get_mut(&output.name()) else { continue };
+            let Some(shares) = splits[index].shares_for(&areas.configured) else { continue };
+            areas.shares = shares.to_vec();
+            let usable = areas.usable;
+            self.with_output(&output, |state| state.set_area_screens(usable));
+        }
+        self.schedule_render();
     }
 
     /// `resize` for a window with nothing beside it in its own tree: its area
@@ -2649,6 +2698,17 @@ mod tests {
             assert_eq!(pair[1].x.fract(), 0.0);
         }
         assert!(parts.iter().all(|part| part.y == 30.0 && part.h == 1410.0));
+    }
+
+    #[test]
+    fn a_saved_split_fits_only_the_same_setting() {
+        let screen = ScreenKey { connector: "DP-1".into(), monitor: None };
+        let split = SavedSplit { screen, shares: vec![0.7, 0.3], configured: vec![0.5, 0.5] };
+        assert_eq!(split.shares_for(&[0.5, 0.5]), Some([0.7, 0.3].as_slice()));
+        assert_eq!(split.shares_for(&[0.6, 0.4]), None);
+        assert_eq!(split.shares_for(&[1.0]), None);
+        let broken = SavedSplit { shares: vec![0.7, f64::NAN], ..split };
+        assert_eq!(broken.shares_for(&[0.5, 0.5]), None);
     }
 
     #[test]

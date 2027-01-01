@@ -111,6 +111,8 @@ pub struct General {
     pub lock_command: Option<String>,
     /// Experimental app-matched layout restoration; opt in explicitly.
     pub restore_layout: bool,
+    /// Show the prompt to reopen windows from the previous session at login.
+    pub resume_session: bool,
     /// Enable suspend/resume through the power menu; enabled by default.
     pub suspend_enabled: bool,
     /// Start from the built-in bindings, with `[binds]` adding to them and
@@ -136,6 +138,7 @@ impl Default for General {
             autostart: Vec::new(),
             lock_command: None,
             restore_layout: false,
+            resume_session: false,
             suspend_enabled: true,
             default_binds: true,
             welcome: true,
@@ -734,6 +737,7 @@ impl Tileception {
         let old = std::mem::replace(&mut self.config, config).file;
         self.apply_shell(&old.shell);
         self.apply_clipboard();
+        self.apply_resume_session();
         self.apply_handoff_config(&old.handoff);
         // The smart home is a bundled plugin that runs while [home] is enabled.
         if old.plugins != self.config.file.plugins

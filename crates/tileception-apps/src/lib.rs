@@ -7,6 +7,7 @@ mod icons;
 
 pub use autostart::{AutostartEntry, autostart_entries, scan_autostart};
 pub use defaults::{Associations, set_default};
+pub use desktop::{interpreted_program, launched_program};
 pub use icons::IconLookup;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -45,11 +46,16 @@ pub struct App {
 }
 
 impl App {
-    /// The program the entry runs: its Exec line's first word, or, when that
-    /// is `env` or a shell starting it (`sh -c 'VAR=1 steam'`), the program
-    /// behind it.
+    /// Returns the first word of the Exec line, looking through `env`, a shell or an interpreter to
+    /// find the program or script (`sh -c 'VAR=1 steam'`, `python3 /opt/app.py`).
     pub fn program(&self) -> Option<String> {
         desktop::launched_program(&self.args)
+    }
+
+    /// Checks whether the entry and `script` give absolute paths to different scripts. An entry for
+    /// an ordinary program or shell script may launch `script` itself.
+    fn runs_other_script(&self, script: &Path) -> bool {
+        desktop::launched_script(&self.args).is_some_and(|runs| are_different_files(Path::new(&runs), script))
     }
 }
 
@@ -88,6 +94,13 @@ pub struct AppAction {
     pub icon: Option<String>,
     /// Shell-quoted like [`App::exec`].
     pub exec: String,
+}
+
+/// Checks whether two absolute paths resolve to different files after following symlinks. A
+/// relative path cannot identify the file.
+fn are_different_files(one: &Path, other: &Path) -> bool {
+    let resolve = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    one.is_absolute() && other.is_absolute() && one != other && resolve(one) != resolve(other)
 }
 
 #[derive(Clone, Debug)]
@@ -151,19 +164,51 @@ impl AppIndex {
         self.apps.get(desktop_id)
     }
 
-    /// The application whose entry runs `program`, compared by file name so
-    /// `/usr/bin/keepassxc` finds `Exec=keepassxc`, and looking through a
-    /// wrapper (see [`App::program`]) so a shell is never mistaken for the
-    /// entry that uses it. Shown entries come first.
+    /// Finds the app whose entry runs `program`. Match by file name so `/usr/bin/keepassxc` finds
+    /// `Exec=keepassxc`, and unwrap launch commands with [`App::program`]. Entries with an absolute
+    /// path to a different file rank last (for example, `/opt/a/main.py` and `/opt/b/main.py` when
+    /// both have entries). Prefer visible entries, then an entry named after the program, then the
+    /// entry with the fewest arguments. For example, `foot` matches `foot.desktop` before
+    /// `foot-server.desktop` with `foot --server`.
     pub fn by_program(&self, program: &Path) -> Option<&App> {
+        self.best_by_program(program, |_| true)
+    }
+
+    /// Finds an interpreter script as in [`AppIndex::by_program`], excluding entries that run a
+    /// different script with the same file name.
+    pub fn by_script(&self, script: &Path) -> Option<&App> {
+        self.best_by_program(script, |app| !app.runs_other_script(script))
+    }
+
+    fn best_by_program(&self, program: &Path, accepts: impl Fn(&App) -> bool) -> Option<&App> {
         let name = program.file_name()?;
         let runs = |app: &&App| app.program().is_some_and(|runs| Path::new(&runs).file_name() == Some(name));
-        let mut found = self.apps.values().filter(runs);
-        let first = found.next()?;
-        if !first.hidden {
-            return Some(first);
+        self.apps.values().filter(runs).filter(|app| accepts(app)).min_by_key(|app| {
+            let named = Path::new(&app.desktop_id).file_stem() == Some(name);
+            let elsewhere = app.program().is_some_and(|runs| are_different_files(Path::new(&runs), program));
+            (elsewhere, app.hidden, !named, app.args.iter().filter(|arg| !arg.starts_with('%')).count())
+        })
+    }
+
+    /// Finds the app by Wayland app ID or X11 class. Prefer a desktop entry with that name, then an
+    /// entry declaring it (`StartupWMClass`), then an entry running a program of that name. Ignore
+    /// case because X11 classes often have capital letters. Use `script`, if available, to
+    /// distinguish entries when toolkits use the script file name as the app ID.
+    pub fn by_window(&self, app_id: &str, script: Option<&Path>) -> Option<&App> {
+        if app_id.is_empty() {
+            return None;
         }
-        found.find(|app| !app.hidden).or(Some(first))
+        let desktop_id = format!("{app_id}.desktop");
+        let declares = |app: &&App| app.wm_class.as_ref().is_some_and(|class| class.eq_ignore_ascii_case(app_id));
+        let by_name = |name: &str| {
+            self.best_by_program(Path::new(name), |app| !script.is_some_and(|script| app.runs_other_script(script)))
+        };
+        self.get(&desktop_id)
+            .or_else(|| self.apps.values().find(|app| !app.hidden && declares(app)))
+            .or_else(|| self.apps.values().find(declares))
+            .or_else(|| self.apps.values().find(|app| app.desktop_id.eq_ignore_ascii_case(&desktop_id)))
+            .or_else(|| by_name(app_id))
+            .or_else(|| by_name(&app_id.to_lowercase()))
     }
 
     pub fn refresh(&mut self) {
