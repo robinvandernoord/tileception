@@ -125,11 +125,12 @@ fn issue_url_with_body(title: &str, body: &str) -> String {
 pub struct Feedback {
     title: crate::text_input::TextInput,
     message: crate::text_input::TextInput,
+    /// Masked when collected, so the preview shows what is sent.
     details: Option<String>,
     /// None until the user adds one with the area screenshot tool.
     screenshot: Screenshot,
     /// Doctor's last question and answer, when opened from Doctor; only
-    /// sent once the user checks it.
+    /// sent once the user checks it. Masked already, like the details.
     conversation: Option<String>,
     with_conversation: bool,
     selected: Action,
@@ -279,7 +280,8 @@ impl Tileception {
         self.open_feedback(title, None);
     }
 
-    /// Like [`Self::send_feedback`], offering to include `conversation`.
+    /// Like [`Self::send_feedback`], offering to include `conversation`,
+    /// which is shown and sent as it is: mask it first.
     pub fn open_feedback(&mut self, title: &str, conversation: Option<String>) {
         // One is open already, waiting for its screenshot.
         if self.is_locked() || self.shot.as_ref().is_some_and(|shot| shot.feedback().is_some()) {
@@ -483,7 +485,7 @@ impl Tileception {
                 );
             }
         }
-        details
+        crate::mask::Masker::for_this_computer().mask(&details)
     }
 
     fn feedback_layout(&self) -> Layout {
@@ -1020,6 +1022,37 @@ mod tests {
             format!("Broken\n\n---\n{version}\nLast Wizard question:\nWhy?\n\nSystem details:\nOS: test\n")
         );
         assert_eq!(issue_body("Broken", None, None, None), format!("Broken\n\n---\n{version}"));
+    }
+
+    #[test]
+    fn sends_what_the_preview_shows() {
+        let typed = "Mail ann@example.com about 192.168.1.20";
+        let masked = crate::mask::Masker::for_this_computer().mask("OS: test\nFrom 192.168.1.20\n");
+        let feedback = Feedback {
+            title: crate::text_input::TextInput::new(typed),
+            message: crate::text_input::TextInput::new(typed),
+            details: Some(masked.clone()),
+            screenshot: Screenshot::Off,
+            conversation: Some(masked),
+            with_conversation: true,
+            selected: Action::Open,
+            scroll: 0,
+            edit_scroll: 0,
+            review: true,
+            epoch: 0,
+            compose: None,
+            selecting: None,
+            edited: Instant::now(),
+            repeat_text: false,
+        };
+        let body = feedback.body();
+        // What the user types is theirs; the rest was masked when collected.
+        assert!(body.starts_with(typed));
+        assert_eq!(body.matches("From [IP address]\n").count(), 2);
+        assert_eq!(
+            issue_url_with_body(&feedback.title.text, &body),
+            format!("{NEW_ISSUE}?template=feedback.md&labels=feedback&title={}&body={}", encode(typed), encode(&body))
+        );
     }
 
     #[test]

@@ -72,6 +72,7 @@ mod launcher;
 mod layers;
 mod lock;
 mod markdown;
+mod mask;
 mod media;
 mod memory;
 mod minimap;
