@@ -28,6 +28,7 @@ use smithay::{
         timer::{TimeoutAction, Timer},
     },
 };
+use tileception_apps::launched_program;
 use tileception_core::{Point, Rect, SavedMinimized, WindowId, world::LayoutSnapshot};
 use tileception_notify::Urgency;
 
@@ -167,19 +168,14 @@ impl SavedSession {
             .filter(|saved| saved.version == VERSION)
     }
 
-    /// The saved window an opened one stands for: one of the same app that
-    /// is not back yet, tiled or floating like it where there is a choice.
-    fn find(
-        &self,
-        taken: &HashMap<WindowId, WindowId>,
-        app: &str,
-        entry: &str,
-        floating: bool,
-    ) -> Option<&SavedWindow> {
+    /// The saved window an opened one stands for: one of the same desktop
+    /// entry that is not back yet, tiled or floating like it where there is a
+    /// choice. Different apps can share an app ID, so that does not count.
+    fn find(&self, taken: &HashMap<WindowId, WindowId>, entry: &str, floating: bool) -> Option<&SavedWindow> {
         let mut waiting = self
             .windows
             .iter()
-            .filter(|window| window.entry == entry || (!app.is_empty() && window.app == app))
+            .filter(|window| window.entry == entry)
             .filter(|window| !taken.contains_key(&window.window_id));
         let first = waiting.clone().next()?;
         waiting.find(|window| self.floats(window.window_id) == floating).or(Some(first))
@@ -250,8 +246,11 @@ impl Tileception {
             let program = entry.app.program().map(|program| program_name(&program, &[]));
             std::iter::once(entry.app.desktop_id.clone()).chain(program)
         });
-        let commands =
-            self.config.file.general.autostart.iter().map(|line| program_name("sh", &["-c".into(), line.clone()]));
+        let commands = self.config.file.general.autostart.iter().flat_map(|line| {
+            let args = ["sh".into(), "-c".into(), line.clone()];
+            let program = launched_program(&args).map(|program| program_name(&program, &[]));
+            std::iter::once(program_name("sh", &args[1..])).chain(program)
+        });
         self.resume.autostarted = entries.chain(commands).collect();
         self.apply_resume_session();
         if !matches!(self.resume.stage, Stage::Recording) {
@@ -609,7 +608,7 @@ impl Tileception {
         if !self.is_reopening() {
             return;
         }
-        let Some((app, entry)) = self.reopens_as(window) else { return };
+        let Some((_, entry)) = self.reopens_as(window) else { return };
         let Some(area) = self.area_for_window(window) else { return };
         let floating =
             self.with_area(&area, |state| state.world.floating_geometry(window).is_some()).unwrap_or_default();
@@ -618,7 +617,7 @@ impl Tileception {
         if reopening.matched.values().any(|live| *live == window) {
             return;
         }
-        let Some(found) = reopening.saved.find(&reopening.matched, &app, &entry, floating).cloned() else { return };
+        let Some(found) = reopening.saved.find(&reopening.matched, &entry, floating).cloned() else { return };
         let now = Instant::now();
         reopening.matched.insert(found.window_id, window);
         reopening.returned.insert(found.window_id);
@@ -638,24 +637,44 @@ impl Tileception {
                 .inspect_err(|error| tracing::warn!("could not move a reopened window to its screen: {error}"))
                 .is_ok()
         });
-        let Some(target) = target else {
-            if place.minimizes(found.window_id) {
-                self.minimize_window(window);
+        let minimized = place.minimizes(found.window_id);
+        if minimized {
+            let earlier = self.minimized_earlier(&saved, &matched, found.window_id);
+            self.with_area(target.as_ref().unwrap_or(&area), |state| {
+                state.minimize_window(window);
+                state.world.minimized_after(window, &earlier);
+            });
+        }
+        let Some(target) = target else { return };
+        self.with_area(&target, |state| {
+            if minimized {
+                state.restore_homes(place, &matched);
+            } else {
+                state.lay_out_resumed(place, &matched, found.window_id);
             }
-            return;
-        };
-        self.with_area(&target, |state| state.lay_out_resumed(place, &matched, found.window_id));
+        });
         self.schedule_render();
+    }
+
+    /// The windows that are back and were minimized before `latest`, however
+    /// they arrive. Those of screens that are gone count as the oldest, since
+    /// they join the minimized windows of another screen.
+    fn minimized_earlier(
+        &self,
+        saved: &SavedSession,
+        matched: &HashMap<WindowId, WindowId>,
+        latest: WindowId,
+    ) -> Vec<WindowId> {
+        let mut areas: Vec<&SavedArea> = saved.areas.iter().collect();
+        areas.sort_by_key(|area| self.live_area(saved, area).is_some());
+        let order = areas.into_iter().flat_map(|area| &area.minimized).map(|minimized| minimized.window);
+        order.take_while(|window| *window != latest).filter_map(|window| matched.get(&window).copied()).collect()
     }
 
     /// Lays the context area out as it was, as far as its windows are back.
     /// `latest` is the saved window that came back just now.
     fn lay_out_resumed(&mut self, place: &SavedArea, matched: &HashMap<WindowId, WindowId>, latest: WindowId) {
         let Some(window) = matched.get(&latest).copied() else { return };
-        if place.minimizes(latest) {
-            self.minimize_window(window);
-            return self.restore_homes(place, matched);
-        }
         let now = self.now();
         let here: HashMap<WindowId, WindowId> = matched
             .iter()
@@ -844,7 +863,7 @@ mod tests {
         let saved = session();
         let mut taken = HashMap::new();
         let mut take = |app: &str, floating: bool| {
-            let found = saved.find(&taken, app, &format!("{app}.desktop"), floating)?.window_id;
+            let found = saved.find(&taken, &format!("{app}.desktop"), floating)?.window_id;
             taken.insert(found, WindowId(100 + found.0));
             Some(found)
         };
@@ -853,17 +872,25 @@ mod tests {
         assert_eq!(take("foot", false), Some(WindowId(2)));
         assert_eq!(take("foot", false), None);
         assert_eq!(take("gimp", false), None);
-        // Another app ID than last time, from the same desktop entry.
-        assert!(saved.find(&HashMap::new(), "Mpv", "mpv.desktop", false).is_some());
+        assert!(saved.find(&HashMap::new(), "mpv.desktop", false).is_some());
     }
 
     #[test]
-    fn windows_without_an_app_id_are_told_apart_by_their_entry() {
-        let mut saved = session();
-        saved.windows[0].app.clear();
-        assert!(saved.find(&HashMap::new(), "", "other.desktop", false).is_none());
-        let found = saved.find(&HashMap::new(), "", "foot.desktop", false).map(|window| window.window_id);
-        assert_eq!(found, Some(WindowId(1)));
+    fn windows_are_told_apart_by_their_entry() {
+        // Two apps under one app ID, and two without any.
+        for app in ["Tk", ""] {
+            let mut saved = session();
+            saved.windows = vec![window(1, "first"), window(4, "second")];
+            saved.windows.iter_mut().for_each(|window| window.app = app.into());
+            let find =
+                |taken: &HashMap<_, _>, entry: &str| saved.find(taken, entry, false).map(|found| found.window_id);
+            // The second comes back first.
+            assert_eq!(find(&HashMap::new(), "second.desktop"), Some(WindowId(4)));
+            let taken = HashMap::from([(WindowId(4), WindowId(10))]);
+            assert_eq!(find(&taken, "second.desktop"), None);
+            assert_eq!(find(&taken, "first.desktop"), Some(WindowId(1)));
+            assert_eq!(find(&HashMap::new(), "other.desktop"), None);
+        }
     }
 
     #[test]

@@ -37,7 +37,7 @@ use smithay::{
         seat::WaylandFocus,
     },
 };
-use tileception_apps::AppIndex;
+use tileception_apps::{AppIndex, interpreted_program};
 use tileception_core::{Rect, WindowId};
 
 use crate::{
@@ -818,16 +818,12 @@ fn entry_of_process(process: &Process, apps: &AppIndex) -> Option<String> {
     if let Some(app) = &process.flatpak {
         return apps.get(&format!("{app}.desktop")).map(|app| app.desktop_id.clone());
     }
-    let interprets = |program: &Path| {
-        let name = program.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-        let name = name.trim_end_matches(|character: char| character.is_ascii_digit() || character == '.');
-        matches!(name, "python" | "perl" | "ruby" | "node" | "gjs" | "gjs-console" | "java" | "sh" | "bash" | "dash")
-    };
     let first = process.cmdline.first().map(Path::new);
-    let programs: Vec<&Path> = if process.exe.as_deref().or(first).is_some_and(interprets) {
-        process.cmdline.iter().skip(1).find(|arg| !arg.starts_with('-')).map(Path::new).into_iter().collect()
-    } else {
-        process.exe.as_deref().into_iter().chain(first).collect()
+    let script =
+        process.exe.as_deref().or(first).and_then(|executable| interpreted_program(executable, &process.cmdline));
+    let programs: Vec<&Path> = match &script {
+        Some(script) => script.as_deref().map(Path::new).into_iter().collect(),
+        None => process.exe.as_deref().into_iter().chain(first).collect(),
     };
     programs.into_iter().find_map(|program| apps.by_program(program)).map(|app| app.desktop_id.clone())
 }
@@ -1301,6 +1297,7 @@ mod tests {
         fixture.entry("viewer", "/opt/viewer/view %f", "");
         fixture.entry("script", "/opt/tools/script.py", "");
         fixture.entry("python", "python3", "");
+        fixture.entry("explicit", "python3 /opt/tools/explicit.py", "");
         let entry = |exe: Option<&str>, args: &[&str]| {
             let process = Process {
                 exe: exe.map(PathBuf::from),
@@ -1314,6 +1311,8 @@ mod tests {
         assert_eq!(entry(Some("/opt/viewer/view-bin"), &["/opt/viewer/view"]).as_deref(), Some("viewer.desktop"));
         let script = entry(Some("/usr/bin/python3.12"), &["python3", "-u", "/opt/tools/script.py"]);
         assert_eq!(script.as_deref(), Some("script.desktop"));
+        let explicit = entry(Some("/usr/bin/python3.12"), &["python3", "/opt/tools/explicit.py"]);
+        assert_eq!(explicit.as_deref(), Some("explicit.desktop"));
         assert_eq!(entry(Some("/usr/bin/python3"), &["python3", "/home/me/other.py"]), None);
         // What a program opened does not say which program it is.
         assert_eq!(entry(Some("/usr/bin/other"), &["other", "/opt/viewer/view"]), None);

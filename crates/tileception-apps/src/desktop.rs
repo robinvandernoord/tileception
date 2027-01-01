@@ -391,12 +391,61 @@ const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh", "fish"];
 /// Wrappers looked through at most, well past any real entry's nesting.
 const MAX_WRAPPERS: usize = 4;
 
+/// Whether a program, by its file name, runs scripts in a language other than
+/// the shell's: `python3.12`, for one.
+fn is_interpreter(name: &str) -> bool {
+    interpreter_options(name).is_some()
+}
+
+/// An interpreter's options that take the next argument as their value, and
+/// those followed by code instead of a script. `None` for other programs.
+fn interpreter_options(name: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    Some(match name.trim_end_matches(|character: char| character.is_ascii_digit() || character == '.') {
+        "python" => (&["-W", "-X"], &["-c"]),
+        "perl" => (&["-I"], &["-e", "-E"]),
+        "ruby" => (&["-I", "-r", "-C"], &["-e"]),
+        "node" => (&["-r", "--require", "--import", "-C", "--conditions"], &["-e", "--eval", "-p", "--print"]),
+        "gjs" | "gjs-console" => (&["-I", "--include-path", "-C", "--coverage-prefix"], &["-c", "--command"]),
+        "java" => (
+            &[
+                "-cp",
+                "-classpath",
+                "--class-path",
+                "-p",
+                "--module-path",
+                "--add-modules",
+                "--add-opens",
+                "--add-exports",
+            ],
+            &[],
+        ),
+        _ => return None,
+    })
+}
+
+/// For a process of an interpreter or a shell, by its executable and command
+/// line, the script it runs, as [`launched_program`] finds it. The inner
+/// `None` is one without a script, which says nothing about the application;
+/// the outer one is any other program.
+pub fn interpreted_program(executable: &Path, cmdline: &[String]) -> Option<Option<String>> {
+    let name = |path: &Path| path.file_name().and_then(|name| name.to_str()).map(str::to_owned).unwrap_or_default();
+    let interprets = |name: &str| is_interpreter(name) || SHELLS.contains(&name);
+    if !interprets(&name(executable)) {
+        return None;
+    }
+    let args: Vec<String> =
+        std::iter::once(executable.to_string_lossy().into_owned()).chain(cmdline.iter().skip(1).cloned()).collect();
+    Some(launched_program(&args).filter(|program| !interprets(&name(Path::new(program)))))
+}
+
 /// The program an Exec line's arguments run, looking through what starts
-/// it: `env` with its options and `VAR=value` settings, `exec`, and a shell
-/// given a command (`sh -c '...'`) or a script. Valve's Steam entry, for one,
-/// is `sh -c 'STEAM_FRAME_FORCE_CLOSE=1 steam %U'`, which runs `steam`, not
-/// `sh`. `None` when no program is left, as for a bare shell.
-pub(crate) fn launched_program(args: &[String]) -> Option<String> {
+/// it: `env` with its options and `VAR=value` settings, `exec`, a shell
+/// given a command (`sh -c '...'`) or a script, and the interpreter of a
+/// script (`python3 /opt/app.py`). Valve's Steam entry, for one, is
+/// `sh -c 'STEAM_FRAME_FORCE_CLOSE=1 steam %U'`, which runs `steam`, not
+/// `sh`. `None` when no program is left, as for a bare shell. A bare
+/// interpreter is a program of its own.
+pub fn launched_program(args: &[String]) -> Option<String> {
     let mut args = args.to_vec();
     for _ in 0..MAX_WRAPPERS {
         let mut rest = args.iter().skip_while(|arg| arg.as_str() == "exec" || is_assignment(arg));
@@ -432,6 +481,21 @@ pub(crate) fn launched_program(args: &[String]) -> Option<String> {
             let operand = operand?;
             // The command is a line for the shell; a script runs as it is.
             args = if command { shell_words(&operand) } else { vec![operand] };
+        } else if let Some((with_value, with_code)) = interpreter_options(name) {
+            let mut rest = rest.peekable();
+            if rest.peek().is_none() {
+                return Some(first.clone());
+            }
+            while let Some(arg) = rest.next() {
+                if with_code.contains(&arg.as_str()) {
+                    return None;
+                } else if with_value.contains(&arg.as_str()) {
+                    rest.next();
+                } else if !arg.starts_with('-') {
+                    return Some(arg.clone());
+                }
+            }
+            return None;
         } else {
             return Some(first.clone());
         }

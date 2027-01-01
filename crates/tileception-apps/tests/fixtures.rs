@@ -152,6 +152,22 @@ fn looks_through_wrappers_for_the_program() {
 }
 
 #[test]
+fn looks_through_interpreters_for_the_script() {
+    let program = |line: &str| {
+        let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        tileception_apps::launched_program(&args)
+    };
+    assert_eq!(program("python3 /opt/tools/script.py").as_deref(), Some("/opt/tools/script.py"));
+    assert_eq!(program("env A=1 /usr/bin/python3.12 -u -W ignore app.py --x").as_deref(), Some("app.py"));
+    assert_eq!(program("python3 -m tool.gui").as_deref(), Some("tool.gui"));
+    assert_eq!(program("java -cp /opt/lib -jar /opt/app.jar").as_deref(), Some("/opt/app.jar"));
+    assert_eq!(program("gjs -m /opt/app.js").as_deref(), Some("/opt/app.js"));
+    assert_eq!(program("python3 -c print()"), None);
+    assert_eq!(program("python3").as_deref(), Some("python3"));
+    assert_eq!(program("pythonish --x").as_deref(), Some("pythonish"));
+}
+
+#[test]
 fn terminals_declare_how_to_start_them() {
     let fixture = Fixture::new();
     fixture.write(

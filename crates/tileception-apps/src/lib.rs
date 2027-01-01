@@ -7,6 +7,7 @@ mod icons;
 
 pub use autostart::{AutostartEntry, autostart_entries, scan_autostart};
 pub use defaults::{Associations, set_default};
+pub use desktop::{interpreted_program, launched_program};
 pub use icons::IconLookup;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -46,8 +47,8 @@ pub struct App {
 
 impl App {
     /// The program the entry runs: its Exec line's first word, or, when that
-    /// is `env` or a shell starting it (`sh -c 'VAR=1 steam'`), the program
-    /// behind it.
+    /// is `env`, a shell or an interpreter starting it (`sh -c 'VAR=1 steam'`,
+    /// `python3 /opt/app.py`), the program or script behind it.
     pub fn program(&self) -> Option<String> {
         desktop::launched_program(&self.args)
     }

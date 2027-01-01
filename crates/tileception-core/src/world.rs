@@ -1593,6 +1593,15 @@ impl World {
         }
     }
 
+    /// Counts a minimized window as minimized right after those of `earlier`
+    /// and before all others.
+    pub fn minimized_after(&mut self, win: WindowId, earlier: &[WindowId]) {
+        let Some(index) = self.minimized.iter().position(|minimized| minimized.window == win) else { return };
+        let minimized = self.minimized.remove(index);
+        let place = self.minimized.iter().take_while(|minimized| earlier.contains(&minimized.window)).count();
+        self.minimized.insert(place, minimized);
+    }
+
     pub fn is_minimized(&self, win: WindowId) -> bool {
         self.minimized.iter().any(|minimized| minimized.window == win)
     }
@@ -3200,6 +3209,23 @@ mod tests {
         assert!(world.restore(WindowId(13), 0.0));
         assert!(world.is_pinned(WindowId(13)));
         assert!(rect_of(&world, WindowId(13)).approx_eq(&pinned, 1e-6));
+    }
+
+    #[test]
+    fn minimized_windows_keep_their_order_whenever_they_arrive() {
+        let order = [WindowId(1), WindowId(2), WindowId(3)];
+        for arrivals in [[1, 2, 3], [3, 2, 1], [2, 3, 1], [3, 1, 2]] {
+            let mut world = four();
+            // Minimized by the user meanwhile, so more recently.
+            assert!(world.minimize(WindowId(4), 0.0));
+            for window in arrivals {
+                let index = usize::try_from(window - 1).unwrap();
+                assert!(world.minimize(WindowId(window), 0.0));
+                world.minimized_after(WindowId(window), &order[..index]);
+            }
+            let expected = [order.as_slice(), &[WindowId(4)]].concat();
+            assert_eq!(world.minimized().collect::<Vec<_>>(), expected, "{arrivals:?}");
+        }
     }
 
     #[test]
