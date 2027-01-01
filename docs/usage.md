@@ -157,6 +157,7 @@ group where the first selected window was. Use **Super+U** to zoom back out, or
 | Super+Alt+Arrow keys        | Resize the focused window in 40-pixel steps                    |
 | Super+J                     | Switch the selection or current split between rows and columns |
 | Super+G                     | Combine selected windows into tabs                             |
+| Super+Z / Super+Shift+Z     | Undo / redo the last change to the layout                      |
 | Super+Tab / Super+Shift+Tab | Switch to the next / previous tab                              |
 | Super+V / Super+Shift+F     | Switch windows between floating and tiled                      |
 | Super+P                     | Pin windows to the screen's edge, or unpin them                |
@@ -180,6 +181,26 @@ window from the corner nearest the pointer. You can change Alt to another
 modifier with `general.drag_modifier` in the config.
 
 In the overview, drag windows directly without holding Alt.
+
+### Undoing layout changes
+
+**Super+Z** takes back the last change to the layout and **Super+Shift+Z** makes
+it again. This covers moving and resizing windows, tabs, switching between rows
+and columns, floating or tiling a window, and pinning. A whole drag is one
+change, and so is a run of **Super+Alt+Arrow keys** on the same window with less
+than a second between presses. You can also type **Undo** or **Redo** in the
+launcher, or run `tileception msg undo` or `tileception msg redo`.
+
+Opening, closing and minimizing windows can't be undone. Windows you opened
+since stay beside their neighbours, and minimized windows stay minimized. If
+**Super+D** has cleared the desk, undoing brings it back first. Undoing leaves
+zoom, focus and saved views alone; it only zooms out when the focused window
+would otherwise be out of view.
+
+Each screen, and each area of a split screen, remembers its last 50 changes
+until you log out. Moving a window to another screen or area is not one of
+them, nor is moving the gap between two areas. Splitting a screen or combining
+its areas forgets that screen's changes.
 
 ### Tabs and floating windows
 

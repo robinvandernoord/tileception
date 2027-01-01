@@ -805,6 +805,9 @@ mod tests {
         let logo_shift = Mods { logo: true, shift: true, ..Default::default() };
         assert_eq!(config.lookup(logo_shift, one), Some(&[Command::Action(Action::SaveView(1))][..]));
         assert_eq!(config.lookup(logo, WHEEL_UP), Some(&[Command::Action(Action::StepInPointer)][..]));
+        let undo_key = xkb::keysym_from_name("z", xkb::KEYSYM_NO_FLAGS).raw();
+        assert_eq!(config.lookup(logo, undo_key), Some(&[Command::Action(Action::Undo)][..]));
+        assert_eq!(config.lookup(logo_shift, undo_key), Some(&[Command::Action(Action::Redo)][..]));
         assert_eq!(config.lookup(Mods::default(), t_key), None);
     }
 

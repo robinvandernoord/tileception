@@ -7,6 +7,10 @@ use crate::geom::{Point, Rect, Xform};
 use crate::layout::Layout;
 use crate::tree::{Axis, Node, NodeId, Side, Tree, WindowId};
 
+mod undo;
+
+pub use undo::ChangeKind;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dir {
     Left,
@@ -251,6 +255,8 @@ pub struct World {
     /// screen when it is split into areas, so a float can reach over the
     /// area beside its own.
     float_room: Option<Rect>,
+    /// The user's latest changes to the layout, to undo and redo.
+    changes: undo::Changes,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -290,6 +296,7 @@ impl World {
             return false;
         }
         self.tree = tree;
+        self.tree.share_removed_space = self.settings.share_removed_space;
         self.floats.clear();
         for (old, rect) in &snapshot.floats {
             if let Some(window_id) = remap.get(old).filter(|window_id| self.tree.is_floating(**window_id)) {
@@ -362,6 +369,7 @@ impl World {
             pins: Vec::new(),
             screen,
             float_room: None,
+            changes: Default::default(),
         }
     }
 
@@ -1772,6 +1780,7 @@ impl World {
                     continue;
                 }
                 cleared.windows.retain(|candidate| candidate != window);
+                cleared.later.retain(|(candidate, _)| candidate != window);
                 cleared.later.push((*window, self.floats.get(window).map(|float| float.rect)));
             }
             // The window worked in since keeps focus when they come back.
@@ -2386,9 +2395,8 @@ impl World {
             .chain(other.tree.windows_in(other.tree.root()))
             .map(|window| (window, window))
             .collect();
-        if self.restore_layout(&snapshot, &remap, now) {
-            self.tree.share_removed_space = self.settings.share_removed_space;
-        } else {
+        self.forget_changes();
+        if !self.restore_layout(&snapshot, &remap, now) {
             // Not expected; the windows still come over, docked anew.
             for window in other.tree.windows_in(other.tree.root()) {
                 let placement = if other.tree.is_floating(window) { Placement::Float } else { Placement::Dock };
@@ -3243,6 +3251,20 @@ mod tests {
         assert_eq!(world.minimized().count(), 4);
         assert!(world.toggle_desk(0.0));
         assert!(same_rects(&rects(&world), &before), "{:?}\nvs {before:?}", rects(&world));
+    }
+
+    #[test]
+    fn a_window_opened_on_a_cleared_desk_and_cleared_twice_comes_back_once() {
+        let mut world = world();
+        world.add_window(WindowId(1), Placement::Dock, 0.0);
+        world.clear_desk(0.0);
+        world.add_window(WindowId(2), Placement::Dock, 0.0);
+        world.clear_desk(0.0);
+        world.restore(WindowId(2), 0.0);
+        world.clear_desk(0.0);
+        assert!(world.bring_back_desk(0.0));
+        world.tree().check_invariants();
+        assert_eq!(world.tree().windows_in(world.tree().root()).len(), 2);
     }
 
     #[test]

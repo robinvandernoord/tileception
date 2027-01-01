@@ -13,12 +13,13 @@ use smithay::{
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Point, SERIAL_COUNTER},
 };
-use tileception_core::{Axis as LayoutAxis, Dir, Node, Side, WindowId};
+use tileception_core::{Axis as LayoutAxis, ChangeKind, Dir, Node, Side, WindowId};
 use tileception_handoff::Source;
 
 use crate::{
     commands::Command,
     config::{Mods, TAP, WHEEL_DOWN, WHEEL_LEFT, WHEEL_RIGHT, WHEEL_UP},
+    gestures::Gesture,
     key_repeat::Repeat,
     state::{GapDrag, MoveDrag, PendingPress, ResizeDrag, Tileception},
 };
@@ -93,6 +94,10 @@ pub enum Action {
     Minimize,
     /// Put a minimized window back where it was: this one, or the last.
     Restore(Option<WindowId>),
+    /// Take back the last change to the layout.
+    Undo,
+    /// Make the last undone change again.
+    Redo,
 }
 
 impl Tileception {
@@ -700,6 +705,86 @@ impl Tileception {
     }
 
     pub fn run(&mut self, action: Action) {
+        let change = match action {
+            Action::Undo | Action::Redo => return self.step_layout_changes(action == Action::Undo),
+            Action::Resize(..) => self.world.focus().map(ChangeKind::ResizeStep),
+            Action::Move(_) | Action::ToggleSplit | Action::ToggleFloat | Action::TogglePin | Action::Group => {
+                Some(ChangeKind::Edit)
+            }
+            _ => None,
+        };
+        // While a drag changes the layout, this is part of its step.
+        let change = change.filter(|_| !self.rearranging());
+        if let Some(kind) = change {
+            self.world.begin_change(kind, self.now());
+        }
+        self.run_action(action);
+        if change.is_some() {
+            self.world.commit_change(self.now());
+        }
+    }
+
+    /// Undoes or redoes a change to the layout of the active area. Ignored
+    /// while a drag or gesture holds on to parts of the layout.
+    fn step_layout_changes(&mut self, back: bool) {
+        if self.rearranging() || self.gesture_holds_layout() {
+            return;
+        }
+        let now = self.now();
+        if !(if back { self.world.undo(now) } else { self.world.redo(now) }) {
+            return;
+        }
+        if let Some(window) = self.fullscreen {
+            self.set_fullscreen(window, false);
+        }
+        // Super+D clears every area of a split screen, so all come back.
+        for index in 0..self.area_count() {
+            self.with_local_area(index, |state| state.world.bring_back_desk(now));
+        }
+        self.lay_out_areas();
+        self.persist_layout();
+    }
+
+    /// Whether a drag or gesture is changing the layout.
+    fn rearranging(&self) -> bool {
+        self.gap_drag.is_some()
+            || self.resize_drag.is_some()
+            || self.move_drag.is_some()
+            || self.gesture.as_ref().is_some_and(Gesture::resizes)
+    }
+
+    /// The user starts dragging something in the layout: until
+    /// `end_layout_drag`, all that changes is one step to undo.
+    fn begin_layout_drag(&mut self) {
+        self.world.begin_change(ChangeKind::Edit, self.now());
+    }
+
+    /// Lets go of whatever is dragged in the layout where it is now.
+    pub(crate) fn end_layout_drag(&mut self) {
+        self.move_drag = None;
+        self.resize_drag = None;
+        self.gap_drag = None;
+        self.world.commit_change(self.now());
+    }
+
+    /// Lets go of the divider or window edge being dragged, if any. A window
+    /// being moved stays held.
+    pub(crate) fn end_resize_drag(&mut self) {
+        if self.resize_drag.take().is_some() | self.gap_drag.take().is_some() {
+            self.world.commit_change(self.now());
+        }
+    }
+
+    /// Ends a drag of a window that leaves this layout.
+    pub(crate) fn drop_layout_drag_of(&mut self, window: WindowId) {
+        let moved = self.move_drag.take_if(|drag| drag.window == window).is_some();
+        let resized = self.resize_drag.take_if(|drag| drag.window == window).is_some();
+        if moved || resized {
+            self.world.cancel_change();
+        }
+    }
+
+    fn run_action(&mut self, action: Action) {
         if let Action::Restore(Some(window)) = action
             && let Some(area) = self.area_for_window(window)
         {
@@ -804,7 +889,7 @@ impl Tileception {
             Action::NotificationMode(Some(mode), until) => self.set_notification_mode(mode, until),
             Action::NotificationMode(None, _) => self.next_notification_mode(),
             Action::Minimap => self.toggle_minimap(),
-            Action::Group => {}
+            Action::Group | Action::Undo | Action::Redo => {}
             Action::Minimize => {
                 if let Some(window_id) = self.world.focus() {
                     self.minimize_window(window_id);
@@ -1088,6 +1173,7 @@ impl Tileception {
         };
         // A pinned window moves as a picture, as a tiled one does, to drop it anywhere.
         let free = self.world.tree().is_floating(window) && !self.world.in_overview() && !self.world.is_pinned(window);
+        self.begin_layout_drag();
         self.move_drag = Some(MoveDrag { window, grab, size, target: None, free, last: position });
     }
 
@@ -1324,7 +1410,8 @@ impl Tileception {
             if self.outputs.boundary_drag.take().is_some() {
                 return;
             }
-            if self.gap_drag.take().is_some() || self.resize_drag.take().is_some() {
+            if self.gap_drag.is_some() || self.resize_drag.is_some() {
+                self.end_layout_drag();
                 self.persist_layout();
                 return;
             }
@@ -1332,6 +1419,7 @@ impl Tileception {
                 if let Some(target) = drag.target {
                     self.world.apply_drop(drag.window, target, now);
                 }
+                self.end_layout_drag();
                 self.apply_layout();
                 self.persist_layout();
                 // A title bar drag began with a press the client saw; close it.
@@ -1366,6 +1454,7 @@ impl Tileception {
                 let centre = shown.content.center();
                 let side_x = if point.x < centre.x { Side::Left } else { Side::Right };
                 let side_y = if point.y < centre.y { Side::Top } else { Side::Bottom };
+                self.begin_layout_drag();
                 self.resize_drag =
                     Some(ResizeDrag { window: shown.window_id, side_x, side_y, edge: None, last: self.pointer });
                 return;
@@ -1415,11 +1504,13 @@ impl Tileception {
             // The gap beside a pinned window resizes its strip; the gap
             // between two pinned along an edge moves their boundary.
             if let Some((window, side)) = self.world.pin_edge_at(point) {
+                self.begin_layout_drag();
                 self.resize_drag =
                     Some(ResizeDrag { window, side_x: side, side_y: side, edge: Some(side), last: self.pointer });
                 return;
             }
             if let Some(drag) = self.gap_at(self.pointer) {
+                self.begin_layout_drag();
                 self.gap_drag = Some(drag);
                 return;
             }

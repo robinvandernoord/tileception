@@ -567,7 +567,7 @@ impl Tileception {
         } else if !self.windows.contains_key(&window) {
             return false;
         }
-        self.move_drag = None;
+        self.drop_layout_drag_of(window);
         // The drag's button goes over with it: let go of it here.
         let buttons = self.handoff.held.release_buttons(source);
         let button = buttons.first().copied().unwrap_or(0);
@@ -1130,12 +1130,7 @@ impl Tileception {
         if windows.arriving.is_some_and(|arriving| arriving.window == window) {
             windows.arriving = None;
         }
-        if self.move_drag.is_some_and(|drag| drag.window == window) {
-            self.move_drag = None;
-        }
-        if self.resize_drag.is_some_and(|drag| drag.window == window) {
-            self.resize_drag = None;
-        }
+        self.drop_layout_drag_of(window);
         self.selection.windows.remove(&window);
         let now = self.now();
         self.world.remove_window(window, now);

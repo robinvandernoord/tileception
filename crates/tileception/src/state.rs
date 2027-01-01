@@ -991,12 +991,7 @@ impl Tileception {
         self.computer_window_gone(window_id);
         self.mark_toplevels_dirty();
         self.window_forgotten(window_id);
-        if self.move_drag.is_some_and(|drag| drag.window == window_id) {
-            self.move_drag = None;
-        }
-        if self.resize_drag.is_some_and(|drag| drag.window == window_id) {
-            self.resize_drag = None;
-        }
+        self.drop_layout_drag_of(window_id);
         if self.fullscreen == Some(window_id) {
             self.fullscreen = None;
         }

@@ -102,6 +102,11 @@ impl Tree {
     }
 
     pub fn restore(snapshot: &LayoutNode, remap: &HashMap<WindowId, WindowId>) -> Option<Self> {
+        struct Restored {
+            node: NodeId,
+            /// It stands in for a split that lost its other children.
+            collapsed: bool,
+        }
         fn visit(
             tree: &mut Tree,
             node: &LayoutNode,
@@ -109,7 +114,8 @@ impl Tree {
             depth: usize,
             seen: &mut std::collections::HashSet<WindowId>,
             desktop: &mut bool,
-        ) -> Result<Option<NodeId>, ()> {
+            joining: &mut Vec<NodeId>,
+        ) -> Result<Option<Restored>, ()> {
             if depth > 64 || tree.slots.len() > 10000 {
                 return Err(());
             }
@@ -138,7 +144,8 @@ impl Tree {
                         .get(&views[*selected])
                         .and_then(|window_id| mapped.iter().position(|mapped_window| mapped_window == window_id))
                         .unwrap_or(0);
-                    Ok(Some(tree.alloc(Node::Tile { views: mapped, selected }, None)))
+                    let node = tree.alloc(Node::Tile { views: mapped, selected }, None);
+                    Ok(Some(Restored { node, collapsed: false }))
                 }
                 LayoutNode::Desktop { floats, shown } => {
                     if *desktop {
@@ -146,7 +153,7 @@ impl Tree {
                     }
                     *desktop = true;
                     tree.slot_mut(tree.desktop).node = Node::Desktop { floats: map_views(floats)?, shown: *shown };
-                    Ok(Some(tree.desktop))
+                    Ok(Some(Restored { node: tree.desktop, collapsed: false }))
                 }
                 LayoutNode::Split { axis, children, weights } => {
                     if children.len() < 2
@@ -158,21 +165,24 @@ impl Tree {
                     let mut kept = Vec::new();
                     let mut sizes = Vec::new();
                     for (child, weight) in children.iter().zip(weights) {
-                        if let Some(child_id) = visit(tree, child, remap, depth + 1, seen, desktop)? {
-                            kept.push(child_id);
+                        if let Some(child) = visit(tree, child, remap, depth + 1, seen, desktop, joining)? {
+                            kept.push(child);
                             sizes.push(*weight);
                         }
                     }
                     match kept.len() {
                         0 => Ok(None),
-                        1 => Ok(kept.pop()),
+                        1 => Ok(kept.pop().map(|child| Restored { collapsed: true, ..child })),
                         _ => {
-                            let parent =
-                                tree.alloc(Node::Split { axis: *axis, children: kept.clone(), weights: sizes }, None);
+                            let children = kept.iter().map(|child| child.node).collect();
+                            let parent = tree.alloc(Node::Split { axis: *axis, children, weights: sizes }, None);
                             for child in kept {
-                                tree.slot_mut(child).parent = Some(parent);
+                                tree.slot_mut(child.node).parent = Some(parent);
+                                if child.collapsed {
+                                    joining.push(child.node);
+                                }
                             }
-                            Ok(Some(parent))
+                            Ok(Some(Restored { node: parent, collapsed: false }))
                         }
                     }
                 }
@@ -180,12 +190,19 @@ impl Tree {
         }
         let mut tree = Tree::new();
         let mut desktop = false;
-        let root = visit(&mut tree, snapshot, remap, 0, &mut Default::default(), &mut desktop).ok()??;
+        let mut joining = Vec::new();
+        let root =
+            visit(&mut tree, snapshot, remap, 0, &mut Default::default(), &mut desktop, &mut joining).ok()??.node;
         if !desktop {
             return None;
         }
         tree.root = root;
         tree.slot_mut(root).parent = None;
+        // A row left where a column was joins the row around it. The root
+        // tells whether the Desktop takes space there, so this comes last.
+        for node in joining {
+            tree.merge_into_parent(node);
+        }
         Some(tree)
     }
 
@@ -619,6 +636,27 @@ impl Tree {
         Some(group)
     }
 
+    /// Puts new windows, arranged as in `group`, on `side` of the node holding
+    /// these tiled windows, with this share of the split. When the windows are
+    /// not together, it goes beside the one of them nearest to that side, and
+    /// without any windows beside everything.
+    pub(crate) fn place_beside(&mut self, group: LayoutNode, windows: &[WindowId], side: Side, share: f64) {
+        let nearest = if side.is_leading() { windows.first() } else { windows.last() };
+        let nearest = nearest.and_then(|window| self.tile_of(*window));
+        let mut target = self.node_holding(windows, side.axis()).or(nearest).unwrap_or(self.root);
+        // At the end of a row, rather than beside the whole row in a new one.
+        if let Node::Split { axis, children, .. } = self.node(target)
+            && *axis == side.axis()
+        {
+            let end = if side.is_leading() { children.first() } else { children.last() };
+            target = *end.expect("a split has children");
+        }
+        let group = self.append(group);
+        self.insert_beside(group, target, side);
+        self.set_share(group, share);
+        self.merge_into_parent(group);
+    }
+
     /// A node's share of its split, among the children that take up room.
     pub fn share_of(&self, node_id: NodeId) -> Option<f64> {
         let parent = self.parent(node_id)?;
@@ -865,8 +903,14 @@ impl Tree {
         let grand = self.parent(split);
         self.replace_child(grand, split, child);
         self.free(split, child);
+        self.merge_into_parent(child);
+    }
 
-        let Some(grandparent) = grand else { return };
+    /// Merges a split into the split around it when both go along the same
+    /// axis; its children keep their proportions. A hidden Desktop takes none
+    /// of their space.
+    fn merge_into_parent(&mut self, child: NodeId) {
+        let Some(grandparent) = self.parent(child) else { return };
         let (Node::Split { axis: parent_axis, .. }, Node::Split { axis: child_axis, .. }) =
             (self.node(grandparent), self.node(child))
         else {
@@ -878,10 +922,12 @@ impl Tree {
         let Node::Split { children: child_children, weights: child_weights, .. } = self.node(child).clone() else {
             unreachable!()
         };
+        let visible: Vec<bool> = child_children.iter().map(|child| self.is_visible(*child)).collect();
         let Node::Split { children, weights, .. } = &mut self.slot_mut(grandparent).node else { unreachable!() };
         let idx = children.iter().position(|candidate| *candidate == child).expect("child of its parent");
         let share = weights[idx];
-        let sum: f64 = child_weights.iter().sum();
+        let sum: f64 =
+            child_weights.iter().zip(&visible).filter(|(_, visible)| **visible).map(|(weight, _)| *weight).sum();
         children.splice(idx..=idx, child_children.iter().copied());
         weights.splice(idx..=idx, child_weights.iter().map(|weight| weight / sum * share));
         for child_id in child_children {

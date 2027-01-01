@@ -149,9 +149,7 @@ impl SessionLockHandler for Tileception {
         self.tap_armed = None;
         self.tap_fired.clear();
         self.end_desk_key();
-        self.move_drag = None;
-        self.resize_drag = None;
-        self.gap_drag = None;
+        self.end_layout_drag();
         // Nothing but black is drawn from the next frame on.
         confirmation.lock();
         self.force_keyboard_focus_sync();

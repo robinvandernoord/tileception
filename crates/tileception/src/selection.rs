@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use smithay::backend::renderer::gles::GlesRenderer;
-use tileception_core::{DropTarget, Point, Rect, WindowId};
+use tileception_core::{ChangeKind, DropTarget, Point, Rect, WindowId};
 
 use crate::{
     Tileception,
@@ -225,7 +225,9 @@ struct Unpin(WindowId);
 impl PointerAction for Unpin {
     fn activate(&self, state: &mut Tileception, _rect: Rect, _point: Point) {
         let now = state.now();
+        state.world.begin_change(ChangeKind::Edit, now);
         state.world.toggle_pin(self.0, now);
+        state.world.commit_change(now);
         state.apply_layout();
         state.persist_layout();
     }
