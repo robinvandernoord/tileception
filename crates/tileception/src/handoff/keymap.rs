@@ -67,7 +67,7 @@ impl Layouts {
 impl Tileception {
     /// This machine's own layout, as configured.
     fn own_keymap(&self) -> Keymap {
-        let (model, layout, variant, options) = self.config.file.keyboard.names();
+        let (model, layout, variant, options) = self.config.keyboard.names();
         Keymap { model, layout, variant, options, active: 0 }
     }
 

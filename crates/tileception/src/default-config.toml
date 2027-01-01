@@ -511,14 +511,17 @@ tray_max_icons = 3
 # enabled = false
 
 [keyboard]
-# US international unless set: AltGr gives accents and dead keys (AltGr+'
-# then e is é), while ' and " type straight away. Any xkb layout works.
+# Unset, the layout is the system's, from /etc/default/keyboard. If that is
+# plain "us" or missing, it is US international: AltGr gives accents and dead
+# keys (AltGr+' then e is é), while ' and " type straight away. Any xkb layout
+# works.
 # layout = "nl"
-# Without an explicit layout, variant defaults to "altgr-intl"; with a layout,
-# it defaults to "". No extra XKB options are set unless specified.
+# With a layout, variant defaults to "". A variant without a layout applies to
+# "us". Setting either ignores the system's keyboard settings. Otherwise,
+# options and model set here replace those that come with the system's layout.
 # variant = ""
 # options = "compose:ralt"
-# Unset uses XKB's default keyboard model; "" also selects that default.
+# "" selects XKB's default keyboard model.
 # model = ""
 repeat_delay = 400
 repeat_rate = 30

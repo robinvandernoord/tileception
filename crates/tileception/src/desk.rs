@@ -69,7 +69,7 @@ impl Tileception {
             return;
         }
         self.end_desk_key();
-        let delay = self.config.file.keyboard.repeat_delay.unwrap_or(400).max(1);
+        let delay = self.config.keyboard.repeat_delay.unwrap_or(400).max(1);
         let timer = Timer::from_duration(Duration::from_millis(delay as u64));
         let token = self.loop_handle.insert_source(timer, |_, _, state| {
             if let Some(held) = &mut state.desk.key {

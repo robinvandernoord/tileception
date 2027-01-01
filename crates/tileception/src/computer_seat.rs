@@ -77,7 +77,7 @@ impl Tileception {
     fn computer_seat(&mut self) -> &mut AgentSeat {
         if self.computer.seat.is_none() {
             let mut seat = self.seat_state.new_wl_seat(&self.display_handle, "agent");
-            let keyboard = &self.config.file.keyboard;
+            let keyboard = &self.config.keyboard;
             let (model, layout, variant, options) = keyboard.names();
             let xkb = smithay::input::keyboard::XkbConfig {
                 layout: &layout,
@@ -299,7 +299,7 @@ impl Tileception {
                     }
                     return self.as_person(std::slice::from_ref(input), None);
                 }
-                let Some(keys) = crate::inject::Keys::new(&self.config.file.keyboard) else {
+                let Some(keys) = crate::inject::Keys::new(&self.config.keyboard) else {
                     return Reach::Not("no keymap".into());
                 };
                 match keys.combo(combo) {
@@ -314,7 +314,7 @@ impl Tileception {
                     }
                     return self.as_person(std::slice::from_ref(input), None);
                 }
-                let Some(keys) = crate::inject::Keys::new(&self.config.file.keyboard) else {
+                let Some(keys) = crate::inject::Keys::new(&self.config.keyboard) else {
                     return Reach::Not("no keymap".into());
                 };
                 match keys.typing(text) {
@@ -334,7 +334,7 @@ impl Tileception {
     /// Presses or releases a key (`shift`, `a`) on the agent's keyboard for
     /// a pointer action, using the current keyboard focus.
     fn computer_hold_key(&mut self, key: &str, state: KeyState, time: u32) -> Reach {
-        let Some(keys) = crate::inject::Keys::new(&self.config.file.keyboard) else {
+        let Some(keys) = crate::inject::Keys::new(&self.config.keyboard) else {
             return Reach::Not("no keymap".into());
         };
         let code = match keys.combo(key) {

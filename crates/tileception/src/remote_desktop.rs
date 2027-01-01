@@ -976,9 +976,9 @@ impl Tileception {
     /// The keymap of `[keyboard]`, compiled once and again only when the
     /// keyboard settings change: compiling one takes milliseconds.
     pub(crate) fn config_keys(&mut self) -> Option<&Keys> {
-        let names = self.config.file.keyboard.names();
+        let names = self.config.keyboard.names();
         if self.typing.keys.as_ref().is_none_or(|(compiled, _)| *compiled != names) {
-            self.typing.keys = Keys::new(&self.config.file.keyboard).map(|keys| (names, keys));
+            self.typing.keys = Keys::new(&self.config.keyboard).map(|keys| (names, keys));
         }
         self.typing.keys.as_ref().map(|(_, keys)| keys)
     }

@@ -722,9 +722,20 @@ to `general.autostart` if an XDG entry already starts it.
 
 ### Keyboard
 
-The default layout is US international with AltGr accents (`us`, `altgr-intl`),
-so apostrophes and quotation marks type immediately instead of acting as dead
-keys. For a plain US layout with Right Alt as a Compose key:
+Tileception picks the keyboard layout for the session and its lock screen from
+the first of these that applies:
+
+1. `layout` or `variant` under `[keyboard]`. The system's keyboard settings are
+   then ignored. A `variant` without a `layout` applies to `us`.
+2. The system's layout in `/etc/default/keyboard`, which the installer sets,
+   with its variant, options and model. Any `options` or `model` under
+   `[keyboard]` replace the system's.
+3. US international with AltGr accents (`us`, `altgr-intl`). Apostrophes and
+   quotation marks type immediately instead of acting as dead keys.
+
+A system layout of plain `us`, without a variant, counts as no preference: you
+get US international, and the system's options and model are not used. For a
+plain US layout with Right Alt as a Compose key:
 
 ```toml
 [keyboard]
@@ -735,16 +746,16 @@ repeat_delay = 400
 repeat_rate = 30
 ```
 
-Use XKB layout, variant and option names. Without an explicit layout, `variant`
-defaults to `"altgr-intl"`; with a layout, it defaults to `""`. No extra XKB
-options are set unless specified. `model` is also accepted if you need to
-specify a keyboard model; unset or `model = ""` uses XKB's default model.
+Use XKB layout, variant and option names. With a `layout`, `variant` defaults
+to `""`. `model` is also accepted if you need to specify a keyboard model;
+`model = ""` uses XKB's default model.
 The example's repeat settings are the defaults:
 wait 400 milliseconds before repeating, then repeat 30 times per second.
 
 Repeat settings apply when you save. Changes to `layout`, `variant`, `options`
 or `model` currently require `tileception msg restart` (which closes open
-windows), logging out and back in, or restarting a nested instance.
+windows), logging out and back in, or restarting a nested instance. The same
+goes for changes to `/etc/default/keyboard`.
 
 ### Touchpad
 

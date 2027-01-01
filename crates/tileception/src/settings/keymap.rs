@@ -1,6 +1,10 @@
 //! Searchable XKB layout and variant choices, using the greeter's catalogue.
 use super::*;
-use crate::{greeter::keymap::Known, text_input::TextInput};
+use crate::{
+    config::Keyboard,
+    greeter::keymap::{Known, short},
+    text_input::TextInput,
+};
 
 #[derive(Clone, PartialEq)]
 enum PointerAction {
@@ -62,6 +66,20 @@ impl Picker {
     }
 }
 
+/// The layouts `keyboard` types with, as people know them.
+fn describe(keyboard: &Keyboard, known: &[Known]) -> String {
+    let name = |(layout, variant): (String, String)| {
+        if (layout.as_str(), variant.as_str()) == ("us", "altgr-intl") {
+            return "US international".to_string();
+        }
+        known
+            .iter()
+            .find(|entry| entry.layout == layout && entry.variant == variant)
+            .map_or_else(|| short(&layout, &variant), |entry| entry.description.clone())
+    };
+    keyboard.layouts().into_iter().map(name).collect::<Vec<_>>().join(", ")
+}
+
 impl Tileception {
     pub(super) fn keymap_text_caret(&mut self, point: Point, extend: bool) {
         let (panel, _, _, _) = self.keymap_layout();
@@ -113,14 +131,9 @@ impl Tileception {
     pub(super) fn open_keymap_picker(&mut self, index: usize) {
         let mut entries = crate::greeter::keymap::catalogue();
         entries.sort_by(|left, right| left.description.cmp(&right.description));
-        entries.insert(
-            0,
-            Known {
-                layout: String::new(),
-                variant: String::new(),
-                description: "System default (US international)".into(),
-            },
-        );
+        let default = Keyboard::default().or_system(Keyboard::system());
+        let description = format!("System default ({})", describe(&default, &entries));
+        entries.insert(0, Known { layout: String::new(), variant: String::new(), description });
         let layout = self.settings.value("keyboard.layout").and_then(toml::Value::as_str);
         let variant = self.settings.value("keyboard.variant").and_then(toml::Value::as_str);
         let current = (layout.unwrap_or("us"), variant.unwrap_or(if layout.is_none() { "altgr-intl" } else { "" }));
