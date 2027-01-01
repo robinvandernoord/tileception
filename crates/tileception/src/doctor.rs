@@ -422,8 +422,8 @@ const REPORT_QUESTION: usize = 1000;
 const REPORT_ANSWER: usize = 3000;
 
 /// The last question and the agent's answer to it, shortened to fit a
-/// new-issue link. None before the first question. What is private is masked
-/// first: half a key or token might not be recognised.
+/// new-issue link. Returns None before the first question. Mask private text
+/// before truncating it, since masking can miss a partial key or token.
 fn last_exchange(messages: &[Message], masker: &Masker) -> Option<String> {
     let asked = messages.iter().rposition(|message| matches!(message, Message::User(_)))?;
     let Message::User(question) = &messages[asked] else { return None };

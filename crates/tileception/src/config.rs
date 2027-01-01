@@ -451,9 +451,9 @@ fn lower(sym: u32) -> u32 {
 pub struct Problem {
     /// Where it is, such as `theme.accent` or `rules #2`; empty for the file.
     pub path: String,
-    /// The line it starts on, counted from 1.
+    /// The setting's starting line, numbered from 1.
     pub line: Option<usize>,
-    /// What is wrong. It can quote the value, which can be a secret.
+    /// Error message. It can quote the setting's value, which may contain a secret.
     pub message: String,
 }
 
@@ -577,7 +577,7 @@ fn describe_steps(steps: &[Step]) -> String {
     text
 }
 
-/// The line of `text` on which `steps` starts.
+/// Returns the line where `steps` starts in `text`.
 fn line_of_steps(text: &str, steps: &[Step]) -> Option<usize> {
     let root = toml::de::DeTable::parse(text).ok()?;
     let mut value = &toml::de::DeValue::Table(root.get_ref().clone());
@@ -600,7 +600,7 @@ fn line_of_steps(text: &str, steps: &[Step]) -> Option<usize> {
     Some(line_at(text, start))
 }
 
-/// The line of `text` that holds the byte at `offset`, counted from 1.
+/// Returns the 1-based line number for byte `offset` in `text`.
 pub fn line_at(text: &str, offset: usize) -> usize {
     text.bytes().take(offset).filter(|byte| *byte == b'\n').count() + 1
 }

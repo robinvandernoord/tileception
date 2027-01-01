@@ -132,8 +132,8 @@ const SAFE_VERBS: [&str; 8] = ["tree", "reload", "volume", "mic", "brightness", 
 /// update manager's read-only `updates`, `updates history` and the like, the
 /// read-only `tileception home status`, `tileception config set
 /// home.enabled ...`, which only read state or touch Tileception's own
-/// settings, `tileception greeter show|get|path ...`, which only read, and
-/// `tileception check`, which changes nothing.
+/// settings, and the read-only commands `tileception greeter show|get|path ...`
+/// and `tileception check`.
 fn tileception_command(command: &str) -> bool {
     let command = command.trim();
     if command.contains(['|', ';', '&', '`', '$', '>', '<', '\n', '\r']) {

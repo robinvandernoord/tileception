@@ -21,7 +21,7 @@ pub fn init(
     state: &mut Tileception,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (mut backend, winit) = winit::init::<GlesRenderer>()?;
-    // The desktop outside chose the GPU; not every driver says which.
+    // The host desktop chooses the GPU. Some drivers do not expose that choice.
     let node = EGLDevice::device_for_display(backend.renderer().egl_context().display())
         .and_then(|device| device.try_get_render_node())
         .ok()

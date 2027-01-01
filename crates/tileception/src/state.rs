@@ -145,7 +145,7 @@ pub struct Tileception {
     pub dmabuf: Option<(DmabufState, DmabufGlobal)>,
     /// What the dmabuf global tells clients, for the dashboard's display to say the same.
     pub dmabuf_feedback: Option<smithay::wayland::dmabuf::DmabufFeedback>,
-    /// What draws the screen, for the system details in feedback.
+    /// Graphics renderer information included with system details in feedback.
     pub graphics: crate::graphics::Renderer,
     pub syncobj_state: Option<DrmSyncobjState>,
     pub cursor_status: CursorImageStatus,

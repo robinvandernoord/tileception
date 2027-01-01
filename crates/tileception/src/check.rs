@@ -1,10 +1,9 @@
-//! `tileception check`: looks at the installation, the running session and the
-//! last logs, and says what is wrong. It changes nothing, asks for no password
-//! and sends nothing.
+//! `tileception check` reports problems with the installation, running session
+//! and recent logs. The check is read-only and runs locally without a password.
 //!
-//! It works from a text console without a session, where the checks that need
-//! one are skipped. Every check runs on a thread of its own with a deadline,
-//! so a service that hangs costs its own answer and not the others'.
+//! Run it from a text console if the session fails to start. Checks that need
+//! a running session are skipped. Each check runs on its own thread with a
+//! deadline so a stalled service affects only its own result.
 
 use std::{
     collections::HashSet,
@@ -29,29 +28,30 @@ const HELP: &str = "\
 Usage: tileception check [--json]
 
 Checks the installation, config, graphics, session, services, login screen
-and last logs, and says what to do about anything that is wrong. It changes
-nothing, asks for no password and sends nothing. Without a running session,
-for example from a text console, the checks that need one are skipped.
+and recent logs. The report suggests how to address any problems.
+The check is read-only and runs locally without a password. You can run it
+from a text console. Checks that require a running session are skipped when
+no session is running.
 
-Private text such as names, addresses and tokens is masked, but masking can
-miss things: read the output before sharing it.
+The check masks names, addresses, tokens and other private text. Some private
+text may remain. Review the output before sharing it.
 
 Options:
   --json        print the same as JSON
   -h, --help    print this help
 
-Each check is ok, warning, failed or skipped. The exit code is 1 when a
-check failed, 2 for wrong arguments and 0 otherwise.
+Each check reports ok, warning, failed or skipped. The exit code is 1 if
+a check fails, 2 for invalid arguments and 0 otherwise.
 ";
 
-/// How long a check may take.
+/// Maximum duration of a check.
 const DEADLINE: Duration = Duration::from_secs(3);
-/// How long one question to a service may take: less than [`DEADLINE`], so
-/// that the check can still say who did not answer.
+/// Timeout for a service request. It expires before [`DEADLINE`] so the check
+/// can identify the unresponsive service.
 const QUERY: Duration = Duration::from_secs(2);
-/// The most characters of a message: enough for a log line.
+/// Maximum message length in characters, enough for a log line.
 const MESSAGE_MAX: usize = 600;
-/// A log larger than both of these is read at its start and its end only.
+/// Read only the start and end when the log exceeds these limits combined.
 const LOG_HEAD: u64 = 256 * 1024;
 const LOG_TAIL: u64 = 1024 * 1024;
 
@@ -66,7 +66,7 @@ enum Status {
     Healthy,
     Warning,
     Failed,
-    /// Does not apply here: no session, or a part switched off or replaced.
+    /// The check requires a session or covers a disabled or replaced component.
     Skipped,
 }
 
@@ -81,7 +81,7 @@ impl Status {
     }
 }
 
-/// What a check found, before masking.
+/// Check result before masking.
 #[derive(Debug, Clone, PartialEq)]
 struct Outcome {
     status: Status,
@@ -105,10 +105,10 @@ fn failed(message: impl Into<String>, next_step: impl Into<String>) -> Outcome {
     Outcome { status: Status::Failed, message: message.into(), next_step: Some(next_step.into()) }
 }
 
-/// One line of the report, masked and safe to print.
+/// One masked entry in the report.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct Finding {
-    /// Stable, for scripts: `install.session_entry`.
+    /// Stable ID for scripts, such as `install.session_entry`.
     #[serde(rename = "id")]
     key: &'static str,
     group: &'static str,
@@ -118,11 +118,10 @@ struct Finding {
     next_step: Option<String>,
 }
 
-/// A check: its id, its name in the report, and the function that does it.
+/// A check's ID, display name, and function.
 type Check = (&'static str, &'static str, fn(&Context) -> Outcome);
 
-/// Every check, in the order of the report. What comes before the dot is the
-/// group.
+/// Checks in report order. The part of the ID before the dot names the group.
 const CHECKS: [Check; 23] = [
     ("install.session_entry", "Session entry", session_entry),
     ("install.helpers", "Helper programs", helpers),
@@ -175,7 +174,7 @@ enum Bus {
 #[derive(Debug, Clone, Default)]
 struct Names {
     owned: HashSet<String>,
-    /// Names whose service D-Bus starts when somebody asks for it.
+    /// Names that D-Bus can activate on demand.
     activatable: HashSet<String>,
 }
 
@@ -188,10 +187,10 @@ impl Names {
 type ListNames = Arc<dyn Fn(Bus) -> Result<Names, String> + Send + Sync>;
 type RunCommand = Arc<dyn Fn(&str, &[&str]) -> Result<String, String> + Send + Sync>;
 
-/// Where the checks look, so tests can point them at a folder and fakes.
+/// Paths and service queries that tests can replace with fixtures.
 #[derive(Clone)]
 struct Environment {
-    /// What system paths are below: `/`.
+    /// Root directory for system paths, normally `/`.
     root: PathBuf,
     /// Tileception's config file.
     config: PathBuf,
@@ -206,7 +205,7 @@ struct Environment {
     wayland_display: Option<String>,
     path: Vec<PathBuf>,
     names: ListNames,
-    /// Runs a program that only reads, and returns its output.
+    /// Runs a read-only command and returns its output.
     run: RunCommand,
 }
 
@@ -219,7 +218,7 @@ impl Environment {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(variable("HOME").unwrap_or_default()).join(".local/state"));
         let runtime = variable("XDG_RUNTIME_DIR").map(PathBuf::from);
-        // A text console may have a session bus without naming it.
+        // The session bus may be available from a text console even if its address is unset.
         let session_bus =
             variable("DBUS_SESSION_BUS_ADDRESS").map(|address| address.to_string_lossy().into_owned()).or_else(|| {
                 let bus = runtime.as_ref()?.join("bus");
@@ -250,8 +249,7 @@ impl Environment {
     }
 }
 
-/// Lists the names on a bus. It asks only the bus itself, which starts no
-/// service.
+/// Lists names directly from the bus without activating any services.
 fn bus_names(bus: Bus, session_bus: Option<&str>) -> Result<Names, String> {
     let builder = match bus {
         Bus::System => zbus::blocking::connection::Builder::system(),
@@ -269,8 +267,8 @@ fn bus_names(bus: Bus, session_bus: Option<&str>) -> Result<Names, String> {
         .map_err(|error| error.to_string())
 }
 
-/// Runs a program and returns its output. One that takes longer than
-/// [`QUERY`] is killed.
+/// Runs a program and returns its output. Kills the process if it exceeds
+/// [`QUERY`].
 fn run_command(program: &str, args: &[&str]) -> Result<String, String> {
     let mut child = Command::new(program)
         .args(args)
@@ -309,7 +307,7 @@ fn run_command(program: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
-/// What the checks share, found before them.
+/// Inputs collected before running the checks.
 struct Context {
     environment: Environment,
     config: ConfigCheck,
@@ -319,22 +317,23 @@ struct Context {
 }
 
 impl Context {
-    /// What to say instead of a check that needs a desktop session.
+    /// Returns a skip result if no desktop session is running.
     fn without_desktop(&self) -> Option<Outcome> {
         if !self.session.running {
             return Some(skipped("needs a running session"));
         }
-        // These leave the desktop's services to the desktop around them.
-        (!self.session.desktop).then(|| skipped("the running Tileception is nested or headless, not a desktop session"))
+        // Nested and headless instances rely on their host desktop's services.
+        (!self.session.desktop)
+            .then(|| skipped("this check requires a desktop session. Tileception is running nested or headless"))
     }
 }
 
 /// The running compositor.
 struct Session {
     outcome: Outcome,
-    /// Whether a compositor is there, also when it does not answer.
+    /// Whether the compositor is running, even if it is unresponsive.
     running: bool,
-    /// Whether it is a login session, not nested or headless.
+    /// Whether the compositor is running as a login session.
     desktop: bool,
     pid: Option<u32>,
 }
@@ -361,7 +360,7 @@ impl Session {
         if open.len() > 1 {
             let count = open.len();
             return Session::none(warning(
-                format!("{count} Tileception instances are running, so the checks that need one were skipped"),
+                format!("{count} Tileception instances are running. Checks that need one were skipped"),
                 "Set TILECEPTION_SOCKET to the socket of the one to check; they are \
                  $XDG_RUNTIME_DIR/tileception-*.sock",
             ));
@@ -369,7 +368,7 @@ impl Session {
         let Some((path, stream)) = open.pop() else {
             return Session::none(match refused {
                 Some((path, error)) => failed(
-                    format!("nothing answers at the command socket {}: {error}", path.display()),
+                    format!("no response from command socket {}: {error}", path.display()),
                     "Tileception probably stopped without cleaning up. Look at the last session's log, then log in \
                      again",
                 ),
@@ -387,8 +386,8 @@ impl Session {
         let answer = match answer {
             // `exchange` takes a reply without a length, as an older
             // compositor sends it. One that exits sends nothing at all.
-            Ok(reply) if reply.trim().is_empty() => Err("it closed the connection without an answer".into()),
-            Ok(reply) if reply.starts_with("error") => Err(format!("it answered with an {}", reply.trim())),
+            Ok(reply) if reply.trim().is_empty() => Err("Tileception closed the connection without replying".into()),
+            Ok(reply) if reply.starts_with("error") => Err(format!("Tileception returned an {}", reply.trim())),
             Ok(_) => Ok(()),
             Err(error) => Err(match error.kind() {
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "no answer in time".to_string(),
@@ -400,21 +399,21 @@ impl Session {
             Ok(()) => okay("a nested or headless Tileception answers commands"),
             Err(error) => failed(
                 format!("Tileception does not answer commands at {}: {error}", path.display()),
-                "It may hang, or have just stopped. Run the check again. If it still fails, keep a copy of the log for \
+                "Tileception may have stalled or just stopped. Run the check again. If it still fails, keep a copy of the log for \
                  a report, then end the session from a text console",
             ),
         };
         Session { outcome, running: true, desktop, pid }
     }
 
-    /// The command sockets to try, or why there are none.
+    /// Returns the candidate command sockets or a finding if none can be selected.
     fn sockets(environment: &Environment) -> Result<Vec<PathBuf>, Outcome> {
         if let Some(socket) = &environment.socket {
             if socket.exists() {
                 return Ok(vec![socket.clone()]);
             }
             return Err(warning(
-                format!("TILECEPTION_SOCKET names {}, which does not exist", socket.display()),
+                format!("TILECEPTION_SOCKET points to a missing socket at {}", socket.display()),
                 "That session has probably ended. Unset TILECEPTION_SOCKET, or open a new terminal",
             ));
         }
@@ -435,8 +434,7 @@ impl Session {
     }
 }
 
-/// Whether the compositor `pid` is a login session, by the same rule `main`
-/// starts it with.
+/// Checks whether `pid` runs a login session using the same rules as `main`.
 fn is_desktop(environment: &Environment, pid: u32) -> bool {
     let read = |name: &str| std::fs::read(environment.system(format!("/proc/{pid}/{name}"))).unwrap_or_default();
     let arguments = read("cmdline");
@@ -452,14 +450,14 @@ fn is_desktop(environment: &Environment, pid: u32) -> bool {
             .any(|variable| variable.starts_with(b"WAYLAND_DISPLAY=") || variable.starts_with(b"DISPLAY="))
 }
 
-/// The config file's outcome, and its `[shell]` section.
+/// Config check result and parsed `[shell]` section.
 struct ConfigCheck {
     outcome: Outcome,
     shell: ShellConfig,
 }
 
 impl ConfigCheck {
-    /// Does not use `config::load`, which writes files.
+    /// Reads the config directly because `config::load` writes files.
     fn read(environment: &Environment) -> ConfigCheck {
         let path = environment.config.display();
         let text = match std::fs::read_to_string(&environment.config) {
@@ -498,19 +496,19 @@ impl ConfigCheck {
         }
         let outcome = warning(
             format!("{path} loads without {}: {}", counted(problems.len(), "setting"), without_values(&problems)),
-            "Correct these settings; docs/configuration.md explains them",
+            "See docs/configuration.md for how to correct these settings",
         );
         ConfigCheck { outcome, shell }
     }
 }
 
-/// An error in a setting and its line, without the value.
+/// Formats a setting error and line number without the value.
 fn toml_error(error: &toml::de::Error, text: &str) -> String {
     on_line(error, text, &explain(error.message()))
 }
 
-/// An error in the TOML itself and its line, without the line's text, which
-/// can be a secret. The parser's messages are fixed: they quote nothing.
+/// Formats a TOML syntax error and line number. The parser uses fixed
+/// messages and omits the potentially sensitive source line.
 fn syntax_error(error: &toml::de::Error, text: &str) -> String {
     on_line(error, text, error.message())
 }
@@ -522,8 +520,8 @@ fn on_line(error: &toml::de::Error, text: &str, message: &str) -> String {
     }
 }
 
-/// Where the settings are that were left out, and what kind of mistake each
-/// is. Never what the file says there: a secret can end up in any setting.
+/// Lists the location and error type for each ignored setting. Any setting
+/// can contain a secret, so omit the values.
 fn without_values(problems: &[Problem]) -> String {
     let describe = |problem: &Problem| {
         let line = problem.line.map(|line| format!("line {line}: ")).unwrap_or_default();
@@ -533,9 +531,9 @@ fn without_values(problems: &[Problem]) -> String {
     problems.iter().map(describe).collect::<Vec<_>>().join("; ")
 }
 
-/// What is wrong with a setting, in words of our own. Errors quote the
-/// rejected value in many ways, so only what is known to be safe is taken
-/// from them: what the deserializer expected, and the name of a missing field.
+/// Summarizes a setting error using only what the deserializer expected or
+/// the name of a missing field. The full error can quote rejected values
+/// in several formats.
 fn explain(error: &str) -> String {
     if error.starts_with("missing field `") {
         return error.into();
@@ -569,9 +567,9 @@ fn executable(path: &Path) -> bool {
 
 // ------------------------------------------------------------------ install
 
-const REINSTALL: &str = "Install Tileception again: the package, or `make install` from a checkout";
+const REINSTALL: &str = "Reinstall the Tileception package or run `make install` from a checkout";
 
-/// The programs the session entry names: its `Exec`, and its `TryExec`.
+/// Reads the programs named by `Exec` and `TryExec` in the session entry.
 fn entry_programs(environment: &Environment) -> Result<(PathBuf, Option<PathBuf>), Outcome> {
     let text = std::fs::read_to_string(environment.system(SESSION_ENTRY)).map_err(|error| {
         let problem = if error.kind() == std::io::ErrorKind::NotFound {
@@ -585,11 +583,12 @@ fn entry_programs(environment: &Environment) -> Result<(PathBuf, Option<PathBuf>
         let value = text.lines().find_map(|line| line.trim().strip_prefix(key)?.trim_start().strip_prefix('='))?;
         value.split_whitespace().next().map(|program| PathBuf::from(program.trim_matches('"')))
     };
-    let exec = program("Exec").ok_or_else(|| failed(format!("{SESSION_ENTRY} starts nothing"), REINSTALL))?;
+    let exec = program("Exec").ok_or_else(|| failed(format!("{SESSION_ENTRY} has no Exec command"), REINSTALL))?;
     Ok((exec, program("TryExec")))
 }
 
-/// The installed compositor: `tileception-session` starts the one beside it.
+/// Returns the installed compositor path. `tileception-session` launches
+/// the binary in its own directory.
 fn installed_program(environment: &Environment) -> Option<PathBuf> {
     Some(entry_programs(environment).ok()?.0.with_file_name("tileception"))
 }
@@ -602,17 +601,20 @@ fn session_entry(context: &Context) -> Outcome {
     };
     let compositor = exec.with_file_name("tileception");
     for program in [Some(exec), try_exec, Some(compositor)].into_iter().flatten() {
-        // A bare name is looked up like the login screen does.
+        // Resolve a bare program name through PATH, as the login screen does.
         let found = if program.is_absolute() {
             executable(&environment.system(&program))
         } else {
             program.to_str().is_some_and(|name| environment.on_path(name))
         };
         if !found {
-            return failed(format!("it needs {}, which is missing or not executable", program.display()), REINSTALL);
+            return failed(
+                format!("the session entry needs {}. The program is missing or not executable", program.display()),
+                REINSTALL,
+            );
         }
     }
-    okay("it and its programs are installed")
+    okay("the session entry and its programs are installed")
 }
 
 fn helpers(context: &Context) -> Outcome {
@@ -629,7 +631,7 @@ fn helpers(context: &Context) -> Outcome {
         .map(|helper| helper.display().to_string())
         .collect();
     if missing.is_empty() {
-        return okay("they are installed");
+        return okay("the helper programs are installed");
     }
     warning(format!("missing or not executable: {}", missing.join(", ")), REINSTALL)
 }
@@ -645,20 +647,20 @@ fn version(context: &Context) -> Outcome {
     };
     let unknown = |why: String| warning(why, "Log out and back in if Tileception was updated since you logged in");
     let Some(pid) = context.session.pid else {
-        return unknown("could not tell which program the running Tileception is".into());
+        return unknown("could not identify the running Tileception executable".into());
     };
     let running = environment.system(format!("/proc/{pid}/exe"));
     let target = match std::fs::read_link(&running) {
         Ok(target) => target,
-        Err(error) => return unknown(format!("could not tell which program the running Tileception is: {error}")),
+        Err(error) => return unknown(format!("could not identify the running Tileception executable: {error}")),
     };
     let restart = "Restart Tileception with `tileception msg restart`, which closes open windows, or log in again";
     if target.to_string_lossy().ends_with(" (deleted)") {
-        return warning("the running Tileception was replaced by another version since it started", restart);
+        return warning("another version replaced the Tileception executable after this session started", restart);
     }
     let file = |path: &Path| std::fs::metadata(path).map(|metadata| (metadata.dev(), metadata.ino())).ok();
     if file(&running) == file(&environment.system(&installed)) {
-        return okay("the running Tileception is the installed one");
+        return okay("Tileception is running the installed executable");
     }
     warning(
         format!("the running Tileception is {}, not the installed {}", target.display(), installed.display()),
@@ -689,7 +691,7 @@ fn graphics_device(context: &Context) -> Outcome {
     let nodes = render_nodes(environment);
     if nodes.is_empty() {
         return warning(
-            "there is no GPU render node in /dev/dri, so drawing is done in software, which is slow",
+            "no GPU render node in /dev/dri. Tileception falls back to slower software rendering",
             "Check that the graphics driver is installed and loaded, and that a virtual machine has 3D acceleration",
         );
     }
@@ -730,7 +732,7 @@ fn graphics_rendering(context: &Context) -> Outcome {
     let software = ["llvmpipe", "softpipe", "software renderer", "software rasterizer"];
     if log.lines().any(|line| !line.contains(" program: ") && software.iter().any(|name| line.contains(name))) {
         return warning(
-            "the session log says drawing was done in software, which is slow",
+            "the session log shows slower software rendering",
             "Check that the graphics driver is installed and loaded, and that a virtual machine has 3D acceleration",
         );
     }
@@ -744,23 +746,23 @@ fn graphics_rendering(context: &Context) -> Outcome {
 
 fn session_bus(context: &Context) -> Outcome {
     let error = match (context.environment.names)(Bus::Session) {
-        Ok(_) => return okay("it answers"),
+        Ok(_) => return okay("the session bus responds"),
         Err(error) => error,
     };
     if context.session.running && context.session.desktop {
         return failed(
-            format!("it does not answer: {error}"),
+            format!("the session bus did not respond: {error}"),
             "Install dbus-user-session, or your distribution's package for a user session bus, and log in again",
         );
     }
     warning(
-        format!("it cannot be reached from here: {error}"),
+        format!("could not reach the session bus: {error}"),
         "Run this as the user who logs in to Tileception, in a login session or on a text console",
     )
 }
 
-/// The names on the session bus, or what to say instead. [`session_bus`]
-/// reports a bus that does not answer.
+/// Returns session bus names or a skip result. [`session_bus`] reports
+/// unresponsive buses.
 fn session_names(context: &Context) -> Result<Names, Outcome> {
     (context.environment.names)(Bus::Session).map_err(|_| skipped("needs the session bus"))
 }
@@ -786,19 +788,18 @@ fn preferred(conf: &str, key: &str) -> Option<Vec<String>> {
         .map(|(_, value)| value.split(';').map(str::trim).filter(|name| !name.is_empty()).map(Into::into).collect())
 }
 
-/// Who serves a portal interface.
+/// Backend selected for a portal interface.
 enum Backend {
-    /// The settings say `none`.
+    /// The settings specify `none`.
     Off,
     Named(String),
-    /// None of the settings' backends does; xdg-desktop-portal then tries GTK.
+    /// The configured backends lack this interface. xdg-desktop-portal tries GTK.
     Fallback,
 }
 
-/// The backend xdg-desktop-portal picks for `interface`: the first one that
-/// is installed and has the interface, from the interface's own list and then
-/// from `default`. `none` in `default` only counts for an interface without a
-/// list.
+/// Selects the first installed backend that supports `interface`. Searches
+/// the interface's list first, then `default`. A `none` entry in `default`
+/// applies only if the interface has no list.
 fn portal_for(environment: &Environment, interface: &str) -> Backend {
     let conf = portals_conf(environment).unwrap_or_default();
     let lists: Vec<_> = [interface, "default"].iter().filter_map(|key| preferred(&conf, key)).collect();
@@ -847,7 +848,7 @@ fn portal_files(context: &Context) -> Outcome {
             REINSTALL,
         );
     }
-    okay("they are installed")
+    okay("the portal files are installed")
 }
 
 fn portal_service(context: &Context) -> Outcome {
@@ -855,7 +856,7 @@ fn portal_service(context: &Context) -> Outcome {
         return outcome;
     }
     match session_names(context) {
-        Ok(names) if names.owned.contains(crate::appearance::NAME) => okay("Tileception's runs"),
+        Ok(names) if names.owned.contains(crate::appearance::NAME) => okay("Tileception's portal backend is running"),
         Ok(_) => failed(
             "Tileception's portal backend is not on the session bus: dark mode, screen sharing and global shortcuts \
              do not work in applications",
@@ -890,8 +891,8 @@ fn portal_wlr(context: &Context) -> Outcome {
     portal_backend(context, "wlr", crate::PORTAL_BACKENDS[1], effect, warning)
 }
 
-/// Whether the portal backend `name` is installed and its `unit` did not
-/// fail. `problem` makes the outcome when something is wrong.
+/// Checks that portal backend `name` is installed and its `unit` has not
+/// failed. Uses `problem` to report issues.
 fn portal_backend(
     context: &Context,
     name: &str,
@@ -908,7 +909,7 @@ fn portal_backend(
     }
     if let Some(outcome) = context.without_desktop() {
         return Outcome {
-            message: format!("{package} is installed. Whether it runs was not checked: {}", outcome.message),
+            message: format!("{package} is installed. Runtime check skipped: {}", outcome.message),
             ..outcome
         };
     }
@@ -946,13 +947,13 @@ fn xwayland(context: &Context) -> Outcome {
     let environment = &context.environment;
     if !environment.on_path("Xwayland") {
         return warning(
-            "it is not installed, so X11 programs do not run",
+            "Xwayland is missing. X11 programs cannot run",
             "Install the xwayland package if you use X11 programs",
         );
     }
     if let Some(outcome) = context.without_desktop() {
         return Outcome {
-            message: format!("it is installed. Whether it runs was not checked: {}", outcome.message),
+            message: format!("Xwayland is installed. Runtime check skipped: {}", outcome.message),
             ..outcome
         };
     }
@@ -968,9 +969,9 @@ fn xwayland(context: &Context) -> Outcome {
         .and_then(|display| display.split('.').next()?.parse::<u32>().ok());
     match display {
         Some(display) if environment.system(format!("/tmp/.X11-unix/X{display}")).exists() => {
-            okay(format!("it runs on display :{display}"))
+            okay(format!("Xwayland is running on display :{display}"))
         }
-        Some(display) => warning(format!("X11 programs are sent to display :{display}, which is gone"), next),
+        Some(display) => warning(format!("X11 programs use display :{display}, which is no longer available"), next),
         None => warning("the session names no X11 display, so X11 programs do not run", next),
     }
 }
@@ -987,7 +988,7 @@ fn polkit(context: &Context) -> Outcome {
     match (environment.names)(Bus::System) {
         Ok(names) if names.available(crate::polkit::AUTHORITY) => {}
         Ok(_) => {
-            return warning(format!("it is not installed: {NO_POLKIT}"), "Install the polkitd and pkexec packages");
+            return warning(format!("polkit is not installed: {NO_POLKIT}"), "Install the polkitd and pkexec packages");
         }
         Err(error) => {
             return warning(
@@ -998,12 +999,15 @@ fn polkit(context: &Context) -> Outcome {
     }
     let helper = crate::polkit::HELPERS.iter().any(|path| environment.system(path).exists());
     if !helper && !environment.system(crate::polkit::HELPER_SOCKET).exists() {
-        return warning(format!("its agent helper is missing: {NO_POLKIT}"), "Install the polkitd package again");
+        return warning(
+            format!("the polkit agent helper is missing: {NO_POLKIT}"),
+            "Install the polkitd package again",
+        );
     }
     okay("it is available")
 }
 
-/// Polkit does not say who the session's agent is, but the log does.
+/// Identifies the session's polkit agent from the log. Polkit does not expose it.
 fn polkit_agent(context: &Context) -> Outcome {
     if !context.config.shell.polkit() {
         return skipped("Tileception's polkit agent is switched off in [shell]");
@@ -1018,7 +1022,9 @@ fn polkit_agent(context: &Context) -> Outcome {
         log.lines().rev().find(|line| !line.contains(" program: ") && line.contains("the polkit authentication agent"))
     });
     match last {
-        Some(line) if line.contains("registered as") => okay("Tileception asks for administrator passwords"),
+        Some(line) if line.contains("registered as") => {
+            okay("Tileception is registered as the polkit authentication agent")
+        }
         Some(line) if line.contains("already exists") => skipped("another polkit agent serves this session"),
         Some(line) => warning(
             format!("Tileception is not the polkit agent: {}", line.rsplit("agent: ").next().unwrap_or(line)),
@@ -1041,7 +1047,7 @@ fn notifications(context: &Context) -> Outcome {
     match session_names(context) {
         Ok(names) if names.owned.contains("org.freedesktop.Notifications") => okay("notifications are received"),
         Ok(_) => failed(
-            "nothing receives notifications on the session bus",
+            "no notification service is registered on the session bus",
             "Look for \"notifications\" in the session's log, then log in again",
         ),
         Err(outcome) => outcome,
@@ -1055,17 +1061,17 @@ fn pipewire(context: &Context) -> Outcome {
         return okay("it is available");
     }
     warning(
-        "its socket is missing: screen sharing does not work, nor does sound that goes through it",
+        "the PipeWire socket is missing. Screen sharing and audio through PipeWire are unavailable",
         "Install the pipewire package and start it with `systemctl --user start pipewire.socket`",
     )
 }
 
-/// Does not use `Atspi::connect`, which switches accessibility on.
+/// Checks availability without calling `Atspi::connect`, which enables accessibility.
 fn accessibility(context: &Context) -> Outcome {
     match session_names(context) {
         Ok(names) if names.available("org.a11y.Bus") => okay("the accessibility bus is available"),
         Ok(_) => warning(
-            "the accessibility bus is missing: screen readers do not work, and computer use sees no controls",
+            "the accessibility bus is missing. Screen readers cannot work, and computer-use tools cannot see controls",
             "Install the at-spi2-core package if you need it",
         ),
         Err(outcome) => outcome,
@@ -1074,8 +1080,8 @@ fn accessibility(context: &Context) -> Outcome {
 
 // ------------------------------------------------------------- login screen
 
-/// The program greetd runs as the login screen, when that is Tileception's:
-/// the test `tileception-setup` uses too. Otherwise what to say.
+/// Returns the Tileception greeter path from greetd or a diagnostic result.
+/// Uses the same check as `tileception-setup`.
 fn greeter_program(environment: &Environment) -> Result<PathBuf, Outcome> {
     let manager = std::fs::read_link(environment.system("/etc/systemd/system/display-manager.service"));
     if !manager.is_ok_and(|unit| unit.file_name().is_some_and(|name| name == "greetd.service")) {
@@ -1083,7 +1089,7 @@ fn greeter_program(environment: &Environment) -> Result<PathBuf, Outcome> {
     }
     let text = std::fs::read_to_string(environment.system(GREETD_CONFIG)).map_err(|error| {
         warning(
-            format!("greetd is the login screen, but {GREETD_CONFIG} could not be read: {error}"),
+            format!("could not read {GREETD_CONFIG} for the greetd login screen: {error}"),
             "Ask an administrator to check that file",
         )
     })?;
@@ -1114,11 +1120,11 @@ fn login_service(context: &Context) -> Outcome {
     let status = "Check `systemctl status greetd`";
     match (environment.run)("systemctl", &["show", "greetd.service", "--property=ActiveState,Result"]) {
         Ok(state) if state.contains("ActiveState=failed") => {
-            failed("greetd, which runs the login screen, failed", "`journalctl -b -u greetd` says why")
+            failed("greetd failed to run the login screen", "Check `journalctl -b -u greetd` for the cause")
         }
         Ok(state) if state.contains("ActiveState=active") => okay("greetd runs Tileception's login screen"),
         Ok(_) => warning(
-            "greetd does not run now, so Tileception's login screen has not started",
+            "greetd is inactive. Tileception's login screen has not started",
             format!("It starts at the next boot if it was just set up. {status}"),
         ),
         Err(error) => warning(format!("could not tell whether greetd runs: {error}"), status),
@@ -1139,7 +1145,7 @@ fn login_settings(context: &Context) -> Outcome {
         Err(error) => {
             return warning(
                 format!("could not read {path}: {error}"),
-                "The login screen has to be able to read it too: make it readable for everyone",
+                "Make the file readable by all users so the login screen can read it",
             );
         }
     };
@@ -1163,13 +1169,13 @@ fn login_settings(context: &Context) -> Outcome {
     };
     failed(
         format!("the login screen ignores {path} and uses the defaults: {error}"),
-        "Correct the file; docs/greeter.md explains the settings",
+        "See docs/greeter.md for how to correct the settings",
     )
 }
 
 // ------------------------------------------------------------- last session
 
-/// A session's log, without its colours.
+/// Session log with ANSI colour codes removed.
 struct Log {
     text: String,
     /// Whether the middle of a long log was left out.
@@ -1199,7 +1205,7 @@ impl Log {
         let mut bytes = Vec::new();
         let cut = length > LOG_HEAD + LOG_TAIL;
         if cut {
-            // The start of a session says how its services came up.
+            // The start of the log records service startup.
             (&mut file).take(LOG_HEAD).read_to_end(&mut bytes)?;
             bytes.push(b'\n');
             file.seek(SeekFrom::Start(length - LOG_TAIL))?;
@@ -1232,11 +1238,11 @@ fn without_ansi(text: &str) -> String {
     out
 }
 
-/// The time and the rest of an error line: `<time> ERROR <where>: <message>`.
+/// Extracts the timestamp and error details from `<time> ERROR <where>: <message>`.
 fn error_line(line: &str) -> Option<(&str, &str)> {
     let (time, rest) = line.split_once(' ')?;
     let rest = rest.trim_start().strip_prefix("ERROR ")?;
-    // What the bar's health light leaves out too. The spans come first.
+    // Skip the same driver errors as the bar's health indicator. Spans precede the target.
     let driver = rest
         .find("smithay::backend::renderer::gles")
         .and_then(|start| rest[start..].split_once(": "))
@@ -1244,14 +1250,14 @@ fn error_line(line: &str) -> Option<(&str, &str)> {
     (!driver).then_some((time, rest))
 }
 
-/// A panic's place. Programs' output has a prefix in the log, so a line that
-/// starts like this is Tileception's own.
+/// Extracts the location of a Tileception panic. Output from other programs
+/// has a log prefix and does not match.
 fn panic_line(line: &str) -> Option<&str> {
     line.strip_prefix("thread '")?.split_once("panicked at ").map(|(_, place)| place.trim_end_matches(':'))
 }
 
-/// An error without what it says about a settings file, which can quote a
-/// rejected value. The checks of those files say what is wrong in them.
+/// Removes settings error details that could quote rejected values. The
+/// settings checks report those errors separately.
 fn quotable(error: &str) -> &str {
     if error.starts_with("tileception::config: ") {
         "tileception::config: a problem with config.toml"
@@ -1300,8 +1306,8 @@ fn log_outcome(log: &Result<Log, NoLog>, name: &str, current: bool) -> Outcome {
 
 // ------------------------------------------------------------------ running
 
-/// Runs `work` on a thread of its own. The caller waits only so long for the
-/// answer, and leaves a thread that is stuck behind.
+/// Runs `work` on a separate thread. The caller can stop waiting at its
+/// deadline even if the worker is still blocked.
 fn on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
@@ -1311,7 +1317,10 @@ fn on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> mp
 }
 
 fn no_answer() -> Outcome {
-    warning("this check got no answer in time", "Something it asks hangs. Run the check again, or log in again first")
+    warning(
+        "this check did not get a response in time",
+        "A request stalled. Run the check again, or log in again first",
+    )
 }
 
 impl Context {
@@ -1360,9 +1369,8 @@ fn examine(environment: Environment, checks: &[Check], deadline: Duration, maske
         .collect()
 }
 
-/// Makes text from elsewhere safe to print and share: one line, without
-/// control characters, masked before it is shortened, because half a token is
-/// no longer recognised.
+/// Formats external text as one line without control characters. Mask it
+/// before truncating it, since masking can miss a partial token.
 fn presentable(text: &str, masker: &Masker) -> String {
     let line: String =
         text.trim().chars().map(|character| if character.is_control() { ' ' } else { character }).collect();
@@ -1389,7 +1397,7 @@ impl Finding {
 #[derive(Serialize)]
 struct Report {
     version: &'static str,
-    /// The worst of the checks.
+    /// Highest severity among the check results.
     status: Status,
     checks: Vec<Finding>,
 }
@@ -1453,8 +1461,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
     Ok(Request::Check { json })
 }
 
-/// `tileception check ...`. Returns the exit code. The caller has to exit
-/// with it: a thread that hangs may still be there.
+/// Runs `tileception check ...` and returns its exit code. The caller must exit
+/// with that code because a worker may still be blocked.
 pub fn run(args: &[String]) -> i32 {
     let (text, code) = match parse(args) {
         Ok(Request::Help) => (HELP.to_string(), 0),
@@ -1468,7 +1476,7 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         }
     };
-    // A reader that stops early, such as `head`, is no failure.
+    // Ignore write errors when a reader such as `head` closes the pipe early.
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(text.as_bytes()).and_then(|()| stdout.flush());
     code

@@ -2,30 +2,30 @@
 
 ## Check the installation
 
-Start with the built-in check. It looks at the installation, config, graphics,
-session, services, login screen and last logs:
+Run the built-in check to diagnose problems with the installation, config,
+graphics, session, services, login screen and recent logs.
 
 ```sh
 tileception check
 ```
 
-It changes nothing, asks for no password and sends nothing. It also works from
-a [text console](#switch-to-a-text-console) when the session does not start.
-Each line starts with one of these:
+The check is read-only and runs locally without a password. If your session
+fails to start, run it from a [text console](#switch-to-a-text-console).
+Each result starts with a status.
 
-- `ok`: nothing wrong was found.
+- `ok`: the check passed.
 - `warning`: something optional is missing, or something may need attention.
   Errors in a log can be old or harmless.
 - `failed`: something Tileception needs is broken or missing.
-- `skipped`: the check does not apply. It may need a running session, or you
-  switched that part off or replaced it.
+- `skipped`: the check does not apply. It may require a running session
+  or cover a disabled or replaced component.
 
-A `Next:` line says what to do about a warning or failure. The exit code is 1
-when a check failed, 2 for wrong arguments and 0 otherwise.
-`tileception check --json` prints the same for scripts.
+A `Next:` line suggests what to do about a warning or failure. The exit code
+is 1 if a check fails, 2 for invalid arguments and 0 otherwise. Use
+`tileception check --json` to get the same report as JSON for scripts.
 
-With several instances running, set `TILECEPTION_SOCKET` to choose one; see
-[A command cannot find the session](#a-command-cannot-find-the-session).
+If several instances are running, set `TILECEPTION_SOCKET` to select the one
+to check. See [A command cannot find the session](#a-command-cannot-find-the-session).
 
 ## Find the logs
 
@@ -283,12 +283,12 @@ from the text console.
 
 [Open an issue](https://github.com/robinvandernoord/tileception/issues) with:
 
-- The output of `tileception check`, and your distribution and release. Names,
-  addresses and tokens are masked, but masking can miss things, so read the
-  output before sharing it.
+- The output of `tileception check` and your distribution and release. The
+  check masks names, addresses and tokens. Review the output for any private
+  text before sharing it.
 - Graphics hardware and driver, and whether this is nested mode or a desktop
-  session. **Include system details** in [Send feedback](usage.md#launcher-and-notifications)
-  fills these in.
+  session. Select **Include system details** in [Send feedback](usage.md#launcher-and-notifications)
+  to add these details.
 - Steps to reproduce the problem and what you expected to happen.
 - Relevant log lines and the smallest config snippet needed to reproduce it.
 

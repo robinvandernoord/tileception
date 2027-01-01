@@ -1,19 +1,18 @@
-//! What draws the screen: the graphics cards, their drivers, OpenGL and the
-//! kernel, for the system details in feedback. Nothing unique to one
-//! computer is read: no serial numbers, UUIDs, bus addresses or output names.
+//! Collects graphics card, driver, OpenGL and kernel details for feedback.
+//! The collection excludes identifiers specific to the machine, including
+//! serial numbers, UUIDs, bus addresses and output names.
 
 use std::{ffi::CStr, fmt::Write as _, path::Path};
 
 use smithay::backend::renderer::gles::{GlesRenderer, ffi};
 
-/// Where distributions keep the names of PCI devices.
+/// Paths distributions use for the PCI device name database.
 const PCI_IDS: [&str; 2] = ["/usr/share/misc/pci.ids", "/usr/share/hwdata/pci.ids"];
 
 /// Longest value shown, in characters.
 const LONGEST: usize = 120;
 
-/// What OpenGL said about the renderer Tileception draws with, asked once when
-/// the renderer is made.
+/// OpenGL renderer information collected once when the renderer is created.
 #[derive(Debug, Default)]
 pub struct Renderer {
     vendor: Option<String>,
@@ -67,7 +66,7 @@ fn text(opengl: &ffi::Gles2, name: ffi::types::GLenum) -> Option<String> {
     field(&text.to_string_lossy())
 }
 
-/// A value fit for one line of the details, None when empty.
+/// Formats a value for one line of system details. Returns None if empty.
 pub fn field(text: &str) -> Option<String> {
     let text: String = text.trim().chars().filter(|character| !character.is_control()).take(LONGEST).collect();
     (!text.is_empty()).then_some(text)
@@ -77,8 +76,8 @@ fn read(path: &Path) -> Option<String> {
     field(&std::fs::read_to_string(path).ok()?)
 }
 
-/// The kernel, every graphics card, and what OpenGL draws with, a line each.
-/// What is unknown is left out.
+/// Lists the kernel, each graphics card and the OpenGL renderer on separate
+/// lines. Omits unavailable details.
 pub fn details(renderer: &Renderer) -> String {
     let ids = PCI_IDS.iter().find_map(|path| std::fs::read(path).ok()).unwrap_or_default();
     let mut details = String::new();
@@ -88,7 +87,7 @@ pub fn details(renderer: &Renderer) -> String {
     details + &describe(renderer, Path::new("/sys"), &String::from_utf8_lossy(&ids))
 }
 
-/// Every graphics card with its kernel driver, from the system below `root`.
+/// Lists graphics cards and their kernel drivers from the system under `root`.
 pub fn cards(root: &Path) -> Vec<String> {
     let ids = PCI_IDS.iter().find_map(|path| std::fs::read(root.join(path.trim_start_matches('/'))).ok());
     gpus(&root.join("sys"), &String::from_utf8_lossy(&ids.unwrap_or_default()), None)
@@ -110,7 +109,7 @@ fn describe(renderer: &Renderer, sys: &Path, ids: &str) -> String {
     details
 }
 
-/// Each graphics card: its model, kernel driver, and whether it is `used`.
+/// Describes each graphics card's model and kernel driver and marks the `used` device.
 fn gpus(sys: &Path, ids: &str, used: Option<(u32, u32)>) -> Vec<String> {
     let mut cards: Vec<(u32, std::path::PathBuf)> = std::fs::read_dir(sys.join("class/drm"))
         .into_iter()
@@ -142,16 +141,16 @@ fn gpus(sys: &Path, ids: &str, used: Option<(u32, u32)>) -> Vec<String> {
         .collect()
 }
 
-/// Whether the card or one of its other nodes, such as its render node, has
-/// this device number.
+/// Checks whether the device number belongs to the card or one of its
+/// other nodes, such as the render node.
 fn is_device(card: &Path, (major, minor): (u32, u32)) -> bool {
     let number = format!("{major}:{minor}");
     let nodes = std::fs::read_dir(card.join("device/drm")).into_iter().flatten().flatten().map(|entry| entry.path());
     std::iter::once(card.to_path_buf()).chain(nodes).any(|node| read(&node.join("dev")).as_ref() == Some(&number))
 }
 
-/// The card's name from `ids`, the text of pci.ids, with its vendor and
-/// device ID.
+/// Looks up the card name in the pci.ids text `ids` using the vendor and
+/// device IDs.
 fn model(device: &Path, ids: &str) -> Option<String> {
     let hex = |name: &str| u16::from_str_radix(read(&device.join(name))?.trim_start_matches("0x"), 16).ok();
     let (vendor, device) = (hex("vendor")?, hex("device")?);
@@ -161,7 +160,7 @@ fn model(device: &Path, ids: &str) -> Option<String> {
         .map(|name| format!("{name} ({numbers})"))
 }
 
-/// The vendor's name, and the device's if it is listed.
+/// Looks up the vendor name and the device name if listed.
 fn pci_names(ids: &str, vendor: u16, device: u16) -> Option<(&str, Option<&str>)> {
     let (vendor, device) = (format!("{vendor:04x}  "), format!("\t{device:04x}  "));
     let mut lines = ids.lines();

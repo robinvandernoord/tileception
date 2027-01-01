@@ -125,12 +125,12 @@ fn issue_url_with_body(title: &str, body: &str) -> String {
 pub struct Feedback {
     title: crate::text_input::TextInput,
     message: crate::text_input::TextInput,
-    /// Masked when collected, so the preview shows what is sent.
+    /// Mask details when collecting them so the preview matches the submission.
     details: Option<String>,
     /// None until the user adds one with the area screenshot tool.
     screenshot: Screenshot,
     /// Doctor's last question and answer, when opened from Doctor; only
-    /// sent once the user checks it. Masked already, like the details.
+    /// sent if the user selects it. Like system details, it is already masked.
     conversation: Option<String>,
     with_conversation: bool,
     selected: Action,
@@ -280,8 +280,8 @@ impl Tileception {
         self.open_feedback(title, None);
     }
 
-    /// Like [`Self::send_feedback`], offering to include `conversation`,
-    /// which is shown and sent as it is: mask it first.
+    /// Opens feedback like [`Self::send_feedback`] and offers to include
+    /// `conversation` verbatim. Mask it before calling.
     pub fn open_feedback(&mut self, title: &str, conversation: Option<String>) {
         // One is open already, waiting for its screenshot.
         if self.is_locked() || self.shot.as_ref().is_some_and(|shot| shot.feedback().is_some()) {
@@ -1046,7 +1046,7 @@ mod tests {
             repeat_text: false,
         };
         let body = feedback.body();
-        // What the user types is theirs; the rest was masked when collected.
+        // Keep the user's text verbatim. The collected details are already masked.
         assert!(body.starts_with(typed));
         assert_eq!(body.matches("From [IP address]\n").count(), 2);
         assert_eq!(

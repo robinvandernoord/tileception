@@ -1,8 +1,7 @@
-//! Hides private text before it is shown for review and sent: keys, tokens,
-//! names and addresses. It works on patterns, so it misses things; whoever
-//! sends the text still has to read it.
+//! Masks keys, tokens, names and addresses before preview and submission.
+//! Pattern matching can miss private text. Review the preview before sending.
 //!
-//! What to look for was learned from `masker()` in t3os's `bin/t3os-doctor`
+//! The patterns draw on `masker()` in t3os's `bin/t3os-doctor`
 //! (<https://github.com/pingdotgg/t3os>, MIT).
 
 use std::{
@@ -22,8 +21,8 @@ const ADDRESS: &str = "[IP address]";
 const HOST: &str = "[host]";
 const USER: &str = "[user]";
 
-/// Names that say nothing about anyone, such as the host names installers
-/// suggest. Masking them would only garble the text, or the placeholders.
+/// Generic names, including hostnames suggested by installers. Leave them
+/// visible to keep the text and placeholders readable.
 const GENERIC: &[&str] = &[
     "localhost",
     "local",
@@ -66,7 +65,7 @@ const GENERIC: &[&str] = &[
     "address",
 ];
 
-/// A pattern of this module, which its tests all run.
+/// Compiles a masking pattern. The tests exercise every pattern.
 fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("the pattern is valid")
 }
@@ -105,7 +104,7 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
         r"|\beyJ[\w-]{5,}(?:\.[\w-]*){2,4}", // JWT
     ))
 });
-/// Values that only what stands before them gives away.
+/// Tokens identified by the label before them.
 static LABELLED_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
         r#"(?i)(\bauthorization["']?\s*[:=]\s*["']?(?:basic|bearer|token)\s+"#,
@@ -126,20 +125,19 @@ static MACS: LazyLock<Regex> = LazyLock::new(|| {
     // BlueZ writes dev_AA_BB_CC_DD_EE_FF.
     pattern(&["[:]", "-", "_"].map(|separator| format!("(?:{hex}{separator}){{5}}{hex}")).join("|"))
 });
-/// The names systemd gives network interfaces after their MAC address.
+/// Network interface names that systemd derives from MAC addresses.
 static MAC_NAMES: LazyLock<Regex> = LazyLock::new(|| pattern(r"\b((?:en|wl|ww)x)[0-9a-f]{12}\b"));
 static IPV6: LazyLock<Regex> = LazyLock::new(|| pattern(r"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*"));
 static IPV4: LazyLock<Regex> = LazyLock::new(|| pattern(r"[0-9]+(?:\.[0-9]+)+"));
 
 pub struct Masker {
     home: Option<Regex>,
-    /// The longest first: one can be part of another.
+    /// Longest name first, since one name can be part of another.
     names: Vec<(Regex, &'static str)>,
 }
 
 impl Masker {
-    /// Masks what belongs to this user on this computer, besides what is
-    /// private anywhere.
+    /// Builds a masker for this user's local names and generally private text.
     pub fn for_this_computer() -> Self {
         let home = std::env::var("HOME").unwrap_or_default();
         let user = crate::builtin_lock::current_user().unwrap_or_default();
@@ -167,8 +165,8 @@ impl Masker {
         }
     }
 
-    /// `text` with what is private replaced by what it was. Masking twice
-    /// changes nothing more.
+    /// Replaces private parts of `text` with labels describing their type.
+    /// Applying the mask twice gives the same result.
     pub fn mask(&self, text: &str) -> String {
         let text = mask_keys(text);
         let text = URL_LOGIN.replace_all(&text, |found: &Captures| {
@@ -231,7 +229,7 @@ fn joins(character: char) -> bool {
     character.is_alphanumeric()
 }
 
-/// Replaces matches whose surroundings, the text before and after, pass.
+/// Replaces matches when the surrounding text passes the predicate.
 fn replace_where(pattern: &Regex, text: &str, with: &str, fits: impl Fn(&str, &str) -> bool) -> String {
     pattern
         .replace_all(text, |found: &Captures| {
@@ -241,8 +239,8 @@ fn replace_where(pattern: &Regex, text: &str, with: &str, fits: impl Fn(&str, &s
         .into_owned()
 }
 
-/// Replaces private key blocks. One without its end goes on for as long as
-/// the lines look like a key.
+/// Replaces private key blocks. Without an end marker, masks only the
+/// consecutive lines that resemble key material.
 fn mask_keys(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -257,7 +255,7 @@ fn mask_keys(text: &str) -> String {
     out + rest
 }
 
-/// How much of what follows a key's first line belongs to the key.
+/// Returns the length of the key block after its first line.
 fn key_length(after: &str) -> Option<usize> {
     let mut lines = after.split_inclusive('\n');
     let first = lines.next()?;

@@ -4,7 +4,7 @@
 //!   `tileception [--nested | --session] [-- command args...]`
 //!   `tileception --greeter` is the login screen, started by greetd.
 //!   `tileception msg <command>` controls a running instance.
-//!   `tileception check` says what is wrong with the installation or session.
+//!   `tileception check` reports problems with the installation or session.
 //!   `tileception config <command>` reads or changes one setting.
 //!
 //! Without a flag, Tileception runs nested when started inside another desktop
@@ -157,8 +157,8 @@ Usage:
   tileception computer-mcp
 
 Starts the Tileception compositor, or with `msg` controls a running one.
-`check` looks for problems with the installation and the session and
-changes nothing (`tileception check --help`).
+`check` runs read-only diagnostics on the installation and session
+(`tileception check --help`).
 `config` reads or changes one setting in config.toml, keeping its comments
 (`tileception config --help`); `greeter` does the same for the login
 screen's settings, asking for an administrator's password to change them
