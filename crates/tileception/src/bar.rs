@@ -121,7 +121,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorWatch {
 /// Whether an error is the GL driver talking through smithay's renderer
 /// (`[GL] ...` from its debug callback or a shader log). Those stay in the
 /// log, but the doctor can do nothing about them, so the bar stays calm.
-fn from_gl_driver(target: &str, message: &str) -> bool {
+pub(crate) fn from_gl_driver(target: &str, message: &str) -> bool {
     target.starts_with("smithay::backend::renderer::gles") && message.starts_with("[GL]")
 }
 

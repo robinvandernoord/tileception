@@ -27,15 +27,15 @@ use crate::{
     password::{Prompt, Purpose},
 };
 
-const AUTHORITY: &str = "org.freedesktop.PolicyKit1";
+pub(crate) const AUTHORITY: &str = "org.freedesktop.PolicyKit1";
 const AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
 const AUTHORITY_INTERFACE: &str = "org.freedesktop.PolicyKit1.Authority";
 const AGENT_PATH: &str = "/org/tileception/PolkitAgent";
 
 /// Where polkit listens for agents on releases without a setuid helper.
-const HELPER_SOCKET: &str = "/run/polkit/agent-helper.socket";
+pub(crate) const HELPER_SOCKET: &str = "/run/polkit/agent-helper.socket";
 /// Where distributions put the setuid helper.
-const HELPERS: [&str; 3] = [
+pub(crate) const HELPERS: [&str; 3] = [
     "/usr/lib/polkit-1/polkit-agent-helper-1",
     "/usr/libexec/polkit-agent-helper-1",
     "/usr/lib/policykit-1/polkit-agent-helper-1",

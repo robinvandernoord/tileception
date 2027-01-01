@@ -132,7 +132,8 @@ const SAFE_VERBS: [&str; 8] = ["tree", "reload", "volume", "mic", "brightness", 
 /// update manager's read-only `updates`, `updates history` and the like, the
 /// read-only `tileception home status`, `tileception config set
 /// home.enabled ...`, which only read state or touch Tileception's own
-/// settings, and `tileception greeter show|get|path ...`, which only read.
+/// settings, and the read-only commands `tileception greeter show|get|path ...`
+/// and `tileception check`.
 fn tileception_command(command: &str) -> bool {
     let command = command.trim();
     if command.contains(['|', ';', '&', '`', '$', '>', '<', '\n', '\r']) {
@@ -145,7 +146,7 @@ fn tileception_command(command: &str) -> bool {
             || matches!(words.as_slice(), ["updates"] | ["updates", "status" | "history" | "kernels" | "log", ..])
             || words.first().is_some_and(|verb| SAFE_VERBS.contains(verb));
     }
-    if command == "tileception home status" {
+    if matches!(command, "tileception home status" | "tileception check" | "tileception check --json") {
         return true;
     }
     // Reading the login screen's settings. A change is always shown first:
@@ -454,6 +455,8 @@ mod tests {
             "tileception msg updates",
             "tileception msg updates history since 2026-11-10",
             "tileception home status",
+            "tileception check",
+            "tileception check --json",
             "tileception config set home.enabled true",
             "tileception config set home.enabled false",
             "tileception greeter show",
@@ -464,6 +467,10 @@ mod tests {
         for risky in [
             "tileception home import",
             "tileception home status; rm -rf ~",
+            "tileception check --json --fix",
+            "tileception check /etc",
+            "tileception check; rm -rf ~",
+            "tileception check --json > ~/.bashrc",
             "tileception config set shell.bar waybar",
             "tileception config set home.enabled yes",
             "tileception greeter write",

@@ -32,6 +32,7 @@ use crate::{
     doctor_policy::{self, DiffLine, Mode, Scope, Sign},
     launcher::Paste,
     markdown::{self, Kind, Piece, Span},
+    mask::Masker,
     read_slots::{ReadSlot, ReadSlots},
     render::OutputElement,
     settings::client::{self, Client},
@@ -421,8 +422,9 @@ const REPORT_QUESTION: usize = 1000;
 const REPORT_ANSWER: usize = 3000;
 
 /// The last question and the agent's answer to it, shortened to fit a
-/// new-issue link. None before the first question.
-fn last_exchange(messages: &[Message]) -> Option<String> {
+/// new-issue link. Returns None before the first question. Mask private text
+/// before truncating it, since masking can miss a partial key or token.
+fn last_exchange(messages: &[Message], masker: &Masker) -> Option<String> {
     let asked = messages.iter().rposition(|message| matches!(message, Message::User(_)))?;
     let Message::User(question) = &messages[asked] else { return None };
     let answer = messages[asked + 1..]
@@ -438,9 +440,9 @@ fn last_exchange(messages: &[Message]) -> Option<String> {
         Some((end, _)) => format!("{}\n[shortened]", &text[..end]),
         None => text.to_string(),
     };
-    let mut text = format!("Last Wizard question:\n{}\n", shorten(question.trim(), REPORT_QUESTION));
+    let mut text = format!("Last Wizard question:\n{}\n", shorten(&masker.mask(question.trim()), REPORT_QUESTION));
     if !answer.is_empty() {
-        text += &format!("\nWizard's answer:\n{}\n", shorten(&answer, REPORT_ANSWER));
+        text += &format!("\nWizard's answer:\n{}\n", shorten(&masker.mask(&answer), REPORT_ANSWER));
     }
     Some(text)
 }
@@ -4025,7 +4027,7 @@ impl Tileception {
                 }
             }
             "report" => {
-                let conversation = last_exchange(&self.doctor.messages);
+                let conversation = last_exchange(&self.doctor.messages, &Masker::for_this_computer());
                 self.open_feedback(arg, conversation);
             }
             "restart" => {
@@ -5831,6 +5833,9 @@ fn doctor_context(mode: &str) -> String {
          - `tileception msg <command>` runs a compositor command, for example `tree` (the layout) or `volume`. \
          `tileception msg help` lists every command; features that are switched on and off rather than \
          configured, such as the rubber duck (`duck`), are only there.\n\
+         - When something does not work, run `tileception check --json` first. It checks the installation, config, \
+         graphics, session, services, login screen and last logs, and gives a next step for every problem. It changes \
+         nothing. Its `warning`s may be harmless, and `skipped` checks do not apply here.\n\
          - Plugins: `tileception msg plugins reload` rescans installed plugin manifests and restarts plugins \
          without restarting Tileception or changing config.toml. Use it after installing or changing a manifest. \
          The launcher query `plugins` shows discovery results and errors. To set up a plugin the user asks \
@@ -6134,7 +6139,8 @@ mod tests {
 
     #[test]
     fn reports_the_last_question_and_answer() {
-        assert_eq!(last_exchange(&[Message::Note("Connected".into())]), None);
+        let masker = Masker::for_this_computer();
+        assert_eq!(last_exchange(&[Message::Note("Connected".into())], &masker), None);
         let messages = [
             Message::User("old".into()),
             Message::Agent("old answer".into()),
@@ -6144,13 +6150,28 @@ mod tests {
             Message::Agent("Airplane mode is on.".into()),
         ];
         assert_eq!(
-            last_exchange(&messages).expect("a question was asked"),
+            last_exchange(&messages, &masker).expect("a question was asked"),
             "Last Wizard question:\nWhy is Wi-Fi off?\n\nWizard's answer:\nChecking.\n\nAirplane mode is on.\n"
         );
         let long = [Message::User("é".repeat(REPORT_QUESTION + 5))];
-        let text = last_exchange(&long).expect("a question was asked");
+        let text = last_exchange(&long, &masker).expect("a question was asked");
         assert!(text.contains(&format!("{}\n[shortened]", "é".repeat(REPORT_QUESTION))));
         assert!(!text.contains("answer"));
+    }
+
+    #[test]
+    fn masks_a_report_before_shortening_it() {
+        let masker = Masker::for_this_computer();
+        let token = format!("ghp_{}", "aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3cD6");
+        let key = format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----", "MIIEvQIBADANBgkq".repeat(8));
+        // Each starts just before the limit and would be cut in two.
+        let messages = [
+            Message::User(format!("{} {token}", "é".repeat(REPORT_QUESTION - 12))),
+            Message::Agent(format!("{}\n{key}", "é".repeat(REPORT_ANSWER - 40))),
+        ];
+        let text = last_exchange(&messages, &masker).expect("a question was asked");
+        assert!(text.contains(" [token]\n") && text.contains("\n[private key]\n"), "{text}");
+        assert!(!text.contains("ghp_") && !text.contains("MIIE") && !text.contains("BEGIN"));
     }
 
     #[test]

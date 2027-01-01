@@ -53,6 +53,7 @@ png = "0.18"
 pulldown-cmark = { version = "0.13", default-features = false }
 cosmic-text = "0.19"
 resvg = "0.47"
+regex = "1"
 image = { version = "0.25", default-features = false, features = [
   "jpeg",
   "png",

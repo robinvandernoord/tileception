@@ -145,6 +145,8 @@ pub struct Tileception {
     pub dmabuf: Option<(DmabufState, DmabufGlobal)>,
     /// What the dmabuf global tells clients, for the dashboard's display to say the same.
     pub dmabuf_feedback: Option<smithay::wayland::dmabuf::DmabufFeedback>,
+    /// Graphics renderer information included with system details in feedback.
+    pub graphics: crate::graphics::Renderer,
     pub syncobj_state: Option<DrmSyncobjState>,
     pub cursor_status: CursorImageStatus,
     /// A frame is already asked for when the animated pointer's next picture is due.
@@ -431,6 +433,7 @@ impl Tileception {
             seat,
             dmabuf: None,
             dmabuf_feedback: None,
+            graphics: Default::default(),
             syncobj_state: None,
             cursor_status: CursorImageStatus::default_named(),
             cursor_wake_pending: false,

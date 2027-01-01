@@ -240,14 +240,20 @@ impl Config {
         for (key, value) in table {
             recover(&mut kept, vec![Step::Key(key)], value, &mut left_out);
         }
-        let problems: Vec<Problem> =
-            left_out.into_iter().map(|(steps, _, message)| Problem { path: describe_steps(&steps), message }).collect();
+        let problems: Vec<Problem> = left_out
+            .into_iter()
+            .map(|(steps, _, message)| Problem {
+                path: describe_steps(&steps),
+                line: line_of_steps(text, &steps),
+                message,
+            })
+            .collect();
         match Config::from_table(kept) {
             Ok(config) => Ok((config, problems)),
             // Not expected: every part kept was checked on the way in.
             Err(error) => Ok((
                 Config::default_config(),
-                vec![Problem { path: String::new(), message: format!("{strict}; {error}") }],
+                vec![Problem { path: String::new(), line: None, message: format!("{strict}; {error}") }],
             )),
         }
     }
@@ -445,6 +451,9 @@ fn lower(sym: u32) -> u32 {
 pub struct Problem {
     /// Where it is, such as `theme.accent` or `rules #2`; empty for the file.
     pub path: String,
+    /// The setting's starting line, numbered from 1.
+    pub line: Option<usize>,
+    /// Error message. It can quote the setting's value, which may contain a secret.
     pub message: String,
 }
 
@@ -566,6 +575,34 @@ fn describe_steps(steps: &[Step]) -> String {
         }
     }
     text
+}
+
+/// Returns the line where `steps` starts in `text`.
+fn line_of_steps(text: &str, steps: &[Step]) -> Option<usize> {
+    let root = toml::de::DeTable::parse(text).ok()?;
+    let mut value = &toml::de::DeValue::Table(root.get_ref().clone());
+    let mut start = 0;
+    for step in steps {
+        let inner = match step {
+            Step::Key(name) => {
+                let (key, inner) = value.as_table()?.iter().find(|(key, _)| key.get_ref() == name)?;
+                start = key.span().start;
+                inner
+            }
+            Step::Index(index) => {
+                let inner = value.as_array()?.get(*index)?;
+                start = inner.span().start;
+                inner
+            }
+        };
+        value = inner.get_ref();
+    }
+    Some(line_at(text, start))
+}
+
+/// Returns the 1-based line number for byte `offset` in `text`.
+pub fn line_at(text: &str, offset: usize) -> usize {
+    text.bytes().take(offset).filter(|byte| *byte == b'\n').count() + 1
 }
 
 /// One line for all problems, for a log or a reply.
@@ -882,6 +919,7 @@ mod tests {
         assert_eq!(config.world_settings().gap, 4.0);
         assert_eq!(config.theme.wallpaper.as_deref(), Some(Path::new("/pictures/sea.png")));
         assert_eq!(paths(&problems), ["general.bogus", "theme.wallpaper_fit"]);
+        assert_eq!((problems[0].line, problems[1].line), (Some(3), Some(6)));
         assert!(problems[1].message.contains("tile"), "{}", problems[1].message);
 
         let defaults = Config::default_config().binds.len();
@@ -897,6 +935,7 @@ mod tests {
         let text = "[[rules]]\napp_id = \"one\"\n[[rules]]\nfloat = true\n[[rules]]\napp_id = \"three\"\nsize = \"big\"\n[[rules]]\ntitle = \"four\"\n";
         let (config, problems) = Config::parse_lenient(text).unwrap();
         assert_eq!(paths(&problems), ["rules #2", "rules #3"]);
+        assert_eq!((problems[0].line, problems[1].line), (Some(3), Some(5)));
         let kept: Vec<_> =
             config.file.rules.iter().map(|rule| rule.app_id.clone().or(rule.title.clone()).unwrap()).collect();
         assert_eq!(kept, ["one", "four"]);
