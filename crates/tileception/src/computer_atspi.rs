@@ -74,6 +74,16 @@ fn has(states: &[u32], state: u32) -> bool {
     states.get((state / 32) as usize).is_some_and(|word| word & (1 << (state % 32)) != 0)
 }
 
+/// Calls a method of a program on the accessibility bus.
+fn call<B, R>(connection: &Connection, bus: &str, path: &str, interface: &str, method: &str, body: &B) -> Option<R>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+    R: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
+{
+    let reply = connection.call_method(Some(bus), path, Some(interface), method, body).ok()?;
+    reply.body().deserialize().ok()
+}
+
 /// A connection to the accessibility bus.
 pub struct Atspi {
     bus: Connection,
@@ -107,8 +117,59 @@ impl Atspi {
         B: serde::Serialize + zbus::zvariant::DynamicType,
         R: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
     {
-        let reply = self.bus.call_method(Some(bus), path, Some(interface), method, body).ok()?;
-        reply.body().deserialize().ok()
+        call(&self.bus, bus, path, interface, method, body)
+    }
+
+    /// The controls of the windows on screen in the compositor's list. Once
+    /// `cancelled`, programs are not asked anything more.
+    pub fn elements(&self, windows: &[Value], cancelled: &dyn Fn() -> bool) -> Vec<Element> {
+        Scan { bus: &self.bus, cancelled }.elements(windows)
+    }
+
+    /// Presses a control: its first action, a click or activation.
+    pub fn press(&self, element: &Element) -> Result<(), String> {
+        let done: Option<bool> =
+            self.call(&element.bus, element.path.as_str(), "org.a11y.atspi.Action", "DoAction", &(0i32,));
+        match done {
+            Some(true) => Ok(()),
+            _ => Err(format!("{} {:?} could not be pressed", element.role, element.name)),
+        }
+    }
+
+    /// Replaces the text of a field.
+    pub fn fill(&self, element: &Element, text: &str) -> Result<(), String> {
+        let done: Option<bool> =
+            self.call(&element.bus, element.path.as_str(), "org.a11y.atspi.EditableText", "SetTextContents", &(text,));
+        match done {
+            Some(true) => Ok(()),
+            Some(false) => Err(format!("{} {:?} rejected the text", element.role, element.name)),
+            // Chromium-based programs offer no editable text this way.
+            None => Err(format!(
+                "{} {:?} cannot be filled through accessibility (Chromium-based programs do not support EditableText)",
+                element.role, element.name
+            )),
+        }
+    }
+}
+
+/// A search for the controls on screen: many small questions, one at a time.
+struct Scan<'a> {
+    bus: &'a Connection,
+    /// Once true, every question counts as unanswered, so the search runs
+    /// out without asking programs anything more.
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl Scan<'_> {
+    fn call<B, R>(&self, bus: &str, path: &str, interface: &str, method: &str, body: &B) -> Option<R>
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+        R: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
+    {
+        if (self.cancelled)() {
+            return None;
+        }
+        call(self.bus, bus, path, interface, method, body)
     }
 
     fn children(&self, bus: &str, path: &str) -> Vec<(String, OwnedObjectPath)> {
@@ -132,7 +193,7 @@ impl Atspi {
     }
 
     /// The controls of the windows on screen in the compositor's list.
-    pub fn elements(&self, windows: &[Value]) -> Vec<Element> {
+    fn elements(&self, windows: &[Value]) -> Vec<Element> {
         let apps: Vec<(String, u32)> = self
             .children("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root")
             .into_iter()
@@ -219,31 +280,6 @@ impl Atspi {
         }
         found
     }
-
-    /// Presses a control: its first action, a click or activation.
-    pub fn press(&self, element: &Element) -> Result<(), String> {
-        let done: Option<bool> =
-            self.call(&element.bus, element.path.as_str(), "org.a11y.atspi.Action", "DoAction", &(0i32,));
-        match done {
-            Some(true) => Ok(()),
-            _ => Err(format!("{} {:?} could not be pressed", element.role, element.name)),
-        }
-    }
-
-    /// Replaces the text of a field.
-    pub fn fill(&self, element: &Element, text: &str) -> Result<(), String> {
-        let done: Option<bool> =
-            self.call(&element.bus, element.path.as_str(), "org.a11y.atspi.EditableText", "SetTextContents", &(text,));
-        match done {
-            Some(true) => Ok(()),
-            Some(false) => Err(format!("{} {:?} rejected the text", element.role, element.name)),
-            // Chromium-based programs offer no editable text this way.
-            None => Err(format!(
-                "{} {:?} cannot be filled through accessibility (Chromium-based programs do not support EditableText)",
-                element.role, element.name
-            )),
-        }
-    }
 }
 
 /// Where a window is drawn, from the compositor's list.
@@ -297,9 +333,54 @@ impl Place {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test assertions should fail immediately on unexpected errors")]
 mod tests {
+    use std::{cell::Cell, os::unix::net::UnixStream};
+
     use serde_json::json;
 
     use super::*;
+
+    /// A program whose every object shows and has two children, so a walk
+    /// through it goes on to [`WALK_LIMIT`]. Ends when the scanner hangs up.
+    fn endless_program(socket: UnixStream) {
+        let bus = zbus::blocking::connection::Builder::async_io_unix_stream(socket)
+            .server(zbus::Guid::generate())
+            .and_then(|builder| builder.p2p().build())
+            .unwrap();
+        let child = || (":1.5", OwnedObjectPath::try_from("/child").unwrap());
+        for message in zbus::blocking::MessageIterator::from(&bus) {
+            let Ok(message) = message else { break };
+            let header = message.header();
+            let sent = match header.member().unwrap().as_str() {
+                "GetChildren" => bus.reply(&header, &vec![child(), child()]),
+                "GetState" => bus.reply(&header, &vec![1u32 << SHOWING, 0]),
+                _ => bus.reply(&header, &ROLES[0]),
+            };
+            if sent.is_err() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_scan_asks_nothing_more() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let program = std::thread::spawn(move || endless_program(theirs));
+        let bus = zbus::blocking::connection::Builder::async_io_unix_stream(ours).p2p().build().unwrap();
+        // Cancelled once ten questions were asked.
+        let asked = Cell::new(0);
+        let cancelled = || {
+            if asked.get() == 10 {
+                return true;
+            }
+            asked.set(asked.get() + 1);
+            false
+        };
+        let found = Scan { bus: &bus, cancelled: &cancelled }.walk(":1.5", "/root");
+        // The root's children, then three questions for each object.
+        assert_eq!(found.len(), 3);
+        bus.close().unwrap();
+        program.join().unwrap();
+    }
 
     #[test]
     fn states_and_roles_are_bit_sets() {

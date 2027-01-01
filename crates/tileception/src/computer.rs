@@ -811,8 +811,12 @@ impl Tileception {
             Ok(())
         });
         let timed_hold = self.computer.timed_hold.take();
-        if let Some(run) = self.computer.run.as_mut() {
-            run.timed_hold = timed_hold;
+        match (self.computer.run.as_mut(), timed_hold) {
+            (Some(run), timed_hold) => run.timed_hold = timed_hold,
+            // The keys themselves ended the run, such as a shortcut that
+            // locks the screen: nothing else lets go of them early.
+            (None, Some(hold)) => self.end_timed_hold(hold),
+            (None, None) => {}
         }
         if let Err(why) = given {
             if let Some(run) = self.computer.run.as_mut() {
