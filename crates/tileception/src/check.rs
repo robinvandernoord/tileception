@@ -796,12 +796,13 @@ enum Backend {
 }
 
 /// The backend xdg-desktop-portal picks for `interface`: the first one that
-/// is installed and has the interface, from the interface's own list or else
-/// from `default`.
+/// is installed and has the interface, from the interface's own list and then
+/// from `default`. `none` in `default` only counts for an interface without a
+/// list.
 fn portal_for(environment: &Environment, interface: &str) -> Backend {
     let conf = portals_conf(environment).unwrap_or_default();
-    let chosen = preferred(&conf, interface).or_else(|| preferred(&conf, "default")).unwrap_or_default();
-    if chosen.iter().any(|name| name == "none") {
+    let lists: Vec<_> = [interface, "default"].iter().filter_map(|key| preferred(&conf, key)).collect();
+    if lists.first().is_some_and(|names| names.iter().any(|name| name == "none")) {
         return Backend::Off;
     }
     let serves = |name: &str| {
@@ -810,7 +811,7 @@ fn portal_for(environment: &Environment, interface: &str) -> Backend {
             .and_then(|portal| preferred(&portal, "Interfaces"))
             .is_some_and(|interfaces| interfaces.iter().any(|served| served == interface))
     };
-    for name in chosen {
+    for name in lists.into_iter().flatten() {
         if name != "*" {
             if serves(&name) {
                 return Backend::Named(name);
@@ -1848,6 +1849,11 @@ mod tests {
             ("default=gtk\norg.freedesktop.impl.portal.FileChooser=kde\n", Status::Skipped),
             ("default=wlr;kde;gtk\n", Status::Skipped),
             ("default=gtk\norg.freedesktop.impl.portal.FileChooser=none\n", Status::Skipped),
+            // wlr cannot serve the interface's own list, so the default is next.
+            ("default=kde\norg.freedesktop.impl.portal.FileChooser=wlr\n", Status::Skipped),
+            ("default=gtk;kde\norg.freedesktop.impl.portal.FileChooser=wlr\n", Status::Failed),
+            // `none` as the default does not switch off an interface with a list.
+            ("default=none\norg.freedesktop.impl.portal.FileChooser=wlr\n", Status::Failed),
         ] {
             computer.write("home/robin/.config/xdg-desktop-portal/portals.conf", &format!("[preferred]\n{conf}"));
             let report = computer.check();
