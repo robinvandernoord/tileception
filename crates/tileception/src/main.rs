@@ -409,8 +409,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         export_session_environment(&state);
         start_portals(argv.iter().any(|argument| argument == RESTARTED));
     }
-    // TILECEPTION_LOGIND makes a nested or headless instance follow logind
-    // too, for tests with a stand-in at DBUS_SYSTEM_BUS_ADDRESS.
+    // Set `TILECEPTION_LOGIND` to enable logind in nested or headless tests with a stand-in at
+    // `DBUS_SYSTEM_BUS_ADDRESS`.
     if state.session_services || std::env::var_os("TILECEPTION_LOGIND").is_some() {
         state.start_sleep_watch();
     }

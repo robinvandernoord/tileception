@@ -165,17 +165,17 @@ struct Areas {
     usable: Rect,
 }
 
-/// How a split screen was divided, for a later session.
+/// Split screen settings and widths saved for the next session.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SavedSplit {
     screen: ScreenKey,
     shares: Vec<f64>,
-    /// What `[outputs]` asked for. Changed since, the setting wins.
+    /// The saved `[outputs]` configuration. A newer setting overrides it.
     configured: Vec<f64>,
 }
 
 impl SavedSplit {
-    /// The widths to give a screen now split as `configured`.
+    /// Returns saved widths if the screen is still split as `configured`.
     fn shares_for(&self, configured: &[f64]) -> Option<&[f64]> {
         let same = self.configured.len() == configured.len()
             && self.configured.iter().zip(configured).all(|(saved, now)| (saved - now).abs() < 1e-6);
@@ -1354,7 +1354,7 @@ impl Tileception {
         true
     }
 
-    /// How each split screen is divided now.
+    /// Returns the current settings and widths for each split screen.
     pub(crate) fn splits(&self) -> Vec<SavedSplit> {
         self.all_outputs()
             .iter()
@@ -1369,8 +1369,7 @@ impl Tileception {
             .collect()
     }
 
-    /// Divides the screens as they were in `splits`, where the same screen
-    /// is still set to be split the same way.
+    /// Restores widths from `splits` on screens with the same split configuration.
     pub(crate) fn restore_splits(&mut self, splits: &[SavedSplit]) {
         for output in self.all_outputs() {
             let Some(index) = self.screen_key(&output).find(splits.iter().map(|split| &split.screen)) else { continue };

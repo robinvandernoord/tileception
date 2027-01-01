@@ -60,7 +60,7 @@ pub enum LayoutNode {
 }
 
 impl LayoutNode {
-    /// Whether a window is in this part of the layout, tiled or floating.
+    /// Checks this part of the layout for a tiled or floating window.
     pub fn contains(&self, window: WindowId) -> bool {
         match self {
             LayoutNode::Split { children, .. } => children.iter().any(|child| child.contains(window)),

@@ -46,17 +46,14 @@ pub struct App {
 }
 
 impl App {
-    /// The program the entry runs: its Exec line's first word, or, when that
-    /// is `env`, a shell or an interpreter starting it (`sh -c 'VAR=1 steam'`,
-    /// `python3 /opt/app.py`), the program or script behind it.
+    /// Returns the first word of the Exec line, looking through `env`, a shell or an interpreter to
+    /// find the program or script (`sh -c 'VAR=1 steam'`, `python3 /opt/app.py`).
     pub fn program(&self) -> Option<String> {
         desktop::launched_program(&self.args)
     }
 
-    /// Whether the entry is known to run another script than `script`: both
-    /// give full paths, which lead to different files. Of an entry for an
-    /// ordinary program or a shell script this cannot be said, since that may
-    /// start `script` itself.
+    /// Checks whether the entry and `script` give absolute paths to different scripts. An entry for
+    /// an ordinary program or shell script may launch `script` itself.
     fn runs_other_script(&self, script: &Path) -> bool {
         desktop::launched_script(&self.args).is_some_and(|runs| are_different_files(Path::new(&runs), script))
     }
@@ -99,8 +96,8 @@ pub struct AppAction {
     pub exec: String,
 }
 
-/// Whether two full paths lead to different files, symlinks followed. A path
-/// that is not full does not say which file it is.
+/// Checks whether two absolute paths resolve to different files after following symlinks. A
+/// relative path cannot identify the file.
 fn are_different_files(one: &Path, other: &Path) -> bool {
     let resolve = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     one.is_absolute() && other.is_absolute() && one != other && resolve(one) != resolve(other)
@@ -167,20 +164,18 @@ impl AppIndex {
         self.apps.get(desktop_id)
     }
 
-    /// The application whose entry runs `program`, compared by file name so
-    /// `/usr/bin/keepassxc` finds `Exec=keepassxc`, and looking through a
-    /// wrapper (see [`App::program`]) so a shell is never mistaken for the
-    /// entry that uses it. An entry giving the full path of another file comes
-    /// last: `/opt/a/main.py` is not `/opt/b/main.py` when both have an entry.
-    /// Of the others, shown entries come first, then the one named after the
-    /// program, then the one with the fewest arguments: `foot` is
-    /// `foot.desktop`, not `foot-server.desktop` with its `foot --server`.
+    /// Finds the app whose entry runs `program`. Match by file name so `/usr/bin/keepassxc` finds
+    /// `Exec=keepassxc`, and unwrap launch commands with [`App::program`]. Entries with an absolute
+    /// path to a different file rank last (for example, `/opt/a/main.py` and `/opt/b/main.py` when
+    /// both have entries). Prefer visible entries, then an entry named after the program, then the
+    /// entry with the fewest arguments. For example, `foot` matches `foot.desktop` before
+    /// `foot-server.desktop` with `foot --server`.
     pub fn by_program(&self, program: &Path) -> Option<&App> {
         self.best_by_program(program, |_| true)
     }
 
-    /// As [`AppIndex::by_program`], for the script an interpreter runs. An
-    /// entry for another script of that name does not count.
+    /// Finds an interpreter script as in [`AppIndex::by_program`], excluding entries that run a
+    /// different script with the same file name.
     pub fn by_script(&self, script: &Path) -> Option<&App> {
         self.best_by_program(script, |app| !app.runs_other_script(script))
     }
@@ -195,12 +190,10 @@ impl AppIndex {
         })
     }
 
-    /// The application a window belongs to, by its Wayland app ID or X11
-    /// class: the entry of that name, else one that declares it
-    /// (`StartupWMClass`), else one that runs a program of that name. Case
-    /// does not matter, since X11 classes are often capitalised. `script` is
-    /// the script the window's process runs, if any: toolkits use its file
-    /// name as the ID, which another script's entry can share.
+    /// Finds the app by Wayland app ID or X11 class. Prefer a desktop entry with that name, then an
+    /// entry declaring it (`StartupWMClass`), then an entry running a program of that name. Ignore
+    /// case because X11 classes often have capital letters. Use `script`, if available, to
+    /// distinguish entries when toolkits use the script file name as the app ID.
     pub fn by_window(&self, app_id: &str, script: Option<&Path>) -> Option<&App> {
         if app_id.is_empty() {
             return None;

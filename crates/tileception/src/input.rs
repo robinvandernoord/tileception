@@ -1480,7 +1480,7 @@ impl Tileception {
             }
             return;
         }
-        // The prompts and the area picker take the wheel from what is under them.
+        // Block scroll events from reaching surfaces under a prompt or the area picker.
         if !self.is_locked() && (self.password_prompt.is_some() || self.resume_asking() || self.shot.is_some()) {
             return;
         }

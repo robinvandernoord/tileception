@@ -111,7 +111,7 @@ pub struct General {
     pub lock_command: Option<String>,
     /// Experimental app-matched layout restoration; opt in explicitly.
     pub restore_layout: bool,
-    /// Ask at the start of a session whether to reopen the last one's windows.
+    /// Show the prompt to reopen windows from the previous session at login.
     pub resume_session: bool,
     /// Enable suspend/resume through the power menu; enabled by default.
     pub suspend_enabled: bool,

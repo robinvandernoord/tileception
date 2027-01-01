@@ -4,8 +4,8 @@
 //! menu, a closed lid, `systemctl suspend` or a nearly empty battery. logind
 //! goes ahead anyway after its delay (five seconds by default).
 //!
-//! A second inhibitor holds a shutdown back until [`crate::resume`] has
-//! written down the open windows, before any app quits.
+//! A second inhibitor delays shutdown until [`crate::resume`] saves the open windows, before apps
+//! quit.
 
 use std::os::fd::OwnedFd;
 
@@ -18,9 +18,9 @@ enum Event {
     Inhibitor(OwnedFd),
     Preparing,
     Woke,
-    /// Held until the session is saved; dropping it lets a shutdown go ahead.
+    /// Shutdown inhibitor. Drop it after saving the session to let shutdown proceed.
     ShutdownInhibitor(OwnedFd),
-    /// The computer is shutting down, or (false) no longer is.
+    /// Whether shutdown has started (true) or been canceled (false).
     Shutdown(bool),
 }
 
@@ -83,7 +83,7 @@ impl Tileception {
             }
             Event::ShutdownInhibitor(descriptor) => self.sleep.shutdown_inhibitor = Some(descriptor),
             Event::Shutdown(true) => {
-                // While it is held, every app is still open.
+                // The inhibitor keeps apps open while the session is saved.
                 let inhibitor = self.sleep.shutdown_inhibitor.take();
                 self.session_shutting_down(inhibitor.is_some());
             }
@@ -125,7 +125,7 @@ impl Tileception {
     }
 }
 
-/// Asks logind to hold back `what` until the descriptor is closed.
+/// Acquires a logind inhibitor for `what` until the descriptor closes.
 fn hold_back(manager: &zbus::blocking::Proxy, what: &str, why: &str) -> zbus::Result<OwnedFd> {
     let descriptor: zbus::zvariant::OwnedFd = manager.call("Inhibit", &(what, "Tileception", why, "delay"))?;
     Ok(descriptor.into())
@@ -146,11 +146,11 @@ fn watch(events: &channel::Sender<Event>) -> zbus::Result<()> {
     let sender = events.clone();
     let shutdown_manager = manager.clone();
     std::thread::Builder::new().name("tileception-shutdown".into()).spawn(move || {
-        let inhibit = || match hold_back(&shutdown_manager, "shutdown", "Remembering the open windows") {
+        let inhibit = || match hold_back(&shutdown_manager, "shutdown", "Saving the open windows") {
             Ok(descriptor) => {
                 let _ = sender.send(Event::ShutdownInhibitor(descriptor));
             }
-            Err(error) => tracing::warn!("could not hold a shutdown back to save the session: {error}"),
+            Err(error) => tracing::warn!("could not delay shutdown to save the session: {error}"),
         };
         inhibit();
         for message in shutdowns {

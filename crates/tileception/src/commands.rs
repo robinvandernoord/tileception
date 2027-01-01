@@ -77,7 +77,7 @@ pub enum Command {
     Unlock,
     /// A key pressed while the power menu is open (not available as text).
     PowerMenuKey(u32),
-    /// A key for the prompt that offers to resume the last session.
+    /// A key press in the session resume prompt.
     ResumeKey(u32),
     /// A key pressed in the feedback confirmation.
     FeedbackKey(u32, crate::config::Mods),

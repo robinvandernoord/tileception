@@ -161,8 +161,7 @@ pub enum Home {
 }
 
 impl Home {
-    /// The same place among other windows: those `remap` gives for its
-    /// neighbours. Neighbours it does not know are left out.
+    /// Returns the same placement with neighbor IDs from `remap`. Skips neighbors without a match.
     fn remapped(&self, remap: &HashMap<WindowId, WindowId>) -> Home {
         let map = |windows: &[WindowId]| windows.iter().filter_map(|window| remap.get(window).copied()).collect();
         match self {
@@ -191,7 +190,7 @@ struct Minimized {
     home: Home,
 }
 
-/// A minimized window and where it goes back to, for a later session.
+/// A minimized window and its restore position in a future session.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SavedMinimized {
     pub window: WindowId,
@@ -1571,8 +1570,8 @@ impl World {
         self.minimized.iter().map(|minimized| minimized.window)
     }
 
-    /// The minimized windows with the places they go back to. Their pins are
-    /// in [`World::snapshot`].
+    /// Returns minimized windows and their restore positions. Their pins are in
+    /// [`World::snapshot`].
     pub fn minimized_homes(&self) -> Vec<SavedMinimized> {
         self.minimized
             .iter()
@@ -1580,9 +1579,8 @@ impl World {
             .collect()
     }
 
-    /// Gives a minimized window the place, and the pin if it had one, of a
-    /// saved window it stands for. `remap` gives the windows that stand for
-    /// the saved ones; neighbours that open later need another call.
+    /// Restores the saved position and any pin for the minimized window identified by `remap`. Call
+    /// again if more neighbors open later.
     pub fn restore_home(&mut self, saved: &SavedMinimized, pins: &[Pin], remap: &HashMap<WindowId, WindowId>) {
         let Some(window) = remap.get(&saved.window).copied().filter(|_| saved.home.is_valid()) else { return };
         let Some(minimized) = self.minimized.iter_mut().find(|minimized| minimized.window == window) else { return };
@@ -1593,8 +1591,8 @@ impl World {
         }
     }
 
-    /// Counts a minimized window as minimized right after those of `earlier`
-    /// and before all others.
+    /// Places a minimized window immediately after the leading windows in `earlier`, ahead of the
+    /// rest.
     pub fn minimized_after(&mut self, win: WindowId, earlier: &[WindowId]) {
         let Some(index) = self.minimized.iter().position(|minimized| minimized.window == win) else { return };
         let minimized = self.minimized.remove(index);
@@ -3134,8 +3132,8 @@ mod tests {
         assert!(same_rects(&rects(&world), &before), "{:?}\nvs {before:?}", rects(&world));
     }
 
-    /// Reopens `old` in a new world under other ids, its minimized windows
-    /// first, as a resumed session does.
+    /// Reopens the windows from `old` with new IDs in a new world. A resumed session reopens
+    /// minimized windows first.
     fn reopened(old: &World, count: u64) -> World {
         let snapshot = old.snapshot();
         let homes = old.minimized_homes();
@@ -3216,7 +3214,7 @@ mod tests {
         let order = [WindowId(1), WindowId(2), WindowId(3)];
         for arrivals in [[1, 2, 3], [3, 2, 1], [2, 3, 1], [3, 1, 2]] {
             let mut world = four();
-            // Minimized by the user meanwhile, so more recently.
+            // The user minimized this window during restore, after the saved windows.
             assert!(world.minimize(WindowId(4), 0.0));
             for window in arrivals {
                 let index = usize::try_from(window - 1).unwrap();

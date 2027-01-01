@@ -392,14 +392,13 @@ const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh", "fish"];
 /// Wrappers looked through at most, well past any real entry's nesting.
 const MAX_WRAPPERS: usize = 4;
 
-/// Whether a program, by its file name, runs scripts in a language other than
-/// the shell's: `python3.12`, for one.
+/// Checks the file name for a non-shell script interpreter such as `python3.12`.
 fn is_interpreter(name: &str) -> bool {
     interpreter_options(name).is_some()
 }
 
-/// An interpreter's options that take the next argument as their value, and
-/// those followed by code instead of a script. `None` for other programs.
+/// Returns interpreter options for separate argument values and options for inline code. Returns
+/// `None` for other programs.
 fn interpreter_options(name: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
     Some(match name.trim_end_matches(|character: char| character.is_ascii_digit() || character == '.') {
         "python" => (&["-W", "-X"], &["-c"]),
@@ -424,10 +423,9 @@ fn interpreter_options(name: &str) -> Option<(&'static [&'static str], &'static 
     })
 }
 
-/// For a process of an interpreter or a shell, by its executable and command
-/// line, the script it runs, as [`launched_program`] finds it. The inner
-/// `None` is one without a script, which says nothing about the application;
-/// the outer one is any other program.
+/// Identifies a shell or interpreter process's script using its executable, command line and
+/// [`launched_program`]. Returns an inner `None` if there is no script to identify the app, or an
+/// outer `None` for other programs.
 pub fn interpreted_program(executable: &Path, cmdline: &[String]) -> Option<Option<String>> {
     let name = |path: &Path| path.file_name().and_then(|name| name.to_str()).map(str::to_owned).unwrap_or_default();
     let interprets = |name: &str| is_interpreter(name) || SHELLS.contains(&name);
@@ -439,30 +437,27 @@ pub fn interpreted_program(executable: &Path, cmdline: &[String]) -> Option<Opti
     Some(launched_program(&args).filter(|program| !interprets(&name(Path::new(program)))))
 }
 
-/// The program an Exec line's arguments run, looking through what starts
-/// it: `env` with its options and `VAR=value` settings, `exec`, a shell
-/// given a command (`sh -c '...'`) or a script, and the interpreter of a
-/// script (`python3 /opt/app.py`). Valve's Steam entry, for one, is
-/// `sh -c 'STEAM_FRAME_FORCE_CLOSE=1 steam %U'`, which runs `steam`, not
-/// `sh`. `None` when no program is left, as for a bare shell. A bare
-/// interpreter is a program of its own.
+/// Identifies the target program or script in an Exec line. Unwraps `env` with options and
+/// `VAR=value` assignments, `exec`, a shell command (`sh -c '...'`), a shell script or an
+/// interpreter (`python3 /opt/app.py`). For example, Valve's Steam entry `sh -c
+/// 'STEAM_FRAME_FORCE_CLOSE=1 steam %U'` resolves to `steam` through `sh`. Returns `None` for a
+/// bare shell and the interpreter's name for a bare interpreter.
 pub fn launched_program(args: &[String]) -> Option<String> {
     launched(args).map(|(program, _)| program)
 }
 
-/// The script an Exec line's arguments run in another language than the
-/// shell's, because they name its interpreter or the file itself does
-/// (`#!/usr/bin/python3`). A shell script is none: it often starts a program
-/// kept elsewhere.
+/// Finds a non-shell script from an explicit interpreter in the Exec line or from the file's
+/// shebang (`#!/usr/bin/python3`). Returns no match for shell scripts because they often launch a
+/// program elsewhere.
 pub(crate) fn launched_script(args: &[String]) -> Option<String> {
     let (program, interpreted) = launched(args)?;
     (interpreted || names_interpreter(Path::new(&program))).then_some(program)
 }
 
-/// Whether a file's first line has an interpreter run it.
+/// Checks the file's shebang for a non-shell interpreter.
 fn names_interpreter(file: &Path) -> bool {
     let mut start = Vec::new();
-    // A program named without its directory is not looked for.
+    // Check only absolute paths.
     if !file.is_absolute()
         || !file.is_file()
         || fs::File::open(file).and_then(|file| file.take(256).read_to_end(&mut start)).is_err()
@@ -475,7 +470,7 @@ fn names_interpreter(file: &Path) -> bool {
     })
 }
 
-/// [`launched_program`], and whether an interpreter was named to run it.
+/// Returns the result of [`launched_program`] with a flag for an explicit interpreter.
 fn launched(args: &[String]) -> Option<(String, bool)> {
     let mut args = args.to_vec();
     for _ in 0..MAX_WRAPPERS {

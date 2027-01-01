@@ -325,8 +325,8 @@ Reducing the number of areas combines their windows side by side in the last
 area that remains, each keeping its layout. Setting `split = 1` or removing it
 puts everything back into one layout. Widths dragged by hand (see
 [Using Tileception](usage.md#split-screens)) last until Tileception restarts or
-`split` is changed; they are not written to the config. They also return when you
-[resume the last session](#resuming-the-last-session).
+`split` changes. The config does not store these widths. Tileception
+restores them when you [resume the last session](#resuming-the-last-session).
 
 While any screen is split, `general.restore_layout` does not save or restore
 layouts.
@@ -721,23 +721,23 @@ to `general.autostart` if an XDG entry already starts it.
 
 ## Resuming the last session
 
-Tileception can offer to open your windows again after a restart. This is off
-by default. Turn on **Resume last session** under **Settings > Lock & session**,
-or set:
+Tileception can prompt you to reopen your windows after a restart. The prompt
+is off by default. Turn on **Resume last session** under **Settings > Lock & session**,
+or add this to your config.
 
 ```toml
 [general]
 resume_session = true
 ```
 
-From then on, each new session first asks whether to
-[resume where you left off](usage.md#resuming-the-last-session). While the
-setting is on, Tileception keeps the app IDs and positions of your open
-windows in `~/.local/state/tileception/session.toml`, without their titles or
-contents. Turning it off deletes that file.
+At the start of each session, Tileception prompts you to
+[resume where you left off](usage.md#resuming-the-last-session). While enabled,
+Tileception saves app IDs and window positions in
+`~/.local/state/tileception/session.toml` and omits titles and contents. Turn
+off the setting to delete that file.
 
-`general.restore_layout` is a separate setting: it only puts windows back when
-you open the apps yourself. You don't need it to resume a session.
+Use `general.restore_layout` to restore window positions when you open apps
+yourself. Session resume works independently of this setting.
 
 Nested instances never save or resume a session.
 

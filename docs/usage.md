@@ -402,28 +402,28 @@ If a game keeps the grab, switch back to it or close it before typing elsewhere.
 
 ### Resuming the last session
 
-With [`resume_session`](configuration.md#resuming-the-last-session) on,
-Tileception asks after a restart, or when you log in again, whether to resume
-where you left off. The prompt lists the apps that were open.
+Enable [`resume_session`](configuration.md#resuming-the-last-session) to see a
+prompt after a restart or when you log in again. It lists the apps that were
+open in your previous session.
 
-- **Resume** (**Enter**) starts those apps and puts their windows back: on the
-  same screen and [split area](#split-screens), with the same tiles, tabs,
-  floating positions, pins and saved views. Windows that were minimized are
-  minimized again, and go back to their old place when you restore them. The
-  widths of split areas return too, unless you changed `split` since.
-- **Start fresh** (**Escape**) opens nothing and forgets the old session.
+- Choose **Resume** (**Enter**) to reopen the listed apps and restore their
+  windows to the same screen and [split area](#split-screens). Tileception
+  restores tiles, tabs, floating positions, pins and saved views. Minimized
+  windows stay minimized and return to their old positions when you restore
+  them. Split areas keep their saved widths unless you changed `split`.
+- Choose **Start fresh** (**Escape**) to discard the saved session without
+  reopening any of its windows.
 
-Tileception starts each app the way the launcher does, so documents, browser
-tabs and terminal sessions only return if the app restores them itself.
-Dialogs and programs without a desktop entry are not reopened, and a window
-that was fullscreen returns to its tile. If a screen is no longer connected,
-its windows open on the screen in use.
+Tileception uses the launcher to open apps. Each app must restore
+its own documents, browser tabs or terminal sessions. Tileception skips
+dialogs and programs without a desktop entry. Fullscreen windows return to
+their tiles. Windows from disconnected screens open on the screen in use.
 
-An app with several windows opens them one by one, a few seconds apart, since
-some apps bring back all their windows themselves. Apps that already start
-with the session are not started twice. Tileception stops waiting for missing
-windows after a minute. A notification then names the apps whose windows did
-not come back, including programs without a desktop entry.
+Tileception waits a few seconds between attempts to reopen an app's windows,
+giving the app time to restore them on its own. Apps that already start with
+the session can open automatically without a second launch. After a minute,
+Tileception stops waiting for missing windows. A notification lists the apps
+whose windows did not reopen, including programs without a desktop entry.
 
 ### Launcher and notifications
 

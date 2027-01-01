@@ -295,7 +295,7 @@ pub struct Tileception {
     pub bar: crate::bar::Bar,
     pub tray: crate::tray::Tray,
     pub persistence: crate::persistence::Persistence,
-    /// Reopening the last session's windows.
+    /// State for saving and reopening sessions.
     pub resume: crate::resume::Resume,
     pub idle: crate::idle::Idle,
     pub game: crate::game::GameMode,

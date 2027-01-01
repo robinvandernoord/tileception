@@ -486,7 +486,7 @@ const FIELDS: &[Field] = &[
         6,
         "general.resume_session",
         "Resume last session",
-        "Ask at login whether to reopen your apps and windows.",
+        "Prompt at login to reopen apps and restore their windows.",
         Control::Toggle,
     ),
     field(6, "general.welcome", "Welcome launcher", "Show the launcher on an empty desktop.", Control::Toggle),

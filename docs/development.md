@@ -241,16 +241,16 @@ send separate events at your own pace, as handoff pages do. For example, run
 `touch down 0 300 400`, `touch down 1 380 400`, `touch move 0 300 380` and
 `touch up 0`.
 
-Headless instances neither save nor restore windows between runs. Set
-`TILECEPTION_PERSIST_HEADLESS=1` to try `general.restore_layout` and
-`general.resume_session` there. Give the instance its own `HOME`, or
-`XDG_STATE_HOME` and `XDG_CONFIG_HOME`, so that it does not overwrite your
-desktop's `layout.toml` and `session.toml`.
+Headless instances skip saving and restoring windows between runs by default.
+To test `general.restore_layout` and `general.resume_session`, set
+`TILECEPTION_PERSIST_HEADLESS=1`. Give the instance its own `HOME` or set both
+`XDG_STATE_HOME` and `XDG_CONFIG_HOME` to isolate its `layout.toml` and
+`session.toml` from your desktop's files.
 
-Headless and nested instances don't follow logind either. To try sleep and
-shutdown, run a stand-in for `org.freedesktop.login1` on a bus of its own, and
-start the instance with `TILECEPTION_LOGIND=1` and `DBUS_SYSTEM_BUS_ADDRESS`
-set to that bus.
+Headless and nested instances ignore logind by default. To test sleep and
+shutdown, run a stand-in for `org.freedesktop.login1` on a dedicated bus.
+Start Tileception with `TILECEPTION_LOGIND=1` and point
+`DBUS_SYSTEM_BUS_ADDRESS` to that bus.
 
 ### Computer use
 

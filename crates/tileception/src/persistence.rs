@@ -39,7 +39,7 @@ struct WriterState<T> {
     closed: bool,
 }
 
-/// Writes the latest of what it is given to its file, on a thread of its own.
+/// Writes the latest submitted value to the file on a dedicated thread.
 pub(crate) struct Writer<T: Serialize + Send + 'static> {
     shared: Arc<(Mutex<WriterState<T>>, Condvar)>,
     thread: Option<JoinHandle<()>>,
@@ -152,9 +152,9 @@ impl Tileception {
         }
     }
 
-    /// Lays the context area out as `layout`, with the open windows that
-    /// `matched` gives for its own. Other open windows are added beside them.
-    /// False, with nothing changed, when the layout is not valid.
+    /// Applies `layout` to the context area, using `matched` to map saved windows to open windows.
+    /// Places other open windows alongside them. Returns false and leaves the area unchanged if the
+    /// layout is invalid.
     pub(crate) fn lay_out_saved(
         &mut self,
         layout: &LayoutSnapshot,
@@ -181,14 +181,14 @@ impl Tileception {
         true
     }
 
-    /// The windows will be placed some other way.
+    /// Clears pending layout restore so another restore path can place the windows.
     pub(crate) fn forget_saved_layout(&mut self) {
         self.persistence.saved = None;
         self.persistence.matched.clear();
     }
 
-    /// Whether this instance keeps its windows for the next one: the
-    /// desktop does, a nested or headless one leaves the files alone.
+    /// Checks whether this instance saves windows across sessions. Desktop instances save them.
+    /// Nested and headless instances leave the files alone by default.
     pub(crate) fn keeps_session(&self) -> bool {
         !self.nested && (self.headless.is_none() || std::env::var_os("TILECEPTION_PERSIST_HEADLESS").is_some())
     }
@@ -288,7 +288,7 @@ fn layout_path() -> PathBuf {
     state_file("layout.toml")
 }
 
-/// A file in Tileception's state directory.
+/// Returns the path to a file in Tileception's state directory.
 pub(crate) fn state_file(name: &str) -> PathBuf {
     let root = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)

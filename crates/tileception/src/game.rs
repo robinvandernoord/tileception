@@ -805,12 +805,12 @@ fn window_pid(state: &Tileception, window: &smithay::desktop::Window) -> Option<
     u32::try_from(credentials.pid).ok()
 }
 
-/// What a window's process says about the app it belongs to.
+/// Desktop entry and script identified from a window's process.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct WindowProgram {
-    /// The desktop entry that runs it.
+    /// The desktop entry that launches the program or script.
     pub entry: Option<String>,
-    /// The script it runs, when it is an interpreter.
+    /// The script run by the interpreter, if any.
     pub script: Option<PathBuf>,
 }
 
@@ -821,8 +821,7 @@ pub(crate) fn window_program(state: &Tileception, window: &smithay::desktop::Win
         .unwrap_or_default()
 }
 
-/// The entry that runs a process's program: for an interpreter, the script
-/// it runs, never the interpreter itself.
+/// Finds the desktop entry for the process's program. For an interpreter, look up its script.
 fn program_of(process: &Process, apps: &AppIndex) -> WindowProgram {
     if let Some(app) = &process.flatpak {
         let entry = apps.get(&format!("{app}.desktop")).map(|app| app.desktop_id.clone());
@@ -836,7 +835,7 @@ fn program_of(process: &Process, apps: &AppIndex) -> WindowProgram {
         let entry = programs.find_map(|program| apps.by_program(program)).map(|app| app.desktop_id.clone());
         return WindowProgram { entry, script: None };
     };
-    // Started as `python3 main.py`, its directory says which one it is.
+    // For `python3 main.py`, use the working directory to identify the script.
     let script = script.map(PathBuf::from).map(|script| match &process.cwd {
         Some(cwd) if cwd.join(&script).is_file() => cwd.join(script),
         _ => script,
@@ -1326,13 +1325,13 @@ mod tests {
             program_of(&process, &fixture.apps()).entry
         };
         assert_eq!(entry(Some("/opt/viewer/view"), &["view", "a.png"]).as_deref(), Some("viewer.desktop"));
-        // Started by a name of its own, such as a wrapper's.
+        // The process started under a distinct name, such as a wrapper name.
         assert_eq!(entry(Some("/opt/viewer/view-bin"), &["/opt/viewer/view"]).as_deref(), Some("viewer.desktop"));
         let script = entry(Some("/usr/bin/python3.12"), &["python3", "-u", "/opt/tools/script.py"]);
         assert_eq!(script.as_deref(), Some("script.desktop"));
         let explicit = entry(Some("/usr/bin/python3.12"), &["python3", "/opt/tools/explicit.py"]);
         assert_eq!(explicit.as_deref(), Some("explicit.desktop"));
-        // Scripts that share a file name are told apart by their path.
+        // Use paths to distinguish scripts with the same file name.
         fixture.entry("alpha", "python3 /opt/alpha/main.py", "");
         fixture.entry("beta", "python3 /opt/beta/main.py", "");
         for name in ["alpha", "beta"] {
@@ -1341,9 +1340,10 @@ mod tests {
             assert_eq!(found, Some(format!("{name}.desktop")));
         }
         assert_eq!(entry(Some("/usr/bin/python3"), &["python3", "/home/me/other.py"]), None);
-        // One without an entry is not the app that shares its file name.
+        // A script without its own entry must stay unmatched even if it shares a file name with an
+        // app.
         assert_eq!(entry(Some("/usr/bin/python3"), &["python3", "/opt/gamma/main.py"]), None);
-        // What a program opened does not say which program it is.
+        // An open file does not identify the program that opened it.
         assert_eq!(entry(Some("/usr/bin/other"), &["other", "/opt/viewer/view"]), None);
     }
 
@@ -1362,7 +1362,7 @@ mod tests {
         };
         let found = program_of(&process(&directory), &fixture.apps());
         assert_eq!(found, WindowProgram { entry: None, script: Some(directory.join("main.py")) });
-        // Gone from there, it can be any.
+        // With no matching file in the working directory, the script path is unknown.
         let found = program_of(&process(&fixture.root), &fixture.apps());
         assert_eq!(found.entry.as_deref(), Some("alpha.desktop"));
     }

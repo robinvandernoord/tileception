@@ -126,7 +126,7 @@ fn a_full_path_tells_programs_of_one_name_apart() {
     fixture.write("apps/alpha.desktop", &entry("python3 /opt/alpha/main.py"));
     fixture.write("apps/beta.desktop", &entry("python3 -u /opt/beta/main.py --window"));
     fixture.write("apps/gamma.desktop", &(entry("/opt/gamma/main.py") + "NoDisplay=true\n"));
-    // A link to the program is the program, and a bare name may be it.
+    // A symlink matches its target, and a bare name may match either path.
     let real = fixture.write("real/tool", "");
     let link = fixture.0.join("link/tool");
     fs::create_dir_all(link.parent().unwrap()).unwrap();
@@ -150,7 +150,7 @@ fn a_script_is_not_the_entry_of_another_script() {
     let fixture = Fixture::new();
     let entry = |exec: &str| format!("[Desktop Entry]\nType=Application\nName=Any\nExec={exec}\n");
     fixture.write("apps/alpha.desktop", &entry("env A=1 python3 /opt/alpha/main.py"));
-    // Run by its own first line, and a shell script that can start another.
+    // A script with an interpreter shebang and a shell wrapper for another program.
     let direct = fixture.write("direct/tool.py", "#!/usr/bin/env python3\nprint()\n");
     let wrapper = fixture.write("bin/viewer", "#!/bin/sh\nexec python3 /opt/viewer/viewer\n");
     fixture.write("apps/direct.desktop", &entry(direct.to_str().unwrap()));
@@ -164,14 +164,14 @@ fn a_script_is_not_the_entry_of_another_script() {
     assert_eq!(by_script(Path::new("/opt/other/tool.py")), None);
     assert_eq!(by_script(Path::new("/opt/viewer/viewer")), Some("viewer.desktop"));
 
-    // The file name as the window's ID does not say which script it is.
+    // Scripts can share an app ID based on their file name.
     let by_window = |app_id: &str, script: Option<&str>| {
         index.by_window(app_id, script.map(Path::new)).map(|app| app.desktop_id.as_str())
     };
     assert_eq!(by_window("main.py", Some("/opt/alpha/main.py")), Some("alpha.desktop"));
     assert_eq!(by_window("main.py", Some("/opt/beta/main.py")), None);
     assert_eq!(by_window("main.py", None), Some("alpha.desktop"));
-    // An ID that names the entry does.
+    // An app ID matching the desktop entry identifies the app.
     assert_eq!(by_window("alpha", Some("/opt/beta/main.py")), Some("alpha.desktop"));
 }
 
