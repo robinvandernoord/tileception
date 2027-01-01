@@ -562,7 +562,7 @@ impl Tileception {
             }
             press(self, *key, KeyState::Pressed, &mut time);
             if let Some(millis) = hold.filter(|_| index + 1 == strokes.len()) {
-                self.computer_let_go_later(held.clone(), *key, millis);
+                self.let_go_later(held.clone(), *key, millis, true);
                 continue;
             }
             press(self, *key, KeyState::Released, &mut time);
@@ -573,31 +573,15 @@ impl Tileception {
         Reach::Done
     }
 
-    /// Schedules the agent's keyboard to release `key`, then `held`, after
-    /// `millis` milliseconds without blocking the compositor.
-    fn computer_let_go_later(&mut self, held: Vec<Keycode>, key: Keycode, millis: u32) {
-        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-        let timer = Timer::from_duration(std::time::Duration::from_millis(u64::from(millis)));
-        let inserted = self.loop_handle.insert_source(timer, move |_, _, state| {
-            let Some(keyboard) = state.computer.seat.as_ref().and_then(|agent| agent.seat.get_keyboard()) else {
-                return TimeoutAction::Drop;
-            };
-            let mut time = (state.now() * 1000.0) as u32;
-            for code in std::iter::once(key).chain(held.iter().rev().copied()) {
-                time += 1;
-                keyboard.input::<(), _>(
-                    state,
-                    code,
-                    KeyState::Released,
-                    SERIAL_COUNTER.next_serial(),
-                    time,
-                    |_, _, _| FilterResult::Forward,
-                );
-            }
-            TimeoutAction::Drop
-        });
-        if let Err(error) = inserted {
-            tracing::warn!("computer use: could not time the held key: {error}");
+    /// Releases `key`, then the modifiers in `held`, on the agent's keyboard.
+    pub(crate) fn computer_let_go(&mut self, held: &[Keycode], key: Keycode) {
+        let Some(keyboard) = self.computer.seat.as_ref().and_then(|agent| agent.seat.get_keyboard()) else { return };
+        let mut time = (self.now() * 1000.0) as u32;
+        for code in std::iter::once(key).chain(held.iter().rev().copied()) {
+            time += 1;
+            keyboard.input::<(), _>(self, code, KeyState::Released, SERIAL_COUNTER.next_serial(), time, |_, _, _| {
+                FilterResult::Forward
+            });
         }
     }
 

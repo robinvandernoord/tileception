@@ -623,6 +623,15 @@ fn unsendable(args: &[String]) -> Option<String> {
 
 /// Sends one command to the running compositor and returns its reply.
 pub fn request(args: &[String]) -> std::io::Result<String> {
+    request_over(args, |_| Ok(()))
+}
+
+/// Like [`request`], showing the connection to `opened` before the command is
+/// sent. Shutting a clone of it down gives the command up.
+pub fn request_over(
+    args: &[String],
+    opened: impl FnOnce(&UnixStream) -> std::io::Result<()>,
+) -> std::io::Result<String> {
     let path = match std::env::var_os("TILECEPTION_SOCKET") {
         Some(socket) => PathBuf::from(socket),
         None => match std::env::var("WAYLAND_DISPLAY") {
@@ -632,7 +641,9 @@ pub fn request(args: &[String]) -> std::io::Result<String> {
             Err(_) => only_socket()?,
         },
     };
-    exchange(UnixStream::connect(&path)?, &args.join(" "))
+    let stream = UnixStream::connect(&path)?;
+    opened(&stream)?;
+    exchange(stream, &args.join(" "))
 }
 
 /// Sends `command` and reads the whole reply; an error when the connection

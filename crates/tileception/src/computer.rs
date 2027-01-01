@@ -402,6 +402,8 @@ pub struct Computer {
     consent: Consent,
     /// Calls waiting for the person's answer.
     waiting: Vec<(u64, ComputerCommand)>,
+    /// The last key held down for a set time, for a run to take along.
+    pub(crate) timed_hold: Option<crate::inject::TimedHold>,
 }
 
 impl Default for Computer {
@@ -414,6 +416,7 @@ impl Default for Computer {
             seat: None,
             consent: Consent::default(),
             waiting: Vec::new(),
+            timed_hold: None,
         }
     }
 }
@@ -446,6 +449,8 @@ struct Run {
     /// Buttons and modifiers held by `MouseDown` until the matching `MouseUp`
     /// or until the run ends for any reason.
     held: Vec<(Button, Vec<String>)>,
+    /// The key of the `HoldKey` being waited for.
+    timed_hold: Option<crate::inject::TimedHold>,
 }
 
 /// A finished observation's text, waiting for its picture.
@@ -551,10 +556,13 @@ impl Tileception {
         }
     }
 
-    /// Takes the active run and releases its held buttons and modifiers.
+    /// Takes the active run and releases its held buttons and keys.
     /// This prevents stuck drags and modifiers that affect the user's typing.
     fn computer_end_run(&mut self) -> Option<Run> {
         let mut run = self.computer.run.take()?;
+        if let Some(hold) = run.timed_hold.take() {
+            self.end_timed_hold(hold);
+        }
         for (button, modifiers) in std::mem::take(&mut run.held).into_iter().rev() {
             let release = Inject::Button { button: button.code(), pressed: false };
             for input in std::iter::once(release).chain(hold(&modifiers, false)) {
@@ -651,6 +659,8 @@ impl Tileception {
                 if self.computer.run.as_ref().is_some_and(|run| self.reply_awaited(run.request)) {
                     return answer(self, Err("computer act: the actions before these are still running".into()));
                 }
+                // One given up by its sender, before its timer noticed.
+                self.computer_end_run();
                 let budget = budget(&ComputerCommand::Act(steps.clone(), look.clone()));
                 let started = Instant::now();
                 self.computer.run = Some(Run {
@@ -670,11 +680,14 @@ impl Tileception {
                     take: None,
                     stopped: None,
                     held: Vec::new(),
+                    timed_hold: None,
                 });
                 // From the event loop: the reply can only be sent once this
                 // command has returned, and the first action may fail.
-                let inserted = self.loop_handle.insert_source(Timer::immediate(), |_, _, state| {
-                    state.computer_next();
+                let inserted = self.loop_handle.insert_source(Timer::immediate(), move |_, _, state| {
+                    if state.computer_runs(request) {
+                        state.computer_next();
+                    }
                     TimeoutAction::Drop
                 });
                 if let Err(error) = inserted {
@@ -721,11 +734,27 @@ impl Tileception {
         self.windows.keys().map(|window| window.0).collect()
     }
 
+    /// Whether `request` is the active run and its sender still waits for it.
+    /// Ends it when the sender does not: it timed out or was given up.
+    fn computer_runs(&mut self, request: u64) -> bool {
+        if self.computer.run.as_ref().is_none_or(|run| run.request != request) {
+            return false;
+        }
+        let awaited = self.reply_awaited(request);
+        if !awaited {
+            self.computer_end_run();
+        }
+        awaited
+    }
+
     /// Does the next step, or observes once there is none.
     fn computer_next(&mut self) {
         // Allowed or started while the screen was already locked.
         self.computer_lock_changed();
         let Some(run) = self.computer.run.as_mut() else { return };
+        let request = run.request;
+        // The last step is over, and its timer let go of the key.
+        run.timed_hold = None;
         let Some(step) = run.steps.pop_front() else {
             let run = self.computer_end_run().expect("checked above");
             let mut report = json!({ "ran": run.done, "of": run.total, "waited_ms": run.waited });
@@ -770,6 +799,7 @@ impl Tileception {
             },
             _ => {}
         }
+        self.computer.timed_hold = None;
         let given = inputs.and_then(|inputs| {
             for input in inputs {
                 if self.computer_give(input)?
@@ -780,6 +810,10 @@ impl Tileception {
             }
             Ok(())
         });
+        let timed_hold = self.computer.timed_hold.take();
+        if let Some(run) = self.computer.run.as_mut() {
+            run.timed_hold = timed_hold;
+        }
         if let Err(why) = given {
             if let Some(run) = self.computer.run.as_mut() {
                 run.stopped = Some(format!("the next action was not done: {why}"));
@@ -795,17 +829,20 @@ impl Tileception {
         }
         self.schedule_render();
         let timer = Timer::from_duration(POLL);
-        let inserted = self.loop_handle.insert_source(timer, |_, _, state| {
-            if state.computer_waited() { TimeoutAction::Drop } else { TimeoutAction::ToDuration(POLL) }
+        let inserted = self.loop_handle.insert_source(timer, move |_, _, state| {
+            if state.computer_waited(request) { TimeoutAction::Drop } else { TimeoutAction::ToDuration(POLL) }
         });
         if let Err(error) = inserted {
             tracing::warn!("computer use: {error}");
         }
     }
 
-    /// Checks whether the screen settled after a step; goes on when it has.
-    /// True once the waiting is over.
-    fn computer_waited(&mut self) -> bool {
+    /// Checks whether the screen settled after a step of `request`; goes on
+    /// when it has. True once the waiting is over.
+    fn computer_waited(&mut self, request: u64) -> bool {
+        if !self.computer_runs(request) {
+            return true;
+        }
         let now = Instant::now();
         // The camera's timer also runs when it ends where it started (on a
         // focus change between windows already on screen): only a view that
@@ -817,12 +854,6 @@ impl Tileception {
             Some(Step::WaitFor { window, timeout }) => Some((self.window_matching(&window), window, timeout)),
             _ => None,
         };
-        let Some(request) = self.computer.run.as_ref().map(|run| run.request) else { return true };
-        if !self.reply_awaited(request) {
-            // Timed out, or given up by its sender.
-            self.computer_end_run();
-            return true;
-        }
         if let Some((found, window, timeout)) = &wanted {
             let Some(run) = self.computer.run.as_mut() else { return true };
             let Some(found) = *found else {

@@ -274,6 +274,12 @@ tileception msg computer act '{"actions": [{"click": {"x": 300, "y": 400}},
 tileception msg computer stop
 ```
 
+`computer-mcp` runs calls one at a time. When the client sends
+`notifications/cancelled` for a running call, the server closes its connection
+to the compositor, which drops the remaining actions. A cancelled call that is
+still queued never starts, and neither gets an answer. Closing stdin cancels
+every call. An action that was already sent, such as a long `type`, finishes.
+
 `computer check` returns whether an agent currently has permission to act,
 prompting the user first if needed. `computer-mcp` calls it before each
 `press` and `fill` (which go through accessibility rather than the compositor)
@@ -312,7 +318,7 @@ the modifiers so they reach the program receiving the pointer action. When
 a modifier is Super, the action uses the user's seat so Tileception can
 handle its Super+pointer bindings. A button and its modifiers stay held
 from `mouse_down` to the matching `mouse_up`. Tileception releases anything
-still held when the sequence finishes, stops early or times out.
+still held when the sequence finishes, stops early, times out or is cancelled.
 
 `msg computer` uses screen coordinates, which `computer-mcp` converts from the
 last full screenshot's pixels. After each action, the compositor waits until
