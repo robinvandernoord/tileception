@@ -325,13 +325,13 @@ for its window and type into it in one call). A rejected or failed action also
 stops the list early; `stopped` gives the reason and `ran` counts completed
 actions.
 
-#### Prototype: a screen of its own for an agent
+#### Agent screen prototype
 
-`scripts/agent-screen/prototype.sh` gives an agent a headless instance of its
-own and shows it as a tile on a second instance that stands in for your desktop,
-using handoff's mirroring over localhost. It is an experiment for
-[#277](https://github.com/robinvandernoord/tileception/issues/277), not a
-feature. Build the compositor and install what the script needs, then start it:
+`scripts/agent-screen/prototype.sh` runs a headless Tileception instance for
+an agent. It uses handoff over localhost to mirror the agent's screen as a tile
+on a second instance. That instance serves as the desktop for the experiment in
+[#277](https://github.com/robinvandernoord/tileception/issues/277). Build the
+compositor, install the dependencies, and start the prototype.
 
 ```sh
 make build
@@ -339,20 +339,20 @@ scripts/deps.sh install agent-screen
 scripts/agent-screen/prototype.sh
 ```
 
-It prints an MCP configuration for the agent and commands to take screenshots
-of both instances. Ctrl+C stops both instances and what was started in them.
-With `--nested`, the stand-in desktop is a window in your own session, where you
-can zoom into the tile, click and type. The tile takes your input right away.
+The script prints the agent's MCP configuration and screenshot commands for
+both instances. Press Ctrl+C to stop the instances and their processes. With
+`--nested`, the stand-in desktop opens in a window in your session. You can
+zoom into the tile, click, and type. The tile takes input immediately.
 
-`scripts/agent-screen/prototype.sh measure` starts everything three times,
-drives an X11 program and a browser through `computer-mcp`, and prints a table of
-startup times, memory, CPU and GPU use and handoff traffic, with the agent's
-screen shown and not shown. It takes two to three minutes; leave the machine
-alone meanwhile. `prototype.sh --help` lists the settings.
+`scripts/agent-screen/prototype.sh measure` runs the prototype three times
+and controls an X11 program and a browser through `computer-mcp`. The report
+lists startup times, memory, CPU and GPU use, and handoff traffic with the
+agent's screen visible and hidden. The runs take two to three minutes. Leave
+the machine idle during that time. `prototype.sh --help` lists the settings.
 
-A screen of its own is not a sandbox. Programs on it still have your files and
-network access, and mirroring shares the clipboard between the two instances.
-That is why the script does not connect to your real desktop.
+Programs on the agent's screen can still access your files and the network.
+Handoff mirroring shares the clipboard between the two instances, so the script
+uses a stand-in desktop.
 
 ### Screen sharing
 

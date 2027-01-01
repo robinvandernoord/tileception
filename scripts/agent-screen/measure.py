@@ -1,9 +1,7 @@
-"""Measures an agent's own screen, for prototype.sh, which runs this.
-
-It drives the agent's instance as an agent would, through `tileception
-computer-mcp`, and reads what the programs on it use from /proc: PSS for
-memory, so that shared pages count once, and the DRM fdinfo counters for the
-GPU where the driver has them. Only the standard library is needed.
+"""Measures the agent's screen for prototype.sh. Uses `tileception
+computer-mcp` to control the agent's instance. Reads PSS from /proc to count
+shared memory once and uses DRM fdinfo counters where the driver provides them.
+Requires only the Python standard library.
 """
 
 import argparse
@@ -39,7 +37,7 @@ STILL_PAGE = """<!doctype html><meta charset=utf-8><title>Still page</title>
 <p><button onclick="document.title = 'Pressed page'">Press me</button></p>
 """ + "<p>The quick brown fox jumps over the lazy dog, then rests for a while.</p>" * 12
 
-# A picture the size of a small video, all of which changes each frame.
+# Redraw the entire video-sized canvas on each frame.
 MOVING_PAGE = """<!doctype html><meta charset=utf-8><title>Moving page</title>
 <body style="font: 20px sans-serif; margin: 3em"><h1>Moving page</h1>
 <canvas width=640 height=360></canvas><script>
@@ -71,7 +69,7 @@ def parents():
     found = {}
     for entry in os.scandir("/proc"):
         if entry.name.isdigit():
-            # The name between the brackets may hold spaces and brackets.
+            # The process name in parentheses can contain spaces and parentheses.
             fields = read(f"{entry.path}/stat").rpartition(b")")[2].split()
             if fields and fields[0] != b"Z":
                 found[int(entry.name)] = int(fields[1])
@@ -79,10 +77,10 @@ def parents():
 
 
 def tagged(tag):
-    """The processes started in the instances whose tag starts with `tag`.
+    """Returns processes whose tag starts with `tag` and their descendants.
 
-    A process can leave its parent, and Chromium's overwrite their
-    environment, so either one, the tag or a tagged ancestor, is enough.
+    Processes can leave their parent, and Chromium processes can overwrite
+    their environment. Check both the tag and the process tree.
     """
     tree = parents()
     mark = f"AGENT_SCREEN_TAG={tag}".encode()
@@ -93,13 +91,13 @@ def tagged(tag):
 
 
 def stop(tag):
-    """Ends everything tagged. Whether nothing is left."""
+    """Stops the tagged processes and returns whether all have exited."""
     known = set()
     for number, seconds in [(signal.SIGTERM, 5), (signal.SIGKILL, 5)]:
         deadline = time.monotonic() + seconds
         told = set()
         while time.monotonic() < deadline:
-            # A child whose tagged parent just ended is only known from before.
+            # Keep tracking children after their tagged parent exits.
             known = (known & parents().keys()) | tagged(tag)
             if not known:
                 return True
@@ -110,7 +108,7 @@ def stop(tag):
                     pass
             told |= known
             time.sleep(0.05)
-    print(f"Still running: {sorted(known)}", file=sys.stderr)
+    print(f"Processes still running: {sorted(known)}", file=sys.stderr)
     return False
 
 
@@ -139,9 +137,9 @@ def cpu_seconds(pid):
 
 
 def gpu(pids):
-    """Driver, busy seconds, bytes and part of each DRM client.
+    """Returns the driver, busy seconds, memory in bytes and process category for each DRM client.
 
-    The seconds or the bytes are None where the descriptor does not have them.
+    Uses None when a descriptor omits busy time or memory.
     """
     clients = {}
     for pid in pids:
@@ -152,13 +150,13 @@ def gpu(pids):
         for file in files:
             text = read(f"/proc/{pid}/fdinfo/{file}").decode(errors="replace")
             values = dict(line.split(":", 1) for line in text.splitlines() if line.startswith("drm-"))
-            # Several descriptors, and several processes, can share a client.
+            # Multiple descriptors and processes can share a DRM client.
             client = values.get("drm-client-id", "").strip()
             if not client:
                 continue
             engines = [int(v.split()[0]) for k, v in values.items() if re.match(r"drm-engine-(?!capacity)", k)]
             busy = sum(engines) / 1e9 if engines else None
-            # Drivers give either name; drm-memory is the older one.
+            # Drivers report drm-resident or the older drm-memory.
             units = {"KiB": 1024, "MiB": 1024**2}
             memory = {}
             for key, value in values.items():
@@ -172,10 +170,10 @@ def gpu(pids):
 
 
 def counted(clients, field):
-    """Whether every driver in use has this figure, so that its sum is whole.
+    """Returns whether each driver reports the counter for at least one client.
 
-    One client that has it is enough: amdgpu leaves out the engines that a
-    client did not use yet.
+    One client per driver is enough because amdgpu omits engines the client
+    has yet to use.
     """
     drivers = {client[0] for client in clients.values()}
     return bool(drivers) and drivers == {client[0] for client in clients.values() if client[field] is not None}
@@ -192,8 +190,8 @@ def scope_memory(unit):
 
 
 def sent_bytes(ports):
-    """What the two instances have sent each other over handoff."""
-    # Either one may have made the connection, to the port of the other.
+    """Returns the bytes sent over handoff in both directions."""
+    # Either instance can connect to the other's port.
     filters = " or ".join(f"sport = :{port} or dport = :{port}" for port in ports)
     try:
         listing = subprocess.run(
@@ -204,19 +202,18 @@ def sent_bytes(ports):
         ).stdout
     except (OSError, subprocess.CalledProcessError):
         return None
-    # Each connection is listed from both of its ends, both of them here, so
-    # all that was sent is all traffic between the two, in both directions.
+    # Both endpoints are local, so ss lists the bytes sent in each direction.
     return sum(int(number) for number in re.findall(r"bytes_sent:(\d+)", listing))
 
 
 def usage(tag):
-    """What an instance has used until now: CPU seconds and GPU clients."""
+    """Returns cumulative CPU seconds and the instance's DRM clients."""
     pids = tagged(tag)
     return {pid: cpu_seconds(pid) for pid in pids}, gpu(pids)
 
 
 def sample(tags, unit, ports, seconds):
-    """What each instance uses over the same seconds."""
+    """Measures both instances over the same interval."""
     before = {side: usage(tag) for side, tag in tags.items()}
     traffic, begun = sent_bytes(ports), time.monotonic()
     time.sleep(seconds)
@@ -241,7 +238,7 @@ def compare(before, after, spent):
     for pid, used in cpu_after.items():
         name, memory = part(pid), pss(pid)
         if memory is None:
-            # Chromium's sandboxed processes may hide it.
+            # The Chromium sandbox can prevent reading a process's PSS.
             result["unread"] += 1
         result["memory"][name] += memory or 0
         result["cpu"][name] += (used - cpu.get(pid, 0.0)) / spent * 100
@@ -257,11 +254,11 @@ def compare(before, after, spent):
     return result
 
 
-# Driving it
+# Driving the instances
 
 
 class Mcp:
-    """An agent's side of `tileception computer-mcp`."""
+    """Agent client for `tileception computer-mcp`."""
 
     def __init__(self, binary, environment):
         self.process = subprocess.Popen(
@@ -283,7 +280,7 @@ class Mcp:
         return answer["result"]
 
     def tool(self, name, **arguments):
-        """The text of a tool's answer."""
+        """Returns the tool's reply text."""
         result = self.ask("tools/call", {"name": name, "arguments": arguments})
         text = "\n".join(item["text"] for item in result["content"] if item["type"] == "text")
         if result.get("isError"):
@@ -305,13 +302,13 @@ def wait_until(what, check, limit=30):
     deadline = time.monotonic() + limit
     while not (found := check()):
         if time.monotonic() > deadline:
-            raise TimeoutError(f"{what}: not within {limit} s")
+            raise TimeoutError(f"Timed out after {limit} s waiting for {what}")
         time.sleep(0.02)
     return found
 
 
 def logged(path, pattern):
-    """When the instance logged a line with this pattern, in seconds since 1970."""
+    """Returns the timestamp of the first matching log entry in seconds since 1970."""
     for line in path.read_text(errors="replace").splitlines():
         if re.search(pattern, line) and (stamp := re.search(r"\d{4}-\d\d-\d\dT[\d:.]+Z", line)):
             return datetime.datetime.fromisoformat(stamp[0].replace("Z", "+00:00")).timestamp()
@@ -319,7 +316,7 @@ def logged(path, pattern):
 
 
 def msg(binary, target, *words):
-    """`tileception msg` to that instance only."""
+    """Runs `tileception msg` against the target instance."""
     done = subprocess.run(
         [binary, "msg", *words],
         env=os.environ | {"TILECEPTION_SOCKET": target},
@@ -333,12 +330,12 @@ def msg(binary, target, *words):
 
 
 def link(binary, desktop, agent):
-    """Waits until the two found each other. Their screens are not placed side
-    by side: the card that asks where the other is would cover both, and the
-    agent's pointer could leave its screen. Mirroring works without."""
+    """Waits for the instances to connect, then dismisses both placement prompts.
+    Mirroring works with the screens unplaced. This keeps the prompts from
+    covering the screens and the agent's pointer from leaving its screen."""
     ends = [(desktop, "agent"), (agent, "desktop")]
     wait_until(
-        "the link between the two",
+        "the two instances to connect",
         lambda: all(re.search(f"^{peer} ", msg(binary, end, "handoff"), re.M) for end, peer in ends),
     )
     for end, peer in ends:
@@ -368,27 +365,27 @@ def run(options):
         startup[what] = wait_until(what, lambda pattern=pattern: logged(log, pattern)) - started
 
     link(options.bin, options.desktop, options.agent)
-    # The person's own work, which must keep its focus.
+    # Open a window to check whether the desktop keeps focus.
     msg(options.bin, options.desktop, "spawn", x11)
 
     def focused():
-        """The id of the desktop's focused window, or None."""
+        """Returns the ID of the focused desktop window, or None."""
         found = re.search(r"focus (\d+)", msg(options.bin, options.desktop, "tree"))
         return found and found[1]
 
     own = wait_until(f"{x11} on the desktop", focused)
 
     def focus_own():
-        """Gives the keyboard back to the person's own window."""
+        """Restores keyboard focus to the user's window."""
         if focused() != own:
             msg(options.bin, options.desktop, "cycle")
         return focused() == own
 
     def show():
-        """Shows the agent's screen; how long until its first picture."""
+        """Mirrors the agent's screen and returns the time to the first frame."""
         begun = time.monotonic()
         msg(options.bin, options.desktop, "handoff", "mirror", "agent")
-        # The agent's instance counts a picture once the desktop showed it.
+        # The agent instance counts a frame once the desktop displays it.
         wait_until("the first picture", lambda: re.search(r"; [1-9]\d* pictures", msg(options.bin, options.agent, "handoff")))
         return time.monotonic() - begun
 
@@ -397,23 +394,23 @@ def run(options):
         wait_until("the tile to close", lambda: "watches" not in msg(options.bin, options.agent, "handoff"))
 
     def measure():
-        # What opening and closing things left behind settles first.
+        # Let resource use settle after opening or closing windows.
         time.sleep(2)
         return sample({"agent": agent_tag, "desktop": desktop_tag}, options.unit, ports, seconds)
 
     states = {"idle": measure()}
     first_picture = show()
     startup["First picture in the tile, from the request"] = first_picture
-    # A new window takes the focus, the tile too. The person goes back to work.
+    # The tile takes focus like any new window. Return focus to the user's window.
     wait_until(f"the focus back on {x11}", focus_own, 5)
     states["idle_shown"] = measure()
 
     def undisturbed():
-        """The desktop's focused window and pointer."""
+        """Returns the desktop's focused window and pointer position."""
         return re.findall(r"focus \w+|pointer \S+", msg(options.bin, options.desktop, "tree"))
 
     before = undisturbed()
-    # An X11 program, typed into: it must have got the text.
+    # Check that the X11 program runs the command typed through MCP.
     proof = folder / "typed"
     msg(options.bin, options.agent, "spawn", x11)
     agent.act({"wait_for": {"window": x11}}, {"type": f"touch {shlex.quote(str(proof))}"}, {"key": "Return"})
@@ -422,7 +419,7 @@ def run(options):
     try:
         agent.act({"key": "Return"}, {"wait": 1000})
     except RuntimeError:
-        # The window closing stops the actions, as it should.
+        # Closing the window stops the action list.
         pass
 
     (folder / "still.html").write_text(STILL_PAGE)
@@ -543,28 +540,28 @@ def report(paths):
     )
     unread = max(run["states"][state]["agent"]["unread"] for run in runs for state, _ in STATES)
     if unread:
-        print(f"Memory of up to {unread} processes could not be read and is not counted.\n")
-    print("Memory is PSS. CPU and GPU are percentages of one core and of one GPU engine.")
-    print("A dash is a figure that this machine does not provide.")
-    print(f"Typing into the X11 program arrived in {sum(run['typed'] for run in runs)} of {len(runs)} runs. ", end="")
+        print(f"Memory totals exclude up to {unread} processes whose memory could not be read.\n")
+    print("Memory uses PSS. CPU usage is a percentage of one core. GPU usage is a percentage of one GPU engine.")
+    print("A dash means the measurement is unavailable on this machine.")
+    print(f"The X11 program received typed input in {sum(run['typed'] for run in runs)} of {len(runs)} runs. ", end="")
     print(f"The desktop kept its focus and pointer in {sum(run['desktop_kept_focus'] for run in runs)} of {len(runs)}.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("ports", help="two free ports")
-    commands.add_parser("stop", help="end everything with this tag").add_argument("tag")
-    config = commands.add_parser("mcp-config", help="an MCP configuration for an agent")
+    commands.add_parser("ports", help="print two available local ports")
+    commands.add_parser("stop", help="stop processes with this tag and their descendants").add_argument("tag")
+    config = commands.add_parser("mcp-config", help="print the MCP configuration for an agent")
     for name in ["bin", "socket", "bus"]:
         config.add_argument(name)
-    pair = commands.add_parser("link", help="wait for two instances to find each other")
+    pair = commands.add_parser("link", help="wait for two instances to connect")
     for name in ["bin", "desktop", "agent"]:
         pair.add_argument(name)
     one = commands.add_parser("run", help="measure two running instances")
     for name in ["bin", "dir", "tag", "unit", "desktop", "agent", "out"]:
         one.add_argument(f"--{name}", required=True)
-    commands.add_parser("report", help="medians of several runs").add_argument("paths", nargs="+")
+    commands.add_parser("report", help="report median measurements across runs").add_argument("paths", nargs="+")
     options = parser.parse_args()
     if options.command == "ports":
         with socket.create_server(("127.0.0.1", 0)) as left, socket.create_server(("127.0.0.1", 0)) as right:
@@ -572,8 +569,8 @@ def main():
     elif options.command == "stop":
         sys.exit(0 if stop(options.tag) else 1)
     elif options.command == "mcp-config":
-        # With the agent's bus too: computer-mcp finds the controls of
-        # programs there, and would otherwise look at your own programs.
+        # Set the agent's bus so computer-mcp finds controls in the agent's apps.
+        # It would otherwise look in the user's apps.
         environment = {"TILECEPTION_SOCKET": options.socket, "DBUS_SESSION_BUS_ADDRESS": options.bus}
         server = {"command": options.bin, "args": ["computer-mcp"], "env": environment}
         print(json.dumps({"mcpServers": {"agent-screen": server}}, indent=2))

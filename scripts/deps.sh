@@ -8,8 +8,7 @@
 #
 # Groups are build, test, runtime, recommended and optional; without any, all
 # five.
-# video (the promo video's tools) and agent-screen (the agent screen
-# prototype's) are only checked when asked for.
+# Select video for promo video tools or agent-screen for the agent screen prototype.
 set -eu
 cd "$(dirname "$0")/.."
 

@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
-# Prototype: gives one agent a screen of its own, a headless Tileception, and
-# shows it as a tile on a desktop through handoff's mirroring on localhost.
+# Run a headless Tileception instance for an agent. Mirror its screen as a
+# tile on a stand-in desktop using handoff over localhost.
 #
-#   scripts/agent-screen/prototype.sh             start it and keep it running
-#   scripts/agent-screen/prototype.sh --nested    the same, with the desktop in a window of your session
-#   scripts/agent-screen/prototype.sh measure [RUNS]   measure it (3 runs) and print a table
+#   scripts/agent-screen/prototype.sh                Start the prototype and leave it running
+#   scripts/agent-screen/prototype.sh --nested       Open the stand-in desktop in a window in your session
+#   scripts/agent-screen/prototype.sh measure [RUNS]  Print a table of measurements (3 runs by default)
 #
-# The desktop is a stand-in, not your real one: mirroring also shares the
-# clipboard. This separates screens, it is not a sandbox: programs on the
-# agent's screen still have your files and network access.
+# Mirroring shares the clipboard, so the prototype uses a stand-in desktop.
+# Programs on the agent's screen can still access your files and the network.
 #
 # TILECEPTION_BIN      the compositor (target/release/tileception, see `make build`)
-# AGENT_SCREEN_SIZE    the agent's screen, 1920x1080 by default; the desktop is always 1920x1080
+# AGENT_SCREEN_SIZE    agent screen size (default 1920x1080). The desktop is always 1920x1080
 # AGENT_SCREEN_X11     an X11 program that accepts typing (xterm)
 # AGENT_SCREEN_BROWSER a Chromium-based browser (chromium)
-# AGENT_SCREEN_SECONDS how long each measurement lasts (5)
+# AGENT_SCREEN_SECONDS seconds per measurement (default 5)
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -35,8 +34,8 @@ case "${1:-}" in
     -h | --help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac
-[[ $runs =~ ^[1-9][0-9]*$ ]] || { echo "RUNS must be a number of 1 or more, not $runs" >&2; exit 2; }
-[ -x "$BIN" ] || { echo "$BIN is missing: run make build, or set TILECEPTION_BIN" >&2; exit 1; }
+[[ $runs =~ ^[1-9][0-9]*$ ]] || { echo "RUNS must be a positive integer (got $runs)" >&2; exit 2; }
+[ -x "$BIN" ] || { echo "Cannot execute $BIN. Run make build or set TILECEPTION_BIN." >&2; exit 1; }
 if [ $desktop = --nested ] && [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
     echo "--nested needs a graphical session" >&2
     exit 1
@@ -49,12 +48,12 @@ helper() {
     python3 "$HERE/measure.py" "$@"
 }
 
-# Ends both instances and everything started in them, and removes their files.
+# Stops both instances and their processes, then removes their files.
 stop_all() {
     [ -n "$RUN" ] || return 0
     local left=0 number holder
     [ -z "$MEASURING" ] || kill "$MEASURING" 2>/dev/null || true
-    # Xwayland's displays, whose sockets outlive an instance that is ended.
+    # Record the Xwayland displays so we can remove stale sockets after shutdown.
     local displays
     displays=$(sed -n 's/.*Xwayland ready on DISPLAY=:\([0-9]*\).*/\1/p' "$RUN"/*/log 2>/dev/null || true)
     [ -z "$UNIT" ] || systemctl --user stop "$UNIT" 2>/dev/null || true
@@ -65,7 +64,7 @@ stop_all() {
             rm -f "/tmp/.X$number-lock" "/tmp/.X11-unix/X$number"
         fi
     done
-    # The documents portal mounts a folder in here whose files are real ones.
+    # Don't cross into the documents portal mount, which contains user files.
     rm -rf --one-file-system "$RUN"
     SOCKET=() RUN="" UNIT=""
     return $left
@@ -74,11 +73,12 @@ trap stop_all EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
-# launch <name> <port> <peer's port> <passphrase> <flag>: an instance with its
-# own config, state, session bus and runtime directory. The accessibility bus
-# and documents portal have fixed paths in that directory, so the two cannot
-# share one, nor use your session's. The agent's gets a systemd scope when there
-# is a user systemd, for its memory and for stopping it as a whole.
+# launch <name> <port> <peer's port> <passphrase> <flag>
+# Start an instance with its own config, state, session bus and runtime directory.
+# The accessibility bus and documents portal use fixed paths in the runtime
+# directory. Each instance needs its own, separate from the user's session.
+# Use a systemd user scope when available to track agent memory and stop the
+# agent's processes together.
 launch() {
     local name=$1 port=$2 peer=$3 phrase=$4 flag=$5
     local dir=$RUN/$name scope=() display=()
@@ -99,16 +99,16 @@ TOML
         UNIT=$TAG.scope
         scope=(systemd-run --user --scope --quiet --collect --unit="$UNIT" --)
     fi
-    # Programs that D-Bus starts take the display from here: only a nested
-    # desktop knows your session's, by its full path as it gets another
-    # runtime directory.
+    # D-Bus services inherit the display settings here. Only the nested desktop
+    # gets the user's display. Use the full Wayland socket path because the
+    # instance has its own runtime directory.
     if [ "$flag" = --headless ]; then
         display=(-u WAYLAND_DISPLAY -u DISPLAY)
     elif [[ ${WAYLAND_DISPLAY:-} = [!/]* ]]; then
         display=(WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY")
     fi
     date +%s.%N >"$dir/started"
-    # The tag finds whatever is started here, wherever it ends up.
+    # Tag processes for cleanup even if they leave the instance's process tree.
     # shellcheck disable=SC2016 # The inner shell expands these.
     setsid "${scope[@]}" env -u DBUS_SESSION_BUS_ADDRESS "${display[@]}" XDG_RUNTIME_DIR="$dir/runtime" \
         XDG_CONFIG_HOME="$dir/config" XDG_STATE_HOME="$dir/state" \
@@ -123,7 +123,7 @@ TOML
         tries=$((tries + 1))
         if [ $tries -gt 1000 ] || ! kill -0 $! 2>/dev/null; then
             unset "SOCKET[$name]"
-            echo "The $name did not start; its log:" >&2
+            echo "The $name instance failed to start. Startup log follows." >&2
             cat "$dir/log" >&2
             return 1
         fi
@@ -139,8 +139,8 @@ msg() {
 
 start_all() {
     SIZE=${AGENT_SCREEN_SIZE:-1920x1080}
-    # Only this user can read what is in here: it holds the passphrase. Not in
-    # TMPDIR, whose path can be too long for a socket.
+    # Restrict the passphrase directory to the current user. Use /tmp because
+    # TMPDIR may be too long for a socket path.
     umask 077
     RUN=$(mktemp -d /tmp/agent-screen.XXXXXX)
     TAG=$(basename "$RUN" | tr . -)
@@ -157,8 +157,8 @@ if [ $mode = measure ]; then
     for ((number = 1; number <= runs; number++)); do
         echo "Run $number of $runs" >&2
         start_all
-        # In the background, so that a signal is not held up until it is done,
-        # and not through helper, whose subshell would take the kill instead.
+        # Run Python directly in the background so signals can interrupt the wait
+        # and cleanup can stop Python itself.
         python3 "$HERE/measure.py" run --bin "$BIN" --dir "$RUN" --tag "$TAG" --unit "$UNIT" \
             --desktop "${SOCKET[desktop]}" --agent "${SOCKET[agent]}" --out "$OUT/run-$number.json" &
         MEASURING=$!
@@ -181,27 +181,27 @@ for _ in $(seq 100); do
     sleep 0.1
 done
 cat <<INFO
-The agent's screen is running and shown as a tile on the stand-in desktop.
+The stand-in desktop shows the agent's screen as a tile.
 
 MCP server for the agent (also in $RUN/mcp.json):
 
 $(helper mcp-config "$BIN" "${SOCKET[agent]}" "$(cat "$RUN/agent/bus")" | tee "$RUN/mcp.json")
 
-Programs the agent starts from its own shell open on its screen with:
+To open programs on the agent's screen, set these variables in the agent's shell.
 
   export WAYLAND_DISPLAY=${agent_display%.sock} DISPLAY=$agent_x11 XDG_RUNTIME_DIR='$RUN/agent/runtime' DBUS_SESSION_BUS_ADDRESS='$(cat "$RUN/agent/bus")'
 
-Programs started that way are not in the agent's scope and are not stopped
-with it. These are:
+Programs started from that shell stay outside the agent's scope and keep
+running when it stops. Use this command to start a program within the scope.
 
   TILECEPTION_SOCKET=${SOCKET[agent]} $BIN msg spawn xterm
 
-Look at either screen with:
+Take a screenshot of either screen.
 
   TILECEPTION_SOCKET=${SOCKET[desktop]} $BIN msg screenshot desktop.png
   TILECEPTION_SOCKET=${SOCKET[agent]} $BIN msg screenshot agent.png
 
-Ctrl+C stops everything and removes its files.
+Press Ctrl+C to stop both instances and their processes and remove their files.
 INFO
 # Until Ctrl+C, or until either instance ends.
 while msg desktop handoff >/dev/null 2>&1 && msg agent handoff >/dev/null 2>&1; do
