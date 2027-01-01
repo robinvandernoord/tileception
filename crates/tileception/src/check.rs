@@ -19,7 +19,7 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    config::{Config, ConfigFile},
+    config::{Config, Problem},
     greeter::GreeterFile,
     mask::Masker,
     shell::{Part, ShellConfig},
@@ -145,9 +145,9 @@ const CHECKS: [Check; 23] = [
     ("services.accessibility", "Accessibility", accessibility),
     ("login.service", "Login service", login_service),
     ("login.settings", "Login settings", login_settings),
-    ("log.current", "Last log", |context| log_outcome(context.log.as_ref(), "the last session's log", true)),
+    ("log.current", "Last log", |context| log_outcome(&context.log, "the last session's log", true)),
     ("log.previous", "Previous log", |context| {
-        log_outcome(context.previous_log.as_ref(), "the log of the session before it", false)
+        log_outcome(&context.previous_log, "the log of the session before it", false)
     }),
 ];
 
@@ -314,8 +314,8 @@ struct Context {
     environment: Environment,
     config: ConfigCheck,
     session: Session,
-    log: Option<Log>,
-    previous_log: Option<Log>,
+    log: Result<Log, NoLog>,
+    previous_log: Result<Log, NoLog>,
 }
 
 impl Context {
@@ -384,16 +384,24 @@ impl Session {
             .set_read_timeout(Some(QUERY))
             .and_then(|()| stream.set_write_timeout(Some(QUERY)))
             .and_then(|()| crate::ipc::exchange(stream, "tree"));
-        let answer = answer.map_err(|error| match error.kind() {
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "no answer in time".to_string(),
-            _ => error.to_string(),
-        });
+        let answer = match answer {
+            // `exchange` takes a reply without a length, as an older
+            // compositor sends it. One that exits sends nothing at all.
+            Ok(reply) if reply.trim().is_empty() => Err("it closed the connection without an answer".into()),
+            Ok(reply) if reply.starts_with("error") => Err(format!("it answered with an {}", reply.trim())),
+            Ok(_) => Ok(()),
+            Err(error) => Err(match error.kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "no answer in time".to_string(),
+                _ => error.to_string(),
+            }),
+        };
         let outcome = match answer {
-            Ok(_) if desktop => okay("the session answers commands"),
-            Ok(_) => okay("a nested or headless Tileception answers commands"),
+            Ok(()) if desktop => okay("the session answers commands"),
+            Ok(()) => okay("a nested or headless Tileception answers commands"),
             Err(error) => failed(
-                format!("Tileception does not answer at {}: {error}", path.display()),
-                "It may hang. Keep a copy of the log for a report, then end the session from a text console",
+                format!("Tileception does not answer commands at {}: {error}", path.display()),
+                "It may hang, or have just stopped. Run the check again. If it still fails, keep a copy of the log for \
+                 a report, then end the session from a text console",
             ),
         };
         Session { outcome, running: true, desktop, pid }
@@ -473,7 +481,7 @@ impl ConfigCheck {
         };
         if let Err(error) = toml::from_str::<toml::Table>(&text) {
             let outcome = failed(
-                format!("{path} is not valid TOML: {}", toml_error(&error, &text)),
+                format!("{path} is not valid TOML: {}", syntax_error(&error, &text)),
                 "Correct that line and save. Until then Tileception uses the last config that loaded, or the defaults",
             );
             return ConfigCheck { outcome, shell: last_good().unwrap_or_default() };
@@ -488,52 +496,67 @@ impl ConfigCheck {
         if problems.is_empty() {
             return ConfigCheck { outcome: okay(format!("{path} loads")), shell };
         }
-        let line = toml::from_str::<ConfigFile>(&text)
-            .err()
-            .and_then(|error| line_of(&error, &text))
-            .map(|line| format!(" (the first on line {line})"))
-            .unwrap_or_default();
-        let list: Vec<String> = problems.iter().map(|problem| without_values(&problem.to_string())).collect();
         let outcome = warning(
-            format!("{path} loads without {}{line}: {}", counted(problems.len(), "setting"), list.join("; ")),
+            format!("{path} loads without {}: {}", counted(problems.len(), "setting"), without_values(&problems)),
             "Correct these settings; docs/configuration.md explains them",
         );
         ConfigCheck { outcome, shell }
     }
 }
 
-fn line_of(error: &toml::de::Error, text: &str) -> Option<usize> {
-    let start = error.span()?.start;
-    Some(text.as_bytes().get(..start.min(text.len()))?.iter().filter(|byte| **byte == b'\n').count() + 1)
-}
-
-/// The error and its line, without the line's text, which can be a secret.
+/// An error in a setting and its line, without the value.
 fn toml_error(error: &toml::de::Error, text: &str) -> String {
-    let message = without_values(error.message());
-    match line_of(error, text) {
-        Some(line) => format!("line {line}: {message}"),
-        None => message,
+    on_line(error, text, &explain(error.message()))
+}
+
+/// An error in the TOML itself and its line, without the line's text, which
+/// can be a secret. The parser's messages are fixed: they quote nothing.
+fn syntax_error(error: &toml::de::Error, text: &str) -> String {
+    on_line(error, text, error.message())
+}
+
+fn on_line(error: &toml::de::Error, text: &str, message: &str) -> String {
+    match error.span() {
+        Some(span) => format!("line {}: {message}", crate::config::line_at(text, span.start)),
+        None => message.into(),
     }
 }
 
-/// Leaves the text of a setting out of an error about its type, such as
-/// `invalid type: string "hunter2", expected a boolean`.
-fn without_values(message: &str) -> String {
-    let mut out = String::new();
-    let mut rest = message;
-    while let Some(start) = rest.find(": string \"") {
-        let (before, value) = rest.split_at(start + ": string".len());
-        out.push_str(before);
-        // The value is printed with its quotes escaped.
-        let mut escaped = false;
-        let end = value[2..].char_indices().find_map(|(index, character)| {
-            let closes = character == '"' && !escaped;
-            escaped = character == '\\' && !escaped;
-            closes.then_some(index)
-        });
-        rest = end.map_or("", |end| &value[2 + end + 1..]);
+/// Where the settings are that were left out, and what kind of mistake each
+/// is. Never what the file says there: a secret can end up in any setting.
+fn without_values(problems: &[Problem]) -> String {
+    let describe = |problem: &Problem| {
+        let line = problem.line.map(|line| format!("line {line}: ")).unwrap_or_default();
+        let path = if problem.path.is_empty() { "the file" } else { &problem.path };
+        format!("{line}{path}: {}", explain(&problem.message))
+    };
+    problems.iter().map(describe).collect::<Vec<_>>().join("; ")
+}
+
+/// What is wrong with a setting, in words of our own. Errors quote the
+/// rejected value in many ways, so only what is known to be safe is taken
+/// from them: what the deserializer expected, and the name of a missing field.
+fn explain(error: &str) -> String {
+    if error.starts_with("missing field `") {
+        return error.into();
     }
-    out + rest
+    if error.starts_with("unknown field `") {
+        return "unknown setting".into();
+    }
+    let kinds = [
+        ("invalid type: ", "wrong type"),
+        ("invalid value: ", "value not accepted"),
+        ("invalid length ", "wrong length"),
+        ("unknown variant `", "value not accepted"),
+    ];
+    let Some((_, kind)) = kinds.iter().find(|(start, _)| error.starts_with(start)) else {
+        return "value not accepted".into();
+    };
+    // It comes last, also when the value has the same words in it.
+    match error.rsplit_once(", expected ") {
+        Some((_, expected)) => format!("{kind}, expected {expected}"),
+        None => (*kind).into(),
+    }
 }
 
 fn counted(count: usize, noun: &str) -> String {
@@ -699,7 +722,11 @@ fn graphics_access(context: &Context) -> Outcome {
 }
 
 fn graphics_rendering(context: &Context) -> Outcome {
-    let Some(log) = &context.log else { return skipped("there is no session log that names the renderer") };
+    let log = match &context.log {
+        Ok(log) => log,
+        Err(NoLog::Missing) => return skipped("there is no session log that names the renderer"),
+        Err(_) => return skipped("needs the session log, which could not be read"),
+    };
     let software = ["llvmpipe", "softpipe", "software renderer", "software rasterizer"];
     if log.lines().any(|line| !line.contains(" program: ") && software.iter().any(|name| line.contains(name))) {
         return warning(
@@ -752,12 +779,56 @@ fn portals_conf(environment: &Environment) -> Option<String> {
 }
 
 /// The backends `conf` lists for `key`, in order.
-fn preferred(conf: &str, key: &str) -> Vec<String> {
+fn preferred(conf: &str, key: &str) -> Option<Vec<String>> {
     conf.lines()
         .filter_map(|line| line.split_once('='))
         .find(|(name, _)| name.trim() == key)
         .map(|(_, value)| value.split(';').map(str::trim).filter(|name| !name.is_empty()).map(Into::into).collect())
-        .unwrap_or_default()
+}
+
+/// Who serves a portal interface.
+enum Backend {
+    /// The settings say `none`.
+    Off,
+    Named(String),
+    /// None of the settings' backends does; xdg-desktop-portal then tries GTK.
+    Fallback,
+}
+
+/// The backend xdg-desktop-portal picks for `interface`: the first one that
+/// is installed and has the interface, from the interface's own list or else
+/// from `default`.
+fn portal_for(environment: &Environment, interface: &str) -> Backend {
+    let conf = portals_conf(environment).unwrap_or_default();
+    let chosen = preferred(&conf, interface).or_else(|| preferred(&conf, "default")).unwrap_or_default();
+    if chosen.iter().any(|name| name == "none") {
+        return Backend::Off;
+    }
+    let serves = |name: &str| {
+        std::fs::read_to_string(environment.system(format!("{PORTALS}/{name}.portal")))
+            .ok()
+            .and_then(|portal| preferred(&portal, "Interfaces"))
+            .is_some_and(|interfaces| interfaces.iter().any(|served| served == interface))
+    };
+    for name in chosen {
+        if name != "*" {
+            if serves(&name) {
+                return Backend::Named(name);
+            }
+            continue;
+        }
+        // Any backend, by name.
+        let mut installed: Vec<String> = std::fs::read_dir(environment.system(PORTALS))
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some(entry.ok()?.file_name().to_str()?.strip_suffix(".portal")?.to_string()))
+            .collect();
+        installed.sort();
+        if let Some(name) = installed.into_iter().find(|name| serves(name)) {
+            return Backend::Named(name);
+        }
+    }
+    Backend::Fallback
 }
 
 fn portal_files(context: &Context) -> Outcome {
@@ -797,10 +868,12 @@ fn portal_service(context: &Context) -> Outcome {
 fn portal_gtk(context: &Context) -> Outcome {
     let environment = &context.environment;
     // One the user chose instead is not a failure.
-    let chosen = portals_conf(environment).map(|conf| preferred(&conf, "default")).unwrap_or_default();
-    let installed = chosen.iter().find(|name| environment.system(format!("{PORTALS}/{name}.portal")).is_file());
-    if let Some(other) = installed.filter(|name| *name != "gtk") {
-        return skipped(format!("the portal settings use {other} instead"));
+    match portal_for(environment, "org.freedesktop.impl.portal.FileChooser") {
+        Backend::Off => return skipped("file choosers are switched off in the portal settings"),
+        Backend::Named(name) if name != "gtk" => {
+            return skipped(format!("the portal settings use {name} instead"));
+        }
+        Backend::Named(_) | Backend::Fallback => {}
     }
     let effect = "file choosers and permission prompts of many applications do not open";
     portal_backend(context, "gtk", crate::PORTAL_BACKENDS[0], effect, failed)
@@ -808,7 +881,7 @@ fn portal_gtk(context: &Context) -> Outcome {
 
 fn portal_wlr(context: &Context) -> Outcome {
     let conf = portals_conf(&context.environment).unwrap_or_default();
-    let chosen = preferred(&conf, "org.freedesktop.impl.portal.ScreenCast");
+    let chosen = preferred(&conf, "org.freedesktop.impl.portal.ScreenCast").unwrap_or_default();
     if !chosen.is_empty() && !chosen.iter().any(|name| name == "wlr") {
         return skipped(format!("the portal settings use {} instead", chosen.join(", ")));
     }
@@ -937,7 +1010,10 @@ fn polkit_agent(context: &Context) -> Outcome {
     if let Some(outcome) = context.without_desktop() {
         return outcome;
     }
-    let last = context.log.as_ref().and_then(|log| {
+    if matches!(context.log, Err(NoLog::Unreadable(_) | NoLog::TimedOut)) {
+        return skipped("needs the session log, which could not be read");
+    }
+    let last = context.log.as_ref().ok().and_then(|log| {
         log.lines().rev().find(|line| !line.contains(" program: ") && line.contains("the polkit authentication agent"))
     });
     match last {
@@ -1067,10 +1143,21 @@ fn login_settings(context: &Context) -> Outcome {
         }
     };
     let error = match toml::from_str::<GreeterFile>(&text) {
+        Err(error) if toml::from_str::<toml::Table>(&text).is_err() => syntax_error(&error, &text),
         Err(error) => toml_error(&error, &text),
         Ok(_) => match GreeterFile::parse(&text) {
             Ok(_) => return okay(format!("{path} loads")),
-            Err(error) => without_values(&error),
+            // It has the same [theme] as config.toml, whose reader says where
+            // a mistake is.
+            Err(_) => {
+                let mut problems = Config::parse_lenient(&text).map(|(_, problems)| problems).unwrap_or_default();
+                problems.retain(|problem| problem.path.starts_with("theme."));
+                if problems.is_empty() {
+                    "[panels] columns must include \"login\"".into()
+                } else {
+                    without_values(&problems)
+                }
+            }
         },
     };
     failed(
@@ -1088,21 +1175,37 @@ struct Log {
     cut: bool,
 }
 
+/// Why there is no [`Log`].
+#[derive(Debug)]
+enum NoLog {
+    Missing,
+    Unreadable(String),
+    /// Reading it takes too long.
+    TimedOut,
+}
+
 impl Log {
-    fn read(path: &Path) -> Option<Log> {
-        let mut file = std::fs::File::open(path).ok()?;
-        let length = file.metadata().ok()?.len();
+    fn read(path: &Path) -> Result<Log, NoLog> {
+        Log::read_ends(path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => NoLog::Missing,
+            _ => NoLog::Unreadable(error.to_string()),
+        })
+    }
+
+    fn read_ends(path: &Path) -> std::io::Result<Log> {
+        let mut file = std::fs::File::open(path)?;
+        let length = file.metadata()?.len();
         let mut bytes = Vec::new();
         let cut = length > LOG_HEAD + LOG_TAIL;
         if cut {
             // The start of a session says how its services came up.
-            (&mut file).take(LOG_HEAD).read_to_end(&mut bytes).ok()?;
+            (&mut file).take(LOG_HEAD).read_to_end(&mut bytes)?;
             bytes.push(b'\n');
-            file.seek(SeekFrom::Start(length - LOG_TAIL)).ok()?;
+            file.seek(SeekFrom::Start(length - LOG_TAIL))?;
         }
         // The session may still be writing.
-        file.take(LOG_HEAD + LOG_TAIL).read_to_end(&mut bytes).ok()?;
-        Some(Log { text: without_ansi(&String::from_utf8_lossy(&bytes)), cut })
+        file.take(LOG_HEAD + LOG_TAIL).read_to_end(&mut bytes)?;
+        Ok(Log { text: without_ansi(&String::from_utf8_lossy(&bytes)), cut })
     }
 
     fn lines(&self) -> std::str::Lines<'_> {
@@ -1146,14 +1249,33 @@ fn panic_line(line: &str) -> Option<&str> {
     line.strip_prefix("thread '")?.split_once("panicked at ").map(|(_, place)| place.trim_end_matches(':'))
 }
 
-fn log_outcome(log: Option<&Log>, name: &str, current: bool) -> Outcome {
-    let Some(log) = log else {
-        return skipped(if current {
-            "there is no session log. After a login that failed, say so in a report: the session did not get as far \
-             as starting Tileception"
-        } else {
-            "there is no log of a previous session"
-        });
+/// An error without what it says about a settings file, which can quote a
+/// rejected value. The checks of those files say what is wrong in them.
+fn quotable(error: &str) -> &str {
+    if error.starts_with("tileception::config: ") {
+        "tileception::config: a problem with config.toml"
+    } else if error.starts_with("tileception::greeter::settings: ") {
+        "tileception::greeter::settings: a problem with the login screen's settings"
+    } else {
+        error
+    }
+}
+
+fn log_outcome(log: &Result<Log, NoLog>, name: &str, current: bool) -> Outcome {
+    let log = match log {
+        Ok(log) => log,
+        Err(NoLog::Missing) => {
+            return skipped(if current {
+                "there is no session log. After a login that failed, say so in a report: the session did not get as \
+                 far as starting Tileception"
+            } else {
+                "there is no log of a previous session"
+            });
+        }
+        Err(NoLog::Unreadable(error)) => {
+            return warning(format!("{name} could not be read: {error}"), "Make the file readable for your user");
+        }
+        Err(NoLog::TimedOut) => return no_answer(),
     };
     let part = if log.cut { " (only its start and end were read)" } else { "" };
     let file = if current { "tileception.log" } else { "tileception.log.old" };
@@ -1168,7 +1290,7 @@ fn log_outcome(log: Option<&Log>, name: &str, current: bool) -> Outcome {
     let errors: Vec<(&str, &str)> = log.lines().filter_map(error_line).collect();
     match errors.last() {
         Some((time, last)) => warning(
-            format!("{name} has {}{part}, the last at {time}: {last}", counted(errors.len(), "error")),
+            format!("{name} has {}{part}, the last at {time}: {}", counted(errors.len(), "error"), quotable(last)),
             format!("They may be old or harmless. {next}"),
         ),
         None => okay(format!("{name} has no errors{part}")),
@@ -1209,8 +1331,8 @@ impl Context {
             config: config
                 .recv_timeout(left())
                 .unwrap_or_else(|_| ConfigCheck { outcome: no_answer(), shell: ShellConfig::default() }),
-            log: log.recv_timeout(left()).ok().flatten(),
-            previous_log: previous_log.recv_timeout(left()).ok().flatten(),
+            log: log.recv_timeout(left()).unwrap_or(Err(NoLog::TimedOut)),
+            previous_log: previous_log.recv_timeout(left()).unwrap_or(Err(NoLog::TimedOut)),
             environment,
         }
     }
@@ -1429,9 +1551,10 @@ mod tests {
                 SESSION_ENTRY,
                 "[Desktop Entry]\nName=Tileception\nExec=/usr/bin/tileception-session\nTryExec=/usr/bin/tileception\n",
             );
-            for portal in ["tileception", "gtk", "wlr"] {
-                computer.write(&format!("{PORTALS}/{portal}.portal"), "[portal]\n");
-            }
+            computer
+                .write(&format!("{PORTALS}/tileception.portal"), include_str!("../../../resources/tileception.portal"));
+            computer.portal("gtk", "FileChooser;org.freedesktop.impl.portal.Access");
+            computer.portal("wlr", "Screenshot;org.freedesktop.impl.portal.ScreenCast");
             computer.write(
                 "usr/share/xdg-desktop-portal/tileception-portals.conf",
                 include_str!("../../../resources/tileception-portals.conf"),
@@ -1458,6 +1581,11 @@ mod tests {
         fn program(&self, path: &str) {
             self.write(path, "");
             std::fs::set_permissions(self.path(path), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fn portal(&self, name: &str, interfaces: &str) {
+            let text = format!("[portal]\nInterfaces=org.freedesktop.impl.portal.{interfaces};\n");
+            self.write(&format!("{PORTALS}/{name}.portal"), &text);
         }
 
         fn remove(&self, path: &str) {
@@ -1616,9 +1744,47 @@ mod tests {
         let report = computer.check();
         let finding = report.finding("config.file");
         assert_eq!(finding.status, Status::Warning);
-        assert!(finding.message.contains("2 settings (the first on line 2)"), "{}", finding.message);
-        assert!(finding.message.contains("general.gap") && finding.message.contains("general.nonsense"));
+        assert!(
+            finding.message.contains("2 settings: line 2: general.gap: wrong type, expected"),
+            "{}",
+            finding.message
+        );
+        assert!(finding.message.contains("line 3: general.nonsense: unknown setting"));
         assert!(!report.json().contains("hunter2") && !report.json().contains("more"), "{}", finding.message);
+    }
+
+    #[test]
+    fn a_rejected_value_is_never_printed() {
+        let computer = Computer::new("values").session("--session");
+        let private = "SamplePrivateValue123";
+        for (text, place) in [
+            ("[general]\ndrag_modifier = \"PRIVATE\"\n", "line 2: general.drag_modifier"),
+            ("[general]\ndrag_modifier = \", expected PRIVATE\"\n", "line 2: general.drag_modifier"),
+            ("[general]\ngap = \", expected PRIVATE\"\n", "line 2: general.gap"),
+            ("[theme]\naccent = \"PRIVATE\"\n", "line 2: theme.accent"),
+            ("[theme]\nwallpaper_fit = \"PRIVATE\"\n", "line 2: theme.wallpaper_fit"),
+            ("[binds]\n\"Super+T\" = \"PRIVATE\"\n", "line 2: binds.\"Super+T\""),
+            ("[[rules]]\napp_id = \"one\"\n[[rules]]\napp_id = \"two\"\nsize = \"PRIVATE\"\n", "line 3: rules #2"),
+            ("[outputs.DP-1]\nscale = \"PRIVATE\"\n", "line 2: outputs.DP-1.scale"),
+        ] {
+            computer.config(&text.replace("PRIVATE", private));
+            let report = computer.check();
+            let finding = report.finding("config.file");
+            assert_eq!(finding.status, Status::Warning, "{text}");
+            assert!(finding.message.contains(place), "{text}: {}", finding.message);
+            assert!(!report.json().contains(private) && !report.text().contains(private), "{}", finding.message);
+        }
+        // Reloading the config logs the same error.
+        computer.write(
+            "home/robin/.local/state/tileception/tileception.log",
+            &format!(
+                "2027-01-01T10:00:04Z ERROR tileception::config: config: reloaded, leaving out \
+                 general.drag_modifier: unknown drag_modifier \"{private}\"\n"
+            ),
+        );
+        let report = computer.check();
+        assert!(report.finding("log.current").message.contains("a problem with config.toml"));
+        assert!(!report.json().contains(private), "{}", report.json());
     }
 
     #[test]
@@ -1657,13 +1823,85 @@ mod tests {
             Arc::new(|_| Ok(Names { owned: names(&[crate::appearance::NAME]), ..Names::default() }));
         computer.config("[shell]\nnotifications = \"swaync-client -t\"\npolkit = \"none\"\n");
         computer.remove("usr/share/xdg-desktop-portal/portals/gtk.portal");
-        computer.write("usr/share/xdg-desktop-portal/portals/kde.portal", "");
+        computer.portal("kde", "FileChooser");
         computer.write("home/robin/.config/xdg-desktop-portal/portals.conf", "[preferred]\ndefault=kde;gtk\n");
         let report = computer.check();
         assert_eq!(report.ids(Status::Failed), [""; 0], "{}", report.text());
         for key in ["services.notifications", "services.polkit", "services.polkit_agent", "session.portal_gtk"] {
             assert_eq!(report.finding(key).status, Status::Skipped, "{key}");
         }
+    }
+
+    #[test]
+    fn finds_the_backend_for_file_choosers() {
+        let mut computer = Computer::new("choosers").session("--session");
+        computer.environment.run = Arc::new(|_, _| Ok("LoadState=loaded\nActiveState=failed\nDISPLAY=:1\n".into()));
+        computer.portal("kde", "FileChooser");
+        for (conf, status) in [
+            ("default=wlr\norg.freedesktop.impl.portal.FileChooser=gtk\n", Status::Failed),
+            // wlr has no file choosers, so GTK is still tried.
+            ("default=wlr\n", Status::Failed),
+            ("default=wlr;gtk\n", Status::Failed),
+            ("default=kde\norg.freedesktop.impl.portal.FileChooser=gtk\n", Status::Failed),
+            ("default=missing;gtk\n", Status::Failed),
+            ("default=*\n", Status::Failed),
+            ("default=gtk\norg.freedesktop.impl.portal.FileChooser=kde\n", Status::Skipped),
+            ("default=wlr;kde;gtk\n", Status::Skipped),
+            ("default=gtk\norg.freedesktop.impl.portal.FileChooser=none\n", Status::Skipped),
+        ] {
+            computer.write("home/robin/.config/xdg-desktop-portal/portals.conf", &format!("[preferred]\n{conf}"));
+            let report = computer.check();
+            let finding = report.finding("session.portal_gtk");
+            assert_eq!(finding.status, status, "{conf}: {}", finding.message);
+        }
+    }
+
+    #[test]
+    fn a_socket_has_to_answer_the_command() {
+        for (reply, status) in [
+            ("", Status::Failed),
+            ("\n", Status::Failed),
+            ("error: unknown command \"tree\"\n", Status::Failed),
+            ("\u{c}0\n", Status::Failed),
+            ("\u{c}99\nframed 1\n", Status::Failed),
+            ("framed 1\n", Status::Healthy),
+            ("\u{c}9\nframed 1\n", Status::Healthy),
+        ] {
+            let computer = Computer::new("answer");
+            computer.write("run/user/1000/wayland-1", "");
+            let listener = UnixListener::bind(computer.path("run/user/1000/tileception-wayland-1.sock")).unwrap();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 64]);
+                let _ = stream.write_all(reply.as_bytes());
+            });
+            let report = computer.check();
+            let finding = report.finding("session.command_socket");
+            assert_eq!(finding.status, status, "{reply:?}: {}", finding.message);
+        }
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_read_is_not_a_missing_one() {
+        let computer = Computer::new("log-read");
+        let path = "home/robin/.local/state/tileception/tileception.log";
+        computer.remove(path);
+        let masker = Masker::new("", "", "");
+        let check = || Report::new(examine(computer.environment.clone(), &CHECKS, Duration::from_secs(1), &masker));
+        assert_eq!(check().finding("log.current").status, Status::Skipped);
+        // Opening a pipe waits for somebody to write to it.
+        assert!(Command::new("mkfifo").arg(computer.path(path)).status().unwrap().success());
+        let report = check();
+        let finding = report.finding("log.current");
+        assert_eq!(finding.status, Status::Warning);
+        assert!(finding.message.contains("in time"), "{}", finding.message);
+        assert!(report.finding("graphics.rendering").message.contains("could not be read"));
+        assert_eq!(report.finding("log.previous").status, Status::Skipped);
+        computer.remove(path);
+        std::fs::create_dir(computer.path(path)).unwrap();
+        let report = check();
+        assert_eq!(report.finding("log.current").status, Status::Warning);
+        assert!(report.finding("log.current").message.contains("could not be read"));
     }
 
     #[test]
@@ -1723,6 +1961,14 @@ mod tests {
         let report = computer.check();
         assert_eq!(report.ids(Status::Failed), ["login.settings"]);
         assert!(report.finding("login.settings").message.contains("line 2"));
+        computer.write("etc/tileception/greeter.toml", "users_as = \"tiles\"\n[theme]\naccent = \"private\"\n");
+        let report = computer.check();
+        let message = &report.finding("login.settings").message;
+        assert!(message.contains("line 3: theme.accent") && !message.contains("private"), "{message}");
+        computer.write("etc/tileception/greeter.toml", "[panels]\ncolumns = [[\"clock\"]]\n");
+        let report = computer.check();
+        let message = &report.finding("login.settings").message;
+        assert!(message.contains("must include \"login\""), "{message}");
         computer.write(GREETD_CONFIG, "[default_session]\ncommand = \"/usr/local/bin/tileception --greeter\"\n");
         assert!(computer.check().finding("login.service").message.contains("/usr/local/bin/tileception"));
         computer.write(GREETD_CONFIG, "# tileception --greeter\ncommand = \"agreety\"\n");
@@ -1732,8 +1978,8 @@ mod tests {
     #[test]
     fn logs_tell_of_errors_and_panics() {
         let computer = Computer::new("logs");
-        let error = "2027-01-01T10:00:04Z ERROR tileception::config: first\n\
-                     2027-01-01T10:00:05Z ERROR tileception::config: second in /home/robin\n";
+        let error = "2027-01-01T10:00:04Z ERROR tileception::sleep: first\n\
+                     2027-01-01T10:00:05Z ERROR tileception::sleep: second in /home/robin\n";
         let panic = "thread 'main' (42) panicked at crates/tileception/src/main.rs:5:9:\nit broke\nnote: run\n";
         computer.write("home/robin/.local/state/tileception/tileception.log", &format!("{LOG}{error}"));
         computer.write("home/robin/.local/state/tileception/tileception.log.old", &format!("{panic}{LOG}"));
