@@ -208,6 +208,9 @@ edge in their saved order instead: stacked if they were stacked, otherwise in
 a row. Disabled connected monitors remain available for re-enabling.
 Disabling every connected monitor is rejected.
 
+While more than one screen has its own desktop, `general.restore_layout` does
+not save or restore layouts. Disabled and mirroring monitors do not count.
+
 Display changes made through Settings preview at runtime before saving.
 Choose **Keep changes** within 15 seconds to persist them, or **Revert** to
 restore the previous configuration. An expired preview or a failed save also

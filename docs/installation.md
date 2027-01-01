@@ -17,8 +17,13 @@ distro reaches end of life.
 Derivatives based on these releases are supported too, including **Linux Mint**.
 The installer selects packages for the underlying Debian or Ubuntu release.
 
-Tileception is in alpha and currently supports one monitor. Additional monitors
-stay inactive in a Tileception desktop session.
+Tileception is in alpha. Expect changes between releases. Multiple monitors are
+supported: each has its own desktop, or can mirror another. Use
+**Settings > Displays** to
+[arrange and rotate](configuration.md#display-modes-rotation-and-arrangement)
+or [mirror](configuration.md#mirroring-a-screen) them. Saving and restoring the
+window layout with `general.restore_layout` only works while one screen has a
+desktop.
 
 ### Install
 
