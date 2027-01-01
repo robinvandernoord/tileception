@@ -755,6 +755,10 @@ wait 400 milliseconds before repeating, then repeat 30 times per second.
 If the active layout has no Latin letters, as with Russian or Greek, key
 bindings also work by position: `Super+T` is the key that has T on the first
 layout with Latin letters in `layout`, or on a US keyboard if there is none.
+The position comes first when a key's own character is bound too: on a Thai
+layout, the 2 key types `/`, but `Super` with it is `Super+2`. Use the key that
+has `/` on a US keyboard for `Super+slash`. A binding to a letter that only the
+active layout has, such as `Super+Cyrillic_ie`, comes before the position.
 Text is still typed in the active layout.
 
 Repeat settings apply when you save. Changes to `layout`, `variant`, `options`

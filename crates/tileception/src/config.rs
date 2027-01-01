@@ -512,7 +512,7 @@ fn wheel_key(name: &str) -> Option<u32> {
 }
 
 /// Lower-cases Latin letter keysyms, so `Super+T` matches the `t` key.
-fn lower(sym: u32) -> u32 {
+pub(crate) fn lower(sym: u32) -> u32 {
     match sym {
         0x41..=0x5a => sym + 0x20,
         0xc0..=0xde if sym != 0xd7 => sym + 0x20,
