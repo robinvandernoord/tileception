@@ -453,14 +453,8 @@ impl Tileception {
         let release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
         let value = |key: &str| {
             release.lines().find_map(|line| {
-                line.strip_prefix(key).and_then(|line| line.strip_prefix('=')).map(|value| {
-                    value
-                        .trim_matches(['\'', '"'])
-                        .chars()
-                        .filter(|character| !character.is_control())
-                        .take(120)
-                        .collect::<String>()
-                })
+                let value = line.strip_prefix(key)?.strip_prefix('=')?;
+                crate::graphics::field(value.trim_matches(['\'', '"']))
             })
         };
         let backend = if self.headless.is_some() {
@@ -476,6 +470,7 @@ impl Tileception {
             value("VERSION_ID").unwrap_or_else(|| "unknown version".into()),
             std::env::consts::ARCH,
         );
+        details += &crate::graphics::details(&self.graphics);
         for (index, output) in self.all_outputs().iter().enumerate() {
             if let Some(mode) = output.current_mode() {
                 let _ = writeln!(

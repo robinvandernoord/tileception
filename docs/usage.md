@@ -469,7 +469,10 @@ feedback fields. Enter adds a line in the feedback field; the usual selection,
 word navigation and clipboard shortcuts work. Choose **Review** to see the
 exact title and issue body, including Tileception's version.
 "Include system details" starts unchecked. Checking it adds OS/version,
-architecture, backend and output pixel sizes/scales to the preview.
+architecture, backend and output pixel sizes/scales to the preview, along with
+the kernel version, each graphics card with its kernel driver (the one
+Tileception draws with is marked "in use"), the OpenGL renderer and the Mesa or
+NVIDIA driver version. Serial numbers are left out.
 The **Screenshot** row adds a picture: **Add screenshot...** puts the dialog
 away and opens the [area screenshot](#screenshots) tool, where you pick an
 area or a window, draw on it and redact what is private. The action bar then

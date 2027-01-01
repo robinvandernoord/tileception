@@ -258,7 +258,8 @@ from the text console.
 
 - The output of `tileception --version` and your distribution and release.
 - Graphics hardware and driver, and whether this is nested mode or a desktop
-  session.
+  session. **Include system details** in [Send feedback](usage.md#launcher-and-notifications)
+  fills these in.
 - Steps to reproduce the problem and what you expected to happen.
 - Relevant log lines and the smallest config snippet needed to reproduce it.
 

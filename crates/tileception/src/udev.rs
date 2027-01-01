@@ -435,9 +435,10 @@ pub fn init(
     let seat = session.seat();
 
     let gpu_path = primary_gpu(&seat)?.or_else(|| all_gpus(&seat).ok()?.into_iter().next()).ok_or("no GPU found")?;
-    let (gpu, renderer, device_fd) = Gpu::open(&mut session, &gpu_path, &event_loop.handle())?;
+    let (gpu, mut renderer, device_fd) = Gpu::open(&mut session, &gpu_path, &event_loop.handle())?;
     let primary = gpu.node;
     tracing::info!("using primary renderer on {}", gpu_path.display());
+    state.graphics = crate::graphics::Renderer::inspect(&mut renderer, Some(primary.dev_id()));
     state.shm_state.update_formats(renderer.shm_formats());
 
     // Clients render into dmabufs; announce what the GPU can import.

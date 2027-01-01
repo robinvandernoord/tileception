@@ -53,6 +53,7 @@ mod game_engines;
 mod generations;
 mod gestures;
 mod global_shortcuts;
+mod graphics;
 mod greeter;
 mod gtk_theme;
 mod handlers;
