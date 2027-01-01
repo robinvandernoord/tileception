@@ -545,6 +545,7 @@ repeat_rate = 30
 #   move <dir>            move the focused window past its neighbour
 #   resize <dir> <px>     move the divider next to the focused window that way
 #   toggle-split          stack the focused row, or lay the column side by side
+#   undo, redo            take back the last change to the layout, or make it again
 #   cycle [next|prev]     focus the next or previous window
 #   maximize              frame the focused window on its own (again: back)
 #   minimize              take the focused or selected windows out of the layout
@@ -632,6 +633,8 @@ repeat_rate = 30
 "Super+Alt+Up" = "resize up 40"
 "Super+Alt+Down" = "resize down 40"
 "Super+J" = "toggle-split"
+"Super+Z" = "undo"
+"Super+Shift+Z" = "redo"
 
 "Alt+Tab" = "cycle next"
 "Alt+Shift+Tab" = "cycle prev"

@@ -1428,6 +1428,10 @@ impl Tileception {
             return;
         }
         tracing::info!("{name} in {} areas", shares.len());
+        // Undoing would bring back a layout made for an area of another shape.
+        for index in 0..old {
+            self.with_local_area(index, |state| state.world.forget_changes());
+        }
         if shares.len() > old {
             self.add_areas(&name, shares);
             if let Some(key) = self.output.as_ref().map(|output| self.screen_key(output)) {
@@ -1599,8 +1603,7 @@ impl Tileception {
         }
         areas.active = area.index;
         self.selection.anchor = None;
-        self.resize_drag = None;
-        self.gap_drag = None;
+        self.end_resize_drag();
         self.pending_press = None;
         self.wheel_accum = (0.0, 0.0);
         // Deactivate the old area's window before changing worlds.
@@ -1637,8 +1640,7 @@ impl Tileception {
         self.close_chip_popover();
         self.close_tray();
         self.selection.anchor = None;
-        self.resize_drag = None;
-        self.gap_drag = None;
+        self.end_resize_drag();
         self.pending_press = None;
         self.wheel_accum = (0.0, 0.0);
         self.outputs.active = Some(output.clone());
@@ -1864,6 +1866,10 @@ impl Tileception {
                     state.set_fullscreen(window, false);
                 }
                 state.selection.windows.remove(&window);
+                // Dragged along to the other layout: no change to this one.
+                if state.move_drag.is_some_and(|drag| drag.window == window) {
+                    state.world.cancel_change();
+                }
                 state.world.remove_window(window, state.now());
                 if !same_screen && let Some(window) = state.windows.get(&window) {
                     window.with_surfaces(|surface, _| source.output.leave(surface));
@@ -1954,9 +1960,7 @@ impl Tileception {
             self.remember_and_combine_areas();
             self.output = None;
             self.outputs.active = None;
-            self.move_drag = None;
-            self.resize_drag = None;
-            self.gap_drag = None;
+            self.end_layout_drag();
             self.pending_press = None;
             self.layer_focus = None;
             self.force_keyboard_focus_sync();
@@ -1972,9 +1976,7 @@ impl Tileception {
         for window in windows {
             let _ = self.move_window_to_output(window, &target);
         }
-        self.move_drag = None;
-        self.resize_drag = None;
-        self.gap_drag = None;
+        self.end_layout_drag();
         let next = previous.filter(|active| active != output).unwrap_or(target);
         self.activate_output(&next);
         self.outputs.parked.remove(&output.name());

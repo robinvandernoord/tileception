@@ -3,7 +3,7 @@
 //! A command is one line: a verb and its arguments, such as `go 3`,
 //! `move left` or `spawn firefox --new-window`.
 
-use tileception_core::Dir;
+use tileception_core::{ChangeKind, Dir};
 
 use crate::{Tileception, input::Action};
 
@@ -211,6 +211,8 @@ Windows:
   move <dir>                move the focused window past its neighbour
   resize <dir> <px>         move the divider next to the focused window
   toggle-split              stack the focused row, or lay the column side by side
+  undo                      take back the last change to the layout
+  redo                      make the last undone change again
   cycle [next|prev]         focus the next or previous window
   float                     float the focused window above the layout, or dock it
   pin                       pin the focused or selected windows to the
@@ -655,6 +657,8 @@ pub fn parse(line: &str) -> Result<Command, String> {
             Some(other) => return Err(format!("cycle takes next or prev, not {other:?}")),
         },
         "toggle-split" => Action::ToggleSplit,
+        "undo" => Action::Undo,
+        "redo" => Action::Redo,
         "resize" => {
             let direction = dir()?;
             let pixels: f64 =
@@ -878,7 +882,9 @@ impl Tileception {
                     .world
                     .drop_target(tileception_core::Point::new(x_pos, y_pos), win, view)
                     .ok_or("no target there")?;
+                self.world.begin_change(ChangeKind::Edit, now);
                 self.world.apply_drop(win, target, now);
+                self.world.commit_change(now);
                 self.apply_layout();
                 self.persist_layout();
                 return Ok(format!("{target:?}\n"));
@@ -905,6 +911,12 @@ mod tests {
                 assert!(!err.starts_with("unknown"), "help lists {verb:?}: {err}");
             }
         }
+    }
+
+    #[test]
+    fn undo_and_redo_are_commands() {
+        assert_eq!(parse("undo"), Ok(Command::Action(Action::Undo)));
+        assert_eq!(parse("redo"), Ok(Command::Action(Action::Redo)));
     }
 
     #[test]

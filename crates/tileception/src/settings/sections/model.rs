@@ -1357,6 +1357,8 @@ fn describe_command(command: &str, plugins: &dyn PluginLabels) -> String {
         ("move", _) => return format!("Move the window {first}"),
         ("resize", _) => return format!("Resize toward the {first}"),
         ("toggle-split", _) => "Switch the split direction",
+        ("undo", _) => "Undo the last layout change",
+        ("redo", _) => "Redo the layout change",
         ("cycle", "prev" | "previous") => "Previous window",
         ("cycle", _) => "Next window",
         ("float", _) => "Float or tile the window",

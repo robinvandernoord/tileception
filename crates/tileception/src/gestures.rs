@@ -17,6 +17,8 @@ use smithay::{
     utils::{Logical, Point, SERIAL_COUNTER},
 };
 
+use tileception_core::ChangeKind;
+
 use crate::{Tileception, commands::Command, config::Mods};
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -264,6 +266,11 @@ pub struct Gesture {
 }
 
 impl Gesture {
+    /// Whether it is moving a divider.
+    pub(crate) fn resizes(&self) -> bool {
+        self.resizing.is_some()
+    }
+
     fn new(pinch: bool, fingers: u32, mods: Mods, owner: Owner) -> Self {
         Gesture {
             pinch,
@@ -523,6 +530,7 @@ impl Tileception {
                     let live = settled.is_some_and(|motion| self.gesture_navigates(fingers, motion, mods));
                     if let Some((motion, way)) = resize {
                         gesture.fired = true;
+                        self.world.begin_change(ChangeKind::Edit, self.now());
                         let mut resizing = Resizing { motion, way, moved: 0.0 };
                         let (across, down) = resizing.step(gesture.along(motion));
                         self.resize_focused_by(across, down);
@@ -607,6 +615,7 @@ impl Tileception {
         }
         // A dragged divider stays where the fingers left it, as with the pointer.
         if gesture.resizing.is_some() {
+            self.world.commit_change(self.now());
             self.persist_layout();
         }
         if gesture.owner == Owner::Client {
@@ -619,6 +628,12 @@ impl Tileception {
             }
             pointer.frame(self);
         }
+    }
+
+    /// Whether a gesture will move a divider further, or may go back to the
+    /// view it began in.
+    pub(crate) fn gesture_holds_layout(&self) -> bool {
+        self.gesture.as_ref().is_some_and(|gesture| gesture.resizing.is_some() || gesture.live.is_some())
     }
 
     /// Holds (fingers resting on the pad) only stop kinetic scrolling in

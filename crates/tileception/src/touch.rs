@@ -480,9 +480,7 @@ impl Tileception {
             self.selection.windows = std::mem::take(&mut self.selection.additive);
         }
         self.outputs.boundary_drag = None;
-        self.gap_drag = None;
-        self.resize_drag = None;
-        self.move_drag = None;
+        self.end_layout_drag();
         // A slider stays where it was dragged to; a held block goes back.
         self.panel.reorder = None;
         self.controls_release();

@@ -115,9 +115,7 @@ impl Tileception {
         self.launcher.open = false;
         self.settings_release();
         self.close_notifications();
-        self.move_drag = None;
-        self.resize_drag = None;
-        self.gap_drag = None;
+        self.end_layout_drag();
         self.pending_press = None;
         self.selection.anchor = None;
         self.tap_armed = None;

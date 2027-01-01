@@ -424,6 +424,8 @@ const COMMANDS: &[Builtin] = &[
     builtin("Fullscreen", "full screen", glyph::WINDOW, Does::Line("fullscreen")),
     builtin("Close window", "quit", glyph::CLOSE, Does::Line("close")),
     builtin("Toggle split", "stack side by side rotate", glyph::OVERVIEW, Does::Line("toggle-split")),
+    builtin("Undo layout change", "revert take back move resize", glyph::ARROW_LEFT, Does::Line("undo")),
+    builtin("Redo layout change", "repeat again move resize", glyph::ARROW_RIGHT, Does::Line("redo")),
     builtin("Zoom in a level", "zoom in step", glyph::ZOOM_IN, Does::Line("step-in")),
     builtin("Zoom out a level", "zoom out step", glyph::ZOOM_OUT, Does::Line("step-out")),
     builtin("Back", "previous view history", glyph::ARROW_LEFT, Does::Line("back")),

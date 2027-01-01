@@ -126,6 +126,7 @@ place so your current desktop can keep its Super shortcuts.
 | Super+M           | Fill the screen with the focused window, or restore  |
 | Super+J           | Switch the current split between rows and columns    |
 | Super+V           | Switch the focused window between floating and tiled |
+| Super+Z           | Undo the last change to the layout                   |
 | Super+P           | Pin the focused window to the screen's edge          |
 | Super+C           | Close the focused window                             |
 | Super+L           | Lock the screen                                      |
