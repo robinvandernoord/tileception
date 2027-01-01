@@ -86,7 +86,7 @@ impl Tileception {
     /// Repeats `repeat` while `keycode` is held, at the keyboard's delay and rate.
     pub fn start_key_repeat(&mut self, keycode: u32, repeat: Repeat) {
         self.stop_key_repeat();
-        let keyboard_config = &self.config.file.keyboard;
+        let keyboard_config = &self.config.keyboard;
         let delay = Duration::from_millis(keyboard_config.repeat_delay.unwrap_or(400).max(1) as u64);
         let interval = Duration::from_secs_f64(1.0 / f64::from(keyboard_config.repeat_rate.unwrap_or(30).max(1)));
         let token = self.loop_handle.insert_source(Timer::from_duration(delay), move |_, _, state| {

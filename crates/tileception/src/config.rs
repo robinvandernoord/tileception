@@ -156,6 +156,37 @@ pub struct Keyboard {
 }
 
 impl Keyboard {
+    /// The system's keymap, from `/etc/default/keyboard`; empty when that
+    /// file is missing or unreadable.
+    pub fn system() -> Keyboard {
+        std::fs::read_to_string("/etc/default/keyboard").map(|text| parse_system_keyboard(&text)).unwrap_or_default()
+    }
+
+    /// These settings, with the system's layout when they name none. A plain
+    /// `us` system layout counts as no preference and changes nothing, so its
+    /// users keep the AltGr accents of the built-in default.
+    pub fn or_system(&self, system: Keyboard) -> Keyboard {
+        let plain_us = system.layout.as_deref() == Some("us") && system.variant.is_none();
+        if self.layout.is_some() || self.variant.is_some() || system.layout.is_none() || plain_us {
+            return self.clone();
+        }
+        Keyboard {
+            layout: system.layout,
+            variant: system.variant,
+            options: self.options.clone().or(system.options),
+            model: self.model.clone().or(system.model),
+            repeat_delay: self.repeat_delay,
+            repeat_rate: self.repeat_rate,
+        }
+    }
+
+    /// These repeat settings with the keymap of `running`. The seat keeps the
+    /// keymap it started with, so whatever works out keys from the
+    /// configuration must keep it too.
+    fn with_keymap_of(&self, running: &Keyboard) -> Keyboard {
+        Keyboard { repeat_delay: self.repeat_delay, repeat_rate: self.repeat_rate, ..running.clone() }
+    }
+
     /// The xkb model, layout, variant and options. Without a layout it is US
     /// international: AltGr types accents and dead keys, ' and " stay plain.
     pub fn names(&self) -> (String, String, String, Option<String>) {
@@ -175,6 +206,43 @@ impl Keyboard {
             .split(',')
             .map(|layout| (layout.trim().to_string(), variants.next().unwrap_or_default().trim().to_string()))
             .collect()
+    }
+}
+
+/// The first word of a shell assignment's value without its quotes, leaving
+/// out a comment after it.
+fn shell_word(text: &str) -> String {
+    let mut word = String::new();
+    let mut quote = None;
+    for character in text.trim_start().chars() {
+        match quote {
+            Some(open) if character == open => quote = None,
+            None if matches!(character, '"' | '\'') => quote = Some(character),
+            None if character.is_whitespace() => break,
+            // A # inside a word is part of it; one that starts it is a comment.
+            None if character == '#' && word.is_empty() => break,
+            _ => word.push(character),
+        }
+    }
+    word
+}
+
+/// The keymap in Debian's `/etc/default/keyboard` (shell variables).
+fn parse_system_keyboard(text: &str) -> Keyboard {
+    let value = |key: &str| {
+        text.lines().find_map(|line| {
+            let (name, value) = line.trim().split_once('=')?;
+            let value = shell_word(value);
+            let value = value.trim();
+            (name.trim() == key && !value.is_empty()).then(|| value.to_string())
+        })
+    };
+    Keyboard {
+        layout: value("XKBLAYOUT"),
+        variant: value("XKBVARIANT"),
+        options: value("XKBOPTIONS"),
+        model: value("XKBMODEL"),
+        ..Default::default()
     }
 }
 
@@ -216,6 +284,10 @@ pub struct Config {
     pub drag_mod: Mods,
     pub theme: crate::theme::Theme,
     pub battery: crate::battery::BorderColours,
+    /// The keyboard to type with: `file.keyboard`, with the system's layout
+    /// once `with_system_keyboard` has filled it in. Its keymap stays the one
+    /// the session started with when the configuration is reloaded.
+    pub keyboard: Keyboard,
 }
 
 impl Config {
@@ -317,7 +389,15 @@ impl Config {
         file.touchpad.validate()?;
         crate::touch::validate(&file.touchscreens)?;
         let battery = file.battery.colours(&theme)?;
-        Ok(Config { file, binds, drag_mod, theme, battery })
+        let keyboard = file.keyboard.clone();
+        Ok(Config { file, binds, drag_mod, theme, battery, keyboard })
+    }
+
+    /// Types with the system's layout when the file names none. Parsing leaves
+    /// this out, so that it does not depend on the machine.
+    fn with_system_keyboard(mut self) -> Config {
+        self.keyboard = self.file.keyboard.or_system(Keyboard::system());
+        self
     }
 
     pub fn default_config() -> Config {
@@ -432,7 +512,7 @@ fn wheel_key(name: &str) -> Option<u32> {
 }
 
 /// Lower-cases Latin letter keysyms, so `Super+T` matches the `t` key.
-fn lower(sym: u32) -> u32 {
+pub(crate) fn lower(sym: u32) -> u32 {
     match sym {
         0x41..=0x5a => sym + 0x20,
         0xc0..=0xde if sym != 0xd7 => sym + 0x20,
@@ -615,6 +695,10 @@ pub fn path() -> PathBuf {
 
 /// Reads the config file, writing the defaults there first if it is missing.
 pub fn load(path: &Path) -> Config {
+    load_file(path).with_system_keyboard()
+}
+
+fn load_file(path: &Path) -> Config {
     if !path.exists() {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -699,7 +783,8 @@ impl Tileception {
         Ok(())
     }
 
-    pub fn apply_config(&mut self, config: Config) -> Result<(), String> {
+    pub fn apply_config(&mut self, mut config: Config) -> Result<(), String> {
+        config.keyboard = config.keyboard.with_keymap_of(&self.config.keyboard);
         self.cancel_output_preview();
         if self.config.file.touchscreens != config.file.touchscreens {
             self.touch_cancel((self.now() * 1000.0) as u32);
@@ -707,7 +792,7 @@ impl Tileception {
         let republish = self.theme != config.theme || self.config.file.greeter != config.file.greeter;
         self.world.settings = config.world_settings();
         if let Some(keyboard) = self.seat.get_keyboard() {
-            let keyboard_config = &config.file.keyboard;
+            let keyboard_config = &config.keyboard;
             keyboard.change_repeat_info(
                 keyboard_config.repeat_rate.unwrap_or(30),
                 keyboard_config.repeat_delay.unwrap_or(400),
@@ -784,6 +869,86 @@ mod tests {
         assert_eq!(keymap.key_get_syms_by_level(quote, 0, 2), [dead_acute]);
         let dutch = Keyboard { layout: Some("nl".into()), ..Default::default() };
         assert_eq!(names(dutch), ("nl".into(), String::new()));
+    }
+
+    #[test]
+    fn reads_the_system_keymap() {
+        let text = "# KEYBOARD CONFIGURATION FILE\nXKBMODEL=\"pc105\"\nXKBLAYOUT=\"nl\"\nXKBVARIANT=\"\"\nXKBOPTIONS=\"compose:ralt\"\nBACKSPACE=\"guess\"\n";
+        let keyboard = parse_system_keyboard(text);
+        assert_eq!(keyboard.layout.as_deref(), Some("nl"));
+        assert_eq!(keyboard.variant, None);
+        assert_eq!(keyboard.options.as_deref(), Some("compose:ralt"));
+        assert_eq!(keyboard.model.as_deref(), Some("pc105"));
+    }
+
+    #[test]
+    fn reads_system_values_as_a_shell_does() {
+        let layout = |value: &str| parse_system_keyboard(&format!("XKBLAYOUT={value}\n")).layout;
+        for value in ["de", "\"de\"", "'de'", "\"de\" # German", "'de'\t# it's \"German\"", "de # German", " de "] {
+            assert_eq!(layout(value).as_deref(), Some("de"), "{value:?}");
+        }
+        assert_eq!(layout("\"us,ru\" # both").as_deref(), Some("us,ru"));
+        // Only a # at the start of a word is a comment.
+        assert_eq!(layout("\"d # e\"").as_deref(), Some("d # e"));
+        assert_eq!(layout("de#x").as_deref(), Some("de#x"));
+        for value in ["", "\"\"", "# none", "\"\" # none"] {
+            assert_eq!(layout(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_reload_keeps_the_running_keymap() {
+        let running =
+            Keyboard { repeat_rate: Some(30), ..parse_system_keyboard("XKBLAYOUT=de\nXKBOPTIONS=compose:ralt") };
+        for text in ["[keyboard]\nrepeat_rate = 50", "[keyboard]\nlayout = \"us\"\nrepeat_rate = 50"] {
+            let reloaded = Config::parse(text).unwrap().keyboard.with_keymap_of(&running);
+            assert_eq!(reloaded.names(), running.names());
+            assert_eq!((reloaded.repeat_rate, reloaded.repeat_delay), (Some(50), None));
+        }
+    }
+
+    #[test]
+    fn the_system_layout_fills_in_for_none() {
+        let system = |text: &str| parse_system_keyboard(text);
+        let own = |text: &str| Config::parse(&format!("[keyboard]\n{text}")).unwrap().file.keyboard;
+        let names = |own: &Keyboard, file: &str| {
+            let (model, layout, variant, options) = own.or_system(system(file)).names();
+            (layout, variant, model, options.unwrap_or_default())
+        };
+        let expect = |layout: &str, variant: &str, model: &str, options: &str| {
+            (layout.to_string(), variant.to_string(), model.to_string(), options.to_string())
+        };
+        let german = "XKBMODEL=\"pc105\"\nXKBLAYOUT=\"de\"\nXKBVARIANT=\"nodeadkeys\"\nXKBOPTIONS=\"compose:ralt\"\n";
+        let none = Keyboard::default();
+
+        assert_eq!(names(&none, german), expect("de", "nodeadkeys", "pc105", "compose:ralt"));
+        assert_eq!(names(&none, "XKBLAYOUT=us\nXKBVARIANT=intl"), expect("us", "intl", "", ""));
+        assert_eq!(names(&none, "XKBLAYOUT=us,ru"), expect("us,ru", "", "", ""));
+
+        // No preference: today's default, without the system's options.
+        let plain = "XKBMODEL=\"pc105\"\nXKBLAYOUT=\"us\"\nXKBVARIANT=\"\"\nXKBOPTIONS=\"compose:ralt\"\n";
+        for file in [plain, "", "XKBVARIANT=intl", "XKBLAYOUT=\"\""] {
+            assert_eq!(names(&none, file), expect("us", "altgr-intl", "", ""), "{file:?}");
+        }
+
+        // A layout or variant of one's own leaves the system out entirely.
+        assert_eq!(names(&own("layout = \"nl\""), german), expect("nl", "", "", ""));
+        assert_eq!(names(&own("layout = \"us\""), german), expect("us", "", "", ""));
+        assert_eq!(names(&own("variant = \"colemak\""), german), expect("us", "colemak", "", ""));
+
+        // The rest goes with the system's layout and wins over its own.
+        let rest = own("options = \"\"\nmodel = \"pc104\"\nrepeat_delay = 250\nrepeat_rate = 50");
+        assert_eq!(names(&rest, german), expect("de", "nodeadkeys", "pc104", ""));
+        let resolved = rest.or_system(system(german));
+        assert_eq!((resolved.repeat_delay, resolved.repeat_rate), (Some(250), Some(50)));
+    }
+
+    #[test]
+    fn the_system_layout_stays_out_of_the_file() {
+        let config = Config::parse("[keyboard]\nrepeat_rate = 50").unwrap().with_system_keyboard();
+        assert_eq!(config.file.keyboard.layout, None);
+        assert_eq!(config.file.keyboard.variant, None);
+        assert_eq!(config.keyboard.repeat_rate, Some(50));
     }
 
     #[test]

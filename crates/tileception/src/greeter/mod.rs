@@ -964,7 +964,7 @@ impl Tileception {
 
     /// The keymap's layouts for the bar and the launcher, and the active one.
     pub fn greeter_keyboard_layouts(&mut self) {
-        let labels = self.config.file.keyboard.layouts();
+        let labels = self.config.keyboard.layouts();
         let active = self.seat.get_keyboard().map_or(0, |keyboard| {
             keyboard.with_xkb_state(self, |context| context.xkb().lock().map_or(0, |xkb| xkb.active_layout().0))
         });
@@ -1025,7 +1025,7 @@ impl Tileception {
     /// configured model and options. Not while the keyboard handles a key.
     fn load_keymap(&mut self, picked: Option<&(String, String)>) -> bool {
         let Some(keyboard) = self.seat.get_keyboard() else { return false };
-        let configured = &self.config.file.keyboard;
+        let configured = &self.config.keyboard;
         let (model, layout, variant, options) = match picked {
             Some((layout, variant)) => (
                 configured.model.clone().unwrap_or_default(),

@@ -195,6 +195,11 @@ impl Keys {
         Some(Keys { keymap })
     }
 
+    /// What a key gives in `layout` without any modifier.
+    pub(crate) fn base_sym(&self, code: Keycode, layout: u32) -> Option<xkb::Keysym> {
+        self.keymap.key_get_syms_by_level(code, layout, 0).first().copied()
+    }
+
     fn find(&self, sym: xkb::Keysym) -> Option<(Keycode, bool)> {
         self.locate(sym, 0, 2).map(|(code, level)| (code, level == 1))
     }
@@ -315,7 +320,7 @@ impl Tileception {
                 }
             }
             Inject::Key { combo, hold } => {
-                let keys = Keys::new(&self.config.file.keyboard).ok_or("no keymap")?;
+                let keys = Keys::new(&self.config.keyboard).ok_or("no keymap")?;
                 let (held, code) = keys.combo(&combo)?;
                 match hold {
                     None => self.tap(&held, code, time),
@@ -323,14 +328,14 @@ impl Tileception {
                 }
             }
             Inject::HoldKey { key, pressed } => {
-                let keys = Keys::new(&self.config.file.keyboard).ok_or("no keymap")?;
+                let keys = Keys::new(&self.config.keyboard).ok_or("no keymap")?;
                 let name = modifier_key(&key).unwrap_or(&key);
                 let (code, _) = keys.find(keysym(name)).ok_or_else(|| format!("no key gives {key:?}"))?;
                 let state = if pressed { KeyState::Pressed } else { KeyState::Released };
                 self.handle_key(code, state, time);
             }
             Inject::Type(text) => {
-                let keys = Keys::new(&self.config.file.keyboard).ok_or("no keymap")?;
+                let keys = Keys::new(&self.config.keyboard).ok_or("no keymap")?;
                 for (index, (held, code)) in keys.typing(&text)?.into_iter().enumerate() {
                     self.tap(&held, code, time + 4 * index as u32);
                 }

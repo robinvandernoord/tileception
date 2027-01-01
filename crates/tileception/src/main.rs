@@ -67,6 +67,7 @@ mod input;
 mod ipc;
 mod jumps;
 mod key_repeat;
+mod latin_key;
 mod launcher;
 mod layers;
 mod lock;
@@ -534,7 +535,7 @@ fn run_greeter(nested: bool, headless: bool) -> Result<(), Box<dyn std::error::E
     let mut config = config::Config::default_config();
     config.file.theme = file.theme.clone();
     config.theme = theme::Theme::from_file(&config.file.theme).map_err(|error| format!("[theme] {error}"))?;
-    config.file.keyboard = file.keymap();
+    config.keyboard = file.keymap();
     let mut event_loop: EventLoop<Tileception> = EventLoop::try_new()?;
     let display: Display<Tileception> = Display::new()?;
     // The login screen starts sessions, not applications.

@@ -355,7 +355,7 @@ impl Tileception {
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
 
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&display_handle, "seat0");
-        let keyboard_config = &config.file.keyboard;
+        let keyboard_config = &config.keyboard;
         let (model, layout, variant, options) = keyboard_config.names();
         let xkb = XkbConfig { layout: &layout, variant: &variant, model: &model, options, ..Default::default() };
         let (delay, rate) = (keyboard_config.repeat_delay.unwrap_or(400), keyboard_config.repeat_rate.unwrap_or(30));

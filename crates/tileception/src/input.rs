@@ -341,14 +341,16 @@ impl Tileception {
         // never saw it go down.
         let kept_release = !pressed && self.kept_keys.remove(&keycode);
         let commands = keyboard.input::<Vec<Command>, _>(self, code, key_state, serial, time, |state, mods, handle| {
-            let sym = handle.modified_sym().raw();
-            let raw_sym = handle.raw_syms().first().map(|keysym| keysym.raw()).unwrap_or(sym);
+            let raw_sym = handle.raw_syms().first().copied().unwrap_or_else(|| handle.modified_sym()).raw();
+            // What bindings are looked up by: the key's own keysyms, or those
+            // of its place on a Latin layout.
+            let crate::latin_key::ShortcutKey { raw, sym } =
+                crate::latin_key::shortcut_key(&state.config, state.nested, Mods::from_state(mods), &handle);
             modifier = crate::config::modifier_of(raw_sym).is_some();
             if state.is_locked() {
                 state.tap_armed = None;
                 state.tap_fired.clear();
-                if let Some(command @ Command::Action(Action::Vt(_))) =
-                    builtin(Mods::from_state(mods), sym, raw_sym, false)
+                if let Some(command @ Command::Action(Action::Vt(_))) = builtin(Mods::from_state(mods), sym, raw, false)
                     && pressed
                 {
                     return FilterResult::Intercept(vec![command]);
@@ -356,11 +358,10 @@ impl Tileception {
                 // Volume, brightness and media keys work on the lock screen.
                 if pressed {
                     let held = Mods::from_state(mods);
-                    let media = state.config.lookup(held, raw_sym).or_else(|| state.config.lookup(held, sym)).filter(
-                        |matched| {
+                    let media =
+                        state.config.lookup(held, raw).or_else(|| state.config.lookup(held, sym)).filter(|matched| {
                             !matched.is_empty() && matched.iter().all(|command| matches!(command, Command::Media(_)))
-                        },
-                    );
+                        });
                     if let Some(commands) = media {
                         return FilterResult::Intercept(commands.to_vec());
                     }
@@ -383,15 +384,15 @@ impl Tileception {
             }
             // Applications' global shortcuts, and the question for their keys,
             // which takes every key press but modifiers.
-            if state.settings_record_key(pressed, raw_sym, Mods::from_state(mods)) {
+            if state.settings_record_key(pressed, raw, Mods::from_state(mods)) {
                 return FilterResult::Intercept(Vec::new());
             }
             let trigger = crate::global_shortcuts::Trigger::new(Mods::from_state(mods), raw_sym);
             let modifier = crate::config::modifier_of(raw_sym).is_some() || handle.modified_sym().is_modifier_key();
             if state.asking_for_shortcut() && pressed && !modifier {
                 let held = Mods::from_state(mods);
-                let taken = builtin(held, sym, raw_sym, false).is_some()
-                    || state.config.lookup(held, raw_sym).or_else(|| state.config.lookup(held, sym)).is_some();
+                let taken = builtin(held, sym, raw, false).is_some()
+                    || state.config.lookup(held, raw).or_else(|| state.config.lookup(held, sym)).is_some();
                 state.shortcut_keys_pressed(trigger, types(sym), taken);
                 return FilterResult::Intercept(Vec::new());
             }
@@ -407,8 +408,7 @@ impl Tileception {
                 // on its own, or switching windows (Alt+Tab), shows how to
                 // leave.
                 let held = Mods::from_state(mods);
-                if let Some(command @ Command::Action(Action::Vt(_) | Action::Quit)) =
-                    builtin(held, sym, raw_sym, false)
+                if let Some(command @ Command::Action(Action::Vt(_) | Action::Quit)) = builtin(held, sym, raw, false)
                     && pressed
                 {
                     return FilterResult::Intercept(vec![command]);
@@ -418,7 +418,7 @@ impl Tileception {
                     bound.alt = false;
                     bound.logo = true;
                 }
-                let commands = state.config.lookup(bound, raw_sym).or_else(|| state.config.lookup(bound, sym));
+                let commands = state.config.lookup(bound, raw).or_else(|| state.config.lookup(bound, sym));
                 if pressed
                     && let Some(commands) = commands
                     && commands.iter().any(|command| matches!(command, Command::GameMode(_)))
@@ -460,7 +460,7 @@ impl Tileception {
                     state.tap_armed = None;
                 }
                 if let Some(command @ Command::Action(Action::Vt(_) | Action::Quit)) =
-                    builtin(Mods::from_state(mods), sym, raw_sym, false)
+                    builtin(Mods::from_state(mods), sym, raw, false)
                     && pressed
                 {
                     return FilterResult::Intercept(vec![command]);
@@ -482,8 +482,6 @@ impl Tileception {
                 return if kept_release { FilterResult::Intercept(Vec::new()) } else { FilterResult::Forward };
             }
             let mut held = Mods::from_state(mods);
-            // Unmodified, so Super+Shift+1 is "1" and not "!".
-            let raw = handle.raw_syms().first().map(|keysym| keysym.raw()).unwrap_or(sym);
             if let Some(command) =
                 builtin(held, sym, raw, state.world.in_overview() && !state.launcher.open && state.power_menu.is_none())
             {

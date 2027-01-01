@@ -219,8 +219,7 @@ impl GreeterFile {
         if self.keyboard.layout.is_some() {
             return self.keyboard.clone();
         }
-        let system =
-            std::fs::read_to_string("/etc/default/keyboard").map(|text| system_keyboard(&text)).unwrap_or_default();
+        let system = Keyboard::system();
         Keyboard { repeat_delay: self.keyboard.repeat_delay, repeat_rate: self.keyboard.repeat_rate, ..system }
     }
 
@@ -229,24 +228,6 @@ impl GreeterFile {
             .map(PathBuf::from)
             .or_else(|| self.state_file.clone())
             .unwrap_or_else(|| "/var/lib/tileception-greeter/state.toml".into())
-    }
-}
-
-/// The keymap in Debian's `/etc/default/keyboard` (shell variables).
-fn system_keyboard(text: &str) -> Keyboard {
-    let value = |key: &str| {
-        text.lines().find_map(|line| {
-            let (name, value) = line.trim().split_once('=')?;
-            let value = value.trim().trim_matches('"').trim_matches('\'').trim();
-            (name.trim() == key && !value.is_empty()).then(|| value.to_string())
-        })
-    };
-    Keyboard {
-        layout: value("XKBLAYOUT"),
-        variant: value("XKBVARIANT"),
-        options: value("XKBOPTIONS"),
-        model: value("XKBMODEL"),
-        ..Default::default()
     }
 }
 
@@ -362,16 +343,6 @@ wallpaper = "/usr/share/backgrounds/tide.jpg"
     fn motion_can_be_reduced() {
         assert!(!GreeterFile::default().reduce_motion);
         assert!(GreeterFile::parse("reduce_motion = true").expect("parses").reduce_motion);
-    }
-
-    #[test]
-    fn reads_the_system_keymap() {
-        let text = "# KEYBOARD CONFIGURATION FILE\nXKBMODEL=\"pc105\"\nXKBLAYOUT=\"nl\"\nXKBVARIANT=\"\"\nXKBOPTIONS=\"compose:ralt\"\nBACKSPACE=\"guess\"\n";
-        let keyboard = system_keyboard(text);
-        assert_eq!(keyboard.layout.as_deref(), Some("nl"));
-        assert_eq!(keyboard.variant, None);
-        assert_eq!(keyboard.options.as_deref(), Some("compose:ralt"));
-        assert_eq!(keyboard.model.as_deref(), Some("pc105"));
     }
 
     #[test]
