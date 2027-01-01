@@ -86,13 +86,14 @@ static KEY_ON_LINE: LazyLock<Regex> =
 static URL_LOGIN: LazyLock<Regex> =
     LazyLock::new(|| pattern(r#"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/:@"`]*:[^\s"`]+|[^\s/?#"`]+)@"#));
 static PORT: LazyLock<Regex> = LazyLock::new(|| pattern(r"^[^:]*:\d{1,5}[/?#]"));
-/// An apostrophe belongs to the value when more of it follows; otherwise it
-/// closes a quoted URL.
+/// The value goes on to where the URL ends, so it can hold apostrophes.
 static URL_PARAMETER: LazyLock<Regex> = LazyLock::new(|| {
     pattern(
-        r#"(?i)([?&#](?:(?:access|auth|refresh|id)_?token|token|api_?key|key|(?:client_?)?secret|password|passwd|pwd|auth|sig|signature|x-amz-(?:signature|credential|security-token))=)(?:[^\s&#"'`<>\[]|'[\w%])+"#,
+        r#"(?i)([?&#](?:(?:access|auth|refresh|id)_?token|token|api_?key|key|(?:client_?)?secret|password|passwd|pwd|auth|sig|signature|x-amz-(?:signature|credential|security-token))=)([^\s&#"`<>\[]+)"#,
     )
 });
+/// The apostrophe that closes a quoted URL, with the punctuation after it.
+static URL_CLOSE: LazyLock<Regex> = LazyLock::new(|| pattern(r"'[')\]},.;:!?]*$"));
 
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
@@ -186,7 +187,13 @@ impl Masker {
                 format!("{scheme}{CREDENTIALS}@")
             }
         });
-        let text = URL_PARAMETER.replace_all(&text, format!("${{1}}{TOKEN}"));
+        let text = URL_PARAMETER.replace_all(&text, |found: &Captures| {
+            let (name, value) = (&found[1], &found[2]);
+            // Before another parameter, the URL goes on: nothing closes it.
+            let goes_on = text[found.get_match().end()..].starts_with(['&', '#']);
+            let close = URL_CLOSE.find(value).filter(|_| !goes_on).map_or("", |close| close.as_str());
+            if close == value { found[0].to_string() } else { format!("{name}{TOKEN}{close}") }
+        });
         let text = LABELLED_TOKEN.replace_all(&text, format!("${{1}}{TOKEN}"));
         let text = TOKENS.replace_all(&text, TOKEN);
         let text = BEARER.replace_all(&text, |found: &Captures| {
@@ -405,6 +412,16 @@ mod tests {
         masks("https://o'neil@intranet/x", "https://[credentials]@intranet/x");
         masks("curl 'https://alice:pa'ss@intranet/x' -v", "curl 'https://[credentials]@intranet/x' -v");
         masks("'https://x.org/a?token=ab'cd' -v", "'https://x.org/a?token=[token]' -v");
+        // Only at the end of the URL does it close one.
+        masks("https://x.org/a?password=ab'-temporary-pass", "https://x.org/a?password=[token]");
+        masks("'https://x.org/a?password=ab'-temporary-pass' -v", "'https://x.org/a?password=[token]' -v");
+        for rest in ["'.c", "',c", "')c", "'/c", "'!c", "''c", "'~", "'$c'd"] {
+            masks(&format!("https://x.org/a?password=ab{rest} x"), "https://x.org/a?password=[token] x");
+        }
+        masks("https://x.org/a?password=ab'!&b=2", "https://x.org/a?password=[token]&b=2");
+        masks("get('https://x.org/a?token=ab'), then", "get('https://x.org/a?token=[token]'), then");
+        masks("{'url': 'https://x.org/a?token=ab'}", "{'url': 'https://x.org/a?token=[token]'}");
+        keeps("curl 'https://x.org/a?token=' -v");
         keeps("curl 'https://x.org/a' 'http://localhost:3000/@name'");
         keeps("https://unpkg.com/react@18.3.1/index.js");
         keeps("http://localhost:3000/@name");
