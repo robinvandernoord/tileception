@@ -1070,7 +1070,10 @@ and **Stop all**.
 
 Wizard's agent is called Wizard. Other agents choose their own name, and
 Tileception cannot check it. The name helps you tell agents apart. It does not
-protect you from a program that pretends to be another one. Commands run as
+protect you from a program that pretends to be another one. Two agents can have
+the same name, so the notification and the list also show a short session code,
+such as 3f2a. An agent sees its own code with every screenshot, so you can ask
+it which one it is. Commands run as
 `tileception msg computer` count as one agent, called Command line, which
 keeps its access until you log out or stop it.
 

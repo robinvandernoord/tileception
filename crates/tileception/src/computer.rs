@@ -67,13 +67,21 @@ const LONGEST_WAIT: u64 = 30_000;
 const CONSENT_WAIT: Duration = Duration::from_secs(120);
 /// How long a refusal holds before an agent may ask again.
 const REFUSED_FOR: Duration = Duration::from_secs(300);
+/// How long `check` keeps the turn for what the agent does outside the
+/// compositor, until its next `act`: longer than accessibility takes to answer
+/// (a few calls of at most 1 s each), and short when nothing follows.
+const RESERVED_FOR: Duration = Duration::from_secs(10);
 /// The longest name shown for an agent, in characters.
 const NAME_MAX: usize = 32;
+/// How much of an agent's id is shown, unless another's starts the same.
+const SESSION_MIN: usize = 4;
 /// The most agents registered at once. Each keeps a connection to the command
 /// socket open, which takes a limited number of them.
 const AGENTS_MAX: usize = 32;
 /// Told to a command with an id that is not registered (any more).
 const UNKNOWN_AGENT: &str = "computer: no agent is registered with this id";
+/// Told to an agent whose turn it is not.
+const ANOTHER_ACTS: &str = "computer act: another agent is acting now; try again in a moment";
 /// The name of whoever runs `tileception msg computer`.
 const COMMAND_LINE: &str = "Command line";
 
@@ -127,7 +135,8 @@ pub enum Call {
     Act(Vec<Step>, Look),
     /// Whether an agent may act now, for what it does outside the
     /// compositor: asks the person like any other command, and fails while
-    /// the screen is locked.
+    /// the screen is locked or another agent acts. Others then wait until
+    /// this agent's next `act` is done, or for [`RESERVED_FOR`].
     Check,
     /// Stops the agent's own actions and gives its permission back.
     Stop,
@@ -491,6 +500,9 @@ struct Agent {
     agent_id: AgentId,
     /// What it calls itself, made fit to show.
     name: String,
+    /// The start of its id, which no other agent's has: tells two with the
+    /// same name apart. Empty for the command line.
+    session: String,
     consent: Consent,
     /// Calls waiting for the person's answer.
     waiting: Vec<(u64, Call)>,
@@ -503,8 +515,25 @@ struct Agent {
 
 impl Agent {
     fn new(agent_id: AgentId, name: String, connection: Option<u64>) -> Agent {
-        Agent { agent_id, name, consent: Consent::default(), waiting: Vec::new(), connection, desk: Desk::default() }
+        Agent {
+            agent_id,
+            name,
+            session: String::new(),
+            consent: Consent::default(),
+            waiting: Vec::new(),
+            connection,
+            desk: Desk::default(),
+        }
     }
+}
+
+/// An agent as the person sees it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Shown<'a> {
+    pub(crate) agent: &'a AgentId,
+    pub(crate) name: &'a str,
+    /// Empty for the command line.
+    pub(crate) session: &'a str,
 }
 
 /// Every agent, in the order they came. The command line is always there.
@@ -538,7 +567,13 @@ impl Agents {
         if self.list.len() > AGENTS_MAX {
             return Err(format!("computer: {AGENTS_MAX} agents are registered already"));
         }
-        let mut new = Agent::new(agent, shown_name(name), Some(connection));
+        // Ids are letters and digits, and none is registered twice.
+        let session = (SESSION_MIN..agent.0.len())
+            .map(|end| &agent.0[..end])
+            .find(|start| self.list.iter().all(|known| known.session != *start))
+            .unwrap_or(&agent.0)
+            .to_string();
+        let mut new = Agent { session, ..Agent::new(agent, shown_name(name), Some(connection)) };
         self.refused.retain(|_, when| when.elapsed() < REFUSED_FOR);
         if let Some(when) = self.refused.get(&new.name) {
             new.consent = Consent::Refused(*when);
@@ -598,6 +633,10 @@ pub struct Computer {
     agents: Agents,
     /// The agent whose pointer and focus the seat has: the last that acted.
     on_seat: Option<AgentId>,
+    /// Who has the turn for what it does outside the compositor, until when.
+    reserved: Option<(AgentId, Instant)>,
+    /// The panels open now, to tell which agent's they are.
+    pub(crate) panels: crate::computer_seat::OpenPanels,
     /// An agent's input is being given the person's way now.
     pub(crate) pretending: bool,
 }
@@ -612,8 +651,23 @@ impl Default for Computer {
             seat: None,
             agents: Agents::default(),
             on_seat: None,
+            reserved: None,
+            panels: Default::default(),
             pretending: false,
         }
+    }
+}
+
+impl Computer {
+    /// Whether an agent has acted, so that others' panels matter.
+    pub(crate) fn seat_taken(&self) -> bool {
+        self.on_seat.is_some()
+    }
+
+    /// Why `agent` has to wait: another is acting, or about to.
+    fn reserved_from(&self, agent: &AgentId) -> Option<&'static str> {
+        let (holder, until) = self.reserved.as_ref()?;
+        (holder != agent && Instant::now() < *until).then_some(ANOTHER_ACTS)
     }
 }
 
@@ -827,7 +881,16 @@ impl Tileception {
             crate::computer_seat::Reach::Done => Ok(false),
             crate::computer_seat::Reach::Shared => Ok(true),
             // In headless or nested sessions, nobody else uses the user's seat.
-            crate::computer_seat::Reach::Not(_) if !self.computer_real() => self.inject(input).map(|()| false),
+            crate::computer_seat::Reach::Not(_) if !self.computer_real() => {
+                // A held key is let go when the run ends, unlike a script's.
+                if let Inject::Key { combo, hold: hold @ Some(_) } = &input {
+                    return match self.computer_key_as_person(combo, *hold) {
+                        crate::computer_seat::Reach::Not(why) => Err(why),
+                        _ => Ok(false),
+                    };
+                }
+                self.inject(input).map(|()| false)
+            }
             crate::computer_seat::Reach::Not(why) => Err(why),
         }
     }
@@ -853,6 +916,7 @@ impl Tileception {
     /// agent or of all.
     fn computer_cancel(&mut self, agent: Option<&AgentId>, reason: &str) {
         let meant = |owner: &AgentId| agent.is_none_or(|agent| agent == owner);
+        self.computer.reserved.take_if(|(owner, _)| meant(owner));
         if self.computer.run.as_ref().is_some_and(|run| meant(&run.agent))
             && let Some(run) = self.computer_end_run()
         {
@@ -892,14 +956,13 @@ impl Tileception {
         (self.headless.is_none() && !self.nested) || std::env::var_os("TILECEPTION_COMPUTER_ASK").is_some()
     }
 
-    /// The agents that may use the screen now, or are using it, with their
-    /// names: the bar then offers to stop them.
-    pub(crate) fn computer_in_control(&self) -> Vec<(&AgentId, &str)> {
+    /// The agents that may use the screen now, or are using it: the bar then offers to stop them.
+    pub(crate) fn computer_in_control(&self) -> Vec<Shown<'_>> {
         let running = self.computer.run.as_ref().map(|run| &run.agent);
         let agents = self.computer.agents.list.iter();
         agents
             .filter(|known| known.consent == Consent::Allowed || running == Some(&known.agent_id))
-            .map(|known| (&known.agent_id, known.name.as_str()))
+            .map(|known| Shown { agent: &known.agent_id, name: &known.name, session: &known.session })
             .collect()
     }
 
@@ -908,7 +971,7 @@ impl Tileception {
         self.computer
             .on_seat
             .as_ref()
-            .is_some_and(|on_seat| self.computer_in_control().iter().any(|(agent, _)| *agent == on_seat))
+            .is_some_and(|on_seat| self.computer_in_control().iter().any(|shown| shown.agent == on_seat))
     }
 
     /// Whether `command` is an answer only the person can give, while an
@@ -921,18 +984,22 @@ impl Tileception {
     /// Asks the person, in a notification, whether an agent may use the session.
     fn ask_consent(&mut self, agent: &AgentId) {
         use crate::commands::Command;
-        let Some(name) = self.computer.agents.get(agent).map(|known| known.name.clone()) else { return };
+        let Some(known) = self.computer.agents.get(agent) else { return };
+        let (name, session) = (known.name.clone(), known.session.clone());
         // The card shows the first lines: what it may do, and whose name this is.
         let (may, until) = if *agent == AgentId::default() {
             (
                 "Any program that runs \u{201c}tileception msg computer\u{201d} could then see your screen and \
-                 click and type anywhere.",
+                 click and type anywhere."
+                    .to_string(),
                 "you log out",
             )
         } else {
             (
-                "It could then see your screen and click and type anywhere. The program chose this name \
-                 itself; Tileception cannot check it.",
+                format!(
+                    "Session {session} could then see your screen and click and type anywhere. The program \
+                     chose its name itself; Tileception cannot check it."
+                ),
                 "it quits, you log out",
             )
         };
@@ -977,16 +1044,11 @@ impl Tileception {
                 Ok(String::new())
             }
             Call::Act(steps, look) => {
-                if let Some(run) = self.computer.run.as_ref().filter(|run| self.reply_awaited(run.request)) {
-                    let why = if run.agent == *agent {
-                        "computer act: the actions before these are still running"
-                    } else {
-                        "computer act: another agent is acting now; try again in a moment"
-                    };
+                if let Err(why) = self.computer_turn(agent) {
                     return answer(self, Err(why.into()));
                 }
-                // One that nobody waits for any more.
-                self.computer_end_run();
+                // The run has the turn from here.
+                self.computer.reserved = None;
                 self.computer_take_seat(agent);
                 let budget = budget(&Call::Act(steps.clone(), look.clone()));
                 let started = Instant::now();
@@ -1027,11 +1089,35 @@ impl Tileception {
                 Ok(String::new())
             }
             Call::Check => {
-                let allowed = if self.is_locked() { Err("the screen is locked".into()) } else { Ok("ok\n".into()) };
-                answer(self, allowed)
+                if self.is_locked() {
+                    return answer(self, Err("the screen is locked".into()));
+                }
+                if let Err(why) = self.computer_turn(agent) {
+                    return answer(self, Err(why.into()));
+                }
+                self.computer.reserved = Some((agent.clone(), Instant::now() + RESERVED_FOR));
+                answer(self, Ok("ok\n".into()))
             }
             Call::Stop => Ok(String::new()),
         }
+    }
+
+    /// Fails while actions are running, or another agent has the turn for
+    /// something it does outside the compositor.
+    fn computer_turn(&mut self, agent: &AgentId) -> Result<(), &'static str> {
+        if let Some(run) = self.computer.run.as_ref().filter(|run| self.reply_awaited(run.request)) {
+            return Err(if run.agent == *agent {
+                "computer act: the actions before these are still running"
+            } else {
+                ANOTHER_ACTS
+            });
+        }
+        if let Some(why) = self.computer.reserved_from(agent) {
+            return Err(why);
+        }
+        // One that nobody waits for any more.
+        self.computer_end_run();
+        Ok(())
     }
 
     /// Whether the actions of `request` are the ones running.
@@ -1246,6 +1332,9 @@ impl Tileception {
         let pointer = self.computer_pointer_of(agent).unwrap_or(self.pointer);
         report["pointer"] = json!([pointer.x.round(), pointer.y.round()]);
         report["windows"] = self.window_report();
+        if let Some(known) = self.computer.agents.get(agent).filter(|known| !known.session.is_empty()) {
+            report["session"] = known.session.as_str().into();
+        }
         let (pixels_w, pixels_h) = self.output_pixels();
         let per_point = if screen.w > 0.0 { f64::from(pixels_w) / screen.w } else { 1.0 };
         let (left, top, width, height) = look.region.unwrap_or((0.0, 0.0, screen.w, screen.h));
@@ -1578,6 +1667,28 @@ mod tests {
             agents.register(agent_id(&format!("{number:032x}")), "Codex", number as u64).unwrap();
         }
         assert!(agents.register(agent_id(OTHER), "Codex", 99).unwrap_err().contains("32 agents"));
+    }
+
+    #[test]
+    fn agents_with_the_same_name_show_different_sessions() {
+        let mut agents = Agents::default();
+        let ids = [WIZARD.to_string(), format!("0123{}", "a".repeat(28)), format!("0123a{}", "b".repeat(27))];
+        for (number, known) in ids.iter().enumerate() {
+            agents.register(agent_id(known), "Claude Code", number as u64).unwrap();
+        }
+        let sessions: Vec<&str> = agents.list.iter().map(|known| known.session.as_str()).collect();
+        assert_eq!(sessions, ["", "0123", "0123a", "0123ab"]);
+    }
+
+    #[test]
+    fn a_check_keeps_the_turn_from_other_agents_for_a_while() {
+        let mut computer = Computer::default();
+        assert_eq!(computer.reserved_from(&agent_id(OTHER)), None);
+        computer.reserved = Some((agent_id(WIZARD), Instant::now() + RESERVED_FOR));
+        assert_eq!(computer.reserved_from(&agent_id(WIZARD)), None);
+        assert!(computer.reserved_from(&agent_id(OTHER)).is_some());
+        computer.reserved = Some((agent_id(WIZARD), Instant::now()));
+        assert_eq!(computer.reserved_from(&agent_id(OTHER)), None);
     }
 
     #[test]

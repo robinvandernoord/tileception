@@ -393,7 +393,8 @@ impl Server {
             if let Some(through) = &through {
                 // Accessibility goes past the compositor, so it is asked
                 // first: the person may have stopped the agent, or locked
-                // the screen, since the list the element is from.
+                // the screen, since the list the element is from. This also
+                // keeps the turn from other agents until the act below.
                 if let Err(why) = (self.ask)(&self.name, &["computer".into(), "check".into()]) {
                     if index == 0 {
                         return Err(why);
@@ -558,6 +559,10 @@ fn result(report: &Value, frame: Option<Frame>, note: Option<&str>, elements: &[
         let (x_pos, y_pos) = to_image((x_pos, y_pos));
         lines.push(format!("Pointer at {x_pos:.0},{y_pos:.0}."));
     }
+    // The person can ask which of several agents with one name this is.
+    if let Some(session) = report["session"].as_str() {
+        lines.push(format!("Tileception shows the person this session as {session}."));
+    }
     let mut content = Vec::new();
     if let (Some(data), Some(mime)) = (image["data"].as_str(), image["mime"].as_str()) {
         content.push(json!({ "type": "image", "data": data, "mimeType": mime }));
@@ -668,7 +673,7 @@ mod tests {
             "pointer": [100, 200],
             "windows": [{ "id": 3, "app": "foot", "title": "~", "focused": true, "rect": [0, 0, 1280, 1600] },
                         { "id": 4, "app": "firefox", "title": "Docs", "focused": false }],
-            "image": { "width": 1280, "height": 800, "mime": "image/png", "data": "AAAA" },
+            "image": { "width": 1280, "height": 800, "mime": "image/png", "data": "AAAA" }, "session": "3f2a",
         })
     }
 
@@ -712,6 +717,7 @@ mod tests {
         assert!(text.contains("3 foot \"~\" focused at 0,0 size 640x800"), "{text}");
         assert!(text.contains("4 firefox \"Docs\" (not on screen)"), "{text}");
         assert!(text.contains("Pointer at 50,100."), "{text}");
+        assert!(text.contains("this session as 3f2a."), "{text}");
     }
 
     #[test]

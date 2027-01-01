@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Tileception,
-    computer::{AgentId, ComputerCommand},
+    computer::{ComputerCommand, Shown},
     panel::{
         BlockKey, Builtin,
         block::{Block, Button, Item, Row, View},
@@ -23,27 +23,28 @@ fn tool(name: &str, arguments: Value) -> Option<ActionKind> {
 }
 
 /// What the chip says for the agents that may use the screen.
-fn chip_label(agents: &[(&AgentId, &str)]) -> Option<String> {
+fn chip_label(agents: &[Shown<'_>]) -> Option<String> {
     match agents {
         [] => None,
-        [(_, name)] => Some(format!("Stop {name}")),
+        [Shown { name, .. }] => Some(format!("Stop {name}")),
         several => Some(format!("{} agents", several.len())),
     }
 }
 
 /// The popover: a row with a Stop button per agent, and one for all.
-fn block(agents: &[(&AgentId, &str)]) -> Option<Block> {
+fn block(agents: &[Shown<'_>]) -> Option<Block> {
     if agents.is_empty() {
         return None;
     }
-    let rows = agents.iter().map(|(agent, name)| {
+    let rows = agents.iter().map(|Shown { agent, name, session }| {
         Item::Row(Row {
             key: agent.as_str().into(),
             title: (*name).into(),
-            detail: if **agent == AgentId::default() {
+            // Before the rest, which may not fit: two can have the same name.
+            detail: if session.is_empty() {
                 "Allowed until you log out".into()
             } else {
-                "Allowed until it quits".into()
+                format!("Session {session}, allowed until it quits")
             },
             enabled: true,
             buttons: vec![Button {
@@ -84,7 +85,7 @@ impl Tileception {
     /// Stops the only agent, or opens the list of them.
     pub(crate) fn computer_chip_clicked(&mut self) {
         let only = match self.computer_in_control()[..] {
-            [(agent, _)] => Some(agent.clone()),
+            [Shown { agent, .. }] => Some(agent.clone()),
             _ => None,
         };
         match only {
@@ -102,8 +103,8 @@ impl Tileception {
         match name {
             STOP => {
                 let agents = self.computer_in_control();
-                let agent = agents.iter().find(|(agent, _)| arguments["agent"] == agent.as_str());
-                if let Some(agent) = agent.map(|(agent, _)| (*agent).clone()) {
+                let agent = agents.iter().find(|shown| arguments["agent"] == shown.agent.as_str());
+                if let Some(agent) = agent.map(|shown| shown.agent.clone()) {
                     self.computer_stop(&agent, "stopped by the person");
                 }
             }
@@ -119,22 +120,27 @@ impl Tileception {
 #[allow(clippy::unwrap_used, reason = "test assertions should fail immediately on unexpected errors")]
 mod tests {
     use super::*;
+    use crate::computer::AgentId;
+
+    fn shown<'a>(agent: &'a AgentId, name: &'a str) -> Shown<'a> {
+        Shown { agent, name, session: agent.as_str().get(..4).unwrap_or_default() }
+    }
 
     #[test]
     fn the_chip_names_the_only_agent_and_counts_several() {
         let (first, second) = (AgentId::default(), AgentId::new("0123456789abcdef").unwrap());
         assert_eq!(chip_label(&[]), None);
-        assert_eq!(chip_label(&[(&second, "Wizard")]).unwrap(), "Stop Wizard");
-        assert_eq!(chip_label(&[(&first, "Command line"), (&second, "Wizard")]).unwrap(), "2 agents");
+        assert_eq!(chip_label(&[shown(&second, "Wizard")]).unwrap(), "Stop Wizard");
+        assert_eq!(chip_label(&[shown(&first, "Command line"), shown(&second, "Wizard")]).unwrap(), "2 agents");
     }
 
     #[test]
     fn the_list_has_a_stop_button_for_each_and_one_for_all() {
         let (first, second) = (AgentId::default(), AgentId::new("0123456789abcdef").unwrap());
         assert_eq!(block(&[]), None);
-        let block = block(&[(&first, "Command line"), (&second, "Wizard")]).unwrap();
+        let block = block(&[shown(&first, "Command line"), shown(&second, "Wizard")]).unwrap();
         let Item::Row(row) = &block.views[0].items[1] else { panic!("not a row") };
-        assert_eq!(row.title, "Wizard");
+        assert_eq!((row.title.as_str(), row.detail.as_str()), ("Wizard", "Session 0123, allowed until it quits"));
         assert_eq!(row.buttons[0].action, tool(STOP, json!({ "agent": "0123456789abcdef" })));
         assert_eq!(block.buttons[0].action, tool(STOP_ALL, json!({})));
         // Enter stops nobody by itself.

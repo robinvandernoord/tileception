@@ -175,6 +175,11 @@ impl Tileception {
         self.panel.popover.zoom.open
     }
 
+    /// The block the open popover shows.
+    pub(crate) fn open_popover_key(&self) -> Option<&BlockKey> {
+        self.panel.popover.key.as_ref().filter(|_| self.chip_popover_open())
+    }
+
     /// Whether this block's popover is the one open.
     pub(crate) fn popover_shows(&self, key: &BlockKey) -> bool {
         self.chip_popover_open() && self.panel.popover.key.as_ref() == Some(key)

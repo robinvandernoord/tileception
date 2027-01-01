@@ -277,7 +277,9 @@ tileception msg computer stop
 `computer check` returns whether an agent currently has permission to act,
 prompting the user first if needed. `computer-mcp` calls it before each
 `press` and `fill` (which go through accessibility rather than the compositor)
-so stopping the agent in the bar and the lock screen block those too.
+so stopping the agent in the bar and the lock screen block those too. It fails
+while another agent acts. Once it succeeds, other agents cannot act until this
+agent's next `act` is done, or for 10 seconds if none follows.
 
 Permission, pointer position and keyboard focus belong to one agent
 (`computer.rs`, `Agent`). On its first call, `computer-mcp` makes a random ID,

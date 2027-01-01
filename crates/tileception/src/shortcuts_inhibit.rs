@@ -52,15 +52,21 @@ impl Tileception {
     /// notification panel stays open while a window is used beside it, and
     /// has the keyboard only until a click outside it.
     pub(crate) fn panel_has_keys(&self) -> bool {
-        self.launcher.open
-            || self.power_menu.is_some()
-            || self.feedback.is_some()
-            || self.password_prompt.is_some()
-            || self.colour_pick.is_some()
-            || self.shot.is_some()
-            || self.notifications_keyboard()
-            || self.popover_typing()
-            || self.duck.typing()
-            || (self.doctor.open && self.doctor.focused)
+        self.panels_with_keys().contains(&true) || self.popover_typing()
+    }
+
+    /// Which panels have the keyboard, apart from a bar chip's popover.
+    pub(crate) fn panels_with_keys(&self) -> [bool; 9] {
+        [
+            self.launcher.open,
+            self.power_menu.is_some(),
+            self.feedback.is_some(),
+            self.password_prompt.is_some(),
+            self.colour_pick.is_some(),
+            self.shot.is_some(),
+            self.notifications_keyboard(),
+            self.duck.typing(),
+            self.doctor.open && self.doctor.focused,
+        ]
     }
 }
