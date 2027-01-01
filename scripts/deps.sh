@@ -8,7 +8,8 @@
 #
 # Groups are build, test, runtime, recommended and optional; without any, all
 # five.
-# video (the promo video's tools) is only checked when asked for.
+# video (the promo video's tools) and agent-screen (the agent screen
+# prototype's) are only checked when asked for.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -120,7 +121,7 @@ case "$mode" in
         esac
         ;;
     *)
-        echo "usage: scripts/deps.sh check|install|list [build|test|runtime|recommended|optional|video ...]" >&2
+        echo "usage: scripts/deps.sh check|install|list [build|test|runtime|recommended|optional|video|agent-screen ...]" >&2
         exit 2
         ;;
 esac
