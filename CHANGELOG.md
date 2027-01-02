@@ -4,6 +4,28 @@ The release notes with screenshots are on [tileception.space/changelog](https://
 
 <!-- next-version-placeholder -->
 
+## v0.35.0 (2027-01-02)
+
+### Features
+* **home:** make the smart home an installable plugin (#268)
+* **input:** remember Num Lock across restarts (#270)
+
+### Fixes
+* **copy:** clarify runtime and plugin messages
+* **config:** keep the permissions of config.toml when a setting changes (#268)
+* **render:** redraw a screen after the display driver rejects a frame (#265)
+
+### Performance
+* **render:** stop drawing a still screen ten times a second (#216)
+* **outputs:** reuse memory when copying frames between GPUs (#235)
+* **capture:** reuse the texture and damage of screen sharing streams (#234)
+* **handoff:** read back only what changed of a shared window (#233)
+* **handoff:** update a remote window's buffer in place (#232)
+* **handoff:** speed up video conversion and reuse tile buffers (#239)
+
+### Documentation
+* **copy:** clarify project and plugin documentation
+
 ## v0.34.0 (2026-12-24)
 
 ### Features
