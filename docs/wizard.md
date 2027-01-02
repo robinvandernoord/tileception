@@ -73,7 +73,7 @@ takes precedence; remove it there to choose in the list.
 
 Agents downloaded by Wizard show **Managed installation** and their version in
 the list, along with an **Uninstall** button. Clicking it prompts for
-confirmation—click **Uninstall** again to remove the downloaded copy, or
+confirmation. Click **Uninstall** again to remove the downloaded copy, or
 **Cancel** to keep it. Only Wizard-managed downloads can be uninstalled here;
 agents installed externally or run via `bunx`, `npx`, or `uvx` do not show this
 button. Uninstalling the active agent stops it and returns you to the agent

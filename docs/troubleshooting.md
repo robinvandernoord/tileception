@@ -124,11 +124,11 @@ Install the library where it is missing:
 sudo apt install libopenh264-8 || sudo apt install libopenh264-7
 ```
 
-The name depends on the release: `libopenh264-8` on Debian 13, `libopenh264-7`
-on Ubuntu 24.04 and Debian 12; on Ubuntu it is in `universe`. Then restart
-sharing on that machine by logging out and in. A version Tileception does not
-know (older than 2.3 or newer than 2.7) is refused, with a line in the log that
-names it: please [report](#report-a-problem) that.
+The package name depends on the release: `libopenh264-8` on Debian 13, and
+`libopenh264-7` on Ubuntu 24.04 (in `universe`) and Debian 12. Then log out
+and back in to restart sharing on that machine. Tileception rejects
+unsupported versions (older than 2.3 or newer than 2.7) and logs the version
+name; please [report](#report-a-problem) it.
 
 Tileception uses lossless tiles for areas smaller than 256 by 144 pixels
 and usually for infrequent changes. On a slow link, a large change may go
@@ -146,7 +146,7 @@ port with ufw, run:
 sudo ufw allow 24850/udp
 ```
 
-The page says what went wrong:
+The page shows the error:
 
 - **No answer**. Check the address, the UDP port in your firewall and whether
   both devices are on the same network. Allow local network access in the

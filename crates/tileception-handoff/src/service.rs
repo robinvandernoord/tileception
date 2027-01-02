@@ -672,7 +672,7 @@ impl Shared {
             return true;
         }
         if let Some(waiting) = outbox.waiting() {
-            tracing::warn!("handoff: {peer:016x} does not take what is sent to it; disconnecting: {waiting}");
+            tracing::warn!("handoff: {peer:016x} stopped reading incoming data; disconnecting ({waiting})");
         }
         outbox.close();
         // Never shut down a replacement connection after an old worker wakes.
@@ -869,7 +869,7 @@ impl Shared {
         }
         let code = pairing_code();
         web.pairing_mirror.store(false, Ordering::Release);
-        tracing::info!("handoff: {name} asks to pair");
+        tracing::info!("handoff: {name} requested pairing");
         (self.notify)(Event::PairCode { name: name.clone(), code: code.clone() });
         let result = (|| {
             secure::write_frame(stream, web::PAIR_READY)?;

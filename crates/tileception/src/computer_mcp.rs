@@ -207,7 +207,7 @@ impl Server {
             return Err("Too many actions for one call.".into());
         }
         let reply = (self.ask)(&["computer".into(), verb.into(), line])?;
-        serde_json::from_str(&reply).map_err(|error| format!("Tileception answered something unexpected: {error}"))
+        serde_json::from_str(&reply).map_err(|error| format!("Unexpected response from Tileception: {error}"))
     }
 
     /// The frame actions are converted with, asking for one if there is none.

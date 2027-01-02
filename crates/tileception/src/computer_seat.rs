@@ -427,7 +427,7 @@ impl Tileception {
             return Err("the agent's keyboard is in no window: click the window to type in first".into());
         };
         if !self.windows.contains_key(&window) {
-            return Err("the window the agent was typing in is gone: click one first".into());
+            return Err("the target window is closed: click a window first".into());
         }
         if self.world.focus() != Some(window) {
             let now = self.now();
@@ -540,7 +540,7 @@ impl Tileception {
         let focused = self.computer_focus().filter(|window| self.windows.contains_key(window));
         let Some(window) = focused else {
             self.computer_seat().focus = None;
-            return Reach::Not("the window the agent was typing in is gone: click one first".into());
+            return Reach::Not("the target window is closed: click a window first".into());
         };
         if let Some(surface) =
             self.windows.get(&window).and_then(|placed| placed.toplevel().map(|top| top.wl_surface().clone()))

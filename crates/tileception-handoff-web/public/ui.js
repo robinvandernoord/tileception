@@ -211,7 +211,7 @@ function renderMachines() {
   box.textContent = "";
   if (!list.length) {
     box.appendChild(
-      el("p", "empty", "No machines yet. Machines you connect to appear here."),
+      el("p", "empty", "No machines yet. Connected machines appear here."),
     );
   }
   for (const m of list) {
@@ -480,14 +480,14 @@ function syncDeskEmpty() {
   const p = $("desk-empty");
   const name = nameOf(onDesk || active);
   if (client && client.locked) {
-    p.textContent = `${name} is locked. Unlock it there to go on here.`;
+    p.textContent = `${name} is locked. Unlock it to continue.`;
     p.hidden = false;
     return;
   }
   if (state === "connected" && client && client.mirroring) {
     p.hidden = true;
   } else if (state === "connected" && client && client.stopped) {
-    p.textContent = `${name} shares nothing with this device until it is allowed there. On ${name}, choose Allow in the notification, or Allow again in Settings > Sharing.`;
+    p.textContent = `${name} is not sharing with this device. On ${name}, choose Allow in the notification, or Allow again in Settings > Sharing.`;
     p.hidden = false;
   } else if (state === "connected") {
     p.textContent = `On ${name}, drag this device's card to the side of the screen where this device is.`;

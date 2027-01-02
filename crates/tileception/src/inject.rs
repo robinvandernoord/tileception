@@ -199,8 +199,8 @@ impl Keys {
         self.locate(sym, 0, 2).map(|(code, level)| (code, level == 1))
     }
 
-    /// The keys a combination such as `ctrl+s` or `Return` holds, and the
-    /// key it then presses; Shift is held for a key that needs it.
+    /// Resolves a key combination such as `ctrl+s` or `Return` into held
+    /// modifier keycodes and the final keycode, adding Shift when required.
     pub(crate) fn combo(&self, combo: &str) -> Result<(Vec<Keycode>, Keycode), String> {
         let mut parts: Vec<&str> = combo.split('+').map(str::trim).collect();
         let key = parts.pop().ok_or("empty key")?;

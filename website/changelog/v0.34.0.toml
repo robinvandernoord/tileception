@@ -1,0 +1,61 @@
+version = "0.34.0"
+date = 2026-12-24
+lede = "You can now scroll GNOME Terminal and other terminals with two fingers on a touchscreen. Game mode turns on automatically for more games, and X11 games that grab the keyboard receive Super even when game mode is off."
+
+[[features]]
+area = "settings"
+title = "Settings search headings open the corresponding pages"
+text = "Settings groups search results under page names. Click a heading to open its page, or press Tab to reach the heading and Enter to open it."
+
+[features.media]
+kind = "compare"
+before = "settings-search-before.jpg"
+after = "settings-search-after.jpg"
+alt = "Settings search results for volume, grouped under Desktop components and Notifications"
+caption = "A search for \"volume\" in 0.33.0 and 0.34.0. In 0.34.0, an arrow after each heading shows that you can click it."
+
+[[features]]
+area = "input"
+issue = 193
+title = "Scroll terminals with two fingers on a touchscreen"
+text = "Drag with two fingers to scroll GNOME Terminal, Ptyxis, GNOME Console, Tilix, Xfce Terminal, Terminator or LXTerminal. If you use a phone or tablet as a screen, use **Direct touch** mode. Dragging with one finger still usually selects text. To turn two-finger scrolling on or off for a program, set `touch_scroll` in a window rule in `config.toml`. If you turn it on, the program stops receiving two-finger gestures such as pinching."
+
+[[features]]
+area = "game-mode"
+issue = 126
+title = "Game mode turns on automatically for more games"
+text = "Tileception now also recognises games that use FMOD, Steamworks or the GameMode library, register with Feral GameMode, or launch from Lutris or a Flatpak launcher. As before, game mode turns on when the game is fullscreen or captures the pointer. Run `tileception msg game-mode status` to see whether Tileception recognises the focused window as a game, even when game mode is off."
+
+[[features]]
+area = "gaming"
+issue = 128
+title = "X11 games that grab the keyboard receive Super without game mode"
+text = "When an X11 game grabs the keyboard and its window has keyboard focus, the game receives Super on its own and every shortcut that uses it. To use Tileception's shortcuts again, press Super+Caps Lock or click another window. Tileception's shortcuts keep working when other X11 programs grab the keyboard, for example to show a menu."
+
+[[fixes]]
+area = "wizard"
+text = "If you type an API key in the Wizard's login prompt and then go back or choose another agent, the Wizard now clears the key before it can appear as plain text in the message field."
+
+[[fixes]]
+area = "handoff"
+text = "If a browser reconnects while mirroring your screen, switching it to **Extend** now sizes the extended screen to match the browser page."
+
+[[fixes]]
+area = "frost"
+issue = 202
+text = "Switching a screen to a lower resolution now frees graphics memory that frosted panels no longer need, about 40 MiB when switching from 4K to 1080p."
+
+[[fixes]]
+area = "doctor"
+issue = 202
+text = "`/clear` now also frees the memory used by pictures in the cleared answers."
+
+[[fixes]]
+area = "media"
+issue = 204
+text = "When a server is slow to send cover art, at most 16 downloads now wait at a time. Tileception requests any skipped covers again later."
+
+[[fixes]]
+area = "text"
+issue = 206
+text = "Tileception now reuses the line layout as you drag to select text in its own text fields, reducing the work it does each time the pointer moves."

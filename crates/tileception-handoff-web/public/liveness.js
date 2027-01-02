@@ -4,10 +4,10 @@
 // clock of its own, so tests can run it with made-up times
 // (tests/liveness.test.mjs).
 
-// A machine that says nothing for this long is gone, whatever the browser
-// still thinks of the connection: it can take half a minute to notice. One
-// that answers pings may have nothing else to say, so its time counts only
-// from when the browser took the oldest ping it has not answered (ms).
+// Silence timeout in ms before treating the machine as disconnected, since
+// browsers can take ~30 s to detect a dead link. For machines that reply to
+// pings, the timer counts from when the browser buffered the oldest
+// unacknowledged ping.
 export const SILENT_MS = 6000;
 // Writes to the stream that the browser took none of for this long, while
 // the page runs, are stuck: the machine hears nothing more on this stream,

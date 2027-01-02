@@ -1,9 +1,7 @@
-// Lets the installed page open without web.tileception.space: the machines
-// it talks to are on the local network, so the page should not need the
-// internet. Every file is fetched fresh while the site answers, so a new
-// release shows on the next load as before; only when it does not answer, or
-// answers with a server error (offline, or the site is down), does the last
-// copy come from the cache.
+// Lets the installed app open without reaching web.tileception.space, since
+// target machines are on the local network. Fetches every file fresh when
+// the site responds so updates appear on the next load, and falls back to
+// the cached copy when offline or on a server error.
 
 const CACHE = "tileception-web";
 // The page itself, fetched when the service worker is installed.
