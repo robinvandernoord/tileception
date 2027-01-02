@@ -1,0 +1,44 @@
+version = "0.35.0"
+date = 2027-01-02
+lede = "Tileception now remembers Num Lock across restarts, and you can install the smart home controls as a plugin if you want them. Tileception also does less work when you share a window or your screen, or when nothing on screen changes."
+
+[[features]]
+area = "input"
+issue = 269
+title = "Num Lock keeps its state after a restart"
+text = "Tileception starts with Num Lock on or off, just as you left it. To always start with Num Lock on or off, choose **Num Lock at startup** on the Keyboard & touchpad page in Settings, or set `num_lock` under `[keyboard]` in `config.toml`. Tileception uses the new setting the next time it starts. The login screen remembers its own Num Lock state."
+
+[features.media]
+kind = "image"
+src = "num-lock-after.jpg"
+alt = "Settings search results for \"num lock\" show Num Lock at startup with three choices: Remember last state, On and Off."
+caption = "Search Settings for \"num lock\" to find the option. **Remember last state** is the default."
+
+[[features]]
+area = "home"
+issue = 262
+title = "The smart home is now a separate plugin"
+text = "The `tileception-home` package now provides controls for Tuya lights, plugs and air conditioners. If you had smart home controls enabled, Tileception asks for your password after the update, installs the package and moves your settings and key bindings to the plugin. Your devices and their keys stay where they are. If the controls were disabled, install the package with `sudo apt install tileception-home`, then run `tileception msg plugins reload`. In scripts, replace commands such as `tileception msg home toggle Lamp` with `tileception msg plugin home command '{\"text\":\"toggle Lamp\"}'`."
+
+[[fixes]]
+area = "config"
+text = "Tileception now preserves file permissions when it changes a setting in `config.toml`, so any passphrases and tokens in a file only you can read stay private."
+
+[[fixes]]
+area = "render"
+issue = 195
+text = "Tileception no longer redraws a screen ten times a second while nothing on it changes."
+
+[[fixes]]
+area = "handoff"
+issue = 205
+text = "Handoff now copies only the changed parts of a shared window from the graphics card and updates the existing window buffer on the receiving machine, which saves memory. It also converts video faster."
+
+[[fixes]]
+area = "capture"
+text = "Screen sharing used to redraw the whole screen for every frame. It now reuses the shared image between frames and redraws only the parts that changed."
+
+[[fixes]]
+area = "outputs"
+issue = 197
+text = "With screens on two graphics cards, Tileception now reuses memory when copying frames between cards. It used to allocate new memory for every changed area."
