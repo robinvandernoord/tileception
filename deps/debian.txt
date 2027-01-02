@@ -60,3 +60,12 @@ chromium                # the website in the demo, and renders the title cards
 kitty                   # the demo's terminals
 libnotify-bin           # notify-send, for the demo notification
 dbus-daemon             # a private session bus for each demo instance
+
+# Dependencies for the scripts/agent-screen prototype. Select this group explicitly.
+# On Ubuntu, install chromium with snap instead.
+[agent-screen]
+python3                 # runs the measurement script
+iproute2                # ss for handoff traffic counts
+xterm                   # X11 program for the typing test
+chromium                # browser for the measurements
+dbus-daemon             # a private session bus for each instance

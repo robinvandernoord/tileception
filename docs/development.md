@@ -334,6 +334,35 @@ for its window and type into it in one call). A rejected or failed action also
 stops the list early; `stopped` gives the reason and `ran` counts completed
 actions.
 
+#### Agent screen prototype
+
+`scripts/agent-screen/prototype.sh` runs a headless Tileception instance for
+an agent. It uses handoff over localhost to mirror the agent's screen as a tile
+on a second instance. That instance serves as the desktop for the experiment in
+[#277](https://github.com/robinvandernoord/tileception/issues/277). Build the
+compositor, install the dependencies, and start the prototype.
+
+```sh
+make build
+scripts/deps.sh install agent-screen
+scripts/agent-screen/prototype.sh
+```
+
+The script prints the agent's MCP configuration and screenshot commands for
+both instances. Press Ctrl+C to stop the instances and their processes. With
+`--nested`, the stand-in desktop opens in a window in your session. You can
+zoom into the tile, click, and type. The tile takes input immediately.
+
+`scripts/agent-screen/prototype.sh measure` runs the prototype three times
+and controls an X11 program and a browser through `computer-mcp`. The report
+lists startup times, memory, CPU and GPU use, and handoff traffic with the
+agent's screen visible and hidden. The runs take two to three minutes. Leave
+the machine idle during that time. `prototype.sh --help` lists the settings.
+
+Programs on the agent's screen can still access your files and the network.
+Handoff mirroring shares the clipboard between the two instances, so the script
+uses a stand-in desktop.
+
 ### Screen sharing
 
 Tileception is the ScreenCast portal backend (`screen_cast.rs`). It passes
