@@ -469,7 +469,16 @@ feedback fields. Enter adds a line in the feedback field; the usual selection,
 word navigation and clipboard shortcuts work. Choose **Review** to see the
 exact title and issue body, including Tileception's version.
 "Include system details" starts unchecked. Checking it adds OS/version,
-architecture, backend and output pixel sizes/scales to the preview.
+architecture, backend and output pixel sizes/scales to the preview, along with
+the kernel version, each graphics card with its kernel driver (the one
+Tileception draws with is marked "in use"), the OpenGL renderer and the Mesa or
+NVIDIA driver version. Serial numbers are left out.
+Private text in the system details and in the Wizard conversation (below) is
+masked before the preview shows it: your home folder, user name and host name,
+email, IP and MAC addresses, private keys, credentials in URLs and common
+kinds of tokens. `192.168.1.20` becomes `[IP address]`, for example. Masking
+can miss things, so still read the preview before you open the issue. The title
+and feedback you type are never changed.
 The **Screenshot** row adds a picture: **Add screenshot...** puts the dialog
 away and opens the [area screenshot](#screenshots) tool, where you pick an
 area or a window, draw on it and redact what is private. The action bar then

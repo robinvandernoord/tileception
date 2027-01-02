@@ -175,7 +175,7 @@ impl Tileception {
 }
 
 #[allow(unsafe_code, reason = "the current account is resolved through libc's reentrant passwd API")]
-fn current_user() -> Option<String> {
+pub(crate) fn current_user() -> Option<String> {
     let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut result = std::ptr::null_mut();
     let mut buffer = vec![0u8; 16384];

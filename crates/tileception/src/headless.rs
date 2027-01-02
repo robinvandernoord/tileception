@@ -65,12 +65,14 @@ pub fn init(
             .find(|path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("renderD")))
             .ok_or_else(|| std::io::Error::other("no render node in /dev/dri"))
     });
-    let renderer = match path {
+    let mut device = None;
+    let mut renderer = match path {
         Ok(path) => {
             tracing::info!("headless on {}", path.display());
             let file = std::fs::OpenOptions::new().read(true).write(true).open(&path)?;
             let descriptor = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
             let node = DrmNode::from_path(&path)?;
+            device = Some(node.dev_id());
             let gbm = GbmDevice::new(descriptor)?;
             // SAFETY: This GBM device is owned by Smithay and has no externally managed EGL display.
             #[allow(unsafe_code, reason = "Smithay requires an explicit opt-in to initialize a native EGL display")]
@@ -105,6 +107,7 @@ pub fn init(
             }
         }
     };
+    state.graphics = crate::graphics::Renderer::inspect(&mut renderer, device);
     state.shm_state.update_formats(renderer.shm_formats());
 
     let (width, height) = std::env::var("TILECEPTION_HEADLESS_SIZE")

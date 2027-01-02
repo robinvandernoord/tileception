@@ -5,7 +5,8 @@ use std::time::Duration;
 use crate::Tileception;
 use smithay::{
     backend::{
-        renderer::damage::OutputDamageTracker,
+        egl::EGLDevice,
+        renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
         winit::{self, WinitEvent},
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
@@ -19,7 +20,13 @@ pub fn init(
     event_loop: &mut EventLoop<'static, Tileception>,
     state: &mut Tileception,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (mut backend, winit) = winit::init()?;
+    let (mut backend, winit) = winit::init::<GlesRenderer>()?;
+    // The desktop outside chose the GPU; not every driver says which.
+    let node = EGLDevice::device_for_display(backend.renderer().egl_context().display())
+        .and_then(|device| device.try_get_render_node())
+        .ok()
+        .flatten();
+    state.graphics = crate::graphics::Renderer::inspect(backend.renderer(), node.map(|node| node.dev_id()));
 
     let mode = Mode { size: backend.window_size(), refresh: REFRESH };
     let output = Output::new(
