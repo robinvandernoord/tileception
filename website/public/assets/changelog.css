@@ -64,11 +64,9 @@
 }
 .issue {
   font: 500 13px var(--f-mono);
-  opacity: 0.65;
   text-decoration: none;
 }
 .issue:hover {
-  opacity: 1;
   text-decoration: underline;
 }
 
