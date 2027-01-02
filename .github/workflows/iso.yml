@@ -10,6 +10,13 @@ name: ISO
 # need packages that are not out yet. So a recipe change is built once the
 # release that has it is published (when the Release workflow finishes), and
 # the weekly run picks up new Ubuntu ISOs.
+#
+# An unchanged ISO can still stop working, because of what it downloads. So
+# every release and every weekly run also installs the amd64 ISO of each
+# Ubuntu release in QEMU: in the build job for an ISO it builds, in the
+# smoke-test job for the others. The weekly run also checks the published
+# files. A failed release or weekly run opens an issue, or comments on the one
+# that is open; a later run that succeeds closes it.
 
 on:
   schedule:
@@ -27,6 +34,10 @@ on:
         description: Build from this ref instead of the latest release (to try a recipe early)
         type: string
         default: ""
+      bootstrap:
+        description: Publish to a bucket without a manifest.json (the first time only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -46,6 +57,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       builds: ${{ steps.plan.outputs.builds }}
+      tests: ${{ steps.tests.outputs.tests }}
       ref: ${{ steps.ref.outputs.ref }}
     steps:
       - uses: actions/checkout@v4
@@ -63,6 +75,24 @@ jobs:
           echo "Building from $ref"
       - name: Install tools
         run: sudo apt-get update -qq && sudo apt-get install -y -qq distro-info distro-info-data ubuntu-keyring jq
+      - name: Fetch the published manifest
+        # Without it, the plan cannot tell which ISOs are published, and
+        # publishing would delete the ones it does not rebuild. So a missing
+        # manifest is an error, except when publishing for the first time.
+        env:
+          BOOTSTRAP: ${{ inputs.bootstrap && '1' || '0' }}
+        run: |
+          manifest=$RUNNER_TEMP/manifest.json
+          status=$(curl -sSL --retry 5 --retry-all-errors --connect-timeout 30 -o "$manifest" -w '%{http_code}' "$MANIFEST_URL")
+          if [ "$status" = 404 ] && [ "$BOOTSTRAP" = 1 ]; then
+            echo '{"isos": []}' > "$manifest"
+          elif [ "$status" != 200 ]; then
+            echo "::error::Could not fetch $MANIFEST_URL (HTTP $status). If no ISO was ever published, run this workflow with bootstrap."
+            exit 1
+          elif ! jq -e '.isos | length > 0' "$manifest" > /dev/null; then
+            echo "::error::$MANIFEST_URL lists no ISOs"
+            exit 1
+          fi
       - name: Plan
         # Every Ubuntu release scripts/suites.sh lists, once the apt
         # repository has its packages.
@@ -70,9 +100,27 @@ jobs:
         env:
           FORCE: ${{ inputs.force && '1' || '0' }}
         run: |
-          builds=$(iso/plan.sh "$MANIFEST_URL")
+          builds=$(iso/plan.sh "$RUNNER_TEMP/manifest.json")
           echo "builds=$builds" >> "$GITHUB_OUTPUT"
           echo "To build: $builds"
+      - name: Plan the install tests
+        # The amd64 ISOs that the build job does not build, and so test, itself.
+        # iso/plan.sh skips an Ubuntu release without packages, as a new one
+        # has none yet. One with a published ISO must have them, so it is
+        # tested anyway: its install then fails.
+        id: tests
+        env:
+          BUILDS: ${{ steps.plan.outputs.builds }}
+        run: |
+          all=$(FORCE=1 ARCHES=amd64 iso/plan.sh "$RUNNER_TEMP/manifest.json")
+          [ "$all" != '[]' ] || { echo "::error::No Ubuntu release has a tileception-desktop package to test"; exit 1; }
+          suites=$(scripts/suites.sh ubuntu)
+          published=$(jq -c --arg suites "$suites" '($suites | split(" ")) as $suites
+            | [.isos[] | select(.arch == "amd64" and (.codename | IN($suites[]))) | {codename, arch}]' "$RUNNER_TEMP/manifest.json")
+          tests=$(jq -nc --argjson all "$all" --argjson published "$published" --argjson builds "$BUILDS" \
+            '($all + $published | unique) - $builds')
+          echo "tests=$tests" >> "$GITHUB_OUTPUT"
+          echo "To test without building: $tests"
 
   build:
     needs: plan
@@ -86,37 +134,43 @@ jobs:
     # The apt environment: the R2 secrets for the ISO bucket live there too.
     environment:
       name: apt
-    env:
+    env: &iso-env
       # The runner's root disk is too small for three ISOs and a VM disk.
       ISO_CACHE: /mnt/iso/cache
       WORK: /mnt/iso/test
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
         with:
           ref: ${{ needs.plan.outputs.ref }}
-      - name: Make room
+      - &make-room
+        name: Make room
         run: |
           sudo mkdir -p /mnt/iso && sudo chown "$USER" /mnt/iso
           df -h / /mnt
-      - name: Install tools
+      - &install-tools
+        name: Install tools
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq xorriso gpgv ubuntu-keyring distro-info-data qemu-system-x86 qemu-utils
       - name: Build
         run: iso/build.sh ${{ matrix.codename }} ${{ matrix.arch }} /mnt/iso/out
-      - name: Enable KVM
+      - &enable-kvm
+        name: Enable KVM
         if: matrix.arch == 'amd64'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Smoke test
+      - &smoke-test
+        name: Smoke test
         # Installs a variant that asks nothing in QEMU and checks the result.
         # arm64 has no KVM here; its ISO differs only in Ubuntu's part.
         if: matrix.arch == 'amd64'
         run: iso/smoke-test.sh ${{ matrix.codename }}
-      - name: Keep the logs of a failed smoke test
+      - &keep-logs
+        name: Keep the logs of a failed smoke test
         if: failure() && matrix.arch == 'amd64'
         uses: actions/upload-artifact@v4
         with:
@@ -153,6 +207,25 @@ jobs:
           path: /mnt/iso/out/*.json
           if-no-files-found: error
 
+  # Installs what the build job does not, and publishes nothing: no secrets.
+  smoke-test:
+    needs: plan
+    if: needs.plan.outputs.tests != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.tests) }}
+    env: *iso-env
+    steps:
+      - *checkout
+      - *make-room
+      - *install-tools
+      - *enable-kvm
+      - *smoke-test
+      - *keep-logs
+
   publish:
     needs: [plan, build]
     # After the builds that succeeded; a failed one keeps its previous ISO.
@@ -178,6 +251,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq distro-info jq
       - name: Sign and publish the index
         env:
+          BOOTSTRAP: ${{ inputs.bootstrap && '1' || '0' }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
@@ -193,3 +267,97 @@ jobs:
           printf '%s\n' "$APT_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/apt ~/.ssh/known_hosts
           iso/publish.sh entries "$MANIFEST_URL"
+
+  # The files people download, weekly: signed, complete and undamaged. After
+  # publish, which replaces them.
+  published:
+    needs: [plan, build, publish]
+    if: always() && !cancelled() && github.event_name != 'workflow_run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gpgv jq
+      - name: Make room
+        run: sudo mkdir -p /mnt/iso && sudo chown "$USER" /mnt/iso
+      - name: Check the signature and the manifest
+        run: |
+          for file in manifest.json SHA256SUMS SHA256SUMS.gpg; do
+            curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 -o "/mnt/iso/$file" "${MANIFEST_URL%/*}/$file"
+          done
+          gpgv --keyring "$PWD/packaging/tileception-archive-keyring.gpg" /mnt/iso/SHA256SUMS.gpg /mnt/iso/SHA256SUMS
+          [ -s /mnt/iso/SHA256SUMS ] || { echo "::error::SHA256SUMS lists no ISOs"; exit 1; }
+          jq -r '.isos[] | "\(.sha256)  \(.file)"' /mnt/iso/manifest.json | sort > /mnt/iso/listed
+          sort /mnt/iso/SHA256SUMS | diff /mnt/iso/listed - \
+            || { echo "::error::manifest.json and SHA256SUMS differ"; exit 1; }
+      - name: Check the ISOs
+        # One at a time: together they do not fit on the disk.
+        run: |
+          failed=0
+          while read -r sum file; do
+            if curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 -o /mnt/iso/download "${MANIFEST_URL%/*}/$file" \
+              && echo "$sum  /mnt/iso/download" | sha256sum -c --status; then
+              echo "ok      $file"
+            else
+              echo "::error::$file could not be downloaded or does not match its checksum"
+              failed=1
+            fi
+            rm -f /mnt/iso/download
+          done < /mnt/iso/SHA256SUMS
+          exit "$failed"
+
+  report:
+    needs: [plan, build, smoke-test, publish, published]
+    # Nobody watches these runs; whoever starts one by hand does.
+    if: >-
+      always() && !cancelled() && (github.event_name == 'schedule'
+      || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update or close the issue about failed runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NEEDS: ${{ toJSON(needs) }}
+          REF: ${{ needs.plan.outputs.ref || 'unknown' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          marker='<!-- iso-workflow-failure -->'
+          # A job that timed out counts as cancelled, not as failed.
+          failed=$(jq -r 'to_entries | map(select(.value.result | IN("success", "skipped") | not) | .key) | join(", ")' <<< "$NEEDS")
+          # Fetched apart from the pipes and conditions that use the answers, so
+          # that a failed request ends the step instead of reading as "nothing".
+          issues=$(gh api --paginate "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100")
+          issue=$(jq -rs --arg marker "$marker" \
+            'add | map(select(.pull_request == null and ((.body // "") | contains($marker))))[0].number // empty' <<< "$issues")
+
+          if [ -n "$failed" ]; then
+            details=$(printf '%s\n' "- Run: $RUN_URL" "- Tileception release: $REF" "- Failed jobs: $failed")
+            if [ -n "$issue" ]; then
+              gh issue comment "$issue" --body "The ISO workflow failed again.
+
+          $details"
+            else
+              gh issue create --title "The ISO workflow failed" \
+                --label type:bug --label area:packaging --label stage:new \
+                --body "$marker
+          A weekly or post-release run of the ISO workflow failed, so new installs or the published ISOs may be broken. Failed install tests keep their logs and a screenshot in the run's artifacts.
+
+          $details
+
+          Later failures are added as comments. This issue closes itself when a run succeeds."
+            fi
+          elif [ -n "$issue" ]; then
+            # Runs after a release skip the published job, so they cannot
+            # tell that its failure is solved.
+            history=$(gh issue view "$issue" --json body,comments --jq '.body, .comments[].body')
+            if [ "$(jq -r .published.result <<< "$NEEDS")" = skipped ] \
+              && grep -q '^- Failed jobs:.*published' <<< "$history"; then
+              echo "Leaving #$issue open until the published ISOs are checked again"
+              exit 0
+            fi
+            gh issue close "$issue" --comment "The ISO workflow succeeded again with Tileception $REF: $RUN_URL"
+          fi
