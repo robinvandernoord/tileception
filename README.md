@@ -19,8 +19,9 @@ _One workspace, four zoom levels. Captured in a nested session with fictional de
 
 ## Install and try
 
-Tileception is in alpha. Expect changes between releases. Currently, only one
-monitor is supported; additional monitors stay inactive in a Tileception session.
+Tileception is in alpha. Expect changes between releases. You can use
+multiple monitors. Each can have its own desktop or mirror another monitor. See
+[how to arrange them](docs/configuration.md#display-modes-rotation-and-arrangement).
 
 Packages are available for **Debian 13 and later, and sid**, and **Ubuntu 24.04
 and later**, interim releases included, on **amd64** and **arm64**, including
